@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! The patches `lore revision diff` and `lore branch diff` send with each listed file, against
-//! those `lore file diff` sends for the same revisions.
+//! those `lore file diff` sends for the same revisions, and what a revision diff without the view
+//! lists and patches.
 
 use std::sync::Arc;
 
@@ -35,6 +36,8 @@ use super::instance::Instance;
 use super::instance::commit_edits;
 use super::instance::create_branch;
 use super::instance::current;
+use super::instance::exclude;
+use super::instance::node_at;
 use super::instance::revision_state;
 use super::instance::run;
 use super::instance::stage_and_commit;
@@ -274,6 +277,7 @@ async fn revision_diff_patches_are_the_file_diff_patches() {
                 base,
                 edited,
                 filter.clone(),
+                FilterMode::View,
             ))
             .await;
             assert!(patches(&listed).is_empty(), "{listed:#?}");
@@ -285,6 +289,7 @@ async fn revision_diff_patches_are_the_file_diff_patches() {
                     base,
                     edited,
                     filter.clone(),
+                    FilterMode::View,
                     options,
                 ))
                 .await;
@@ -300,6 +305,269 @@ async fn revision_diff_patches_are_the_file_diff_patches() {
             assert_each_option_changes_the_patches(&patches_by_options);
         }
     })
+    .await;
+}
+
+/// Whether `sent` lists or patches the file at `path`.
+fn names(sent: &Sent, path: &str) -> bool {
+    matches!(sent, Sent::Listed(_, named) | Sent::Patch(named, ..) if named == path)
+}
+
+/// A revision diff with patches through the view leaves out a file the view excludes. Without the
+/// view it sends what it sent before the view excluded the file: the file's event and its patch,
+/// the one a file diff of the same revisions sends. A diff scoped to the excluded directory lists
+/// the file without the view and nothing through it.
+#[tokio::test]
+async fn revision_diff_patches_without_the_view_patch_a_file_it_excludes() {
+    run("patches_without_view", &["seed.txt"], async |instance| {
+        let mut instance = instance;
+        let base = commit_edits(
+            &instance,
+            &[
+                Edit::Write("excluded/kept.txt", LINES),
+                Edit::Write("seen.txt", LINES),
+            ],
+            "Base",
+        )
+        .await;
+        let edited = commit_edits(
+            &instance,
+            &[
+                Edit::Write("excluded/kept.txt", LINES_MIDDLE_EDITED),
+                Edit::Write("seen.txt", LINES_FIRST_EDITED),
+            ],
+            "Edited",
+        )
+        .await;
+        let expected =
+            file_diff_patches(&instance, base, edited, Vec::new(), false, OPTIONS[0]).await;
+        assert!(
+            expected.iter().any(|sent| names(sent, "excluded/kept.txt")),
+            "{expected:#?}"
+        );
+        let before_view = sent(revision::diff::diff_with_patches_boxed(
+            instance.repository.clone(),
+            base,
+            edited,
+            None,
+            FilterMode::View,
+            OPTIONS[0],
+        ))
+        .await;
+        exclude(&mut instance, "excluded");
+
+        let through_view = sent(revision::diff::diff_with_patches_boxed(
+            instance.repository.clone(),
+            base,
+            edited,
+            None,
+            FilterMode::View,
+            OPTIONS[0],
+        ))
+        .await;
+        assert!(
+            !through_view
+                .iter()
+                .any(|sent| names(sent, "excluded/kept.txt")),
+            "{through_view:#?}"
+        );
+        let in_view: Vec<Sent> = expected
+            .iter()
+            .filter(|sent| !names(sent, "excluded/kept.txt"))
+            .cloned()
+            .collect();
+        assert_eq!(patches(&through_view), in_view);
+
+        let without_view = sent(revision::diff::diff_with_patches_boxed(
+            instance.repository.clone(),
+            base,
+            edited,
+            None,
+            FilterMode::empty(),
+            OPTIONS[0],
+        ))
+        .await;
+        assert_eq!(without_view, before_view);
+        assert_eq!(patches(&without_view), expected);
+        let listed = sent(revision::diff::diff_boxed(
+            instance.repository.clone(),
+            base,
+            edited,
+            None,
+            FilterMode::empty(),
+        ))
+        .await;
+        assert_eq!(without_patches(&without_view), listed);
+
+        for (filter, scoped_listing) in [
+            (FilterMode::View, Vec::new()),
+            (
+                FilterMode::empty(),
+                vec![Sent::Listed("revision", "excluded/kept.txt".to_string())],
+            ),
+        ] {
+            let scoped = sent(revision::diff::diff_boxed(
+                instance.repository.clone(),
+                base,
+                edited,
+                Some(relative_paths(&["excluded"])),
+                filter,
+            ))
+            .await;
+            assert_eq!(scoped, scoped_listing, "{filter:?}");
+        }
+    })
+    .await;
+}
+
+/// A revision diff without the view walks the trees of both revisions where the view excludes them
+/// too. Where the instance does not hold a node block below an excluded directory, as after a sync
+/// to the view, the read falls through to the remote, and offline the diff fails with the read's
+/// error even without patches. A diff scoped to the files below it fails the same way, rather than
+/// taking a file it cannot look up for absent. Through the view the diff reads no such block, and
+/// succeeds.
+#[tokio::test]
+async fn a_listing_without_the_view_of_a_tree_the_instance_lacks_fails_offline() {
+    run(
+        "listing_without_view_offline",
+        &["seed.txt"],
+        async |instance| {
+            let mut instance = instance;
+            let base = current(&instance).await;
+            for index in 0..BLOCK_NODE_COUNT {
+                write(&instance, &format!("excluded/{index}"), "text\n");
+            }
+            let filled = stage_and_commit(&instance, &instance.path, "Filled").await;
+            exclude(&mut instance, "excluded");
+            let (blocks, _file_metadata) = revision_state(&instance, filled)
+                .await
+                .block_address_lists(instance.repository.clone())
+                .await
+                .expect("the block address lists are held locally");
+            drop_fragment(&instance.repository, blocks.as_type_slice::<Hash>()[1]).await;
+
+            let through_view = sent(revision::diff::diff_boxed(
+                instance.repository.clone(),
+                base,
+                filled,
+                None,
+                FilterMode::View,
+            ))
+            .await;
+            assert!(
+                !through_view.iter().any(
+                    |sent| matches!(sent, Sent::Listed(_, path) if path.starts_with("excluded"))
+                ),
+                "{through_view:#?}"
+            );
+
+            let err = revision::diff::diff_boxed(
+                instance.repository.clone(),
+                base,
+                filled,
+                None,
+                FilterMode::empty(),
+            )
+            .await
+            .expect_err("the read of the node block the instance lacks fails the diff");
+            assert!(err.is_address_not_found(), "{err:?}");
+
+            let files: Vec<String> = (0..BLOCK_NODE_COUNT)
+                .map(|index| format!("excluded/{index}"))
+                .collect();
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let err = revision::diff::diff_boxed(
+                instance.repository.clone(),
+                base,
+                filled,
+                Some(relative_paths(&files)),
+                FilterMode::empty(),
+            )
+            .await
+            .expect_err("the lookup of a path in the node block the instance lacks fails the diff");
+            assert!(err.is_address_not_found(), "{err:?}");
+        },
+    )
+    .await;
+}
+
+/// The patch of a file outside the view reads the file's content from its revision. Where the
+/// instance does not hold that content, as after a sync to the view, the read falls through to the
+/// remote, and offline the diff fails with the read's error. The listing without patches and the
+/// patches through the view read no such content, and succeed.
+#[tokio::test]
+async fn a_patch_without_the_view_of_content_the_instance_lacks_fails_offline() {
+    run(
+        "patch_without_view_offline",
+        &["seed.txt"],
+        async |instance| {
+            let mut instance = instance;
+            let base = commit_edits(
+                &instance,
+                &[Edit::Write("excluded/kept.txt", LINES)],
+                "Base",
+            )
+            .await;
+            let edited = commit_edits(
+                &instance,
+                &[
+                    Edit::Write("excluded/kept.txt", LINES_MIDDLE_EDITED),
+                    Edit::Write("seen.txt", LINES),
+                ],
+                "Edited",
+            )
+            .await;
+            exclude(&mut instance, "excluded");
+            let content = node_at(&instance, edited, "excluded/kept.txt")
+                .await
+                .address;
+            instance
+                .repository
+                .immutable_store()
+                .obliterate(instance.repository.id, content, Arc::default())
+                .await
+                .expect("dropping the file's content");
+
+            let listed = sent(revision::diff::diff_boxed(
+                instance.repository.clone(),
+                base,
+                edited,
+                None,
+                FilterMode::empty(),
+            ))
+            .await;
+            assert!(
+                listed.contains(&Sent::Listed("revision", "excluded/kept.txt".to_string())),
+                "{listed:#?}"
+            );
+            let through_view = sent(revision::diff::diff_with_patches_boxed(
+                instance.repository.clone(),
+                base,
+                edited,
+                None,
+                FilterMode::View,
+                OPTIONS[0],
+            ))
+            .await;
+            let in_view = patches(&through_view);
+            assert!(
+                !in_view.is_empty() && in_view.iter().all(|sent| names(sent, "seen.txt")),
+                "{through_view:#?}"
+            );
+
+            let err = revision::diff::diff_with_patches_boxed(
+                instance.repository.clone(),
+                base,
+                edited,
+                None,
+                FilterMode::empty(),
+                OPTIONS[0],
+            )
+            .await
+            .expect_err("the read of the content the instance lacks fails the diff");
+            assert!(err.is_address_not_found(), "{err:?}");
+        },
+    )
     .await;
 }
 
@@ -717,6 +985,7 @@ async fn a_patch_decodes_a_small_file_once_and_a_large_binary_file_in_part() {
             base,
             edited,
             None,
+            FilterMode::View,
             OPTIONS[0],
         ))
         .await;
@@ -855,9 +1124,15 @@ async fn a_diff_whose_tree_read_fails_fails_with_the_read_error() {
             .expect("the block address lists are held locally");
         drop_fragment(&instance.repository, blocks.as_type_slice::<Hash>()[1]).await;
 
-        let err = revision::diff::diff_boxed(instance.repository.clone(), base, filled, None)
-            .await
-            .expect_err("the read of the node block the instance lacks fails the diff");
+        let err = revision::diff::diff_boxed(
+            instance.repository.clone(),
+            base,
+            filled,
+            None,
+            FilterMode::View,
+        )
+        .await
+        .expect_err("the read of the node block the instance lacks fails the diff");
         assert!(err.is_address_not_found(), "{err:?}");
 
         let files: Vec<String> = (0..BLOCK_NODE_COUNT)
@@ -869,6 +1144,7 @@ async fn a_diff_whose_tree_read_fails_fails_with_the_read_error() {
             base,
             filled,
             Some(relative_paths(&files)),
+            FilterMode::View,
         )
         .await
         .expect_err("the lookup of a path in the node block the instance lacks fails the diff");
@@ -1462,6 +1738,7 @@ async fn a_directory_renamed_in_case_gets_no_patch_of_its_own() {
             base,
             feature,
             None,
+            FilterMode::View,
             OPTIONS[0],
         ))
         .await;

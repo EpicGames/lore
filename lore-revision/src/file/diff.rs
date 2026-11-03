@@ -16,6 +16,7 @@ use crate::change::NodeChangeState;
 use crate::diff;
 use crate::errors::*;
 use crate::event;
+use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
@@ -276,6 +277,7 @@ async fn file_diff2(
                 state_source.clone(),
                 state_target.clone(),
                 if !paths.is_empty() { Some(paths) } else { None },
+                FilterMode::View,
                 tx,
             )
         })

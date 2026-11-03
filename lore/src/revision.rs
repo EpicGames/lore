@@ -10,6 +10,7 @@ use lore_macro::LoreArgs;
 use lore_revision::branch::merge::MergeError;
 use lore_revision::commit::CommitError;
 use lore_revision::commit::CommitOptions;
+use lore_revision::filter::FilterMode;
 use lore_revision::find::FindError;
 use lore_revision::find::FindOptions;
 use lore_revision::interface::LoreArray;
@@ -1054,6 +1055,11 @@ pub struct LoreRevisionDiffArgs {
     pub ignore_whitespace_eol: u8,
     /// Collapse runs of internal whitespace to a single space for comparison
     pub ignore_whitespace_inline: u8,
+    /// Flag to also list the changes to paths the view excludes, and with `file_diff` send their
+    /// patches. A link whose pin changed is listed either way. The diff reads the trees and
+    /// content the view excludes from the remote where the instance does not hold them, and fails
+    /// where such a read fails, such as offline
+    pub no_view: u8,
 }
 
 /// Computes the file-level differences between two revisions.
@@ -1093,8 +1099,8 @@ fn diff_local(
     repository_call_read(globals, callback, args, diff, diff_impl)
 }
 
-/// Diffs the revisions `args` names, with patches where its `file_diff` is set. An empty target is
-/// the current revision.
+/// Diffs the revisions `args` names, with patches where its `file_diff` is set, through the view
+/// unless its `no_view` is set. An empty target is the current revision.
 ///
 /// Takes `args` apart before building the future, which holds only the fields it reads. Not an
 /// `async fn`, which would hold a second copy of its arguments.
@@ -1111,7 +1117,13 @@ fn diff_impl(
         context_lines,
         ignore_whitespace_eol,
         ignore_whitespace_inline,
+        no_view,
     } = args;
+    let filter = if no_view != 0 {
+        FilterMode::empty()
+    } else {
+        FilterMode::View
+    };
     let options = (file_diff != 0).then(|| {
         crate::file::diff_options(
             context_lines,
@@ -1158,6 +1170,7 @@ fn diff_impl(
                     source_hash,
                     target_hash,
                     paths,
+                    filter,
                     options,
                 )
                 .await
@@ -1168,6 +1181,7 @@ fn diff_impl(
                     source_hash,
                     target_hash,
                     paths,
+                    filter,
                 )
                 .await
             }

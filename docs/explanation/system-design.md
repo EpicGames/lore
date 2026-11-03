@@ -1415,7 +1415,10 @@ The rule is simple: operations on *committed state* consult the view only; opera
   through the view. They do not consult the ignore file: a file that was committed before an
   ignore rule was added must still flow through, otherwise the system would refuse to update
   perfectly legitimate committed paths. Resetting to a revision is one of them, so the ignore
-  file has no say in what a reset restores or removes.
+  file has no say in what a reset restores or removes. A diff between revisions that its caller
+  asks to skip the view, as `lore revision diff --no-view` does, consults neither filter: it
+  reports every change, and reads the parts of the tree the view excludes from the remote where
+  the instance does not hold them, so offline it can fail.
 - Operations on the working directory or staging area - staging, status, locking - filter through
   both. The view limits what the operation sees on disk; the ignore file then further excludes
   things the user has declared shouldn't be staged. The ignore file is asked only about paths the

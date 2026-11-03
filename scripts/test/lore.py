@@ -1289,6 +1289,7 @@ class Lore:
         context: int | None = None,
         ignore_space_at_eol: bool = False,
         ignore_space_change: bool = False,
+        no_view: bool = False,
         **kwargs: Unpack[GlobalOptions],
     ):
         if paths is not None:
@@ -1300,6 +1301,7 @@ class Lore:
             + ([item for path in paths for item in ("--path", path)] if paths else [])
             + (["--targets", targets] if targets else [])
             + (["--file-diff"] if file_diff else [])
+            + (["--no-view"] if no_view else [])
             + self._display_flags(context, ignore_space_at_eol, ignore_space_change),
             **kwargs,
         )

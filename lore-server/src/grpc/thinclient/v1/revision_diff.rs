@@ -15,6 +15,7 @@ use lore_revision::branch;
 use lore_revision::branch::BranchError;
 use lore_revision::change::NodeChange;
 use lore_revision::diff::diff_revision_paths;
+use lore_revision::filter::FilterMode;
 use lore_revision::link;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
@@ -396,7 +397,15 @@ async fn run_two_way(
     let from_sig_clone = from_sig;
     let to_sig_clone = to_sig;
     let producer = lore_spawn!(async move {
-        diff_revision_paths(repo_clone, from_state, to_state, None, producer_tx).await
+        diff_revision_paths(
+            repo_clone,
+            from_state,
+            to_state,
+            None,
+            FilterMode::View,
+            producer_tx,
+        )
+        .await
     });
     while let Some(item) = producer_rx.recv().await {
         let change = item
