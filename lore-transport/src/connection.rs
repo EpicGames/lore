@@ -1323,6 +1323,18 @@ impl Connection {
         connection
     }
 
+    /// The connection, whose repository service is `repository`. For a detached connection whose
+    /// repository service is still pending.
+    #[cfg(feature = "test-util")]
+    pub fn with_repository(self: Arc<Self>, repository: Arc<dyn Repository>) -> Arc<Self> {
+        *self
+            .repository
+            .try_lock()
+            .expect("a new connection holds no lock on its repository service") = Some(repository);
+        self.repository_ready.complete(Ok(()));
+        self
+    }
+
     pub fn remote_url(&self) -> &str {
         self.remote_url.as_str()
     }

@@ -1193,6 +1193,7 @@ fn revision_graph_branch_create_survives_the_wire() {
             branch: Context::from([0x42u8; 16]),
             revision_number: 25,
         },
+        scope: Context::from([0x13u8; 16]),
     };
     let by_hash = LoreRevisionGraphBranchCreateArgs {
         category: LoreString::default(),

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Stub peers for tests that drive a [`StorageSession`] without a server behind it.
+//! Stub peers for tests that drive a [`StorageSession`] without a server behind it, and a stub
+//! repository service for tests that send scope requests.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,14 +13,22 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use lore_base::error::Disconnected;
 use lore_base::error::NotFound;
 use lore_base::error::SlowDown;
 use lore_base::types::*;
 
 use crate::connection::Connection;
 use crate::error::ProtocolError;
+use crate::error::RepositoryRenameError;
+use crate::error::ScopeRequestError;
+use crate::error::scope_request_error;
 use crate::session::StorageSession;
+use crate::traits::Repository;
 use crate::traits::Storage;
+use crate::types::MetadataSetResult;
+use crate::types::RepositoryData;
+use crate::types::ScopeQuery;
 
 /// A peer that holds the fragments uploaded to it, or given to it to begin with, without their
 /// payloads. It answers a metadata request for one of them with the fragment it holds, and for any
@@ -398,5 +407,188 @@ impl Storage for MemoryPeer {
         _target_context: Context,
     ) -> Result<(), ProtocolError> {
         Err(ProtocolError::internal("the memory peer takes no copies"))
+    }
+}
+
+/// What a [`ScopeService`] answers its scope requests with.
+pub enum ScopeAnswer {
+    /// The scopes a lookup answers, by ID or by name, and `NotFound` for any other. Each write
+    /// succeeds.
+    Scopes(Vec<Scope>),
+    /// Every scope request is unimplemented, as on a server that predates scopes.
+    Unimplemented,
+    /// Every scope request loses its connection.
+    Disconnected,
+}
+
+/// A repository service that answers the scope requests as its [`ScopeAnswer`] says, and counts
+/// the lookups and the writes it answers. A repository query answers `NotFound`, and every other
+/// request fails.
+pub struct ScopeService {
+    answer: ScopeAnswer,
+    lookups: AtomicUsize,
+    writes: AtomicUsize,
+}
+
+impl ScopeService {
+    /// A service that answers as `answer` says.
+    pub fn new(answer: ScopeAnswer) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            lookups: AtomicUsize::new(0),
+            writes: AtomicUsize::new(0),
+        })
+    }
+
+    /// The number of scope lookups the service answered.
+    pub fn lookups(&self) -> usize {
+        self.lookups.load(Ordering::SeqCst)
+    }
+
+    /// The number of scope writes the service answered with success.
+    pub fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// The failure every scope request `verb` answers, where the service answers no scopes.
+    fn refusal(&self, verb: &str) -> Option<ScopeRequestError> {
+        match self.answer {
+            ScopeAnswer::Scopes(_) => None,
+            ScopeAnswer::Unimplemented => {
+                Some(scope_request_error(tonic::Status::unimplemented(""), verb))
+            }
+            ScopeAnswer::Disconnected => Some(ScopeRequestError::from(Disconnected)),
+        }
+    }
+
+    /// The answer to the scope write `verb` that leaves `scope`.
+    fn write(&self, verb: &str, scope: Scope) -> Result<Scope, ScopeRequestError> {
+        if let Some(refusal) = self.refusal(verb) {
+            return Err(refusal);
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        Ok(scope)
+    }
+}
+
+/// The scope `id` named `name`, archived where `archived`.
+fn written_scope(id: ScopeId, name: &str, archived: bool) -> Scope {
+    Scope {
+        id,
+        name: name.to_string(),
+        creator: String::new(),
+        created: 0,
+        archived,
+    }
+}
+
+#[async_trait]
+impl Repository for ScopeService {
+    async fn create(
+        &self,
+        _: RepositoryId,
+        _: &str,
+        _: &str,
+        _: Context,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<RepositoryData, ProtocolError> {
+        Err(ProtocolError::internal(
+            "the scope service creates no repository",
+        ))
+    }
+
+    async fn delete(&self, _: RepositoryId) -> Result<(), ProtocolError> {
+        Err(ProtocolError::internal(
+            "the scope service deletes no repository",
+        ))
+    }
+
+    async fn rename(&self, _: RepositoryId, _: &str) -> Result<(), RepositoryRenameError> {
+        Err(RepositoryRenameError::internal(
+            "the scope service renames no repository",
+        ))
+    }
+
+    async fn query(
+        &self,
+        _: Option<RepositoryId>,
+        _: Option<&str>,
+    ) -> Result<RepositoryData, ProtocolError> {
+        Err(ProtocolError::from(NotFound))
+    }
+
+    async fn list(&self) -> Result<Vec<RepositoryData>, ProtocolError> {
+        Err(ProtocolError::internal(
+            "the scope service lists no repository",
+        ))
+    }
+
+    async fn metadata_get(&self, _: RepositoryId) -> Result<Hash, ProtocolError> {
+        Err(ProtocolError::internal(
+            "the scope service reads no repository metadata",
+        ))
+    }
+
+    async fn metadata_set(
+        &self,
+        _: RepositoryId,
+        _: Hash,
+        _: Hash,
+    ) -> Result<MetadataSetResult, ProtocolError> {
+        Err(ProtocolError::internal(
+            "the scope service writes no repository metadata",
+        ))
+    }
+
+    async fn scope_create(
+        &self,
+        _: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError> {
+        self.write("scope create", written_scope(id, name, false))
+    }
+
+    async fn scope_get(
+        &self,
+        _: RepositoryId,
+        query: ScopeQuery<'_>,
+    ) -> Result<Scope, ScopeRequestError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        if let Some(refusal) = self.refusal("scope lookup") {
+            return Err(refusal);
+        }
+        let ScopeAnswer::Scopes(scopes) = &self.answer else {
+            return Err(ScopeRequestError::internal(
+                "the scope service holds no scopes",
+            ));
+        };
+        scopes
+            .iter()
+            .find(|scope| match query {
+                ScopeQuery::Id(id) => scope.id == id,
+                ScopeQuery::Name(name) => scope.name == name,
+            })
+            .cloned()
+            .ok_or_else(|| ScopeRequestError::from(NotFound))
+    }
+
+    async fn scope_rename(
+        &self,
+        _: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError> {
+        self.write("scope rename", written_scope(id, name, false))
+    }
+
+    async fn scope_archive(
+        &self,
+        _: RepositoryId,
+        id: ScopeId,
+    ) -> Result<Scope, ScopeRequestError> {
+        self.write("scope archive", written_scope(id, "", true))
     }
 }

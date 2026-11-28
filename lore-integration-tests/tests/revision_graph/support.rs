@@ -80,6 +80,7 @@ use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_base::types::RepositoryId;
+use lore_base::types::ScopeId;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
 use lore_revision::branch::push::MountPolicy;
@@ -643,6 +644,18 @@ pub(crate) async fn create_branch(
     name: &str,
     from: LoreRevisionIdentifier,
 ) -> (i32, Vec<LoreEvent>) {
+    create_branch_in_scope(f, store, globals, name, from, ScopeId::default()).await
+}
+
+/// [`create_branch`] naming `scope`, zero for none.
+pub(crate) async fn create_branch_in_scope(
+    f: &Fixture,
+    store: LoreStore,
+    globals: LoreGlobalArgs,
+    name: &str,
+    from: LoreRevisionIdentifier,
+    scope: ScopeId,
+) -> (i32, Vec<LoreEvent>) {
     let args = LoreRevisionGraphBranchCreateArgs {
         id: 1,
         store,
@@ -650,6 +663,7 @@ pub(crate) async fn create_branch(
         name: LoreString::from(name),
         category: LoreString::default(),
         from,
+        scope,
     };
     status_and_events_of(|callback| branch_create(globals, args, callback)).await
 }

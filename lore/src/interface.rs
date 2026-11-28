@@ -9851,7 +9851,8 @@ pub type LoreRevisionGraphBranchCreateArgs =
 /// in the local store; `local` or `offline` creates it in the local store alone, and `remote` at
 /// the remote alone. The call checks the name, the category and the creator before it reads either
 /// location. Before it creates anything, it reads at each location it creates on where the branch
-/// starts, and whether a live branch holds the name there, compared regardless of case. A hash in
+/// starts, and whether a live branch holds the name there, compared regardless of case; at the
+/// remote, it also reads whether a non-zero `args->scope` names a live scope. A hash in
 /// `args->from` makes the revision's own branch the parent, as any location consulted records it,
 /// and a branch makes that branch the parent, at its latest or at the revision number given. The
 /// branch point must be the same revision at every location the call creates on. The new branch's
@@ -9862,11 +9863,14 @@ pub type LoreRevisionGraphBranchCreateArgs =
 /// same id, name, category, creator and stack. Each location records its own `created` time. The
 /// creator is the call's user id, else `globals.identity`, else the identity `args->store` was
 /// opened with, else the identity the remote connection authenticated as; the local store records
-/// the creator the remote returns, and the scope the remote assigns the branch, which the remote
-/// returns for any scope but the default. A branch created at both locations starts with its local
-/// latest in sync with the remote, and one created in the local store alone starts divergent. A
-/// name an archived branch held gets a new branch with a new id; the archived branch keeps its own.
-/// The call ignores `globals.force` and `globals.dry_run`, and `lore_storage_close` waits for it.
+/// the creator the remote returns. The remote creates the branch in the scope `args->scope` names,
+/// and where it is zero has the branch inherit its scope. The local store records the scope
+/// `args->scope` names, the default scope included, or else the scope the remote assigns the
+/// branch, which the remote returns for any scope but the default. A branch created at both
+/// locations starts with its local latest in sync with the remote, and one created in the local
+/// store alone starts divergent. A name an archived branch held gets a new branch with a new id;
+/// the archived branch keeps its own. The call ignores `globals.force` and `globals.dry_run`, and
+/// `lore_storage_close` waits for it.
 ///
 /// Each location the call creates the branch on sends a `LORE_EVENT_REVISION_GRAPH_BRANCH` with
 /// the branch's record, then its `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`. A refusal found
@@ -9888,10 +9892,12 @@ pub type LoreRevisionGraphBranchCreateArgs =
 /// Fails with:
 /// - error code 3 (invalid arguments) for a name that is empty, longer than 1000 bytes, not UTF-8
 ///   or reads as a branch id; a category or a creator longer than 1000 bytes; a malformed
-///   `args->from`; a parent in the personal category; a parent without a latest revision that
-///   isn't the repository's default branch, or, with the local store alone, whose store holds no
-///   repository metadata to tell; an unknown or closed `args->store`; and location flags that
-///   contradict each other or those `args->store` was opened with;
+///   `args->from`; a parent in the personal category; a parent without a latest revision that isn't
+///   the repository's default branch, or, with the local store alone, whose store holds no
+///   repository metadata to tell; an unknown or closed `args->store`; location flags that
+///   contradict each other or those `args->store` was opened with; an `args->scope` the remote
+///   doesn't hold, or holds archived; and a non-zero `args->scope` where the call doesn't create
+///   the branch at the remote;
 /// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
 /// - error code 87 (branch not found) where no location consulted holds the parent, records the
 ///   own branch of the revision `args->from` names, or holds the parent's metadata;
@@ -9912,8 +9918,9 @@ pub type LoreRevisionGraphBranchCreateArgs =
 ///   with;
 /// - error codes 17 (not authorized), 28 (disconnected), 29 (not connected), 30 (maintenance) and
 ///   31 (slow down) where the remote refuses the call or can't be reached;
-/// - error code -1 (internal) for any other failure, such as a corrupt block, or a refusal of the
-///   create at the remote that the call can't attribute, whose message the detail carries.
+/// - error code -1 (internal) for any other failure, such as a corrupt block, a refusal of the
+///   create at the remote that the call can't attribute, whose message the detail carries, or a
+///   remote that predates scopes where `args->scope` names one.
 ///
 /// An event's strings, arrays and error detail are valid only during the callback invocation that
 /// delivers it. This call and `lore_revision_graph_branch_create_async` copy `args` before they

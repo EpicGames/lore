@@ -39,5 +39,9 @@ type: feature
   branch isn't on the server yet and the scope is the one it inherits. The name is `default` for the default scope, and
   empty where it isn't known, as offline, or for an archived scope. They send none where the local store fails to read
   the scope of a branch the server doesn't hold yet.
-- `lore-capi`: `lore_revision_graph_branch_create` records in the local store the scope the remote assigns the branch,
-  which the remote answers where it isn't the default.
+- `lore-capi`: `lore_revision_graph_branch_create` creates the branch in the scope `scope` names by its ID, which the
+  remote must hold live: one it doesn't hold or holds archived fails with `InvalidArguments` (3) before anything is
+  created, and so does a scope named where the call doesn't create the branch at the remote. A named scope against a
+  remote that predates scopes fails with `Internal` (-1). A zero `scope` leaves the remote to have the branch inherit
+  its scope. The local store records the named scope, or else the scope the remote assigns, which the remote answers
+  where it isn't the default.

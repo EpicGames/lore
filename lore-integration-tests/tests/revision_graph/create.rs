@@ -5,8 +5,8 @@
 //! the parent's record taken from the remote where the
 //! local store lacks it; the location flags and the latest status they leave; branch points that
 //! differ or don't resolve at a location; taken, archived and unused names and parents; a remote
-//! that refuses connections; the default-branch check at the remote; and a commit on the new
-//! branch through the revision tree API.
+//! that refuses connections; the default-branch check at the remote; the scope a create names;
+//! and a commit on the new branch through the revision tree API.
 
 use lore_base::error::BranchAlreadyExists;
 use lore_base::error::BranchNotFound;
@@ -16,6 +16,7 @@ use lore_base::error::RevisionNotFound;
 use lore_base::types::BranchId;
 use lore_base::types::BranchPoint;
 use lore_base::types::Hash;
+use lore_base::types::ScopeId;
 use lore_revision::branch;
 use lore_revision::event::revision_graph::LoreRevisionGraphBranchEventData;
 use lore_revision::interface::LoreBranchLocation;
@@ -469,6 +470,92 @@ async fn a_zero_branch_point_is_checked_against_the_remotes_default_branch() {
     let (status, events) = create_branch(&f, f.store, remote, "child", latest(empty)).await;
     assert_eq!(status, InvalidArguments::FFI_CODE);
     assert!(location_outcomes(&events).is_empty());
+    f.close().await;
+}
+
+/// A create that names a scope the server holds live creates the branch in it at both locations:
+/// the server records the scope, and so does the local store. Named, the default scope is recorded
+/// by the local store alone, since the server records only a scope other than the default.
+#[tokio::test]
+async fn a_create_naming_a_live_scope_creates_the_branch_in_it() {
+    let f = fixture().await;
+    seed_main(&f).await;
+    let release = ScopeId::from(uuid::Uuid::now_v7());
+    on_server(&f, async |ctx| {
+        lore_revision::scope::create(ctx, release, "release", CREATOR, 1).await
+    })
+    .await
+    .expect("creates the scope on the server")
+    .expect("the server takes the scope");
+    let default = lore_revision::scope::default_scope_id(f.repository);
+
+    for (name, named, at_server) in [
+        ("feature", release, Some(release)),
+        ("other", default, None),
+    ] {
+        let (status, events) = create_branch_in_scope(
+            &f,
+            f.store,
+            graph_globals(),
+            name,
+            latest(f.default_branch),
+            named,
+        )
+        .await;
+
+        assert_eq!(status, 0, "{named}");
+        let (remote, _) = created_at_both(&events);
+        let local = local_branch_metadata(&f, remote.branch).await;
+        assert_eq!(
+            (
+                server_record(&f, remote.branch).await.scope,
+                branch::recorded_scope(&local).expect("reads the recorded scope")
+            ),
+            (at_server, Some(named)),
+            "{named}"
+        );
+    }
+    f.close().await;
+}
+
+/// A create that names a scope the server doesn't hold, or holds archived, fails with
+/// `InvalidArguments` before either location is written: no location complete event, and neither
+/// location holds the name.
+#[tokio::test]
+async fn a_create_naming_a_scope_the_server_does_not_hold_live_creates_nothing() {
+    let f = fixture().await;
+    seed_main(&f).await;
+    let archived = ScopeId::from(uuid::Uuid::now_v7());
+    on_server(&f, async |ctx| {
+        lore_revision::scope::create(ctx.clone(), archived, "retired", CREATOR, 1)
+            .await
+            .expect("creates the scope on the server")
+            .expect("the server takes the scope");
+        lore_revision::scope::archive(ctx, archived).await
+    })
+    .await
+    .expect("archives the scope on the server")
+    .expect("the server archives the scope");
+
+    for named in [ScopeId::from(uuid::Uuid::now_v7()), archived] {
+        let (status, events) = create_branch_in_scope(
+            &f,
+            f.store,
+            graph_globals(),
+            "feature",
+            latest(f.default_branch),
+            named,
+        )
+        .await;
+
+        assert_eq!(status, InvalidArguments::FFI_CODE, "{named}");
+        assert!(location_outcomes(&events).is_empty(), "{named}");
+        for location in [LoreBranchLocation::Remote, LoreBranchLocation::Local] {
+            let (status, _) =
+                resolve_branch(&f, f.store, graph_globals_at(location), "feature").await;
+            assert_eq!(status, BranchNotFound::FFI_CODE, "{named} {location:?}");
+        }
+    }
     f.close().await;
 }
 

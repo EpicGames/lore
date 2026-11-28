@@ -3,14 +3,8 @@
 //! The scope requests an instance sends, and the scope a branch create names.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 
-use async_trait::async_trait;
-use lore_base::error::NotFound;
 use lore_base::types::BranchId;
-use lore_base::types::Context;
-use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::instance::InstanceId;
 use lore_revision::interface::LoreGlobalArgs;
@@ -21,15 +15,9 @@ use lore_revision::scope;
 use lore_revision::scope::Scope;
 use lore_revision::scope::ScopeId;
 use lore_revision::scope::remote;
-use lore_transport::MetadataSetResult;
-use lore_transport::ProtocolError;
-use lore_transport::RepositoryData;
-use lore_transport::RepositoryRenameError;
 use lore_transport::Revision;
-use lore_transport::ScopeQuery;
-use lore_transport::ScopeRequestError;
-use lore_transport::error::scope_request_error;
-use lore_transport::traits::Repository;
+use lore_transport::test_util::ScopeAnswer;
+use lore_transport::test_util::ScopeService;
 
 use crate::helper::committed_repository;
 use crate::helper::in_memory;
@@ -39,35 +27,6 @@ use crate::refusal::RefusingProtocol;
 use crate::refusal::RefusingRevision;
 use crate::refusal::connected;
 use crate::refusal::reopened;
-
-/// What a [`ScopeService`] answers.
-enum Serves {
-    /// Nothing: it is the repository service of a server that predates scopes, which answers every
-    /// scope request as unimplemented.
-    NoScopes,
-    /// The scopes its lookups answer, by ID or by name, and success for every write.
-    Scopes(Vec<Scope>),
-}
-
-/// A repository service that answers the scope requests as [`Serves`] says, and counts the writes
-/// it answers. A repository query answers `NotFound`.
-struct ScopeService {
-    serves: Serves,
-    writes: AtomicUsize,
-}
-
-impl ScopeService {
-    /// The answer to the scope write `verb` of `scope`.
-    fn write(&self, verb: &str, scope: Scope) -> Result<Scope, ScopeRequestError> {
-        match self.serves {
-            Serves::NoScopes => Err(scope_request_error(tonic::Status::unimplemented(""), verb)),
-            Serves::Scopes(_) => {
-                self.writes.fetch_add(1, Ordering::Relaxed);
-                Ok(scope)
-            }
-        }
-    }
-}
 
 /// The live scope `id` named `name`.
 fn scope_named(id: ScopeId, name: &str) -> Scope {
@@ -80,114 +39,15 @@ fn scope_named(id: ScopeId, name: &str) -> Scope {
     }
 }
 
-#[async_trait]
-impl Repository for ScopeService {
-    async fn create(
-        &self,
-        _: RepositoryId,
-        _: &str,
-        _: &str,
-        _: Context,
-        _: &str,
-        _: &str,
-        _: u64,
-    ) -> Result<RepositoryData, ProtocolError> {
-        unreachable!("no scope request creates a repository")
-    }
-
-    async fn delete(&self, _: RepositoryId) -> Result<(), ProtocolError> {
-        unreachable!("no scope request deletes a repository")
-    }
-
-    async fn rename(&self, _: RepositoryId, _: &str) -> Result<(), RepositoryRenameError> {
-        unreachable!("no scope request renames a repository")
-    }
-
-    async fn query(
-        &self,
-        _: Option<RepositoryId>,
-        _: Option<&str>,
-    ) -> Result<RepositoryData, ProtocolError> {
-        Err(ProtocolError::from(NotFound))
-    }
-
-    async fn list(&self) -> Result<Vec<RepositoryData>, ProtocolError> {
-        unreachable!("no scope request lists repositories")
-    }
-
-    async fn metadata_get(&self, _: RepositoryId) -> Result<Hash, ProtocolError> {
-        unreachable!("no scope request reads repository metadata")
-    }
-
-    async fn metadata_set(
-        &self,
-        _: RepositoryId,
-        _: Hash,
-        _: Hash,
-    ) -> Result<MetadataSetResult, ProtocolError> {
-        unreachable!("no scope request writes repository metadata")
-    }
-
-    async fn scope_create(
-        &self,
-        _: RepositoryId,
-        id: ScopeId,
-        name: &str,
-    ) -> Result<Scope, ScopeRequestError> {
-        self.write("scope create", scope_named(id, name))
-    }
-
-    async fn scope_get(
-        &self,
-        _: RepositoryId,
-        query: ScopeQuery<'_>,
-    ) -> Result<Scope, ScopeRequestError> {
-        let Serves::Scopes(scopes) = &self.serves else {
-            return Err(scope_request_error(
-                tonic::Status::unimplemented(""),
-                "scope lookup",
-            ));
-        };
-        scopes
-            .iter()
-            .find(|scope| match query {
-                ScopeQuery::Id(id) => scope.id == id,
-                ScopeQuery::Name(name) => scope.name == name,
-            })
-            .cloned()
-            .ok_or_else(|| ScopeRequestError::from(NotFound))
-    }
-
-    async fn scope_rename(
-        &self,
-        _: RepositoryId,
-        id: ScopeId,
-        name: &str,
-    ) -> Result<Scope, ScopeRequestError> {
-        self.write("scope rename", scope_named(id, name))
-    }
-
-    async fn scope_archive(
-        &self,
-        _: RepositoryId,
-        id: ScopeId,
-    ) -> Result<Scope, ScopeRequestError> {
-        self.write("scope archive", scope_named(id, ""))
-    }
-}
-
-/// A connection to a remote whose repository service is a [`ScopeService`] that serves `serves`,
-/// and whose revision service of `repository` is `revision` where set, opened for `repository`,
-/// and the service.
+/// A connection to a remote whose repository service is a [`ScopeService`] that answers as
+/// `answer` says, and whose revision service of `repository` is `revision` where set, opened for
+/// `repository`, and the service.
 async fn scope_remote(
     repository: RepositoryId,
-    serves: Serves,
+    answer: ScopeAnswer,
     revision: Option<Arc<dyn Revision>>,
 ) -> (CachedConnection, Arc<ScopeService>) {
-    let service = Arc::new(ScopeService {
-        serves,
-        writes: AtomicUsize::new(0),
-    });
+    let service = ScopeService::new(answer);
     let protocol = RefusingProtocol::serving_repository(service.clone());
     let protocol = match revision {
         Some(revision) => protocol.with_revision(repository, revision),
@@ -210,7 +70,7 @@ async fn a_dry_run_of_a_scope_write_sends_no_request() {
     };
     with_globals(globals, async {
         let id = RepositoryId::from(uuid::Uuid::now_v7());
-        let (remote, service) = scope_remote(id, Serves::Scopes(Vec::new()), None).await;
+        let (remote, service) = scope_remote(id, ScopeAnswer::Scopes(Vec::new()), None).await;
         let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
             .await
             .expect("in-memory stores should be creatable");
@@ -242,7 +102,7 @@ async fn a_dry_run_of_a_scope_write_sends_no_request() {
             .await
             .expect("a dry run of an archive");
 
-        assert_eq!(service.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(service.writes(), 0);
     })
     .await;
 }
@@ -262,17 +122,20 @@ async fn a_branch_create_naming_a_scope_it_cannot_create_in_creates_nothing() {
             ..scope_named(ScopeId::from([3u8; 16]), "")
         };
         let archived_id = archived.id.to_string();
-        let cases: [(&str, &str, Serves, Refusal); 3] = [
-            ("no scopes", "release", Serves::NoScopes, |err| {
+        let cases: [(&str, &str, ScopeAnswer, Refusal); 3] = [
+            ("no scopes", "release", ScopeAnswer::Unimplemented, |err| {
                 err.is_not_supported()
             }),
-            ("unknown", "release", Serves::Scopes(Vec::new()), |err| {
-                err.is_not_found()
-            }),
+            (
+                "unknown",
+                "release",
+                ScopeAnswer::Scopes(Vec::new()),
+                |err| err.is_not_found(),
+            ),
             (
                 "archived",
                 &archived_id,
-                Serves::Scopes(vec![archived]),
+                ScopeAnswer::Scopes(vec![archived]),
                 |err| err.is_invalid_arguments(),
             ),
         ];
@@ -314,7 +177,7 @@ async fn a_branch_create_naming_a_scope_it_cannot_create_in_creates_nothing() {
 async fn invalid_scope_writes_are_refused_before_any_request() {
     with_globals(LoreGlobalArgs::default(), async {
         let id = RepositoryId::from(uuid::Uuid::now_v7());
-        let (remote, service) = scope_remote(id, Serves::Scopes(Vec::new()), None).await;
+        let (remote, service) = scope_remote(id, ScopeAnswer::Scopes(Vec::new()), None).await;
         let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
             .await
             .expect("in-memory stores should be creatable");
@@ -353,7 +216,7 @@ async fn invalid_scope_writes_are_refused_before_any_request() {
                 .is_err_and(|err| err.is_invalid_arguments())),
             "{refusals:?}"
         );
-        assert_eq!(service.writes.load(Ordering::Relaxed), 0);
+        assert_eq!(service.writes(), 0);
     })
     .await;
 }
@@ -367,7 +230,7 @@ async fn a_restore_records_the_scope_it_names_and_keeps_the_branchs_otherwise() 
         let (repository, tempdir) = committed_repository("", &[]).await;
         let release = ScopeId::from([4u8; 16]);
         let default = scope::default_scope_id(repository.id);
-        let scopes = Serves::Scopes(vec![
+        let scopes = ScopeAnswer::Scopes(vec![
             scope_named(release, "release"),
             scope_named(default, "default"),
         ]);
@@ -433,7 +296,7 @@ async fn a_create_records_the_scope_it_names_and_none_otherwise() {
     with_globals(LoreGlobalArgs::default(), async {
         let (repository, tempdir) = committed_repository("", &[]).await;
         let release = ScopeId::from([4u8; 16]);
-        let scopes = Serves::Scopes(vec![
+        let scopes = ScopeAnswer::Scopes(vec![
             scope_named(release, "release"),
             scope_named(scope::default_scope_id(repository.id), "default"),
         ]);
