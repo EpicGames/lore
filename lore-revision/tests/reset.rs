@@ -3544,4 +3544,45 @@ mod tests {
             .await
             .expect("Test task failed");
     }
+
+    /// A reset of a tracked directory the working tree spells in another case, where the working
+    /// tree also holds the revision's spelling as a directory of its own with an untracked file
+    /// and a file at a tracked path with other content: the rename to the revision's spelling
+    /// merges the two, and the reset leaves every file of the revision under its spelling with the
+    /// committed content and the untracked file beside them. Only a case-sensitive file system
+    /// holds the two spellings side by side.
+    #[tokio::test]
+    #[ignore = "the merge into the revision's spelling fails partway, and the reset restores the files under the other spelling too, leaving both"]
+    async fn a_reset_merging_a_spelling_into_one_held_beside_it_restores_the_revision() {
+        with_fixture(async |fixture| {
+            if case_insensitive(&fixture.path) {
+                return;
+            }
+            let path = |relative: &str| fixture.path.join(relative);
+            std::fs::create_dir_all(path("Dir")).expect("Failed to create the directory");
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                test_file_write(&path(&format!("Dir/{name}")), name.as_bytes());
+            }
+            test_commit_tree(&fixture, "Initial").await;
+            std::fs::rename(path("Dir"), path("dir")).expect("Failed to respell the directory");
+            std::fs::create_dir_all(path("Dir")).expect("Failed to create the directory");
+            test_file_write(&path("Dir/b.txt"), b"local b");
+            test_file_write(&path("Dir/untracked.txt"), b"untracked");
+
+            let reset = reset_paths(&fixture, &[""], ResetOptions::default()).await;
+
+            let mut expected = BTreeMap::from([("Dir".to_string(), None)]);
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                expected.insert(format!("Dir/{name}"), Some(name.as_bytes().to_vec()));
+            }
+            expected.insert("Dir/untracked.txt".to_string(), Some(b"untracked".to_vec()));
+            assert_eq!(
+                working_tree(&fixture.path),
+                expected,
+                "the reset {}",
+                if reset.is_ok() { "succeeded" } else { "failed" }
+            );
+        })
+        .await;
+    }
 }

@@ -3580,4 +3580,2381 @@ mod tests {
         })
         .await;
     }
+
+    /// A layout of a working tree: each path with the content of the file there, a path ending
+    /// in `/` standing for an empty directory.
+    type Layout<'a> = &'a [(&'a str, &'a str)];
+
+    /// Writes `layout` below `root`, creating the directories each path lies in.
+    fn write_layout(root: &std::path::Path, layout: Layout<'_>) {
+        for (path, content) in layout {
+            if let Some(directory) = path.strip_suffix('/') {
+                std::fs::create_dir_all(root.join(directory)).expect("Create directory failed");
+                continue;
+            }
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("a parent")).expect("create parent");
+            test_file_write(&file, content.as_bytes());
+        }
+    }
+
+    /// Removes everything below `root` but the control directory. Deleting and creating afresh
+    /// is the only way to be sure of the case on disk on a file system that folds case.
+    fn clear_working_tree(root: &std::path::Path) {
+        for entry in std::fs::read_dir(root).expect("read root") {
+            let entry = entry.expect("entry");
+            if entry.file_name() == ".lore" {
+                continue;
+            }
+            if entry.file_type().expect("file type").is_dir() {
+                std::fs::remove_dir_all(entry.path()).expect("remove directory");
+            } else {
+                std::fs::remove_file(entry.path()).expect("remove file");
+            }
+        }
+    }
+
+    /// Every path below `root` but the control directory, with a file's content, a symbolic
+    /// link's target after `-> `, and `None` for a directory: [`working_tree`], which reads
+    /// through a link, for a working tree that may hold one.
+    fn held_below(root: &std::path::Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+        fn walk(
+            root: &std::path::Path,
+            directory: &std::path::Path,
+            into: &mut std::collections::BTreeMap<String, Option<Vec<u8>>>,
+        ) {
+            for entry in std::fs::read_dir(directory).expect("Failed to list directory") {
+                let entry = entry.expect("Failed to read directory entry");
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("Entry outside the root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if relative == ".lore" {
+                    continue;
+                }
+                let kind = entry.file_type().expect("file type");
+                if kind.is_symlink() {
+                    let target = std::fs::read_link(&path).expect("read link");
+                    let shown = format!("-> {}", target.to_string_lossy());
+                    into.insert(relative, Some(shown.into_bytes()));
+                } else if kind.is_dir() {
+                    into.insert(relative, None);
+                    walk(root, &path, into);
+                } else {
+                    let content = std::fs::read(&path).expect("Failed to read file");
+                    into.insert(relative, Some(content));
+                }
+            }
+        }
+        let mut into = std::collections::BTreeMap::new();
+        walk(root, root, &mut into);
+        into
+    }
+
+    /// Whether the file system the tests stage on holds two spellings of one name side by side.
+    fn spellings_coexist() -> bool {
+        !case_insensitive(&generate_tempdir())
+    }
+
+    /// Every file of the tree `signature` holds, and every directory holding nothing as `dir/`,
+    /// each with its staged action: `A`, `M`, `D`, `R` for a move, or `-`. Sorted.
+    async fn staged_layout(
+        repository: &Arc<RepositoryContext>,
+        signature: Hash,
+    ) -> Vec<(String, &'static str)> {
+        /// Adds `first` and each sibling after it, a directory by what it holds; only a child
+        /// directory recurses, so the depth is the tree's, not the number of siblings.
+        async fn walk(
+            repository: &Arc<RepositoryContext>,
+            state: &state::State,
+            first: node::NodeID,
+            prefix: &str,
+            into: &mut Vec<(String, &'static str)>,
+        ) {
+            let mut next = Some(first);
+            while let Some(node) = next {
+                let block = state
+                    .block(repository.clone(), node::NodeBlock::index(node))
+                    .await
+                    .expect("read block");
+                block
+                    .deserialize_nametable_for_tests(repository.clone())
+                    .await
+                    .expect("read name table");
+                let index = node::Node::index(node);
+                let name = block.node_name_clone(index).expect("read node name");
+                let entry = block.node(index);
+                let action = if entry.is_staged_delete() {
+                    "D"
+                } else if entry.is_staged_add() {
+                    "A"
+                } else if entry.is_staged_move() {
+                    "R"
+                } else if entry.is_staged_modify() {
+                    "M"
+                } else {
+                    "-"
+                };
+                let path = format!("{prefix}{name}");
+                next = entry.sibling();
+                match (
+                    entry.is_directory(),
+                    entry.is_directory().then(|| entry.child()),
+                ) {
+                    (true, Some(Some(child))) => {
+                        Box::pin(walk(repository, state, child, &format!("{path}/"), into)).await;
+                    }
+                    (true, _) => into.push((format!("{path}/"), action)),
+                    (false, _) => into.push((path, action)),
+                }
+            }
+        }
+        let state = state::State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize the staged state");
+        let mut into = Vec::new();
+        let root = state
+            .block(repository.clone(), 0)
+            .await
+            .expect("Failed to read the root block");
+        if let Some(child) = root.node(0).child() {
+            walk(repository, &state, child, "", &mut into).await;
+        }
+        into.sort();
+        into
+    }
+
+    /// The layout of the tree the next commit of `repository` takes ([`staged_layout`]).
+    async fn next_layout(repository: &Arc<RepositoryContext>) -> Vec<(String, &'static str)> {
+        let signature = next_tree(repository).await.revision();
+        staged_layout(repository, signature).await
+    }
+
+    /// What one stage left: whether it succeeded, the tree it staged where it did, the tree the
+    /// instance's next commit takes afterwards, and the working tree before and after, each path
+    /// with a file's content.
+    #[derive(Debug)]
+    struct CaseStage {
+        staged: bool,
+        /// The failure the stage answered, none where it succeeded.
+        error: Option<stage::StageError>,
+        tree: Vec<(String, &'static str)>,
+        next: Vec<(String, &'static str)>,
+        before: std::collections::BTreeMap<String, Option<Vec<u8>>>,
+        after: std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    }
+
+    impl CaseStage {
+        /// The working tree after the stage, each file with its content as text, a directory
+        /// as `dir/`.
+        fn on_disk(&self) -> Vec<(String, String)> {
+            self.after
+                .iter()
+                .map(|(path, content)| match content {
+                    Some(content) => (path.clone(), String::from_utf8_lossy(content).into_owned()),
+                    None => (format!("{path}/"), String::new()),
+                })
+                .collect()
+        }
+    }
+
+    /// The paths of `layout` with their content, as [`CaseStage::on_disk`] lists them, directories
+    /// left out except where `layout` names one.
+    fn expected_on_disk(layout: Layout<'_>) -> Vec<(String, String)> {
+        let mut expected: Vec<(String, String)> = layout
+            .iter()
+            .map(|(path, content)| ((*path).to_string(), (*content).to_string()))
+            .collect();
+        expected.sort();
+        expected
+    }
+
+    /// [`CaseStage::on_disk`] with the directories left out, which the layouts name only where
+    /// one is empty.
+    fn files_on_disk(stage: &CaseStage) -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = stage
+            .on_disk()
+            .into_iter()
+            .filter(|(path, _)| {
+                !path.ends_with('/')
+                    || !stage
+                        .after
+                        .keys()
+                        .any(|held| held.starts_with(path.as_str()))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The tree `committed` builds: each path with `-`.
+    fn unchanged(committed: Layout<'_>) -> Vec<(String, &'static str)> {
+        let mut tree: Vec<(String, &'static str)> = committed
+            .iter()
+            .map(|(path, _)| ((*path).to_string(), "-"))
+            .collect();
+        tree.sort();
+        tree
+    }
+
+    /// `pairs` as a staged layout, sorted.
+    fn layout_of(pairs: &[(&str, &'static str)]) -> Vec<(String, &'static str)> {
+        let mut tree: Vec<(String, &'static str)> = pairs
+            .iter()
+            .map(|(path, action)| ((*path).to_string(), *action))
+            .collect();
+        tree.sort();
+        tree
+    }
+
+    /// Commits `committed` in a repository of its own, replaces the working tree with `on_disk`,
+    /// and stages `given`, paths below the root (`""` the root itself), under `case_change`,
+    /// scanning where `scan` asks, in an execution with `globals`. Runs in the caller's
+    /// execution, which [`in_execution`] gives a test.
+    async fn stage_layout(
+        committed: Layout<'_>,
+        on_disk: Layout<'_>,
+        given: &[&str],
+        case_change: stage::StageCaseChange,
+        scan: bool,
+        globals: LoreGlobalArgs,
+    ) -> CaseStage {
+        stage_layout_with(
+            committed,
+            on_disk,
+            given,
+            case_change,
+            scan,
+            globals,
+            |_| {},
+        )
+        .await
+    }
+
+    /// [`stage_layout`], which has `prepare` change the working tree once `on_disk` is written,
+    /// before the stage reads it. The stage reads the ignore file and the view the working tree
+    /// then holds.
+    async fn stage_layout_with(
+        committed: Layout<'_>,
+        on_disk: Layout<'_>,
+        given: &[&str],
+        case_change: stage::StageCaseChange,
+        scan: bool,
+        globals: LoreGlobalArgs,
+        prepare: impl FnOnce(&std::path::Path),
+    ) -> CaseStage {
+        let (immutable_store, mutable_store, _) =
+            test_store_create().await.expect("Failed to create stores");
+        let fixture = test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        )
+        .await;
+        write_layout(&fixture.path, committed);
+        test_commit_tree(&fixture, "Initial").await;
+        clear_working_tree(&fixture.path);
+        write_layout(&fixture.path, on_disk);
+        prepare(&fixture.path);
+        let before = held_below(&fixture.path);
+        let repository = Arc::new(
+            fixture.repository.to_filter_context(
+                lore_revision::repository::load_filter(&fixture.path)
+                    .expect("Failed to load the filter"),
+            ),
+        );
+
+        let targets: Vec<LoreString> = given
+            .iter()
+            .map(|name| {
+                LoreString::from(&if name.is_empty() {
+                    fixture.path.clone()
+                } else {
+                    fixture.path.join(name)
+                })
+            })
+            .collect();
+        let staged = LORE_CONTEXT
+            .scope(
+                test_execution_with(globals),
+                file::stage::stage(
+                    repository.clone(),
+                    &fixture.write_token,
+                    LoreArray::from_vec(targets),
+                    StageOptions {
+                        case_change,
+                        scan,
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await;
+        let tree = match &staged {
+            Ok(signature) => staged_layout(&repository, *signature).await,
+            Err(_) => Vec::new(),
+        };
+        CaseStage {
+            staged: staged.is_ok(),
+            error: staged.err(),
+            tree,
+            next: next_layout(&repository).await,
+            before,
+            after: held_below(&fixture.path),
+        }
+    }
+
+    /// The global arguments of a plain stage.
+    fn plain() -> LoreGlobalArgs {
+        LoreGlobalArgs::default()
+    }
+
+    /// The global arguments of a dry run.
+    fn dry_run() -> LoreGlobalArgs {
+        LoreGlobalArgs {
+            dry_run: 1,
+            ..Default::default()
+        }
+    }
+
+    /// The global arguments of a forced stage.
+    fn forced() -> LoreGlobalArgs {
+        LoreGlobalArgs {
+            force: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Stages one layout as a dry run and for real, each in a repository of its own, and checks
+    /// that the dry run changed nothing on disk and nothing the instance holds staged, and that
+    /// it succeeded or failed as the stage did and staged the tree the stage staged. Answers the
+    /// stage's outcome.
+    async fn dry_run_matches_stage(
+        committed: Layout<'_>,
+        on_disk: Layout<'_>,
+        given: &[&str],
+        case_change: stage::StageCaseChange,
+        scan: bool,
+    ) -> CaseStage {
+        let dry = stage_layout(committed, on_disk, given, case_change, scan, dry_run()).await;
+        let real = stage_layout(committed, on_disk, given, case_change, scan, plain()).await;
+        assert_eq!(
+            dry.before, dry.after,
+            "the dry run changed the working tree"
+        );
+        assert_eq!(
+            dry.next,
+            unchanged(committed),
+            "the dry run stored a staged tree"
+        );
+        assert_eq!(
+            (dry.staged, &dry.tree),
+            (real.staged, &real.tree),
+            "the dry run staged other than the stage"
+        );
+        real
+    }
+
+    /// Under `Keep`, a walk listing a tracked file beside another spelling of its name holding
+    /// the same content drops the duplicate and stages nothing, as a stage given the other
+    /// spelling as its target does
+    /// ([`stage_keep_case_of_a_file_spelled_two_ways_replaces_no_file`]).
+    #[tokio::test]
+    #[ignore = "a walk listing two spellings of a file fails the stage even where both hold the same content"]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_walk_drops_a_file_spelled_two_ways_with_the_same_content() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Orange.txt", "held")];
+            let on_disk: Layout<'_> = &[("Orange.txt", "held"), ("orange.txt", "held")];
+            let stage = stage_layout(
+                committed,
+                on_disk,
+                &[""],
+                stage::StageCaseChange::Keep,
+                true,
+                plain(),
+            )
+            .await;
+            assert!(stage.staged, "{stage:?}");
+            assert_eq!(files_on_disk(&stage), expected_on_disk(committed));
+            assert_eq!(stage.tree, unchanged(committed));
+        })
+        .await;
+    }
+
+    /// Under `Keep`, a walk listing a tracked file beside another spelling of its name holding
+    /// other content fails, and both files keep their content.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_walk_fails_on_a_file_spelled_two_ways_with_other_content() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Orange.txt", "held")];
+            let on_disk: Layout<'_> = &[("Orange.txt", "held"), ("orange.txt", "other")];
+            for dry in [false, true] {
+                let stage = stage_layout(
+                    committed,
+                    on_disk,
+                    &[""],
+                    stage::StageCaseChange::Keep,
+                    true,
+                    if dry { dry_run() } else { plain() },
+                )
+                .await;
+                assert!(!stage.staged, "dry run {dry}: {stage:?}");
+                assert_eq!(stage.before, stage.after, "dry run {dry}");
+                assert_eq!(stage.next, unchanged(committed), "dry run {dry}");
+            }
+        })
+        .await;
+    }
+
+    /// What a symbolic link under the other spelling of a directory meets under the tree's
+    /// spelling, at the same name.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum LinkMeets {
+        /// The regular file the link points at.
+        TheFileItNames,
+        /// A regular file the link does not point at.
+        AnUnrelatedFile,
+        /// A link whose target is the same text.
+        ALinkAlike,
+        /// A link whose target is other text.
+        ALinkOtherwise,
+        /// A link whose target is other text, both naming nothing.
+        ADanglingLinkOtherwise,
+    }
+
+    /// Stages under `Keep` a tree holding `Dir_Net/A.txt` and `Other.txt` over a working tree that
+    /// also holds `Dir_net/C.txt` and a link under `Dir_net` meeting what `meets` describes under
+    /// `Dir_Net`, given the two files as targets, or where `walk` says so, the root. The merge of
+    /// the two spellings does not follow links: a link and a regular file are two entries, and two
+    /// links are alike only where their targets are the same text. Alike, the duplicate link is
+    /// dropped and the stage succeeds with `C.txt` merged and staged below the tree's spelling;
+    /// otherwise the stage fails, and both entries stand as they did.
+    #[cfg(unix)]
+    async fn assert_keep_merge_of_a_link(meets: LinkMeets, walk: bool) {
+        let committed: Layout<'_> = &[("Dir_Net/A.txt", "held"), ("Other.txt", "other")];
+        let on_disk: Layout<'_> = &[
+            ("Dir_Net/A.txt", "held"),
+            ("Other.txt", "other"),
+            ("Dir_net/C.txt", "c"),
+        ];
+        let (name, held_target, link_target) = match meets {
+            LinkMeets::TheFileItNames => ("A.txt", None, "../Dir_Net/A.txt"),
+            LinkMeets::AnUnrelatedFile => ("A.txt", None, "../Other.txt"),
+            LinkMeets::ALinkAlike => ("L", Some("../Other.txt"), "../Other.txt"),
+            LinkMeets::ALinkOtherwise => ("L", Some("../Other.txt"), "../Dir_Net/A.txt"),
+            LinkMeets::ADanglingLinkOtherwise => ("L", Some("../Missing.txt"), "../Absent.txt"),
+        };
+        let given: &[&str] = if walk {
+            &[""]
+        } else {
+            &["Dir_Net/A.txt", "Dir_net/C.txt"]
+        };
+        let stage = stage_layout_with(
+            committed,
+            on_disk,
+            given,
+            stage::StageCaseChange::Keep,
+            true,
+            plain(),
+            |root| {
+                if let Some(target) = held_target {
+                    std::os::unix::fs::symlink(target, root.join("Dir_Net").join(name))
+                        .expect("create the link under the tree's spelling");
+                }
+                std::os::unix::fs::symlink(link_target, root.join("Dir_net").join(name))
+                    .expect("create the link under the other spelling");
+            },
+        )
+        .await;
+        let label = format!("{meets:?}, walk {walk}");
+        if matches!(meets, LinkMeets::ALinkAlike) {
+            assert!(stage.staged, "{label}: {stage:?}");
+            let link = format!("-> {link_target}").into_bytes();
+            let expected: std::collections::BTreeMap<String, Option<Vec<u8>>> = [
+                ("Dir_Net", None),
+                ("Dir_Net/A.txt", Some(b"held".to_vec())),
+                ("Dir_Net/C.txt", Some(b"c".to_vec())),
+                ("Dir_Net/L", Some(link)),
+                ("Other.txt", Some(b"other".to_vec())),
+            ]
+            .into_iter()
+            .map(|(path, content)| (path.to_string(), content))
+            .collect();
+            assert_eq!(stage.after, expected, "{label}");
+            assert_eq!(
+                stage.tree,
+                layout_of(&[
+                    ("Dir_Net/A.txt", "-"),
+                    ("Dir_Net/C.txt", "A"),
+                    ("Other.txt", "-")
+                ]),
+                "{label}"
+            );
+            return;
+        }
+        assert!(!stage.staged, "{label}: the stage must fail: {stage:?}");
+        for path in [format!("Dir_Net/{name}"), format!("Dir_net/{name}")] {
+            assert_eq!(
+                stage.after.get(&path),
+                stage.before.get(&path),
+                "{label}: {path} must stand as it did: {stage:?}"
+            );
+        }
+        assert_eq!(stage.next, unchanged(committed), "{label}");
+    }
+
+    /// Under `Keep`, a stage given targets fails where the other spelling holds a link to the
+    /// tree's file under that file's name, and replaces nothing ([`assert_keep_merge_of_a_link`]).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "the merge follows the link, takes it for the file, renames it over the file and loses the file before the stage fails"]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_of_targets_fails_on_a_link_against_the_file_it_names() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_keep_merge_of_a_link(
+            LinkMeets::TheFileItNames,
+            false,
+        ))
+        .await;
+    }
+
+    /// Under `Keep`, a walk fails where the other spelling holds a link to the tree's file under
+    /// that file's name, and replaces nothing ([`assert_keep_merge_of_a_link`]).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "the merge follows the link, takes it for the file and renames it over the file; the stage succeeds with the file staged as deleted"]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_walk_fails_on_a_link_against_the_file_it_names() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_keep_merge_of_a_link(LinkMeets::TheFileItNames, true)).await;
+    }
+
+    /// Under `Keep`, a stage given targets fails where the other spelling holds a link under the
+    /// name of a file it does not point at, and replaces nothing ([`assert_keep_merge_of_a_link`]).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_of_targets_fails_on_a_link_against_an_unrelated_file() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_keep_merge_of_a_link(
+            LinkMeets::AnUnrelatedFile,
+            false,
+        ))
+        .await;
+    }
+
+    /// Under `Keep`, a walk fails where the other spelling holds a link under the name of a file
+    /// it does not point at, and replaces nothing ([`assert_keep_merge_of_a_link`]).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_walk_fails_on_a_link_against_an_unrelated_file() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_keep_merge_of_a_link(
+            LinkMeets::AnUnrelatedFile,
+            true,
+        ))
+        .await;
+    }
+
+    /// Under `Keep`, a stage given targets drops a link under the other spelling where the tree's
+    /// spelling holds a link of the same target text, and merges the rest
+    /// ([`assert_keep_merge_of_a_link`]).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_of_targets_drops_a_link_alike() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_keep_merge_of_a_link(LinkMeets::ALinkAlike, false)).await;
+    }
+
+    /// Under `Keep`, a walk drops a link under the other spelling where the tree's spelling holds
+    /// a link of the same target text, and merges the rest ([`assert_keep_merge_of_a_link`]).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_walk_drops_a_link_alike() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_keep_merge_of_a_link(LinkMeets::ALinkAlike, true)).await;
+    }
+
+    /// Under `Keep`, a stage given targets fails where the two spellings hold links of one name
+    /// with other target text, and replaces neither ([`assert_keep_merge_of_a_link`]).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_of_targets_fails_on_two_links_with_other_targets() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_keep_merge_of_a_link(
+            LinkMeets::ALinkOtherwise,
+            false,
+        ))
+        .await;
+    }
+
+    /// Under `Keep`, a stage given targets fails where the two spellings hold links of one name
+    /// with other target text, each naming nothing, and replaces neither
+    /// ([`assert_keep_merge_of_a_link`]).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "the merge follows the links, takes two that name nothing for one entry and renames one over the other"]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_of_targets_fails_on_two_dangling_links_with_other_targets() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_keep_merge_of_a_link(
+            LinkMeets::ADanglingLinkOtherwise,
+            false,
+        ))
+        .await;
+    }
+
+    /// Under `Keep`, a walk fails where the two spellings hold links of one name with other
+    /// target text, each naming nothing, and replaces neither ([`assert_keep_merge_of_a_link`]).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "the merge follows the links, takes two that name nothing for one entry and renames one over the other"]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_walk_fails_on_two_dangling_links_with_other_targets() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_keep_merge_of_a_link(
+            LinkMeets::ADanglingLinkOtherwise,
+            true,
+        ))
+        .await;
+    }
+
+    /// Under `Keep`, a walk fails where the two spellings hold links of one name with other
+    /// target text, and replaces neither ([`assert_keep_merge_of_a_link`]).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_walk_fails_on_two_links_with_other_targets() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_keep_merge_of_a_link(LinkMeets::ALinkOtherwise, true)).await;
+    }
+
+    /// A target spelled in a third case, where the working tree holds the tracked file under the
+    /// tree's spelling and under another, is neither a missing file nor a deletion: under every
+    /// case option the stage stages no deletion of the file, and under `Error` it fails.
+    #[tokio::test]
+    #[ignore = "a spelling matching two on disk is taken for a missing path, and the tracked file is staged as deleted"]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_a_third_spelling_of_a_file_held_under_two_stages_no_deletion() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Assets/Rock.mesh", "held")];
+            let on_disk: Layout<'_> =
+                &[("Assets/Rock.mesh", "held"), ("Assets/ROCK.MESH", "other")];
+            let mut wrong = Vec::new();
+            for case_change in [
+                stage::StageCaseChange::Error,
+                stage::StageCaseChange::Keep,
+                stage::StageCaseChange::Rename,
+            ] {
+                for scan in [false, true] {
+                    let stage = stage_layout(
+                        committed,
+                        on_disk,
+                        &["Assets/rock.mesh"],
+                        case_change,
+                        scan,
+                        plain(),
+                    )
+                    .await;
+                    let error_passed =
+                        matches!(case_change, stage::StageCaseChange::Error) && stage.staged;
+                    if error_passed || stage.tree.iter().any(|(_, action)| *action == "D") {
+                        wrong.push(format!(
+                            "{case_change:?}, scan {scan}: staged {} {:?}",
+                            stage.staged, stage.tree
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A directory target spelled in a third case, where the working tree holds the tracked
+    /// directory under the tree's spelling and under another, stages no deletion of the
+    /// directory under any case option.
+    #[tokio::test]
+    #[ignore = "a spelling matching two on disk is taken for a missing path, and the tracked directory is staged as deleted"]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_a_third_spelling_of_a_directory_held_under_two_stages_no_deletion() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let on_disk: Layout<'_> = &[("Dir_Net/A.txt", "a"), ("Dir_net/C.txt", "c")];
+            let mut wrong = Vec::new();
+            for case_change in [
+                stage::StageCaseChange::Error,
+                stage::StageCaseChange::Keep,
+                stage::StageCaseChange::Rename,
+            ] {
+                let stage =
+                    stage_layout(committed, on_disk, &["DIR_NET"], case_change, true, plain())
+                        .await;
+                let error_passed =
+                    matches!(case_change, stage::StageCaseChange::Error) && stage.staged;
+                if error_passed || stage.tree.iter().any(|(_, action)| *action == "D") {
+                    wrong.push(format!(
+                        "{case_change:?}: staged {} {:?}",
+                        stage.staged, stage.tree
+                    ));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// Under `Error`, targets spelling a directory in two cases, where the working tree holds
+    /// both, fail the stage, forced or not, and change nothing on disk or staged.
+    #[tokio::test]
+    #[ignore = "forced, the file under the other spelling is skipped as a missing path and the stage succeeds"]
+    #[allow(clippy::large_futures)]
+    async fn stage_error_case_of_targets_spelling_a_directory_two_ways_fails() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let on_disk: Layout<'_> = &[("Dir_Net/A.txt", "a changed"), ("Dir_net/C.txt", "c")];
+            for globals in [plain(), forced(), dry_run()] {
+                let stage = stage_layout(
+                    committed,
+                    on_disk,
+                    &["Dir_Net/A.txt", "Dir_net/C.txt"],
+                    stage::StageCaseChange::Error,
+                    true,
+                    globals.clone(),
+                )
+                .await;
+                let label = format!("force {}, dry run {}", globals.force, globals.dry_run);
+                assert!(!stage.staged, "{label}: {stage:?}");
+                assert_eq!(stage.before, stage.after, "{label}");
+                assert_eq!(stage.next, unchanged(committed), "{label}");
+            }
+        })
+        .await;
+    }
+
+    /// Under `Rename`, targets spelling a directory in two cases, where the working tree holds
+    /// both, lose no file: where the stage succeeds, every file given is staged under one
+    /// spelling of the directory.
+    #[tokio::test]
+    #[ignore = "forced, the file under the other spelling is skipped as a missing path and the stage succeeds without it"]
+    #[allow(clippy::large_futures)]
+    async fn stage_rename_case_of_targets_spelling_a_directory_two_ways_loses_no_file() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let on_disk: Layout<'_> = &[("Dir_Net/A.txt", "a changed"), ("Dir_net/C.txt", "c")];
+            for globals in [plain(), forced()] {
+                let stage = stage_layout(
+                    committed,
+                    on_disk,
+                    &["Dir_Net/A.txt", "Dir_net/C.txt"],
+                    stage::StageCaseChange::Rename,
+                    true,
+                    globals.clone(),
+                )
+                .await;
+                if !stage.staged {
+                    continue;
+                }
+                for name in ["a.txt", "c.txt"] {
+                    assert!(
+                        stage
+                            .tree
+                            .iter()
+                            .any(|(path, _)| path.to_lowercase() == format!("dir_net/{name}")),
+                        "{name}, force {}: {stage:?}",
+                        globals.force
+                    );
+                }
+            }
+        })
+        .await;
+    }
+
+    /// A name that is not text on this platform.
+    #[cfg(unix)]
+    fn untextual_name() -> std::ffi::OsString {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(b"bin\xff".to_vec())
+    }
+
+    /// Whether the file system the tests stage on takes [`untextual_name`] as a name. One that
+    /// stores names as UTF-8 only, as APFS does, refuses it.
+    #[cfg(unix)]
+    fn untextual_names_stored() -> bool {
+        #[allow(clippy::disallowed_methods)]
+        std::fs::write(generate_tempdir().path().join(untextual_name()), b"").is_ok()
+    }
+
+    /// Under `Keep`, three spellings of one directory, the tree's and two others, are merged into
+    /// the tree's, whether the walk lists them or targets give each, and every file is staged
+    /// below the tree's spelling; a dry run stages the same and moves nothing.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_merges_three_spellings_of_a_directory() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir/A.txt", "a")];
+            let on_disk: Layout<'_> = &[("Dir/A.txt", "a"), ("dir/B.txt", "b"), ("DIR/C.txt", "c")];
+            for given in [&[""][..], &["Dir/A.txt", "dir/B.txt", "DIR/C.txt"]] {
+                let stage = dry_run_matches_stage(
+                    committed,
+                    on_disk,
+                    given,
+                    stage::StageCaseChange::Keep,
+                    true,
+                )
+                .await;
+                assert!(stage.staged, "{given:?}: {stage:?}");
+                assert_eq!(
+                    files_on_disk(&stage),
+                    expected_on_disk(&[("Dir/A.txt", "a"), ("Dir/B.txt", "b"), ("Dir/C.txt", "c")]),
+                    "{given:?}"
+                );
+                assert_eq!(
+                    stage.tree,
+                    layout_of(&[("Dir/A.txt", "-"), ("Dir/B.txt", "A"), ("Dir/C.txt", "A")]),
+                    "{given:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// Under `Keep`, two spellings that differ at several levels of one path, the tree's
+    /// `A/b/C` and the working tree's `a/B/c`, are renamed level by level to the tree's, for a
+    /// file in the final directory given as a target, from the root, and with the tree's
+    /// spelling also on disk holding the tracked file; a dry run stages the same.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_respells_several_levels_of_one_path() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("A/b/C/f.txt", "f")];
+            let respelled: Layout<'_> = &[("a/B/c/f.txt", "f changed"), ("a/B/c/g.txt", "g")];
+            let beside: Layout<'_> = &[("A/b/C/f.txt", "f"), ("a/B/c/g.txt", "g")];
+            for (on_disk, given) in [
+                (respelled, &["a/B/c/f.txt", "a/B/c/g.txt"][..]),
+                (respelled, &[""]),
+                (beside, &["A/b/C/f.txt", "a/B/c/g.txt"]),
+                (beside, &[""]),
+            ] {
+                let stage = dry_run_matches_stage(
+                    committed,
+                    on_disk,
+                    given,
+                    stage::StageCaseChange::Keep,
+                    true,
+                )
+                .await;
+                assert!(stage.staged, "{given:?}: {stage:?}");
+                let changed = on_disk.len() == 2 && on_disk[0].1 == "f changed";
+                assert_eq!(
+                    files_on_disk(&stage),
+                    expected_on_disk(&[
+                        ("A/b/C/f.txt", if changed { "f changed" } else { "f" }),
+                        ("A/b/C/g.txt", "g")
+                    ]),
+                    "{given:?}"
+                );
+                assert_eq!(
+                    stage.tree,
+                    layout_of(&[
+                        ("A/b/C/f.txt", if changed { "M" } else { "-" }),
+                        ("A/b/C/g.txt", "A")
+                    ]),
+                    "{given:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// Under `Keep`, names whose lowercase and uppercase forms differ in byte length or map one
+    /// to many, spelled in the working tree in another case than the tree's, are renamed to the
+    /// tree's spelling, for a directory and for a file, and every file is staged under it.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_respells_names_beyond_ascii() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            // The tree's spelling, and the working tree's.
+            for (tree_name, disk_name) in [
+                ("İstanbul", "i\u{307}stanbul"),
+                ("ẞtraße", "ßtraße"),
+                ("ǅemal", "ǆemal"),
+                ("Kelvin\u{212a}", "Kelvink"),
+            ] {
+                let tree_file = format!("{tree_name}/{tree_name}.txt");
+                let committed: Layout<'_> = &[(tree_file.as_str(), "a")];
+                let disk_file = format!("{disk_name}/{disk_name}.txt");
+                let disk_new = format!("{disk_name}/new.txt");
+                let on_disk: Layout<'_> =
+                    &[(disk_file.as_str(), "a changed"), (disk_new.as_str(), "n")];
+                let tree_new = format!("{tree_name}/new.txt");
+                for given in [&[""][..], &[disk_file.as_str(), disk_new.as_str()]] {
+                    let stage = dry_run_matches_stage(
+                        committed,
+                        on_disk,
+                        given,
+                        stage::StageCaseChange::Keep,
+                        true,
+                    )
+                    .await;
+                    assert!(stage.staged, "{tree_name}, {given:?}: {stage:?}");
+                    assert_eq!(
+                        files_on_disk(&stage),
+                        expected_on_disk(&[
+                            (tree_file.as_str(), "a changed"),
+                            (tree_new.as_str(), "n")
+                        ]),
+                        "{tree_name}, {given:?}"
+                    );
+                    assert_eq!(
+                        stage.tree,
+                        layout_of(&[(tree_file.as_str(), "M"), (tree_new.as_str(), "A")]),
+                        "{tree_name}, {given:?}"
+                    );
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Under `Keep`, two new spellings of a directory the tree holds nothing of, listed by a walk,
+    /// are merged into the alphabetically last of them, `dir` over `Dir`, with every file staged
+    /// below it, on every run; a dry run stages the same and moves nothing.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_of_two_new_spellings_merges_them_into_the_last() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Other.txt", "o")];
+            let on_disk: Layout<'_> = &[("Other.txt", "o"), ("Dir/a.txt", "a"), ("dir/b.txt", "b")];
+            for run in 0..2 {
+                let stage = dry_run_matches_stage(
+                    committed,
+                    on_disk,
+                    &[""],
+                    stage::StageCaseChange::Keep,
+                    true,
+                )
+                .await;
+                assert!(stage.staged, "run {run}: {stage:?}");
+                assert_eq!(
+                    stage.tree,
+                    layout_of(&[("Other.txt", "-"), ("dir/a.txt", "A"), ("dir/b.txt", "A")]),
+                    "run {run}"
+                );
+                assert_eq!(
+                    files_on_disk(&stage),
+                    expected_on_disk(&[("Other.txt", "o"), ("dir/a.txt", "a"), ("dir/b.txt", "b")]),
+                    "run {run}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A file under another spelling of the name of a tracked directory, and a directory under
+    /// another spelling of a tracked file, beside the tracked one: under every case option the
+    /// stage fails, whether a walk lists the two or the other spelling is given, as a dry run, a
+    /// stage and a forced stage, and changes nothing on disk or staged. Neither can be merged into
+    /// the other, and the tree cannot hold both.
+    #[tokio::test]
+    #[ignore = "a file and a directory differing only in case are staged side by side, under every case option"]
+    #[allow(clippy::large_futures)]
+    async fn stage_fails_on_a_file_and_a_directory_spelled_apart() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let directory_tracked: (Layout<'_>, Layout<'_>, &str) = (
+                &[("Data/x.txt", "x")],
+                &[("Data/x.txt", "x"), ("data", "file")],
+                "data",
+            );
+            let file_tracked: (Layout<'_>, Layout<'_>, &str) = (
+                &[("Data", "file")],
+                &[("Data", "file"), ("data/x.txt", "x")],
+                "data/x.txt",
+            );
+            let mut wrong = Vec::new();
+            for (committed, on_disk, other) in [directory_tracked, file_tracked] {
+                for case_change in [
+                    stage::StageCaseChange::Error,
+                    stage::StageCaseChange::Keep,
+                    stage::StageCaseChange::Rename,
+                ] {
+                    for given in [&[""][..], &[other]] {
+                        for globals in [plain(), dry_run(), forced()] {
+                            let stage = stage_layout(
+                                committed,
+                                on_disk,
+                                given,
+                                case_change,
+                                true,
+                                globals.clone(),
+                            )
+                            .await;
+                            if stage.staged
+                                || stage.before != stage.after
+                                || stage.next != unchanged(committed)
+                            {
+                                wrong.push(format!(
+                                    "{committed:?}, {case_change:?}, {given:?}, force {}, dry run {}: staged {} {:?}",
+                                    globals.force, globals.dry_run, stage.staged, stage.tree
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// Under `Keep`, an empty directory under another spelling of a tracked one is merged away,
+    /// whether the walk lists it or it is given beside a file of the tracked one.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_merges_an_empty_other_spelling_away() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let on_disk: Layout<'_> = &[("Dir_Net/A.txt", "a"), ("Dir_net/", "")];
+            for given in [&[""][..], &["Dir_Net/A.txt", "Dir_net"]] {
+                let stage = dry_run_matches_stage(
+                    committed,
+                    on_disk,
+                    given,
+                    stage::StageCaseChange::Keep,
+                    true,
+                )
+                .await;
+                assert!(stage.staged, "{given:?}: {stage:?}");
+                assert_eq!(
+                    stage.on_disk(),
+                    [
+                        ("Dir_Net/".to_string(), String::new()),
+                        ("Dir_Net/A.txt".to_string(), "a".to_string())
+                    ],
+                    "{given:?}"
+                );
+                assert_eq!(stage.tree, unchanged(committed), "{given:?}");
+            }
+        })
+        .await;
+    }
+
+    /// Under `Keep`, tracked files deleted from the tree's spelling of a directory while files
+    /// stand under another spelling are staged as deleted, and the new files as added below the
+    /// tree's spelling: with the tree's spelling gone from disk or still there, from the root
+    /// and with each file given.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_stages_deletions_beside_another_spelling() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a"), ("Dir_Net/B.txt", "b")];
+            let gone: Layout<'_> = &[("Dir_Net/B.txt", "b"), ("Dir_net/C.txt", "c")];
+            let respelled: Layout<'_> = &[("Dir_net/B.txt", "b"), ("Dir_net/C.txt", "c")];
+            for on_disk in [gone, respelled] {
+                for given in [&[""][..], &["Dir_Net/A.txt", "Dir_net/C.txt"]] {
+                    let stage = dry_run_matches_stage(
+                        committed,
+                        on_disk,
+                        given,
+                        stage::StageCaseChange::Keep,
+                        true,
+                    )
+                    .await;
+                    let label = format!("{on_disk:?}, {given:?}");
+                    assert!(stage.staged, "{label}: {stage:?}");
+                    assert_eq!(
+                        files_on_disk(&stage),
+                        expected_on_disk(&[("Dir_Net/B.txt", "b"), ("Dir_Net/C.txt", "c")]),
+                        "{label}"
+                    );
+                    assert_eq!(
+                        stage.tree,
+                        layout_of(&[
+                            ("Dir_Net/A.txt", "D"),
+                            ("Dir_Net/B.txt", "-"),
+                            ("Dir_Net/C.txt", "A")
+                        ]),
+                        "{label}"
+                    );
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Under `Keep`, a merge of two spellings that fails partway, on a file both hold with other
+    /// content, loses no content and stages nothing; once the conflicting file is removed, a
+    /// second stage completes the merge and stages every file below the tree's spelling.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_recovers_from_a_merge_that_failed_partway() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let (immutable_store, mutable_store, _) =
+                test_store_create().await.expect("Failed to create stores");
+            let fixture = test_repository_create(
+                immutable_store,
+                mutable_store,
+                RepositoryId::from(uuid::Uuid::now_v7()),
+            )
+            .await;
+            write_layout(&fixture.path, &[("Dir_Net/M.txt", "held")]);
+            test_commit_tree(&fixture, "Initial").await;
+            // Several children either side of the conflicting one, so some move before the
+            // failure whatever order the directory lists them in.
+            let mut on_disk = vec![("Dir_net/M.txt".to_string(), "other".to_string())];
+            for name in ["a", "b", "c", "x", "y", "z"] {
+                on_disk.push((format!("Dir_net/{name}.txt"), name.to_string()));
+            }
+            let layout: Vec<(&str, &str)> = on_disk
+                .iter()
+                .map(|(p, c)| (p.as_str(), c.as_str()))
+                .collect();
+            write_layout(&fixture.path, &layout);
+            let keep = StageOptions {
+                case_change: stage::StageCaseChange::Keep,
+                scan: true,
+                ..Default::default()
+            };
+            let root = || LoreArray::from_vec(vec![LoreString::from(&fixture.path)]);
+
+            let first = file::stage::stage(
+                fixture.repository.clone(),
+                &fixture.write_token,
+                root(),
+                keep,
+            )
+            .await;
+            assert!(first.is_err(), "the merge meets other content");
+            let held = held_below(&fixture.path);
+            let mut contents: Vec<&[u8]> = held.values().flatten().map(Vec::as_slice).collect();
+            contents.sort();
+            assert_eq!(
+                contents,
+                [&b"a"[..], b"b", b"c", b"held", b"other", b"x", b"y", b"z"],
+                "no content is lost: {held:?}"
+            );
+            assert_eq!(
+                next_layout(&fixture.repository).await,
+                layout_of(&[("Dir_Net/M.txt", "-")])
+            );
+
+            std::fs::remove_file(fixture.path.join("Dir_net/M.txt")).expect("remove conflict");
+            let second = file::stage::stage(
+                fixture.repository.clone(),
+                &fixture.write_token,
+                root(),
+                keep,
+            )
+            .await
+            .expect("the second stage completes the merge");
+            let mut expected = vec![("Dir_Net/M.txt", "-")];
+            let names: Vec<String> = ["a", "b", "c", "x", "y", "z"]
+                .iter()
+                .map(|name| format!("Dir_Net/{name}.txt"))
+                .collect();
+            expected.extend(names.iter().map(|name| (name.as_str(), "A")));
+            assert_eq!(
+                staged_layout(&fixture.repository, second).await,
+                layout_of(&expected)
+            );
+            assert_eq!(names_folding_to(&fixture.path, "dir_net"), ["Dir_Net"]);
+        })
+        .await;
+    }
+
+    /// Under `Keep`, more files given under another spelling of a tracked directory than a stage
+    /// walks at once are each staged below the tree's spelling, and the other spelling is merged
+    /// away.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_of_many_targets_under_another_spelling() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let count = lore_revision::MAX_CONCURRENT_TREE_TASKS + 10;
+            let names: Vec<String> = (0..count).map(|index| format!("f{index:04}.txt")).collect();
+            let mut on_disk: Vec<(String, &str)> = vec![("Dir_Net/A.txt".to_string(), "a")];
+            on_disk.extend(names.iter().map(|name| (format!("Dir_net/{name}"), "n")));
+            let on_disk: Vec<(&str, &str)> =
+                on_disk.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+            let mut given: Vec<String> = vec!["Dir_Net/A.txt".to_string()];
+            given.extend(names.iter().map(|name| format!("Dir_net/{name}")));
+            let given: Vec<&str> = given.iter().map(String::as_str).collect();
+            let stage = stage_layout(
+                &[("Dir_Net/A.txt", "a")],
+                &on_disk,
+                &given,
+                stage::StageCaseChange::Keep,
+                false,
+                plain(),
+            )
+            .await;
+            assert!(stage.staged);
+            let mut expected = vec![("Dir_Net/A.txt".to_string(), "-")];
+            expected.extend(names.iter().map(|name| (format!("Dir_Net/{name}"), "A")));
+            expected.sort();
+            assert_eq!(stage.tree, expected);
+            assert!(
+                !stage.after.contains_key("Dir_net"),
+                "the other spelling is merged away"
+            );
+        })
+        .await;
+    }
+
+    /// Under `Keep`, a directory given by another spelling than the tree's, where the working
+    /// tree holds both, alone or together with a file below the tree's spelling that it covers,
+    /// is merged into the tree's spelling and walked there.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_of_the_other_spelling_given_as_a_directory() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let on_disk: Layout<'_> = &[("Dir_Net/A.txt", "a changed"), ("Dir_net/C.txt", "c")];
+            for given in [&["Dir_net"][..], &["Dir_net", "Dir_Net/A.txt"]] {
+                let stage = dry_run_matches_stage(
+                    committed,
+                    on_disk,
+                    given,
+                    stage::StageCaseChange::Keep,
+                    true,
+                )
+                .await;
+                assert!(stage.staged, "{given:?}: {stage:?}");
+                assert_eq!(
+                    files_on_disk(&stage),
+                    expected_on_disk(&[("Dir_Net/A.txt", "a changed"), ("Dir_Net/C.txt", "c")]),
+                    "{given:?}"
+                );
+                assert_eq!(
+                    stage.tree,
+                    layout_of(&[("Dir_Net/A.txt", "M"), ("Dir_Net/C.txt", "A")]),
+                    "{given:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// Under `Keep`, the two spellings of a directory staged in two calls, the tree's first and
+    /// the other second, with an unstage or a commit between them or neither, end with every
+    /// file staged below the tree's spelling and the other spelling merged away.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_of_two_spellings_staged_in_two_calls() {
+        if !spellings_coexist() {
+            return;
+        }
+        for between in ["nothing", "unstage", "commit"] {
+            in_execution(async move {
+                let (immutable_store, mutable_store, _) =
+                    test_store_create().await.expect("Failed to create stores");
+                let fixture = test_repository_create(
+                    immutable_store,
+                    mutable_store,
+                    RepositoryId::from(uuid::Uuid::now_v7()),
+                )
+                .await;
+                write_layout(&fixture.path, &[("Dir_Net/A.txt", "a")]);
+                test_commit_tree(&fixture, "Initial").await;
+                write_layout(
+                    &fixture.path,
+                    &[("Dir_Net/A.txt", "a changed"), ("Dir_net/C.txt", "c")],
+                );
+                let keep = StageOptions {
+                    case_change: stage::StageCaseChange::Keep,
+                    ..Default::default()
+                };
+                let given = |name: &str| {
+                    LoreArray::from_vec(vec![LoreString::from(&fixture.path.join(name))])
+                };
+                file::stage::stage(
+                    fixture.repository.clone(),
+                    &fixture.write_token,
+                    given("Dir_Net/A.txt"),
+                    keep,
+                )
+                .await
+                .expect("stage the tree's spelling");
+                match between {
+                    "unstage" => {
+                        lore_revision::file::unstage::unstage(
+                            fixture.repository.clone(),
+                            &fixture.write_token,
+                            given("Dir_Net/A.txt"),
+                            lore_revision::file::unstage::UnstageOptions::default(),
+                        )
+                        .await
+                        .expect("unstage");
+                    }
+                    "commit" => {
+                        test_commit(&fixture, "Between").await;
+                    }
+                    _ => {}
+                }
+                let signature = file::stage::stage(
+                    fixture.repository.clone(),
+                    &fixture.write_token,
+                    given("Dir_net/C.txt"),
+                    keep,
+                )
+                .await
+                .expect("stage the other spelling");
+                assert_eq!(
+                    files_on_disk_of(&fixture.path),
+                    expected_on_disk(&[("Dir_Net/A.txt", "a changed"), ("Dir_Net/C.txt", "c")]),
+                    "{between}"
+                );
+                let a = if between == "nothing" { "M" } else { "-" };
+                assert_eq!(
+                    staged_layout(&fixture.repository, signature).await,
+                    layout_of(&[("Dir_Net/A.txt", a), ("Dir_Net/C.txt", "A")]),
+                    "{between}"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// The files below `root` with their content as text, as [`files_on_disk`] lists them.
+    fn files_on_disk_of(root: &std::path::Path) -> Vec<(String, String)> {
+        let mut files: Vec<(String, String)> = held_below(root)
+            .into_iter()
+            .filter_map(|(path, content)| {
+                content.map(|content| (path, String::from_utf8_lossy(&content).into_owned()))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Under `Error`, a directory held under the tree's spelling and another, listed by a walk,
+    /// fails the stage, forced or not and as a dry run, and changes nothing; so do two spellings
+    /// of a directory the tree holds nothing of.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_error_case_walk_fails_on_two_spellings_of_a_directory() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let tracked: (Layout<'_>, Layout<'_>) = (
+                &[("Dir_Net/A.txt", "a")],
+                &[("Dir_Net/A.txt", "a"), ("Dir_net/C.txt", "c")],
+            );
+            let untracked: (Layout<'_>, Layout<'_>) = (
+                &[("Other.txt", "o")],
+                &[("Other.txt", "o"), ("Dir/a.txt", "a"), ("dir/b.txt", "b")],
+            );
+            let mut wrong = Vec::new();
+            for (committed, on_disk) in [tracked, untracked] {
+                for globals in [plain(), forced(), dry_run()] {
+                    let stage = stage_layout(
+                        committed,
+                        on_disk,
+                        &[""],
+                        stage::StageCaseChange::Error,
+                        true,
+                        globals.clone(),
+                    )
+                    .await;
+                    if stage.staged
+                        || stage.before != stage.after
+                        || stage.next != unchanged(committed)
+                    {
+                        wrong.push(format!(
+                            "{committed:?}, force {}, dry run {}: {stage:?}",
+                            globals.force, globals.dry_run
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A tracked directory replaced by a file under another spelling of its name, and a tracked
+    /// file replaced by a directory so: `Error` fails and changes nothing, `Keep` stages the new
+    /// kind under the tree's spelling and renames it on disk, and `Rename` stages it under the
+    /// working tree's spelling. A dry run stages what the stage does and moves nothing.
+    #[tokio::test]
+    #[ignore = "a kind change replaces the node under the working tree's spelling with no case check, under Error and Keep"]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_a_kind_change_together_with_a_case_change() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let directory_tracked: (Layout<'_>, Layout<'_>, &str) =
+                (&[("Data/x.txt", "x")], &[("data", "file")], "data");
+            let file_tracked: (Layout<'_>, Layout<'_>, &str) =
+                (&[("Data", "file")], &[("data/x.txt", "x")], "data/x.txt");
+            let mut wrong = Vec::new();
+            for (committed, on_disk, other) in [directory_tracked, file_tracked] {
+                for given in [&[""][..], &[other]] {
+                    let error = stage_layout(
+                        committed,
+                        on_disk,
+                        given,
+                        stage::StageCaseChange::Error,
+                        true,
+                        plain(),
+                    )
+                    .await;
+                    if error.staged || error.before != error.after {
+                        wrong.push(format!("{committed:?}, Error, {given:?}: {:?}", error.tree));
+                    }
+                    let keep = dry_run_matches_stage(
+                        committed,
+                        on_disk,
+                        given,
+                        stage::StageCaseChange::Keep,
+                        true,
+                    )
+                    .await;
+                    let kept: Vec<String> = keep
+                        .after
+                        .keys()
+                        .filter(|path| path.starts_with("data"))
+                        .cloned()
+                        .collect();
+                    if !keep.staged
+                        || !kept.is_empty()
+                        || keep.tree.iter().any(|(path, _)| path.starts_with("data"))
+                    {
+                        wrong.push(format!(
+                            "{committed:?}, Keep, {given:?}: staged {} {:?}, on disk {:?}",
+                            keep.staged,
+                            keep.tree,
+                            keep.after.keys().collect::<Vec<_>>()
+                        ));
+                    }
+                    let rename = dry_run_matches_stage(
+                        committed,
+                        on_disk,
+                        given,
+                        stage::StageCaseChange::Rename,
+                        true,
+                    )
+                    .await;
+                    if !rename.staged
+                        || rename.before != rename.after
+                        || rename
+                            .tree
+                            .iter()
+                            .any(|(path, action)| path.starts_with("Data") && *action != "D")
+                        || !rename.tree.iter().any(|(path, _)| path.starts_with("data"))
+                    {
+                        wrong.push(format!(
+                            "{committed:?}, Rename, {given:?}: staged {} {:?}",
+                            rename.staged, rename.tree
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// Under `Rename`, a tracked directory the working tree spells in another case, holding more
+    /// tracked files than a stage walks at once and a nested directory, is renamed in the tree:
+    /// every file follows it, none is lost and none stays under the old spelling, and the
+    /// directory is staged as moved. A dry run stages the same.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_rename_case_of_a_directory_with_many_children() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let count = lore_revision::MAX_CONCURRENT_TREE_TASKS + 10;
+            let committed_paths: Vec<String> = (0..count)
+                .map(|index| format!("Dir/f{index:04}.txt"))
+                .chain(std::iter::once("Dir/Sub/deep.txt".to_string()))
+                .collect();
+            let committed: Vec<(&str, &str)> = committed_paths
+                .iter()
+                .map(|path| (path.as_str(), "c"))
+                .collect();
+            let disk_paths: Vec<String> = committed_paths
+                .iter()
+                .map(|path| format!("dir{}", &path[3..]))
+                .collect();
+            let on_disk: Vec<(&str, &str)> =
+                disk_paths.iter().map(|path| (path.as_str(), "c")).collect();
+            for given in [&[""][..], &["dir"]] {
+                let stage = dry_run_matches_stage(
+                    &committed,
+                    &on_disk,
+                    given,
+                    stage::StageCaseChange::Rename,
+                    true,
+                )
+                .await;
+                assert!(stage.staged, "{given:?}");
+                assert_eq!(
+                    stage.before, stage.after,
+                    "{given:?}: the file system keeps its spelling"
+                );
+                let mut expected: Vec<(String, &'static str)> =
+                    disk_paths.iter().map(|path| (path.clone(), "-")).collect();
+                expected.sort();
+                assert_eq!(stage.tree, expected, "{given:?}");
+            }
+        })
+        .await;
+    }
+
+    /// Stages from the root under `Rename` a tree holding `tree_spelling/A.txt` over a working tree
+    /// holding `Dir_Net/A.txt` and `Dir_net/C.txt`, and checks that the spelling other than the
+    /// tree's wins, as if the working tree held only it: the tree is renamed to it with both files
+    /// below it, and the working tree is merged into it. A dry run stages the same and moves
+    /// nothing.
+    async fn assert_rename_takes_the_other_of_two_spellings(tree_spelling: &str, other: &str) {
+        let tracked = format!("{tree_spelling}/A.txt");
+        let committed: Layout<'_> = &[(tracked.as_str(), "a")];
+        let on_disk: Layout<'_> = &[("Dir_Net/A.txt", "a"), ("Dir_net/C.txt", "c")];
+        let stage = dry_run_matches_stage(
+            committed,
+            on_disk,
+            &[""],
+            stage::StageCaseChange::Rename,
+            true,
+        )
+        .await;
+        assert!(stage.staged, "{stage:?}");
+        let (a, c) = (format!("{other}/A.txt"), format!("{other}/C.txt"));
+        assert_eq!(
+            stage.tree,
+            layout_of(&[(a.as_str(), "-"), (c.as_str(), "A")])
+        );
+        assert_eq!(
+            files_on_disk(&stage),
+            expected_on_disk(&[(a.as_str(), "a"), (c.as_str(), "c")])
+        );
+    }
+
+    /// Under `Rename`, a directory the working tree holds under the tree's spelling `Dir_Net` and
+    /// under `Dir_net`, listed by a walk: the tree is renamed to `Dir_net`.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_rename_case_of_two_spellings_takes_the_other_where_it_sorts_last() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_rename_takes_the_other_of_two_spellings(
+            "Dir_Net", "Dir_net",
+        ))
+        .await;
+    }
+
+    /// Under `Rename`, a directory the working tree holds under the tree's spelling `Dir_net` and
+    /// under `Dir_Net`, listed by a walk: the tree is renamed to `Dir_Net`, though the tree's
+    /// spelling sorts last.
+    #[tokio::test]
+    #[ignore = "the alphabetically last spelling wins, so the tree keeps its spelling and the other is merged into it"]
+    #[allow(clippy::large_futures)]
+    async fn stage_rename_case_of_two_spellings_takes_the_other_where_the_trees_sorts_last() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(assert_rename_takes_the_other_of_two_spellings(
+            "Dir_net", "Dir_Net",
+        ))
+        .await;
+    }
+
+    /// Under `Rename`, a directory the working tree spells in another case, with a tracked file
+    /// changed, one deleted and one added below it, stages the rename with each change below the
+    /// new spelling, and leaves the file system as it is; a dry run stages the same.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_rename_case_together_with_changes_below() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> =
+                &[("Dir/a.txt", "a"), ("Dir/b.txt", "b"), ("Dir/c.txt", "c")];
+            let on_disk: Layout<'_> = &[
+                ("dir/a.txt", "a changed"),
+                ("dir/c.txt", "c"),
+                ("dir/d.txt", "d"),
+            ];
+            for given in [
+                &[""][..],
+                &["dir"],
+                &["dir/a.txt", "dir/b.txt", "dir/d.txt"],
+            ] {
+                let stage = dry_run_matches_stage(
+                    committed,
+                    on_disk,
+                    given,
+                    stage::StageCaseChange::Rename,
+                    true,
+                )
+                .await;
+                assert!(stage.staged, "{given:?}: {stage:?}");
+                assert_eq!(stage.before, stage.after, "{given:?}");
+                assert_eq!(
+                    stage.tree,
+                    layout_of(&[
+                        ("dir/a.txt", "M"),
+                        ("dir/b.txt", "D"),
+                        ("dir/c.txt", "-"),
+                        ("dir/d.txt", "A")
+                    ]),
+                    "{given:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A repository of its own with `committed` committed and the working tree replaced with
+    /// `on_disk`.
+    async fn layout_repository(committed: Layout<'_>, on_disk: Layout<'_>) -> TestRepository {
+        let (immutable_store, mutable_store, _) =
+            test_store_create().await.expect("Failed to create stores");
+        let fixture = test_repository_create(
+            immutable_store,
+            mutable_store,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+        )
+        .await;
+        write_layout(&fixture.path, committed);
+        test_commit_tree(&fixture, "Initial").await;
+        clear_working_tree(&fixture.path);
+        write_layout(&fixture.path, on_disk);
+        fixture
+    }
+
+    /// A new file below another spelling of a tracked directory, marked dirty by the path it
+    /// stands at, is staged by a stage of the root that reads the dirty marks: under `Keep`
+    /// below the tree's spelling, the other spelling merged away; under `Error` the stage fails.
+    /// Neither drops the file silently.
+    #[tokio::test]
+    #[ignore = "the dirty path takes the tree's spelling, the file is not found below it, and its mark is dropped"]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_a_file_marked_dirty_below_another_spelling_of_its_directory() {
+        if !spellings_coexist() {
+            return;
+        }
+        let mut wrong = Vec::new();
+        for case_change in [stage::StageCaseChange::Keep, stage::StageCaseChange::Error] {
+            let outcome = runtime()
+                .spawn(LORE_CONTEXT.scope(setup_test_execution(), async move {
+                    let fixture = layout_repository(
+                        &[("Dir_Net/A.txt", "a")],
+                        &[("Dir_Net/A.txt", "a"), ("Dir_net/C.txt", "c")],
+                    )
+                    .await;
+                    file::dirty::dirty(
+                        fixture.repository.clone(),
+                        LoreArray::from_vec(vec![LoreString::from(
+                            &fixture.path.join("Dir_net/C.txt"),
+                        )]),
+                    )
+                    .await
+                    .expect("mark the file dirty");
+                    let staged = file::stage::stage(
+                        fixture.repository.clone(),
+                        &fixture.write_token,
+                        LoreArray::from_vec(vec![LoreString::from(&fixture.path)]),
+                        StageOptions {
+                            case_change,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    let tree = match &staged {
+                        Ok(signature) => staged_layout(&fixture.repository, *signature).await,
+                        Err(_) => Vec::new(),
+                    };
+                    (staged.is_ok(), tree, files_on_disk_of(&fixture.path))
+                }))
+                .await
+                .expect("Test task failed");
+            let right = match case_change {
+                stage::StageCaseChange::Keep => {
+                    outcome
+                        == (
+                            true,
+                            layout_of(&[("Dir_Net/A.txt", "-"), ("Dir_Net/C.txt", "A")]),
+                            expected_on_disk(&[("Dir_Net/A.txt", "a"), ("Dir_Net/C.txt", "c")]),
+                        )
+                }
+                _ => !outcome.0,
+            };
+            if !right {
+                wrong.push(format!("{case_change:?}: {outcome:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A new file given by the tree's spelling of its directory, which the working tree holds
+    /// beside another spelling the file stands below: under `Keep` the other spelling is merged
+    /// into the tree's and the file is staged as added; under `Error` the stage fails. Neither
+    /// takes the file for a path that is not there.
+    #[tokio::test]
+    #[ignore = "resolution stops at the tree's spelling, so the file is an invalid path, or skipped when forced"]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_a_file_given_by_the_trees_spelling_and_held_below_another() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let on_disk: Layout<'_> = &[("Dir_Net/A.txt", "a"), ("Dir_net/C.txt", "c")];
+            let mut wrong = Vec::new();
+            for globals in [plain(), forced()] {
+                let keep = stage_layout(
+                    committed,
+                    on_disk,
+                    &["Dir_Net/C.txt"],
+                    stage::StageCaseChange::Keep,
+                    true,
+                    globals.clone(),
+                )
+                .await;
+                if !keep.staged
+                    || keep.tree != layout_of(&[("Dir_Net/A.txt", "-"), ("Dir_Net/C.txt", "A")])
+                {
+                    wrong.push(format!("Keep, force {}: {keep:?}", globals.force));
+                }
+                let error = stage_layout(
+                    committed,
+                    on_disk,
+                    &["Dir_Net/C.txt"],
+                    stage::StageCaseChange::Error,
+                    true,
+                    globals.clone(),
+                )
+                .await;
+                if error.staged {
+                    wrong.push(format!("Error, force {}: {:?}", globals.force, error.tree));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A status scan of a tracked directory the working tree holds beside another spelling, the
+    /// tracked file changed and a new file below the other spelling, reports each change once:
+    /// the tracked file as modified and the new file as added, no deletion of a file that is
+    /// there or never was, and no move of the directory.
+    #[tokio::test]
+    #[ignore = "the scan reports the tracked file deleted and modified, and the directory moved"]
+    #[allow(clippy::large_futures)]
+    async fn status_scan_of_two_spellings_of_a_directory_reports_each_change_once() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let fixture = layout_repository(
+                &[("Dir_Net/A.txt", "a")],
+                &[("Dir_Net/A.txt", "a changed"), ("Dir_net/C.txt", "c")],
+            )
+            .await;
+            let (current, staged, _) =
+                state::State::deserialize_current_and_staged(fixture.repository.clone())
+                    .await
+                    .expect("Failed to deserialize the states");
+            let staged = staged.unwrap_or_else(|| current.clone());
+            let mut reported =
+                test_reported(&test_scan(fixture.repository.clone(), staged, current).await);
+            reported.sort();
+            let folded: Vec<(String, String)> = reported
+                .iter()
+                .map(|(action, path)| (action.clone(), path.to_lowercase()))
+                .collect();
+            assert_eq!(
+                folded,
+                [
+                    ("A".to_string(), "dir_net/c.txt".to_string()),
+                    ("M".to_string(), "dir_net/a.txt".to_string())
+                ],
+                "{reported:?}"
+            );
+        })
+        .await;
+    }
+
+    /// The three case options.
+    const CASE_OPTIONS: [stage::StageCaseChange; 3] = [
+        stage::StageCaseChange::Error,
+        stage::StageCaseChange::Keep,
+        stage::StageCaseChange::Rename,
+    ];
+
+    /// Two spellings of a directory the ignore file excludes, with or without files of one name
+    /// holding other content, are not the stage's to merge: under every case option a stage of
+    /// the root, and a dry run, succeed and leave both where they are, staging nothing below them.
+    #[tokio::test]
+    #[ignore = "Keep and Rename merge two spellings of an excluded directory, moving its files, and fail the stage where they clash"]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_two_spellings_the_ignore_file_excludes_leaves_them_alone() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[(".loreignore", "Build/\n"), ("Other.txt", "o")];
+            let clashing: Layout<'_> = &[
+                (".loreignore", "Build/\n"),
+                ("Other.txt", "o"),
+                ("Build/a.o", "one"),
+                ("build/a.o", "two"),
+                ("build/b.o", "b"),
+            ];
+            let apart: Layout<'_> = &[
+                (".loreignore", "Build/\n"),
+                ("Other.txt", "o"),
+                ("Build/a.o", "one"),
+                ("build/b.o", "b"),
+            ];
+            let mut wrong = Vec::new();
+            for (on_disk, case_change) in [clashing, apart]
+                .into_iter()
+                .flat_map(|on_disk| CASE_OPTIONS.map(|case_change| (on_disk, case_change)))
+            {
+                for globals in [plain(), dry_run()] {
+                    let stage = stage_layout(
+                        committed,
+                        on_disk,
+                        &[""],
+                        case_change,
+                        true,
+                        globals.clone(),
+                    )
+                    .await;
+                    if !stage.staged
+                        || stage.before != stage.after
+                        || stage
+                            .tree
+                            .iter()
+                            .any(|(path, _)| path.to_lowercase().starts_with("build"))
+                    {
+                        wrong.push(format!(
+                            "{} files, {case_change:?}, dry run {}: staged {} {:?}, on disk {:?}",
+                            on_disk.len(),
+                            globals.dry_run,
+                            stage.staged,
+                            stage.tree,
+                            stage.after.keys().collect::<Vec<_>>()
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// Under `Keep`, a file the ignore file excludes below another spelling of a tracked directory
+    /// moves with the merge and stays unstaged, and the tracked files are staged below the tree's
+    /// spelling; where both spellings hold an excluded file of one name with other content, the
+    /// merge fails and both keep theirs.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_keep_case_merge_carries_an_excluded_file_and_replaces_none() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[(".loreignore", "*.tmp\n"), ("Dir_Net/A.txt", "a")];
+            let carried: Layout<'_> = &[
+                (".loreignore", "*.tmp\n"),
+                ("Dir_Net/A.txt", "a"),
+                ("Dir_net/C.txt", "c"),
+                ("Dir_net/x.tmp", "x"),
+            ];
+            let stage = dry_run_matches_stage(
+                committed,
+                carried,
+                &[""],
+                stage::StageCaseChange::Keep,
+                true,
+            )
+            .await;
+            assert!(stage.staged, "{stage:?}");
+            assert_eq!(
+                files_on_disk(&stage),
+                expected_on_disk(&[
+                    (".loreignore", "*.tmp\n"),
+                    ("Dir_Net/A.txt", "a"),
+                    ("Dir_Net/C.txt", "c"),
+                    ("Dir_Net/x.tmp", "x")
+                ])
+            );
+            assert_eq!(
+                stage.tree,
+                layout_of(&[
+                    (".loreignore", "-"),
+                    ("Dir_Net/A.txt", "-"),
+                    ("Dir_Net/C.txt", "A")
+                ])
+            );
+
+            let clashing: Layout<'_> = &[
+                (".loreignore", "*.tmp\n"),
+                ("Dir_Net/A.txt", "a"),
+                ("Dir_Net/x.tmp", "one"),
+                ("Dir_net/x.tmp", "two"),
+            ];
+            let stage = dry_run_matches_stage(
+                committed,
+                clashing,
+                &[""],
+                stage::StageCaseChange::Keep,
+                true,
+            )
+            .await;
+            assert!(!stage.staged, "{stage:?}");
+            assert_eq!(stage.before, stage.after);
+        })
+        .await;
+    }
+
+    /// Two spellings of a directory the view excludes, which the working tree holds anyway, with
+    /// or without files of one name holding other content, are not the stage's to merge: under
+    /// every case option a stage of the root, and a dry run, succeed, leave both where they are
+    /// and stage no change below them.
+    #[tokio::test]
+    #[ignore = "Keep and Rename merge two spellings of a directory outside the view, moving its files, and fail the stage where they clash"]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_two_spellings_the_view_excludes_leaves_them_alone() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Out/a.txt", "a"), ("In/b.txt", "b")];
+            let clashing: Layout<'_> = &[
+                ("In/b.txt", "b"),
+                ("Out/a.txt", "a"),
+                ("out/a.txt", "other"),
+                ("out/c.txt", "c"),
+            ];
+            let apart: Layout<'_> = &[("In/b.txt", "b"), ("Out/a.txt", "a"), ("out/c.txt", "c")];
+            let mut wrong = Vec::new();
+            for (on_disk, case_change) in [clashing, apart]
+                .into_iter()
+                .flat_map(|on_disk| CASE_OPTIONS.map(|case_change| (on_disk, case_change)))
+            {
+                for globals in [plain(), dry_run()] {
+                    let stage = stage_layout_with(
+                        committed,
+                        on_disk,
+                        &[""],
+                        case_change,
+                        true,
+                        globals.clone(),
+                        |root| {
+                            test_file_write(
+                                &root
+                                    .join(lore_revision::repository::DOT_LORE)
+                                    .join(lore_revision::repository::VIEW_FILTER),
+                                b"/Out/\n",
+                            );
+                        },
+                    )
+                    .await;
+                    if !stage.staged
+                        || stage.before != stage.after
+                        || stage.tree != layout_of(&[("In/b.txt", "-"), ("Out/a.txt", "-")])
+                    {
+                        wrong.push(format!(
+                            "{} files, {case_change:?}, dry run {}: staged {} {:?}, on disk {:?}",
+                            on_disk.len(),
+                            globals.dry_run,
+                            stage.staged,
+                            stage.tree,
+                            stage.after.keys().collect::<Vec<_>>()
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A symbolic link to a directory outside the repository, standing under another spelling of a
+    /// tracked directory the working tree holds, is not that directory: under every case option,
+    /// a stage of the root or of a file through the link, and a dry run, leave the tracked files
+    /// below the tree's spelling in the tree, and leave the working tree, the link and the
+    /// directory it names as they are.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "Rename takes the link's spelling for the tracked directory and stages its files below the link"]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_a_link_under_another_spelling_of_a_directory_leaves_it_alone() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let outside = generate_tempdir();
+            test_file_write(&outside.join("C.txt"), b"outside");
+            let outside_path = outside.to_path_buf();
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let mut wrong = Vec::new();
+            for given in [&[""][..], &["Dir_net/C.txt"]] {
+                for case_change in CASE_OPTIONS {
+                    for globals in [plain(), dry_run()] {
+                        let stage = stage_layout_with(
+                            committed,
+                            committed,
+                            given,
+                            case_change,
+                            true,
+                            globals.clone(),
+                            |root| {
+                                std::os::unix::fs::symlink(&outside_path, root.join("Dir_net"))
+                                    .expect("create the link");
+                            },
+                        )
+                        .await;
+                        let moved = stage.tree.iter().any(|(path, _)| path == "Dir_net/A.txt");
+                        if stage.before != stage.after
+                            || moved
+                            || std::fs::read(outside_path.join("C.txt")).ok().as_deref()
+                                != Some(&b"outside"[..])
+                        {
+                            wrong.push(format!(
+                                "{given:?}, {case_change:?}, dry run {}: staged {} {:?}",
+                                globals.dry_run, stage.staged, stage.tree
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// The repository root given together with other targets, among them a file below another
+    /// spelling of a tracked directory and a third spelling of that directory, stages what the
+    /// root alone stages: under `Keep` the other spelling is merged into the tree's and every file
+    /// is staged below it, and under `Error` the stage fails and changes nothing.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_the_root_together_with_other_targets_stages_what_the_root_does() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let on_disk: Layout<'_> = &[("Dir_Net/A.txt", "a changed"), ("Dir_net/C.txt", "c")];
+            for given in [
+                &["", "Dir_net/C.txt"][..],
+                &["Dir_net/C.txt", ""],
+                &["", "DIR_NET", "Dir_Net/A.txt"],
+            ] {
+                let keep = dry_run_matches_stage(
+                    committed,
+                    on_disk,
+                    given,
+                    stage::StageCaseChange::Keep,
+                    true,
+                )
+                .await;
+                assert!(keep.staged, "{given:?}: {keep:?}");
+                assert_eq!(
+                    files_on_disk(&keep),
+                    expected_on_disk(&[("Dir_Net/A.txt", "a changed"), ("Dir_Net/C.txt", "c")]),
+                    "{given:?}"
+                );
+                assert_eq!(
+                    keep.tree,
+                    layout_of(&[("Dir_Net/A.txt", "M"), ("Dir_Net/C.txt", "A")]),
+                    "{given:?}"
+                );
+                let error = stage_layout(
+                    committed,
+                    on_disk,
+                    given,
+                    stage::StageCaseChange::Error,
+                    true,
+                    plain(),
+                )
+                .await;
+                assert!(!error.staged, "{given:?}: {error:?}");
+                assert_eq!(error.before, error.after, "{given:?}");
+                assert_eq!(error.next, unchanged(committed), "{given:?}");
+            }
+        })
+        .await;
+    }
+
+    /// What stands in a working tree under a name that is not text.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum Untextual {
+        /// A file.
+        File,
+        /// A directory holding a file named in text.
+        Directory,
+    }
+
+    /// Places below `root`, in the directory `under`, an entry of `kind` named
+    /// [`untextual_name`].
+    #[cfg(unix)]
+    fn place_untextual(root: &std::path::Path, under: &str, kind: Untextual) {
+        let path = root.join(under).join(untextual_name());
+        match kind {
+            Untextual::File => test_file_write(&path, b"bytes"),
+            Untextual::Directory => {
+                std::fs::create_dir_all(&path).expect("Create directory failed");
+                test_file_write(&path.join("x.txt"), b"x");
+            }
+        }
+    }
+
+    /// Where `stage` is not the rejection of a name that is not text, what it did instead: the
+    /// stage fails for an invalid path naming the entry ([`names_the_untextual_entry`]), stages
+    /// nothing over `committed` and changes nothing on disk.
+    #[cfg(unix)]
+    fn not_rejected(stage: &CaseStage, committed: Layout<'_>) -> Option<String> {
+        let rejected = !stage.staged
+            && matches!(
+                &stage.error,
+                Some(stage::StageError::InvalidPath(invalid)) if names_the_untextual_entry(&invalid.path)
+            )
+            && stage.before == stage.after
+            && stage.next == unchanged(committed);
+        (!rejected).then(|| {
+            format!(
+                "staged {} {:?}, error {:?}, disk changed {}",
+                stage.staged,
+                stage.tree,
+                stage.error,
+                stage.before != stage.after
+            )
+        })
+    }
+
+    /// Whether `path`, the path an invalid path error carries, names the entry [`untextual_name`]
+    /// as text, its last component the name with each byte that is not text replaced.
+    #[cfg(unix)]
+    fn names_the_untextual_entry(path: &str) -> bool {
+        std::path::Path::new(path).file_name()
+            == Some(std::ffi::OsStr::new(
+                untextual_name().to_string_lossy().as_ref(),
+            ))
+    }
+
+    /// A stage that reads a directory holding an entry whose name is not text, a file or a
+    /// directory, rejects it: a walk of the root with `--scan`, a stage of its tracked parent
+    /// directory with `--scan`, and a stage of its new parent directory, which walks it with or
+    /// without, each fail naming the entry, stage nothing and change nothing on disk.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_rejects_a_name_that_is_not_text() {
+        if !untextual_names_stored() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Sub/a.txt", "a")];
+            let mut wrong = Vec::new();
+            for kind in [Untextual::File, Untextual::Directory] {
+                for (under, given, scan) in [
+                    ("Sub", "", true),
+                    ("Sub", "Sub", true),
+                    ("New", "New", false),
+                    ("New", "New", true),
+                ] {
+                    let on_disk: Layout<'_> = &[("Sub/a.txt", "a"), ("New/n.txt", "n")];
+                    let stage = stage_layout_with(
+                        committed,
+                        on_disk,
+                        &[given],
+                        stage::StageCaseChange::Error,
+                        scan,
+                        plain(),
+                        |root| place_untextual(root, under, kind),
+                    )
+                    .await;
+                    if let Some(instead) = not_rejected(&stage, committed) {
+                        wrong.push(format!(
+                            "{kind:?} in {under}, given {given:?}, scan {scan}: {instead}"
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A status scan of a working tree holding an entry whose name is not text, a file or a
+    /// directory, in a tracked directory, fails naming the entry.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn status_scan_rejects_a_name_that_is_not_text() {
+        if !untextual_names_stored() {
+            return;
+        }
+        in_execution(async {
+            let mut wrong = Vec::new();
+            for kind in [Untextual::File, Untextual::Directory] {
+                let fixture = layout_repository(&[("Sub/a.txt", "a")], &[("Sub/a.txt", "a")]).await;
+                place_untextual(&fixture.path, "Sub", kind);
+                let (current, staged, _) =
+                    state::State::deserialize_current_and_staged(fixture.repository.clone())
+                        .await
+                        .expect("Failed to deserialize the states");
+                let staged = staged.unwrap_or_else(|| current.clone());
+                let scanned = test_scan_path_result(
+                    fixture.repository.clone(),
+                    staged,
+                    current,
+                    None,
+                    lore_revision::fs::filesystem_provider::FilesystemDiffIntent::MarkDirty,
+                )
+                .await;
+                match scanned {
+                    Err(state::StateError::InvalidPath(invalid))
+                        if names_the_untextual_entry(&invalid.path) => {}
+                    other => wrong.push(format!(
+                        "{kind:?}: {:?}",
+                        other.map(|changes| test_reported(&changes))
+                    )),
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A stage meeting an entry whose name is not text, a file or a directory, below either of
+    /// two spellings of a tracked directory fails under every case option, staged from the root
+    /// or given a file below each spelling, stages nothing, and merges or moves nothing on disk.
+    /// The failure may be the case difference, which `Error` and the targets under `Rename` meet
+    /// first, rather than the name.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "Keep and Rename merge the two spellings before the listing rejects the name, and Keep given targets moves the entry and succeeds"]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_two_spellings_rejects_a_name_that_is_not_text() {
+        if !spellings_coexist() || !untextual_names_stored() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let on_disk: Layout<'_> = &[("Dir_Net/A.txt", "a"), ("Dir_net/C.txt", "c")];
+            let mut wrong = Vec::new();
+            for kind in [Untextual::File, Untextual::Directory] {
+                for under in ["Dir_Net", "Dir_net"] {
+                    for case_change in CASE_OPTIONS {
+                        for given in [&[""][..], &["Dir_Net/A.txt", "Dir_net/C.txt"]] {
+                            let stage = stage_layout_with(
+                                committed,
+                                on_disk,
+                                given,
+                                case_change,
+                                true,
+                                plain(),
+                                |root| place_untextual(root, under, kind),
+                            )
+                            .await;
+                            let refused = !stage.staged
+                                && stage.before == stage.after
+                                && stage.next == unchanged(committed);
+                            if !refused {
+                                wrong.push(format!(
+                                    "{kind:?} in {under}, {case_change:?}, given {given:?}: \
+                                     staged {} {:?}, disk changed {}",
+                                    stage.staged,
+                                    stage.tree,
+                                    stage.before != stage.after
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
 }

@@ -661,3 +661,40 @@ def test_case_directory_unification_keep_no_match(new_lore_repo):
     assert dir_name in clone_entries, "Repository casing not in clone"
     assert os.path.isfile(os.path.join(clone.path, dir_name, "Maps", "level.umap"))
     assert os.path.isfile(os.path.join(clone.path, dir_name, "Audio", "music.ogg"))
+
+
+@pytest.mark.smoke
+def test_case_rename_commits_as_a_move_with_its_history(new_lore_repo):
+    """A rename in case alone of a directory and of a file, staged with `--case rename` and
+    committed, is recorded as two moves: the revision diff shows each as moved, the file's
+    history reaches the revision that added it under its old name, and a scan afterwards finds
+    nothing to change."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push(None, {"Docs/Guide.txt": "guide\n", "Foo.txt": "foo\n"})
+    status = repo.status()
+    base_revision = next(
+        line.split(" -> ")[0].split()[-1]
+        for line in status.splitlines()
+        if "On branch main revision" in line
+    )
+
+    repo.move("Docs", "docs.tmp")
+    repo.move("docs.tmp", "docs")
+    repo.move("Foo.txt", "foo.tmp")
+    repo.move("foo.tmp", "foo.txt")
+    repo.stage(scan=True, case="rename")
+    repo.commit()
+    repo.push()
+
+    diff = [line.strip() for line in repo.revision_diff(base_revision).splitlines()]
+    assert "V Docs -> docs" in diff, f"The directory is not recorded as moved:\n{diff}"
+    assert "V Foo.txt -> foo.txt" in diff, f"The file is not recorded as moved:\n{diff}"
+
+    history = [line.strip() for line in repo.file_history("foo.txt").splitlines()]
+    assert "V Foo.txt -> foo.txt" in history, f"The history lacks the move:\n{history}"
+    assert "A Foo.txt" in history, f"The history lacks the add:\n{history}"
+
+    scanned = repo.status(scan=True)
+    assert not [
+        line for line in scanned.splitlines() if line[:2] in ("A ", "M ", "D ", "V ")
+    ], f"A scan after the commit found changes:\n{scanned}"
