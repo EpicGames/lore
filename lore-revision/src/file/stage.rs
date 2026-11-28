@@ -32,6 +32,7 @@ use crate::node::ROOT_NODE;
 use crate::path::emit_path_ignore;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
+use crate::repository::merge_copy_owner;
 use crate::repository::status;
 use crate::stage;
 use crate::stage::KnownChild;
@@ -1892,6 +1893,45 @@ pub async fn stage_merge(
     Ok(signature)
 }
 
+/// Refuses a move of a file onto `to_path` where it is named as a merge copy of a file whose staged
+/// merge conflict makes the commit remove its merge copies ([`stage::holds_merge_copy_owner`]).
+/// Only a name ending in a merge copy suffix is looked up.
+async fn refuse_moving_onto_a_merge_copy(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    to_path: &RelativePath,
+) -> Result<(), StageError> {
+    let Some(owner) = merge_copy_owner(to_path.name()) else {
+        return Ok(());
+    };
+    let parent_path = to_path.parent_path();
+    let parent = if parent_path.is_empty() {
+        ROOT_NODE
+    } else {
+        match node_outside_links(state, repository, parent_path.as_str()).await {
+            Ok(parent) => parent,
+            Err(err) if err.is_node_not_found() => return Ok(()),
+            Err(err) => {
+                return Err(err).forward_with::<StageError, _>(|| {
+                    format!("looking up the parent of {to_path}")
+                });
+            }
+        }
+    };
+    if stage::holds_merge_copy_owner(state, repository, parent, owner)
+        .await
+        .forward::<StageError>("finding the file a merge copy sits beside")?
+    {
+        return Err(crate::errors::InvalidArguments {
+            reason: format!(
+                "Cannot move a file onto {to_path}, a merge copy of the conflict staged at {owner}"
+            ),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Stages the move of `from_path` to `to_path`, which the working tree already holds moved.
 ///
 /// One operation covers the move: measuring the target and staging the directory it lands in both
@@ -1973,6 +2013,10 @@ pub async fn stage_move(
             .emit_excludes(&to_path, !is_file, FilterMode::Full)
     {
         return Err(StageError::internal(format!("Ignored path {to_path}")));
+    }
+
+    if is_file {
+        refuse_moving_onto_a_merge_copy(&state, &repository, &to_path).await?;
     }
 
     let to_node = existing_node_outside_links(&state, &repository, &to_path)

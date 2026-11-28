@@ -60,12 +60,12 @@ use crate::node::ROOT_NODE;
 use crate::progress::DEFAULT_WORK_CHANNEL_CAPACITY;
 use crate::progress::ProgressTicker;
 use crate::repository::BASE_SUFFIX;
-use crate::repository::MERGE_ARTIFACT_SUFFIXES;
 use crate::repository::MINE_SUFFIX;
 use crate::repository::RepositoryContext;
 use crate::repository::THEIRS_SUFFIX;
 use crate::repository::clone;
 use crate::repository::clone::CloneContext;
+use crate::repository::merge_copy_owner;
 use crate::revision::sync::KeptRename;
 use crate::revision::sync::KeptRenames;
 use crate::revision::sync::LoreRevisionSyncFileEventData;
@@ -1588,10 +1588,7 @@ impl<'a> MountWalk<'a> {
 /// Whether `name` is a copy a conflicted merge left beside a file `tree` holds in `parent` as a
 /// merge conflict: it belongs to the merge, as the conflicted file does, and goes with it.
 async fn is_conflict_artifact(tree: &crate::link::LinkedState, parent: NodeID, name: &str) -> bool {
-    let Some(conflicted) = MERGE_ARTIFACT_SUFFIXES
-        .iter()
-        .find_map(|suffix| name.strip_suffix(suffix))
-    else {
+    let Some(conflicted) = merge_copy_owner(name) else {
         return false;
     };
     let (repository, state) = tree;

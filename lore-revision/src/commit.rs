@@ -4359,6 +4359,12 @@ fn committed_by_commit_file(node: &Node) -> bool {
     node.is_file() && !node.is_staged_delete()
 }
 
+/// Whether a commit removes the merge copies of the node `node` it meets in the staged state: a
+/// staged merge conflict at a file or a directory, not at a link.
+pub(crate) fn removes_merge_copies(node: &Node) -> bool {
+    node.is_staged_merge_conflict() && !node.is_link()
+}
+
 /// What committing a child leaves for the walk to await.
 enum ChildRest {
     /// A file to send to the fragmenting, and its size.
@@ -4405,10 +4411,7 @@ fn commit_child(
 
     if !committed_by_commit_file(child_node) {
         reject_unresolved_conflict(child_node, relative_path.as_str())?;
-        if !child_node.is_link()
-            && child_node.is_staged_merge_conflict()
-            && !execution_context().globals().dry_run()
-        {
+        if removes_merge_copies(child_node) && !execution_context().globals().dry_run() {
             let operation = walk.operation.clone();
             let path = relative_path.clone();
             lore_spawn!(tasks, async move {
@@ -6474,7 +6477,7 @@ fn commit_file(
                 }
                 .into());
             }
-            if !execution_context().globals().dry_run() {
+            if removes_merge_copies(&node) && !execution_context().globals().dry_run() {
                 sync::unlink_merge_artifacts(&operation, &relative_path).await;
             }
         }
@@ -6502,6 +6505,11 @@ fn commit_file(
             let Some(info) = info_before_fragmenting(&operation, &relative_path).await? else {
                 return gone_file(node_id, relative_path, missing);
             };
+            #[cfg(feature = "test-util")]
+            crate::test_util::commit_step(repository.id, || {
+                crate::test_util::CommitStep::FileFound(relative_path.clone())
+            })
+            .await;
 
             let source = operation
                 .content_source(&relative_path)

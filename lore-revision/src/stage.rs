@@ -60,12 +60,11 @@ use crate::node::NodeLink;
 use crate::node::ROOT_NODE;
 use crate::path::emit_path_ignore;
 use crate::progress::max_concurrent_stage_directory_tasks;
-use crate::repository::BASE_SUFFIX;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::repository::TEMP_FILE_EXTENSION;
-use crate::repository::THEIRS_SUFFIX;
 use crate::repository::is_reserved_node_name;
+use crate::repository::merge_copy_owner;
 use crate::revision;
 use crate::revision::sync;
 use crate::revision::sync::SyncRealizeStats;
@@ -1243,6 +1242,13 @@ impl StageDescent {
                         self.absolute_path.join(current_name).display()
                     )));
                 }
+            }
+
+            if !current_info.is_dir()
+                && leaves_out_merge_copy(&self.state, &self.repository, self.node, current_name)
+                    .await?
+            {
+                return Ok(Some(StagedChild::invalid().link));
             }
 
             let StagedChild {
@@ -3179,6 +3185,15 @@ pub(crate) async fn stage_directory(
                     }
                 };
 
+            match leaves_out_listed_merge_copy(&repository, &state, &children, &file.name).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    fold_child(Err(err), &mut outcome);
+                    break;
+                }
+            }
+
             let result = stage_node_from_metadata(
                 &operation,
                 NodeMapping {
@@ -3558,6 +3573,73 @@ async fn spellings_held(
     )
 }
 
+/// Whether `directory` in `state` holds a node named `owner` whose staged merge conflict makes a
+/// commit remove the merge copies of `owner` ([`crate::commit::removes_merge_copies`]). A
+/// `directory` the state doesn't hold holds none. One scan of the directory's children.
+pub(crate) async fn holds_merge_copy_owner(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    directory: NodeID,
+    owner: &str,
+) -> Result<bool, StateError> {
+    if !directory.is_valid_or_root_node_id() {
+        return Ok(false);
+    }
+    Ok(state
+        .find_subnode_beside(
+            repository.clone(),
+            directory,
+            (INVALID_NODE, hash::hash_string(owner)),
+            crate::commit::removes_merge_copies,
+        )
+        .await?
+        .is_some())
+}
+
+/// Whether a stage leaves out the file `name` in `directory` of `state`: a merge copy of a file
+/// [`holds_merge_copy_owner`] answers for. Only a name ending in a merge copy suffix is looked up.
+async fn leaves_out_merge_copy(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    directory: NodeID,
+    name: &str,
+) -> Result<bool, StageError> {
+    let Some(owner) = merge_copy_owner(name) else {
+        return Ok(false);
+    };
+    let left_out = holds_merge_copy_owner(state, repository, directory, owner)
+        .await
+        .forward::<StageError>("finding the file a merge copy sits beside")?;
+    if left_out {
+        lore_trace!("Ignore {name}, a merge copy of the conflict staged at {owner}");
+    }
+    Ok(left_out)
+}
+
+/// [`leaves_out_merge_copy`], answered from `children`, the listing of the directory a walk
+/// stages, which indexes every child by name hash.
+async fn leaves_out_listed_merge_copy(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    children: &DirectoryChildren,
+    name: &str,
+) -> Result<bool, StageError> {
+    let Some(owner) = merge_copy_owner(name) else {
+        return Ok(false);
+    };
+    for node in children.carrying(hash::hash_string(owner)) {
+        let node = state
+            .node(repository.clone(), node)
+            .await
+            .forward::<StageError>("reading the file a merge copy sits beside")?;
+        if crate::commit::removes_merge_copies(&node) {
+            lore_trace!("Ignore {name}, a merge copy of the conflict staged at {owner}");
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Stage the child `name` of `base` from the file information the caller already holds, the child
 /// `known_child` answers or, unresolved, the one a search finds, a node not marked deleted before
 /// one that is ([`State::find_live_subnode`]).
@@ -3615,14 +3697,6 @@ pub(crate) async fn stage_node_from_metadata(
     }
     if name.ends_with(TEMP_FILE_EXTENSION) {
         lore_trace!("Ignore {TEMP_FILE_EXTENSION} file");
-        return Ok(StagedChild::invalid());
-    }
-    if name.ends_with(BASE_SUFFIX) {
-        lore_trace!("Ignore {BASE_SUFFIX} file");
-        return Ok(StagedChild::invalid());
-    }
-    if name.ends_with(THEIRS_SUFFIX) {
-        lore_trace!("Ignore {THEIRS_SUFFIX} file");
         return Ok(StagedChild::invalid());
     }
 

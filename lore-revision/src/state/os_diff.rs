@@ -29,6 +29,7 @@ use crate::change;
 use crate::change::FileAction;
 use crate::change::NodeChange;
 use crate::change::NodeChangeState;
+use crate::commit::removes_merge_copies;
 use crate::errors::NodeNotFound;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
@@ -46,11 +47,10 @@ use crate::lore::*;
 use crate::lore_drain_tasks;
 use crate::lore_trace;
 use crate::node::*;
-use crate::repository::BASE_SUFFIX;
 use crate::repository::RepositoryContext;
 use crate::repository::TEMP_FILE_EXTENSION;
-use crate::repository::THEIRS_SUFFIX;
 use crate::repository::is_reserved_node_name;
+use crate::repository::merge_copy_owner;
 use crate::stage::Absence;
 use crate::stage::AbsentChildren;
 use crate::stage::holds_pending_merge_change;
@@ -1561,16 +1561,40 @@ async fn stage_absent_children(
     Ok(settled.settle(states.creates_directory()))
 }
 
-/// Whether staging leaves the name alone: a scratch file of the client's own making, or the
-/// base and theirs sides a merge resolution has not consumed yet. A marking walk reports
-/// them, since the working tree does hold them.
-///
-/// The mine side is not among them, as `stage` does not skip it either: a resolution that
-/// keeps the working copy leaves it beside the resolved file.
-fn staging_ignores_name(name: &str) -> bool {
-    name.ends_with(TEMP_FILE_EXTENSION)
-        || name.ends_with(BASE_SUFFIX)
-        || name.ends_with(THEIRS_SUFFIX)
+/// Whether a staging walk leaves the entry `name` alone: a scratch file of the client's own making,
+/// or a file named as a merge copy of a file whose staged merge conflict makes the commit remove
+/// its merge copies ([`removes_merge_copies`]). `node_list` is the directory's children sorted by
+/// name hash, searched only for a file name ending in a merge copy suffix ([`merge_copy_owner`]).
+async fn staging_leaves_out(
+    node_list: &StateChildrenNodes,
+    name: &str,
+    is_directory: bool,
+) -> Result<bool, StateError> {
+    if name.ends_with(TEMP_FILE_EXTENSION) {
+        return Ok(true);
+    }
+    if is_directory {
+        return Ok(false);
+    }
+    let Some(owner) = merge_copy_owner(name) else {
+        return Ok(false);
+    };
+    let name_hash = crate::hash::hash_string(owner);
+    let children = node_list.children.as_slice();
+    let start = children.partition_point(|child| child.name < name_hash);
+    for child in children[start..]
+        .iter()
+        .take_while(|child| child.name == name_hash)
+    {
+        let node = node_list
+            .state
+            .node(node_list.repository.clone(), child.node)
+            .await?;
+        if removes_merge_copies(&node) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The index in `node_list` of the child an entry named `name_hash` claims, `None` where the
@@ -1759,10 +1783,6 @@ async fn diff_filesystem_directory_walk(
         if is_reserved_node_name(item.name.as_str()) {
             continue;
         }
-        if staging && staging_ignores_name(item.name.as_str()) {
-            continue;
-        }
-
         let entry = EntryPath::enter(&mut entry_buffer, item.name.as_str());
 
         // Claimed before the filter is asked: a node the tree tracks as the kind the entry is is
@@ -1770,6 +1790,12 @@ async fn diff_filesystem_directory_walk(
         // out. An entry the filter drops is left unclaimed, as before.
         let claimed =
             claim_named_child(node_list, node_list_found, item.name_hash, staging).await?;
+        if staging && staging_leaves_out(node_list, item.name.as_str(), item.info.is_dir()).await? {
+            if let Some(index) = claimed {
+                node_list_found[index] = true;
+            }
+            continue;
+        }
         let is_directory = item.info.is_dir();
         let filter = &ctx.from.repository.filter;
         let (item_states, reason) = filter
@@ -2063,7 +2089,7 @@ pub(crate) async fn diff_filesystem_new_entry(
     let staging = ctx.intent.stage().is_some();
     let mut stats = FilesystemDiffStats::default();
     if is_reserved_node_name(item.name.as_str())
-        || (staging && staging_ignores_name(item.name.as_str()))
+        || (staging && item.name.ends_with(TEMP_FILE_EXTENSION))
     {
         return Ok(stats);
     }

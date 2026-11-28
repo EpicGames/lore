@@ -222,6 +222,43 @@ mod tests {
         .expect("Failed to commit the fixture");
     }
 
+    /// A repository with `paths` committed, its current state, and a staged tree over it in which a
+    /// resolved merge conflict is staged at `conflicted`, one of `paths`.
+    async fn staged_conflict_at(
+        immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
+        mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
+        paths: &[&str],
+        conflicted: &str,
+    ) -> (
+        TestRepository,
+        std::sync::Arc<lore_revision::state::State>,
+        std::sync::Arc<lore_revision::state::State>,
+    ) {
+        let fixture = repository_holding(immutable_store, mutable_store, &[], paths).await;
+        force_commit_fixture(&fixture).await;
+        let repository = fixture.repository.clone();
+        let (current, staged) = test_anchor_states(&repository).await;
+        let node = staged
+            .find_node_link(repository.clone(), conflicted)
+            .await
+            .expect("The tree holds the conflicted file")
+            .node;
+        staged
+            .node_mark(
+                &repository,
+                node,
+                lore_revision::state::Mark::staged(
+                    NodeFlags::StagedMerge
+                        | NodeFlags::StagedMergeConflict
+                        | NodeFlags::StagedMergeResolved,
+                    true,
+                ),
+            )
+            .await
+            .expect("Marking the conflict failed");
+        (fixture, current, staged)
+    }
+
     /// A repository ignoring by `ignore` whose working tree holds `paths`, none of it committed.
     async fn repository_holding(
         immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
@@ -1743,23 +1780,22 @@ mod tests {
             .expect("Test task failed");
     }
 
-    /// Staging leaves a merge sibling alone, which a resolution has not consumed yet. A
-    /// marking walk reports it, since the working tree does hold it.
+    /// Staging leaves alone a copy a conflicted merge left beside a file while a merge conflict
+    /// is staged at the file. A marking walk reports it, since the working tree does hold it.
     #[tokio::test]
-    async fn staging_leaves_a_merge_sibling_alone() {
+    async fn staging_leaves_a_merge_copy_alone() {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
-        let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
 
         runtime()
             .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let fixture =
-                    test_repository_create(immutable_store, mutable_store, repository_id).await;
+                let (fixture, current, staged) =
+                    staged_conflict_at(immutable_store, mutable_store, &["script.sh"], "script.sh")
+                        .await;
                 let repository = fixture.repository.clone();
-                let sibling = format!("script.sh{}", lore_revision::repository::THEIRS_SUFFIX);
-                test_file_write(&fixture.path.join(&sibling), b"their version");
+                let copy = format!("script.sh{}", lore_revision::repository::THEIRS_SUFFIX);
+                test_file_write(&fixture.path.join(&copy), b"their version");
 
-                let (current, staged) = test_anchor_states(&repository).await;
                 let staged_changes = test_scan_with_intent(
                     repository.clone(),
                     staged,
@@ -1770,8 +1806,8 @@ mod tests {
                 assert!(
                     !staged_changes
                         .iter()
-                        .any(|change| change.path().as_str() == sibling),
-                    "staging must leave the merge sibling alone"
+                        .any(|change| change.path().as_str() == copy),
+                    "staging must leave the merge copy alone"
                 );
 
                 let (_, staged) = test_anchor_states(&repository).await;
@@ -1783,9 +1819,7 @@ mod tests {
                 )
                 .await;
                 assert!(
-                    marked
-                        .iter()
-                        .any(|change| change.path().as_str() == sibling),
+                    marked.iter().any(|change| change.path().as_str() == copy),
                     "a marking walk must report what the working tree holds"
                 );
             }))
@@ -1890,6 +1924,131 @@ mod tests {
                 assert!(
                     flags.contains(NodeFlags::DirtyModify),
                     "the dirty action beside it, flags {:x}",
+                    node.flags
+                );
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
+    /// A forced staging walk leaves out the copies a conflicted merge left beside a file while a
+    /// merge conflict is staged at the file, and stages the files named the same way beside a
+    /// file with no merge conflict staged, as ordinary adds.
+    #[tokio::test]
+    async fn a_forced_staging_walk_leaves_out_the_merge_copies_of_a_staged_merge_conflict() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let (fixture, current, staged) = staged_conflict_at(
+                    immutable_store,
+                    mutable_store,
+                    &["conflicted.txt", "plain.txt"],
+                    "conflicted.txt",
+                )
+                .await;
+                let repository = fixture.repository.clone();
+                let suffixes = lore_revision::repository::MERGE_ARTIFACT_SUFFIXES;
+                write_paths(&fixture, &["conflicted.txt~base/inner.txt"]);
+                for owner in ["conflicted.txt", "plain.txt"] {
+                    for suffix in suffixes {
+                        let path = format!("{owner}{suffix}");
+                        if path != "conflicted.txt~base" {
+                            write_paths(&fixture, &[&path]);
+                        }
+                    }
+                }
+
+                let changes = LORE_CONTEXT
+                    .scope(
+                        forced_execution(),
+                        test_scan_with_intent(
+                            repository.clone(),
+                            staged.clone(),
+                            current,
+                            FilesystemDiffIntent::Stage(StageIntent::default()),
+                        ),
+                    )
+                    .await;
+
+                let mut added: Vec<&str> = changes
+                    .iter()
+                    .filter(|change| change.action == FileAction::Add)
+                    .map(|change| change.path().as_str())
+                    .collect();
+                added.sort_unstable();
+                assert_eq!(
+                    added,
+                    [
+                        "conflicted.txt~base",
+                        "conflicted.txt~base/inner.txt",
+                        "plain.txt~base",
+                        "plain.txt~mine",
+                        "plain.txt~theirs"
+                    ]
+                );
+                for suffix in [
+                    lore_revision::repository::MINE_SUFFIX,
+                    lore_revision::repository::THEIRS_SUFFIX,
+                ] {
+                    let copy = format!("conflicted.txt{suffix}");
+                    assert!(
+                        staged
+                            .find_node(repository.clone(), &copy)
+                            .await
+                            .is_err_and(|err| err.is_node_not_found()),
+                        "the staged tree holds {copy}"
+                    );
+                }
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
+    /// A forced staging walk leaves a committed file named as a merge copy of a file whose merge
+    /// conflict is staged as it is, edited or not: it stages neither an edit nor a deletion of it.
+    #[tokio::test]
+    async fn a_forced_staging_walk_leaves_a_committed_file_named_as_a_merge_copy_alone() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let copy = format!("conflicted.txt{}", lore_revision::repository::MINE_SUFFIX);
+                let (fixture, current, staged) = staged_conflict_at(
+                    immutable_store,
+                    mutable_store,
+                    &["conflicted.txt", &copy],
+                    "conflicted.txt",
+                )
+                .await;
+                let repository = fixture.repository.clone();
+                test_file_write(&fixture.path.join(&copy), b"the merge's copy");
+
+                let changes = LORE_CONTEXT
+                    .scope(
+                        forced_execution(),
+                        test_scan_with_intent(
+                            repository.clone(),
+                            staged.clone(),
+                            current,
+                            FilesystemDiffIntent::Stage(StageIntent::default()),
+                        ),
+                    )
+                    .await;
+
+                assert!(
+                    !changes.iter().any(|change| change.path().as_str() == copy),
+                    "the walk reports {copy}"
+                );
+                let node = staged
+                    .find_node(repository.clone(), &copy)
+                    .await
+                    .expect("The staged tree holds the committed file");
+                assert!(
+                    !node.is_staged(),
+                    "{copy} is staged, flags {:x}",
                     node.flags
                 );
             }))

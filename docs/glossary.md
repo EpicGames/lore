@@ -533,6 +533,12 @@ To combine two separate lines of history into one new merged revision (`lore bra
 
 Also see: conflict, three-way merge.
 
+### Merge copy
+
+A file a conflicted merge writes beside a conflicted file in the working tree, named after it with the suffix `~base`, `~mine` or `~theirs`, holding the common ancestor's, this branch's or the merged branch's side. While the conflict is staged, no stage adds a file named so, and the merge commit removes the copies.
+
+Also see: conflict, mine, theirs.
+
 ### Merkle tree
 
 A tree in which each node's hash derives from its children's hashes, so a single root hash identifies and verifies the whole structure. A Lore revision's files and directories are a Merkle tree, which makes structural deduplication and tamper-evidence automatic.

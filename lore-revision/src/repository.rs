@@ -2078,6 +2078,16 @@ pub const MINE_SUFFIX: &str = "~mine";
 /// automerge removes the ones it wrote.
 pub const MERGE_ARTIFACT_SUFFIXES: [&str; 3] = [MINE_SUFFIX, THEIRS_SUFFIX, BASE_SUFFIX];
 
+/// The name of the file a merge copy named `name` sits beside: `name` without the
+/// [`MERGE_ARTIFACT_SUFFIXES`] suffix it ends in. `None` where it ends in none of them, or is a
+/// suffix alone.
+pub fn merge_copy_owner(name: &str) -> Option<&str> {
+    MERGE_ARTIFACT_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .filter(|owner| !owner.is_empty())
+}
+
 /// Refuses another SWFS instance once the service mounts as many as SWFS supports
 /// ([`SwfsMountManager::MOUNT_LIMIT`](crate::fs::swfs::mount_manager::SwfsMountManager::MOUNT_LIMIT)).
 ///

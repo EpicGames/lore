@@ -578,3 +578,80 @@ pub fn hold_in_memory_store_misses<F: Future>(
 pub(crate) async fn in_memory_stores_missed() {
     stop_where_held(&IN_MEMORY_STORES_HOLD, ()).await;
 }
+
+/// A point of a commit where a commit of a repository held by [`hold_commit_reads`] stops.
+#[derive(Clone, Debug)]
+pub enum CommitStep {
+    /// The commit has found the file at this path in the working tree and not yet read it.
+    FileFound(crate::util::path::RelativePath),
+}
+
+/// Where a commit held by [`hold_commit_reads`] reports each step it reaches, with the sender a
+/// test answers on to let it go on. A dropped sender lets it go on.
+pub type CommitStepped =
+    tokio::sync::mpsc::UnboundedSender<(CommitStep, tokio::sync::oneshot::Sender<()>)>;
+
+/// The holds of commits tests make, each with its key, the repository it holds and where it
+/// reports.
+static COMMIT_HOLDS: std::sync::Mutex<Vec<(usize, RepositoryId, CommitStepped)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How many holds [`COMMIT_HOLDS`] holds, read before the lock is taken.
+static COMMIT_HOLDS_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// The key of the next hold [`hold_commit_reads`] makes.
+static COMMIT_HOLD_KEYS: AtomicUsize = AtomicUsize::new(0);
+
+/// Stops each commit of `repository` at every [`CommitStep`] it reaches, in any of its tasks, while
+/// the guard it answers lives: the step is sent on `reached` with a sender, on which the test
+/// answers to let the commit go on. Keyed by the repository, so tests with repositories of their
+/// own don't see each other's. Where several holds name one repository, the first one made gets
+/// the steps.
+#[must_use]
+pub fn hold_commit_reads(repository: RepositoryId, reached: CommitStepped) -> CommitHeld {
+    let key = COMMIT_HOLD_KEYS.fetch_add(1, Ordering::Relaxed);
+    COMMIT_HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((key, repository, reached));
+    COMMIT_HOLDS_LIVE.fetch_add(1, Ordering::AcqRel);
+    CommitHeld(key)
+}
+
+/// Ends a [`hold_commit_reads`] when dropped.
+pub struct CommitHeld(usize);
+
+impl Drop for CommitHeld {
+    fn drop(&mut self) {
+        let mut holds = COMMIT_HOLDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = holds.len();
+        holds.retain(|(key, _, _)| *key != self.0);
+        if holds.len() != held {
+            COMMIT_HOLDS_LIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Stops this task at the step `step` builds, of a commit of `repository`, where a test holds its
+/// commits with [`hold_commit_reads`], until the test answers. The step is built only for a held
+/// repository.
+pub(crate) async fn commit_step(repository: RepositoryId, step: impl FnOnce() -> CommitStep) {
+    if COMMIT_HOLDS_LIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let reached = COMMIT_HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(_, held, _)| *held == repository)
+        .map(|(_, _, reached)| reached.clone());
+    let Some(reached) = reached else {
+        return;
+    };
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    if reached.send((step(), answer)).is_ok() {
+        let _ = answered.await;
+    }
+}

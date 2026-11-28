@@ -7205,6 +7205,372 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// The copies a conflicted merge leaves beside `path` in the working tree.
+    fn merge_copies(path: &str) -> [String; 3] {
+        lore_revision::repository::MERGE_ARTIFACT_SUFFIXES.map(|suffix| format!("{path}{suffix}"))
+    }
+
+    /// Whether the staged state of `repository` holds a node at `path` staged for anything but a
+    /// delete.
+    async fn staged_holds(
+        repository: &Arc<lore_revision::repository::RepositoryContext>,
+        path: &str,
+    ) -> bool {
+        let Some(staged) = lore_revision::instance::load_staged_revision(repository)
+            .await
+            .expect("Load staged anchor failed")
+        else {
+            return false;
+        };
+        State::deserialize(repository.clone(), staged)
+            .await
+            .expect("Deserialize failed")
+            .find_node(repository.clone(), path)
+            .await
+            .map_or_else(
+                |err| {
+                    assert!(err.is_node_not_found(), "reading {path} failed: {err}");
+                    false
+                },
+                |node| node.is_staged() && !node.is_staged_delete(),
+            )
+    }
+
+    /// Checks that neither the current revision of `repository` nor its working tree below `root`
+    /// holds a copy a conflicted merge left beside `path`.
+    async fn assert_no_merge_copies(
+        repository: &Arc<lore_revision::repository::RepositoryContext>,
+        root: &std::path::Path,
+        path: &str,
+    ) {
+        let (current, _) = lore_revision::instance::load_current_anchor_boxed(repository)
+            .await
+            .expect("Anchor load failed");
+        let revision = State::deserialize(repository.clone(), current)
+            .await
+            .expect("Deserialize failed");
+        for copy in merge_copies(path) {
+            assert!(
+                revision
+                    .find_node(repository.clone(), &copy)
+                    .await
+                    .is_err_and(|err| err.is_node_not_found()),
+                "the commit holds {copy}"
+            );
+            assert!(!root.join(&copy).exists(), "the working tree holds {copy}");
+        }
+    }
+
+    /// A forced stage of the tree over a conflicted merge in view, resolved, stages none of the
+    /// copies the merge left beside the file. The merge commit succeeds, holds none of them, and
+    /// removes them from the working tree, which then holds what the revision holds.
+    #[tokio::test]
+    async fn a_forced_stage_of_the_tree_stages_none_of_a_conflicted_merges_copies() {
+        for change in [TableChange::ModifyConflict, TableChange::AddAddTheirs] {
+            in_execution(async move {
+                let case = table_merge(change, true).await;
+                let root = case.tempdir.to_path_buf();
+                for copy in merge_copies(&case.path) {
+                    assert!(
+                        root.join(&copy).is_file(),
+                        "{change:?}: the merge leaves {copy}"
+                    );
+                }
+                stage_paths(&case.repository, &root, &["."], true, true).await;
+                for copy in merge_copies(&case.path) {
+                    assert!(
+                        !staged_holds(&case.repository, &copy).await,
+                        "{change:?}: {copy} is staged"
+                    );
+                }
+                commit_merge(&case.repository, &case.path).await;
+                assert_no_merge_copies(&case.repository, &root, &case.path).await;
+                assert_eq!(
+                    status_reported(&case.repository, None, true).await,
+                    Vec::<(String, bool)>::new(),
+                    "{change:?}"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// A forced stage of the tree over a merge in view that conflicts on a file the main branch
+    /// deleted and the feature branch modified, resolved by keeping the deletion, stages none of
+    /// the copies the merge left beside the deleted file. The merge commit succeeds and removes
+    /// them.
+    #[tokio::test]
+    async fn a_forced_stage_stages_no_merge_copy_beside_a_file_a_resolved_conflict_deletes() {
+        in_execution(async {
+            let path = "Game/Saved/Config/a.ini";
+            let (repository, tempdir) = merge_in_progress(
+                vec![vec![TreeEdit::Write(path.to_string(), b"theirs")]],
+                vec![TreeEdit::Remove(path.to_string())],
+            )
+            .await;
+            let root = tempdir.to_path_buf();
+            let left: Vec<String> = merge_copies(path)
+                .into_iter()
+                .filter(|copy| root.join(copy).is_file())
+                .collect();
+            assert!(!left.is_empty(), "the merge leaves no copy beside {path}");
+            assert!(
+                !root.join(path).exists(),
+                "the merge keeps the deletion of {path}"
+            );
+            lore_revision::branch::merge::merge_resolve(
+                repository.clone(),
+                repository
+                    .try_write_token()
+                    .expect("The repository was opened for writing"),
+                path_arguments(&root, &[path]),
+                lore_revision::branch::merge::MergeType::BranchMerge,
+            )
+            .await
+            .expect("Resolve failed");
+            stage_paths(&repository, &root, &["."], true, true).await;
+            for copy in &left {
+                assert!(!staged_holds(&repository, copy).await, "{copy} is staged");
+            }
+            commit_merge(&repository, path).await;
+            assert_no_merge_copies(&repository, &root, path).await;
+        })
+        .await;
+    }
+
+    /// A stage that scans without force takes an edit of a committed file whose name ends in a
+    /// merge copy suffix, where no merge conflict is staged at the file beside it: the file is
+    /// tracked, so the built-in ignore rules have no say over it.
+    #[tokio::test]
+    async fn a_scanning_stage_takes_an_edit_of_a_committed_file_named_like_a_merge_copy() {
+        in_execution(async {
+            let names = merge_copies("notes.txt");
+            let (repository, tempdir) = committed_repository("", &[]).await;
+            let root = tempdir.to_path_buf();
+            for name in &names {
+                write_working_file(&root, name, b"committed");
+            }
+            stage_paths(&repository, &root, &["."], true, true).await;
+            commit::commit_boxed(
+                repository.clone(),
+                repository
+                    .try_write_token()
+                    .expect("The repository was opened for writing"),
+                CommitOptions::new(String::new()),
+            )
+            .await
+            .expect("Commit failed");
+            for name in &names {
+                write_working_file(&root, name, b"edited");
+            }
+            stage_paths(&repository, &root, &["."], true, false).await;
+            for name in &names {
+                assert!(
+                    staged_holds(&repository, name).await,
+                    "the edit of {name} is not staged"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A forced stage of the tree over a conflicted merge in view walks a directory named like a
+    /// copy the merge leaves beside the conflicted file, and stages what it holds: the rule that
+    /// leaves the merge's copies out holds for files only. The merge commit holds the directory.
+    #[tokio::test]
+    async fn a_forced_stage_takes_a_directory_named_like_a_merge_copy_beside_a_conflict() {
+        in_execution(async {
+            let case = table_merge(TableChange::ModifyConflict, true).await;
+            let root = case.tempdir.to_path_buf();
+            let directory = format!("{}{}", case.path, lore_revision::repository::BASE_SUFFIX);
+            let inner = format!("{directory}/inner.txt");
+            // Test fixture writes; not subject to repository write-token discipline.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::remove_file(root.join(&directory)).expect("Removing the copy failed");
+            write_working_file(&root, &inner, b"the user's");
+            stage_paths(&case.repository, &root, &["."], true, true).await;
+            assert!(
+                staged_holds(&case.repository, &inner).await,
+                "{inner} is not staged"
+            );
+            commit_merge(&case.repository, &case.path).await;
+            let (current, _) = lore_revision::instance::load_current_anchor_boxed(&case.repository)
+                .await
+                .expect("Anchor load failed");
+            assert_eq!(
+                committed_content(&case.repository, current, &inner).await,
+                b"the user's"
+            );
+        })
+        .await;
+    }
+
+    /// While a merge conflict is staged at a file, a forced stage of a move of another file onto
+    /// the name of a copy the merge leaves beside it is refused as invalid, and stages nothing at
+    /// that name.
+    #[tokio::test]
+    async fn a_forced_stage_move_onto_a_merge_copy_name_is_refused_while_its_conflict_is_staged() {
+        in_execution(async {
+            let case = table_merge(TableChange::ModifyConflict, true).await;
+            let root = case.tempdir.to_path_buf();
+            let moved = format!("{}/moved.txt", case.directory);
+            let copy = format!("{}{}", case.path, lore_revision::repository::MINE_SUFFIX);
+            write_working_file(&root, &moved, b"moved");
+            stage_paths(&case.repository, &root, &[&moved], false, true).await;
+            // Test fixture writes; not subject to repository write-token discipline.
+            #[allow(clippy::disallowed_methods)]
+            {
+                std::fs::remove_file(root.join(&copy)).expect("Removing the copy failed");
+                std::fs::rename(root.join(&moved), root.join(&copy)).expect("Move failed");
+            }
+            let refused = LORE_CONTEXT
+                .scope(
+                    forced_execution(),
+                    file::stage::stage_move(
+                        case.repository.clone(),
+                        case.repository
+                            .try_write_token()
+                            .expect("The repository was opened for writing"),
+                        root.join(&moved).to_string_lossy().into_owned(),
+                        root.join(&copy).to_string_lossy().into_owned(),
+                        StageOptions::default(),
+                    ),
+                )
+                .await
+                .expect_err("A move onto the copy's name is refused");
+            assert!(refused.is_invalid_arguments(), "{refused:?}");
+            assert!(
+                !staged_holds(&case.repository, &copy).await,
+                "{copy} is staged"
+            );
+        })
+        .await;
+    }
+
+    /// While a merge conflict is staged at a file, a forced stage naming a copy the merge left
+    /// beside it leaves the copy unstaged, and so does a stage of its directory after a forced
+    /// dirty mark of the copy. The merge commit then succeeds and removes the copies.
+    #[tokio::test]
+    async fn a_stage_leaves_a_merge_copy_unstaged_while_its_merge_conflict_is_staged() {
+        in_execution(async {
+            let case = table_merge(TableChange::ModifyConflict, true).await;
+            let root = case.tempdir.to_path_buf();
+            for copy in merge_copies(&case.path) {
+                stage_paths(&case.repository, &root, &[&copy], false, true).await;
+                assert!(
+                    !staged_holds(&case.repository, &copy).await,
+                    "a forced stage of {copy} stages it"
+                );
+                LORE_CONTEXT
+                    .scope(
+                        forced_execution(),
+                        file::dirty::dirty(
+                            case.repository.clone(),
+                            path_arguments(&root, &[&copy]),
+                        ),
+                    )
+                    .await
+                    .expect("Forced dirty failed");
+                stage_paths(&case.repository, &root, &[&case.directory], false, false).await;
+                assert!(
+                    !staged_holds(&case.repository, &copy).await,
+                    "a stage of the directory stages {copy} marked dirty"
+                );
+            }
+            commit_merge(&case.repository, &case.path).await;
+            assert_no_merge_copies(&case.repository, &root, &case.path).await;
+        })
+        .await;
+    }
+
+    /// Where no merge conflict is staged at the file beside it, a file whose name ends in a merge
+    /// copy suffix is an ordinary file, which a forced stage takes, scanning the tree or naming
+    /// the file, whether the file beside it is committed or absent. So is a file named by a suffix
+    /// alone.
+    #[tokio::test]
+    async fn a_forced_stage_takes_a_file_named_like_a_merge_copy_with_no_merge_conflict_beside_it()
+    {
+        for scan in [true, false] {
+            in_execution(async move {
+                let (repository, tempdir) =
+                    committed_repository("", &["notes.txt".to_string()]).await;
+                let root = tempdir.to_path_buf();
+                let mut names: Vec<String> = merge_copies("notes.txt")
+                    .into_iter()
+                    .chain(merge_copies("absent.txt"))
+                    .collect();
+                names
+                    .extend(lore_revision::repository::MERGE_ARTIFACT_SUFFIXES.map(str::to_string));
+                for name in &names {
+                    write_working_file(&root, name, b"ordinary");
+                }
+                let named: Vec<&str> = if scan {
+                    vec!["."]
+                } else {
+                    names.iter().map(String::as_str).collect()
+                };
+                stage_paths(&repository, &root, &named, scan, true).await;
+                for name in &names {
+                    assert!(
+                        staged_holds(&repository, name).await,
+                        "scan {scan}: {name} is not staged"
+                    );
+                }
+            })
+            .await;
+        }
+    }
+
+    /// A commit after a forced stage of the tree over a conflicted merge in view, resolved, reads
+    /// no copy the merge left beside the file. Each file the commit has found in the working tree
+    /// is held from being read until no such copy is left there, so that a commit reading one
+    /// would find it gone. The commit succeeds and holds none of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_commit_over_a_conflicted_merge_reads_no_merge_copy_it_removes() {
+        in_execution(async {
+            let case = table_merge(TableChange::ModifyConflict, true).await;
+            let root = case.tempdir.to_path_buf();
+            stage_paths(&case.repository, &root, &["."], true, true).await;
+            let copy = merge_copies(&case.path);
+            let (reached, mut steps) = tokio::sync::mpsc::unbounded_channel();
+            let _held = lore_revision::test_util::hold_commit_reads(case.repository.id, reached);
+            let repository = case.repository.clone();
+            let mut commit = lore_base::lore_spawn!(async move {
+                commit::commit_boxed(
+                    repository.clone(),
+                    repository
+                        .try_write_token()
+                        .expect("The repository was opened for writing"),
+                    CommitOptions::new("Merge".to_string()),
+                )
+                .await
+            });
+            let committed = loop {
+                let step = tokio::select! {
+                    committed = &mut commit => break committed.expect("The commit task failed"),
+                    step = steps.recv() => step,
+                };
+                let Some((lore_revision::test_util::CommitStep::FileFound(path), answer)) = step
+                else {
+                    continue;
+                };
+                if copy.iter().any(|file| file == path.as_str()) {
+                    let removed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        while root.join(path.as_str()).exists() {
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await;
+                    assert!(removed.is_ok(), "{path} is left in the working tree");
+                }
+                let _ = answer.send(());
+            };
+            committed.expect("Commit failed");
+            assert_no_merge_copies(&case.repository, &root, &case.path).await;
+        })
+        .await;
+    }
+
     /// Rebasing the staged state, as a sync or a branch switch does, carries a dirty mark on a
     /// committed file below a directory an ignore rule names, and leaves out an add marked dirty
     /// beside it under force: the tree tracks the file, so the rule has no say over it, and the add
