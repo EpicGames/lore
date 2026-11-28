@@ -11,6 +11,7 @@ pub(crate) mod record;
 #[cfg(feature = "test-util")]
 pub mod record;
 pub mod reset;
+pub mod scope_report;
 
 use std::cmp::PartialEq;
 use std::collections::HashMap;
@@ -465,8 +466,11 @@ pub const RESTORING: &str = "restoring";
 pub const RELEASED: &str = "released";
 pub const STACK: &str = "stack";
 pub const ID: &str = "id";
-/// The id of the branch's scope, a 16-byte binary value that only the branch's creation writes. A
-/// branch in the default scope of its repository holds none.
+/// The id of the branch's scope, a 16-byte binary value that only the branch's creation writes, and
+/// in an instance's local metadata the branch's first push. The server's metadata records it only
+/// for a scope other than the default scope of the repository. An instance's local metadata records
+/// the scope a create names, the default scope included, and the scope the server assigned where
+/// it isn't the default.
 pub const SCOPE: &str = "scope";
 
 pub const CATEGORY_DEFAULT: &str = "";
@@ -2130,34 +2134,33 @@ pub fn protected(metadata: &Metadata) -> bool {
     metadata.get_bool(PROTECT).unwrap_or_default()
 }
 
-/// The scope of the branch of `repository` that `metadata` describes: the id it holds under
-/// [`SCOPE`], and the default scope's ([`scope::default_scope_id`]) where it holds none.
+/// The scope of the branch of `repository` that `metadata` describes: the id it records under
+/// [`SCOPE`] ([`recorded_scope`]), and the default scope's ([`scope::default_scope_id`]) where it
+/// records none.
 ///
 /// # Errors
 ///
-/// `Internal` where the value isn't a 16-byte binary id.
+/// Metadata that fails to read.
 pub fn scope(metadata: &Metadata, repository: RepositoryId) -> Result<scope::ScopeId, BranchError> {
     Ok(recorded_scope(metadata)?.unwrap_or_else(|| scope::default_scope_id(repository)))
 }
 
-/// The scope `metadata` records under [`SCOPE`], `None` where it records none.
+/// The scope `metadata` records under [`SCOPE`] ([`scope_id`]), `None` where it records none.
 ///
 /// # Errors
 ///
-/// `Internal` where the value isn't a 16-byte binary id.
+/// Metadata that fails to read.
 pub fn recorded_scope(metadata: &Metadata) -> Result<Option<scope::ScopeId>, BranchError> {
-    match metadata
+    Ok(metadata
         .find_typed(SCOPE)
         .forward_any::<BranchError>("reading the branch scope")?
-    {
-        Some((value, MetadataType::Binary)) => Metadata::to_context(value)
-            .map(Some)
-            .forward::<BranchError>("reading the branch scope"),
-        Some(_) => Err(BranchError::internal(
-            "the branch scope is not a binary value",
-        )),
-        None => Ok(None),
-    }
+        .and_then(|(value, _)| scope_id(value)))
+}
+
+/// The scope id a [`SCOPE`] value holds, read as a branch name mapping's value is: its first 16
+/// bytes, whatever its type, and `None` where the value is shorter or they are zero.
+fn scope_id(value: &[u8]) -> Option<scope::ScopeId> {
+    Some(scope::ScopeId::from(value)).filter(|scope| !scope.is_zero())
 }
 
 /// The scope of `branch` in `repository`, as [`scope`] reads it from the branch's metadata, whose
@@ -2166,8 +2169,7 @@ pub fn recorded_scope(metadata: &Metadata) -> Result<Option<scope::ScopeId>, Bra
 ///
 /// # Errors
 ///
-/// A failed or corrupt read, a metadata blob the immutable store doesn't hold, and a value
-/// [`scope`] refuses.
+/// A failed or corrupt read, and a metadata blob the immutable store doesn't hold.
 pub async fn scope_of(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -2180,46 +2182,125 @@ pub async fn scope_of(
     scope(&metadata, repository_id).map(Some)
 }
 
-/// The number of branches of a stack, parent first, that [`inherited_scope`] reads.
+/// The number of branches of a stack, parent first, that [`inherited_scope`] and
+/// [`local_inherited_scope`] read.
 pub const INHERITED_SCOPE_PROBES: usize = 64;
 
 /// The scope a new branch of `repository` with `stack` inherits: that of the first branch of the
-/// stack, parent first, that has metadata, live or archived ([`scope_of`]), among the first
-/// [`INHERITED_SCOPE_PROBES`], and the default scope where none of those has. A stacked branch's
-/// stack is its parent's stack with the parent in front, so a branch that reaches the server
-/// before its parent takes the scope of its nearest ancestor the server holds. Each branch without
-/// metadata costs one read, so the bound caps the reads a client's stack can make.
+/// stack, parent first, that has metadata, live or archived ([`scope_of`]), as
+/// [`first_scope_in_stack`] walks the stack. A stacked branch's stack is its parent's stack with
+/// the parent in front, so a branch that reaches the server before its parent takes the scope of
+/// its nearest ancestor the server holds. Each branch without metadata costs one read, so
+/// [`INHERITED_SCOPE_PROBES`] caps the reads a client's stack can make.
 ///
 /// # Errors
 ///
-/// A read that fails, and a scope value [`scope`] refuses.
-pub async fn inherited_scope(
+/// A read that fails.
+pub fn inherited_scope(
     repository: Arc<RepositoryContext>,
     stack: &[BranchPoint],
-) -> Result<scope::ScopeId, BranchError> {
+) -> impl Future<Output = Result<scope::ScopeId, BranchError>> + '_ {
+    let repository_id = repository.id;
+    first_scope_in_stack(repository_id, stack, move |branch| {
+        scope_of(repository.clone(), branch)
+    })
+}
+
+/// The scope that a new branch of `repository` with `stack` inherits, as far as the instance knows
+/// from its local store alone, which a branch shows until the server creates it
+/// ([`first_scope_in_stack`]): a branch of the stack whose local metadata records a scope answers
+/// it, and one the instance has synchronized with the remote ([`load_stored_last_sync`]), which the
+/// server holds, answers the default scope where its metadata records none. A branch pushed by a
+/// client that predates scopes, or one whose first push failed to record the scope the server
+/// assigned it, can show the default scope where the server assigned another; only the display is
+/// affected.
+///
+/// # Errors
+///
+/// A local read that fails.
+pub fn local_inherited_scope(
+    repository: Arc<RepositoryContext>,
+    stack: &[BranchPoint],
+) -> impl Future<Output = Result<scope::ScopeId, BranchError>> + '_ {
+    let repository_id = repository.id;
+    first_scope_in_stack(repository_id, stack, move |branch| {
+        local_known_scope(repository.clone(), branch)
+    })
+}
+
+/// The scope of `branch` the local store knows: the one its local metadata records, the default
+/// scope where it records none and the branch has a stored last synchronized revision, and `None`
+/// otherwise, as for a branch the server doesn't hold yet.
+async fn local_known_scope(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<Option<scope::ScopeId>, BranchError> {
+    if let Some((_, metadata)) = local_metadata(repository.clone(), branch).await?
+        && let Some(scope) = recorded_scope(&metadata)?
+    {
+        return Ok(Some(scope));
+    }
+    let repository_id = repository.id;
+    Ok((!load_stored_last_sync(repository, branch).await.is_zero())
+        .then(|| scope::default_scope_id(repository_id)))
+}
+
+/// The first scope `probe` answers for a branch of `stack`, parent first, among the first
+/// [`INHERITED_SCOPE_PROBES`], and the default scope of `repository` where it answers none of
+/// those.
+///
+/// # Errors
+///
+/// The first error `probe` answers.
+async fn first_scope_in_stack<Probe, Probed>(
+    repository: RepositoryId,
+    stack: &[BranchPoint],
+    mut probe: Probe,
+) -> Result<scope::ScopeId, BranchError>
+where
+    Probe: FnMut(BranchId) -> Probed,
+    Probed: Future<Output = Result<Option<scope::ScopeId>, BranchError>>,
+{
     for point in stack.iter().take(INHERITED_SCOPE_PROBES) {
-        if let Some(scope) = scope_of(repository.clone(), point.branch).await? {
+        if let Some(scope) = probe(point.branch).await? {
             return Ok(scope);
         }
     }
-    Ok(scope::default_scope_id(repository.id))
+    Ok(scope::default_scope_id(repository))
 }
 
-/// Records `scope` in `metadata`, that of a new branch of `repository`, under [`SCOPE`]. `None` and
-/// the default scope record nothing: a branch without [`SCOPE`] is in the default scope.
-fn record_scope(
-    metadata: &mut Metadata,
-    repository: RepositoryId,
-    scope: Option<scope::ScopeId>,
-) -> Result<(), BranchError> {
-    match scope {
-        Some(scope) if scope != scope::default_scope_id(repository) => metadata
+/// Records `scope` in `metadata` under [`SCOPE`], the default scope included, and removes the key
+/// for `None`, which a branch without [`SCOPE`] reads as the default scope.
+fn record_scope(metadata: &mut Metadata, scope: Option<scope::ScopeId>) -> Result<(), BranchError> {
+    if let Some(scope) = scope {
+        return metadata
             .set_binary(SCOPE, scope.data())
-            .forward::<BranchError>("Failed to populate branch scope metadata"),
-        _ => Ok(()),
+            .forward::<BranchError>("Failed to populate branch scope metadata");
     }
+    metadata.remove_key(SCOPE);
+    Ok(())
 }
 
+/// Whether `scope` names a scope other than the one `metadata`, the metadata of a branch of
+/// `repository`, records ([`scope`]). A scope a create inherits names none.
+fn changes_scope(
+    repository: RepositoryId,
+    metadata: &Metadata,
+    scope: CreateScope,
+) -> Result<bool, BranchError> {
+    let CreateScope::Named(named) = scope else {
+        return Ok(false);
+    };
+    Ok(named.unwrap_or_else(|| scope::default_scope_id(repository))
+        != self::scope(metadata, repository)?)
+}
+
+/// The descriptive fields of `branch` that `metadata` holds, with its latest revision: among them
+/// the scope that [`SCOPE`] records ([`scope_id`]).
+///
+/// # Errors
+///
+/// A latest revision that fails to read.
 pub async fn branch_metadata(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -2233,6 +2314,7 @@ pub async fn branch_metadata(
     let mut creator = String::default();
     let mut created = 0u64;
     let mut stack = vec![];
+    let mut scope = None;
     metadata.walk(|key, value, _value_type| {
         if key.eq(NAME.as_bytes()) {
             name = String::from_utf8_lossy(value).to_string();
@@ -2248,6 +2330,8 @@ pub async fn branch_metadata(
             created = u64::from_le_bytes(value.try_into().unwrap_or_default());
         } else if key.eq(STACK.as_bytes()) {
             stack = stack_from_bytes(value);
+        } else if key.eq(SCOPE.as_bytes()) {
+            scope = scope_id(value);
         }
     });
 
@@ -2258,9 +2342,10 @@ pub async fn branch_metadata(
         });
     }
 
-    Ok(BranchMetadata::new(
-        branch, name, category, head, creator, created, stack,
-    ))
+    Ok(BranchMetadata {
+        scope,
+        ..BranchMetadata::new(branch, name, category, head, creator, created, stack)
+    })
 }
 
 pub const MAX_NAME_LEN: usize = 1000;
@@ -2277,7 +2362,7 @@ pub fn is_valid_name(name: &str) -> bool {
     true
 }
 
-/// [`create_at`] with no scope recorded, returning the branch it made.
+/// [`create_at`] naming no scope, returning the branch it made.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments beside the future of
 /// [`create_at`]. An `async` block awaiting that future would hold it twice.
@@ -2304,12 +2389,31 @@ pub fn create(
             creator,
             created,
             stack,
-            None,
+            CreateScope::Inherited(None),
             dry_run,
             create_linked,
         ),
         |created| created.map(|created| created.branch),
     )
+}
+
+/// The scope a create gives its branch, which [`create_at`] records under [`SCOPE`]. `None` records
+/// none, which a branch reads as the default scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateScope {
+    /// A scope the create names, which a restore records as a new branch does.
+    Named(Option<scope::ScopeId>),
+    /// The scope a new branch inherits. A restore keeps the scope the branch holds.
+    Inherited(Option<scope::ScopeId>),
+}
+
+impl CreateScope {
+    /// The scope the record of a new branch holds.
+    fn recorded(self) -> Option<scope::ScopeId> {
+        match self {
+            Self::Named(scope) | Self::Inherited(scope) => scope,
+        }
+    }
 }
 
 /// A branch [`create_at`] made, and where it left the instance.
@@ -2335,8 +2439,9 @@ pub struct CreatedBranch {
 ///    run write the record (`create_record`), claiming the name from that value. A record that
 ///    fails to write deletes the linked branches.
 ///
-/// The record holds `scope` as the new branch's scope, as `create_record` records it. A restore
-/// keeps the scope the branch holds.
+/// The record holds the scope `scope` gives the new branch, as `create_record` records it. A
+/// restore records a scope the create names ([`CreateScope::Named`]), and keeps the scope the
+/// branch holds otherwise.
 ///
 /// A name that isn't valid, or a zero `branch`, fails with [`InvalidArguments`] before anything is
 /// written. In step 3, a parent that is zero, the branch itself, or a personal branch, or a zero
@@ -2351,7 +2456,7 @@ pub async fn create_at(
     creator: &str,
     created: u64,
     stack: Vec<BranchPoint>,
-    scope: Option<scope::ScopeId>,
+    scope: CreateScope,
     dry_run: bool,
     create_linked: bool,
 ) -> Result<CreatedBranch, BranchError> {
@@ -2364,6 +2469,7 @@ pub async fn create_at(
         category,
         creator,
         created,
+        scope,
         dry_run,
     )
     .await?
@@ -2526,7 +2632,7 @@ pub async fn create_at(
             creator,
             created,
             stack,
-            scope,
+            scope.recorded(),
             head,
             BranchLatestStatus::Divergent,
             name_expected,
@@ -2678,9 +2784,13 @@ async fn has_value(
 /// [`BranchAlreadyExists`] naming `name`, and the first swap is set back. One that finds the
 /// mapping naming the branch keeps it: once a restore has recorded itself no other can finish, so
 /// that mapping is a claim a settled restore made after its settle, and the recorded restore takes
-/// it as its own. A branch without a latest revision is restored by the claim alone. A swap or
-/// claim that fails other than as described may have landed, and is left for a later restore or
-/// archive to settle. A dry run makes the checks alone, and stores nothing.
+/// it as its own. A branch without a latest revision is restored by the claim alone, so a restore
+/// of one that names another scope than the branch's fails with [`BranchAlreadyExists`] naming the
+/// branch, as one that renames it does. A swap or claim that fails other than as described may have
+/// landed, and is left for a later restore or archive to settle. A dry run makes the checks alone,
+/// and stores nothing.
+///
+/// The first swap records a scope `scope` names ([`CreateScope::Named`]) as the branch's.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
@@ -2691,6 +2801,7 @@ fn restore_existing_branch(
     category: &str,
     creator: &str,
     created: u64,
+    scope: CreateScope,
     dry_run: bool,
 ) -> impl Future<Output = Result<bool, BranchError>> {
     async move {
@@ -2705,6 +2816,12 @@ fn restore_existing_branch(
                     }
                     RestoreCheck::Planned(plan) => plan,
                 };
+            if !plan.latest && changes_scope(repository.id, &plan.metadata, scope)? {
+                lore_debug!("Branch {branch} has no latest revision, so its scope isn't changed");
+                return Err(BranchError::from(BranchAlreadyExists {
+                    branch: branch.to_string(),
+                }));
+            }
             if dry_run {
                 return Ok(true);
             }
@@ -2728,6 +2845,9 @@ fn restore_existing_branch(
             let expected =
                 local_metadata_expected(repository.clone(), branch, read, read_locally).await;
             metadata.remove_key(RELEASED);
+            if let CreateScope::Named(named) = scope {
+                record_scope(&mut metadata, named)?;
+            }
             metadata
                 .set_string(RESTORING, name)
                 .forward::<BranchError>("Failed to record the restore in branch metadata")?;
@@ -3249,23 +3369,23 @@ async fn local_metadata_expected(
     }
 }
 
-/// Writes the record of a new branch: its metadata, which holds `scope` where it is set and isn't
-/// the default scope ([`record_scope`]), swapped into the metadata key of `branch` from zero, then
-/// the mapping of `name` to `branch`, claimed from `name_expected`, then `latest` as its latest
-/// revision with `status`. Sends no event. The latest revision comes last, once the name
-/// is claimed: a restore that renames a branch refuses one without a latest revision, so it can't
+/// Writes the record of a new branch: its metadata, which holds `scope` where it is set, the
+/// default scope included ([`record_scope`]), swapped into the metadata key of `branch` from zero,
+/// then the mapping of `name` to `branch`, claimed from `name_expected`, then `latest` as its
+/// latest revision with `status`. Sends no event. The latest revision comes last, once the name is
+/// claimed: a restore that renames a branch refuses one without a latest revision, so it can't
 /// rename a branch whose create is between its metadata and its claim (`check_restore`).
 ///
 /// A metadata key that holds any value but zero, as another create of `branch` leaves it, is left
-/// as it is, and the write fails with [`BranchAlreadyExists`] naming `branch`, claiming nothing
-/// and writing no latest revision.
+/// as it is, and the write fails with [`BranchAlreadyExists`] naming `branch`, claiming nothing and
+/// writing no latest revision.
 ///
 /// `name_expected` is the value the caller read from the mapping: zero for none, or the id of a
-/// stale mapping, whose branch has no metadata. A failed claim swaps the metadata
-/// key back to zero, which removes it, writes no latest revision, and fails with the
-/// claim's error: [`BranchAlreadyExists`] where the mapping holds another value. A claim that
-/// landed before its error is left as a stale mapping, to a branch without metadata. A zero
-/// `branch` fails with [`InvalidArguments`] and writes nothing.
+/// stale mapping, whose branch has no metadata. A failed claim swaps the metadata key back to zero,
+/// which removes it, writes no latest revision, and fails with the claim's error:
+/// [`BranchAlreadyExists`] where the mapping holds another value. A claim that landed before its
+/// error is left as a stale mapping, to a branch without metadata. A zero `branch` fails with
+/// [`InvalidArguments`] and writes nothing.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
@@ -3295,7 +3415,7 @@ pub fn create_record(
                 created,
                 stack,
             )?;
-            record_scope(&mut metadata, repository.id, scope)?;
+            record_scope(&mut metadata, scope)?;
             metadata
                 .serialize(repository.clone())
                 .await

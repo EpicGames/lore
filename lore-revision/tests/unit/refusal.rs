@@ -128,9 +128,19 @@ enum BranchQueryAnswer {
 /// A remote revision service that refuses the caller on every request but a branch query, which it
 /// answers with `answer`, and counts its branch queries.
 #[derive(Default)]
-struct RefusingRevision {
+pub(crate) struct RefusingRevision {
     queries: AtomicUsize,
     answer: BranchQueryAnswer,
+}
+
+impl RefusingRevision {
+    /// A service that holds no branch: every branch query answers `NotFound`.
+    pub(crate) fn holding_none() -> Self {
+        Self {
+            answer: BranchQueryAnswer::NotFound,
+            ..Self::default()
+        }
+    }
 }
 
 #[async_trait]
@@ -142,6 +152,7 @@ impl Revision for RefusingRevision {
         _: &str,
         _: &str,
         _: &[BranchPoint],
+        _: Option<lore_revision::scope::ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
         Err(refusal())
     }
@@ -222,14 +233,39 @@ fn refusing_connection(repository: RepositoryId) -> Arc<Connection> {
 }
 
 /// A protocol whose server advertises no authentication, and which refuses the caller the connect
-/// of every service but these, where set: the admin service, which it answers with `admin`, and
-/// the revision service of the repository `served` names, which it answers with the service beside
-/// it. It records the repository of each revision service connect.
+/// of every service but these, where set: the admin service, which it answers with `admin`, the
+/// repository service, which it answers with `repository`, and the revision service of the
+/// repository `served` names, which it answers with the service beside it. It records the
+/// repository of each revision service connect.
 #[derive(Default)]
-struct RefusingProtocol {
+pub(crate) struct RefusingProtocol {
     admin: Option<Arc<dyn Admin>>,
+    repository: Option<Arc<dyn Repository>>,
     served: Option<(RepositoryId, Arc<dyn Revision>)>,
     revision_connects: parking_lot::Mutex<Vec<RepositoryId>>,
+}
+
+impl RefusingProtocol {
+    /// A protocol that answers the repository service with `repository`, and refuses the caller
+    /// the connect of every other service.
+    pub(crate) fn serving_repository(repository: Arc<dyn Repository>) -> Self {
+        Self {
+            repository: Some(repository),
+            ..Self::default()
+        }
+    }
+
+    /// The protocol, answering the revision service of `repository` with `revision` too.
+    pub(crate) fn with_revision(
+        self,
+        repository: RepositoryId,
+        revision: Arc<dyn Revision>,
+    ) -> Self {
+        Self {
+            served: Some((repository, revision)),
+            ..self
+        }
+    }
 }
 
 /// A server environment that advertises no authentication and no endpoint of its own.
@@ -282,7 +318,7 @@ impl Protocol for RefusingProtocol {
         _: &str,
         _: &Arc<SuppliedCredentials>,
     ) -> Result<Arc<dyn Repository>, ProtocolError> {
-        Err(refusal())
+        self.repository.clone().ok_or_else(refusal)
     }
 
     async fn admin(
@@ -324,7 +360,7 @@ fn refusing_services() -> Arc<Connection> {
 }
 
 /// A connection the connection cache holds, which is taken out of the cache when this is dropped.
-struct CachedConnection(Arc<Connection>);
+pub(crate) struct CachedConnection(pub(crate) Arc<Connection>);
 
 impl Drop for CachedConnection {
     fn drop(&mut self) {
@@ -337,7 +373,10 @@ impl Drop for CachedConnection {
 /// connecting from it is handed it, until the [`CachedConnection`] is dropped. The scheme it
 /// registers for `protocol` stays registered, holding `protocol`, until the process ends: the
 /// transport has no way to remove a scheme.
-async fn connected(protocol: Arc<RefusingProtocol>, repository: RepositoryId) -> CachedConnection {
+pub(crate) async fn connected(
+    protocol: Arc<dyn Protocol>,
+    repository: RepositoryId,
+) -> CachedConnection {
     // The protocol a scheme names is process-wide, so each protocol takes a scheme of its own.
     let scheme = format!("refusal-{}", uuid::Uuid::now_v7().simple());
     lore_transport::connection::add(&scheme, protocol).expect("registering the scheme");
@@ -527,7 +566,7 @@ async fn state_linking(repository: &Arc<RepositoryContext>, pin: Hash) -> Hash {
 }
 
 /// `repository`, rooted at `tempdir`, opened again over `remote`.
-fn reopened(
+pub(crate) fn reopened(
     repository: &RepositoryContext,
     tempdir: &TempDir,
     remote: Result<Arc<Connection>, ProtocolError>,

@@ -6,7 +6,10 @@ mod environment_client;
 #[cfg(feature = "test-util")]
 pub mod environment_client;
 mod lock_client;
+#[cfg(not(feature = "test-util"))]
 mod repository_client;
+#[cfg(feature = "test-util")]
+pub mod repository_client;
 #[cfg(not(feature = "test-util"))]
 mod revision_client;
 #[cfg(feature = "test-util")]
@@ -66,6 +69,7 @@ use crate::connection::authenticates_server;
 use crate::error::BranchPushError;
 use crate::error::ProtocolError;
 use crate::error::RepositoryRenameError;
+use crate::error::ScopeRequestError;
 use crate::tls::grpc_client_tls_config;
 use crate::traits::*;
 use crate::types::*;
@@ -1244,6 +1248,12 @@ impl Disconnects for ProtocolError {
     }
 }
 
+impl Disconnects for ScopeRequestError {
+    fn disconnected(&self) -> bool {
+        self.is_disconnected()
+    }
+}
+
 impl Disconnects for BranchPushError {
     fn disconnected(&self) -> bool {
         self.is_disconnected()
@@ -1504,6 +1514,7 @@ impl Revision for GRPCRevision {
         category: &str,
         creator: &str,
         stack: &[BranchPoint],
+        scope: Option<ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
         with_reconnect(
             &self.connection,
@@ -1511,7 +1522,7 @@ impl Revision for GRPCRevision {
                 self.client
                     .read()
                     .await
-                    .branch_create(branch, name, category, creator, stack)
+                    .branch_create(branch, name, category, creator, stack, scope)
                     .await
             },
             |reconnect_id| self.reconnect(reconnect_id),
@@ -1685,6 +1696,15 @@ impl GRPCRepository {
         {
             return None;
         }
+        Some(self.authorized_client(repository).await)
+    }
+
+    /// A client for the calls about `repository` that name the repository in their metadata and
+    /// carry its authorization token, as the revision service's calls do.
+    async fn authorized_client(
+        &self,
+        repository: RepositoryId,
+    ) -> repository_client::RepositoryService<AuthzInterceptor> {
         let auth = self
             .connection
             .repository_authz(
@@ -1694,11 +1714,11 @@ impl GRPCRepository {
                 &self.credentials,
             )
             .await;
-        Some(repository_client::RepositoryService::for_partition(
+        repository_client::RepositoryService::for_partition(
             self.connection.channel(),
             repository,
             auth,
-        ))
+        )
     }
 }
 
@@ -1820,6 +1840,80 @@ impl Repository for GRPCRepository {
                             .await
                     }
                 }
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_create(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError> {
+        with_reconnect(
+            &self.connection,
+            || async {
+                self.authorized_client(repository)
+                    .await
+                    .scope_create(id, name)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_get(
+        &self,
+        repository: RepositoryId,
+        query: ScopeQuery<'_>,
+    ) -> Result<Scope, ScopeRequestError> {
+        with_reconnect(
+            &self.connection,
+            || async {
+                self.authorized_client(repository)
+                    .await
+                    .scope_get(query)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_rename(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError> {
+        with_reconnect(
+            &self.connection,
+            || async {
+                self.authorized_client(repository)
+                    .await
+                    .scope_rename(id, name)
+                    .await
+            },
+            |reconnect_id| self.reconnect(reconnect_id),
+        )
+        .await
+    }
+
+    async fn scope_archive(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+    ) -> Result<Scope, ScopeRequestError> {
+        with_reconnect(
+            &self.connection,
+            || async {
+                self.authorized_client(repository)
+                    .await
+                    .scope_archive(id)
+                    .await
             },
             |reconnect_id| self.reconnect(reconnect_id),
         )

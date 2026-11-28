@@ -140,7 +140,10 @@ pub async fn branch_create_implementation(
     let category = req.category;
     let creator = req.creator.unwrap_or_else(|| context.user_id.clone());
     let stack: Vec<BranchPoint> = req.stack.into_iter().map(BranchPoint::from).collect();
-    let scope = req.scope.as_deref().map(requested_scope_id).transpose()?;
+    let scope = req
+        .scope
+        .map(|scope| requested_scope_id(&scope))
+        .transpose()?;
 
     let branch = BranchId::from(req.id);
 

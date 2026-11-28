@@ -54,7 +54,7 @@ pub const READ_ONLY_KEYS: &[&str] = &[
 
 /// The read-only keys no metadata write may add either: those archives and restores write, which
 /// decide what a later archive or restore of the branch does, and the branch's scope, which only
-/// its creation writes.
+/// its creation and, in an instance's local metadata, its first push write.
 pub const NEVER_ADDED_KEYS: &[&str] = &[
     branch::RESTORED,
     branch::ARCHIVED,

@@ -74,7 +74,9 @@ struct Page {
 /// is never answered. A page item carries the state of a revision the remote holds, and no state
 /// otherwise. A remote with a `refusal` answers every branch query with it, and one built
 /// `deleted` answers that its branch is deleted. It records each name a branch query asks for, and
-/// each anchor a revision list asks for.
+/// each anchor a revision list asks for. It answers a branch create with its branch, at `latest`
+/// with its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
+/// create names.
 pub(crate) struct PagedRemote {
     branch: BranchId,
     latest: Hash,
@@ -96,6 +98,8 @@ pub(crate) struct PagedRemote {
     refusal: Option<ProtocolError>,
     queried_names: std::sync::Mutex<Vec<String>>,
     listed_anchors: std::sync::Mutex<Vec<Anchor>>,
+    created_scopes: std::sync::Mutex<Vec<Option<lore_revision::scope::ScopeId>>>,
+    assigned: Option<lore_revision::scope::ScopeId>,
 }
 
 /// A list left unanswered by a [`PagedRemote`]. When dropped, counts the list as ended and signals
@@ -361,12 +365,20 @@ impl PagedRemote {
             refusal: None,
             queried_names: std::sync::Mutex::default(),
             listed_anchors: std::sync::Mutex::default(),
+            created_scopes: std::sync::Mutex::default(),
+            assigned: None,
         }
     }
 
     /// Hold the branch's metadata at `metadata`.
     pub(crate) fn metadata(mut self, metadata: Hash) -> Self {
         self.metadata = metadata;
+        self
+    }
+
+    /// Answer a branch create in `scope`, whichever scope the create names.
+    pub(crate) fn assigning(mut self, scope: Option<lore_revision::scope::ScopeId>) -> Self {
+        self.assigned = scope;
         self
     }
 
@@ -422,6 +434,14 @@ impl PagedRemote {
 
     pub(crate) fn lists(&self) -> usize {
         self.lists.load(Ordering::Relaxed)
+    }
+
+    /// The scopes the branch creates named, in order.
+    pub(crate) fn created_scopes(&self) -> Vec<Option<lore_revision::scope::ScopeId>> {
+        self.created_scopes
+            .lock()
+            .expect("the created scopes' lock")
+            .clone()
     }
 
     /// The names the branch queries asked for, in order.
@@ -980,8 +1000,19 @@ impl Revision for PagedRemote {
         _: &str,
         _: &str,
         _: &[BranchPoint],
+        scope: Option<lore_revision::scope::ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
-        unreachable!("no test of a paged remote creates a branch")
+        self.created_scopes
+            .lock()
+            .expect("the created scopes' lock")
+            .push(scope);
+        Ok(BranchRecord {
+            id: self.branch,
+            latest: self.latest,
+            metadata: self.metadata,
+            scope: self.assigned,
+            ..BranchRecord::default()
+        })
     }
 
     async fn branch_delete(&self, _: BranchId) -> Result<(), ProtocolError> {

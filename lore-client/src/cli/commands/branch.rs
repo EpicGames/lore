@@ -49,6 +49,7 @@ use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
 use crate::commands::auth;
+use crate::commands::scope;
 use crate::println;
 use crate::progress_bar::ProgressBar;
 use crate::progress_bar::progress_debug;
@@ -73,6 +74,15 @@ pub struct BranchCreateArgs {
     /// Optional explicit branch ID (hex-encoded 16-byte identifier)
     #[clap(long = "id", value_name = "id")]
     id: Option<String>,
+
+    /// Scope to create the branch in, by ID or by the name of a live scope, which the remote is
+    /// asked for. Without it a new branch inherits the scope of its parent, and an archived branch
+    /// that `--id` restores keeps its scope. Push a branch created with `--scope` before the
+    /// branches created off it: a branch the remote creates takes the scope of the nearest branch
+    /// of its stack the remote holds, and keeps it. A server that predates scopes fails the create
+    /// as unsupported, and puts a branch whose first push it receives in the default scope
+    #[clap(long = "scope", value_name = "id|name")]
+    scope: Option<String>,
 }
 
 #[derive(Args)]
@@ -599,6 +609,7 @@ fn handle_branch_create(globals: LoreGlobalArgs, args: &BranchCreateArgs) -> u8 
         branch,
         category,
         id,
+        scope: LoreString::from(&args.scope),
     };
 
     let dry_run = globals.dry_run();
@@ -638,6 +649,14 @@ fn handle_branch_create(globals: LoreGlobalArgs, args: &BranchCreateArgs) -> u8 
                     );
                 }
             }
+            LoreEvent::BranchScope(data) => {
+                println!(
+                    "  {}Scope:{} {}",
+                    CommonStyles::HEADERS,
+                    anstyle::Reset,
+                    scope::branch_scope_line(data),
+                );
+            }
             LoreEvent::LinkBranchCreate(data) => {
                 let outcome = if data.reused != 0 {
                     "reusing existing branch"
@@ -675,10 +694,15 @@ fn handle_branch_info(globals: LoreGlobalArgs, args: &BranchInfoArgs) -> u8 {
 
     let description = Arc::new(Mutex::new(None));
     let description_cb = description.clone();
+    let scope_line = Arc::new(Mutex::new(None));
+    let scope_line_cb = scope_line.clone();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::BranchInfo(data) => {
                 *description_cb.lock() = Some(data.clone());
+            }
+            LoreEvent::BranchScope(data) => {
+                *scope_line_cb.lock() = Some(scope::branch_scope_line(data));
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -741,6 +765,13 @@ fn handle_branch_info(globals: LoreGlobalArgs, args: &BranchInfoArgs) -> u8 {
                 CommonStyles::HEADERS,
                 anstyle::Reset,
                 data.category
+            );
+        }
+        if let Some(scope_line) = scope_line.lock().take() {
+            println!(
+                "  {}Scope:{} {scope_line}",
+                CommonStyles::HEADERS,
+                anstyle::Reset
             );
         }
         if !data.creator.is_empty() {

@@ -788,14 +788,28 @@ class Lore:
         self,
         name: str | None = None,
         id: str | None = None,
+        scope: str | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
             ["branch", "create"]
             + ([name] if name else [])
-            + (["--id", id] if id else []),
+            + (["--id", id] if id else [])
+            + (["--scope", scope] if scope else []),
             **kwargs,
         )
+
+    def scope_create(self, name: str, id: str | None = None, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "create", name] + (["--id", id] if id else []), **kwargs)
+
+    def scope_info(self, scope: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "info", scope], **kwargs)
+
+    def scope_rename(self, id: str, name: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "rename", id, name], **kwargs)
+
+    def scope_archive(self, id: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "archive", id], **kwargs)
 
     def branch_switch(
         self,

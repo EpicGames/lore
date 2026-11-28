@@ -172,6 +172,11 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore lock status`↴](#lore-lock-status)
 * [`lore lock query`↴](#lore-lock-query)
 * [`lore lock release`↴](#lore-lock-release)
+* [`lore scope`↴](#lore-scope)
+* [`lore scope create`↴](#lore-scope-create)
+* [`lore scope info`↴](#lore-scope-info)
+* [`lore scope rename`↴](#lore-scope-rename)
+* [`lore scope archive`↴](#lore-scope-archive)
 * [`lore service`↴](#lore-service)
 * [`lore service run`↴](#lore-service-run)
 * [`lore service start`↴](#lore-service-start)
@@ -217,6 +222,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `sync` — Synchronize to a repository state
 * `push` — Push commits to remote
 * `lock` — Lock file
+* `scope` — Manage the scopes of the repository
 * `service` — Manage the repository in a service process
 * `notification` — Notifications
 * `completions` — Generate terminal autocompletions
@@ -757,6 +763,11 @@ Create a new branch
 ###### **Options:**
 
 * `--id <id>` — Optional explicit branch ID (hex-encoded 16-byte identifier)
+* `--scope <id|name>` — Scope to create the branch in, by ID or by the name of a live scope, which the remote is asked
+  for. Without it a new branch inherits the scope of its parent, and an archived branch that `--id` restores keeps its
+  scope. Push a branch created with `--scope` before the branches created off it: a branch the remote creates takes the
+  scope of the nearest branch of its stack the remote holds, and keeps it. A server that predates scopes fails the
+  create as unsupported, and puts a branch whose first push it receives in the default scope
 
 ## `lore branch switch`
 
@@ -2650,6 +2661,68 @@ Release lock on file(s)
 
 * `--branch <branch>` — Branch where lock was acquired
 * `--owner <owner>` — Owner of the lock
+
+## `lore scope`
+
+Manage the scopes of the repository
+
+**Usage:** `lore scope <COMMAND>`
+
+###### **Subcommands:**
+
+* `create` — Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope,
+  restore that scope under the name
+* `info` — Show a scope, named by its ID or by the name of a live scope
+* `rename` — Rename a live scope. The default scope can't be renamed
+* `archive` — Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be
+  archived
+
+## `lore scope create`
+
+Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope, restore
+that scope under the name
+
+**Usage:** `lore scope create [OPTIONS] <name>`
+
+###### **Arguments:**
+
+* `<name>` — Name of the scope
+
+###### **Options:**
+
+* `--id <id>` — Optional explicit scope ID (hex-encoded 16-byte identifier). The ID of an archived scope restores
+  that scope under the name
+
+## `lore scope info`
+
+Show a scope, named by its ID or by the name of a live scope
+
+**Usage:** `lore scope info <id|name>`
+
+###### **Arguments:**
+
+* `<id|name>` — ID of the scope, or name of a live scope
+
+## `lore scope rename`
+
+Rename a live scope. The default scope can't be renamed
+
+**Usage:** `lore scope rename <id> <name>`
+
+###### **Arguments:**
+
+* `<id>` — ID of the scope
+* `<name>` — New name of the scope
+
+## `lore scope archive`
+
+Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be archived
+
+**Usage:** `lore scope archive <id>`
+
+###### **Arguments:**
+
+* `<id>` — ID of the scope
 
 ## `lore service`
 

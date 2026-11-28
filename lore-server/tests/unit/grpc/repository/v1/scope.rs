@@ -490,6 +490,66 @@ async fn write_restores_but_does_not_rename_or_archive_a_scope_another_user_crea
     }
 }
 
+/// A caller whose token holds no grant on the repository, its only resource entry naming another
+/// repository, reads no scope, by ID or by name. Any grant on a repository implies `read`, so only
+/// such a token is refused.
+#[tokio::test]
+async fn a_caller_without_a_grant_on_the_repository_reads_no_scope() {
+    with_fixture(Some((Tier::Resource, &["read"])), async |fixture| {
+        fixture.seed(1, "release", CALLER).await;
+        for query in [
+            Query::Id(scope_id(1).into()),
+            Query::Name("release".to_string()),
+        ] {
+            let mut request = Request::new(ScopeGetRequest { query: Some(query) });
+            request.metadata_mut().insert_bin(
+                REPOSITORY_ID_KEY,
+                tonic::metadata::BinaryMetadataValue::from_bytes(fixture.repository.data()),
+            );
+            let request = Tier::Resource.with_token(request, random::<RepositoryId>(), &["read"]);
+            let read = scope_get::handler(
+                request,
+                &fixture.authorizer,
+                fixture.immutable_store.clone(),
+                fixture.mutable_store.clone(),
+            )
+            .await;
+            assert_eq!(code(read), Code::PermissionDenied);
+        }
+    })
+    .await;
+}
+
+/// The default scope is refused before any authorization: a caller with `write`, who administers
+/// only the scopes it created, and one with `read` alone, who administers none, both find that the
+/// default scope takes no rename and no archive.
+#[tokio::test]
+async fn the_default_scope_is_refused_before_any_authorization() {
+    let write: &'static [&'static str] = &["write"];
+    let read: &'static [&'static str] = &["read"];
+    for (tier, actions) in [
+        (Tier::Resource, write),
+        (Tier::AuthClient, write),
+        (Tier::Resource, read),
+        (Tier::AuthClient, read),
+    ] {
+        with_fixture(Some((tier, actions)), async |fixture| {
+            let default = scope::default_scope_id(fixture.repository);
+            assert_eq!(
+                code(fixture.rename(default, "renamed").await),
+                Code::FailedPrecondition,
+                "{tier:?} {actions:?}"
+            );
+            assert_eq!(
+                code(fixture.archive(default).await),
+                Code::FailedPrecondition,
+                "{tier:?} {actions:?}"
+            );
+        })
+        .await;
+    }
+}
+
 /// The global tier grants `write` to every token holder, so only the per-repository tiers have a
 /// caller with `read` alone.
 #[tokio::test]

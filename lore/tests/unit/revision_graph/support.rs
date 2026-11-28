@@ -635,6 +635,7 @@ impl Revision for NamingRevision {
         _: &str,
         _: &str,
         _: &[BranchPoint],
+        _: Option<lore_revision::scope::ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
         Err(not_served())
     }

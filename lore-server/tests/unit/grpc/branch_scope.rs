@@ -430,6 +430,39 @@ async fn the_default_scope_named_by_id_stores_no_key() {
     .await;
 }
 
+/// A branch that names the default scope off a parent in another scope is in the default scope,
+/// and stores no `scope`.
+#[tokio::test]
+async fn the_default_scope_named_off_a_parent_in_another_scope_is_assigned() {
+    with_fixture(|fixture| async move {
+        let named = fixture.scope(1, "release").await;
+        let parent = new_branch();
+        fixture
+            .create_v1(parent, "release-line", &[], Some(named.data().as_slice()))
+            .await
+            .expect("the parent is created");
+        let default = scope::default_scope_id(fixture.repository);
+        let child = new_branch();
+        fixture
+            .create_v1(
+                child,
+                "back-to-default",
+                &[point(parent)],
+                Some(default.data().as_slice()),
+            )
+            .await
+            .expect("the child is created");
+        assert_eq!(
+            (
+                fixture.stored_scope(child).await,
+                fixture.scope_of(child).await
+            ),
+            (None, default)
+        );
+    })
+    .await;
+}
+
 /// An unknown or archived named scope is refused with `FailedPrecondition`, and a value that isn't
 /// 16 non-zero bytes with `InvalidArgument`, before anything is written.
 #[tokio::test]
@@ -438,11 +471,12 @@ async fn a_named_scope_that_is_not_live_or_not_an_id_is_refused_with_nothing_wri
         let archived = fixture.scope(2, "retired").await;
         fixture.archive_scope(archived).await;
         let unknown = scope_id(3);
-        let refusals: [(&[u8], Code); 4] = [
+        let refusals: [(&[u8], Code); 5] = [
             (unknown.data(), Code::FailedPrecondition),
             (archived.data(), Code::FailedPrecondition),
             (&[0u8; 16], Code::InvalidArgument),
             (&[1u8; 15], Code::InvalidArgument),
+            (&[1u8; 17], Code::InvalidArgument),
         ];
         for (named, expected) in refusals {
             let branch = new_branch();
@@ -593,26 +627,54 @@ async fn a_default_scope_branch_stores_no_key() {
     .await;
 }
 
-/// A create that restores an archived branch keeps the scope the branch holds: naming none or the
-/// same restores it, the same even once that scope is archived, and naming another is refused with
-/// `FailedPrecondition` and leaves it archived.
+/// A create that restores an archived branch puts it in the scope it names, stored in its metadata,
+/// and none for the default scope. One that names none keeps the branch's scope, through either
+/// surface. One that names an archived scope is refused with `FailedPrecondition` and leaves the
+/// branch archived.
 #[tokio::test]
-async fn a_restore_keeps_the_branch_scope_and_refuses_another() {
+async fn a_restore_takes_the_scope_it_names_and_keeps_its_own_otherwise() {
     with_fixture(|fixture| async move {
-        let held = fixture.scope(1, "release").await;
-        let other = fixture.scope(2, "sandbox").await;
+        let release = fixture.scope(1, "release").await;
+        let default = scope::default_scope_id(fixture.repository);
         let stack = [point(fixture.main().await)];
         let branch = new_branch();
         fixture
-            .create_v1(branch, "feature", &stack, Some(held.data().as_slice()))
+            .create_v1(branch, "feature", &stack, None)
             .await
             .expect("the branch is created");
         fixture.archive(branch).await;
 
+        fixture
+            .create_v1(branch, "feature", &stack, Some(release.data().as_slice()))
+            .await
+            .expect("the branch is restored in the scope it names");
+        assert_eq!(
+            fixture.stored_scope(branch).await.as_deref(),
+            Some(release.data().as_slice())
+        );
+        fixture.archive(branch).await;
+
+        for surface in SURFACES {
+            fixture
+                .create(surface, branch, "feature", &stack)
+                .await
+                .expect("the branch is restored");
+            assert_eq!(fixture.scope_of(branch).await, release, "{surface:?}");
+            fixture.archive(branch).await;
+        }
+
+        fixture
+            .create_v1(branch, "feature", &stack, Some(default.data().as_slice()))
+            .await
+            .expect("the branch is restored in the default scope");
+        assert_eq!(fixture.stored_scope(branch).await, None);
+        fixture.archive(branch).await;
+
+        fixture.archive_scope(release).await;
         assert_eq!(
             code(
                 fixture
-                    .create_v1(branch, "feature", &stack, Some(other.data().as_slice()))
+                    .create_v1(branch, "feature", &stack, Some(release.data().as_slice()))
                     .await
             ),
             Code::FailedPrecondition
@@ -621,101 +683,35 @@ async fn a_restore_keeps_the_branch_scope_and_refuses_another() {
             !fixture.name_is_claimed("feature").await,
             "the branch stays archived"
         );
-
-        fixture
-            .create_v1(branch, "feature", &stack, Some(held.data().as_slice()))
-            .await
-            .expect("the branch is restored");
-        assert_eq!(fixture.scope_of(branch).await, held);
-        fixture.archive(branch).await;
-
-        for surface in SURFACES {
-            fixture
-                .create(surface, branch, "feature", &stack)
-                .await
-                .expect("the branch is restored");
-            assert_eq!(fixture.scope_of(branch).await, held, "{surface:?}");
-            fixture.archive(branch).await;
-        }
-
-        fixture.archive_scope(held).await;
-        fixture
-            .create_v1(branch, "feature", &stack, Some(held.data().as_slice()))
-            .await
-            .expect("the branch is restored in its archived scope");
-        assert_eq!(fixture.scope_of(branch).await, held);
     })
     .await;
 }
 
-/// A create of the id of a live branch that names another scope is refused with
-/// `FailedPrecondition`, and one that names the branch's scope with `AlreadyExists`.
+/// A create of the id of a live branch is refused with `AlreadyExists` whatever scope it names, and
+/// leaves the branch in its scope.
 #[tokio::test]
-async fn a_create_of_a_live_branch_naming_another_scope_is_refused() {
+async fn a_create_of_a_live_branch_is_refused_whatever_scope_it_names() {
     with_fixture(|fixture| async move {
         let held = fixture.scope(1, "release").await;
         let other = fixture.scope(2, "sandbox").await;
+        let default = scope::default_scope_id(fixture.repository);
         let branch = new_branch();
         fixture
             .create_v1(branch, "feature", &[], Some(held.data().as_slice()))
             .await
             .expect("the branch is created");
-        let named = [
-            (other, Code::FailedPrecondition),
-            (held, Code::AlreadyExists),
-        ];
-        for (scope, expected) in named {
+        for scope in [other, held, default] {
             assert_eq!(
                 code(
                     fixture
                         .create_v1(branch, "feature", &[], Some(scope.data().as_slice()))
                         .await
                 ),
-                expected,
+                Code::AlreadyExists,
                 "{scope}"
             );
             assert_eq!(fixture.scope_of(branch).await, held, "{scope}");
         }
-    })
-    .await;
-}
-
-/// A default-scope branch, live or archived, refuses a create that names another scope with
-/// `FailedPrecondition` and stays in the default scope.
-#[tokio::test]
-async fn a_default_scope_branch_refuses_another_scope() {
-    with_fixture(|fixture| async move {
-        let other = fixture.scope(1, "release").await;
-        let default = scope::default_scope_id(fixture.repository);
-        let stack = [point(fixture.main().await)];
-        let branch = new_branch();
-        fixture
-            .create_v1(branch, "feature", &stack, None)
-            .await
-            .expect("the branch is created");
-        for archived in [false, true] {
-            if archived {
-                fixture.archive(branch).await;
-            }
-            assert_eq!(
-                code(
-                    fixture
-                        .create_v1(branch, "feature", &stack, Some(other.data().as_slice()))
-                        .await
-                ),
-                Code::FailedPrecondition,
-                "archived: {archived}"
-            );
-            assert_eq!(
-                fixture.scope_of(branch).await,
-                default,
-                "archived: {archived}"
-            );
-        }
-        assert!(
-            !fixture.name_is_claimed("feature").await,
-            "the branch stays archived"
-        );
     })
     .await;
 }
@@ -771,8 +767,9 @@ async fn an_archived_parent_passes_its_scope_on() {
     .await;
 }
 
-/// A parent whose scope can't be read fails the create through either surface, which writes
-/// nothing, rather than moving on to the next branch of the stack.
+/// A parent whose metadata the store doesn't hold, so that its scope can't be read, fails the
+/// create through either surface, which writes nothing, rather than moving on to the next branch of
+/// the stack.
 #[tokio::test]
 async fn a_parent_whose_scope_fails_to_read_fails_the_create() {
     with_fixture(|fixture| async move {
@@ -787,18 +784,7 @@ async fn a_parent_whose_scope_fails_to_read_fails_the_create() {
             .create_v1(parent, "parent", &[], None)
             .await
             .expect("the parent is created");
-        let mut metadata = fixture
-            .metadata(parent)
-            .await
-            .expect("the parent has metadata");
-        metadata
-            .set_binary(branch::SCOPE, &[1u8; 15])
-            .expect("set scope");
-        let hash = metadata
-            .serialize(fixture.context())
-            .await
-            .expect("serialize");
-        branch::mutable_store_metadata(fixture.context(), parent, hash)
+        branch::mutable_store_metadata(fixture.context(), parent, Hash::from([4u8; 32]))
             .await
             .expect("store the metadata");
 
@@ -888,8 +874,8 @@ async fn the_walk_stops_at_a_default_scope_parent() {
     .await;
 }
 
-/// A create naming a scope for a branch whose own scope can't be read fails as internal, and
-/// leaves the branch's metadata and its name as they were.
+/// A create naming a scope for a branch whose metadata the store doesn't hold, so that its own scope
+/// can't be read, fails, and leaves the branch's metadata and its name as they were.
 #[tokio::test]
 async fn a_named_create_of_a_branch_whose_scope_fails_to_read_fails() {
     with_fixture(|fixture| async move {
@@ -901,17 +887,7 @@ async fn a_named_create_of_a_branch_whose_scope_fails_to_read_fails() {
             .await
             .expect("the branch is created");
         fixture.archive(branch).await;
-        let mut metadata = fixture
-            .metadata(branch)
-            .await
-            .expect("the branch has metadata");
-        metadata
-            .set_binary(branch::SCOPE, &[1u8; 15])
-            .expect("set scope");
-        let hash = metadata
-            .serialize(fixture.context())
-            .await
-            .expect("serialize");
+        let hash = Hash::from([4u8; 32]);
         branch::mutable_store_metadata(fixture.context(), branch, hash)
             .await
             .expect("store the metadata");

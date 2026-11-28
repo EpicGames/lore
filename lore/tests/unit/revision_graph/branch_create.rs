@@ -46,6 +46,7 @@ use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::KeyType;
 use lore_base::types::Partition;
+use lore_base::types::ScopeId;
 use lore_error_set::FfiError;
 use lore_error_set::Internal;
 use lore_revision::branch;
@@ -1550,25 +1551,34 @@ fn settle_refuses_a_zero_branch_point_no_location_checked() {
 
 /// A remote revision service that holds `parent` live, at `latest` and in `category`, answers a
 /// query of any other branch or of a name `NotFound`, and creates each branch it's asked to with
-/// `creator` as its creator, recording the creator each create sent and each query. It serves no
-/// other request.
+/// `creator` as its creator and in `assigned`, recording the creator and the scope each create
+/// sent, and each query. It serves no other request.
 struct CreatingRevision {
     parent: BranchId,
     latest: Hash,
     category: &'static str,
     creator: &'static str,
+    assigned: Option<ScopeId>,
     sent: Mutex<Vec<String>>,
+    named: Mutex<Vec<Option<ScopeId>>>,
     queries: Mutex<usize>,
 }
 
 impl CreatingRevision {
-    fn new(parent: BranchId, latest: Hash, category: &'static str) -> Arc<Self> {
+    fn new(
+        parent: BranchId,
+        latest: Hash,
+        category: &'static str,
+        assigned: Option<ScopeId>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             parent,
             latest,
             category,
             creator: "remote-ana",
+            assigned,
             sent: Mutex::default(),
+            named: Mutex::default(),
             queries: Mutex::default(),
         })
     }
@@ -1583,8 +1593,10 @@ impl Revision for CreatingRevision {
         category: &str,
         creator: &str,
         stack: &[BranchPoint],
+        scope: Option<lore_revision::scope::ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
         self.sent.lock().unwrap().push(creator.to_owned());
+        self.named.lock().unwrap().push(scope);
         Ok(BranchRecord {
             id: branch,
             name: name.to_owned(),
@@ -1593,6 +1605,7 @@ impl Revision for CreatingRevision {
             created: CREATED,
             latest: stack.first().map_or_default(|point| point.revision),
             stack: stack.to_vec(),
+            scope: self.assigned,
             ..Default::default()
         })
     }
@@ -1666,7 +1679,7 @@ async fn the_creator_falls_back_to_the_connection_identity_and_the_local_store_r
 {
     let repository = new_repository();
     let parent = new_branch();
-    let service = CreatingRevision::new(parent, hash(1), CATEGORY);
+    let service = CreatingRevision::new(parent, hash(1), CATEGORY, None);
     let store = Arc::new(store_with_remote_as(repository, service.clone(), "conn-bob").await);
     let write = local_write_context(&store, repository);
     in_setup_context(create(
@@ -1709,6 +1722,53 @@ async fn the_creator_falls_back_to_the_connection_identity_and_the_local_store_r
     close_handle(handle).await;
 }
 
+/// The local store records the scope the remote assigned a branch it created, and none where the
+/// remote assigned none.
+#[tokio::test]
+async fn the_local_store_records_the_scope_the_remote_assigned() {
+    for assigned in [Some(ScopeId::from([7; 16])), None] {
+        let repository = new_repository();
+        let parent = new_branch();
+        let service = CreatingRevision::new(parent, hash(1), CATEGORY, assigned);
+        let store = Arc::new(store_with_remote_as(repository, service.clone(), "conn-bob").await);
+        let write = local_write_context(&store, repository);
+        in_setup_context(create(
+            &write,
+            parent,
+            "parent",
+            "alice",
+            Vec::new(),
+            hash(1),
+            BranchLatestStatus::Convergent,
+        ))
+        .await;
+        let handle = handle::register(store.clone());
+
+        let (status, events) =
+            create_branch(handle, repository, "feature", latest_of(parent)).await;
+
+        assert_eq!(status, 0, "assigned {assigned:?}");
+        let created = branch_records(&events)[1].branch;
+        let stored = in_setup_context(branch::local_metadata(
+            local_read_context(&store, repository),
+            created,
+        ))
+        .await
+        .expect("reads the metadata")
+        .expect("the branch has metadata")
+        .1;
+        assert_eq!(
+            (
+                branch::recorded_scope(&stored).ok(),
+                service.named.lock().unwrap().clone()
+            ),
+            (Some(assigned), vec![None]),
+            "assigned {assigned:?}"
+        );
+        close_handle(handle).await;
+    }
+}
+
 /// A creator the remote connection gives that is longer than 1000 bytes fails with
 /// `InvalidArguments` before any read at the remote: no query, no create, and no location complete
 /// event.
@@ -1716,7 +1776,7 @@ async fn the_creator_falls_back_to_the_connection_identity_and_the_local_store_r
 async fn a_connection_creator_over_the_limit_fails_before_any_read() {
     let repository = new_repository();
     let parent = new_branch();
-    let service = CreatingRevision::new(parent, hash(1), CATEGORY);
+    let service = CreatingRevision::new(parent, hash(1), CATEGORY, None);
     let long = "c".repeat(1001);
     let handle = handle::register(Arc::new(
         store_with_remote_as(repository, service.clone(), &long).await,
@@ -1737,7 +1797,7 @@ async fn a_connection_creator_over_the_limit_fails_before_any_read() {
 async fn a_personal_parent_at_the_remote_fails_invalid_arguments() {
     let repository = new_repository();
     let parent = new_branch();
-    let service = CreatingRevision::new(parent, hash(1), branch::personal_category());
+    let service = CreatingRevision::new(parent, hash(1), branch::personal_category(), None);
     let handle = handle::register(Arc::new(
         store_with_remote_as(repository, service.clone(), "conn-bob").await,
     ));

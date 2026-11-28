@@ -357,6 +357,9 @@ pub enum LoreCommands {
     /// Lock file
     Lock(lock::LockFileArgs),
 
+    /// Manage the scopes of the repository
+    Scope(scope::ScopeArgs),
+
     /// Manage the repository in a service process
     Service(service::ServiceArgs),
 
@@ -396,6 +399,7 @@ pub fn handle_lore_commands(cmd: &LoreCommands, globals: LoreGlobalArgs) -> u8 {
         LoreCommands::Login(args) => auth::handle_login_command(globals, args),
         LoreCommands::Logfile(sub_cmd) => logfile::handle_logfile_commands(&sub_cmd.command),
         LoreCommands::Lock(sub_cmd) => lock::handle_lock_file_commands(globals, &sub_cmd.command),
+        LoreCommands::Scope(sub_cmd) => scope::handle_scope_commands(&sub_cmd.command, globals),
         LoreCommands::Link(sub_cmd) => link::handle_link_commands(&sub_cmd.command, globals),
         LoreCommands::Service(sub_cmd) => {
             service::handle_service_commands(&sub_cmd.command, globals)

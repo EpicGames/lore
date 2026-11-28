@@ -21,6 +21,7 @@ use lore_error_set::prelude::*;
 use lore_storage::CopyOutcome;
 use lore_transport::BranchPushError;
 use lore_transport::BranchPushResponse;
+use lore_transport::BranchRecord;
 use lore_transport::Connection;
 use lore_transport::ProtocolError;
 use lore_transport::Revision;
@@ -33,7 +34,10 @@ use tokio::task::JoinSet;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::branch;
+use crate::branch::BranchError;
 use crate::branch::BranchLatestStatus;
+use crate::branch::record;
+use crate::branch::record::Branches;
 use crate::errors::*;
 use crate::event;
 use crate::find;
@@ -54,6 +58,7 @@ use crate::lore_error;
 use crate::repository;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
+use crate::scope::ScopeId;
 use crate::state;
 use crate::state::Collection;
 use crate::state::LinkReference;
@@ -2091,12 +2096,14 @@ fn send_branch_push_event(target: &PushTarget) {
     .send();
 }
 
-/// Create `branch` on the peer from `metadata`, returning the revision it starts at.
+/// Create `branch` on the peer from `metadata`, in the scope it records, returning the peer's
+/// record of it. Metadata that records no scope names none, and the peer has the branch inherit
+/// one.
 async fn create_branch(
     revision_protocol: &dyn Revision,
     branch: BranchId,
     metadata: &BranchMetadata,
-) -> Result<Hash, PushError> {
+) -> Result<BranchRecord, PushError> {
     revision_protocol
         .branch_create(
             branch,
@@ -2104,10 +2111,37 @@ async fn create_branch(
             metadata.category.as_str(),
             metadata.creator.as_str(),
             &metadata.stack,
+            metadata.scope,
         )
         .await
-        .map(|record| record.latest)
         .forward::<PushError>("creating branch on remote")
+}
+
+/// Records `scope`, the scope the peer assigned `branch` on the first push that created it there,
+/// in the branch's local metadata, which records none, swapped from the metadata read. Best effort:
+/// metadata that fails to read, that the local store doesn't hold, or that another write changed
+/// since stays as it is, and the push goes on. It runs on a branch's first push alone, a cold path
+/// the push boxes.
+async fn record_assigned_scope(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    scope: ScopeId,
+) {
+    let recorded: Result<(), BranchError> = async {
+        if let Some((read, mut metadata)) =
+            branch::local_metadata(repository.clone(), branch).await?
+        {
+            branch::record_scope(&mut metadata, Some(scope))?;
+            record::swap_metadata::<Branches>(repository.clone(), branch, read, &metadata).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = recorded {
+        lore_debug!(
+            "Failed to record the scope {scope} the remote assigned branch {branch}: {err}"
+        );
+    }
 }
 
 /// Push `target`: start its push, push each revision of its plan in order, and finish.
@@ -2218,8 +2252,9 @@ async fn start_target(
         .send();
 
         if !dry_run {
-            remote_latest =
+            let BranchRecord { latest, scope, .. } =
                 create_branch(revision_protocol.as_ref(), branch, &plan.branch_metadata).await?;
+            remote_latest = latest;
             if remote_latest != plan.branch_point {
                 return Err(PushError::internal(format!(
                     "Failed to create branch {}, remote latest now at {}",
@@ -2227,6 +2262,11 @@ async fn start_target(
                 )));
             }
 
+            // Recorded before the last sync: a synchronized branch that records no scope reads as
+            // in the default scope.
+            if let Some(scope) = scope.filter(|_| plan.branch_metadata.scope.is_none()) {
+                Box::pin(record_assigned_scope(repository, branch, scope)).await;
+            }
             branch::store_last_sync(repository.clone(), branch, plan.branch_point).await;
             if let Some(report) = report {
                 report.remote_latest = remote_latest;

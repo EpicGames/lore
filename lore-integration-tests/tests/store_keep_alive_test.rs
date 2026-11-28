@@ -109,6 +109,7 @@ mod store_keep_alive_tests {
                 branch: "feature/first".into(),
                 category: LoreString::default(),
                 id: LoreString::default(),
+                scope: LoreString::default(),
             },
             None,
         )
@@ -166,6 +167,7 @@ mod store_keep_alive_tests {
                 branch: "feature/second".into(),
                 category: LoreString::default(),
                 id: LoreString::default(),
+                scope: LoreString::default(),
             },
             None,
         )

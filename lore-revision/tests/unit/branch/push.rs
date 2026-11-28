@@ -366,11 +366,11 @@ mod offer {
     use super::*;
     use crate::branch::with_execution;
 
-    /// A peer that answers each branch push with the next of its answers, and counts the
-    /// branches it creates.
+    /// A peer that answers each branch push with the next of its answers, and records the scope
+    /// each branch create names.
     struct Peer {
         answers: Mutex<VecDeque<Result<BranchPushResponse, BranchPushError>>>,
-        created: AtomicUsize,
+        created: Mutex<Vec<Option<lore_revision::scope::ScopeId>>>,
     }
 
     #[async_trait]
@@ -382,8 +382,9 @@ mod offer {
             _: &str,
             _: &str,
             _: &[BranchPoint],
+            scope: Option<lore_revision::scope::ScopeId>,
         ) -> Result<BranchRecord, ProtocolError> {
-            self.created.fetch_add(1, Ordering::Relaxed);
+            self.created.lock().push(scope);
             Ok(BranchRecord::default())
         }
 
@@ -492,7 +493,7 @@ mod offer {
         for (name, answers, created, recovered, error) in cases {
             let peer = Peer {
                 answers: Mutex::new(answers.into()),
-                created: AtomicUsize::new(0),
+                created: Mutex::default(),
             };
             let recoveries = AtomicUsize::new(0);
 
@@ -520,7 +521,7 @@ mod offer {
                 "{name}: the result"
             );
             assert_eq!(
-                peer.created.load(Ordering::Relaxed),
+                peer.created.lock().len(),
                 created,
                 "{name}: branches created"
             );
@@ -534,6 +535,36 @@ mod offer {
                 "{name}: every answer was asked for"
             );
         }
+    }
+
+    /// A branch the peer answers deleted is created again in the scope its metadata records.
+    #[tokio::test]
+    async fn a_branch_created_again_names_the_scope_its_metadata_records() {
+        let scope = lore_revision::scope::ScopeId::from([9; 16]);
+        let peer = Peer {
+            answers: Mutex::new([deleted(), accepted()].into()),
+            created: Mutex::default(),
+        };
+        let metadata = BranchMetadata {
+            scope: Some(scope),
+            ..BranchMetadata::default()
+        };
+
+        with_execution(offer_revision(
+            &peer,
+            RepositoryId::default(),
+            BranchId::default(),
+            &metadata,
+            Hash::default(),
+            Hash::from([1; 32]),
+            false,
+            false,
+            async || Ok(()),
+        ))
+        .await
+        .expect("the offer after the create");
+
+        assert_eq!(*peer.created.lock(), [Some(scope)]);
     }
 
     /// The remote's refusal of a push onto a latest that has moved on is `Internal` once
@@ -977,12 +1008,16 @@ mod schedule {
 /// in.
 mod place {
     use std::collections::HashSet;
+    use std::panic::AssertUnwindSafe;
+    use std::sync::OnceLock;
 
+    use futures::FutureExt;
     use lore_base::types::BranchId;
     use lore_revision::branch::BranchLatestStatus;
     use lore_revision::metadata::Metadata;
     use lore_revision::state::LinkReference;
     use lore_revision::state::State;
+    use lore_storage::test_util::StoreCall;
 
     use super::*;
     use crate::branch::with_execution;
@@ -993,6 +1028,7 @@ mod place {
     use crate::paged_remote::RemoteRevision;
     use crate::paged_remote::client_on;
     use crate::paged_remote::client_stores;
+    use crate::paged_remote::hooked_client_stores;
     use crate::paged_remote::remote_revision;
     use crate::paged_remote::writing_client_on;
 
@@ -2012,6 +2048,148 @@ mod place {
                 .map(|order| (order.after, order.group))
                 .collect();
             assert_eq!(ordered, vec![(vec![1], 0), (vec![], 0), (vec![0], 0)]);
+        }))
+        .await;
+    }
+
+    /// Stores local metadata of `branch()` in `stores` that holds the key `local` and records
+    /// `scope`, if any, and answers its hash.
+    async fn store_local_metadata(
+        stores: &ClientStores,
+        scope: Option<lore_revision::scope::ScopeId>,
+    ) -> Hash {
+        let mut metadata = Metadata::new();
+        metadata
+            .set_string("local", "kept")
+            .expect("recording a local key");
+        if let Some(scope) = scope {
+            metadata
+                .set_binary(lore_revision::branch::SCOPE, scope.data())
+                .expect("recording the scope");
+        }
+        let written = metadata
+            .serialize(stores.writer.clone())
+            .await
+            .expect("storing the local metadata");
+        lore_revision::branch::mutable_store_metadata(stores.writer.clone(), branch(), written)
+            .await
+            .expect("storing the local metadata key");
+        written
+    }
+
+    /// The target of the first push of `branch()` from `stores` to `remote`, at `point`, whose
+    /// local metadata records `recorded`.
+    async fn first_push(
+        stores: &ClientStores,
+        remote: Arc<PagedRemote>,
+        point: Hash,
+        recorded: Option<lore_revision::scope::ScopeId>,
+    ) -> PushTarget {
+        let client = writing_client_on(stores, Some(remote));
+        let mut target = target(client, point, &[], vec![]).await;
+        target.plan.branch_point = point;
+        target.plan.branch_metadata.scope = recorded;
+        target
+    }
+
+    /// The first push of a branch asks the peer to create it in the scope its local metadata
+    /// records. Where the metadata records none and the peer assigns one, the local metadata records
+    /// the assigned one and keeps its other keys. Where the metadata records one, or the peer assigns
+    /// none, as a peer that predates scopes does, the local metadata stays as it was.
+    #[tokio::test]
+    async fn a_first_push_names_the_recorded_scope_and_records_an_assigned_one() {
+        Box::pin(with_execution(async {
+            let named = lore_revision::scope::ScopeId::from([8; 16]);
+            let inherited = lore_revision::scope::ScopeId::from([9; 16]);
+            let point = Hash::from([3; 32]);
+            for (recorded, assigned, kept) in [
+                (Some(named), None, Some(named)),
+                (Some(named), Some(inherited), Some(named)),
+                (None, Some(inherited), Some(inherited)),
+                (None, None, None),
+            ] {
+                let stores = client_stores().await;
+                let written = store_local_metadata(&stores, recorded).await;
+                let remote = Arc::new(PagedRemote::new(branch(), point).assigning(assigned));
+                let target = first_push(&stores, remote.clone(), point, recorded).await;
+
+                let run = start_target(&target, false, None)
+                    .await
+                    .expect("starting the push");
+
+                let (read, local) =
+                    lore_revision::branch::local_metadata(stores.writer.clone(), branch())
+                        .await
+                        .expect("reading the local metadata")
+                        .expect("the local metadata");
+                assert_eq!(
+                    (
+                        run.is_none(),
+                        remote.created_scopes(),
+                        lore_revision::branch::recorded_scope(&local).ok(),
+                        local.get_string("local").ok(),
+                        read == written,
+                    ),
+                    (
+                        true,
+                        vec![recorded],
+                        Some(kept),
+                        Some("kept"),
+                        recorded.is_some() || assigned.is_none(),
+                    ),
+                    "recorded {recorded:?}, assigned {assigned:?}"
+                );
+            }
+        }))
+        .await;
+    }
+
+    /// A first push that stops as it stores the branch's last synchronized revision has recorded
+    /// the scope the peer assigned, which the branch then shows. A synchronized branch whose local
+    /// metadata records no scope shows the default scope.
+    #[tokio::test]
+    async fn a_first_push_records_the_assigned_scope_before_its_last_sync() {
+        Box::pin(with_execution(async {
+            let assigned = lore_revision::scope::ScopeId::from([9; 16]);
+            let point = Hash::from([3; 32]);
+            let last_sync = Arc::new(OnceLock::new());
+            let stopping = last_sync.clone();
+            let stores = hooked_client_stores(move |call, key, _| {
+                assert!(
+                    call != StoreCall::Store || stopping.get() != Some(&key),
+                    "the push stops as it stores the last synchronized revision"
+                );
+                Ok(())
+            })
+            .await;
+            store_local_metadata(&stores, None).await;
+            let remote = Arc::new(PagedRemote::new(branch(), point).assigning(Some(assigned)));
+            let target = first_push(&stores, remote, point, None).await;
+            let (key, _) = lore_revision::branch::mutable_key(
+                target.repository.salt(),
+                lore_revision::branch::LAST_SYNC,
+                target.repository.id,
+                branch(),
+            );
+            last_sync.set(key).expect("setting the key once");
+
+            let stopped = AssertUnwindSafe(start_target(&target, false, None))
+                .catch_unwind()
+                .await;
+
+            assert_eq!(
+                (
+                    stopped.is_err(),
+                    lore_revision::branch::scope_report::local_scope(
+                        stores.writer.clone(),
+                        branch(),
+                        &[],
+                    )
+                    .await
+                    .ok(),
+                ),
+                (true, Some((assigned, false))),
+            );
         }))
         .await;
     }

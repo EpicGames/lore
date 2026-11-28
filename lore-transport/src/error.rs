@@ -125,6 +125,32 @@ pub(crate) fn repository_rename_error(
     }
 }
 
+/// The failures of a scope request at the remote: those of any call, a scope name or ID the remote
+/// holds already, and a request the remote refuses for its arguments or the scope's state.
+#[error_set(clone)]
+pub enum ScopeRequestError {
+    Disconnected,
+    SlowDown,
+    NotAuthorized,
+    NotAuthenticated,
+    Maintenance,
+    NotFound,
+    AddressNotFound,
+    NoRemote,
+    NotSupported,
+    Oversized,
+    AlreadyExists,
+    InvalidArguments,
+}
+
+impl From<ProtocolError> for ScopeRequestError {
+    #[track_caller]
+    fn from(err: ProtocolError) -> Self {
+        let Err(err) = Err::<Infallible, _>(err).forward::<Self>("sending a scope request");
+        err
+    }
+}
+
 impl From<tonic::Status> for ProtocolError {
     fn from(value: tonic::Status) -> Self {
         match value.code() {
@@ -166,6 +192,32 @@ pub(crate) fn branch_push_error(status: tonic::Status) -> BranchPushError {
         return with_remote_reason(BranchPushError::from(BranchAdvanced), &status);
     }
     BranchPushError::from(ProtocolError::from(status))
+}
+
+/// The error of the scope request `verb`, such as `scope create`, that the remote answered with
+/// `status`. `UNIMPLEMENTED`, a server that predates scopes, is `NotSupported` naming `verb`, and
+/// `ALREADY_EXISTS` is `AlreadyExists`. `NOT_FOUND` is `NotFound`. `AlreadyExists` and `NotFound`
+/// keep the remote's reason, which names the scope, on their trace. `INVALID_ARGUMENT`, a name or
+/// an ID the remote refuses, and `FAILED_PRECONDITION`, a write the scope's state refuses, such as
+/// a rename of an archived scope, are `InvalidArguments` with the remote's reason. Every other
+/// status maps as any call's does.
+#[lore_macro::test_pub]
+pub(crate) fn scope_request_error(status: tonic::Status, verb: &str) -> ScopeRequestError {
+    match status.code() {
+        tonic::Code::Unimplemented => ScopeRequestError::from(NotSupported {
+            operation: format!("{verb}, as the server doesn't support scopes and needs updating"),
+        }),
+        tonic::Code::AlreadyExists => {
+            with_remote_reason(ScopeRequestError::from(AlreadyExists), &status)
+        }
+        tonic::Code::NotFound => with_remote_reason(ScopeRequestError::from(NotFound), &status),
+        tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition => {
+            ScopeRequestError::from(InvalidArguments {
+                reason: status.message().to_string(),
+            })
+        }
+        _ => ScopeRequestError::from(ProtocolError::from(status)),
+    }
 }
 
 /// `error` with the message of `status`, the remote's reason for the refusal or the slow down, on

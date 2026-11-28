@@ -22,6 +22,7 @@ use lore_base::types::BranchPoint;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
+use lore_base::types::ScopeId;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_revision::branch;
@@ -527,12 +528,14 @@ fn branch_create_impl(
                 created: timestamp(),
                 branch_point: settled.branch_point,
                 stack: settled.stack,
+                scope: None,
             };
             let status = if let Some((_, service)) = &remote {
                 new.creator = creator;
                 let created = create_remote(service.as_ref(), &new).await;
                 let record = ended_at(args.id, LoreBranchLocation::Remote, created)?;
                 new.creator.clone_from(&record.creator);
+                new.scope = record.scope;
                 let records = emit_branch(
                     args.id,
                     LoreBranchLocation::Remote,
@@ -572,6 +575,9 @@ struct NewBranch<'a> {
     created: u64,
     branch_point: Hash,
     stack: Vec<BranchPoint>,
+    /// The scope the remote assigned the branch, which the local record records. `None` where the
+    /// remote records none, or the create doesn't reach one.
+    scope: Option<ScopeId>,
 }
 
 /// The revision `args` starts the new branch from, after checking the arguments, as a create does
@@ -657,14 +663,21 @@ async fn check_at(
 }
 
 /// Creates `new` at the remote with `service`, its revision service, and answers the record the
-/// remote holds. A refusal is read with a query of the name, as [`classify_create_refusal`] reads
-/// it.
+/// remote holds. The create names no scope, so the remote has the branch inherit one. A refusal is
+/// read with a query of the name, as [`classify_create_refusal`] reads it.
 async fn create_remote(
     service: &dyn Revision,
     new: &NewBranch<'_>,
 ) -> Result<BranchRecord, RevisionGraphError> {
     let refusal = match service
-        .branch_create(new.id, new.name, new.category, &new.creator, &new.stack)
+        .branch_create(
+            new.id,
+            new.name,
+            new.category,
+            &new.creator,
+            &new.stack,
+            None,
+        )
         .await
     {
         Ok(record) => return Ok(record),
@@ -734,7 +747,7 @@ async fn create_local(
         &new.creator,
         new.created,
         new.stack.clone(),
-        None,
+        new.scope,
         new.branch_point,
         status,
         name_expected,

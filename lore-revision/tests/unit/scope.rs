@@ -4,11 +4,15 @@
 //! default scope.
 
 mod races;
+mod remote;
 
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use lore_base::runtime::LORE_CONTEXT;
+use lore_base::types::Hash;
 use lore_revision::branch::record;
+use lore_revision::branch::record::NamedRecord;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::scope;
@@ -17,7 +21,9 @@ use lore_revision::scope::Scope;
 use lore_revision::scope::ScopeError;
 use lore_revision::scope::ScopeId;
 use lore_revision::scope::Scopes;
+use lore_storage::KeyType;
 use lore_storage::StoreError;
+use lore_storage::test_util::StoreCall;
 
 use crate::branch::hooked_repository;
 use crate::branch::null_repository;
@@ -57,6 +63,13 @@ async fn by_id(repository: &Arc<RepositoryContext>, byte: u8) -> Option<Scope> {
     scope::get(repository.clone(), scope_id(byte))
         .await
         .expect("reading a scope by id")
+}
+
+/// The value the mapping of `name` holds in `repository`, zero for none.
+async fn mapping_value(repository: &Arc<RepositoryContext>, name: &str) -> Hash {
+    record::mapping_value::<Scopes>(repository.clone(), name)
+        .await
+        .expect("reading the mapping of a scope name")
 }
 
 /// Whether scope `byte` of `repository` is live.
@@ -322,23 +335,28 @@ async fn a_rename_moves_the_name_and_frees_the_old_one() {
     .await;
 }
 
+/// A rename to the name the scope holds answers the scope, and one that changes only the name's
+/// case swaps the name in the metadata alone: the name's mapping keeps the claim it held.
 #[tokio::test]
 async fn a_rename_to_the_same_name_or_its_case_keeps_the_mapping() {
     scoped(async {
         let repository = null_repository().await;
         create(&repository, 1, "release").await.unwrap();
+        let claim = mapping_value(&repository, "release").await;
         assert_eq!(
             scope::rename(repository.clone(), scope_id(1), "release")
                 .await
                 .unwrap(),
             Ok(live(1, "release"))
         );
+        assert_eq!(mapping_value(&repository, "release").await, claim);
         assert_eq!(
             scope::rename(repository.clone(), scope_id(1), "Release")
                 .await
                 .unwrap(),
             Ok(live(1, "Release"))
         );
+        assert_eq!(mapping_value(&repository, "Release").await, claim);
         assert_eq!(by_id(&repository, 1).await, Some(live(1, "Release")));
         assert_eq!(
             by_name(&repository, "RELEASE").await,
@@ -681,6 +699,67 @@ async fn an_archive_releases_the_name_a_settled_restore_under_it_claimed() {
             create(&repository, 2, "release").await.unwrap(),
             live(2, "release")
         );
+    })
+    .await;
+}
+
+/// A name whose mapping names a scope without metadata, as a create whose claim landed and whose
+/// metadata its failed write then removed leaves it, is free: a lookup by it finds no scope, and a
+/// create of another scope claims it.
+#[tokio::test]
+async fn a_name_mapped_to_a_scope_without_metadata_is_free() {
+    scoped(async {
+        let repository = null_repository().await;
+        let stale = Scopes::mapping(scope_id(9), 1);
+        record::swap_mapping::<Scopes>(repository.clone(), "release", Hash::default(), stale)
+            .await
+            .expect("mapping the name to a scope without metadata");
+
+        assert_eq!(by_name(&repository, "release").await, None);
+        assert_eq!(
+            create(&repository, 1, "release").await.unwrap(),
+            live(1, "release")
+        );
+        assert_eq!(
+            by_name(&repository, "release").await,
+            Some(live(1, "release"))
+        );
+    })
+    .await;
+}
+
+/// The scope writes store a scope's metadata key and its name's mapping under the scope key types,
+/// which only the scope requests write, and under no other.
+#[tokio::test]
+async fn the_scope_writes_store_under_the_scope_key_types() {
+    scoped(async {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let recorded = written.clone();
+        let repository = hooked_repository(move |call, _, key_type| {
+            if matches!(call, StoreCall::Store | StoreCall::CompareAndSwap) {
+                recorded
+                    .lock()
+                    .expect("the written key types")
+                    .push(key_type);
+            }
+            Ok(())
+        })
+        .await;
+
+        create(&repository, 1, "release").await.unwrap();
+        scope::rename(repository.clone(), scope_id(1), "shipped")
+            .await
+            .unwrap()
+            .unwrap();
+        scope::archive(repository.clone(), scope_id(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut written = written.lock().expect("the written key types").clone();
+        written.sort_by_key(|key_type| *key_type as u8);
+        written.dedup();
+        assert_eq!(written, [KeyType::ScopeMetadata, KeyType::ScopeId]);
     })
     .await;
 }

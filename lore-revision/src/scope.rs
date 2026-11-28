@@ -15,7 +15,11 @@
 
 use std::sync::Arc;
 
+pub mod remote;
+
 use lore_base::text::fold_eq;
+pub use lore_base::types::Scope;
+pub use lore_base::types::ScopeId;
 use lore_error_set::prelude::*;
 
 use crate::branch;
@@ -81,9 +85,6 @@ const RESTORING_CLAIM: &str = "restoring-claim";
 /// The key of the generation of the claim a scope's metadata marks [`RELEASED`].
 const RELEASED_CLAIM: &str = "released-claim";
 
-/// A scope's identifier, a 16-byte value its creator generates.
-pub type ScopeId = Context;
-
 #[error_set]
 pub enum ScopeError {
     AlreadyExists,
@@ -105,18 +106,6 @@ pub enum ScopeError {
     NotAuthorized,
     NotConnected,
     NotSupported,
-}
-
-/// A scope as its metadata describes it. The default scope has an empty creator and a zero
-/// `created`, and an archived scope an empty name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Scope {
-    pub id: ScopeId,
-    pub name: String,
-    pub creator: String,
-    /// The time the scope was created, in milliseconds since the Unix epoch.
-    pub created: u64,
-    pub archived: bool,
 }
 
 /// The state of a scope that a lifecycle write refuses.
@@ -311,7 +300,7 @@ fn scope_of(id: ScopeId, metadata: &Metadata) -> Scope {
 }
 
 /// Fails with [`InvalidArguments`] unless a scope can take `name` ([`is_valid_name`]).
-fn check_name(name: &str) -> Result<(), ScopeError> {
+pub fn check_name(name: &str) -> Result<(), ScopeError> {
     if is_valid_name(name) {
         return Ok(());
     }

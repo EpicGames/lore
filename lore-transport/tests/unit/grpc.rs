@@ -15,6 +15,7 @@ use tonic::service::Routes;
 use tower::ServiceBuilder;
 
 mod environment_client;
+mod repository_client;
 mod revision_client;
 mod storage_client;
 

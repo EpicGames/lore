@@ -65,6 +65,7 @@ use crate::branch::push::LoreBranchPushRevisionUpdateBeginEventData;
 use crate::branch::push::LoreBranchPushRevisionUpdateEndEventData;
 use crate::branch::push::LoreBranchPushStatsEventData;
 use crate::branch::reset::LoreBranchResetEventData;
+use crate::branch::scope_report::LoreBranchScopeEventData;
 use crate::commit::LoreRevisionCommitBeginEventData;
 use crate::commit::LoreRevisionCommitEndEventData;
 use crate::commit::LoreRevisionCommitProgressEventData;
@@ -235,6 +236,7 @@ use crate::revision::sync::LoreRevisionSyncFileEventData;
 use crate::revision::sync::LoreRevisionSyncProgressEventData;
 use crate::revision::sync::LoreRevisionSyncRevisionEventData;
 use crate::revision::sync::LoreRevisionSyncTargetEventData;
+use crate::scope::remote::LoreScopeEventData;
 use crate::shared_store::LoreSharedStoreCreateEventData;
 use crate::shared_store::LoreSharedStoreInfoEventData;
 use crate::shared_store::LoreSharedStoreListEventData;
@@ -1388,6 +1390,16 @@ pub enum LoreEvent {
     StoragePutStats(LoreStoragePutStatsEventData),
     /// A branch push's outcome.
     RevisionGraphBranchPushed(LoreRevisionGraphBranchPushedEventData),
+    /// A scope was created, or an archived one restored.
+    ScopeCreate(LoreScopeEventData),
+    /// Information about a scope.
+    ScopeInfo(LoreScopeEventData),
+    /// A scope was renamed.
+    ScopeRename(LoreScopeEventData),
+    /// A scope was archived.
+    ScopeArchive(LoreScopeEventData),
+    /// The scope of a branch, which a branch create and a branch info report.
+    BranchScope(LoreBranchScopeEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

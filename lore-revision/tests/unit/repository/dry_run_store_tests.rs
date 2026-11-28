@@ -130,6 +130,7 @@ async fn a_dry_run_branch_create_leaves_the_store_alone() {
                         "dry-run".to_string(),
                         None,
                         String::new(),
+                        None,
                         false,
                     )
                     .await

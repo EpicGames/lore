@@ -79,6 +79,12 @@ INVALID_ARGUMENTS = 3
 #: The exit status of a command that needs a remote the repository has none of.
 NO_REMOTE = 111
 
+#: The exit status of a command that names a resource the remote doesn't hold.
+NOT_FOUND = 79
+
+#: The exit status of an internal error, `Internal`: -1 as a `u8`.
+INTERNAL = 255
+
 
 class FileAlreadyExist(LoreException): ...
 

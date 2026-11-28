@@ -50,9 +50,17 @@ pub struct LoreBranchCreateArgs {
     pub category: LoreString,
     /// Optional explicit branch ID (hex-encoded 16-byte context)
     pub id: LoreString,
+    /// Optional scope to create the branch in, by ID or by name; empty for the scope the branch
+    /// inherits from its parent, or keeps where the create restores it
+    pub scope: LoreString,
 }
 
-/// Creates a new branch with the given name and category.
+/// Creates a new branch with the given name and category, in the scope `scope` names or, without
+/// one, in the scope it inherits from its parent. Naming a scope asks the remote for it, and fails
+/// before the branch is created for a scope the remote doesn't hold or an archived scope. A create
+/// whose `id` names an archived branch restores it in the named scope, and without one the branch
+/// keeps its scope. The branch's local metadata records a named scope, and the push that creates or
+/// restores the branch on the remote names it.
 ///
 /// # Events
 ///
@@ -71,6 +79,7 @@ pub struct LoreBranchCreateArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::BranchCreate`](crate::interface::LoreEvent::BranchCreate) | Emitted when the branch has been successfully created, includes branch name and id |
+/// | [`LoreEvent::BranchScope`](crate::interface::LoreEvent::BranchScope) | Emitted after a create that doesn't restore the branch, with the scope it is created in or inherits, unless the local store fails to read the scope it inherits |
 ///
 /// ## Link Events
 ///
@@ -107,6 +116,7 @@ fn create_local(
                 branch,
                 id,
                 category,
+                (&args.scope).into(),
                 execution_context().globals().force(),
             )
             .await
@@ -146,6 +156,7 @@ pub struct LoreBranchInfoArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::BranchInfo`](crate::interface::LoreEvent::BranchInfo) | Emitted with branch metadata (name, id, category, protection status, etc.) |
+/// | [`LoreEvent::BranchScope`](crate::interface::LoreEvent::BranchScope) | Emitted after `BranchInfo`, with the branch's scope, unless the local store fails to read the scope of a branch the remote doesn't hold |
 pub fn info(
     globals: LoreGlobalArgs,
     args: LoreBranchInfoArgs,

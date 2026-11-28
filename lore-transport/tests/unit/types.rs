@@ -3,6 +3,7 @@
 use lore_base::types::BranchId;
 use lore_base::types::BranchPoint;
 use lore_base::types::Hash;
+use lore_base::types::ScopeId;
 use lore_proto::lore::model::v1 as model;
 use lore_transport::types::*;
 
@@ -95,6 +96,7 @@ pub(crate) fn full_branch() -> (model::Branch, BranchRecord) {
                 revision: Hash::from([7; 32]),
             },
         ],
+        scope: Some(ScopeId::from([8; 16])),
     };
     let branch = model::Branch {
         id: record.id.into(),
@@ -106,12 +108,13 @@ pub(crate) fn full_branch() -> (model::Branch, BranchRecord) {
         deleted: record.deleted,
         metadata: record.metadata.into(),
         stack: record.stack.iter().map(model::BranchPoint::from).collect(),
-        scope: None,
+        scope: record.scope.map(Into::into),
     };
     (branch, record)
 }
 
 mod branch_record {
+    use bytes::Bytes;
     use lore_transport::grpc::revision_client::branch_record_from_v1;
 
     use super::*;
@@ -120,6 +123,28 @@ mod branch_record {
     fn branch_record_from_v1_keeps_every_field() {
         let (branch, expected) = full_branch();
         assert_eq!(branch_record_from_v1(branch), expected);
+    }
+
+    /// A scope reads as a branch name mapping's value does: its first 16 bytes, and none where
+    /// fewer arrive or they are zero.
+    #[test]
+    fn branch_record_from_v1_reads_the_scope_as_a_name_mapping_value() {
+        let scope_of = |scope: Option<&[u8]>| {
+            let (mut branch, _) = full_branch();
+            branch.scope = scope.map(Bytes::copy_from_slice);
+            branch_record_from_v1(branch).scope
+        };
+
+        assert_eq!(
+            [
+                None,
+                Some(&[8; 20][..]),
+                Some(&[8; 15][..]),
+                Some(&[0; 16][..])
+            ]
+            .map(scope_of),
+            [None, Some(ScopeId::from([8; 16])), None, None]
+        );
     }
 }
 

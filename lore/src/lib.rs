@@ -21,6 +21,7 @@ pub mod repository;
 pub mod revision;
 pub mod revision_graph;
 pub mod revision_tree;
+pub mod scope;
 pub mod service;
 pub mod shared_store;
 pub mod storage;

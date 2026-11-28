@@ -71,6 +71,7 @@ use crate::helper::committed_repository;
 use crate::helper::create_branch_on_instance;
 use crate::helper::forced_execution;
 use crate::helper::in_memory;
+use crate::helper::recorded;
 use crate::helper::setup_test_execution;
 use crate::helper::stage_paths;
 use crate::helper::test_execution_with;
@@ -3869,6 +3870,58 @@ async fn a_rename_of_an_archived_branch_without_a_latest_revision_fails() {
     .await;
 }
 
+/// A create that restores an archived branch without a latest revision, which its claim alone
+/// restores, fails with `BranchAlreadyExists` naming the branch where it names another scope than
+/// the branch's, and writes nothing. One that names the branch's scope restores it.
+#[tokio::test]
+async fn a_restore_of_a_branch_without_a_latest_revision_into_another_scope_fails() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        create_root(&repository, branch_id(2), "archived")
+            .await
+            .expect("an unclaimed name is created");
+        release_name(repository.clone(), "archived", branch_id(2))
+            .await
+            .expect("the branch releases its name");
+        let archived = metadata_hash(repository.clone(), branch_id(2))
+            .await
+            .expect("an archived branch keeps its metadata");
+        let token = in_memory::token();
+        let restore = |scope| {
+            create_at(
+                repository.clone(),
+                &token,
+                branch_id(2),
+                "archived",
+                default_category(),
+                "creator",
+                1,
+                Vec::new(),
+                CreateScope::Named(Some(scope)),
+                false,
+                false,
+            )
+        };
+
+        let moved = restore(lore_revision::scope::ScopeId::from([4; 16])).await;
+
+        let Err(BranchError::BranchAlreadyExists(exists)) = &moved else {
+            panic!("got {:?}", moved.as_ref().err());
+        };
+        assert_eq!(exists.branch, branch_id(2).to_string());
+        assert_eq!(
+            metadata_hash(repository.clone(), branch_id(2)).await.ok(),
+            Some(archived)
+        );
+        assert_eq!(mapped(&repository, "archived").await, None);
+        restore(lore_revision::scope::default_scope_id(repository.id))
+            .await
+            .expect("a restore that names the branch's scope restores it");
+        assert_eq!(mapped(&repository, "archived").await, Some(branch_id(2)));
+    }))
+    .await;
+}
+
 /// A create of an archived branch under its name, whose mapping names a branch with no metadata,
 /// claims the name from that mapping.
 #[tokio::test]
@@ -6598,47 +6651,322 @@ async fn bring_in_record_keeps_metadata_another_writer_stored_after_its_read() {
     .await;
 }
 
-/// A branch's metadata names its scope by a 16-byte binary id under `scope`, and the default scope
-/// of its repository by holding none, which `recorded_scope` reads as no scope. Any other value
-/// fails as internal rather than answering a scope.
-#[test]
-fn the_scope_reads_from_the_metadata_or_is_the_default() {
+/// A branch's metadata names its scope by an id under `scope`, and the default scope of its
+/// repository by holding none. `recorded_scope`, `scope` and the branch's descriptive fields read
+/// the value as a branch name mapping's value is read: its first 16 bytes, whatever its type, are
+/// the id, and a shorter value, or 16 zero bytes, records none.
+#[tokio::test]
+async fn the_scope_reads_from_the_metadata_or_is_the_default() {
     use lore_revision::branch::recorded_scope;
+    use lore_revision::metadata::Metadata;
+    use lore_revision::metadata::MetadataType;
+    use lore_revision::scope::ScopeId;
 
-    let repository = RepositoryId::from([3u8; 16]);
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let id = branch_id(1);
+        store_scoped_metadata(writer, id, None).await;
+        let default = lore_revision::scope::default_scope_id(writer.id);
+        let binary = MetadataType::Binary;
+        let cases = [
+            ("no value", None, None),
+            (
+                "an id",
+                Some((&[5u8; 16][..], binary)),
+                Some(ScopeId::from([5u8; 16])),
+            ),
+            (
+                "a longer value",
+                Some((&[6u8; 20][..], binary)),
+                Some(ScopeId::from([6u8; 16])),
+            ),
+            ("a shorter value", Some((&[5u8; 15][..], binary)), None),
+            ("zero", Some((&[0u8; 16][..], binary)), None),
+            (
+                "a string",
+                Some((&b"sixteen-byte-str"[..], MetadataType::String)),
+                Some(ScopeId::from(*b"sixteen-byte-str")),
+            ),
+        ];
+        for (name, value, expected) in cases {
+            let mut metadata = Metadata::new();
+            if let Some((value, value_type)) = value {
+                metadata
+                    .set_typed(SCOPE, value, value_type)
+                    .expect("set scope");
+            }
+            let fields = lore_revision::branch::branch_metadata(writer.clone(), id, &metadata)
+                .await
+                .expect("reading the descriptive fields");
+
+            assert_eq!(
+                (
+                    recorded_scope(&metadata).ok(),
+                    scope(&metadata, writer.id).ok(),
+                    fields.scope
+                ),
+                (Some(expected), Some(expected.unwrap_or(default)), expected),
+                "{name}"
+            );
+        }
+    })
+    .await;
+}
+
+/// Stores local metadata of branch `id` of `writer`, recording `scope` where it is set.
+async fn store_scoped_metadata(
+    writer: &Arc<RepositoryContext>,
+    id: BranchId,
+    scope: Option<lore_revision::scope::ScopeId>,
+) {
     let mut metadata = lore_revision::metadata::Metadata::new();
+    metadata_populate(
+        &mut metadata,
+        id,
+        &id.to_string(),
+        default_category(),
+        "creator",
+        1,
+        Vec::new(),
+    )
+    .expect("populating the branch's metadata");
+    if let Some(scope) = scope {
+        metadata
+            .set_binary(SCOPE, scope.data())
+            .expect("recording the scope");
+    }
+    let hash = metadata
+        .serialize(writer.clone())
+        .await
+        .expect("storing the branch's metadata");
+    mutable_store_metadata(writer.clone(), id, hash)
+        .await
+        .expect("storing the branch's local metadata hash");
+}
+
+/// The stack of `branches`, parent first.
+fn stack_of(branches: &[BranchId]) -> Vec<BranchPoint> {
+    branches
+        .iter()
+        .map(|&branch| BranchPoint {
+            branch,
+            revision: revision(1),
+        })
+        .collect()
+}
+
+/// The scope a branch inherits as the local store knows it is that of the nearest branch of its
+/// stack whose local metadata records one, a branch the instance has synchronized with the remote
+/// included. A synchronized branch whose metadata records none answers the default scope and ends
+/// the walk, and a branch the remote doesn't hold yet is passed over. Where no branch answers, the
+/// scope is the default.
+#[tokio::test]
+async fn the_local_inherited_scope_is_the_nearest_the_local_store_knows() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let scoped = lore_revision::scope::ScopeId::from([9u8; 16]);
+        let default = lore_revision::scope::default_scope_id(writer.id);
+        let (recorded, synced, unpushed, grandparent, recorded_synced) = (
+            branch_id(1),
+            branch_id(2),
+            branch_id(3),
+            branch_id(4),
+            branch_id(6),
+        );
+        store_scoped_metadata(writer, recorded, Some(scoped)).await;
+        store_scoped_metadata(writer, synced, None).await;
+        store_last_sync(writer.clone(), synced, revision(1)).await;
+        store_scoped_metadata(writer, unpushed, None).await;
+        store_scoped_metadata(writer, grandparent, Some(scoped)).await;
+        store_scoped_metadata(writer, recorded_synced, Some(scoped)).await;
+        store_last_sync(writer.clone(), recorded_synced, revision(1)).await;
+
+        let cases = [
+            (
+                "a parent that records a scope",
+                vec![recorded, synced],
+                scoped,
+            ),
+            (
+                "a parent on the remote that records a scope",
+                vec![recorded_synced, synced],
+                scoped,
+            ),
+            ("a parent on the remote", vec![synced, grandparent], default),
+            (
+                "a parent not on the remote",
+                vec![unpushed, grandparent],
+                scoped,
+            ),
+            (
+                "a parent without metadata",
+                vec![branch_id(5), grandparent],
+                scoped,
+            ),
+            ("no branch that answers", vec![unpushed], default),
+            ("an empty stack", vec![], default),
+        ];
+        for (name, stack, expected) in cases {
+            let inherited = local_inherited_scope(writer.clone(), &stack_of(&stack)).await;
+            assert_eq!(inherited.ok(), Some(expected), "{name}");
+        }
+    })
+    .await;
+}
+
+/// The walk reads no further than [`INHERITED_SCOPE_PROBES`] branches: a scope recorded past them
+/// leaves the default scope, and one recorded at the last of them answers.
+#[tokio::test]
+async fn the_local_inherited_scope_reads_no_more_than_the_probe_bound() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let scoped = lore_revision::scope::ScopeId::from([9u8; 16]);
+        let last = branch_id(200);
+        store_scoped_metadata(writer, last, Some(scoped)).await;
+        let unknown: Vec<BranchId> = (0..INHERITED_SCOPE_PROBES)
+            .map(|index| BranchId::from([index as u8 + 1; 16]))
+            .collect();
+
+        let past = [unknown.as_slice(), &[last]].concat();
+        let within = [&unknown[1..], &[last]].concat();
+
+        assert_eq!(
+            local_inherited_scope(writer.clone(), &stack_of(&past))
+                .await
+                .ok(),
+            Some(lore_revision::scope::default_scope_id(writer.id))
+        );
+        assert_eq!(
+            local_inherited_scope(writer.clone(), &stack_of(&within))
+                .await
+                .ok(),
+            Some(scoped)
+        );
+    })
+    .await;
+}
+
+/// A branch's own scope, as the local store knows it, comes before the one it inherits: its
+/// recorded scope, whether or not the remote holds it, or the default scope once the remote holds
+/// it, and otherwise the scope of its stack, marked inherited.
+#[tokio::test]
+async fn the_local_scope_of_a_branch_is_its_own_before_the_inherited_one() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let scoped = lore_revision::scope::ScopeId::from([9u8; 16]);
+        let default = lore_revision::scope::default_scope_id(writer.id);
+        let (named, pushed, unpushed, parent, named_pushed) = (
+            branch_id(1),
+            branch_id(2),
+            branch_id(3),
+            branch_id(4),
+            branch_id(5),
+        );
+        store_scoped_metadata(writer, named, Some(default)).await;
+        store_scoped_metadata(writer, pushed, None).await;
+        store_last_sync(writer.clone(), pushed, revision(1)).await;
+        store_scoped_metadata(writer, unpushed, None).await;
+        store_scoped_metadata(writer, parent, Some(scoped)).await;
+        store_scoped_metadata(writer, named_pushed, Some(scoped)).await;
+        store_last_sync(writer.clone(), named_pushed, revision(1)).await;
+        let stack = stack_of(&[parent]);
+
+        for (branch, expected) in [
+            (named, (default, false)),
+            (pushed, (default, false)),
+            (unpushed, (scoped, true)),
+            (named_pushed, (scoped, false)),
+        ] {
+            assert_eq!(
+                scope_report::local_scope(writer.clone(), branch, &stack)
+                    .await
+                    .ok(),
+                Some(expected),
+                "{branch}"
+            );
+        }
+    })
+    .await;
+}
+
+/// A create off a branch whose stack holds a branch with metadata the local store fails to read
+/// creates the branch, and a branch info answers it, and neither sends `BranchScope`: the scope the
+/// branch inherits is unknown.
+#[tokio::test]
+async fn a_scope_the_local_store_fails_to_read_fails_neither_create_nor_info() {
+    let ((created, info, child), events) = recorded(
+        LoreGlobalArgs::default(),
+        Box::pin(async {
+            let (repository, _tempdir) = committed_repository("", &[]).await;
+            let main = load_name_to_id(repository.clone(), "main")
+                .await
+                .expect("the default branch's name maps to it");
+            create_branch_on_instance(&repository, "parent", None, "", false)
+                .await
+                .expect("the parent is created");
+            store_unreadable_metadata(&repository, main).await;
+
+            let created = create_branch_on_instance(&repository, "child", None, "", false).await;
+            let info =
+                lore_revision::branch::info::info_boxed(repository.clone(), "child".to_string())
+                    .await;
+            let child = load_name_to_id(repository.clone(), "child").await.ok();
+            (created.is_ok(), info.is_ok(), child)
+        }),
+    )
+    .await;
+
+    let child = child.expect("the child's name maps to it");
+    let sent =
+        |of_child: &dyn Fn(&LoreEvent) -> bool| events.iter().filter(|e| of_child(e)).count();
     assert_eq!(
-        scope(&metadata, repository).ok(),
-        Some(lore_revision::scope::default_scope_id(repository))
+        (
+            created,
+            info,
+            sent(
+                &|event| matches!(event, LoreEvent::BranchCreate(data) if data.name.as_str() == "child")
+            ),
+            sent(&|event| matches!(event, LoreEvent::BranchInfo(data) if data.id == child)),
+            sent(&|event| matches!(event, LoreEvent::BranchScope(data) if data.branch == child)),
+        ),
+        (true, true, 1, 1, 0)
     );
-    assert_eq!(recorded_scope(&metadata).ok(), Some(None));
-    metadata.set_binary(SCOPE, &[5u8; 16]).expect("set scope");
-    assert_eq!(
-        scope(&metadata, repository).ok(),
-        Some(lore_revision::scope::ScopeId::from([5u8; 16]))
-    );
-    assert_eq!(
-        recorded_scope(&metadata).ok(),
-        Some(Some(lore_revision::scope::ScopeId::from([5u8; 16])))
-    );
-    metadata.set_binary(SCOPE, &[5u8; 15]).expect("set scope");
-    assert!(matches!(
-        scope(&metadata, repository),
-        Err(BranchError::Internal(_))
-    ));
-    assert!(matches!(
-        recorded_scope(&metadata),
-        Err(BranchError::Internal(_))
-    ));
-    metadata
-        .set_string(SCOPE, "sixteen-byte-str")
-        .expect("set scope");
-    assert!(matches!(
-        scope(&metadata, repository),
-        Err(BranchError::Internal(_))
-    ));
-    assert!(matches!(
-        recorded_scope(&metadata),
-        Err(BranchError::Internal(_))
-    ));
+}
+
+/// A new branch's record holds the scope it is created in, the default scope included, and no
+/// scope where the create names none.
+#[tokio::test]
+async fn a_created_record_holds_the_scope_it_names_the_default_included() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let default = lore_revision::scope::default_scope_id(stores.writer.id);
+        for (byte, scope) in [(1u8, Some(default)), (2, None)] {
+            let id = branch_id(byte);
+            create_record(
+                stores.writer.clone(),
+                id,
+                &format!("scoped-{byte}"),
+                default_category(),
+                "creator",
+                1,
+                Vec::new(),
+                scope,
+                revision(1),
+                BranchLatestStatus::Divergent,
+                BranchId::default(),
+            )
+            .await
+            .expect("creating the branch");
+            let (_, metadata) = local_metadata(stores.writer.clone(), id)
+                .await
+                .expect("reading the branch's metadata")
+                .expect("the branch has metadata");
+            assert_eq!(recorded_scope(&metadata).ok(), Some(scope), "{scope:?}");
+        }
+    })
+    .await;
 }

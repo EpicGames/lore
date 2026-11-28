@@ -164,6 +164,7 @@ impl LoreInterface {
                 branch: branch.clone(),
                 category: LoreString::default(),
                 id: LoreString::default(),
+                scope: LoreString::default(),
             },
             Some(Box::new(move |event| error_and_log!(span, event))),
         ));

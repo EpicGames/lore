@@ -18540,6 +18540,7 @@ async fn create_branch_through(instance: &Instance, fs: &Arc<FuseFilesystem>, na
                 name.to_string(),
                 None,
                 String::new(),
+                None,
                 false,
             )),
         )
@@ -20554,6 +20555,7 @@ async fn create_branch_id_through(
                 name.to_string(),
                 Some(id),
                 String::new(),
+                None,
                 false,
             )),
         )

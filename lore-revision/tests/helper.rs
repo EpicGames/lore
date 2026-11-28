@@ -998,6 +998,7 @@ pub async fn create_branch_on_instance(
         name.to_string(),
         id,
         category.to_string(),
+        None,
         force,
     )
     .await

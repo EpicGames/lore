@@ -401,6 +401,7 @@ pub async fn add(
                     branch_category,
                     user_id.as_str(),
                     &branch_stack,
+                    None,
                 )
                 .await
                 .forward::<LayerError>("Failed to create branch in layer repository")?

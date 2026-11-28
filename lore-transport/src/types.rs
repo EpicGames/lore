@@ -190,6 +190,9 @@ pub struct BranchRecord {
     pub deleted: bool,
     /// Branch points the branch is built on, from its parent's to the root's.
     pub stack: Vec<BranchPoint>,
+    /// Scope the branch's metadata records. `None` where it records none, and from a server that
+    /// doesn't send it.
+    pub scope: Option<ScopeId>,
 }
 
 /// The answer to a branch query: the branch's record.
@@ -264,6 +267,14 @@ pub struct RepositoryData {
 pub struct MetadataSetResult {
     pub success: bool,
     pub current_hash: Hash,
+}
+
+/// The scope a scope lookup names: by its ID, which answers an archived scope too, or by its name,
+/// which answers a live scope only.
+#[derive(Debug, Clone, Copy)]
+pub enum ScopeQuery<'a> {
+    Id(ScopeId),
+    Name(&'a str),
 }
 
 // ---------------------------------------------------------------------------

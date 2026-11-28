@@ -1066,17 +1066,18 @@ A scope has the same two identifiers and the same lifecycle: archiving it remove
 mapping and keeps its metadata, and restoring it puts a mapping back. A scope can also be
 renamed, which claims the new name's mapping and then releases the old one.
 
-Every branch belongs to one scope, which the server assigns when it creates the branch and which
-never changes. A create of a new branch that names a scope must name a live scope of the
-repository. One that names none takes the scope of the first branch of its stack, parent first,
-whose metadata the server holds, live or archived: a stacked branch's stack is its parent's with
-the parent in front, so a branch pushed before its parent takes the scope of its nearest ancestor
-the server holds. The server reads at most the first 64 branches of the stack, so a create costs a
-bounded number of reads. A branch with an empty stack, or with none of those branches on the
-server, is in the default scope. A create of a branch that exists already, such as one that
-restores an archived branch, keeps the branch's scope, and refuses to name another. The branch's
-metadata records the scope's ID under `scope` only where it isn't the default scope, so a branch
-without the key is in the default scope.
+Every branch belongs to one scope, which the server assigns when it creates the branch. A create
+that names a scope must name a live scope of the repository. One that names none takes the scope
+of the branch's nearest ancestor the server holds, live or archived, and a branch with no such
+ancestor is in the default scope. Restoring an archived branch is a create too: it takes the scope
+it names, and keeps the branch's scope where it names none. No other write changes a branch's
+scope.
+
+A branch created or restored on an instance reaches the server on its next push, which names the
+scope the create named, or names none, so that the server has a new branch inherit its scope and a
+restored branch keep it. Until the server holds the branch, the instance shows the scope the
+create named, or the one the branch inherits as far as the instance knows, and it records the
+scope the server assigns.
 
 #### 9.4 Atomicity via compare-and-swap
 

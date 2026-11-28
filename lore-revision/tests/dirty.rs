@@ -6075,6 +6075,7 @@ mod tests {
             "feature".to_string(),
             None,
             String::new(),
+            None,
             false,
         )
         .await
@@ -7712,6 +7713,7 @@ mod tests {
                     "feature".to_string(),
                     None,
                     String::new(),
+                    None,
                     false,
                 )
                 .await

@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use lore_base::types::RepositoryId;
+use lore_base::types::ScopeId;
 use lore_proto::lore::model::v1 as model;
 use lore_proto::lore::revision::v1 as proto;
 use lore_proto::lore::revision::v1::revision_service_server::RevisionService as RevisionServiceV1;
@@ -126,9 +127,11 @@ async fn absent_branch_messages_do_not_spend_branch_budget() {
 }
 
 /// A revision server that answers each branch get and create with [`Self::branch`], and records
-/// each branch listing request and answers it with no branches. It refuses every other request.
+/// each branch create and listing request and answers the listing with no branches. It refuses
+/// every other request.
 struct BranchServer {
     branch: model::Branch,
+    created: Arc<Mutex<Vec<proto::BranchCreateRequest>>>,
     listed: Arc<Mutex<Vec<proto::BranchListRequest>>>,
     /// The number of branch listing requests still to answer with `RESOURCE_EXHAUSTED`.
     throttles: AtomicUsize,
@@ -138,8 +141,12 @@ struct BranchServer {
 impl RevisionServiceV1 for BranchServer {
     async fn branch_create(
         &self,
-        _: Request<proto::BranchCreateRequest>,
+        request: Request<proto::BranchCreateRequest>,
     ) -> Result<Response<proto::BranchCreateResponse>, Status> {
+        self.created
+            .lock()
+            .expect("the created requests' lock")
+            .push(request.into_inner());
         Ok(Response::new(proto::BranchCreateResponse {
             branch: Some(self.branch.clone()),
         }))
@@ -229,17 +236,37 @@ async fn start_throttled_branch_service(
     branch: model::Branch,
     throttles: usize,
 ) -> (RevisionService, Arc<Mutex<Vec<proto::BranchListRequest>>>) {
+    let (service, server) = start_branch_server(branch, throttles).await;
+    (service, server.listed)
+}
+
+/// The records of a started [`BranchServer`].
+struct BranchServerRecords {
+    created: Arc<Mutex<Vec<proto::BranchCreateRequest>>>,
+    listed: Arc<Mutex<Vec<proto::BranchListRequest>>>,
+}
+
+/// A revision client over a [`BranchServer`] that answers with `branch` and throttles its first
+/// `throttles` listings, and the requests the server records.
+async fn start_branch_server(
+    branch: model::Branch,
+    throttles: usize,
+) -> (RevisionService, BranchServerRecords) {
     let server = BranchServer {
         branch,
+        created: Arc::default(),
         listed: Arc::default(),
         throttles: AtomicUsize::new(throttles),
     };
-    let listed = server.listed.clone();
+    let records = BranchServerRecords {
+        created: server.created.clone(),
+        listed: server.listed.clone(),
+    };
     let (_, channel) = super::serve_logged(Routes::new(RevisionServiceServer::new(server))).await;
     let auth = Arc::new(parking_lot::RwLock::new(GRPCAuth::default()));
     (
         RevisionService::new(channel, RepositoryId::default(), auth),
-        listed,
+        records,
     )
 }
 
@@ -276,11 +303,49 @@ async fn branch_create_returns_every_field_of_the_answer() {
     let (service, _) = start_branch_service(branch).await;
 
     let record = service
-        .branch_create(expected.id, "feature", "release", "alice", &expected.stack)
+        .branch_create(
+            expected.id,
+            "feature",
+            "release",
+            "alice",
+            &expected.stack,
+            None,
+        )
         .await
         .expect("the created branch's record");
 
     assert_eq!(record, expected);
+}
+
+/// A branch create carries the scope it names, and a create that names none carries no scope.
+#[tokio::test]
+async fn branch_create_carries_only_the_scope_it_names() {
+    let (branch, expected) = full_branch();
+    let (service, records) = start_branch_server(branch, 0).await;
+    let scope = ScopeId::from([7u8; 16]);
+
+    for named in [Some(scope), None] {
+        service
+            .branch_create(
+                expected.id,
+                "feature",
+                "release",
+                "alice",
+                &expected.stack,
+                named,
+            )
+            .await
+            .expect("the created branch's record");
+    }
+
+    let sent: Vec<_> = records
+        .created
+        .lock()
+        .expect("the created requests' lock")
+        .iter()
+        .map(|request| request.scope.as_deref().map(ScopeId::from))
+        .collect();
+    assert_eq!(sent, [Some(scope), None]);
 }
 
 /// A throttled branch listing is sent again, and the call answers with the list of the next

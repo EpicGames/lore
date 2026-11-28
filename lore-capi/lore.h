@@ -3910,6 +3910,38 @@ typedef struct lore_revision_graph_branch_pushed_event_data_t {
   struct lore_hash_t local_latest;
 } lore_revision_graph_branch_pushed_event_data_t;
 
+// A scope's identifier, a 16-byte value its creator generates.
+typedef struct lore_context_t lore_scope_id_t;
+
+// Event data reported for a scope.
+typedef struct lore_scope_event_data_t {
+  // Scope ID.
+  lore_scope_id_t id;
+  // Scope name, empty for an archived scope.
+  struct lore_string_t name;
+  // Identifier of the user who created the scope, empty for the default scope and in a dry run.
+  struct lore_string_t creator;
+  // Creation time of the scope, in milliseconds since the Unix epoch, zero for the default
+  // scope and in a dry run.
+  uint64_t created;
+  // Set when the scope has been archived.
+  uint8_t archived;
+} lore_scope_event_data_t;
+
+// Event data reported with the scope of a branch.
+typedef struct lore_branch_scope_event_data_t {
+  // Branch identifier.
+  lore_branch_id_t branch;
+  // Identifier of the branch's scope.
+  lore_scope_id_t scope;
+  // Name of the scope: `default` for the default scope, and otherwise the name the remote
+  // answered, empty where the name is unknown, as offline, or the scope is archived.
+  struct lore_string_t name;
+  // Set where the branch isn't on the remote yet and the scope is the one it inherits from its
+  // parent branch.
+  uint8_t inherited;
+} lore_branch_scope_event_data_t;
+
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
 //
@@ -4428,6 +4460,16 @@ enum lore_event_id_t {
   LORE_EVENT_STORAGE_PUT_STATS,
   // A branch push's outcome.
   LORE_EVENT_REVISION_GRAPH_BRANCH_PUSHED,
+  // A scope was created, or an archived one restored.
+  LORE_EVENT_SCOPE_CREATE,
+  // Information about a scope.
+  LORE_EVENT_SCOPE_INFO,
+  // A scope was renamed.
+  LORE_EVENT_SCOPE_RENAME,
+  // A scope was archived.
+  LORE_EVENT_SCOPE_ARCHIVE,
+  // The scope of a branch, which a branch create and a branch info report.
+  LORE_EVENT_BRANCH_SCOPE,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -4689,6 +4731,11 @@ typedef struct lore_event_t {
     struct lore_branch_merge_link_pin_resolved_event_data_t branch_merge_link_pin_resolved;
     struct lore_storage_put_stats_event_data_t storage_put_stats;
     struct lore_revision_graph_branch_pushed_event_data_t revision_graph_branch_pushed;
+    struct lore_scope_event_data_t scope_create;
+    struct lore_scope_event_data_t scope_info;
+    struct lore_scope_event_data_t scope_rename;
+    struct lore_scope_event_data_t scope_archive;
+    struct lore_branch_scope_event_data_t branch_scope;
   };
 } lore_event_t;
 
@@ -4919,6 +4966,9 @@ typedef struct lore_branch_create_args_t {
   struct lore_string_t category;
   // Optional explicit branch ID (hex-encoded 16-byte context)
   struct lore_string_t id;
+  // Optional scope to create the branch in, by ID or by name; empty for the scope the branch
+  // inherits from its parent, or keeps where the create restores it
+  struct lore_string_t scope;
 } lore_branch_create_args_t;
 
 // Arguments for retrieving branch metadata (name, id, category, protection status).
@@ -5440,6 +5490,35 @@ typedef struct lore_lock_file_release_args_t {
   // Owner id of the lock
   struct lore_string_t owner_id;
 } lore_lock_file_release_args_t;
+
+// Arguments for creating a scope in the repository.
+typedef struct lore_scope_create_args_t {
+  // Name of the scope
+  struct lore_string_t name;
+  // ID of the scope, empty for a new ID. An archived scope's ID restores the scope under the
+  // name
+  struct lore_string_t id;
+} lore_scope_create_args_t;
+
+// Arguments for retrieving a scope of the repository.
+typedef struct lore_scope_info_args_t {
+  // ID of the scope, which names an archived scope too, or name of a live scope
+  struct lore_string_t scope;
+} lore_scope_info_args_t;
+
+// Arguments for renaming a scope of the repository.
+typedef struct lore_scope_rename_args_t {
+  // ID of the scope
+  struct lore_string_t id;
+  // New name of the scope
+  struct lore_string_t name;
+} lore_scope_rename_args_t;
+
+// Arguments for archiving a scope of the repository.
+typedef struct lore_scope_archive_args_t {
+  // ID of the scope
+  struct lore_string_t id;
+} lore_scope_archive_args_t;
 
 // Arguments for adding a new link to a linked repository at the given path.
 typedef struct lore_link_add_args_t {
@@ -7587,7 +7666,11 @@ void lore_auth_login_interactive_async(const struct lore_global_args_t *globals,
                                        const struct lore_auth_login_interactive_args_t *args,
                                        struct lore_event_callback_config_t callback);
 
-// Create a new branch in the repository.
+// Create a new branch in the repository, in the scope `scope` names by ID or by name, or without
+// one in the scope it inherits from its parent. Naming a scope asks the remote for it, and a scope
+// the remote doesn't hold, or an archived one, fails before the branch is created. A create whose
+// `id` names an archived branch restores it in the scope `scope` names, and without one the branch
+// keeps its scope.
 //
 // # Events
 //
@@ -7608,6 +7691,7 @@ void lore_auth_login_interactive_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_CREATE` | `lore_branch_create_event_data_t` | Emitted when the branch has been successfully created, includes branch name and id |
+// | `LORE_EVENT_BRANCH_SCOPE` | `lore_branch_scope_event_data_t` | Emitted after a create that doesn't restore the branch, with the scope it is created in or inherits, unless the local store fails to read the scope it inherits |
 //
 // ## Link Events
 //
@@ -7639,6 +7723,7 @@ int32_t lore_branch_create(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_CREATE` | `lore_branch_create_event_data_t` | Emitted when the branch has been successfully created, includes branch name and id |
+// | `LORE_EVENT_BRANCH_SCOPE` | `lore_branch_scope_event_data_t` | Emitted after a create that doesn't restore the branch, with the scope it is created in or inherits, unless the local store fails to read the scope it inherits |
 //
 // ## Link Events
 //
@@ -7670,6 +7755,7 @@ void lore_branch_create_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_INFO` | `lore_branch_info_event_data_t` | Emitted with branch metadata (name, id, category, protection status, etc.) |
+// | `LORE_EVENT_BRANCH_SCOPE` | `lore_branch_scope_event_data_t` | Emitted after `BRANCH_INFO`, with the branch's scope, unless the local store fails to read the scope of a branch the remote doesn't hold |
 int32_t lore_branch_info(const struct lore_global_args_t *globals,
                          const struct lore_branch_info_args_t *args,
                          struct lore_event_callback_config_t callback);
@@ -7695,6 +7781,7 @@ int32_t lore_branch_info(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_INFO` | `lore_branch_info_event_data_t` | Emitted with branch metadata (name, id, category, protection status, etc.) |
+// | `LORE_EVENT_BRANCH_SCOPE` | `lore_branch_scope_event_data_t` | Emitted after `BRANCH_INFO`, with the branch's scope, unless the local store fails to read the scope of a branch the remote doesn't hold |
 void lore_branch_info_async(const struct lore_global_args_t *globals,
                             const struct lore_branch_info_args_t *args,
                             struct lore_event_callback_config_t callback);
@@ -10245,6 +10332,213 @@ int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
 void lore_lock_file_release_async(const struct lore_global_args_t *globals,
                                   const struct lore_lock_file_release_args_t *args,
                                   struct lore_event_callback_config_t callback);
+
+// Create a scope in the repository, under the ID the arguments name or a new one. A create of an
+// archived scope's ID restores the scope under the name. The name `default`, a name a branch
+// can't take, an ID that isn't valid and the default scope's ID fail with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_CREATE` | `lore_scope_event_data_t` | Emitted with the created or restored scope |
+int32_t lore_scope_create(const struct lore_global_args_t *globals,
+                          const struct lore_scope_create_args_t *args,
+                          struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_scope_create`.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_CREATE` | `lore_scope_event_data_t` | Emitted with the created or restored scope |
+void lore_scope_create_async(const struct lore_global_args_t *globals,
+                             const struct lore_scope_create_args_t *args,
+                             struct lore_event_callback_config_t callback);
+
+// Retrieve a scope of the repository by its ID, which names an archived scope too, or by the name
+// of a live scope.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_INFO` | `lore_scope_event_data_t` | Emitted with the scope |
+int32_t lore_scope_info(const struct lore_global_args_t *globals,
+                        const struct lore_scope_info_args_t *args,
+                        struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_scope_info`.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_INFO` | `lore_scope_event_data_t` | Emitted with the scope |
+void lore_scope_info_async(const struct lore_global_args_t *globals,
+                           const struct lore_scope_info_args_t *args,
+                           struct lore_event_callback_config_t callback);
+
+// Rename a live scope of the repository. The default scope's ID fails with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_RENAME` | `lore_scope_event_data_t` | Emitted with the renamed scope |
+int32_t lore_scope_rename(const struct lore_global_args_t *globals,
+                          const struct lore_scope_rename_args_t *args,
+                          struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_scope_rename`.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_RENAME` | `lore_scope_event_data_t` | Emitted with the renamed scope |
+void lore_scope_rename_async(const struct lore_global_args_t *globals,
+                             const struct lore_scope_rename_args_t *args,
+                             struct lore_event_callback_config_t callback);
+
+// Archive a scope of the repository: its name stops naming it, and its ID, its record and the
+// branches in it stay. The default scope's ID fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+// before the remote is asked.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_ARCHIVE` | `lore_scope_event_data_t` | Emitted with the archived scope |
+int32_t lore_scope_archive(const struct lore_global_args_t *globals,
+                           const struct lore_scope_archive_args_t *args,
+                           struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_scope_archive`.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_ARCHIVE` | `lore_scope_event_data_t` | Emitted with the archived scope |
+void lore_scope_archive_async(const struct lore_global_args_t *globals,
+                              const struct lore_scope_archive_args_t *args,
+                              struct lore_event_callback_config_t callback);
 
 // Add a link to another repository.
 //
@@ -14759,10 +15053,11 @@ void lore_revision_graph_branch_metadata_set_async(const struct lore_global_args
 // same id, name, category, creator and stack. Each location records its own `created` time. The
 // creator is the call's user id, else `globals.identity`, else the identity `args->store` was
 // opened with, else the identity the remote connection authenticated as; the local store records
-// the creator the remote returns. A branch created at both locations starts with its local latest
-// in sync with the remote, and one created in the local store alone starts divergent. A name an
-// archived branch held gets a new branch with a new id; the archived branch keeps its own. The
-// call ignores `globals.force` and `globals.dry_run`, and `lore_storage_close` waits for it.
+// the creator the remote returns, and the scope the remote assigns the branch, which the remote
+// returns for any scope but the default. A branch created at both locations starts with its local
+// latest in sync with the remote, and one created in the local store alone starts divergent. A
+// name an archived branch held gets a new branch with a new id; the archived branch keeps its own.
+// The call ignores `globals.force` and `globals.dry_run`, and `lore_storage_close` waits for it.
 //
 // Each location the call creates the branch on sends a `LORE_EVENT_REVISION_GRAPH_BRANCH` with
 // the branch's record, then its `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`. A refusal found

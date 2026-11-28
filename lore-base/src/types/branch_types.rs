@@ -6,6 +6,7 @@ use zerocopy::IntoBytes;
 
 use super::BranchId;
 use super::Hash;
+use super::ScopeId;
 
 /// A branch paired with one revision on that branch.
 #[derive(Clone, Debug, Default, PartialEq, FromBytes, IntoBytes, Immutable)]
@@ -33,6 +34,8 @@ pub struct BranchMetadata {
     pub created: u64,
     /// Ordered list of branch points the branch is built on.
     pub stack: Vec<BranchPoint>,
+    /// The scope the branch's metadata records, `None` where it records none.
+    pub scope: Option<ScopeId>,
 }
 
 impl BranchMetadata {
@@ -59,6 +62,7 @@ impl BranchMetadata {
             creator,
             created,
             stack,
+            scope: None,
         }
     }
 }

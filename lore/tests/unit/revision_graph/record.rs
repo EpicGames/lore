@@ -512,6 +512,7 @@ async fn remote_branch_record_reads_protect_from_the_blob_it_names() {
             metadata,
             deleted: true,
             stack: stack.clone(),
+            scope: None,
         };
         remote_branch_record(read.clone(), remote).await
     })
@@ -545,6 +546,7 @@ async fn remote_branch_record_fails_without_the_blob_it_names() {
         metadata: hash(9),
         deleted: false,
         stack: Vec::new(),
+        scope: None,
     };
 
     let record = in_setup_context(remote_branch_record(read.clone(), remote)).await;

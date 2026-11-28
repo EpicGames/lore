@@ -542,6 +542,7 @@ pub async fn create_branch(
             branch_category,
             user_id.as_str(),
             &branch_stack,
+            None,
         )
         .await
         .forward_with::<LinkError, _>(|| {

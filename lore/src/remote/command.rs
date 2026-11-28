@@ -197,4 +197,8 @@ pub enum LoreCommand {
     ServiceSetExternalDirectory(crate::service::LoreServiceSetExternalDirectoryArgs),
     RevisionGraphBranchPush(crate::revision_graph::branch_push::LoreRevisionGraphBranchPushArgs),
     RepositoryRename(crate::repository::LoreRepositoryRenameArgs),
+    ScopeCreate(crate::scope::LoreScopeCreateArgs),
+    ScopeInfo(crate::scope::LoreScopeInfoArgs),
+    ScopeRename(crate::scope::LoreScopeRenameArgs),
+    ScopeArchive(crate::scope::LoreScopeArchiveArgs),
 }
