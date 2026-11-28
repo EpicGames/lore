@@ -762,6 +762,7 @@ fn file_information_reads_every_kind_of_stat() {
         len: 7,
         modified,
         mode,
+        reparse_point: false,
     };
     let file = |executable, mtime| FileInfo::File {
         executable,

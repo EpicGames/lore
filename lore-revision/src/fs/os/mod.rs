@@ -1063,7 +1063,8 @@ fn merge_directory<'a>(
 ///
 /// Where `clashes` is given, a child file meeting a file of other content that `held` keeps does
 /// not fail the check: the path of the file it meets is pushed onto `clashes` instead. A child
-/// file meeting a file that `held` replaces passes without their content being compared.
+/// file meeting a file that `held` replaces passes without their content being compared, and so
+/// does a symbolic link meeting one of other target text.
 ///
 /// A cold path: only a rename the system refused onto a directory that is there, and a check of a
 /// rename to another spelling, take it, and it allocates a path per child of the directories both
@@ -1087,6 +1088,7 @@ async fn check_merge(
             }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => match &mut clashes {
+                _ if held == HeldFiles::Replaced => {}
                 Some(clashes) => clashes.push(to),
                 None => return Err(err),
             },
@@ -1110,7 +1112,7 @@ async fn held_duplicate_dropped(from_path: &Path, to_path: &Path) -> std::io::Re
         return Ok(false);
     }
     lore_debug!(
-        "Dropping {}, {} holds the same content",
+        "Dropping {}, {} holds the same content or symbolic link target",
         from_path.display(),
         to_path.display()
     );
@@ -1127,7 +1129,8 @@ enum HeldDuplicate {
     OneEntry,
     /// The two are directories, which are unified child by child.
     Directories,
-    /// The two are files holding the same content.
+    /// The two are files holding the same content, or symbolic links holding the same target
+    /// text.
     Alike,
     /// The two are files, their content not compared: the move replaces the one at the
     /// destination ([`HeldFiles::Replaced`]).
@@ -1137,33 +1140,48 @@ enum HeldDuplicate {
 /// What moving `from_path` finds at `to_path`, changing neither. A file moved onto a file holding
 /// other content is refused as already existing where `held` keeps it, and a file moved onto a
 /// file `held` replaces is answered without the two being compared. A file against anything but
-/// a file or a directory is refused as unsupported.
+/// a file or a directory is refused as unsupported. No symbolic link is followed: where either may
+/// be one, a name that is neither a file nor a directory or a reparse point, the two are compared
+/// as symbolic links ([`linked_duplicate`]), and two that are neither, as two reparse points of
+/// another kind, as files or directories. A `from_path` naming nothing is answered as naming the
+/// entry `to_path` does, as nothing can be told about it.
 async fn held_duplicate(
     from_path: &Path,
     to_path: &Path,
     held: HeldFiles,
 ) -> std::io::Result<HeldDuplicate> {
     let driver = lore_io::IoDriver::global();
-    let to = match driver.symlink_stat(to_path).await {
-        Ok(stat) => stat,
+    let (to_kind, to_len, to_linked) = match driver.symlink_stat(to_path).await {
+        Ok(stat) => (stat.kind, stat.len, may_be_symlink(&stat)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(HeldDuplicate::Nothing);
         }
         Err(err) => return Err(err),
     };
+    let (from_kind, from_len, from_linked) = match driver.symlink_stat(from_path).await {
+        Ok(stat) => (stat.kind, stat.len, may_be_symlink(&stat)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HeldDuplicate::OneEntry);
+        }
+        Err(err) => return Err(err),
+    };
+    if (from_linked || to_linked)
+        && let Some(held) = Box::pin(linked_duplicate(from_path, to_path)).await?
+    {
+        return Ok(held);
+    }
     if !matches!(
         driver.names_one_entry(from_path, to_path).await,
         Ok(Some(false))
     ) {
         return Ok(HeldDuplicate::OneEntry);
     }
-    let from = driver.symlink_stat(from_path).await?;
-    match (from.kind, to.kind) {
+    match (from_kind, to_kind) {
         (StatKind::Directory, StatKind::Directory) => Ok(HeldDuplicate::Directories),
         (StatKind::File, StatKind::File) if held == HeldFiles::Replaced => Ok(HeldDuplicate::Files),
         (StatKind::File, StatKind::File) => {
-            if from.len != to.len
-                || !Box::pin(holds_same_content(from_path, to_path, from.len)).await?
+            if from_len != to_len
+                || !Box::pin(holds_same_content(from_path, to_path, from_len)).await?
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
@@ -1181,6 +1199,56 @@ async fn held_duplicate(
             "Unable to rename, file/directory mismatch",
         )),
     }
+}
+
+/// Whether the name `stat` describes may be a symbolic link: one that is neither a file nor a
+/// directory, as a symbolic link is on Unix, or a reparse point, as a symbolic link or junction is
+/// on Windows, where its kind is the file or directory it is made to.
+fn may_be_symlink(stat: &lore_io::Stat) -> bool {
+    stat.kind == StatKind::Other || stat.reparse_point
+}
+
+/// [`held_duplicate`] where `from_path` or `to_path` may be a symbolic link ([`may_be_symlink`]):
+/// the two compared as symbolic links, neither followed ([`lore_io::IoDriver::compare_symlinks`]).
+/// Two holding the same target text are alike, two holding other target text are refused as
+/// already existing, and a symbolic link against an entry that is not one as unsupported. `None`
+/// where neither is a symbolic link, which leaves the two to be compared as what they are.
+///
+/// A cold path, boxed by its caller: only a merge meeting such an entry takes it.
+async fn linked_duplicate(
+    from_path: &Path,
+    to_path: &Path,
+) -> std::io::Result<Option<HeldDuplicate>> {
+    Ok(Some(
+        match lore_io::IoDriver::global()
+            .compare_symlinks(from_path, to_path)
+            .await?
+        {
+            lore_io::Symlinks::Neither => return Ok(None),
+            lore_io::Symlinks::OneEntry => HeldDuplicate::OneEntry,
+            lore_io::Symlinks::Alike => HeldDuplicate::Alike,
+            lore_io::Symlinks::Unlike => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Unable to unify {} into {}, the two symbolic links hold other targets",
+                        from_path.display(),
+                        to_path.display()
+                    ),
+                ));
+            }
+            lore_io::Symlinks::Apart => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "Unable to unify {} into {}, the two are not both symbolic links",
+                        from_path.display(),
+                        to_path.display()
+                    ),
+                ));
+            }
+        },
+    ))
 }
 
 /// Whether the files at `left` and `right`, each `len` bytes long, hold the same bytes, read a

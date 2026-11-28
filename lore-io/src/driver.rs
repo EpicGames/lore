@@ -18,9 +18,9 @@
 //!
 //! The operations every backend runs the same way go to the psync backend directly, outside the
 //! backend surface, and a backend cannot override them: `write_file_segments_atomic`,
-//! `write_file_segments`, `set_len`, `empty`, `next_data`, `is_at_raw`, `remove_dir_all_keeping`
-//! and `names_one_entry` run on the syscall pool, and `remove_dir_all_in_background` on a thread
-//! of its own.
+//! `write_file_segments`, `set_len`, `empty`, `next_data`, `is_at_raw`, `remove_dir_all_keeping`,
+//! `names_one_entry` and `compare_symlinks` run on the syscall pool, and
+//! `remove_dir_all_in_background` on a thread of its own.
 //!
 //! There is no trait, and none is needed to make that complete: adding a variant to
 //! [`DriverInner`] makes every match here non-exhaustive, and filling those arms in requires
@@ -491,6 +491,27 @@ impl IoDriver {
         to: impl Into<PathBuf>,
     ) -> std::io::Result<Option<bool>> {
         PsyncDriver.names_one_entry(from.into(), to.into()).await
+    }
+
+    /// How `from` and `to` compare as symbolic links, neither followed: [`Symlinks::OneEntry`]
+    /// where the two name one entry, as two spellings of a name do on a file system that folds
+    /// case, [`Symlinks::Alike`] where they are two symbolic links holding the same target text,
+    /// [`Symlinks::Unlike`] where they are two holding other target text, [`Symlinks::Apart`] where
+    /// one is a symbolic link and the other is not, and [`Symlinks::Neither`] where neither is. An
+    /// error where either names nothing. Both paths are read in one job on the syscall pool, as
+    /// [`Self::names_one_entry`] reads them.
+    ///
+    /// [`Symlinks::OneEntry`]: crate::Symlinks::OneEntry
+    /// [`Symlinks::Alike`]: crate::Symlinks::Alike
+    /// [`Symlinks::Unlike`]: crate::Symlinks::Unlike
+    /// [`Symlinks::Apart`]: crate::Symlinks::Apart
+    /// [`Symlinks::Neither`]: crate::Symlinks::Neither
+    pub async fn compare_symlinks(
+        &self,
+        from: impl Into<PathBuf>,
+        to: impl Into<PathBuf>,
+    ) -> std::io::Result<crate::Symlinks> {
+        PsyncDriver.compare_symlinks(from.into(), to.into()).await
     }
 
     pub async fn rename(

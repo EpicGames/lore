@@ -853,6 +853,157 @@ async fn the_check_of_a_respelling_answers_what_the_merge_would_replace() {
     );
 }
 
+/// A merge of two directories follows no symbolic link: a link against the file it names, against
+/// a directory, or against a link of other target text, dangling or not, fails the merge and moves
+/// no child; a link against a link of the same target text is dropped and the rest merged. A
+/// replacing merge replaces a link of other target text but still refuses a link against a file or
+/// a directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_merge_of_a_directory_follows_no_link() {
+    enum Held {
+        File,
+        Directory,
+        Link(&'static str),
+    }
+    for (incoming, held, replacing, merged) in [
+        ("../to/clash", Held::File, false, false),
+        ("../to/clash", Held::File, true, false),
+        ("../elsewhere", Held::Directory, false, false),
+        ("../gone", Held::Link("../absent"), false, false),
+        ("../gone", Held::Link("../absent"), true, true),
+        ("../gone", Held::Link("../gone"), false, true),
+    ] {
+        let dir = temp_dir();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        std::fs::create_dir_all(&from).expect("create source");
+        std::fs::create_dir_all(&to).expect("create destination");
+        let free: Vec<String> = (0..16).map(|index| format!("free{index}")).collect();
+        for name in &free {
+            std::fs::write(from.join(name), name).expect("write a free child");
+        }
+        std::os::unix::fs::symlink(incoming, from.join("clash")).expect("create the link");
+        match held {
+            Held::File => std::fs::write(to.join("clash"), b"held").expect("write the file"),
+            Held::Directory => std::fs::create_dir(to.join("clash")).expect("create directory"),
+            Held::Link(target) => {
+                std::os::unix::fs::symlink(target, to.join("clash")).expect("create the link");
+            }
+        }
+        let held_before = std::fs::symlink_metadata(to.join("clash")).expect("held");
+        let operation = os_operation(dir.path()).await;
+
+        let renamed = if replacing {
+            operation
+                .rename_replacing(&relative("from"), &relative("to"))
+                .await
+        } else {
+            operation.rename(&relative("from"), &relative("to")).await
+        };
+
+        let label = format!("{incoming}, replacing {replacing}");
+        assert_eq!(merged, renamed.is_ok(), "{label}: {renamed:?}");
+        if merged {
+            assert!(!from.exists(), "{label}: the source is gone");
+            assert_eq!(
+                std::path::PathBuf::from(incoming),
+                std::fs::read_link(to.join("clash")).expect("the link"),
+                "{label}"
+            );
+            continue;
+        }
+        for name in &free {
+            assert!(
+                from.join(name).exists(),
+                "{label}: {name} stays in the source"
+            );
+            assert!(!to.join(name).exists(), "{label}: {name} is not moved");
+        }
+        assert_eq!(
+            std::path::PathBuf::from(incoming),
+            std::fs::read_link(from.join("clash")).expect("the source's link"),
+            "{label}"
+        );
+        let held_after = std::fs::symlink_metadata(to.join("clash")).expect("held");
+        assert_eq!(
+            (held_before.file_type(), held_before.len()),
+            (held_after.file_type(), held_after.len()),
+            "{label}: the destination's entry stays"
+        );
+    }
+}
+
+/// On Windows, where a symbolic link or junction is described as the file or directory it is made
+/// to, a merge of a directory still follows none: a junction against a directory, and a symbolic
+/// link to a file against that file, are refused, plain or replacing, before any child moves, and
+/// the directory the junction leads to keeps its files. The symbolic link needs a privilege Windows
+/// may not grant, and its half is passed over where none can be created; a junction needs none.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_merge_of_a_directory_follows_no_reparse_point() {
+    for (file_link, replacing) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = temp_dir();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&from).expect("create source");
+        std::fs::create_dir_all(&to).expect("create destination");
+        std::fs::create_dir_all(&elsewhere).expect("create the junction's target");
+        std::fs::write(elsewhere.join("inside"), b"inside").expect("write the target's file");
+        let free: Vec<String> = (0..16).map(|index| format!("free{index}")).collect();
+        for name in &free {
+            std::fs::write(from.join(name), name).expect("write a free child");
+        }
+        if file_link {
+            std::fs::write(to.join("clash"), b"held").expect("write the file");
+            if std::os::windows::fs::symlink_file(to.join("clash"), from.join("clash")).is_err() {
+                eprintln!("skipping the symbolic link: this machine creates none");
+                continue;
+            }
+        } else {
+            std::fs::create_dir_all(to.join("clash")).expect("create the directory");
+            std::fs::write(to.join("clash/held"), b"held").expect("write the held file");
+            lore_io::junction::create_junction(&elsewhere, &from.join("clash"))
+                .expect("create the junction");
+        }
+        let operation = os_operation(dir.path()).await;
+
+        let renamed = if replacing {
+            operation
+                .rename_replacing(&relative("from"), &relative("to"))
+                .await
+        } else {
+            operation.rename(&relative("from"), &relative("to")).await
+        };
+
+        let label = format!("file link {file_link}, replacing {replacing}");
+        assert!(renamed.is_err(), "{label}: {renamed:?}");
+        for name in &free {
+            assert!(
+                from.join(name).exists(),
+                "{label}: {name} stays in the source"
+            );
+            assert!(!to.join(name).exists(), "{label}: {name} is not moved");
+        }
+        assert!(
+            std::fs::read_link(from.join("clash")).is_ok(),
+            "{label}: the source's link stays"
+        );
+        assert_eq!(
+            Some(b"inside".to_vec()),
+            std::fs::read(elsewhere.join("inside")).ok(),
+            "{label}: the junction's target keeps its file"
+        );
+        let held = if file_link {
+            to.join("clash")
+        } else {
+            to.join("clash/held")
+        };
+        assert_eq!(Some(b"held".to_vec()), std::fs::read(held).ok(), "{label}");
+    }
+}
+
 /// A file moved to another spelling of its name, where the file system holds a file under each,
 /// replaces nothing: the source is dropped where the two hold the same content, and the move
 /// fails, both kept, where they hold other content. Only a file system that tells case apart

@@ -121,6 +121,7 @@ pub use psync::stat_blocking;
 pub use psync::sync_dir;
 pub use stat::Stat;
 pub use stat::StatKind;
+pub use stat::Symlinks;
 #[cfg(target_family = "windows")]
 pub use unbuffered::PADDED_WRITE_RETAINED;
 pub use unbuffered::record_unbuffered_fallback;

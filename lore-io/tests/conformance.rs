@@ -641,6 +641,62 @@ async fn names_one_entry_answers_for_paths_reaching_one_file() {
     }
 }
 
+/// Two paths compare as symbolic links without either being followed: two links holding the same
+/// target text are alike, whether or not it names anything, and links holding other text unlike. A
+/// link is apart from the file it names and from any other file, two files are neither, and a path
+/// against itself, or another spelling of it where the file system folds case, is one entry.
+#[tokio::test]
+async fn compare_symlinks_reads_the_symlinks_themselves() {
+    use lore_io::Symlinks;
+
+    for driver in drivers() {
+        let dir = TempDir::new("lore-io-comparelinks-");
+        for name in ["Rock.mesh", "Other.mesh"] {
+            driver
+                .write_file_bytes(dir.child(name), Bytes::from_static(b"data"), false)
+                .await
+                .unwrap();
+        }
+        let folds_case = driver.stat(dir.child("ROCK.MESH")).await.is_ok();
+        if !file_link(&dir.child("Rock.mesh"), &dir.child("to-rock"))
+            || !file_link(&dir.child("Rock.mesh"), &dir.child("to-rock-too"))
+            || !file_link(&dir.child("Other.mesh"), &dir.child("to-other"))
+            || !file_link(&dir.child("gone"), &dir.child("dangling"))
+            || !file_link(&dir.child("gone"), &dir.child("dangling-too"))
+            || !file_link(&dir.child("absent"), &dir.child("dangling-elsewhere"))
+        {
+            continue;
+        }
+
+        for (from, to, links) in [
+            ("to-rock", "to-rock-too", Symlinks::Alike),
+            ("dangling", "dangling-too", Symlinks::Alike),
+            ("to-rock", "to-other", Symlinks::Unlike),
+            ("dangling", "dangling-elsewhere", Symlinks::Unlike),
+            ("to-rock", "Rock.mesh", Symlinks::Apart),
+            ("Rock.mesh", "to-rock", Symlinks::Apart),
+            ("to-rock", "Other.mesh", Symlinks::Apart),
+            ("Rock.mesh", "Other.mesh", Symlinks::Neither),
+            ("to-rock", "to-rock", Symlinks::OneEntry),
+            ("Rock.mesh", "Rock.mesh", Symlinks::OneEntry),
+            ("Rock.mesh", "ROCK.MESH", Symlinks::OneEntry),
+        ] {
+            if !folds_case && to == "ROCK.MESH" {
+                continue;
+            }
+            assert_eq!(
+                driver
+                    .compare_symlinks(dir.child(from), dir.child(to))
+                    .await
+                    .expect("an answer"),
+                links,
+                "{from} and {to}, {}",
+                driver.backend_name()
+            );
+        }
+    }
+}
+
 /// A name that cannot exist must never be answered for by some other file. Win32 hands the last
 /// component to a matcher that reads `*` and `?`, and `<`, `>` and `"` as the legacy DOS
 /// wildcards; none of the five is legal in a Windows filename, and `<` and `"` do match
@@ -945,7 +1001,7 @@ async fn symlink_stat_reports_a_missing_path_as_not_found() {
 
 /// A symbolic link is described as the name it is, not as what it names, and one naming nothing
 /// is described too. On Unix a symbolic link is `Other`; on Windows one made to a directory is a
-/// `Directory` and one made to a file a `File`, as their attributes give.
+/// `Directory` and one made to a file a `File`, as their attributes give, and a reparse point.
 #[tokio::test]
 async fn symlink_stat_describes_a_symbolic_link_itself() {
     for driver in drivers() {
@@ -982,8 +1038,8 @@ async fn symlink_stat_describes_a_symbolic_link_itself() {
                 .await
                 .expect("the symbolic link is there");
             assert_eq!(
-                kind,
-                described.kind,
+                (kind, cfg!(target_family = "windows")),
+                (described.kind, described.reparse_point),
                 "{name} through {}",
                 driver.backend_name()
             );
@@ -992,7 +1048,8 @@ async fn symlink_stat_describes_a_symbolic_link_itself() {
 }
 
 /// A junction, which Windows creates without a privilege, is described as the directory its
-/// attributes say it is made as.
+/// attributes say it is made as, and as a reparse point; compared as a symbolic link, it is apart
+/// from the directory it leads to.
 #[tokio::test]
 #[cfg(target_family = "windows")]
 async fn symlink_stat_describes_a_junction_as_a_directory() {
@@ -1006,8 +1063,17 @@ async fn symlink_stat_describes_a_junction_as_a_directory() {
             .await
             .expect("the junction is there");
         assert_eq!(
-            StatKind::Directory,
-            described.kind,
+            (StatKind::Directory, true),
+            (described.kind, described.reparse_point),
+            "{}",
+            driver.backend_name()
+        );
+        assert_eq!(
+            lore_io::Symlinks::Apart,
+            driver
+                .compare_symlinks(dir.child("junction"), dir.child("directory"))
+                .await
+                .expect("an answer"),
             "{}",
             driver.backend_name()
         );

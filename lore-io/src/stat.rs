@@ -14,6 +14,23 @@ pub enum StatKind {
     Other,
 }
 
+/// How two paths compare as symbolic links, neither followed
+/// ([`IoDriver::compare_symlinks`](crate::IoDriver::compare_symlinks)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Symlinks {
+    /// The two name one entry.
+    OneEntry,
+    /// Two symbolic links holding the same target text.
+    Alike,
+    /// Two symbolic links holding other target text.
+    Unlike,
+    /// A symbolic link and an entry that is not one.
+    Apart,
+    /// Two entries neither of which is a symbolic link, as two reparse points of another kind on
+    /// Windows are.
+    Neither,
+}
+
 /// The kind, size, modification time and permission bits of what a path names.
 ///
 /// [`IoDriver::stat`](crate::IoDriver::stat) answers it with symbolic links followed, and
@@ -31,6 +48,11 @@ pub struct Stat {
     /// The permission bits with the file type bits, as `st_mode` holds them, `None` on a
     /// platform whose files carry none.
     pub mode: Option<u32>,
+    /// Whether the name is a reparse point, as a symbolic link or junction is on Windows, which
+    /// [`IoDriver::symlink_stat`](crate::IoDriver::symlink_stat) takes from the name's file
+    /// attributes there. Always `false` on Unix, where [`StatKind::Other`] describes a symbolic
+    /// link, and where a path's links are followed.
+    pub reparse_point: bool,
 }
 
 impl From<&std::fs::Metadata> for Stat {
@@ -48,6 +70,7 @@ impl From<&std::fs::Metadata> for Stat {
             len: metadata.len(),
             modified: metadata.modified().ok(),
             mode: mode(metadata),
+            reparse_point: false,
         }
     }
 }
@@ -95,7 +118,16 @@ pub(crate) fn from_attributes(
             (u64::from(written.dwHighDateTime) << 32) | u64::from(written.dwLowDateTime),
         )?),
         mode: None,
+        reparse_point: is_reparse_point(attributes),
     })
+}
+
+/// Whether Win32 file `attributes` carry the reparse point bit.
+#[cfg(target_family = "windows")]
+pub(crate) fn is_reparse_point(attributes: u32) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 /// The kind Win32 file `attributes` give: a directory where they carry the directory bit, which a

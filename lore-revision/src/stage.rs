@@ -3533,25 +3533,29 @@ pub(crate) async fn unify_case(
         })
 }
 
-/// Whether `directory` holds both the spelling the tree carries and the one the file system
-/// showed, which a case-sensitive file system can hold side by side as separate entries.
+/// Whether `directory` holds, as a file or a directory, the spelling the tree carries and the one
+/// the file system showed, `(tracked, observed)`. A case-sensitive file system can hold the two
+/// side by side as separate entries. A symbolic link is held as neither, a listing holding no
+/// entry for one.
 ///
 /// The two fold together, the node having been claimed by that fold, so one listing answers for
 /// both. Read rather than taken from the parent's listing: staging a sibling renames entries in
 /// this directory, so an earlier snapshot answers a stale question. A directory that cannot be
 /// read is one that cannot be unified either, and reads as holding neither.
-async fn holds_both_spellings(
+async fn spellings_held(
     operation: &InstanceOperationImpl,
     directory: &RelativePath,
     tracked: &str,
     observed: &str,
-) -> bool {
+) -> (bool, bool) {
     let held = operation
         .names_folding_to(directory, observed)
         .await
         .unwrap_or_default();
-    held.iter().any(|spelling| spelling == tracked)
-        && held.iter().any(|spelling| spelling == observed)
+    (
+        held.iter().any(|spelling| spelling == tracked),
+        held.iter().any(|spelling| spelling == observed),
+    )
 }
 
 /// Stage the child `name` of `base` from the file information the caller already holds, the child
@@ -3934,7 +3938,15 @@ pub(crate) async fn stage_node_from_metadata(
 
                 let old_path = relative_path.join(&node_name);
                 let new_path = relative_path.join(&name);
-                if holds_both_spellings(operation, &relative_path, &node_name, &name).await {
+                let (tracked_held, observed_held) =
+                    spellings_held(operation, &relative_path, &node_name, &name).await;
+                if !observed_held {
+                    lore_error!(
+                        "{new_path} is held as no file or directory, so is no other spelling of {old_path}"
+                    );
+                    return Err(StageError::internal("A name case mismatch was detected"));
+                }
+                if tracked_held {
                     lore_debug!(
                         "Case rename: old path {old_path} still exists alongside {new_path}, unifying file system"
                     );

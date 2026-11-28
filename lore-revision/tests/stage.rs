@@ -4032,6 +4032,90 @@ mod tests {
         ADanglingLinkOtherwise,
     }
 
+    /// The name of the link under the other spelling of `Dir_Net`, the target of the entry under
+    /// the tree's spelling where that entry is a link (`None` for the file `A.txt`), and the
+    /// target of the link under the other spelling, for what `meets` describes.
+    #[cfg(unix)]
+    fn link_layout(meets: LinkMeets) -> (&'static str, Option<&'static str>, &'static str) {
+        match meets {
+            LinkMeets::TheFileItNames => ("A.txt", None, "../Dir_Net/A.txt"),
+            LinkMeets::AnUnrelatedFile => ("A.txt", None, "../Other.txt"),
+            LinkMeets::ALinkAlike => ("L", Some("../Other.txt"), "../Other.txt"),
+            LinkMeets::ALinkOtherwise => ("L", Some("../Other.txt"), "../Dir_Net/A.txt"),
+            LinkMeets::ADanglingLinkOtherwise => ("L", Some("../Missing.txt"), "../Absent.txt"),
+        }
+    }
+
+    /// Creates below `root` the links [`link_layout`] describes for `meets`.
+    #[cfg(unix)]
+    fn place_links(root: &std::path::Path, meets: LinkMeets) {
+        let (name, held_target, link_target) = link_layout(meets);
+        if let Some(target) = held_target {
+            std::os::unix::fs::symlink(target, root.join("Dir_Net").join(name))
+                .expect("create the link under the tree's spelling");
+        }
+        std::os::unix::fs::symlink(link_target, root.join("Dir_net").join(name))
+            .expect("create the link under the other spelling");
+    }
+
+    /// A merge of two spellings of a directory that meets a link against the file it names, or two
+    /// dangling links of other target text, fails as a stage, a forced stage and a dry run, and
+    /// changes nothing on disk or staged: under `Keep`, whether a walk or targets reach it, and
+    /// under `Rename`, which a walk reaches.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_a_merge_meeting_links_fails_forced_or_as_a_dry_run() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "held"), ("Other.txt", "other")];
+            let on_disk: Layout<'_> = &[
+                ("Dir_Net/A.txt", "held"),
+                ("Other.txt", "other"),
+                ("Dir_net/C.txt", "c"),
+            ];
+            let mut wrong = Vec::new();
+            for meets in [LinkMeets::TheFileItNames, LinkMeets::ADanglingLinkOtherwise] {
+                for given in [&[""][..], &["Dir_Net/A.txt", "Dir_net/C.txt"]] {
+                    for case_change in
+                        [stage::StageCaseChange::Keep, stage::StageCaseChange::Rename]
+                    {
+                        if matches!(case_change, stage::StageCaseChange::Rename) && given.len() > 1
+                        {
+                            continue;
+                        }
+                        for globals in [plain(), forced(), dry_run()] {
+                            let stage = stage_layout_with(
+                                committed,
+                                on_disk,
+                                given,
+                                case_change,
+                                true,
+                                globals.clone(),
+                                |root| place_links(root, meets),
+                            )
+                            .await;
+                            if stage.staged
+                                || stage.before != stage.after
+                                || stage.next != unchanged(committed)
+                            {
+                                wrong.push(format!(
+                                    "{meets:?}, {given:?}, {case_change:?}, force {}, dry run {}: \
+                                     staged {} {:?}",
+                                    globals.force, globals.dry_run, stage.staged, stage.tree
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
     /// Stages under `Keep` a tree holding `Dir_Net/A.txt` and `Other.txt` over a working tree that
     /// also holds `Dir_net/C.txt` and a link under `Dir_net` meeting what `meets` describes under
     /// `Dir_Net`, given the two files as targets, or where `walk` says so, the root. The merge of
@@ -4047,13 +4131,7 @@ mod tests {
             ("Other.txt", "other"),
             ("Dir_net/C.txt", "c"),
         ];
-        let (name, held_target, link_target) = match meets {
-            LinkMeets::TheFileItNames => ("A.txt", None, "../Dir_Net/A.txt"),
-            LinkMeets::AnUnrelatedFile => ("A.txt", None, "../Other.txt"),
-            LinkMeets::ALinkAlike => ("L", Some("../Other.txt"), "../Other.txt"),
-            LinkMeets::ALinkOtherwise => ("L", Some("../Other.txt"), "../Dir_Net/A.txt"),
-            LinkMeets::ADanglingLinkOtherwise => ("L", Some("../Missing.txt"), "../Absent.txt"),
-        };
+        let (name, _, link_target) = link_layout(meets);
         let given: &[&str] = if walk {
             &[""]
         } else {
@@ -4066,14 +4144,7 @@ mod tests {
             stage::StageCaseChange::Keep,
             true,
             plain(),
-            |root| {
-                if let Some(target) = held_target {
-                    std::os::unix::fs::symlink(target, root.join("Dir_Net").join(name))
-                        .expect("create the link under the tree's spelling");
-                }
-                std::os::unix::fs::symlink(link_target, root.join("Dir_net").join(name))
-                    .expect("create the link under the other spelling");
-            },
+            |root| place_links(root, meets),
         )
         .await;
         let label = format!("{meets:?}, walk {walk}");
@@ -4117,7 +4188,6 @@ mod tests {
     /// tree's file under that file's name, and replaces nothing ([`assert_keep_merge_of_a_link`]).
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "the merge follows the link, takes it for the file, renames it over the file and loses the file before the stage fails"]
     #[allow(clippy::large_futures)]
     async fn stage_keep_case_of_targets_fails_on_a_link_against_the_file_it_names() {
         if !spellings_coexist() {
@@ -4134,7 +4204,6 @@ mod tests {
     /// that file's name, and replaces nothing ([`assert_keep_merge_of_a_link`]).
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "the merge follows the link, takes it for the file and renames it over the file; the stage succeeds with the file staged as deleted"]
     #[allow(clippy::large_futures)]
     async fn stage_keep_case_walk_fails_on_a_link_against_the_file_it_names() {
         if !spellings_coexist() {
@@ -4221,7 +4290,6 @@ mod tests {
     /// ([`assert_keep_merge_of_a_link`]).
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "the merge follows the links, takes two that name nothing for one entry and renames one over the other"]
     #[allow(clippy::large_futures)]
     async fn stage_keep_case_of_targets_fails_on_two_dangling_links_with_other_targets() {
         if !spellings_coexist() {
@@ -4238,7 +4306,6 @@ mod tests {
     /// target text, each naming nothing, and replaces neither ([`assert_keep_merge_of_a_link`]).
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "the merge follows the links, takes two that name nothing for one entry and renames one over the other"]
     #[allow(clippy::large_futures)]
     async fn stage_keep_case_walk_fails_on_two_dangling_links_with_other_targets() {
         if !spellings_coexist() {
@@ -5656,12 +5723,11 @@ mod tests {
 
     /// A symbolic link to a directory outside the repository, standing under another spelling of a
     /// tracked directory the working tree holds, is not that directory: under every case option,
-    /// a stage of the root or of a file through the link, and a dry run, leave the tracked files
-    /// below the tree's spelling in the tree, and leave the working tree, the link and the
-    /// directory it names as they are.
+    /// a stage of the root or of a file through the link, forced or as a dry run, leaves the
+    /// tracked files below the tree's spelling in the tree, and leaves the working tree, the link
+    /// and the directory it names as they are. Under `Rename`, the stage of the file fails.
     #[cfg(unix)]
     #[tokio::test]
-    #[ignore = "Rename takes the link's spelling for the tracked directory and stages its files below the link"]
     #[allow(clippy::large_futures)]
     async fn stage_of_a_link_under_another_spelling_of_a_directory_leaves_it_alone() {
         if !spellings_coexist() {
@@ -5675,7 +5741,7 @@ mod tests {
             let mut wrong = Vec::new();
             for given in [&[""][..], &["Dir_net/C.txt"]] {
                 for case_change in CASE_OPTIONS {
-                    for globals in [plain(), dry_run()] {
+                    for globals in [plain(), forced(), dry_run()] {
                         let stage = stage_layout_with(
                             committed,
                             committed,
@@ -5690,14 +5756,18 @@ mod tests {
                         )
                         .await;
                         let moved = stage.tree.iter().any(|(path, _)| path == "Dir_net/A.txt");
+                        let renamed_through = matches!(case_change, stage::StageCaseChange::Rename)
+                            && !given[0].is_empty()
+                            && (stage.staged || stage.next != unchanged(committed));
                         if stage.before != stage.after
                             || moved
+                            || renamed_through
                             || std::fs::read(outside_path.join("C.txt")).ok().as_deref()
                                 != Some(&b"outside"[..])
                         {
                             wrong.push(format!(
-                                "{given:?}, {case_change:?}, dry run {}: staged {} {:?}",
-                                globals.dry_run, stage.staged, stage.tree
+                                "{given:?}, {case_change:?}, force {}, dry run {}: staged {} {:?}",
+                                globals.force, globals.dry_run, stage.staged, stage.tree
                             ));
                         }
                     }

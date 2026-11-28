@@ -66,6 +66,7 @@ fn a_record_describes_a_file_and_a_directory() {
             len: (1 << 32) + 2,
             modified: Some(SystemTime::UNIX_EPOCH + Duration::new(1, 100)),
             mode: None,
+            reparse_point: false,
         }),
         listed.metadata
     );
@@ -186,6 +187,7 @@ fn a_reparse_point_that_is_no_symbolic_link_is_described_by_its_record() {
             len: 7,
             modified: Some(SystemTime::UNIX_EPOCH),
             mode: None,
+            reparse_point: true,
         }),
         listed.metadata
     );
