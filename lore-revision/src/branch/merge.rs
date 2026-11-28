@@ -5433,6 +5433,7 @@ async fn restart_reset_conflicts(
         dry_run,
         None, /* Not a merge */
         Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+        false,
         Arc::new(sync::SyncRealizeStats::default()),
     )
     .await
@@ -5479,6 +5480,7 @@ async fn realize_diff_over_filesystem(args: RealizeDiff<'_>) -> Result<(), Merge
             staged: args.resumed.cloned(),
         }),
         Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+        false,
         args.stats.clone(),
     )
     .await
@@ -7129,6 +7131,7 @@ pub async fn merge_abort(
             dry_run,
             None, /* Not a merge */
             Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+            false,
             Arc::new(sync::SyncRealizeStats::default()),
         )
         .await

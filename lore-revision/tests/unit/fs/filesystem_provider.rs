@@ -79,6 +79,9 @@ pub struct TestFilesystemProvider {
     hold_refuses: bool,
     /// What its operations answer for `case_lookup`.
     case_lookup: CaseLookup,
+    /// The error that refuses each rename its operations are asked for, by the number asked for
+    /// before it ([`TestOperation::refuses_rename`]).
+    refuses_rename: Option<fn(usize) -> Option<FsError>>,
 }
 
 impl TestFilesystemProvider {
@@ -90,6 +93,19 @@ impl TestFilesystemProvider {
     /// says.
     pub fn with_identity(self, identity: TestIdentity) -> TestFilesystemProvider {
         Self { identity, ..self }
+    }
+
+    /// This provider, its operations refusing each rename `refuses_rename` answers an error for,
+    /// by the number of renames the operation was asked for before it, and carrying out the others
+    /// in the directory it reads from.
+    pub fn with_refused_renames(
+        self,
+        refuses_rename: fn(usize) -> Option<FsError>,
+    ) -> TestFilesystemProvider {
+        Self {
+            refuses_rename: Some(refuses_rename),
+            ..self
+        }
     }
 
     /// The provider, its operations answering `case_lookup` for how a walk finds a name held in
@@ -276,7 +292,7 @@ impl FilesystemProvider for TestFilesystemProvider {
                 directory_creates: self.directory_creates.clone(),
                 empty_directory_removals: self.empty_directory_removals.clone(),
                 rename_count: Arc::default(),
-                refuses_rename: None,
+                refuses_rename: self.refuses_rename,
             }),
             self.holds_state,
         )))

@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 use lore_base::error::InvalidPath;
+use lore_base::error::LocalModifications;
 use lore_base::types::Address;
 use lore_base::types::Fragment;
 use lore_error_set::prelude::*;
@@ -241,9 +242,9 @@ impl OsOperation {
         let mut pending = vec![(held, to.clone())];
         while let Some((from, to)) = pending.pop() {
             let from_path = self.placed(&from)?;
-            match held_duplicate(&from_path, &self.absolute(&to)?).await? {
+            match held_duplicate(&from_path, &self.absolute(&to)?, HeldFiles::Kept).await? {
                 HeldDuplicate::Nothing => self.unmoved.note(to, from),
-                HeldDuplicate::Alike | HeldDuplicate::OneEntry => {}
+                HeldDuplicate::Alike | HeldDuplicate::OneEntry | HeldDuplicate::Files => {}
                 HeldDuplicate::Directories => {
                     let mut listing = driver.read_dir(&from_path).await?;
                     while let Some(entry) = listing.next().await {
@@ -255,6 +256,47 @@ impl OsOperation {
             }
         }
         Ok(())
+    }
+
+    /// Renames `from` to `to` as [`InstanceOperation::rename`] does, but a file moved onto a file
+    /// of other content replaces it, at `to` itself and among the children a merge of two
+    /// directories meets ([`HeldFiles::Replaced`]). A file against a directory is refused as the
+    /// rename refuses it.
+    pub(crate) async fn rename_replacing(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<(), FsError> {
+        let (from, to) = (self.absolute(from)?, self.absolute(to)?);
+        rename_unifying(&from, &to, HeldFiles::Replaced).await?;
+        Ok(())
+    }
+
+    /// Checks what [`InstanceOperation::rename`] of `from` to `to`, another spelling of its name,
+    /// checks before it moves anything, and moves nothing ([`check_merge`]): answers the paths below
+    /// `to` of the files of other content the rename would meet, and
+    /// [`FsError::LocalModifications`] where it would meet an entry of another kind, or a file at a
+    /// path that is not text.
+    pub(crate) async fn check_respelling(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<Vec<RelativePath>, FsError> {
+        let (from_path, to_path) = (self.absolute(from)?, self.absolute(to)?);
+        let mut clashes = Vec::new();
+        match check_merge(&from_path, &to_path, HeldFiles::Kept, Some(&mut clashes)).await {
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                lore_debug!("{err}");
+                return Err(LocalModifications.into());
+            }
+            checked => checked?,
+        }
+        clashes
+            .iter()
+            .map(|clash| {
+                spelled_below(to, &to_path, clash).ok_or_else(|| LocalModifications.into())
+            })
+            .collect()
     }
 
     /// Deletes a directory and its contents as [`InstanceOperation::remove_recursive`] does, but
@@ -516,7 +558,7 @@ impl InstanceOperation for OsOperation {
         if respelled && Box::pin(held_duplicate_dropped(&from, &to)).await? {
             return Ok(());
         }
-        rename_unifying(&from, &to).await?;
+        rename_unifying(&from, &to, HeldFiles::Kept).await?;
         Ok(())
     }
 
@@ -844,6 +886,7 @@ async fn copy_and_unlink(from_path: &Path, to_path: &Path) -> std::io::Result<()
 fn rename_unifying<'a>(
     from_path: &'a Path,
     to_path: &'a Path,
+    held: HeldFiles,
 ) -> impl Future<Output = std::io::Result<()>> + Send + 'a {
     async move {
         lore_debug!(
@@ -858,24 +901,43 @@ fn rename_unifying<'a>(
             }
             Err(refused) => {
                 let unifying: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> =
-                    Box::pin(unify_refused_rename(from_path, to_path, refused));
+                    Box::pin(unify_refused_rename(from_path, to_path, refused, held));
                 unifying.await
             }
         }
     }
 }
 
+/// The path `clash`, an absolute path below `to_path`, the absolute path of `to`, names, spelled
+/// from the root `to` is spelled from. `None` where a name on the way is not text.
+fn spelled_below(to: &RelativePath, to_path: &Path, clash: &Path) -> Option<RelativePath> {
+    let mut spelled = to.clone();
+    for name in clash.strip_prefix(to_path).ok()?.components() {
+        spelled = spelled.join(name.as_os_str().to_str()?);
+    }
+    Some(spelled)
+}
+
+/// How a merge of two directories settles a child file that meets a file of other content at its
+/// destination.
+#[lore_macro::test_pub]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldFiles {
+    /// The merge is refused before it moves anything, and both files stay.
+    Kept,
+    /// The child file replaces the file at its destination.
+    Replaced,
+}
+
 /// Moves what the file system holds at `from_path` to `to_path` by hand, the rename between them
 /// having been refused with `refused`.
 ///
 /// A file goes to `to_path` whether or not a file is there, one that is there being removed first.
-/// A directory hands each child over to `to_path` through [`rename_unifying`], a child directory
-/// whose name the destination also holds being unified again, before it goes; a destination that
-/// is not there is created to take them. A child file replaces no file the destination holds
-/// ([`held_duplicate_dropped`]): one holding the same content is removed, and one holding other
-/// content fails the unification, which leaves the children handed over before it where they
-/// went and the rest where they were. A `from_path` and `to_path` of different kinds are refused, there being
-/// no move that leaves one of them.
+/// A directory hands each child over to `to_path` before it goes ([`merge_directory`]); a
+/// destination that is not there is created to take them. A destination directory that is there
+/// is first checked in full ([`check_merge`]), so a merge `held` refuses moves nothing. A
+/// `from_path` and `to_path` of different kinds are refused, there being no move that leaves one of
+/// them.
 ///
 /// A `to_path` naming the entry `from_path` does, as another spelling of its name does on a file
 /// system that folds case, or one that cannot be told apart from it, is not unified: removing or
@@ -889,6 +951,7 @@ fn unify_refused_rename<'a>(
     from_path: &'a Path,
     to_path: &'a Path,
     refused: std::io::Error,
+    held: HeldFiles,
 ) -> impl Future<Output = std::io::Result<()>> + Send + 'a {
     async move {
         let driver = lore_io::IoDriver::global();
@@ -931,24 +994,10 @@ fn unify_refused_rename<'a>(
         } else {
             if to_kind.is_none() {
                 driver.create_dir_all(to_path).await?;
+            } else {
+                check_merge(from_path, to_path, held, None).await?;
             }
-            // The listing is drained before the directory goes, so nothing is still walking it.
-            let names = {
-                let mut listing = driver.read_dir(from_path).await?;
-                let mut names = Vec::new();
-                while let Some(entry) = listing.next().await {
-                    names.push(entry?.file_name);
-                }
-                names
-            };
-            for name in names {
-                let from_path = from_path.join(&name);
-                let to_path = to_path.join(&name);
-                if !held_duplicate_dropped(&from_path, &to_path).await? {
-                    rename_unifying(&from_path, &to_path).await?;
-                }
-            }
-            driver.remove_dir_all(from_path).await?;
+            merge_directory(from_path, to_path, held).await?;
         }
 
         lore_debug!("Renamed {} -> {}", from_path.display(), to_path.display());
@@ -956,16 +1005,106 @@ fn unify_refused_rename<'a>(
     }
 }
 
-/// Settles a move onto a destination holding a file, for a child a directory hands over to the
-/// directory it is unified into and for a path moved to another spelling of its own name, so that
-/// neither replaces a file: a file holding the content the destination's file holds is removed,
+/// Hands each child of the directory `from_path` over to the directory `to_path`, then removes
+/// `from_path`. A child the destination holds nothing under is renamed ([`rename_unifying`]), a
+/// child directory meeting a directory is merged into it in turn, and a child file meeting a file
+/// of the same content is removed. A child file meeting a file of other content replaces it where
+/// `held` says so, and otherwise fails the merge, which leaves the children handed over before it
+/// where they went; [`check_merge`] answers that before anything moves.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn merge_directory<'a>(
+    from_path: &'a Path,
+    to_path: &'a Path,
+    held: HeldFiles,
+) -> impl Future<Output = std::io::Result<()>> + Send + 'a {
+    async move {
+        let driver = lore_io::IoDriver::global();
+        // The listing is drained before the directory goes, so nothing is still walking it.
+        let names = {
+            let mut listing = driver.read_dir(from_path).await?;
+            let mut names = Vec::new();
+            while let Some(entry) = listing.next().await {
+                names.push(entry?.file_name);
+            }
+            names
+        };
+        for name in names {
+            let from_path = from_path.join(&name);
+            let to_path = to_path.join(&name);
+            match held_duplicate(&from_path, &to_path, HeldFiles::Kept).await {
+                Ok(HeldDuplicate::Alike) => driver.remove_file(&from_path).await?,
+                Ok(HeldDuplicate::Directories) => {
+                    let merged: Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + '_>> =
+                        Box::pin(merge_directory(&from_path, &to_path, held));
+                    merged.await?;
+                }
+                Ok(HeldDuplicate::Nothing | HeldDuplicate::OneEntry | HeldDuplicate::Files) => {
+                    rename_unifying(&from_path, &to_path, held).await?;
+                }
+                Err(err)
+                    if held == HeldFiles::Replaced
+                        && err.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    rename_unifying(&from_path, &to_path, held).await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        driver.remove_dir_all(from_path).await
+    }
+}
+
+/// Checks the merge of the directory `from_path` into the directory `to_path` that
+/// [`merge_directory`] makes, moving nothing: answers the error the merge would fail with, for a
+/// child file meeting a file of other content where `held` keeps it, or a child meeting an entry of
+/// another kind, at any depth. Descends only into the directories both hold.
+///
+/// Where `clashes` is given, a child file meeting a file of other content that `held` keeps does
+/// not fail the check: the path of the file it meets is pushed onto `clashes` instead. A child
+/// file meeting a file that `held` replaces passes without their content being compared.
+///
+/// A cold path: only a rename the system refused onto a directory that is there, and a check of a
+/// rename to another spelling, take it, and it allocates a path per child of the directories both
+/// hold.
+async fn check_merge(
+    from_path: &Path,
+    to_path: &Path,
+    held: HeldFiles,
+    mut clashes: Option<&mut Vec<PathBuf>>,
+) -> std::io::Result<()> {
+    let driver = lore_io::IoDriver::global();
+    let mut pending = vec![(from_path.to_path_buf(), to_path.to_path_buf())];
+    while let Some((from, to)) = pending.pop() {
+        match held_duplicate(&from, &to, held).await {
+            Ok(HeldDuplicate::Directories) => {
+                let mut listing = driver.read_dir(&from).await?;
+                while let Some(entry) = listing.next().await {
+                    let name = entry?.file_name;
+                    pending.push((from.join(&name), to.join(&name)));
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => match &mut clashes {
+                Some(clashes) => clashes.push(to),
+                None => return Err(err),
+            },
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Settles a path moved to another spelling of its own name onto a destination holding a file, so
+/// that it replaces no file: a file holding the content the destination's file holds is removed,
 /// the destination keeping its own, and `true` is answered. A file the move may not replace is
 /// refused and both are left as they stand ([`held_duplicate`]). `false` where the destination
 /// holds nothing, the two are directories, or the two name one entry: the caller moves or
 /// unifies those.
 async fn held_duplicate_dropped(from_path: &Path, to_path: &Path) -> std::io::Result<bool> {
     if !matches!(
-        held_duplicate(from_path, to_path).await?,
+        held_duplicate(from_path, to_path, HeldFiles::Kept).await?,
         HeldDuplicate::Alike
     ) {
         return Ok(false);
@@ -990,12 +1129,20 @@ enum HeldDuplicate {
     Directories,
     /// The two are files holding the same content.
     Alike,
+    /// The two are files, their content not compared: the move replaces the one at the
+    /// destination ([`HeldFiles::Replaced`]).
+    Files,
 }
 
 /// What moving `from_path` finds at `to_path`, changing neither. A file moved onto a file holding
-/// other content is refused as already existing, and a file against anything but a file or a
-/// directory as unsupported.
-async fn held_duplicate(from_path: &Path, to_path: &Path) -> std::io::Result<HeldDuplicate> {
+/// other content is refused as already existing where `held` keeps it, and a file moved onto a
+/// file `held` replaces is answered without the two being compared. A file against anything but
+/// a file or a directory is refused as unsupported.
+async fn held_duplicate(
+    from_path: &Path,
+    to_path: &Path,
+    held: HeldFiles,
+) -> std::io::Result<HeldDuplicate> {
     let driver = lore_io::IoDriver::global();
     let to = match driver.symlink_stat(to_path).await {
         Ok(stat) => stat,
@@ -1013,6 +1160,7 @@ async fn held_duplicate(from_path: &Path, to_path: &Path) -> std::io::Result<Hel
     let from = driver.symlink_stat(from_path).await?;
     match (from.kind, to.kind) {
         (StatKind::Directory, StatKind::Directory) => Ok(HeldDuplicate::Directories),
+        (StatKind::File, StatKind::File) if held == HeldFiles::Replaced => Ok(HeldDuplicate::Files),
         (StatKind::File, StatKind::File) => {
             if from.len != to.len
                 || !Box::pin(holds_same_content(from_path, to_path, from.len)).await?

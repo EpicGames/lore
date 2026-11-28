@@ -1273,6 +1273,7 @@ async fn realize_verified(
         false,
         None,
         Some(&EmptiedDirectories::Excluded),
+        false,
         Arc::default(),
     )
     .await
@@ -2022,6 +2023,7 @@ async fn a_deleted_link_keeps_a_file_already_holding_what_replaces_it() {
             false,
             None,
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         ))
         .await
@@ -2071,6 +2073,7 @@ async fn a_deleted_link_removes_a_wide_mount_around_the_files_it_keeps() {
             false,
             None,
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         ))
         .await
@@ -2121,6 +2124,7 @@ async fn a_deleted_link_removes_a_deep_mount_around_the_file_it_keeps() {
             false,
             None,
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         ))
         .await
@@ -2194,6 +2198,7 @@ async fn a_deleted_link_keeps_a_forwarded_local_edit() {
             false,
             None,
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         ))
         .await
@@ -2482,6 +2487,7 @@ async fn a_merge_moves_the_other_spelling_of_a_source_edited_since_the_base() {
             false,
             Some(MergeCurrent::new(current)),
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         )
         .await
@@ -2544,6 +2550,7 @@ async fn a_move_into_an_added_directory_creates_it() {
             false,
             None,
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         ))
         .await
@@ -2595,6 +2602,7 @@ async fn a_move_into_an_added_directory_carries_the_other_spelling_of_its_source
             false,
             None,
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         ))
         .await
@@ -2648,6 +2656,7 @@ async fn a_refused_move_into_an_added_directory_writes_its_destination() {
             false,
             None,
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         )
         .await
@@ -2792,6 +2801,7 @@ async fn a_merge_deleting_a_directory_keeps_an_edited_case_variant_of_an_ignored
                 false,
                 Some(MergeCurrent::new(state.clone())),
                 Some(&EmptiedDirectories::Excluded),
+                false,
                 Arc::default(),
             )
             .await
@@ -2894,6 +2904,7 @@ async fn sync_continues_after_a_materialization_error() {
             false,
             None,
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         )
         .await;
@@ -2940,6 +2951,7 @@ async fn a_subtree_change_without_its_subtrees_is_refused() {
             false,
             None, /* Not a merge */
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         )
         .await;
@@ -2967,6 +2979,7 @@ async fn a_subtree_change_without_its_subtrees_is_refused() {
             false,
             None, /* Not a merge */
             Some(&EmptiedDirectories::Excluded),
+            false,
             Arc::default(),
         )
         .await;
@@ -3199,8 +3212,9 @@ async fn a_file_delete_task_holds_its_change_once() {
     .await;
 }
 
-/// A move whose rename is refused is realized by writing the node at its destination, which is
-/// removed first unless it names the source's own entry or cannot be told from it. On a file system
+/// A move whose rename is refused, in a realize that resets, is realized by writing the node at its
+/// destination, which is removed first unless it names the source's own entry or cannot be told
+/// from it. On a file system
 /// that folds case a case-only move's destination is its source, which for a directory holds every
 /// child the move carries; elsewhere it is an entry of its own, removed as any other destination
 /// is. A move that keeps its destination is counted, with the first, for the realize's warning.
@@ -3257,6 +3271,7 @@ async fn a_refused_move_removes_its_destination_unless_it_is_the_source() {
                 false,
                 None,
                 Some(&EmptiedDirectories::Excluded),
+                true,
                 stats.clone(),
             )
             .await
@@ -3279,6 +3294,86 @@ async fn a_refused_move_removes_its_destination_unless_it_is_the_source() {
                 (usize::from(kept.is_some()), kept),
                 "{context}"
             );
+        }
+    }))
+    .await;
+}
+
+/// A move to another spelling of its name whose rename is refused, the working tree holding the two
+/// spellings apart, and whose replacing rename is then refused too, as it is where what the
+/// destination holds changed since the verify: in a realize neither forced nor resetting, the
+/// realize fails with the replacing rename's error and removes nothing; in a realize that resets,
+/// it removes the destination and writes the node there.
+#[tokio::test]
+async fn a_refused_respelling_removes_its_destination_only_where_the_realize_resets() {
+    Box::pin(with_execution(async {
+        let (immutable_store, mutable_store, _) =
+            test_store_create().await.expect("Making test stores");
+        for resets in [false, true] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let filesystem = Arc::new(
+                TestFilesystemProvider::reading(dir.path()).with_refused_renames(|asked| {
+                    Some(if asked == 1 {
+                        lore_base::error::FileNotFound {
+                            resource: "dir".to_string(),
+                        }
+                        .into()
+                    } else {
+                        lore_revision::fs::filesystem_provider::FsError::internal("Rename refused")
+                    })
+                }),
+            );
+            let repository = test_repository_over(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                filesystem.clone(),
+            );
+            let state = State::new();
+            let node = add_clean(&repository, &state, ROOT_NODE, (directory, "dir")).await;
+            let side = |path: &str| NodeChangeState {
+                mapping: NodeMapping {
+                    repository: repository.clone(),
+                    state: state.clone(),
+                    path: relative(path),
+                    node,
+                },
+                observed: None,
+                flags: NodeFlags::NoFlags,
+                address: Default::default(),
+                mode: 0,
+            };
+            let change = NodeChange {
+                action: FileAction::Move,
+                flags: change::Flags::None,
+                from: side("Dir"),
+                to: side("dir"),
+            };
+            let operation = repository.file_system().begin_operation().await.unwrap();
+            let realized = realize_changes(
+                repository.clone(),
+                operation,
+                Arc::new(vec![change]),
+                &[],
+                None, /* No subtrees */
+                None,
+                false,
+                None,
+                Some(&EmptiedDirectories::Excluded),
+                resets,
+                Arc::default(),
+            )
+            .await;
+
+            if resets {
+                assert!(realized.is_ok(), "{realized:?}");
+                assert_eq!(filesystem.removed.lock().as_slice(), ["dir"]);
+            } else {
+                assert!(
+                    realized.as_ref().is_err_and(SyncError::is_file_not_found),
+                    "{realized:?}"
+                );
+                assert!(filesystem.removed.lock().is_empty());
+            }
         }
     }))
     .await;

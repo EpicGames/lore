@@ -1097,6 +1097,7 @@ pub(crate) async fn sync_in_operation(
         dry_run,
         None, /* Not a merge */
         Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+        options.reset,
         stats.clone(),
     )
     .await

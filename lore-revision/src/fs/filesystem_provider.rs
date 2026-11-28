@@ -1703,6 +1703,43 @@ impl InstanceOperationImpl {
         self.rename(from, to).await
     }
 
+    /// Renames `from` to `to`, another spelling of its name, as [`InstanceOperation::rename`] does,
+    /// but over the OS file system a file moved onto a file of other content replaces it, at `to`
+    /// and among the children a merge of two directories meets
+    /// ([`OsOperation::rename_replacing`](super::os::OsOperation::rename_replacing)). Another
+    /// provider renames as for a rename. A dry run moves nothing.
+    pub async fn rename_replacing(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<(), FsError> {
+        if self.dry_run {
+            return Ok(());
+        }
+        let StaticDispatchInstanceOperation::Os(this) = &self.dispatch else {
+            return self.rename(from, to).await;
+        };
+        self.record_change();
+        this.rename_replacing(from, to).await
+    }
+
+    /// Checks, over the OS file system, what a rename of `from` to `to`, another spelling of its
+    /// name, checks before it moves anything, and moves nothing
+    /// ([`OsOperation::check_respelling`](super::os::OsOperation::check_respelling)): answers the
+    /// paths below `to` of the files of other content the rename would meet, and
+    /// [`LocalModifications`] where it would meet an entry of another kind. Another provider checks
+    /// nothing.
+    pub async fn check_respelling(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<Vec<RelativePath>, FsError> {
+        match &self.dispatch {
+            StaticDispatchInstanceOperation::Os(this) => this.check_respelling(from, to).await,
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// Renames `from` to `to` as [`InstanceOperation::rename`] does. Where the rename is refused,
     /// the working tree holds `from` and the directory `to` lands in is missing, creates it and the
     /// missing directories above it and renames again, removing those it created where that rename

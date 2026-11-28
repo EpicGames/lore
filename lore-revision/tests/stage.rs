@@ -4749,12 +4749,12 @@ mod tests {
         .await;
     }
 
-    /// Under `Keep`, a merge of two spellings that fails partway, on a file both hold with other
-    /// content, loses no content and stages nothing; once the conflicting file is removed, a
-    /// second stage completes the merge and stages every file below the tree's spelling.
+    /// Under `Keep`, a merge of two spellings that fails on a file both hold with other content
+    /// loses no content and stages nothing; once the conflicting file is removed, a second stage
+    /// completes the merge and stages every file below the tree's spelling.
     #[tokio::test]
     #[allow(clippy::large_futures)]
-    async fn stage_keep_case_recovers_from_a_merge_that_failed_partway() {
+    async fn stage_keep_case_recovers_from_a_refused_merge() {
         if !spellings_coexist() {
             return;
         }
@@ -4769,8 +4769,6 @@ mod tests {
             .await;
             write_layout(&fixture.path, &[("Dir_Net/M.txt", "held")]);
             test_commit_tree(&fixture, "Initial").await;
-            // Several children either side of the conflicting one, so some move before the
-            // failure whatever order the directory lists them in.
             let mut on_disk = vec![("Dir_net/M.txt".to_string(), "other".to_string())];
             for name in ["a", "b", "c", "x", "y", "z"] {
                 on_disk.push((format!("Dir_net/{name}.txt"), name.to_string()));

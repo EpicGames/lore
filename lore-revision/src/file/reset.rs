@@ -2545,6 +2545,12 @@ async fn path_held_for(
 /// The entries of a directory a walk pairs its children with, found as the provider's
 /// [`CaseLookup`] says, or listed before the children for a purge whatever it says.
 ///
+/// A child is taken from the entry spelled as the revision spells it where there is one, and from
+/// another spelling only where that is missing ([`ListedSpellings::claim`]). Another spelling held
+/// beside the revision's is a name the revision tracks nothing under: a reset that does not purge
+/// leaves it as the untracked content it is, and a purge removes it as it removes any untracked
+/// entry. Neither merges the two.
+///
 /// A listing is boxed, so the walk holds a pointer for each kind: on Linux, which reads on a miss,
 /// the walk holds no listing.
 enum DirectorySpellings {

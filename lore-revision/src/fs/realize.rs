@@ -346,6 +346,7 @@ pub async fn realize_state(
         dry_run,
         None, /* Not a merge */
         Some(&emptied),
+        options.reset,
         stats,
     )
     .await?;
@@ -2331,10 +2332,14 @@ async fn holds_content_of(
 
 /// What a realize reads its moves against: the revision a merge applies to, where the realize is
 /// a merge's ([`tracked_source`]), the listing of each directory it reads for another spelling of
-/// a move's source, held for the rest of the realize, and the directories it has moved.
+/// a move's source, held for the rest of the realize, the directories it has moved, and whether
+/// it replaces the local work a move meets.
 struct RealizeMoves {
     merge_current: Option<MergeCurrent>,
     listings: HeldSpellings,
+    /// Whether the realize is forced or resets the working tree, so that no verify refused the
+    /// local work a move meets and the move replaces it ([`recover_refused_move`]).
+    replaces_local: bool,
     /// Each directory the realize has moved, from its source as the changes name it, read through
     /// the directory moves before it, to its destination, in the order moved.
     directories: Vec<(RelativePath, RelativePath)>,
@@ -2585,6 +2590,25 @@ pub async fn verify_filesystem(
         lore_error!(
             "File has local changes: {source}, which the incoming revision moves to {}",
             change.path()
+        );
+        return Err(LocalModifications.into());
+    }
+    if change.is_case_only_move()
+        && change.from.flags.is_directory()
+        && Box::pin(respelling_meets_local_work(&operation, change)).await?
+    {
+        if forward_changes && !realizes_every_change {
+            lore_info!(
+                "Keeping the local work the rename of {} to {} would replace",
+                change.from.mapping.path,
+                change.path()
+            );
+            return Ok(Verdict::Drop);
+        }
+        lore_error!(
+            "Directory {} holds local changes the incoming revision's rename of {} would replace",
+            change.path(),
+            change.from.mapping.path
         );
         return Err(LocalModifications.into());
     }
@@ -2981,6 +3005,9 @@ impl MergeCurrent {
 /// `emptied` says which directories the realize removes once its deletes and moves are done, which
 /// it does last ([`remove_emptied_directories`]); with `None` it leaves them to its caller.
 ///
+/// `resets` says whether the realize resets the working tree to the revision, replacing the local
+/// work a move meets as a forced realize does ([`RealizeMoves::replaces_local`]).
+///
 /// A change staged in `state_stage` inside a directory marked dirty as moved stages the
 /// directory's whole move, as staging inside it does.
 ///
@@ -2997,6 +3024,7 @@ pub(crate) fn realize_changes<'a>(
     dry_run: bool,
     merge_current: Option<MergeCurrent>,
     emptied: Option<&'a EmptiedDirectories>,
+    resets: bool,
     stats: Arc<SyncRealizeStats>,
 ) -> impl Future<Output = Result<(), SyncError>> + 'a {
     async move {
@@ -3067,7 +3095,12 @@ pub(crate) fn realize_changes<'a>(
             consumer_operation,
             state_stage,
             dry_run,
-            merge_current,
+            RealizeMoves {
+                merge_current,
+                listings: HeldSpellings::default(),
+                replaces_local: resets || execution_context().globals().force(),
+                directories: Vec::new(),
+            },
             view_filter,
             consumer_stats,
         ));
@@ -4195,8 +4228,9 @@ async fn sync_discover_modify_add(
     Ok(())
 }
 
-/// Realizes each change `rx` hands over ([`realize_change_modify_add`]), one after another, and
-/// answers the first failure once every write it spawned has ended.
+/// Realizes each change `rx` hands over ([`realize_change_modify_add`]), one after another,
+/// against what `moves` holds for the realize, and answers the first failure once every write it
+/// spawned has ended.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -4205,16 +4239,11 @@ fn sync_execute_modify_add(
     operation: Arc<InstanceOperationImpl>,
     state_stage: Option<Arc<State>>,
     dry_run: bool,
-    merge_current: Option<MergeCurrent>,
+    mut moves: RealizeMoves,
     view_filter: Arc<crate::filter::Filter>,
     stats: Arc<SyncRealizeStats>,
 ) -> impl Future<Output = Result<(), SyncError>> {
     const MAX_TASK_COUNT: usize = 10000;
-    let mut moves = RealizeMoves {
-        merge_current,
-        listings: HeldSpellings::default(),
-        directories: Vec::new(),
-    };
     async move {
         let mut tasks = JoinSet::new();
         // Finish independent changes even when one file cannot be written. The first
@@ -4543,25 +4572,156 @@ async fn realize_moved_mount(
     .forward::<SyncError>("Failed realizing the subtree a link exposes")
 }
 
-/// Recovers from the refusal of a move's rename, `refused`: removes what `to` holds, for the node
-/// to be written there, unless `to` names the entry `from` does, as another spelling of its name
-/// does on a file system that folds case, or cannot be told apart from it. Such a move leaves the
-/// source where it stands, the node being written over the destination as it is, and is counted in
-/// `kept` for the warning the realize ends with.
+/// Whether the merge that `change`, a rename of a directory to another spelling of its name, makes
+/// where the working tree holds the two spellings apart would meet local work
+/// ([`InstanceOperationImpl::check_respelling`]): an entry of another kind, or a file holding
+/// neither the content of the file the merge moves onto it nor the content the revision puts
+/// there ([`holds_mapped_content`]). A cold path, boxed by its caller: only a directory renamed
+/// in case alone reaches it.
+async fn respelling_meets_local_work(
+    operation: &InstanceOperationImpl,
+    change: &NodeChange,
+) -> Result<bool, SyncError> {
+    let clashes = match operation
+        .check_respelling(&change.from.mapping.path, change.path())
+        .await
+    {
+        Ok(clashes) => clashes,
+        Err(err) if err.is_local_modifications() => return Ok(true),
+        Err(err) => {
+            return Err(err).forward::<SyncError>("checking a rename to another spelling");
+        }
+    };
+    for clash in &clashes {
+        let Some(below) = clash.below(change.path()) else {
+            return Ok(true);
+        };
+        if !holds_mapped_content(operation, &change.to.mapping, below, clash).await {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the file at `path` holds the content of the file the revision of `directory`, a mapped
+/// directory, holds at `below` in it. A path the revision holds no file at, and a comparison that
+/// fails, hold nothing.
+async fn holds_mapped_content(
+    operation: &InstanceOperationImpl,
+    directory: &NodeMapping,
+    below: &str,
+    path: &RelativePath,
+) -> bool {
+    let Ok(Some(held)) = directory
+        .state
+        .locate_held_node_below_if_present(directory.repository.clone(), directory.node, below)
+        .await
+    else {
+        return false;
+    };
+    let (Ok(node), Ok(info)) = (held.read().await, operation.file_info(path).await) else {
+        return false;
+    };
+    node.is_file()
+        && holds_content_of(
+            operation,
+            held.repository().clone(),
+            &node,
+            path,
+            info.size(),
+        )
+        .await
+}
+
+/// Removes each file below `from` that the merge of `from` into `to`, the rename of the directory
+/// `change` makes to another spelling of its name, would move onto a file of other content, where
+/// the file at `to` holds the content the revision puts there and the file at `from` the content
+/// of the revision the change starts from ([`holds_mapped_content`]). The merge then leaves the
+/// revision's content in place, which the verify found there and left to stand; a file at `from`
+/// holding local work is still moved over it.
+async fn drop_sources_held_incoming(
+    operation: &InstanceOperationImpl,
+    change: &NodeChange,
+    from: &RelativePath,
+    to: &RelativePath,
+) -> Result<(), SyncError> {
+    let Ok(clashes) = operation.check_respelling(from, to).await else {
+        return Ok(());
+    };
+    for clash in &clashes {
+        let Some(below) = clash.below(to) else {
+            continue;
+        };
+        let source = from.join(below);
+        if holds_mapped_content(operation, &change.to.mapping, below, clash).await
+            && holds_mapped_content(operation, &change.from.mapping, below, &source).await
+        {
+            operation
+                .remove(&source)
+                .await
+                .forward::<SyncError>("removing a file the revision's content replaces")?;
+        }
+    }
+    Ok(())
+}
+
+/// Recovers from the refusal of a move's rename, `refused`, and answers whether it carried the
+/// source to `to`.
+///
+/// Where `to` is another spelling of `from` and names another entry, the working tree holding the
+/// two apart, `from` is renamed onto it replacing the files of other content it meets
+/// ([`InstanceOperationImpl::rename_replacing`]), and the rename leaves no old spelling behind.
+/// Unless `replaces_local` says the realize is forced or resets, the verify refused those holding
+/// neither the content of the file moved onto them nor the content the revision puts there, and
+/// a refusal of that rename is answered as the error it is, with nothing removed. Where
+/// `replaces_local` holds and that rename is refused too, as one meeting an entry of another kind
+/// is, or `to` names another entry otherwise, what `to` holds is removed, for the node to be
+/// written there, the untracked entries in it with it; `from`, where `to` is another spelling of
+/// it, is then renamed to `to` once more, so no old spelling is left. Where `to` names the entry
+/// `from` does, as another spelling of its name does on a file system that folds case, or cannot
+/// be told apart from it, the move leaves the source where it stands, the node being written over
+/// the destination as it is, and is counted in `kept` for the warning the realize ends with.
+///
+/// Unless `replaces_local` holds, the files below `from` whose counterpart at `to` already holds
+/// the content the revision of `change` puts there are removed before the replacing rename of a
+/// directory ([`drop_sources_held_incoming`]), so the rename leaves that content in place.
+///
+/// The replacing rename and the rename after the removal are boxed: inline, they would make the
+/// future of every change realized as large as their own.
 async fn recover_refused_move(
     operation: &InstanceOperationImpl,
+    change: &NodeChange,
     from: &RelativePath,
     to: &RelativePath,
     refused: FsError,
+    replaces_local: bool,
     kept: &KeptRenames,
-) -> Result<(), SyncError> {
+) -> Result<bool, SyncError> {
     let identity = operation.names_one_entry(from, to).await;
+    let respelled =
+        matches!(identity, Ok(Some(false))) && from.as_lowercase_str() == to.as_lowercase_str();
+    if respelled {
+        lore_trace!(
+            "Failed renaming move node, replacing what the other spelling holds: {refused}"
+        );
+        if change.from.flags.is_directory() && !replaces_local {
+            Box::pin(drop_sources_held_incoming(operation, change, from, to)).await?;
+        }
+        match Box::pin(operation.rename_replacing(from, to)).await {
+            Ok(()) => return Ok(true),
+            Err(err) if !replaces_local => {
+                return Err(err).forward::<SyncError>("replacing what the other spelling holds");
+            }
+            Err(err) => lore_trace!("Failed replacing what the other spelling holds: {err}"),
+        }
+    }
     if matches!(identity, Ok(Some(false) | None)) {
         lore_trace!("Failed renaming move node, fall back to deleting and recreating: {refused}");
-        return operation
+        operation
             .remove_recursive(to)
             .await
-            .forward::<SyncError>("removing the destination of a refused move");
+            .forward::<SyncError>("removing the destination of a refused move")?;
+        return Ok(respelled && Box::pin(operation.rename(from, to)).await.is_ok());
     }
     kept.count.fetch_add(1, Ordering::Relaxed);
     kept.first.get_or_init(|| {
@@ -4579,7 +4739,7 @@ async fn recover_refused_move(
             reason,
         }
     });
-    Ok(())
+    Ok(false)
 }
 
 /// Renames `from`, the source of `change`, a move, to `to`, from the path the directory moves
@@ -4614,10 +4774,17 @@ async fn rename_move_source(
                 !change.from.flags.contains(NodeFlags::File),
                 FilterMode::View,
             ) && rename_held_spelling(operation, change, moves, source, to).await;
-            if !respelled {
-                recover_refused_move(operation, source, to, refused, kept).await?;
-            }
             respelled
+                || recover_refused_move(
+                    operation,
+                    change,
+                    source,
+                    to,
+                    refused,
+                    moves.replaces_local,
+                    kept,
+                )
+                .await?
         }
     };
     if renamed && change.to.flags.is_directory() {

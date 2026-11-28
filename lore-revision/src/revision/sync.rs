@@ -219,7 +219,9 @@ pub struct LoreRevisionSyncFileEventData {
 pub struct SyncOptions {
     /// Optional revision specifier to sync to
     pub revision: Option<String>,
-    /// Keep local changes
+    /// Keep local changes: a change that would replace local work is left undone and the local
+    /// work kept as it is. A move or a rename in case alone that meets local work leaves the
+    /// entries it moves under their old path, while the tree spells them as the revision does.
     pub forward_changes: bool,
     /// Reset local modified files to match incoming revision
     pub reset: bool,
@@ -1548,6 +1550,7 @@ pub async fn realize_changes(
             dry_run,
             merge_current.map(crate::fs::realize::MergeCurrent::new),
             Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+            false,
             stats,
         )
         .await

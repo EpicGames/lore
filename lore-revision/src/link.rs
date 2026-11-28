@@ -3001,6 +3001,7 @@ async fn apply_link_pin_changes(
         false, /* Not dry run */
         None,  /* Not a merge */
         Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+        false,
         stats,
     )
     .await

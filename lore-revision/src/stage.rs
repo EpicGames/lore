@@ -4940,6 +4940,7 @@ async fn replace_mount(
             staged: Some(state.clone()),
         }),
         None,
+        false,
         Arc::new(SyncRealizeStats::default()),
     )
     .await
@@ -6578,6 +6579,7 @@ pub(crate) async fn stage_from_parent_state(
         false, /* No dry run */
         None,  /* Not a merge */
         Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+        false,
         Arc::new(SyncRealizeStats::default()),
     )
     .await

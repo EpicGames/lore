@@ -473,7 +473,7 @@ async fn rename_refuses_a_file_onto_a_directory() {
     std::fs::create_dir(&directory).expect("create the directory");
     std::fs::write(directory.join("entry"), b"kept").expect("write the entry");
 
-    let refused = rename_unifying(&file, &directory)
+    let refused = rename_unifying(&file, &directory, HeldFiles::Kept)
         .await
         .expect_err("a file is not moved onto a directory");
 
@@ -497,7 +497,7 @@ async fn rename_refuses_a_directory_onto_a_file() {
     std::fs::create_dir(&directory).expect("create the directory");
     std::fs::write(directory.join("entry"), b"kept").expect("write the entry");
 
-    let refused = rename_unifying(&directory, &file)
+    let refused = rename_unifying(&directory, &file, HeldFiles::Kept)
         .await
         .expect_err("a directory is not moved onto a file");
 
@@ -671,6 +671,185 @@ async fn rename_merging_a_directory_refuses_a_file_the_destination_holds_otherwi
         ],
         left,
         "the source keeps the files that were refused or not reached"
+    );
+}
+
+/// A merge of two directories that meets a file of other content moves no child:
+/// the children the destination holds nothing under stay in the source with the rest, and the
+/// destination keeps only what it held.
+#[tokio::test]
+async fn a_refused_merge_of_a_directory_moves_no_child() {
+    let dir = temp_dir();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    std::fs::create_dir_all(&from).expect("create source");
+    std::fs::create_dir_all(&to).expect("create destination");
+    let free: Vec<String> = (0..16).map(|index| format!("free{index}")).collect();
+    for name in &free {
+        std::fs::write(from.join(name), name).expect("write a free child");
+    }
+    std::fs::write(from.join("clash"), b"incoming").expect("write the clashing child");
+    std::fs::write(to.join("clash"), b"held").expect("write the held child");
+    let operation = os_operation(dir.path()).await;
+
+    operation
+        .rename(&relative("from"), &relative("to"))
+        .await
+        .expect_err("a file of other content must not be replaced");
+
+    for name in &free {
+        assert_eq!(
+            Some(name.as_bytes().to_vec()),
+            std::fs::read(from.join(name)).ok(),
+            "{name} stays in the source"
+        );
+        assert!(!to.join(name).exists(), "{name} is not moved");
+    }
+    assert_eq!(
+        Some(b"incoming".to_vec()),
+        std::fs::read(from.join("clash")).ok()
+    );
+    assert_eq!(Some(b"held".to_vec()), std::fs::read(to.join("clash")).ok());
+}
+
+/// A replacing rename of a directory onto a directory merges the two: a child file replaces a
+/// file of other content at its destination, at any depth, the destination keeps the files the
+/// source holds nothing under, and the source is gone.
+#[tokio::test]
+async fn a_replacing_rename_merges_replacing_files_of_other_content() {
+    let dir = temp_dir();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    std::fs::create_dir_all(from.join("sub")).expect("create source");
+    std::fs::create_dir_all(to.join("sub")).expect("create destination");
+    for (path, content) in [
+        (from.join("taken"), &b"incoming"[..]),
+        (from.join("free"), b"free"),
+        (from.join("alike"), b"alike"),
+        (from.join("sub/deep"), b"incoming deep"),
+        (to.join("taken"), b"held"),
+        (to.join("kept"), b"kept"),
+        (to.join("alike"), b"alike"),
+        (to.join("sub/deep"), b"held deep"),
+    ] {
+        std::fs::write(path, content).expect("write a child");
+    }
+    let operation = os_operation(dir.path()).await;
+
+    operation
+        .rename_replacing(&relative("from"), &relative("to"))
+        .await
+        .expect("the merge replaces the files of other content");
+
+    for (name, content) in [
+        ("taken", &b"incoming"[..]),
+        ("free", b"free"),
+        ("alike", b"alike"),
+        ("kept", b"kept"),
+        ("sub/deep", b"incoming deep"),
+    ] {
+        assert_eq!(
+            Some(content.to_vec()),
+            std::fs::read(to.join(name)).ok(),
+            "{name}"
+        );
+    }
+    assert!(!from.exists(), "the source is gone");
+}
+
+/// A replacing rename of a file onto a file of other content replaces it and leaves no source.
+#[tokio::test]
+async fn a_replacing_rename_of_a_file_replaces_the_file_of_other_content() {
+    let dir = temp_dir();
+    std::fs::write(dir.path().join("from"), b"incoming").expect("write the source");
+    std::fs::write(dir.path().join("to"), b"held").expect("write the destination");
+    let operation = os_operation(dir.path()).await;
+
+    operation
+        .rename_replacing(&relative("from"), &relative("to"))
+        .await
+        .expect("the file replaces the one of other content");
+
+    assert_eq!(
+        Some(b"incoming".to_vec()),
+        std::fs::read(dir.path().join("to")).ok()
+    );
+    assert!(!dir.path().join("from").exists(), "the source is gone");
+}
+
+/// A replacing rename of a directory whose child file meets a directory at its destination is
+/// refused, as a file and a directory cannot be merged, and moves no child.
+#[tokio::test]
+async fn a_replacing_rename_refuses_a_file_against_a_directory_and_moves_nothing() {
+    let dir = temp_dir();
+    let from = dir.path().join("from");
+    let to = dir.path().join("to");
+    std::fs::create_dir_all(&from).expect("create source");
+    std::fs::create_dir_all(to.join("clash")).expect("create destination");
+    let free: Vec<String> = (0..16).map(|index| format!("free{index}")).collect();
+    for name in &free {
+        std::fs::write(from.join(name), name).expect("write a free child");
+    }
+    std::fs::write(from.join("clash"), b"file").expect("write the clashing file");
+    let operation = os_operation(dir.path()).await;
+
+    operation
+        .rename_replacing(&relative("from"), &relative("to"))
+        .await
+        .expect_err("a file and a directory are not merged");
+
+    for name in &free {
+        assert!(from.join(name).exists(), "{name} stays in the source");
+        assert!(!to.join(name).exists(), "{name} is not moved");
+    }
+    assert!(from.join("clash").is_file());
+    assert!(to.join("clash").is_dir());
+}
+
+/// The check of a rename onto a directory answers the path below the destination of each file of
+/// other content the merge would meet, at any depth, and nothing where every file it meets holds
+/// the same content or the destination holds nothing; it answers local modifications for an entry
+/// of another kind, and moves nothing.
+#[tokio::test]
+async fn the_check_of_a_respelling_answers_what_the_merge_would_replace() {
+    for (held_deep, clashes) in [
+        (Some(&b"other"[..]), vec![relative("to/sub/deep")]),
+        (Some(b"incoming"), Vec::new()),
+        (None, Vec::new()),
+    ] {
+        let dir = temp_dir();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        std::fs::create_dir_all(from.join("sub")).expect("create source");
+        std::fs::create_dir_all(to.join("sub")).expect("create destination");
+        std::fs::write(from.join("free"), b"free").expect("write a free child");
+        std::fs::write(from.join("sub/deep"), b"incoming").expect("write the deep child");
+        if let Some(held) = held_deep {
+            std::fs::write(to.join("sub/deep"), held).expect("write the held deep child");
+        }
+        let operation = os_operation(dir.path()).await;
+
+        let checked = operation
+            .check_respelling(&relative("from"), &relative("to"))
+            .await
+            .expect("the check answers the clashes");
+
+        assert_eq!(clashes, checked, "{held_deep:?}");
+        assert!(from.join("free").exists(), "{held_deep:?}");
+        assert!(!to.join("free").exists(), "{held_deep:?}");
+    }
+
+    let dir = temp_dir();
+    std::fs::create_dir_all(dir.path().join("from")).expect("create source");
+    std::fs::create_dir_all(dir.path().join("to/clash")).expect("create destination");
+    std::fs::write(dir.path().join("from/clash"), b"file").expect("write the clashing file");
+    let operation = os_operation(dir.path()).await;
+    assert!(
+        operation
+            .check_respelling(&relative("from"), &relative("to"))
+            .await
+            .is_err_and(|err| err.is_local_modifications()),
+        "a file against a directory"
     );
 }
 
@@ -882,8 +1061,9 @@ async fn names_one_entry_only_for_paths_to_the_same_file() {
 #[test]
 fn a_rename_holds_no_unification() {
     let (from, to) = (Path::new("from"), Path::new("to"));
-    let rename = rename_unifying(from, to);
-    let unification = unify_refused_rename(from, to, std::io::ErrorKind::Other.into());
+    let rename = rename_unifying(from, to, HeldFiles::Kept);
+    let unification =
+        unify_refused_rename(from, to, std::io::ErrorKind::Other.into(), HeldFiles::Kept);
     assert!(
         size_of_val(&rename) < size_of_val(&unification),
         "the rename holds {} bytes, the unification {}",
@@ -905,6 +1085,7 @@ async fn a_refused_rename_of_a_file_to_its_own_entry_keeps_it() {
         &file,
         &same_entry(dir.path(), "file"),
         std::io::ErrorKind::PermissionDenied.into(),
+        HeldFiles::Kept,
     )
     .await
     .expect_err("an entry is not unified with itself");
@@ -926,6 +1107,7 @@ async fn a_refused_rename_of_a_directory_to_its_own_entry_keeps_it() {
         &directory,
         &same_entry(dir.path(), "directory"),
         std::io::ErrorKind::PermissionDenied.into(),
+        HeldFiles::Kept,
     )
     .await
     .expect_err("an entry is not unified with itself");

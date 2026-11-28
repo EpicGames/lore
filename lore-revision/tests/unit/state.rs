@@ -4489,6 +4489,7 @@ async fn realize_with_subtrees(
         false,
         None, /* Not a merge */
         Some(&lore_revision::fs::realize::EmptiedDirectories::Excluded),
+        false,
         Arc::default(),
     )
     .await

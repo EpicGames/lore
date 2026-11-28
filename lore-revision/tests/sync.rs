@@ -569,6 +569,32 @@ mod tests {
         (first, second)
     }
 
+    /// A repository keeping its own stores, which hold the branch metadata a new branch reads, on
+    /// an instance of its own.
+    async fn local_repository() -> TestRepository {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        fs::create_dir_all(path.as_path()).expect("Create directory failed");
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        let repository = repository::create_local(
+            path.as_path(),
+            &write_token,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            Context::from(uuid::Uuid::now_v7()),
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to create repository");
+        TestRepository {
+            repository,
+            write_token,
+            path,
+            _tempdir: tempdir,
+        }
+    }
+
     /// A file the working tree spells in another case than the revision does goes with the
     /// directory a merged branch deletes. The repository keeps its own stores, which hold the
     /// branch metadata a new branch reads.
@@ -581,27 +607,7 @@ mod tests {
         #[allow(clippy::disallowed_methods)]
         runtime()
             .spawn(LORE_CONTEXT.scope(offline, async move {
-                let tempdir = generate_tempdir();
-                let path = tempdir.to_path_buf();
-                fs::create_dir_all(path.as_path()).expect("Create directory failed");
-                let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
-                let repository = repository::create_local(
-                    path.as_path(),
-                    &write_token,
-                    RepositoryId::from(uuid::Uuid::now_v7()),
-                    Context::from(uuid::Uuid::now_v7()),
-                    branch::DEFAULT_DEFAULT_NAME.to_string(),
-                    repository::RepositoryConfig::default(),
-                    false,
-                )
-                .await
-                .expect("Failed to create repository");
-                let instance = TestRepository {
-                    repository,
-                    write_token,
-                    path,
-                    _tempdir: tempdir,
-                };
+                let instance = Box::pin(local_repository()).await;
                 let (first, second) = Box::pin(commit_a_rename_in_case_alone(&instance)).await;
                 let directory = instance.path.join(PLUGIN);
 
@@ -1377,25 +1383,34 @@ mod tests {
             .expect("Test task failed");
     }
 
-    /// What stands in the way of a case-only rename a sync applies: an untracked file at the path
-    /// the revision puts its file at, with content other than the revision's or the same.
-    #[derive(Clone, Copy, Debug)]
+    /// What stands in the way of a case-only rename a sync applies, at the path the revision puts
+    /// `b.txt` at: an untracked file holding the content the file under the old spelling holds
+    /// (`Identical`), the content the revision puts there (`Incoming`), or neither (`Differing`), or
+    /// an untracked directory holding a file (`Directory`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum InTheWay {
         Differing,
         Identical,
+        Incoming,
+        Directory,
     }
+
+    /// The content the revision of [`assert_a_case_rename_synced_onto_an_untracked_file_as`] that
+    /// changes `b.txt` gives it.
+    const B_CHANGED: &[u8] = b"b changed";
 
     /// Commits a revision holding `Docs/a.txt`, `Docs/b.txt` and `Docs/c.txt`, each holding its
     /// own name, and one renaming in case alone the directory to `DOCS`, or where `directory` is
     /// false the file `Docs/b.txt` to `Docs/B.txt`, and syncs the instance back to the first. The
-    /// working tree then also holds, untracked, the file at the new spelling of `b.txt` with
-    /// content `in_the_way` describes, and `untracked.txt` beside it. Syncs to the second
-    /// revision, forced where `forced` says, and checks the decided outcome:
+    /// working tree then also holds, untracked, what `in_the_way` describes at the new spelling of
+    /// `b.txt`, and `untracked.txt` beside it. Syncs to the second revision, forced where `forced`
+    /// says, and checks the decided outcome:
     ///
-    /// - Not forced, with differing content in the way, the sync fails and the working tree is as
-    ///   it was.
-    /// - Not forced, with identical content in the way, the sync succeeds.
-    /// - Forced, the sync succeeds and the revision's file replaces the one in the way.
+    /// - Not forced, with a file of differing content or a directory in the way, the sync fails
+    ///   for local modifications and the working tree is as it was.
+    /// - Not forced, with a file of the old spelling's or the revision's content in the way, the
+    ///   sync succeeds.
+    /// - Forced, with a file in the way, the sync succeeds and the revision's file replaces it.
     ///
     /// A sync that succeeds leaves the revision's files under its spelling, with their committed
     /// content, nothing under the old spelling, and `untracked.txt` where it was. Only a
@@ -1404,6 +1419,25 @@ mod tests {
         directory: bool,
         in_the_way: InTheWay,
         forced: bool,
+    ) {
+        assert_a_case_rename_synced_onto_an_untracked_file_as(
+            directory, in_the_way, forced, false, b"b.txt",
+        )
+        .await;
+    }
+
+    /// [`assert_a_case_rename_synced_onto_an_untracked_file`], where the second revision gives
+    /// `b.txt` the content `b_content`, its own name where it leaves it unchanged, and as a dry
+    /// run where `dry_run` says so: the dry run fails where the sync fails, succeeds where it
+    /// succeeds, and changes nothing in the working tree. With a directory in the way, a forced
+    /// sync succeeds: the recovery from the refused rename removes the directory under the new
+    /// spelling with the untracked entries in it, and renames the old spelling to the new one.
+    async fn assert_a_case_rename_synced_onto_an_untracked_file_as(
+        directory: bool,
+        in_the_way: InTheWay,
+        forced: bool,
+        dry_run: bool,
+        b_content: &'static [u8],
     ) {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
@@ -1433,16 +1467,22 @@ mod tests {
                 };
                 let old = if directory { "Docs" } else { "Docs/b.txt" };
                 fs::rename(path(old), path(renamed)).expect("Failed to rename in case");
+                test_file_write(path(spelled[1]).as_path(), b_content);
                 let second = commit_case_renames(&instance, "Second").await;
                 sync_to(&instance, first, false).await;
 
                 let new_directory = if directory { "DOCS" } else { "Docs" };
                 fs::create_dir_all(path(new_directory)).expect("Failed to create the directory");
-                let content: &[u8] = match in_the_way {
-                    InTheWay::Differing => b"local b",
-                    InTheWay::Identical => b"b.txt",
-                };
-                test_file_write(path(spelled[1]).as_path(), content);
+                match in_the_way {
+                    InTheWay::Differing => test_file_write(path(spelled[1]).as_path(), b"local b"),
+                    InTheWay::Identical => test_file_write(path(spelled[1]).as_path(), b"b.txt"),
+                    InTheWay::Incoming => test_file_write(path(spelled[1]).as_path(), b_content),
+                    InTheWay::Directory => {
+                        fs::create_dir_all(path(spelled[1]))
+                            .expect("Failed to create the directory");
+                        test_file_write(path(&format!("{}/x.txt", spelled[1])).as_path(), b"x");
+                    }
+                }
                 let untracked = format!("{new_directory}/untracked.txt");
                 test_file_write(path(&untracked).as_path(), b"untracked");
                 let before = working_tree(instance.path.as_path());
@@ -1455,15 +1495,25 @@ mod tests {
                         ..Default::default()
                     },
                 );
-                let synced = if forced {
-                    LORE_CONTEXT.scope(forced_execution(), sync).await
+                let synced = if forced || dry_run {
+                    let execution = test_execution_with(lore_revision::interface::LoreGlobalArgs {
+                        force: u8::from(forced),
+                        dry_run: u8::from(dry_run),
+                        ..Default::default()
+                    });
+                    LORE_CONTEXT.scope(execution, sync).await
                 } else {
                     sync.await
                 };
 
                 let after = working_tree(instance.path.as_path());
-                if !forced && matches!(in_the_way, InTheWay::Differing) {
-                    assert!(synced.is_err(), "the sync must fail: {after:?}");
+                if !forced && matches!(in_the_way, InTheWay::Differing | InTheWay::Directory) {
+                    assert!(
+                        synced
+                            .as_ref()
+                            .is_err_and(|err| err.is_local_modifications()),
+                        "the sync must fail for local modifications: {synced:?}, {after:?}"
+                    );
                     assert_eq!(after, before, "the failed sync changed the working tree");
                     return;
                 }
@@ -1471,14 +1521,20 @@ mod tests {
                     synced.is_ok(),
                     "the sync must succeed: {synced:?}, {after:?}"
                 );
+                if dry_run {
+                    assert_eq!(after, before, "the dry run changed the working tree");
+                    return;
+                }
                 let mut expected = std::collections::BTreeMap::new();
                 for directory in ["Docs", new_directory] {
                     expected.insert(directory.to_string(), None);
                 }
-                for (file, name) in spelled.iter().zip(["a.txt", "b.txt", "c.txt"]) {
-                    expected.insert((*file).to_string(), Some(name.as_bytes().to_vec()));
+                for (file, content) in spelled.iter().zip([&b"a.txt"[..], b_content, b"c.txt"]) {
+                    expected.insert((*file).to_string(), Some(content.to_vec()));
                 }
-                expected.insert(untracked, Some(b"untracked".to_vec()));
+                if in_the_way != InTheWay::Directory {
+                    expected.insert(untracked, Some(b"untracked".to_vec()));
+                }
                 if directory {
                     expected.remove("Docs");
                 }
@@ -1492,7 +1548,6 @@ mod tests {
     /// the new spelling holding a file of other content at a path the revision puts a file at,
     /// fails and changes nothing ([`assert_a_case_rename_synced_onto_an_untracked_file`]).
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "the sync succeeds: the merge fails on the differing file, the destination is removed with what was moved into it, and the old spelling keeps the rest"]
     async fn a_sync_of_a_directory_case_rename_onto_a_differing_untracked_file_fails() {
         assert_a_case_rename_synced_onto_an_untracked_file(true, InTheWay::Differing, false).await;
     }
@@ -1511,7 +1566,6 @@ mod tests {
     /// replaces that file and keeps the other untracked file there
     /// ([`assert_a_case_rename_synced_onto_an_untracked_file`]).
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "the merge fails on the differing file, the destination is removed with what was moved into it, and the old spelling keeps the rest"]
     async fn a_forced_sync_of_a_directory_case_rename_onto_an_untracked_file_replaces_it() {
         assert_a_case_rename_synced_onto_an_untracked_file(true, InTheWay::Differing, true).await;
     }
@@ -1536,8 +1590,335 @@ mod tests {
     /// under the new spelling replaces it and keeps the other untracked file beside it
     /// ([`assert_a_case_rename_synced_onto_an_untracked_file`]).
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "the rename is refused, the untracked file is replaced, and the file under the old spelling stays beside it"]
     async fn a_forced_sync_of_a_file_case_rename_onto_an_untracked_file_replaces_it() {
         assert_a_case_rename_synced_onto_an_untracked_file(false, InTheWay::Differing, true).await;
+    }
+
+    /// A sync, not forced, of a revision that renames a directory in case alone and changes a file
+    /// in it, onto an untracked directory under the new spelling holding that file with the
+    /// content the revision puts there or the content the old spelling holds, succeeds and leaves
+    /// the revision's content; holding other content, it fails and changes nothing; and a dry run
+    /// of each answers as the sync does and changes nothing
+    /// ([`assert_a_case_rename_synced_onto_an_untracked_file_as`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_of_a_directory_case_rename_that_changes_a_file_compares_it_to_both_contents() {
+        for in_the_way in [InTheWay::Incoming, InTheWay::Identical, InTheWay::Differing] {
+            for dry_run in [false, true] {
+                assert_a_case_rename_synced_onto_an_untracked_file_as(
+                    true, in_the_way, false, dry_run, B_CHANGED,
+                )
+                .await;
+            }
+        }
+    }
+
+    /// A forced sync of a revision that renames a directory in case alone and changes a file in it,
+    /// onto an untracked directory under the new spelling holding that file with the content the
+    /// revision puts there, the content the old spelling holds or other content, succeeds, writes
+    /// the revision's content there and keeps the other untracked file
+    /// ([`assert_a_case_rename_synced_onto_an_untracked_file_as`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forced_sync_of_a_directory_case_rename_that_changes_a_file_writes_its_content() {
+        for in_the_way in [InTheWay::Incoming, InTheWay::Identical, InTheWay::Differing] {
+            assert_a_case_rename_synced_onto_an_untracked_file_as(
+                true, in_the_way, true, false, B_CHANGED,
+            )
+            .await;
+        }
+    }
+
+    /// A sync of a directory's rename in case alone onto an untracked directory under the new
+    /// spelling holding a directory at the path the revision puts a file at: not forced, it fails
+    /// and changes nothing; forced, it succeeds, the recovery from the refused rename removes the
+    /// directory under the new spelling with every untracked entry in it, and the revision's files
+    /// stand under the new spelling only
+    /// ([`assert_a_case_rename_synced_onto_an_untracked_file_as`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_of_a_directory_case_rename_onto_a_directory_at_a_file_path() {
+        for forced in [false, true] {
+            assert_a_case_rename_synced_onto_an_untracked_file(true, InTheWay::Directory, forced)
+                .await;
+        }
+    }
+
+    /// A sync, not forced, of a revision that renames the directory `Docs` in case alone to
+    /// `DOCS`, where `Docs/b.txt` holds a local edit and an untracked `DOCS/b.txt` holds the
+    /// content the revision puts there: the sync succeeds, the local edit stands at `DOCS/b.txt`,
+    /// the other files hold their committed content beside `untracked.txt`, and no `Docs` is
+    /// left. Only a case-sensitive file system holds the two spellings side by side.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_of_a_directory_case_rename_moves_a_local_edit_over_the_revisions_content() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution, async move {
+                let instance = Box::pin(test_repository_create(
+                    immutable_store,
+                    mutable_store,
+                    RepositoryId::from(uuid::Uuid::now_v7()),
+                ))
+                .await;
+                if case_insensitive(&instance.path) {
+                    return;
+                }
+                let path = |relative: &str| instance.path.join(relative);
+                fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+                for name in ["a.txt", "b.txt", "c.txt"] {
+                    test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
+                }
+                let first = test_commit_tree(&instance, "First").await.revision();
+                fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
+                let second = commit_case_renames(&instance, "Second").await;
+                sync_to(&instance, first, false).await;
+
+                test_file_write(path("Docs/b.txt").as_path(), b"local edit");
+                fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
+                test_file_write(path("DOCS/b.txt").as_path(), b"b.txt");
+                test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
+
+                let synced = sync::sync_boxed(
+                    instance.repository.clone(),
+                    &instance.write_token,
+                    SyncOptions {
+                        revision: Some(second.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+
+                let after = working_tree(instance.path.as_path());
+                assert!(
+                    synced.is_ok(),
+                    "the sync must succeed: {synced:?}, {after:?}"
+                );
+                let mut expected = std::collections::BTreeMap::new();
+                expected.insert("DOCS".to_string(), None);
+                for (file, content) in [
+                    ("DOCS/a.txt", &b"a.txt"[..]),
+                    ("DOCS/b.txt", b"local edit"),
+                    ("DOCS/c.txt", b"c.txt"),
+                    ("DOCS/untracked.txt", b"untracked"),
+                ] {
+                    expected.insert(file.to_string(), Some(content.to_vec()));
+                }
+                assert_eq!(after, expected);
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
+    /// A sync with `forward_changes` of a revision that renames the directory `Docs` in case alone
+    /// to `DOCS`, where an untracked `DOCS/b.txt` holds other content than `Docs/b.txt`: the sync
+    /// succeeds and leaves the rename undone, the tracked files under `Docs` with their committed
+    /// content and the untracked files under `DOCS` with theirs. Only a case-sensitive file system
+    /// holds the two spellings side by side.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_forwarding_changes_leaves_a_directory_case_rename_onto_a_differing_file() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution, async move {
+                let instance = Box::pin(test_repository_create(
+                    immutable_store,
+                    mutable_store,
+                    RepositoryId::from(uuid::Uuid::now_v7()),
+                ))
+                .await;
+                if case_insensitive(&instance.path) {
+                    return;
+                }
+                let path = |relative: &str| instance.path.join(relative);
+                fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+                for name in ["a.txt", "b.txt", "c.txt"] {
+                    test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
+                }
+                let first = test_commit_tree(&instance, "First").await.revision();
+                fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
+                let second = commit_case_renames(&instance, "Second").await;
+                sync_to(&instance, first, false).await;
+
+                fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
+                test_file_write(path("DOCS/b.txt").as_path(), b"local b");
+                test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
+                let before = working_tree(instance.path.as_path());
+
+                let synced = sync::sync_boxed(
+                    instance.repository.clone(),
+                    &instance.write_token,
+                    SyncOptions {
+                        revision: Some(second.to_string()),
+                        forward_changes: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+
+                let after = working_tree(instance.path.as_path());
+                assert!(
+                    synced.is_ok(),
+                    "the sync must succeed: {synced:?}, {after:?}"
+                );
+                assert_eq!(after, before);
+                let mut expected = std::collections::BTreeMap::new();
+                expected.insert("Docs".to_string(), None);
+                expected.insert("DOCS".to_string(), None);
+                for (file, content) in [
+                    ("Docs/a.txt", &b"a.txt"[..]),
+                    ("Docs/b.txt", b"b.txt"),
+                    ("Docs/c.txt", b"c.txt"),
+                    ("DOCS/b.txt", b"local b"),
+                    ("DOCS/untracked.txt", b"untracked"),
+                ] {
+                    expected.insert(file.to_string(), Some(content.to_vec()));
+                }
+                assert_eq!(after, expected);
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
+    /// A merge of a branch that renames the directory `Docs` in case alone to `DOCS`, into a
+    /// branch whose working tree holds an untracked `DOCS` with `b.txt` and `untracked.txt`: with
+    /// `b.txt` of other content than the file it meets, the merge fails for local modifications
+    /// and changes nothing; with the same content, it succeeds and leaves the files under `DOCS`
+    /// beside `untracked.txt`, and no `Docs`. Only a case-sensitive file system holds the two
+    /// spellings side by side.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_merge_of_a_directory_case_rename_onto_an_untracked_directory_checks_its_files() {
+        let _ = test_store_create().await.expect("Failed to create stores");
+        let offline =
+            test_execution_with(lore_revision::interface::LoreGlobalArgs::default().set_offline());
+
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(offline, async move {
+                for in_the_way in [InTheWay::Differing, InTheWay::Identical] {
+                    let instance = Box::pin(local_repository()).await;
+                    if case_insensitive(&instance.path) {
+                        return;
+                    }
+                    let path = |relative: &str| instance.path.join(relative);
+                    fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+                    for name in ["a.txt", "b.txt", "c.txt"] {
+                        test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
+                    }
+                    let first = test_commit_tree(&instance, "First").await.revision();
+                    let (_, main) =
+                        lore_revision::instance::load_current_anchor_boxed(&instance.repository)
+                            .await
+                            .expect("Failed to load the current anchor");
+                    branch::create::create(
+                        instance.repository.clone(),
+                        &instance.write_token,
+                        "feature".to_string(),
+                        None,
+                        String::new(),
+                        false,
+                    )
+                    .await
+                    .expect("Failed to create the branch");
+                    let (_, feature) =
+                        lore_revision::instance::load_current_anchor_boxed(&instance.repository)
+                            .await
+                            .expect("Failed to load the current anchor");
+                    fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
+                    commit_case_renames(&instance, "Rename in case").await;
+
+                    sync_to(&instance, first, false).await;
+                    lore_revision::instance::store_current_anchor_branch(
+                        &instance.repository,
+                        main,
+                    )
+                    .await
+                    .expect("Failed to store the anchor branch");
+                    lore_revision::instance::store_current_anchor(&instance.repository, first)
+                        .await
+                        .expect("Failed to store the anchor revision");
+                    test_file_write(path("unrelated.txt").as_path(), b"main moves on");
+                    file::stage::stage(
+                        instance.repository.clone(),
+                        &instance.write_token,
+                        LoreArray::from_vec(vec![LoreString::from(&path("unrelated.txt"))]),
+                        StageOptions::default(),
+                    )
+                    .await
+                    .expect("Failed to stage the unrelated file");
+                    test_commit(&instance, "Main moves on").await;
+                    fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
+                    let content: &[u8] = if in_the_way == InTheWay::Identical {
+                        b"b.txt"
+                    } else {
+                        b"local b"
+                    };
+                    test_file_write(path("DOCS/b.txt").as_path(), content);
+                    test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
+                    let before = working_tree(instance.path.as_path());
+
+                    let merged = Box::pin(branch::merge::merge_start(
+                        instance.repository.clone(),
+                        &instance.write_token,
+                        feature,
+                        branch::merge::MergeStartOptions {
+                            message: "merge feature into main".to_string(),
+                            link_messages: std::collections::HashMap::new(),
+                            no_commit: true,
+                            scope: branch::merge::MergeScope::MainOnly,
+                            inherit_metadata: lore_revision::metadata::MetadataInherit::default(),
+                        },
+                    ))
+                    .await;
+
+                    let after = working_tree(instance.path.as_path());
+                    if in_the_way == InTheWay::Differing {
+                        assert!(
+                            merged
+                                .as_ref()
+                                .is_err_and(|err| err.is_local_modifications()),
+                            "the merge must fail for local modifications: {merged:?}, {after:?}"
+                        );
+                        assert_eq!(after, before, "the failed merge changed the working tree");
+                        continue;
+                    }
+                    assert!(
+                        merged.is_ok(),
+                        "the merge must succeed: {merged:?}, {after:?}"
+                    );
+                    let mut expected = std::collections::BTreeMap::new();
+                    expected.insert("DOCS".to_string(), None);
+                    for name in ["a.txt", "b.txt", "c.txt"] {
+                        expected.insert(format!("DOCS/{name}"), Some(name.as_bytes().to_vec()));
+                    }
+                    expected.insert(
+                        "DOCS/untracked.txt".to_string(),
+                        Some(b"untracked".to_vec()),
+                    );
+                    expected.insert("unrelated.txt".to_string(), Some(b"main moves on".to_vec()));
+                    assert_eq!(after, expected);
+                }
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
+    /// A dry run of each sync of a rename in case alone onto an untracked entry, of a directory
+    /// and of a file, forced and not, with content alike and other content in the way, fails where
+    /// the sync fails and changes nothing in the working tree
+    /// ([`assert_a_case_rename_synced_onto_an_untracked_file_as`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dry_run_of_a_case_rename_onto_an_untracked_entry_changes_nothing() {
+        for directory in [true, false] {
+            for in_the_way in [InTheWay::Differing, InTheWay::Identical] {
+                for forced in [false, true] {
+                    assert_a_case_rename_synced_onto_an_untracked_file_as(
+                        directory, in_the_way, forced, true, b"b.txt",
+                    )
+                    .await;
+                }
+            }
+        }
     }
 }
