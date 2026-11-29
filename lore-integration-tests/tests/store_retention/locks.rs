@@ -7,9 +7,11 @@
 //! The order tests take one of the locks in another process's place, through a descriptor of the
 //! test's own, which a flock excludes as it excludes another process. A call waiting for that lock
 //! must hold every lock before it in the order and none after it, whether its process kept
-//! nothing of its stores from the call before or kept only the immutable store. The tests across
-//! processes run calls in several copies of this binary on one store at once, some retaining
-//! their stores, and fail if a copy does not finish.
+//! nothing of its stores from the call before or kept only the immutable store. A call made with
+//! `no_block` must instead fail at once while the immutable store's lock is held that
+//! way, keeping no lock, and succeed once it is free. The tests across processes run calls in
+//! several copies of this binary on one store at once, some retaining their stores, and fail if a
+//! copy does not finish.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -153,6 +155,42 @@ async fn run(call: Call, repository: &Path) {
             let payload = format!("through a handle at {:?}", Instant::now());
             super::put(repository, store, payload.as_bytes()).await;
             super::close_handle(repository, store).await;
+        }
+    }
+}
+
+/// Runs `call` against `repository` with `no_block`, asking for no keep-alive, and
+/// answers the status it completes with. A storage handle it opens takes a put and is closed
+/// again.
+async fn no_block_status(call: Call, repository: &Path) -> i32 {
+    let globals = LoreGlobalArgs {
+        no_block: 1,
+        ..super::windowed_globals(repository, false, super::ENDING_WINDOW_SECONDS)
+    };
+    match call {
+        Call::Read => {
+            revision::history(globals, revision::LoreRevisionHistoryArgs::default(), None).await
+        }
+        Call::Write => {
+            lore::call::repository_call_write(
+                globals,
+                None,
+                (),
+                "store_retention",
+                |_context, _token, ()| async {
+                    Ok::<(), lore_revision::repository::RepositoryError>(())
+                },
+            )
+            .await
+        }
+        Call::Handle => {
+            let (status, store) = super::open_handle_under(globals, repository).await;
+            if let Some(store) = store {
+                let payload = format!("through a handle at {:?}", Instant::now());
+                super::put(repository, store, payload.as_bytes()).await;
+                super::close_handle(repository, store).await;
+            }
+            status
         }
     }
 }
@@ -388,6 +426,80 @@ async fn a_call_waiting_for_the_repository_holds_both_stores() {
         "a_call_waiting_for_the_repository_holds_both_stores",
         Lock::Repository,
         Backing::Own,
+    )
+    .await;
+}
+
+/// Runs the test named `test` in a copy of this binary that retains no stores: each kind of call,
+/// made with `no_block`, finding nothing kept and finding only the immutable store kept,
+/// fails with `WouldBlock` at once while another process holds the immutable store, keeping no lock
+/// once it has failed, and succeeds once that process lets go.
+async fn each_no_block_call_fails_while_the_immutable_store_is_held(test: &str, backing: Backing) {
+    let test = super::harness_name(module_path!(), test);
+    super::in_child(&test, false, || async move {
+        let dir = TempDir::new("lore-store-locks-no-block-");
+        let repository = test_repository(dir.path(), backing).await;
+        let locks = LockFiles::of(&repository).await;
+        for call in [Call::Read, Call::Write, Call::Handle] {
+            for keeps_immutable in [false, true] {
+                fails_while_held(&repository, &locks, call, keeps_immutable).await;
+            }
+        }
+    })
+    .await;
+}
+
+/// [`each_no_block_call_fails_while_the_immutable_store_is_held`] for one kind of call, with only
+/// the immutable store kept from before if `keeps_immutable`.
+async fn fails_while_held(repository: &Path, locks: &LockFiles, call: Call, keeps_immutable: bool) {
+    let kept = if keeps_immutable {
+        "only the immutable store"
+    } else {
+        "nothing"
+    };
+    let case = format!("a no-block {call:?} call finding {kept} kept");
+
+    let (immutable, opening) = open_immutable(repository).await;
+    drop(opening);
+    let immutable = keeps_immutable.then_some(immutable);
+
+    let other = locks.take(Lock::Immutable).await;
+    let status = timeout(SETTLE, no_block_status(call, repository))
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the call does not wait for the store"));
+    let kept_after = locks.first_held(&[Lock::Mutable, Lock::Repository]).await;
+    drop(other);
+    let freed = no_block_status(call, repository).await;
+    drop(immutable);
+    runtime_flush_guarded().await;
+
+    assert_eq!(
+        status,
+        lore_base::error::LoreErrorCode::WouldBlock as i32,
+        "{case}: the call fails with WouldBlock"
+    );
+    assert_eq!(kept_after, None, "{case}: the failed call keeps no lock");
+    assert_eq!(freed, 0, "{case}: the call succeeds once the store is free");
+}
+
+/// **A no-block call fails at once while another process holds the immutable store**, rather
+/// than waiting for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_block_call_fails_while_another_process_holds_the_immutable_store() {
+    each_no_block_call_fails_while_the_immutable_store_is_held(
+        "a_no_block_call_fails_while_another_process_holds_the_immutable_store",
+        Backing::Own,
+    )
+    .await;
+}
+
+/// **A no-block call on a shared store fails at once while another process holds its immutable
+/// store**, as on stores of the repository's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_no_block_call_on_a_shared_store_fails_while_another_process_holds_its_immutable_store() {
+    each_no_block_call_fails_while_the_immutable_store_is_held(
+        "a_no_block_call_on_a_shared_store_fails_while_another_process_holds_its_immutable_store",
+        Backing::Shared,
     )
     .await;
 }

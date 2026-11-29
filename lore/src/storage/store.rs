@@ -456,7 +456,7 @@ impl Drop for OpGuard {
 // Path-keyed sharing of backend Arcs between opens of the same path is provided by
 // `lore_revision::repository`'s IMMUTABLE_STORE_CACHE / MUTABLE_STORE_CACHE (and in-memory
 // counterparts). Each `StoreInternal` is per-handle and wraps those shared Arcs; open-time
-// construction goes through `create_client_immutable_store` / `create_client_mutable_store` so
+// construction goes through `create_immutable_store_at_path` / `create_client_mutable_store` so
 // two handles targeting the same path receive the same underlying backend Arcs while retaining
 // their own counters, invalid flags, and bound global flags.
 

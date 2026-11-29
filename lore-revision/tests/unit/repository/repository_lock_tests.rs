@@ -1,5 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+// Fixtures plant Lore directories and shared stores directly, outside any repository command.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
@@ -327,6 +330,175 @@ async fn an_exclusive_caller_dropped_while_it_waits_lets_shared_callers_join() {
                 Arc::ptr_eq(&first, &later),
                 "a later caller joins it at once"
             );
+        })
+        .await;
+}
+
+/// The remote the instances planted for the immutable store's hold name.
+const HOLD_REMOTE: &str = "lore://example.invalid/repository";
+
+/// Plants the Lore directory of an instance at `root`, with a repository ID and the config
+/// `config`.
+fn plant_instance(root: &std::path::Path, config: &str) {
+    let dot = root.join(DOT_LORE);
+    std::fs::create_dir_all(&dot).expect("make the Lore directory");
+    std::fs::write(dot.join(ID), [7u8; 16]).expect("write the repository ID");
+    std::fs::write(dot.join(CONFIG), config).expect("write the config");
+}
+
+/// Takes the lock of the store directory `store` through a lock file of its own, as another
+/// process takes it, or `None` where anything holds it.
+async fn take_elsewhere(store: &std::path::Path) -> Option<lore_base::fs::lock::FSLock> {
+    lore_base::fs::lock::FSLock::try_acquire_exact_path(&store.join("lock"))
+        .await
+        .expect("looks at the flock")
+}
+
+/// **Holding the immutable store in a directory holds its lock** until the hold is dropped, and
+/// answers busy while another process holds that store.
+#[tokio::test]
+async fn holding_the_immutable_store_holds_its_lock_until_dropped() {
+    let root = lore_base::test_util::TempDir::new("lore-hold-store-");
+    let store = root.path().join("immutable");
+    std::fs::create_dir(&store).expect("make the store");
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let ImmutableStoreHold::Held(hold) = try_hold_immutable_store(root.path()).await else {
+                panic!("the store is held");
+            };
+            assert!(
+                take_elsewhere(&store).await.is_none(),
+                "the hold keeps the store's flock"
+            );
+            drop(hold);
+
+            let other = take_elsewhere(&store)
+                .await
+                .expect("the flock goes with the hold");
+            assert!(
+                matches!(
+                    try_hold_immutable_store(root.path()).await,
+                    ImmutableStoreHold::Busy
+                ),
+                "a store another process holds is busy"
+            );
+            drop(other);
+        })
+        .await;
+}
+
+/// **Holding the immutable store in a directory that holds none holds nothing**, and makes no
+/// store directory, which the open then makes as it would without the hold.
+#[tokio::test]
+async fn holding_a_missing_immutable_store_holds_nothing() {
+    let root = lore_base::test_util::TempDir::new("lore-hold-missing-store-");
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            assert!(matches!(
+                try_hold_immutable_store(root.path()).await,
+                ImmutableStoreHold::Nothing
+            ));
+        })
+        .await;
+    assert!(
+        !root.path().join("immutable").exists(),
+        "no store directory is made"
+    );
+}
+
+/// **An open prepared up to its stores holds none of their locks**, and names the immutable store
+/// in the instance's Lore directory, which a hold on it then keeps.
+#[tokio::test]
+async fn a_prepared_open_holds_no_lock_and_names_the_instances_own_store() {
+    let root = lore_base::test_util::TempDir::new("lore-prepared-own-store-");
+    plant_instance(root.path(), "");
+    let store = root.path().join(DOT_LORE).join("immutable");
+    std::fs::create_dir(&store).expect("make the store");
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let prepared = prepare_open(root.path(), RepositoryAccess::ReadOnly, None)
+                .await
+                .expect("prepares the open");
+            let other = take_elsewhere(&store).await;
+            assert!(
+                other.is_some(),
+                "the prepared open leaves the store's flock to another process"
+            );
+            drop(other);
+
+            let directory = prepared
+                .immutable_store_directory()
+                .expect("the stores are on disk");
+            let ImmutableStoreHold::Held(hold) = try_hold_immutable_store(directory).await else {
+                panic!("the instance's own store is held");
+            };
+            assert!(
+                take_elsewhere(&store).await.is_none(),
+                "the hold keeps the store the open opens"
+            );
+            drop(hold);
+        })
+        .await;
+}
+
+/// **An open of an instance over a shared store, prepared up to its stores, names the shared
+/// store's immutable store**, and nothing in the instance's own Lore directory.
+#[tokio::test]
+async fn a_prepared_open_names_the_shared_store_the_config_names() {
+    use lore_revision::shared_store::SHARED_STORE_CONFIG;
+    use lore_revision::shared_store::SHARED_STORE_DIR;
+    use lore_revision::shared_store::shared_store_subdir_for_remote;
+
+    let root = lore_base::test_util::TempDir::new("lore-prepared-shared-instance-");
+    let base = lore_base::test_util::TempDir::new("lore-prepared-shared-stores-");
+    let shared = base
+        .path()
+        .join(shared_store_subdir_for_remote(HOLD_REMOTE))
+        .join(SHARED_STORE_DIR);
+    std::fs::create_dir_all(shared.join("immutable")).expect("make the shared store");
+    std::fs::write(
+        shared.join(SHARED_STORE_CONFIG),
+        format!("remote_url = \"{HOLD_REMOTE}\"\n"),
+    )
+    .expect("write the shared store's config");
+    plant_instance(
+        root.path(),
+        &format!(
+            "remote_url = \"{HOLD_REMOTE}\"\n[shared_store_to_use]\nuse_shared_store = true\n\
+             shared_store_path = {:?}\n",
+            base.path()
+        ),
+    );
+    let offline = crate::fs::filesystem_provider::test_execution_with(
+        lore_revision::interface::LoreGlobalArgs {
+            offline: 1,
+            ..Default::default()
+        },
+    );
+
+    LORE_CONTEXT
+        .scope(offline, async {
+            let prepared = prepare_open(root.path(), RepositoryAccess::ReadOnly, None)
+                .await
+                .expect("prepares the open");
+            let directory = prepared
+                .immutable_store_directory()
+                .expect("the stores are on disk");
+            let ImmutableStoreHold::Held(hold) = try_hold_immutable_store(directory).await else {
+                panic!("the shared store is held");
+            };
+            assert!(
+                take_elsewhere(&shared.join("immutable")).await.is_none(),
+                "the hold keeps the shared store's flock"
+            );
+            assert!(
+                !root.path().join(DOT_LORE).join("immutable").exists(),
+                "and nothing of a store in the instance's Lore directory"
+            );
+            drop(hold);
         })
         .await;
 }

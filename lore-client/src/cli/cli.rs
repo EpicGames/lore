@@ -69,6 +69,11 @@ pub struct LoreCli {
     #[clap(global = true, long, action)]
     pub offline: bool,
 
+    /// Fail at once with exit code 55 where opening the instance would wait for another command or
+    /// process using it; retry later. Once the instance is open, the command runs as without it
+    #[clap(global = true, long, action)]
+    pub no_block: bool,
+
     /// Use remote data
     #[clap(global = true, long, action)]
     pub remote: bool,
@@ -499,6 +504,7 @@ pub fn lore_globals_from_args(cli: &LoreCli) -> Result<LoreGlobalArgs, LoreCliEr
         force: cli.force.into(),
         dry_run: cli.dry_run.into(),
         offline: cli.offline.into(),
+        no_block: cli.no_block.into(),
         remote: cli.remote.into(),
         local: cli.local.into(),
         no_gc: cli.no_gc.into(),

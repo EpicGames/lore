@@ -767,6 +767,12 @@ pub struct LoreGlobalArgs {
     /// compaction replace the files they write whatever it says, and it is independent of
     /// `sync_data`, which syncs what is written either way. Any non-zero value writes in place
     pub fast_flush: u8,
+    /// Fail at once with `LORE_ERROR_CODE_WOULD_BLOCK` where opening the instance would wait for
+    /// another command or process using it; retry later. Once the instance is open, the call runs
+    /// as without it. A write call also fails while an earlier write call of its process on the
+    /// instance still flushes after completing, where that call changed the modified times the
+    /// instance records. Any non-zero value fails rather than waits.
+    pub no_block: u8,
 }
 
 // Lock the C ABI size of `LoreGlobalArgs` (`lore_global_args_t`), which callers zero-initialize.
@@ -860,6 +866,11 @@ impl LoreGlobalArgs {
 
     pub fn dry_run(&self) -> bool {
         self.dry_run != 0
+    }
+
+    /// Whether the call fails rather than waits where opening the instance would wait.
+    pub fn no_block(&self) -> bool {
+        self.no_block != 0
     }
 
     pub fn search_limit(&self) -> Option<usize> {

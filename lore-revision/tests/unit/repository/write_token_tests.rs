@@ -118,3 +118,23 @@ async fn a_context_without_command_locks_holds_no_repository_lock() {
     .expect("the repository lock is taken again");
     drop(unlocked);
 }
+
+/// Trying for the write token takes nothing while another command holds it, and takes it once
+/// that command lets it go.
+#[tokio::test]
+async fn trying_for_a_write_token_another_command_holds_takes_nothing() {
+    let temp_dir = lore_base::test_util::TempDir::new("lore-write-token-try-");
+    let held = RepositoryWriteToken::acquire(&temp_dir).await;
+
+    assert!(
+        RepositoryWriteToken::try_acquire(&temp_dir).is_none(),
+        "a held write token is not taken"
+    );
+    drop(held);
+    let taken = RepositoryWriteToken::try_acquire(&temp_dir);
+    assert!(taken.is_some(), "a free write token is taken");
+    assert!(
+        RepositoryWriteToken::try_acquire(&temp_dir).is_none(),
+        "and held by the token taken"
+    );
+}

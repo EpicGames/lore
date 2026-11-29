@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -115,6 +116,56 @@ def service_claim_path(socket_name: str) -> Path:
     """The lock file a service claims `socket_name` with, beside the socket."""
     socket_path = service_socket_path(socket_name)
     return socket_path.with_name(f"{socket_path.name}.lock")
+
+
+def _try_lock_exclusively(held) -> bool:
+    """Takes an exclusive lock on the open file `held` without waiting, one
+    that conflicts with the lock Lore takes on a lock file on either system,
+    and answers whether it was taken."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            held.seek(0)
+            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(held):
+    """Releases the lock `_try_lock_exclusively` took on the open file `held`.
+    Windows releases a lock left on a file that closes only when it gets to
+    it, so the lock is released before the file closes."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        held.seek(0)
+        msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(held, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def held_lock(path: Path, wait_seconds: float = 0):
+    """Holds an exclusive lock on the file at `path` in another process's
+    place, once whatever holds it lets go within `wait_seconds`, and releases
+    it before closing the file."""
+    with open(path, "a") as held:
+        deadline = time.monotonic() + wait_seconds
+        while not _try_lock_exclusively(held):
+            assert time.monotonic() < deadline, f"{path} is still held"
+            time.sleep(0.1)
+        try:
+            yield
+        finally:
+            _unlock(held)
 
 
 def _windows_temp_path() -> Path:

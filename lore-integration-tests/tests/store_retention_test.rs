@@ -7,7 +7,8 @@
 //! opened under, which the call's own claim joins. Without `LORE_STORE_RETAIN` a process keeps
 //! nothing after a call unless the call asks for a keep-alive, which keeps the stores and their
 //! claims for the window. With it, the process keeps its stores after every call without their
-//! claims, and the next call reuses them, loading a store again only if the epoch moved.
+//! claims, and the next call reuses them, loading a store again only if the epoch moved. A call made
+//! with `no_block` loads as one made without it.
 //!
 //! Its own target: whether a process retains stores is read once per process, so each test runs
 //! its scenario in a copy of this binary started with the variable set or removed. Needs no
@@ -31,6 +32,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -75,6 +78,10 @@ const ENDING_WINDOW_SECONDS: u64 = 1;
 
 /// The remote the repositories and shared stores name. Nothing connects to it.
 const REMOTE_URL: &str = "lore://localhost/store-retention";
+
+/// Whether the globals [`windowed_globals`] builds ask for `no_block`. Set by a scenario before its
+/// first call, in the copy of this binary that runs it alone.
+static NO_BLOCK: AtomicBool = AtomicBool::new(false);
 
 /// The test `test` of the module of this crate at `module`, as the harness names it: by its path
 /// within the crate.
@@ -157,7 +164,8 @@ fn globals(repository: &Path, keep_alive: bool) -> LoreGlobalArgs {
     windowed_globals(repository, keep_alive, WINDOW_SECONDS)
 }
 
-/// As [`globals`], with a keep-alive window of `window_seconds`.
+/// As [`globals`], with a keep-alive window of `window_seconds`, and asking for `no_block` where
+/// [`NO_BLOCK`] is set.
 fn windowed_globals(repository: &Path, keep_alive: bool, window_seconds: u64) -> LoreGlobalArgs {
     LoreGlobalArgs {
         repository_path: LoreString::from(repository.to_str().expect("a UTF-8 path")),
@@ -166,6 +174,7 @@ fn windowed_globals(repository: &Path, keep_alive: bool, window_seconds: u64) ->
         identity: "store-retention".into(),
         store_keep_alive: u8::from(keep_alive),
         store_keep_alive_seconds: window_seconds,
+        no_block: u8::from(NO_BLOCK.load(Ordering::Relaxed)),
         ..LoreGlobalArgs::default()
     }
 }
@@ -313,10 +322,18 @@ async fn commit(repository: &Path) {
 
 /// Opens a storage handle on `repository`.
 async fn open_handle(repository: &Path) -> LoreStore {
+    let (status, store) = open_handle_under(globals(repository, false), repository).await;
+    assert_eq!(status, 0, "opening a storage handle");
+    store.expect("the open reported its handle")
+}
+
+/// Opens a storage handle on `repository` under `globals`, answering the status the open
+/// completes with and the handle it reported.
+async fn open_handle_under(globals: LoreGlobalArgs, repository: &Path) -> (i32, Option<LoreStore>) {
     let opened: Arc<Mutex<Option<u64>>> = Arc::default();
     let sink = Arc::clone(&opened);
     let status = open::open(
-        globals(repository, false),
+        globals,
         open::LoreStorageOpenArgs {
             repository_path: LoreString::from(repository.to_str().expect("a UTF-8 path")),
             ..Default::default()
@@ -328,11 +345,8 @@ async fn open_handle(repository: &Path) -> LoreStore {
         })),
     )
     .await;
-    assert_eq!(status, 0, "opening a storage handle");
     let handle_id = opened.lock().expect("the slot").take();
-    LoreStore {
-        handle_id: handle_id.expect("the open reported its handle"),
-    }
+    (status, handle_id.map(|handle_id| LoreStore { handle_id }))
 }
 
 /// Closes the storage handle `store` on `repository`.
@@ -487,6 +501,36 @@ async fn each_call_loads_each_store_at_most_once_with_retention() {
     .await;
 }
 
+/// **Each call made with `no_block` loads each store at most once** in a process that does not
+/// retain stores: the hold the call takes first leaves each store to load as without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_no_block_call_loads_each_store_at_most_once_without_retention() {
+    in_child(
+        "each_no_block_call_loads_each_store_at_most_once_without_retention",
+        false,
+        || async {
+            NO_BLOCK.store(true, Ordering::Relaxed);
+            each_call_loads_each_store_at_most_once().await;
+        },
+    )
+    .await;
+}
+
+/// **Each call made with `no_block` loads each store at most once** in a process that retains
+/// stores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_no_block_call_loads_each_store_at_most_once_with_retention() {
+    in_child(
+        "each_no_block_call_loads_each_store_at_most_once_with_retention",
+        true,
+        || async {
+            NO_BLOCK.store(true, Ordering::Relaxed);
+            each_call_loads_each_store_at_most_once().await;
+        },
+    )
+    .await;
+}
+
 /// **A call that asks for a keep-alive keeps its stores claimed for the window**, in a process
 /// that does not retain stores: the flocks stay held once the call's own flush has let its
 /// claims go.
@@ -603,53 +647,71 @@ async fn a_retaining_process_lets_its_stores_go_when_the_window_ends() {
     .await;
 }
 
+/// A call keeps both stores, the next call reuses them without loading them, and the call after
+/// another store moved the immutable store's epoch loads that store once. The stores are held
+/// between the calls, so what decides is the epoch rather than the window.
+async fn a_kept_store_reloads_only_when_its_epoch_moved() {
+    let dir = TempDir::new("lore-store-retention-epoch-");
+    let stores = create_repository(dir.path()).await;
+
+    let seen = call(dir.path(), false, WINDOW_SECONDS).await;
+    let kept = (
+        seen.immutable
+            .upgrade()
+            .expect("the immutable store is kept"),
+        seen.mutable.upgrade().expect("the mutable store is kept"),
+    );
+    runtime_flush_guarded().await;
+
+    assert_eq!(
+        stores.loads_of(read(dir.path())).await,
+        [0, 0],
+        "the next call reuses both stores without loading them"
+    );
+
+    let elsewhere = StoreLock::new(
+        lore_revision::repository::get_dot_lore_path(dir.path())
+            .expect("a repository")
+            .join("immutable"),
+        false,
+    )
+    .expect("a store directory");
+    drop(
+        elsewhere
+            .acquire(Intent::Write)
+            .await
+            .expect("advances the epoch"),
+    );
+    assert_eq!(
+        stores.loads_of(read(dir.path())).await,
+        [1, 0],
+        "the call after another store moved the immutable store's epoch loads that store once"
+    );
+    drop(kept);
+}
+
 /// **A process that retains stores reuses a kept store at the next call without loading it,
-/// and loads it once if another store moved its epoch.** The test holds the stores between the
-/// calls, so what it checks is the epoch rather than the window.
+/// and loads it once if another store moved its epoch.**
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retaining_process_reloads_a_kept_store_only_when_its_epoch_moved() {
     in_child(
         "a_retaining_process_reloads_a_kept_store_only_when_its_epoch_moved",
         true,
+        a_kept_store_reloads_only_when_its_epoch_moved,
+    )
+    .await;
+}
+
+/// **A process that retains stores, making its calls with `no_block`, reuses a kept store at the
+/// next call without loading it, and loads it once if another store moved its epoch.**
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retaining_process_reloads_a_kept_store_only_when_its_epoch_moved_with_no_block() {
+    in_child(
+        "a_retaining_process_reloads_a_kept_store_only_when_its_epoch_moved_with_no_block",
+        true,
         || async {
-            let dir = TempDir::new("lore-store-retention-epoch-");
-            let stores = create_repository(dir.path()).await;
-
-            let seen = call(dir.path(), false, WINDOW_SECONDS).await;
-            let kept = (
-                seen.immutable
-                    .upgrade()
-                    .expect("the immutable store is kept"),
-                seen.mutable.upgrade().expect("the mutable store is kept"),
-            );
-            runtime_flush_guarded().await;
-
-            assert_eq!(
-                stores.loads_of(read(dir.path())).await,
-                [0, 0],
-                "the next call reuses both stores without loading them"
-            );
-
-            let elsewhere = StoreLock::new(
-                lore_revision::repository::get_dot_lore_path(dir.path())
-                    .expect("a repository")
-                    .join("immutable"),
-                false,
-            )
-            .expect("a store directory");
-            drop(
-                elsewhere
-                    .acquire(Intent::Write)
-                    .await
-                    .expect("advances the epoch"),
-            );
-            assert_eq!(
-                stores.loads_of(read(dir.path())).await,
-                [1, 0],
-                "the call after another store moved the immutable store's epoch loads that \
-                 store once"
-            );
-            drop(kept);
+            NO_BLOCK.store(true, Ordering::Relaxed);
+            a_kept_store_reloads_only_when_its_epoch_moved().await;
         },
     )
     .await;

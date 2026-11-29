@@ -579,6 +579,16 @@ impl RepositoryWriteToken {
         Self::Client(Arc::new(guard))
     }
 
+    /// Takes the per-path write mutex [`Self::acquire`] takes, without waiting, and wraps the
+    /// guard in a fresh client token. `None` while another in-process writer on this path holds
+    /// it.
+    pub fn try_acquire(path: &Path) -> Option<Self> {
+        let guard = write_token::write_mutex_for_path(path)
+            .try_lock_owned()
+            .ok()?;
+        Some(Self::Client(Arc::new(guard)))
+    }
+
     /// Mint a server token. No mutex is taken — the server relies on the
     /// storage layer's per-bucket `RwLock`s for concurrency.
     ///
@@ -608,11 +618,11 @@ impl RepositoryWriteToken {
     /// share.
     ///
     /// Safe to expose: `share` does not circumvent the mutex (the guard is
-    /// still held exactly once, just refcounted) and `acquire` is still the
-    /// only way to mint a fresh client token. The intended uses are clone's
-    /// multi-context setup and integration tests that mint a single token
-    /// and hand siblings to the setup context(s) plus the final test
-    /// context.
+    /// still held exactly once, just refcounted) and `acquire` and
+    /// `try_acquire` are the only ways to mint a fresh client token. The
+    /// intended uses are the multi-context setup of `lore clone` and integration tests
+    /// that mint a single token and hand siblings to the setup context(s)
+    /// plus the final test context.
     pub fn share(&self) -> Self {
         match self {
             Self::Client(guard) => Self::Client(guard.clone()),
@@ -3075,7 +3085,7 @@ pub async fn create_client_immutable_store(
 /// The path of the repository's immutable store, in the shared store its config names or
 /// under `dotpath`, and the GC options `create_options` become for it: a shared store collects
 /// to its own limits, as [`crate::shared_store::SharedStoreConfig::gc_options`] gives them.
-async fn immutable_store_path_and_options(
+pub async fn immutable_store_path_and_options(
     config: &RepositoryConfig,
     dotpath: &Path,
     create_options: ImmutableStoreCreateOptions,
@@ -3091,6 +3101,40 @@ async fn immutable_store_path_and_options(
             None => (dotpath.to_owned(), create_options),
         },
     )
+}
+
+/// What [`try_hold_immutable_store`] found.
+pub enum ImmutableStoreHold {
+    /// A hold on the store's lock, which keeps it for this process until it is dropped.
+    Held(StoreGuard),
+    /// Another process holds the store's lock, or another task of this process is taking it at that
+    /// moment.
+    Busy,
+    /// Nothing to hold: the store's directory, or its lock, can't be found or opened, which the
+    /// open then meets as it would without the hold.
+    Nothing,
+}
+
+/// Takes, without waiting, a hold on the lock of the immutable store that `directory` holds, the
+/// one an open opens there ([`PreparedOpen::immutable_store_directory`]). An open while the hold lives
+/// joins it, as it joins the hold of another command of this process, and from then on keeps the
+/// store with its own claims. The hold is a read through a lock without store state, see
+/// [`lore_storage::local::store_lock::StoreLock::without_state`], tried as
+/// [`lore_storage::local::store_lock::StoreLock::try_acquire`] tries it.
+pub async fn try_hold_immutable_store(directory: &Path) -> ImmutableStoreHold {
+    let Ok(lock) =
+        lore_storage::local::store_lock::StoreLock::without_state(directory.join("immutable"))
+    else {
+        return ImmutableStoreHold::Nothing;
+    };
+    match lock
+        .try_acquire(lore_storage::local::store_lock::Intent::Read)
+        .await
+    {
+        Ok(Some(held)) => ImmutableStoreHold::Held(held),
+        Ok(None) => ImmutableStoreHold::Busy,
+        Err(_) => ImmutableStoreHold::Nothing,
+    }
 }
 
 /// The client immutable store at `path`, from the store cache or opened here, with the claim
@@ -3496,18 +3540,89 @@ pub fn load_and_connect_exclusive(
     )
 }
 
+/// The first step of [`load_and_connect_with_token`]: the open of the instance at `path` up to its
+/// stores, which takes no lock. [`PreparedOpen::finish`] is the rest.
+pub fn prepare_open(
+    path: &Path,
+    access: RepositoryAccess,
+    write_token: Option<RepositoryWriteToken>,
+) -> impl Future<Output = Result<PreparedOpen<'_>, RepositoryError>> + '_ {
+    prepare_open_holding(path, access, write_token, LockSharing::Shared)
+}
+
+/// An open of an instance prepared up to its stores, as [`prepare_open`] gives it: it has read the
+/// instance's files, looked up the identity, set up the remote and found the directory of the
+/// immutable store it opens, and holds no lock.
+pub struct PreparedOpen<'a> {
+    path: &'a Path,
+    access: RepositoryAccess,
+    write_token: Option<RepositoryWriteToken>,
+    sharing: LockSharing,
+    dot_path: PathBuf,
+    config_path: PathBuf,
+    instance_path: PathBuf,
+    repository: RepositoryId,
+    instance_id: crate::instance::InstanceId,
+    config: RepositoryConfig,
+    persist_identity: bool,
+    remote: Result<protocol::RemoteFuture, ProtocolError>,
+    verify_write: bool,
+    stores_to_open: StoresToOpen,
+}
+
+/// The stores a [`PreparedOpen`] opens.
+enum StoresToOpen {
+    /// Private stores in memory, for an open without store access.
+    Private,
+    /// The stores in memory kept for the instance in this process.
+    InMemory,
+    /// The stores on disk, the immutable store in `directory`, opened with `options`.
+    OnDisk {
+        directory: PathBuf,
+        options: ImmutableStoreCreateOptions,
+    },
+}
+
+impl<'a> PreparedOpen<'a> {
+    /// The directory that holds the immutable store on disk the open opens: the instance's Lore
+    /// directory, or the shared store its config names. `None` where its stores are in memory.
+    pub fn immutable_store_directory(&self) -> Option<&Path> {
+        match &self.stores_to_open {
+            StoresToOpen::OnDisk { directory, .. } => Some(directory),
+            StoresToOpen::Private | StoresToOpen::InMemory => None,
+        }
+    }
+
+    /// The rest of the open, as [`load_and_connect_with_token`] describes: opens and claims the
+    /// stores, then takes the repository lock.
+    pub fn finish(
+        self,
+    ) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + 'a {
+        finish_open(self)
+    }
+}
+
 /// Opens the repository at `path` as [`load_and_connect_with_token`] describes, holding its
-/// repository lock as `sharing` says.
-///
-/// Instance ID recovery and instance registration are boxed. They run only for
-/// an instance missing its ID file or its registration, and inline they would
-/// make every command's future as large as theirs.
-async fn open_repository(
+/// repository lock as `sharing` says: [`prepare_open_holding`], then [`finish_open`].
+fn open_repository(
     path: &Path,
     access: RepositoryAccess,
     write_token: Option<RepositoryWriteToken>,
     sharing: LockSharing,
-) -> Result<Arc<RepositoryContext>, RepositoryError> {
+) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + '_ {
+    futures::TryFutureExt::and_then(
+        prepare_open_holding(path, access, write_token, sharing),
+        finish_open,
+    )
+}
+
+/// [`prepare_open`] for an open that holds the repository lock as `sharing` says.
+async fn prepare_open_holding(
+    path: &Path,
+    access: RepositoryAccess,
+    write_token: Option<RepositoryWriteToken>,
+    sharing: LockSharing,
+) -> Result<PreparedOpen<'_>, RepositoryError> {
     require_text_root(path)?;
     debug_assert!(
         matches!(
@@ -3560,6 +3675,8 @@ async fn open_repository(
     let global = context.globals();
     let mut config = load_config(config_path.as_path())?;
 
+    #[cfg(feature = "test-util")]
+    crate::test_util::looking_up_identity().await;
     let mut identity = config.identity.clone();
     let mut identity_resolved_from_auth = false;
     if let Some(given_identity) = global.identity() {
@@ -3619,129 +3736,197 @@ async fn open_repository(
     let options =
         incremental_gc_options(read_only, global.no_gc() || global.dry_run(), config_store);
 
-    // Create stores — disk-backed mutable store may need deferred upgrade — and claim them
-    // for the command, which holds the claims in its repository lock below. NoStore commands
-    // claim nothing: they touch no repository files.
-    let mut needs_upgrade = false;
-    let records_location = records_location(&config, global.in_memory());
-    let mut memory_records = None;
-    let (immutable_store, mutable_store, stores) = if access == RepositoryAccess::NoStore {
-        let (imm, mut_) = create_client_memory_stores().await?;
-        (imm, mut_ as Arc<dyn MutableStore>, None)
+    let stores_to_open = if access == RepositoryAccess::NoStore {
+        StoresToOpen::Private
     } else if global.in_memory() {
-        let cached = in_memory_stores(&dot_path).await?;
-        let stores = claim_stores(&cached.immutable, &cached.mutable).await?;
-        memory_records = (records_location == RecordsLocation::Memory).then_some(cached.records);
-        (cached.immutable, cached.mutable, Some(stores))
+        StoresToOpen::InMemory
     } else {
-        let (immutable_store, opening) =
-            create_client_immutable_store(&config, dot_path.as_path(), options, verify_write)
-                .await?;
-        let (immutable_store, mutable_store, stores) =
-            claim_opened_stores(immutable_store, opening, |immutable_store| {
-                create_client_mutable_store(&config, dot_path.as_path(), immutable_store)
-            })
-            .await?;
-        needs_upgrade = mutable_store.needs_upgrade();
-        (
-            immutable_store,
-            mutable_store as Arc<dyn MutableStore>,
-            Some(stores),
-        )
+        let (directory, options) =
+            immutable_store_path_and_options(&config, dot_path.as_path(), options).await?;
+        StoresToOpen::OnDisk { directory, options }
     };
 
-    // Acquired **after** the stores' claims and contained by them. There are two ways
-    // into a store — `lore_storage_open` takes store locks and has no repository lock
-    // to put first, and this path takes both — and one pair taken in two orders is a
-    // cycle that neither process returns from. The store locks are therefore the
-    // outer pair, which is the order both paths can satisfy.
-    //
-    // The cost is that `id`, `config` and `instance` are read above without the
-    // repository flock. `lore_storage_open` already reads the config that way, on
-    // the path that runs most often. The one write this function makes to it waits for
-    // the lock, below.
-    let repo_lock = match stores {
-        Some(stores) => Some(
-            get_or_create_repository_lock(
-                dot_path.clone(),
-                stores,
-                records_location == RecordsLocation::DotDirectory,
-                sharing,
-            )
-            .await?,
-        ),
-        None => None,
-    };
+    Ok(PreparedOpen {
+        path,
+        access,
+        write_token,
+        sharing,
+        dot_path,
+        config_path,
+        instance_path,
+        repository,
+        instance_id,
+        config,
+        persist_identity,
+        remote,
+        verify_write,
+        stores_to_open,
+    })
+}
 
-    // Read again under the lock, and only the identity changed: the copy above was
-    // read before the lock was held, so writing it back whole would undo whatever
-    // another process wrote to the file in between.
-    if persist_identity && let Ok(mut persisted) = load_config(config_path.as_path()) {
-        persisted.identity.clone_from(&config.identity);
-        let _ = save_config(config_path.as_path(), &persisted).await;
-    }
+/// [`PreparedOpen::finish`].
+///
+/// Instance ID recovery and instance registration are boxed. They run only for
+/// an instance missing its ID file or its registration, and inline they would
+/// make every command's future as large as theirs.
+///
+/// Not an `async fn`, which would hold the prepared open beside the parts it is taken apart into.
+#[allow(clippy::manual_async_fn)]
+fn finish_open(
+    prepared: PreparedOpen<'_>,
+) -> impl Future<Output = Result<Arc<RepositoryContext>, RepositoryError>> + '_ {
+    let PreparedOpen {
+        path,
+        access,
+        write_token,
+        sharing,
+        dot_path,
+        config_path,
+        instance_path,
+        repository,
+        instance_id,
+        mut config,
+        persist_identity,
+        remote,
+        verify_write,
+        stores_to_open,
+    } = prepared;
+    async move {
+        let context = execution_context();
+        let global = context.globals();
 
-    // A FUSE working tree is the service's own mount, which the service never reads through: its
-    // ignore file is read from the provider serving it, once the mount is found below.
-    let filter = if config.vfs_type() == VfsType::Fuse {
-        None
-    } else {
-        Some(load_filter(path)?)
-    };
-
-    // Resolve the remote eagerly only when we need it for the mutable store upgrade.
-    // Otherwise keep it pending so local-only commands never block on the connect.
-    let resolved_remote_for_upgrade = if needs_upgrade {
-        match &remote {
-            Ok(shared) => Some(shared.clone().await),
-            Err(err) => Some(Err(err.clone())),
-        }
-    } else {
-        None
-    };
-
-    // Deferred mutable store upgrade — requires remote connection.
-    // Drop all refs to the mutable store, run upgrade, then re-create to read back migrated data.
-    let mutable_store = if needs_upgrade {
-        lore_debug!("Upgrading local mutable store");
-
-        // **Claimed to write across the whole migration, before the live store is dropped.**
-        //
-        // The migration rewrites every bucket of every group through a store built by
-        // `for_migration`, whose `lock` is `None` — so on its own it takes no claim and
-        // advances no epoch. Any other process holding retained in-memory state for
-        // this directory would observe the same epoch before and after, read it as
-        // current, and serve pre-migration buckets — flushing them back over the
-        // migrated files if any were dirty.
-        //
-        // A write claim, so the epoch advances up front rather than at the end: a process
-        // that dies mid-migration has already told everyone its state is worthless. It
-        // marks nothing dirty, since the rewrite goes straight to disk and a command that
-        // only reads never flushes the mutable store to clear it. The claim outlives the
-        // `drop` below because the flock belongs to the directory rather than to a store
-        // object, so the store re-created afterwards joins the same one.
-        let migrating = {
-            let (store, _opening) =
-                create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
+        // Create stores — disk-backed mutable store may need deferred upgrade — and claim them
+        // for the command, which holds the claims in its repository lock below. NoStore commands
+        // claim nothing: they touch no repository files.
+        let mut needs_upgrade = false;
+        let records_location = records_location(&config, global.in_memory());
+        let mut memory_records = None;
+        let (immutable_store, mutable_store, stores) = match stores_to_open {
+            StoresToOpen::Private => {
+                let (imm, mut_) = create_client_memory_stores().await?;
+                (imm, mut_ as Arc<dyn MutableStore>, None)
+            }
+            StoresToOpen::InMemory => {
+                let cached = in_memory_stores(&dot_path).await?;
+                let stores = claim_stores(&cached.immutable, &cached.mutable).await?;
+                memory_records =
+                    (records_location == RecordsLocation::Memory).then_some(cached.records);
+                (cached.immutable, cached.mutable, Some(stores))
+            }
+            StoresToOpen::OnDisk { directory, options } => {
+                let (immutable_store, opening) =
+                    create_immutable_store_at_path(directory, options, verify_write).await?;
+                let (immutable_store, mutable_store, stores) =
+                    claim_opened_stores(immutable_store, opening, |immutable_store| {
+                        create_client_mutable_store(&config, dot_path.as_path(), immutable_store)
+                    })
                     .await?;
-            store
-                .hold_to_rewrite()
-                .await
-                .forward_any::<RepositoryError>("claiming the mutable store for its migration")?
+                needs_upgrade = mutable_store.needs_upgrade();
+                (
+                    immutable_store,
+                    mutable_store as Arc<dyn MutableStore>,
+                    Some(stores),
+                )
+            }
         };
 
-        // Drop existing mutable store so upgrade has sole ownership of on-disk data
-        drop(mutable_store);
+        // Acquired **after** the stores' claims and contained by them. There are two ways
+        // into a store — `lore_storage_open` takes store locks and has no repository lock
+        // to put first, and this path takes both — and one pair taken in two orders is a
+        // cycle that neither process returns from. The store locks are therefore the
+        // outer pair, which is the order both paths can satisfy.
+        //
+        // The cost is that `id`, `config` and `instance` are read above without the
+        // repository flock. `lore_storage_open` already reads the config that way, on
+        // the path that runs most often. The one write this function makes to it waits for
+        // the lock, below.
+        let repo_lock = match stores {
+            Some(stores) => Some(
+                get_or_create_repository_lock(
+                    dot_path.clone(),
+                    stores,
+                    records_location == RecordsLocation::DotDirectory,
+                    sharing,
+                )
+                .await?,
+            ),
+            None => None,
+        };
 
-        // Create a temporary store just for the upgrade. Built under the claim above, so
-        // whether the store still needs it is decided again there: another process may have
-        // migrated it while this one waited for its claims, and then there is nothing to do
-        // and nothing to connect for.
-        let (upgrade_store, upgrade_opening) =
-            create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
+        // Read again under the lock, and only the identity changed: the copy above was
+        // read before the lock was held, so writing it back whole would undo whatever
+        // another process wrote to the file in between.
+        if persist_identity && let Ok(mut persisted) = load_config(config_path.as_path()) {
+            persisted.identity.clone_from(&config.identity);
+            let _ = save_config(config_path.as_path(), &persisted).await;
+        }
+
+        // A FUSE working tree is the service's own mount, which the service never reads through: its
+        // ignore file is read from the provider serving it, once the mount is found below.
+        let filter = if config.vfs_type() == VfsType::Fuse {
+            None
+        } else {
+            Some(load_filter(path)?)
+        };
+
+        // Resolve the remote eagerly only when we need it for the mutable store upgrade.
+        // Otherwise keep it pending so local-only commands never block on the connect.
+        let resolved_remote_for_upgrade = if needs_upgrade {
+            match &remote {
+                Ok(shared) => Some(shared.clone().await),
+                Err(err) => Some(Err(err.clone())),
+            }
+        } else {
+            None
+        };
+
+        // Deferred mutable store upgrade — requires remote connection.
+        // Drop all refs to the mutable store, run upgrade, then re-create to read back migrated data.
+        let mutable_store = if needs_upgrade {
+            lore_debug!("Upgrading local mutable store");
+
+            // **Claimed to write across the whole migration, before the live store is dropped.**
+            //
+            // The migration rewrites every bucket of every group through a store built by
+            // `for_migration`, whose `lock` is `None` — so on its own it takes no claim and
+            // advances no epoch. Any other process holding retained in-memory state for
+            // this directory would observe the same epoch before and after, read it as
+            // current, and serve pre-migration buckets — flushing them back over the
+            // migrated files if any were dirty.
+            //
+            // A write claim, so the epoch advances up front rather than at the end: a process
+            // that dies mid-migration has already told everyone its state is worthless. It
+            // marks nothing dirty, since the rewrite goes straight to disk and a command that
+            // only reads never flushes the mutable store to clear it. The claim outlives the
+            // `drop` below because the flock belongs to the directory rather than to a store
+            // object, so the store re-created afterwards joins the same one.
+            let migrating = {
+                let (store, _opening) = create_client_mutable_store(
+                    &config,
+                    dot_path.as_path(),
+                    immutable_store.clone(),
+                )
                 .await?;
-        if upgrade_store.needs_upgrade() {
-            let remote_conn = resolved_remote_for_upgrade
+                store
+                    .hold_to_rewrite()
+                    .await
+                    .forward_any::<RepositoryError>(
+                        "claiming the mutable store for its migration",
+                    )?
+            };
+
+            // Drop existing mutable store so upgrade has sole ownership of on-disk data
+            drop(mutable_store);
+
+            // Create a temporary store just for the upgrade. Built under the claim above, so
+            // whether the store still needs it is decided again there: another process may have
+            // migrated it while this one waited for its claims, and then there is nothing to do
+            // and nothing to connect for.
+            let (upgrade_store, upgrade_opening) =
+                create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
+                    .await?;
+            if upgrade_store.needs_upgrade() {
+                let remote_conn = resolved_remote_for_upgrade
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
                 .ok_or_else(|| {
@@ -3749,171 +3934,173 @@ async fn open_repository(
                         "Unable to upgrade local store to current client, need a connection to server",
                     )
                 })?;
-            crate::store::mutable::upgrade(
-                &upgrade_store,
-                immutable_store.clone(),
-                Some(remote_conn),
-                repository,
-            )
-            .await
-            .forward::<RepositoryError>("Failed to create local store")?;
-        }
-        drop((upgrade_store, upgrade_opening));
-
-        // Re-create to read back the migrated data
-        let (mutable_store, reopening) =
-            create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
-                .await?;
-        // Released only once the re-created store exists, so the directory is never
-        // unclaimed between the rewrite and the store that reads it back.
-        drop((migrating, reopening));
-        lore_debug!("Upgraded local mutable store");
-        mutable_store as Arc<dyn MutableStore>
-    } else {
-        mutable_store
-    };
-
-    // If the mutable store upgrade already forced resolution, we can use the resolved
-    // connection to refresh the config with the authoritative remote/identity values.
-    if let Some(Ok(ref remote_conn)) = resolved_remote_for_upgrade {
-        let remote_url = remote_conn.remote_url();
-        let identity = remote_conn.identity();
-        if !remote_url.is_empty()
-            && (remote_url != config.remote_url.as_deref().unwrap_or_default()
-                || identity != config.identity.as_deref().unwrap_or_default())
-        {
-            if !remote_url.is_empty() {
-                config.remote_url = Some(remote_url.to_string());
-            }
-            if !identity.is_empty() {
-                config.identity = Some(identity.to_string());
-            }
-            if matches!(access, RepositoryAccess::ReadWrite) && !global.dry_run() {
-                let _ = save_config(config_path.as_path(), &config).await;
-            }
-        }
-    }
-
-    // Recover or generate instance ID if the instance file was missing.
-    // A zero instance_id means recovery is needed — unless another process recovered it
-    // while this one waited for the repository lock, so the file is read again under it.
-    let instance_id = if instance_id.is_zero() {
-        crate::instance::InstanceId::read_from_file(instance_path.clone())
-            .ok()
-            .filter(|id| !id.is_zero())
-            .unwrap_or(instance_id)
-    } else {
-        instance_id
-    };
-    let instance_id = if instance_id.is_zero() {
-        let recovered = Box::pin(crate::instance::recover_instance_id(
-            repository,
-            mutable_store.clone(),
-            immutable_store.clone(),
-            &path.display().to_string(),
-        ))
-        .await;
-        let id = recovered.unwrap_or_else(|| {
-            lore_debug!("No matching instance found, generating new instance ID");
-            crate::instance::InstanceId::generate()
-        });
-        // A dry run uses the ID for this call only. A later command recovers the same ID or
-        // generates its own, and registers it.
-        if !global.dry_run() {
-            id.write_to_file(instance_path)
+                crate::store::mutable::upgrade(
+                    &upgrade_store,
+                    immutable_store.clone(),
+                    Some(remote_conn),
+                    repository,
+                )
                 .await
-                .internal("Failed to write local repository state: failed to write instance ID")?;
-        }
-        lore_debug!("Instance ID set to: {id}");
-        id
-    } else {
-        instance_id
-    };
+                .forward::<RepositoryError>("Failed to create local store")?;
+            }
+            drop((upgrade_store, upgrade_opening));
 
-    // Load the mounted filesystem if this is a virtually-backed instance (SWFS or FUSE)
-    let filesystem: Option<Arc<dyn FilesystemProvider + 'static>> =
-        if config.vfs_type().is_virtual() {
-            let mount_manager = MountManagerState::mount_manager().ok_or_else(|| {
+            // Re-create to read back the migrated data
+            let (mutable_store, reopening) =
+                create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
+                    .await?;
+            // Released only once the re-created store exists, so the directory is never
+            // unclaimed between the rewrite and the store that reads it back.
+            drop((migrating, reopening));
+            lore_debug!("Upgraded local mutable store");
+            mutable_store as Arc<dyn MutableStore>
+        } else {
+            mutable_store
+        };
+
+        // If the mutable store upgrade already forced resolution, we can use the resolved
+        // connection to refresh the config with the authoritative remote/identity values.
+        if let Some(Ok(ref remote_conn)) = resolved_remote_for_upgrade {
+            let remote_url = remote_conn.remote_url();
+            let identity = remote_conn.identity();
+            if !remote_url.is_empty()
+                && (remote_url != config.remote_url.as_deref().unwrap_or_default()
+                    || identity != config.identity.as_deref().unwrap_or_default())
+            {
+                if !remote_url.is_empty() {
+                    config.remote_url = Some(remote_url.to_string());
+                }
+                if !identity.is_empty() {
+                    config.identity = Some(identity.to_string());
+                }
+                if matches!(access, RepositoryAccess::ReadWrite) && !global.dry_run() {
+                    let _ = save_config(config_path.as_path(), &config).await;
+                }
+            }
+        }
+
+        // Recover or generate instance ID if the instance file was missing.
+        // A zero instance_id means recovery is needed — unless another process recovered it
+        // while this one waited for the repository lock, so the file is read again under it.
+        let instance_id = if instance_id.is_zero() {
+            crate::instance::InstanceId::read_from_file(instance_path.clone())
+                .ok()
+                .filter(|id| !id.is_zero())
+                .unwrap_or(instance_id)
+        } else {
+            instance_id
+        };
+        let instance_id = if instance_id.is_zero() {
+            let recovered = Box::pin(crate::instance::recover_instance_id(
+                repository,
+                mutable_store.clone(),
+                immutable_store.clone(),
+                &path.display().to_string(),
+            ))
+            .await;
+            let id = recovered.unwrap_or_else(|| {
+                lore_debug!("No matching instance found, generating new instance ID");
+                crate::instance::InstanceId::generate()
+            });
+            // A dry run uses the ID for this call only. A later command recovers the same ID or
+            // generates its own, and registers it.
+            if !global.dry_run() {
+                id.write_to_file(instance_path).await.internal(
+                    "Failed to write local repository state: failed to write instance ID",
+                )?;
+            }
+            lore_debug!("Instance ID set to: {id}");
+            id
+        } else {
+            instance_id
+        };
+
+        // Load the mounted filesystem if this is a virtually-backed instance (SWFS or FUSE)
+        let filesystem: Option<Arc<dyn FilesystemProvider + 'static>> =
+            if config.vfs_type().is_virtual() {
+                let mount_manager = MountManagerState::mount_manager().ok_or_else(|| {
                 RepositoryError::internal(format!(
                     "Loading a {} repository without using the service; run `lore service start`",
                     config.vfs_type()
                 ))
             })?;
-            Some(
-                mount_manager
-                    .filesystem_provider(path)
-                    .forward_any::<RepositoryError>("Unable to find mount for repository")?,
-            )
-        } else {
-            None
+                Some(
+                    mount_manager
+                        .filesystem_provider(path)
+                        .forward_any::<RepositoryError>("Unable to find mount for repository")?,
+                )
+            } else {
+                None
+            };
+
+        let filter = match filter {
+            Some(filter) => filter,
+            None => load_held_filter(filesystem.as_deref(), &dot_path).await?,
         };
 
-    let filter = match filter {
-        Some(filter) => filter,
-        None => load_held_filter(filesystem.as_deref(), &dot_path).await?,
-    };
+        // Keep the remote pending so local-only commands finish without waiting on the
+        // background connect. The upgrade path above already forced resolution when needed.
+        let remote_state = match (resolved_remote_for_upgrade, remote) {
+            (Some(resolved), _) => RemoteState::from_result(resolved),
+            (None, Ok(remote_fut)) => RemoteState::Pending(remote_fut),
+            (None, Err(err)) => RemoteState::from_result(Err(err)),
+        };
+        let repository = RepositoryContext::new_with_state(
+            Some(RepositoryPaths::new(path.to_path_buf(), dot_path.clone())),
+            immutable_store,
+            mutable_store,
+            repository,
+            instance_id,
+            remote_state,
+            filter,
+            filesystem,
+        );
+        let repository = match repo_lock {
+            Some((lock, stores)) => repository.with_repository_lock(lock, stores),
+            None => repository,
+        };
+        let repository = repository
+            .with_memory_records(memory_records)
+            .holding_background_flush(global.no_background_flush());
+        let repository = match write_token {
+            Some(token) => repository.with_write_token(token),
+            None => repository,
+        };
 
-    // Keep the remote pending so local-only commands finish without waiting on the
-    // background connect. The upgrade path above already forced resolution when needed.
-    let remote_state = match (resolved_remote_for_upgrade, remote) {
-        (Some(resolved), _) => RemoteState::from_result(resolved),
-        (None, Ok(remote_fut)) => RemoteState::Pending(remote_fut),
-        (None, Err(err)) => RemoteState::from_result(Err(err)),
-    };
-    let repository = RepositoryContext::new_with_state(
-        Some(RepositoryPaths::new(path.to_path_buf(), dot_path.clone())),
-        immutable_store,
-        mutable_store,
-        repository,
-        instance_id,
-        remote_state,
-        filter,
-        filesystem,
-    );
-    let repository = match repo_lock {
-        Some((lock, stores)) => repository.with_repository_lock(lock, stores),
-        None => repository,
-    };
-    let repository = repository
-        .with_memory_records(memory_records)
-        .holding_background_flush(global.no_background_flush());
-    let repository = match write_token {
-        Some(token) => repository.with_write_token(token),
-        None => repository,
-    };
-
-    // For now all commands act on local storage by default
-    // Commit command will look at the global flag and set this explicitly
-    repository.set_disable_upload(true);
-
-    repository.set_disable_cache(cache_disabled(global, &config));
-    let config_file = config.file.unwrap_or_default();
-    repository.set_direct_file_write(config_file.direct_write.unwrap_or_default());
-    repository.set_prefetch_tree(
-        config
-            .sync
-            .as_ref()
-            .and_then(|sync| sync.prefetch_tree)
-            .unwrap_or_default(),
-    );
-
-    if global.local() {
+        // For now all commands act on local storage by default
+        // Commit command will look at the global flag and set this explicitly
         repository.set_disable_upload(true);
+
+        repository.set_disable_cache(cache_disabled(global, &config));
+        let config_file = config.file.unwrap_or_default();
+        repository.set_direct_file_write(config_file.direct_write.unwrap_or_default());
+        repository.set_prefetch_tree(
+            config
+                .sync
+                .as_ref()
+                .and_then(|sync| sync.prefetch_tree)
+                .unwrap_or_default(),
+        );
+
+        if global.local() {
+            repository.set_disable_upload(true);
+        }
+
+        let repository = Arc::new(repository);
+
+        // Instance registration and lazy anchor migrations only run in write-mode
+        // contexts — read-only commands shouldn't mutate persistent state during
+        // load_and_connect. A read-only invocation that hits a repository needing
+        // registration/migration simply defers the work to the next write command.
+        // A dry run defers it too: its store discards the migrated anchors, so the
+        // migration would remove the legacy anchor files the anchors are read from.
+        if repository.try_write_token().is_some() && !global.dry_run() {
+            register_instance_and_migrate_anchors(&repository, instance_id, path, &dot_path)
+                .await?;
+        }
+
+        Ok(repository)
     }
-
-    let repository = Arc::new(repository);
-
-    // Instance registration and lazy anchor migrations only run in write-mode
-    // contexts — read-only commands shouldn't mutate persistent state during
-    // load_and_connect. A read-only invocation that hits a repository needing
-    // registration/migration simply defers the work to the next write command.
-    // A dry run defers it too: its store discards the migrated anchors, so the
-    // migration would remove the legacy anchor files the anchors are read from.
-    if repository.try_write_token().is_some() && !global.dry_run() {
-        register_instance_and_migrate_anchors(&repository, instance_id, path, &dot_path).await?;
-    }
-
-    Ok(repository)
 }
 
 /// The write-mode part of [`load_and_connect_with_token`]: registers the

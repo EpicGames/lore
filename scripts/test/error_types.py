@@ -79,6 +79,9 @@ INVALID_ARGUMENTS = 3
 #: The exit status of a command that needs a remote the repository has none of.
 NO_REMOTE = 111
 
+#: The exit status of a command run with `--no-block` that found the instance in use.
+WOULD_BLOCK = 55
+
 #: The exit status of a command that names a resource the remote doesn't hold.
 NOT_FOUND = 79
 

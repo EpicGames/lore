@@ -233,6 +233,8 @@ typedef enum lore_error_code_t {
   LORE_ERROR_CODE_LINK_PINS_DIVERGE = 53,
   // A repository rename may have stopped after its checks passed; run it again to complete it.
   LORE_ERROR_CODE_REPOSITORY_RENAME_INCOMPLETE = 54,
+  // The instance is in use by another command or process; retry later.
+  LORE_ERROR_CODE_WOULD_BLOCK = 55,
   // The target repository is already used in a layer.
   LORE_ERROR_CODE_ALREADY_LINKED = 56,
   // The branch already exists.
@@ -4860,6 +4862,12 @@ typedef struct lore_global_args_t {
   // compaction replace the files they write whatever it says, and it is independent of
   // `sync_data`, which syncs what is written either way. Any non-zero value writes in place
   uint8_t fast_flush;
+  // Fail at once with `LORE_ERROR_CODE_WOULD_BLOCK` where opening the instance would wait for
+  // another command or process using it; retry later. Once the instance is open, the call runs
+  // as without it. A write call also fails while an earlier write call of its process on the
+  // instance still flushes after completing, where that call changed the modified times the
+  // instance records. Any non-zero value fails rather than waits.
+  uint8_t no_block;
 } lore_global_args_t;
 
 // Arguments for resolving user IDs to display names via the remote user service.

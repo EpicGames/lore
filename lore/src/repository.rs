@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,6 +10,7 @@ use lore_base::runtime::runtime_flush_guarded;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::global::GlobalConfig;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreArray;
@@ -37,6 +39,8 @@ use lore_revision::util::config::SaveableConfig;
 use lore_revision::util::path::RelativePath;
 
 use crate::call::no_repository_call;
+use crate::call::open_without_waiting;
+use crate::call::opens_without_waiting;
 use crate::call::repository_call_exclusive_planned;
 use crate::call::repository_call_no_store;
 use crate::call::repository_call_read;
@@ -390,6 +394,8 @@ pub fn info(
     dispatch_call(globals, args, callback, info_local)
 }
 
+/// Runs [`info`] in this process. With the global `local` flag, `no_block` and stores on disk, the
+/// instance is opened through [`open_without_waiting`], and its info is read from its own stores.
 async fn info_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryInfoArgs,
@@ -405,18 +411,42 @@ async fn info_local(
 
             // The global `--local` flag reads metadata from the working
             // repository's own stores instead of issuing a remote query.
-            let result = if execution_context().globals().local() {
-                repository::info::info_local().await
+            let detail = if execution_context().globals().local() {
+                if opens_without_waiting() {
+                    let execution = execution_context();
+                    let path = Path::new(execution.globals().repository_path());
+                    Box::pin(async {
+                        match open_without_waiting(|| {
+                            repository::prepare_open(
+                                path,
+                                repository::RepositoryAccess::ReadOnly,
+                                None,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(opened) => LoreErrorDetail::from_result(
+                                &repository::info::info_local_of(opened).await,
+                            ),
+                            Err(detail) => detail,
+                        }
+                    })
+                    .await
+                } else {
+                    LoreErrorDetail::from_result(&repository::info::info_local().await)
+                }
             } else {
-                repository::info::info(
-                    (&args.repository_url).into(),
-                    execution_context().globals().identity().unwrap_or_default(),
+                LoreErrorDetail::from_result(
+                    &repository::info::info(
+                        (&args.repository_url).into(),
+                        execution_context().globals().identity().unwrap_or_default(),
+                    )
+                    .await,
                 )
-                .await
             };
 
             log_command_done(&info, time_start);
-            execution_context().dispatcher.complete_result(result).await
+            execution_context().dispatcher.complete(detail).await
         })
         .await
 }

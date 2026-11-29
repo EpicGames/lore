@@ -127,6 +127,7 @@ class LoreGlobalArgs(Structure):
         ("auth_mode", c_int),
         ("trust_remote", c_uint8),
         ("fast_flush", c_uint8),
+        ("no_block", c_uint8),
     ]
 
 

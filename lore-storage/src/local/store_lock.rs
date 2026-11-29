@@ -25,6 +25,11 @@
 //! the work's operations claims for itself, and no operation outside the work runs on a claim
 //! that ends with it. Test builds check this: see [`Claim`].
 //!
+//! A lock made by [`StoreLock::without_state`] holds no store state. As the claim of spawned work
+//! does, its guard keeps the flock and covers no operation, and with nothing to reload it never
+//! keeps the gate: a store claimed while the guard lives claims as it would without it, and joins
+//! the flock the guard keeps.
+//!
 //! A store kept in memory between uses is not in use. Its state is retained memory with
 //! no claim attached, which is why the epoch below exists.
 //!
@@ -518,51 +523,41 @@ impl StoreLock {
         path: impl AsRef<Path>,
         reuse_state_across_holds: bool,
     ) -> std::io::Result<Arc<Self>> {
-        let key = path.as_ref().canonicalize()?;
-        let shared = {
-            let mut locks = path_locks().lock();
-            if let Some(existing) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
-                existing
-            } else {
-                // Dead entries are swept here rather than on drop, which would
-                // need the key on a path that must stay allocation-free.
-                locks.retain(|_, held| held.strong_count() > 0);
-                let created = Arc::new(PathLock {
-                    lock_path: key.join("lock"),
-                    epoch_path: key.join(EPOCH_FILE),
-                    epoch_staging_path: key.join(EPOCH_STAGING_FILE),
-                    enclosing: std::sync::OnceLock::new(),
-                    state: Mutex::new(LockState {
-                        held: None,
-                        active: 0,
-                        spans: 0,
-                        probes: Vec::new(),
-                        files: Vec::new(),
-                        retrying: false,
-                        advanced: false,
-                        current: Epoch::Absent,
-                        generation: 0,
-                    }),
-                    live: AtomicU64::new(NOT_HELD),
-                    #[cfg(feature = "test-util")]
-                    held_live: AtomicU64::new(NOT_HELD),
-                    gate: Arc::new(tokio::sync::Mutex::new(())),
-                    #[cfg(feature = "test-util")]
-                    covered: AtomicUsize::new(0),
-                    #[cfg(feature = "test-util")]
-                    loads: std::sync::atomic::AtomicUsize::new(0),
-                });
-                locks.insert(key, Arc::downgrade(&created));
-                created
-            }
-        };
         Ok(Arc::new(Self {
-            shared,
+            shared: PathLock::of_directory(path.as_ref())?,
             observed: Mutex::new(None),
             observed_generation: AtomicU64::new(NEVER_ADOPTED),
             reuse_state_across_holds,
             holds_state: true,
         }))
+    }
+
+    /// A lock for the store directory at `path` that holds no store state, as the lock through
+    /// which a nested lock holds the flock it is nested in. It has nothing to reload, so it never
+    /// reports stale and never keeps the gate, and its guards cover no operation: a store claimed
+    /// on the directory while one lives claims as it would without it, joining the flock it keeps.
+    ///
+    /// The directory must exist, as for [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// [`std::io::Error`] if `path` cannot be canonicalized.
+    pub fn without_state(path: impl AsRef<Path>) -> std::io::Result<Arc<Self>> {
+        Ok(Arc::new(Self::holding_no_state(PathLock::of_directory(
+            path.as_ref(),
+        )?)))
+    }
+
+    /// A lock on the directory `shared` records that holds no store state. It has nothing to
+    /// reload, so it never reports stale and never keeps the gate for a reload.
+    fn holding_no_state(shared: Arc<PathLock>) -> Self {
+        Self {
+            shared,
+            observed: Mutex::new(None),
+            observed_generation: AtomicU64::new(NEVER_ADOPTED),
+            reuse_state_across_holds: false,
+            holds_state: false,
+        }
     }
 
     /// As [`Self::new`], with the lock nested in `enclosing`: taking this directory's flock first
@@ -579,15 +574,10 @@ impl StoreLock {
         enclosing: &Self,
     ) -> std::io::Result<Arc<Self>> {
         let lock = Self::new(path, reuse_state_across_holds)?;
-        let nested_in = lock.shared.enclosing.get_or_init(|| {
-            Arc::new(Self {
-                shared: Arc::clone(&enclosing.shared),
-                observed: Mutex::new(None),
-                observed_generation: AtomicU64::new(NEVER_ADOPTED),
-                reuse_state_across_holds: false,
-                holds_state: false,
-            })
-        });
+        let nested_in = lock
+            .shared
+            .enclosing
+            .get_or_init(|| Arc::new(Self::holding_no_state(Arc::clone(&enclosing.shared))));
         debug_assert!(
             Arc::ptr_eq(&nested_in.shared, &enclosing.shared),
             "every lock on a directory is nested in the same one"
@@ -1078,6 +1068,50 @@ impl StoreLock {
 }
 
 impl PathLock {
+    /// The record this process keeps for the store directory at `path`, shared by every lock on
+    /// the directory, and made where the process has none.
+    ///
+    /// # Errors
+    ///
+    /// [`std::io::Error`] if `path` cannot be canonicalized.
+    fn of_directory(path: &Path) -> std::io::Result<Arc<Self>> {
+        let key = path.canonicalize()?;
+        let mut locks = path_locks().lock();
+        if let Some(existing) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(existing);
+        }
+        // Dead entries are swept here rather than on drop, which would
+        // need the key on a path that must stay allocation-free.
+        locks.retain(|_, held| held.strong_count() > 0);
+        let created = Arc::new(PathLock {
+            lock_path: key.join("lock"),
+            epoch_path: key.join(EPOCH_FILE),
+            epoch_staging_path: key.join(EPOCH_STAGING_FILE),
+            enclosing: std::sync::OnceLock::new(),
+            state: Mutex::new(LockState {
+                held: None,
+                active: 0,
+                spans: 0,
+                probes: Vec::new(),
+                files: Vec::new(),
+                retrying: false,
+                advanced: false,
+                current: Epoch::Absent,
+                generation: 0,
+            }),
+            live: AtomicU64::new(NOT_HELD),
+            #[cfg(feature = "test-util")]
+            held_live: AtomicU64::new(NOT_HELD),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(feature = "test-util")]
+            covered: AtomicUsize::new(0),
+            #[cfg(feature = "test-util")]
+            loads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        locks.insert(key, Arc::downgrade(&created));
+        Ok(created)
+    }
+
     /// Drops the flock once nothing is in flight, no store has anything unflushed and no
     /// files are in use, and publishes the result. A flock that files in use keep has one
     /// task try the release again every [`RELEASE_RETRY`] until they are not, or a guard or an

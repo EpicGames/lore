@@ -237,6 +237,8 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `--dry-run` — Dry run mode, only report what would have been changed and perform no changes to local file system
 * `-P`, `--no-pager` — Disable pagination
 * `--offline` — Force offline mode
+* `--no-block` — Fail at once with exit code 55 where opening the instance would wait for another command or process
+  using it; retry later. Once the instance is open, the command runs as without it
 * `--remote` — Use remote data
 * `--local` — Use local data
 * `--identity <IDENTITY>` — Use given identity

@@ -205,7 +205,7 @@ pub async fn try_lock_stores(
         if !is_directory(&immutable_path).await {
             continue;
         }
-        let immutable = StoreLock::new(&immutable_path, false)
+        let immutable = StoreLock::without_state(&immutable_path)
             .internal_with(|| format!("opening the lock of {}", immutable_path.display()))?;
         let Some(guard) = poll_lock(&immutable, store, joining, poll).await? else {
             return Ok(Taken::Held(store.clone()));
@@ -234,10 +234,10 @@ async fn is_directory(path: &Path) -> bool {
 }
 
 /// Polls `lock`, of `store`, as [`LockWait`] paces it for up to `poll`, for a read, which advances
-/// no epoch. `None` where it stays held for the whole poll. The lock holds no store state, so it
-/// adopts the store's epoch at once, which leaves the stores this process opens under it to load
-/// their own. With [`Joining::Never`], a hold of this process refuses with `MountsBusy` naming
-/// `store`.
+/// no epoch. `None` where it stays held for the whole poll. The lock belongs to no store, so a
+/// guard that reports stale adopts the store's epoch at once, which leaves the stores this process
+/// opens under it to load their own. With [`Joining::Never`], a hold of this process refuses with
+/// `MountsBusy` naming `store`.
 async fn poll_lock(
     lock: &Arc<StoreLock>,
     store: &Path,

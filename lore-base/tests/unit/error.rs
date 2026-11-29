@@ -214,6 +214,7 @@ fn registry() -> Vec<(&'static str, Group, i32)> {
             Group::RepositoryState,
             RepositoryRenameIncomplete { repository: text() }.ffi_code(),
         ),
+        ("WouldBlock", Group::RepositoryState, WouldBlock.ffi_code()),
         (
             "AlreadyLinked",
             Group::AlreadyExists,

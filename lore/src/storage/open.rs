@@ -3,11 +3,12 @@
 //! `lore_storage_open` — acquire a handle to a content-addressed store.
 //!
 //! Two modes:
-//! - **Disk-backed** (`repository_path` non-empty, `in_memory == 0`): constructs backend Arcs
-//!   via `lore_revision::repository::create_client_immutable_store` and `claim_opened_stores`,
-//!   routing through the path-keyed cache in `lore_revision`, and claims them for the handle's
-//!   lifetime. Two handles on the same path
-//!   share one underlying `Arc<dyn ImmutableStore>` and its evictor.
+//! - **Disk-backed** (`repository_path` non-empty, `in_memory == 0`): finds the immutable store
+//!   with `lore_revision::repository::immutable_store_path_and_options`, opens it with
+//!   `create_immutable_store_at_path`, and opens the mutable store and claims both with
+//!   `claim_opened_stores`, through the path-keyed cache in `lore_revision`, for the handle's
+//!   lifetime. Two handles on the same path share one underlying `Arc<dyn ImmutableStore>` and its
+//!   evictor.
 //! - **In-memory** (`repository_path` empty, `in_memory == 1`): calls
 //!   `LocalImmutableStore::new(None, ...)` + `LocalMutableStore::new(None, ...)` directly. Each
 //!   open produces an independent backend pair — no cache.
@@ -19,10 +20,14 @@
 //! first session lookup. The handle is registered and delivered via `LORE_EVENT_STORAGE_OPENED`
 //! before `Complete`.
 
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
+use futures::future::Either;
 use lore_base::error::InvalidArguments;
+use lore_base::runtime::LORE_CONTEXT;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
@@ -31,9 +36,11 @@ use lore_revision::interface::LoreString;
 use lore_revision::lore::execution_context;
 use lore_revision::protocol::RemoteEndpoint;
 use lore_revision::repository;
+use lore_revision::repository::RepositoryConfig;
 use lore_revision::repository::get_dot_lore_path;
 use lore_revision::store::event::LoreStorageOpenedEventData;
 use lore_revision::util::path::make_absolute;
+use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
 use lore_storage::StorageError;
 use lore_storage::local::immutable_store::ImmutableStoreCreateOptions;
@@ -43,13 +50,18 @@ use lore_storage::local::mutable_store::LocalMutableStore;
 use lore_storage::local::mutable_store::MutableStoreSettings;
 use lore_storage::local::store_lock::StoreHold;
 
+use crate::call::PreparedStoreOpen;
 use crate::call::no_repository_call;
+use crate::call::open_without_waiting;
+use crate::call::setup_execution;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::storage::handle;
 use crate::storage::store::BoundFlags;
 use crate::storage::store::StoreInternal;
+use crate::util::log_command_done;
+use crate::util::log_command_info;
 
 /// Remote endpoint configuration for a storage handle.
 #[repr(C)]
@@ -191,7 +203,110 @@ fn open_local(
     args: LoreStorageOpenArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    no_repository_call(globals, callback, args, open, async move |args| {
+    if globals.no_block() && args.in_memory == 0 && !args.repository_path.is_empty() {
+        Either::Right(Box::pin(open_local_without_waiting(
+            globals, args, callback,
+        )))
+    } else {
+        Either::Left(no_repository_call(
+            globals,
+            callback,
+            args,
+            open,
+            open_stores,
+        ))
+    }
+}
+
+/// [`open_local`] for a call made with `no_block` that opens the stores of an instance: the open
+/// runs through [`open_without_waiting`], so the call completes with `WouldBlock` where the
+/// immutable store is busy once the open is prepared ([`prepare_stores`]), which checks the
+/// arguments first, as without `no_block`. The hold lasts until the handle has opened and claimed
+/// the stores, and the call otherwise runs as without `no_block`.
+///
+/// Boxed by its caller: only a call made with `no_block` runs it.
+async fn open_local_without_waiting(
+    globals: LoreGlobalArgs,
+    args: LoreStorageOpenArgs,
+    callback: LoreEventCallback,
+) -> i32 {
+    let execution = setup_execution(globals, callback);
+    LORE_CONTEXT
+        .scope(execution, async move {
+            log_command_info(&open, &args);
+            let time_start = Instant::now();
+
+            let detail = open_without_waiting(|| prepare_stores(args))
+                .await
+                .err()
+                .unwrap_or_default();
+
+            log_command_done(&open, time_start);
+            execution_context().dispatcher.complete(detail).await
+        })
+        .await
+}
+
+/// Opens the stores `args` names and registers a handle on them, delivering it in
+/// `LORE_EVENT_STORAGE_OPENED`: [`prepare_stores`], then [`finish_stores`].
+fn open_stores(args: LoreStorageOpenArgs) -> impl Future<Output = Result<(), StorageError>> {
+    futures::TryFutureExt::and_then(prepare_stores(args), finish_stores)
+}
+
+/// A storage open prepared up to its stores, as [`prepare_stores`] gives it: it has checked its
+/// arguments and found the stores it opens, and holds no lock.
+struct PreparedStores {
+    args: LoreStorageOpenArgs,
+    bound_flags: BoundFlags,
+    identity: String,
+    stores: HandleStores,
+}
+
+/// The stores a [`PreparedStores`] opens.
+///
+/// Its variants differ in size by the instance's config, which is not boxed: one is held per open,
+/// in the open's future, where a box would cost every storage open an allocation.
+#[allow(clippy::large_enum_variant)]
+enum HandleStores {
+    /// Fresh stores in memory, the immutable store created with `create_options`.
+    InMemory {
+        create_options: ImmutableStoreCreateOptions,
+    },
+    /// The stores of the instance whose Lore directory is `dotpath` and whose config is `config`,
+    /// its immutable store in `directory`, opened with `options`.
+    OfInstance {
+        config: RepositoryConfig,
+        dotpath: PathBuf,
+        directory: PathBuf,
+        options: ImmutableStoreCreateOptions,
+    },
+}
+
+impl PreparedStoreOpen for PreparedStores {
+    type Opened = ();
+    type Error = StorageError;
+
+    fn immutable_store_directory(&self) -> Option<&Path> {
+        match &self.stores {
+            HandleStores::OfInstance { directory, .. } => Some(directory),
+            HandleStores::InMemory { .. } => None,
+        }
+    }
+
+    fn finish(self) -> impl Future<Output = Result<(), StorageError>> {
+        finish_stores(self)
+    }
+}
+
+/// The first step of [`open_stores`]: checks `args` against the call's globals, and finds the
+/// stores they name, taking no lock.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn prepare_stores(
+    args: LoreStorageOpenArgs,
+) -> impl Future<Output = Result<PreparedStores, StorageError>> {
+    async move {
         let path = args.repository_path.as_str();
         let in_memory = args.in_memory != 0;
 
@@ -215,33 +330,8 @@ fn open_local(
             .unwrap_or("")
             .to_owned();
 
-        // Claim the stores for as long as this handle is open. An open store is one
-        // this process is using, and the flock is how other processes are told; the
-        // claim therefore belongs to the handle's lifetime, not to each call made
-        // through it. Every operation through the handle then joins this claim instead of
-        // taking a lock and reading the epoch of its own. A store in memory takes no claim.
-        let (immutable, mutable, stores) = match (path.is_empty(), in_memory) {
-            (true, true) => {
-                let immutable = create_immutable(
-                    Option::<PathBuf>::None,
-                    create_options,
-                    false,
-                    ImmutableStoreSettings::default(),
-                )
-                .await
-                .forward_any::<StorageError>("creating in-memory immutable store")?;
-                lore_storage::maintenance::spawn_gc(&immutable, &create_options);
-                let mutable: Arc<dyn MutableStore> = Arc::new(
-                    LocalMutableStore::new(
-                        Option::<&std::path::Path>::None,
-                        MutableStoreSettings::default(),
-                        immutable.clone(),
-                    )
-                    .await
-                    .forward::<StorageError>("creating in-memory mutable store")?,
-                );
-                (immutable, mutable, StoreHold::default())
-            }
+        let stores = match (path.is_empty(), in_memory) {
+            (true, true) => HandleStores::InMemory { create_options },
             (false, false) => {
                 // Made absolute against the call's working directory, falling back to the raw
                 // path on failure so the dotpath check below surfaces the real error. The store
@@ -275,21 +365,16 @@ fn open_local(
                 }
                 let config = repository::load_repository_config(&absolute)
                     .forward_any::<StorageError>("loading repository config")?;
-                let (immutable, opening) = repository::create_client_immutable_store(
-                    &config,
-                    &dotpath,
-                    create_options,
-                    false,
-                )
-                .await
-                .forward_any::<StorageError>("opening immutable store")?;
-                let (immutable, mutable, stores) =
-                    repository::claim_opened_stores(immutable, opening, |immutable| {
-                        repository::create_client_mutable_store(&config, &dotpath, immutable)
-                    })
-                    .await
-                    .forward_any::<StorageError>("opening the mutable store and claiming both")?;
-                (immutable, mutable as Arc<dyn MutableStore>, stores)
+                let (directory, options) =
+                    repository::immutable_store_path_and_options(&config, &dotpath, create_options)
+                        .await
+                        .forward_any::<StorageError>("finding the immutable store")?;
+                HandleStores::OfInstance {
+                    config,
+                    dotpath,
+                    directory,
+                    options,
+                }
             }
             _ => {
                 return Err(StorageError::from(InvalidArguments {
@@ -300,6 +385,29 @@ fn open_local(
             }
         };
 
+        Ok(PreparedStores {
+            args,
+            bound_flags,
+            identity,
+            stores,
+        })
+    }
+}
+
+/// The rest of [`open_stores`]: opens and claims the stores `prepared` found
+/// ([`open_handle_stores`]), and registers a handle on them.
+///
+/// Maps the future that opens the stores, so only that future and the parts of `prepared` the
+/// registration uses are held while the stores open.
+fn finish_stores(prepared: PreparedStores) -> impl Future<Output = Result<(), StorageError>> {
+    let PreparedStores {
+        args,
+        bound_flags,
+        identity,
+        stores,
+    } = prepared;
+    futures::FutureExt::map(open_handle_stores(stores), move |opened| {
+        let (immutable, mutable, stores) = opened?;
         let remote = if args.has_remote_config != 0 {
             let url = args.remote_config.remote_url.as_str();
             if url.is_empty() {
@@ -338,4 +446,61 @@ fn open_local(
         .send();
         Ok::<(), StorageError>(())
     })
+}
+
+/// A storage handle's stores and the claims it holds on them, as [`open_handle_stores`] gives
+/// them.
+type OpenedHandleStores = (Arc<dyn ImmutableStore>, Arc<dyn MutableStore>, StoreHold);
+
+/// The stores of a storage handle, with the claims it holds on them: `stores` opened, and
+/// claimed for as long as the handle is open. An open store is one this process is using, and the
+/// flock is how other processes are told, so the claim belongs to the handle's lifetime, not to
+/// each call made through it. Every operation through the handle then joins this claim instead of
+/// taking a lock and reading the epoch of its own. A store in memory takes no claim.
+///
+/// Each kind of stores opens in a future of its own, holding only what that kind needs.
+fn open_handle_stores(
+    stores: HandleStores,
+) -> impl Future<Output = Result<OpenedHandleStores, StorageError>> {
+    match stores {
+        HandleStores::InMemory { create_options } => Either::Left(async move {
+            let immutable = create_immutable(
+                Option::<PathBuf>::None,
+                create_options,
+                false,
+                ImmutableStoreSettings::default(),
+            )
+            .await
+            .forward_any::<StorageError>("creating in-memory immutable store")?;
+            lore_storage::maintenance::spawn_gc(&immutable, &create_options);
+            let mutable: Arc<dyn MutableStore> = Arc::new(
+                LocalMutableStore::new(
+                    Option::<&std::path::Path>::None,
+                    MutableStoreSettings::default(),
+                    immutable.clone(),
+                )
+                .await
+                .forward::<StorageError>("creating in-memory mutable store")?,
+            );
+            Ok::<_, StorageError>((immutable, mutable, StoreHold::default()))
+        }),
+        HandleStores::OfInstance {
+            config,
+            dotpath,
+            directory,
+            options,
+        } => Either::Right(async move {
+            let (immutable, opening) =
+                repository::create_immutable_store_at_path(directory, options, false)
+                    .await
+                    .forward_any::<StorageError>("opening immutable store")?;
+            let (immutable, mutable, stores) =
+                repository::claim_opened_stores(immutable, opening, |immutable| {
+                    repository::create_client_mutable_store(&config, &dotpath, immutable)
+                })
+                .await
+                .forward_any::<StorageError>("opening the mutable store and claiming both")?;
+            Ok::<_, StorageError>((immutable, mutable as Arc<dyn MutableStore>, stores))
+        }),
+    }
 }

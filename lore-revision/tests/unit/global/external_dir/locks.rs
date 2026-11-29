@@ -273,6 +273,24 @@ async fn a_store_this_process_holds_is_refused_unless_joined() {
     assert!(matches!(joined, Taken::Locked(_)));
 }
 
+/// Recovery in the service joins a store this process holds while another task of this process
+/// loads it, without waiting for the load.
+#[tokio::test]
+async fn a_store_this_process_holds_is_joined_while_it_loads() {
+    let fixture = Fixture::new();
+    let stores = [fixture.make_store("a")];
+    let held = StoreLock::new(stores[0].join("immutable"), true).expect("the lock");
+    let loading = held.acquire(Intent::Read).await.expect("hold the store");
+    assert!(loading.is_stale(), "the store loads its state");
+
+    let joined = try_lock_stores(&stores, Joining::OwnProcess, Duration::ZERO)
+        .await
+        .expect("the attempt");
+
+    assert!(matches!(joined, Taken::Locked(_)));
+    drop(loading);
+}
+
 /// A store directory that no longer exists is skipped, and isn't made again.
 #[tokio::test]
 async fn a_store_that_no_longer_exists_is_skipped() {

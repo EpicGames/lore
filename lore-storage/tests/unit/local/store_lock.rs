@@ -1991,3 +1991,157 @@ async fn a_try_that_never_joins_for_a_read_advances_no_epoch() {
     drop(guard);
     assert_eq!(epoch_count(dir.path()).await, before);
 }
+
+/// Tries a lock without store state on the store directory at `path` for a read, failing the test
+/// where the try waits for anything.
+async fn try_hold(path: &Path) -> Option<StoreGuard> {
+    let lock = StoreLock::without_state(path).expect("a lock on the directory");
+    tokio::time::timeout(Duration::from_secs(5), lock.try_acquire(Intent::Read))
+        .await
+        .expect("the try doesn't wait")
+        .expect("tries the lock")
+}
+
+/// **A lock without store state answers busy while another holds its flock**, through a lock file
+/// of its own, as another process holds it, and takes nothing; it is taken once that holder lets
+/// go.
+#[tokio::test]
+async fn a_lock_without_state_is_busy_while_another_holds_the_flock() {
+    let dir = dir("hold-elsewhere");
+    let lock = store_lock(dir.path());
+    let other = FSLock::try_acquire_exact_path(&dir.path().join("lock"))
+        .await
+        .expect("looks at the flock")
+        .expect("takes the flock");
+
+    assert!(try_hold(dir.path()).await.is_none(), "the store is busy");
+    assert!(!lock.is_held(), "and nothing is taken");
+    drop(other);
+    let held = try_hold(dir.path()).await.expect("a free store is held");
+    assert!(lock.is_held());
+    drop(held);
+    assert!(!lock.is_held(), "the hold releases the flock it took");
+}
+
+/// **A lock without store state answers busy while another task of this process is taking its
+/// flock**, without waiting for that task: here a writer holds the gate while it advances the
+/// epoch of the flock it has just taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_without_state_is_busy_while_another_task_takes_the_flock() {
+    let dir = dir("hold-gate");
+    let lock = store_lock(dir.path());
+    let barrier = epoch_write_barrier::install(&lock.shared.epoch_path);
+    let writer = {
+        let lock = Arc::clone(&lock);
+        lore_base::lore_spawn!(async move { lock.acquire(Intent::Write).await.map(drop) })
+    };
+    let writer_advancing = eventually(|| barrier.reached() == 1).await;
+
+    let attempt = try_hold(dir.path()).await;
+
+    barrier.release();
+    let writer = tokio::time::timeout(Duration::from_secs(5), writer).await;
+    drop(barrier);
+    assert!(writer_advancing, "the writer stopped in its advance");
+    assert!(
+        attempt.is_none(),
+        "the store is busy while the gate is held"
+    );
+    writer
+        .expect("the writer finishes")
+        .expect("the task completes")
+        .expect("acquires");
+}
+
+/// **A lock without store state joins the hold this process has**, where taking the flock afresh
+/// through a lock file of its own would find it held, and keeps the flock past that hold.
+#[tokio::test]
+async fn a_lock_without_state_joins_a_hold_of_this_process() {
+    let dir = dir("hold-join");
+    let lock = store_lock(dir.path());
+    let mut held = lock.acquire(Intent::Read).await.expect("acquires");
+    held.note_refreshed();
+
+    let joined = try_hold(dir.path())
+        .await
+        .expect("a store this process holds is joined");
+    drop(held);
+    assert!(lock.is_held(), "the hold keeps the flock it joined");
+    drop(joined);
+    assert!(!lock.is_held());
+}
+
+/// **A lock without store state never keeps its gate**: it reports nothing stale, and a store's own
+/// acquisition, which reloads, proceeds under its guard.
+#[tokio::test]
+async fn a_lock_without_state_never_keeps_the_gate() {
+    let dir = dir("hold-gate-free");
+    let lock = store_lock(dir.path());
+
+    let held = try_hold(dir.path()).await.expect("a free store is held");
+    assert!(!held.is_stale(), "the hold has nothing to reload");
+    assert!(!lock.gate_is_taken(), "and keeps no gate");
+    let mut opened = tokio::time::timeout(Duration::from_secs(5), lock.acquire(Intent::Read))
+        .await
+        .expect("the store's acquisition proceeds under the hold")
+        .expect("acquires");
+    assert!(opened.is_stale(), "the store loads its own state");
+    opened.note_refreshed();
+    drop((opened, held));
+    assert!(!lock.is_held());
+}
+
+/// **A write under the guard of a lock without store state advances the epoch once**, as it would
+/// without the guard, so other processes reload what it changes.
+#[tokio::test]
+async fn a_write_under_a_lock_without_state_advances_the_epoch() {
+    let dir = dir("hold-write");
+    let lock = store_lock(dir.path());
+    let mut first = lock.acquire(Intent::Write).await.expect("a write");
+    first.note_refreshed();
+    drop(first);
+    let before = epoch_count(dir.path())
+        .await
+        .expect("the first write advanced the epoch");
+
+    let held = try_hold(dir.path()).await.expect("a free store is held");
+    let mut writing = lock
+        .acquire(Intent::Write)
+        .await
+        .expect("a write under the hold");
+    writing.note_refreshed();
+    drop(writing);
+
+    assert_eq!(epoch_count(dir.path()).await, Some(before + 1));
+    drop(held);
+}
+
+/// **A lock without store state on a store directory deleted since the flock was last held is
+/// refused and makes no directory**, leaving the store's own claim to recreate it stale, in a new
+/// lifetime. The store was only ever read, so it observed no epoch, which a directory the lock made
+/// would match.
+#[tokio::test]
+async fn a_lock_without_state_leaves_a_deleted_store_directory_to_the_store_to_recreate() {
+    let dir = dir("hold-deleted");
+    let store = dir.join("store");
+    std::fs::create_dir(&store).unwrap();
+    let lock = store_lock(&store);
+    let mut opening = lock.acquire(Intent::Read).await.expect("acquires");
+    opening.note_refreshed();
+    drop(opening);
+    std::fs::remove_dir_all(&store).unwrap();
+
+    let attempt = StoreLock::without_state(&store);
+
+    assert_eq!(
+        attempt.err().map(|err| err.kind()),
+        Some(std::io::ErrorKind::NotFound),
+        "the lock is refused"
+    );
+    assert!(!store.exists(), "and makes no directory");
+    let recreated = lock
+        .acquire(Intent::Read)
+        .await
+        .expect("recreates the directory");
+    assert!(recreated.is_stale(), "the store reloads");
+}

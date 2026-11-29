@@ -353,6 +353,13 @@ pub struct RepositoryRenameIncomplete {
     pub repository: String,
 }
 
+/// A call made with `no_block` that found the instance it opens in use by another
+/// command or process, where opening it would have waited.
+#[derive(Debug, Clone, Error, FfiError)]
+#[error("The instance is in use by another command or process; retry later")]
+#[ffi_code(55)]
+pub struct WouldBlock;
+
 // ---------------------------------------------------------------------------
 // Already exists (56–63)
 //
@@ -682,6 +689,8 @@ pub enum LoreErrorCode {
     LinkPinsDiverge = 53,
     /// A repository rename may have stopped after its checks passed; run it again to complete it.
     RepositoryRenameIncomplete = 54,
+    /// The instance is in use by another command or process; retry later.
+    WouldBlock = 55,
     /// The target repository is already used in a layer.
     AlreadyLinked = 56,
     /// The branch already exists.
@@ -778,6 +787,7 @@ impl LoreErrorCode {
             LinkDivergent::FFI_CODE => Self::LinkDivergent,
             LinkPinsDiverge::FFI_CODE => Self::LinkPinsDiverge,
             RepositoryRenameIncomplete::FFI_CODE => Self::RepositoryRenameIncomplete,
+            WouldBlock::FFI_CODE => Self::WouldBlock,
             AlreadyLinked::FFI_CODE => Self::AlreadyLinked,
             BranchAlreadyExists::FFI_CODE => Self::BranchAlreadyExists,
             RepositoryAlreadyExists::FFI_CODE => Self::RepositoryAlreadyExists,

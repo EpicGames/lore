@@ -539,6 +539,7 @@ tokio::task_local! {
     #[cfg(target_os = "linux")]
     static DRAIN_HOLD: Hold<()>;
     static IN_MEMORY_STORES_HOLD: Hold<()>;
+    static IDENTITY_LOOKUP_HOLD: Hold<()>;
 }
 
 /// Runs `future`, stopping each FUSE unmount's drain it runs wherever the drain finds the inode
@@ -577,6 +578,23 @@ pub fn hold_in_memory_store_misses<F: Future>(
 /// cached, where it runs under [`hold_in_memory_store_misses`].
 pub(crate) async fn in_memory_stores_missed() {
     stop_where_held(&IN_MEMORY_STORES_HOLD, ()).await;
+}
+
+/// Runs `future`, stopping each open of an instance it makes where the open looks up the identity
+/// it runs as, before it does: a `()` is sent on `reached`, and the open waits for a notification
+/// of `resume` before it goes on. Tasks `future` spawns don't stop.
+pub fn hold_identity_lookups<F: Future>(
+    reached: tokio::sync::mpsc::UnboundedSender<()>,
+    resume: Arc<Notify>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    IDENTITY_LOOKUP_HOLD.scope(Hold { reached, resume }, future)
+}
+
+/// Stops this task where an open of an instance looks up its identity, where it runs under
+/// [`hold_identity_lookups`].
+pub(crate) async fn looking_up_identity() {
+    stop_where_held(&IDENTITY_LOOKUP_HOLD, ()).await;
 }
 
 /// A point of a commit where a commit of a repository held by [`hold_commit_reads`] stops.
