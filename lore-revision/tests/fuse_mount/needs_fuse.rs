@@ -3105,7 +3105,8 @@ async fn recovery_child() {
         let global =
             lore_revision::global::get_global_data_dir().expect("the global data directory");
         let default = global.join("external");
-        let (_volume, volume) = canonical_dir("lore-fuse-mount-volume-");
+        let volume_dir = helper::verified_temp_dir("lore-fuse-mount-volume-");
+        let volume = std::fs::canonicalize(volume_dir.path()).expect("tempdir canonicalizes");
         let target = volume.join("root");
         let id = RootId::generate();
         Marker {

@@ -26,8 +26,9 @@ pub struct Volume {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Locality {
     /// Whether the file system is one Lore has verified as local and as durable across a power
-    /// loss: btrfs, xfs, bcachefs, the ext family or zfs by its `statfs` magic number on Linux,
-    /// apfs by its `f_fstypename` on macOS, and on Windows a fixed or removable drive.
+    /// loss: btrfs, xfs, bcachefs, the ext family or zfs by its `statfs` magic number on Linux, and
+    /// overlayfs, which is as durable as the file system of its upper layer, which Lore doesn't
+    /// read; apfs by its `f_fstypename` on macOS; and on Windows a fixed or removable drive.
     pub local: bool,
     /// The mount the path lies on, as `statx` names it (`STATX_MNT_ID`) on Linux, which tells
     /// apart two mounts of one file system. `None` elsewhere, and where the kernel names none.
@@ -48,6 +49,21 @@ impl Locality {
         let needed = FILE_PERSISTENT_ACLS | FILE_NAMED_STREAMS | FILE_SUPPORTS_SPARSE_FILES;
         self.flags & needed == needed
     }
+}
+
+/// The locality of the volume that holds `path`, which exists, as the system reports it. Built
+/// with `test-util`, a path [`crate::test_util::is_trusted_scratch`] trusts reads as local whatever
+/// its file system.
+pub fn locality_of(path: &Path) -> io::Result<Locality> {
+    let locality = read_locality(path)?;
+    #[cfg(feature = "test-util")]
+    if crate::test_util::is_trusted_scratch(path) {
+        return Ok(Locality {
+            local: true,
+            ..locality
+        });
+    }
+    Ok(locality)
 }
 
 /// The free space on a volume, and the size of its blocks.
@@ -76,7 +92,7 @@ pub fn volume_of(path: &Path) -> io::Result<Volume> {
 
 /// The locality of the volume that holds `path`, which exists: whether its file system is apfs.
 #[cfg(target_os = "macos")]
-pub fn locality_of(path: &Path) -> io::Result<Locality> {
+fn read_locality(path: &Path) -> io::Result<Locality> {
     Ok(Locality {
         local: name_is_local(&text(&statfs(path)?.f_fstypename)),
         mount_id: None,
@@ -125,7 +141,7 @@ pub fn volume_of(path: &Path) -> io::Result<Volume> {
         EXT_MAGIC => "ext2/ext3/ext4".to_string(),
         ZFS_MAGIC => "zfs".to_string(),
         0x0102_1994 => "tmpfs".to_string(),
-        0x794C_7630 => "overlayfs".to_string(),
+        OVERLAYFS_MAGIC => "overlayfs".to_string(),
         0x6969 => "nfs".to_string(),
         0xFF53_4D42 | 0xFE53_4D42 => "smb".to_string(),
         other => format!("filesystem {other:#x}"),
@@ -140,7 +156,7 @@ pub fn volume_of(path: &Path) -> io::Result<Volume> {
 /// The locality of the volume that holds `path`, which exists: whether its file system is local
 /// by its `statfs` magic number, and the mount it lies on.
 #[cfg(all(target_family = "unix", not(target_os = "macos")))]
-pub fn locality_of(path: &Path) -> io::Result<Locality> {
+fn read_locality(path: &Path) -> io::Result<Locality> {
     Ok(Locality {
         local: magic_is_local(statfs_magic(path)?),
         mount_id: mount_id(path),
@@ -173,15 +189,20 @@ const EXT_MAGIC: u64 = 0xEF53;
 /// The `statfs` magic number of zfs.
 #[cfg(all(target_family = "unix", not(target_os = "macos")))]
 const ZFS_MAGIC: u64 = 0x2FC1_2FC1;
+/// The `statfs` magic number of overlayfs.
+#[cfg(all(target_family = "unix", not(target_os = "macos")))]
+const OVERLAYFS_MAGIC: u64 = 0x794C_7630;
 
 /// Whether the file system of the `statfs` magic number `magic` is local: btrfs, xfs,
-/// bcachefs, the ext family or zfs. tmpfs is not, since what it holds is lost at a power loss.
+/// bcachefs, the ext family, zfs, or overlayfs, which is as durable as the file system of its
+/// upper layer, which the magic number doesn't name. tmpfs is not, since what it holds is lost at
+/// a power loss.
 #[cfg(all(target_family = "unix", not(target_os = "macos")))]
 #[lore_macro::test_pub]
 fn magic_is_local(magic: u64) -> bool {
     matches!(
         magic,
-        BTRFS_MAGIC | XFS_MAGIC | BCACHEFS_MAGIC | EXT_MAGIC | ZFS_MAGIC
+        BTRFS_MAGIC | XFS_MAGIC | BCACHEFS_MAGIC | EXT_MAGIC | ZFS_MAGIC | OVERLAYFS_MAGIC
     )
 }
 
@@ -248,7 +269,7 @@ pub fn volume_of(path: &Path) -> io::Result<Volume> {
 /// The locality of the volume that holds `path`, which exists: whether its drive is local by
 /// `GetDriveTypeW`, and the file system flags `GetVolumeInformationW` reports.
 #[cfg(target_family = "windows")]
-pub fn locality_of(path: &Path) -> io::Result<Locality> {
+fn read_locality(path: &Path) -> io::Result<Locality> {
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 

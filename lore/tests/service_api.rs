@@ -104,7 +104,8 @@ mod tests {
     }
 
     /// Where the tests make their global data directories and the targets they move the external
-    /// root to: one volume Lore has verified, as a move by rename needs.
+    /// root to: one volume, in a directory this process trusts as local and as the user's own
+    /// ([`lore_io::test_util::trust_scratch`]), as a move by rename needs.
     static SCRATCH: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
         lore_io::test_util::verified_scratch_base(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")))
     });

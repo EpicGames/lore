@@ -399,18 +399,62 @@ fn a_target_in_a_directory_others_can_write_is_refused() {
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777))
         .expect("let others write the parent");
     assert!(refuses_target(fixture.check(&shared.join("a/moved"))));
+}
 
+/// The default location takes no parent rule: a move to it, and a new root at it, go ahead while
+/// the group can write the global data directory that holds it.
+#[cfg(target_family = "unix")]
+#[test]
+fn the_default_location_is_exempt_from_the_parent_rule() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
     let state = available_at(&fixture, root_beside(&fixture));
-    check_target(&state, &fixture.default_location()).expect("a private parent");
     std::fs::set_permissions(
         fixture.global.path(),
         std::fs::Permissions::from_mode(0o770),
     )
     .expect("let the group write the global data directory");
+
+    check_target(&state, &fixture.default_location()).expect("a move to the default location");
+    check_new_root(fixture.global.path(), &fixture.default_location())
+        .expect("a new root at the default location");
+}
+
+/// A target on a file system Lore hasn't verified as local and durable is refused, for a move and
+/// for a new root. Runs where `/dev/shm` is such a file system, as tmpfs is, and returns early,
+/// passing without testing anything, elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_target_on_a_file_system_lore_has_not_verified_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shm = Path::new("/dev/shm");
+    if !shm.is_dir() {
+        eprintln!("skipped: no /dev/shm");
+        return;
+    }
+    let elsewhere = TempDir::new_in(shm, "lore-external-check-unverified-");
+    if lore_io::clone::locality_of(elsewhere.path())
+        .expect("the locality")
+        .local
+    {
+        eprintln!("skipped: /dev/shm is on a file system Lore verifies");
+        return;
+    }
+    std::fs::set_permissions(elsewhere.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("give the parent access for its owner alone");
+    let fixture = Fixture::new();
+    let state = available_at(&fixture, root_beside(&fixture));
+
     assert!(refuses_target(check_target(
         &state,
-        &fixture.default_location()
+        &elsewhere.path().join("moved")
     )));
+    assert!(matches!(
+        check_new_root(fixture.global.path(), &elsewhere.path().join("new")),
+        Err(err) if err.is_invalid_arguments()
+    ));
 }
 
 /// On macOS, a target whose parent's extended ACL lets another user add entries is refused.

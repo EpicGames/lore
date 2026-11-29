@@ -6,7 +6,9 @@ Each virtual instance keeps its Lore directory, and every file you change throug
 
 - A `lore` CLI that has `lore service set-external-directory`. See [Install the Lore CLI](install-lore-cli.md).
 - On Linux and macOS, the nearest existing directory above the new location must belong to you or to root, and no one else may write it. The new location must not exist yet: Lore creates it, with access for you only.
-- The new location must be on a file system Lore has verified as local and durable: `btrfs`, `xfs`, `bcachefs`, `ext2`, `ext3`, `ext4` or `zfs` on Linux, `apfs` on macOS, and a local drive on Windows.
+- The new location must be on a file system Lore accepts as local and durable: `btrfs`, `xfs`, `bcachefs`, `ext2`, `ext3`, `ext4`, `zfs` or `overlay` on Linux, `apfs` on macOS, and a local drive on Windows. An `overlay` file system is as durable as the file system of its upper layer, which Lore doesn't check.
+- The default location, `external/` in the global data directory, is exempt from the rules on the nearest existing directory above it and on its file system.
+- On `overlay`, an external root that came with a lower layer, such as one built into a container image, can't be renamed unless the mount enables `redirect_dir`: the move fails with an invalid cross-device link error and leaves the external root where it was. An external root made on the running system moves as usual.
 - For a move to another volume, that volume must have room for the external directories, and on Windows it must hold access control lists, alternate data streams and sparse files, as NTFS does.
 
 ## Before you move

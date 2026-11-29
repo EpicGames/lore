@@ -241,6 +241,7 @@ VERIFIED_LINUX_FILE_SYSTEMS = {
     "ext3",
     "ext4",
     "zfs",
+    "overlay",
 }
 
 

@@ -107,8 +107,9 @@ fn duplicate_ranges_cover_whole_clusters_in_calls_under_four_gibibytes() {
     );
 }
 
-/// On Linux, the file systems Lore has verified as local and durable across a power loss are
-/// local by their `statfs` magic number, and every other is not, tmpfs included.
+/// On Linux, the file systems Lore accepts as local and durable across a power loss, overlayfs
+/// as durable as the file system of its upper layer, are local by their `statfs` magic number,
+/// and every other is not, tmpfs included.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_linux_file_system_is_local_by_its_magic_number() {
@@ -120,12 +121,12 @@ fn a_linux_file_system_is_local_by_its_magic_number() {
         ("bcachefs", 0xCA45_1A4E),
         ("ext2/ext3/ext4", 0xEF53),
         ("zfs", 0x2FC1_2FC1),
+        ("overlayfs", 0x794C_7630),
     ] {
         assert!(magic_is_local(magic), "{name} is local");
     }
     for (name, magic) in [
         ("tmpfs", 0x0102_1994),
-        ("overlayfs", 0x794C_7630),
         ("nfs", 0x6969),
         ("smb2", 0xFE53_4D42),
         ("cifs", 0xFF53_4D42),
@@ -134,6 +135,39 @@ fn a_linux_file_system_is_local_by_its_magic_number() {
     ] {
         assert!(!magic_is_local(magic), "{name} is not local");
     }
+}
+
+/// A path at or below a directory the process trusts as scratch reads as local whatever its file
+/// system, and a path beside it keeps the locality its file system has. Runs where `/dev/shm` is
+/// a file system Lore hasn't verified, as tmpfs is, and returns early, passing without testing
+/// anything, elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_trusted_scratch_reads_as_local_and_nothing_beside_it() {
+    use lore_io::clone::locality_of;
+
+    let shm = std::path::Path::new("/dev/shm");
+    if !shm.is_dir() {
+        eprintln!("skipped: no /dev/shm");
+        return;
+    }
+    let dir = TempDir::new_in(shm, "lore-io-trusted-scratch-");
+    let trusted = dir.path().join("trusted");
+    let below = trusted.join("below");
+    let beside = dir.path().join("trusted-beside");
+    for made in [&below, &beside] {
+        std::fs::create_dir_all(made).expect("make the directory");
+    }
+    if locality_of(&beside).expect("the locality").local {
+        eprintln!("skipped: /dev/shm is on a file system Lore verifies");
+        return;
+    }
+
+    lore_io::test_util::trust_scratch(&trusted);
+
+    assert!(locality_of(&trusted).expect("the locality").local);
+    assert!(locality_of(&below).expect("the locality").local);
+    assert!(!locality_of(&beside).expect("the locality").local);
 }
 
 /// On macOS, apfs is the local file system by its `f_fstypename`, and every other is not, hfs

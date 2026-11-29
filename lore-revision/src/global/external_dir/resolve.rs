@@ -370,11 +370,16 @@ fn failed_read(err: &std::io::Error, missing: Unavailable) -> Unavailable {
 }
 
 /// Checks that the object at `path`, with `metadata`, passes [`is_private`] for the user this
-/// process runs as.
+/// process runs as. Built with `test-util`, an object
+/// [`lore_io::test_util::is_trusted_scratch`] trusts passes.
 #[cfg(target_family = "unix")]
 fn private_to_user(path: &Path, metadata: &std::fs::Metadata) -> Result<(), Unavailable> {
     use std::os::unix::fs::MetadataExt;
 
+    #[cfg(feature = "test-util")]
+    if lore_io::test_util::is_trusted_scratch(path) {
+        return Ok(());
+    }
     let acl_lets_others_write = acl_lets_others_write(path, metadata.uid())?;
     // SAFETY: geteuid has no preconditions.
     let user = unsafe { libc::geteuid() };

@@ -179,7 +179,8 @@ async fn an_adopt_takes_a_copy_of_the_root() {
 }
 
 /// An adopt refuses a directory with no marker, a marker of another root ID or another
-/// generation, and, on Unix, one others can write.
+/// generation, and, on Unix, one others can write, which lies outside the scratch base whose
+/// access the process trusts.
 #[tokio::test]
 async fn an_adopt_refuses_what_isnt_the_current_root() {
     let fixture = Fixture::new();
@@ -222,9 +223,11 @@ async fn an_adopt_refuses_what_isnt_the_current_root() {
     #[cfg_attr(not(target_family = "unix"), allow(unused_mut))]
     let mut refused = vec![unmarked, foreign, earlier, fixture.root("missing")];
     #[cfg(target_family = "unix")]
+    let untrusted = lore_base::test_util::TempDir::new("lore-external-takeover-shared-");
+    #[cfg(target_family = "unix")]
     {
         use std::os::unix::fs::PermissionsExt;
-        let shared = fixture.root("shared");
+        let shared = untrusted.path().join("shared");
         marked_dir(&shared, Some(current)).await;
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o770)).expect("chmod");
         refused.push(shared);
@@ -696,6 +699,10 @@ async fn each_takeover_of_a_waiting_copy_finishes() {
 /// An abandon of a copy back to the default location that waits for its old root's volume lists
 /// the copy's temporary directory as a leftover, in a global data directory whose path isn't
 /// UTF-8.
+///
+/// A file system that holds only UTF-8 names, such as ZFS with `utf8only=on`, refuses the path
+/// before any of the code under test runs, and the test returns early there, passing without
+/// testing anything.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_abandon_gives_up_a_waiting_copys_directory_on_a_path_that_is_not_utf8() {
@@ -708,7 +715,13 @@ async fn an_abandon_gives_up_a_waiting_copys_directory_on_a_path_that_is_not_utf
     let parent = base
         .path()
         .join(std::ffi::OsStr::from_bytes(b"not-\xFF-utf8"));
-    std::fs::create_dir(&parent).expect("the parent");
+    match std::fs::create_dir(&parent) {
+        Err(err) if err.raw_os_error() == Some(libc::EILSEQ) => {
+            eprintln!("skipped: the file system refuses a name that isn't UTF-8");
+            return;
+        }
+        made => made.expect("the parent"),
+    }
     let fixture = Fixture {
         global: lore_base::test_util::TempDir::new_in(&parent, "lore-external-move-global-"),
         ..Fixture::new()

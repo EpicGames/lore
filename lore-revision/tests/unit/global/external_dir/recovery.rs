@@ -34,8 +34,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Fixture {
         Fixture {
-            global: TempDir::new("lore-external-recovery-global-"),
-            volume: TempDir::new("lore-external-recovery-volume-"),
+            global: crate::helper::verified_temp_dir("lore-external-recovery-global-"),
+            volume: crate::helper::verified_temp_dir("lore-external-recovery-volume-"),
         }
     }
 

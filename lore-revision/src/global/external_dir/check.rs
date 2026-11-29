@@ -57,8 +57,10 @@ const PROBE_TIME: Duration = Duration::new(1_700_000_000, 123_456_789);
 /// [`move_kind`] chooses. For a copy, refuses on Windows a target that can't hold ACLs, alternate
 /// data streams and sparse files, as [`require_copy_features`] does; [`require_copy_space`] checks
 /// its free space. Runs every other check on the target that needs nothing stopped, from the path
-/// to the file system, and the default location is exempt from the file-system checks. It leaves
-/// nothing on disk, so it serves a dry run as it is. Blocking.
+/// to the file system. The default location is exempt from the file-system checks, since Lore uses
+/// it wherever the global data directory is, and from the parent rule, since the global data
+/// directory holds the external root's setting and is the user's own. It leaves nothing on disk,
+/// so it serves a dry run as it is. Blocking.
 pub fn check_target(state: &RootState, target: &Path) -> Result<Option<MoveKind>, CheckError> {
     if target.to_str().is_none() {
         return Err(refused(format!(
@@ -117,10 +119,10 @@ pub fn check_target(state: &RootState, target: &Path) -> Result<Option<MoveKind>
     if root_exists {
         require_working_directory_outside(root)?;
     }
-    #[cfg(target_family = "unix")]
-    require_safe_parent(&ancestor)?;
     let (target_volume, target_locality) = volume_of(&ancestor)?;
     if !at_default {
+        #[cfg(target_family = "unix")]
+        require_safe_parent(&ancestor)?;
         require_local(&target_volume, target_locality, &ancestor)?;
         #[cfg(target_family = "unix")]
         probe_capabilities(&ancestor, root_exists.then_some(root_resolved.as_path()))?;
@@ -178,10 +180,10 @@ pub fn require_copy_space(
 }
 
 /// Checks that a new, empty root can be made at the absolute path `target`, as `--abandon`
-/// makes one: the path checks of [`check_target`] that need no current root, the parent rule on
-/// Unix, and outside the default location of `global`, a local file system with the capabilities
-/// [`probe_capabilities`] checks. The default location may hold the command's redirect, which the
-/// new root takes the place of. Blocking.
+/// makes one: the path checks of [`check_target`] that need no current root, and outside the
+/// default location of `global`, the parent rule on Unix and a local file system with the
+/// capabilities [`probe_capabilities`] checks. The default location may hold the command's
+/// redirect, which the new root takes the place of. Blocking.
 pub fn check_new_root(global: &Path, target: &Path) -> Result<(), CheckError> {
     if target.to_str().is_none() || !target.is_absolute() {
         return Err(refused(format!(
@@ -197,9 +199,9 @@ pub fn check_new_root(global: &Path, target: &Path) -> Result<(), CheckError> {
     }
     let (ancestor, resolved) = through_nearest_existing(target)?;
     crate::repository::refuse_instance_nested_at(&resolved)?;
-    #[cfg(target_family = "unix")]
-    require_safe_parent(&ancestor)?;
     if !at_default {
+        #[cfg(target_family = "unix")]
+        require_safe_parent(&ancestor)?;
         let (volume, locality) = volume_of(&ancestor)?;
         require_local(&volume, locality, &ancestor)?;
         #[cfg(target_family = "unix")]
@@ -319,11 +321,16 @@ fn require_local(volume: &Volume, locality: Locality, ancestor: &Path) -> Result
     )))
 }
 
-/// Refuses a target whose nearest existing ancestor `ancestor` fails [`is_safe_parent`].
+/// Refuses a target whose nearest existing ancestor `ancestor` fails [`is_safe_parent`]. Built
+/// with `test-util`, a directory [`lore_io::test_util::is_trusted_scratch`] trusts passes.
 #[cfg(target_family = "unix")]
 fn require_safe_parent(ancestor: &Path) -> Result<(), CheckError> {
     use std::os::unix::fs::MetadataExt;
 
+    #[cfg(feature = "test-util")]
+    if lore_io::test_util::is_trusted_scratch(ancestor) {
+        return Ok(());
+    }
     let metadata = std::fs::metadata(ancestor).map_err(|err| {
         CheckError::internal(format!("Unable to examine {}: {err}", ancestor.display()))
     })?;
