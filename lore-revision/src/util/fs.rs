@@ -166,9 +166,10 @@ pub fn file_is_executable(metadata: &Metadata) -> bool {
 /// not there, is left out, so paths under it resolve as they would have without
 /// this.
 ///
-/// It also records, for the stage it is built for, the spelling each directory on the way to a
-/// missing tracked path resolved to on disk, by its path from the instance root as the tree spells
-/// it ([`DirectorySpelling`]), and, for each directory read, the directories it holds. A parent's
+/// It also records, for the stage it is built for, the spelling on disk of each directory on the
+/// way to a path the stage resolves one component at a time, by its path from the instance root
+/// as the tree spells it ([`DirectorySpelling`]), and, for each directory read, the directories it
+/// holds once the stage's merges are made ([`Self::record_settled`]). A parent's
 /// listing is read once and then served from the record to every walk that reaches the parent
 /// later; walks that reach it at the same time before it is recorded read it at most once each.
 /// Each directory is settled under the case option once per stage, by a walk holding the record's
@@ -186,7 +187,7 @@ struct Respellings {
     /// Each directory resolved, by its path as the tree spells it.
     directories: std::collections::HashMap<String, DirectorySpelling>,
     /// For each directory read, by its path on disk, the names of the directories it holds with
-    /// their folds, in the order of the folds.
+    /// their folds, in the order of the folds, less the spellings the stage merged away.
     listings: std::collections::HashMap<String, Vec<(u64, String)>>,
 }
 
@@ -225,6 +226,11 @@ impl ResolvedPrefixes {
             }
             end = candidate.rfind('/')?;
         }
+    }
+
+    /// Takes the resolved prefixes of `resolved`, in place of those this record holds.
+    pub(crate) fn adopt_prefixes(&mut self, resolved: ResolvedPrefixes) {
+        self.prefixes = resolved.prefixes;
     }
 
     #[lore_macro::test_pub]
@@ -271,6 +277,16 @@ impl ResolvedPrefixes {
             .listings
             .entry(parent.to_owned())
             .or_insert(listing);
+    }
+
+    /// Drops every spelling of the directory name folding to `fold` other than `settled` from the
+    /// listing recorded for `parent`, once they were merged into it.
+    pub(crate) fn record_settled(&self, parent: &str, fold: u64, settled: &str) {
+        let mut respellings = self.respellings.lock();
+        let Some(listing) = respellings.listings.get_mut(parent) else {
+            return;
+        };
+        listing.retain(|(listed, name)| *listed != fold || name == settled);
     }
 
     /// Whether the stage has settled every directory on the way to `path` that a lookup for

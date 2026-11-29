@@ -24,6 +24,7 @@ use crate::link::LinkedState;
 use crate::lore::Hash;
 use crate::lore::execution_context;
 use crate::lore_debug;
+use crate::lore_error;
 use crate::lore_limit_drain_tasks;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
@@ -192,9 +193,6 @@ struct StageWalk {
     link_tracker: Arc<LinkTracker>,
     global_mask: Option<Arc<Vec<String>>>,
     prefixes: Option<Arc<crate::util::fs::ResolvedPrefixes>>,
-    /// Under `Keep`, the directories the targets spelled in two or more cases
-    /// ([`RespelledDirectories`]).
-    respelled: RespelledDirectories,
     options: StageOptions,
 }
 
@@ -217,60 +215,6 @@ impl RespelledDirectories {
         });
         if let Err(at) = held {
             self.0.insert(at, (kept, other));
-        }
-    }
-
-    /// The directories `depth` components deep that `created` holds, each at the path it was
-    /// created at with a spelling the targets gave it instead. Empty, with no allocation, where
-    /// no such directory was spelled in two cases.
-    fn created_at(
-        &self,
-        depth: usize,
-        created: &AncestorNodes<'_, CreatedAncestor>,
-    ) -> Vec<(RelativePath, RelativePath)> {
-        (self.0.iter())
-            .filter(|(kept, _)| path_depth(kept.as_str()) == depth)
-            .filter_map(|(kept, other)| {
-                let ancestor = created.get(kept.as_str())?;
-                Some((ancestor.path.clone(), other.clone()))
-            })
-            .collect()
-    }
-
-    /// The directories `created` does not hold, each with a spelling the targets gave it instead,
-    /// parents before the directories below them: a target that is a directory itself, and a
-    /// directory only one target lies below, which no creation unified. Each is placed below the
-    /// deepest directory `created` holds above it, at the path that one was created at, and is
-    /// otherwise as the targets spelled it. Empty, with no allocation, where every directory
-    /// spelled in two cases was created.
-    fn not_created(
-        &self,
-        created: &AncestorNodes<'_, CreatedAncestor>,
-    ) -> Vec<(RelativePath, RelativePath)> {
-        (self.0.iter())
-            .filter(|(kept, _)| created.get(kept.as_str()).is_none())
-            .map(|(kept, other)| {
-                let kept = match walk_start(kept.clone(), created) {
-                    WalkStart::BelowAncestor {
-                        path, remainder, ..
-                    } => path.join(remainder.as_str()),
-                    WalkStart::FromRoot(kept) => kept,
-                };
-                (kept, other.clone())
-            })
-            .collect()
-    }
-
-    /// [`Self::created_at`] for the depth above `level`, a level of shared ancestors about to
-    /// be created.
-    fn created_above(
-        &self,
-        level: &[DepthPath],
-        created: &AncestorNodes<'_, CreatedAncestor>,
-    ) -> Vec<(RelativePath, RelativePath)> {
-        match level.first().map(DepthPath::depth) {
-            Some(depth) if depth > 1 && !self.0.is_empty() => self.created_at(depth - 1, created),
-            _ => Vec::new(),
         }
     }
 }
@@ -332,8 +276,9 @@ impl StageWalk {
     }
 }
 
-/// The stage's record of resolutions ([`crate::util::fs::ResolvedPrefixes`]), with the case of
-/// every directory the targets share resolved once, so no target under them resolves it again.
+/// The stage's record of resolutions ([`crate::util::fs::ResolvedPrefixes`]), `checked` where the
+/// targets were settled through one, with the case of every directory the targets share resolved
+/// once, so no target under them resolves it again.
 ///
 /// Nothing is resolved under `Keep`, which stages by renaming the file system to match the
 /// tree: the first such rename would leave the map naming a directory that is no longer
@@ -344,21 +289,27 @@ async fn resolve_shared_prefixes(
     repository: &Arc<RepositoryContext>,
     shared_ancestors: &[DepthPath],
     options: StageOptions,
+    checked: Option<Box<crate::util::fs::ResolvedPrefixes>>,
 ) -> Result<Arc<crate::util::fs::ResolvedPrefixes>, StageError> {
     if matches!(options.case_change, stage::StageCaseChange::Keep) {
-        return Ok(Arc::default());
+        return Ok(checked.map_or_else(Arc::default, Arc::from));
     }
 
-    let prefixes = Arc::new(
+    let resolved =
         crate::util::fs::resolve_prefixes(operation, repository.require_path()?, shared_ancestors)
-            .await,
-    );
+            .await;
     lore_debug!(
         "Resolved {} of {} shared ancestor prefixes",
-        prefixes.len(),
+        resolved.len(),
         shared_ancestors.len()
     );
-    Ok(prefixes)
+    Ok(match checked {
+        Some(mut checked) => {
+            checked.adopt_prefixes(resolved);
+            Arc::from(checked)
+        }
+        None => Arc::new(resolved),
+    })
 }
 
 /// What the creation of a shared ancestor starts from.
@@ -388,7 +339,6 @@ async fn precreate_shared_ancestors<'a>(
     let created = fan_out::create_shared_ancestors(
         shared_ancestors,
         |level, nodes| {
-            let unify = walk.respelled.created_above(level, nodes);
             let level = level
                 .iter()
                 .map(|ancestor| {
@@ -400,12 +350,7 @@ async fn precreate_shared_ancestors<'a>(
                     }
                 })
                 .collect();
-            async move {
-                if !unify.is_empty() {
-                    Box::pin(unify_other_spellings(&walk.operation, unify)).await?;
-                }
-                resolve_level_children(level).await
-            }
+            resolve_level_children(level)
         },
         |_,
          _,
@@ -460,49 +405,112 @@ async fn precreate_shared_ancestors<'a>(
         |err| StageError::internal_with_context(err, "Failed to join pre-create task"),
     )
     .await?;
-    let unify = walk.respelled.created_at(
-        shared_ancestors.last().map_or(0, DepthPath::depth),
-        &created,
-    );
-    if !unify.is_empty() {
-        Box::pin(unify_other_spellings(&walk.operation, unify)).await?;
-    }
     Ok(created)
 }
 
-/// Merges into each directory of `respelled`, a shared ancestor given at the path the tree spells
-/// it at once staged or a directory the walks have yet to reach as the targets spelled it, the
-/// directory the working tree holds beside it under the name the path paired with it ends in, a
-/// spelling the targets gave it in another case, so that every target below it is found under
-/// one spelling: the tree's, or the one the walk that reaches the directory unifies with the
-/// tree's. The merge is the operation's rename, which
-/// unifies the two directories and replaces no file. A name that is the ancestor's own, one the
-/// working tree holds nothing under, and one naming the entry the ancestor does, as on a file
-/// system that folds case, are passed over.
+/// The targets of a stage, `antichain`, where `noted` holds a directory they spell in two cases
+/// ([`RespelledDirectories`]) that the working tree holds under each spelling apart, as a
+/// case-sensitive file system can.
 ///
-/// A cold path, boxed by its caller: only a stage whose targets spell a shared directory in two
-/// cases takes it.
-async fn unify_other_spellings(
+/// Under `Error` such a directory fails the stage, naming both spellings. Under `Keep` and
+/// `Rename` each target below such a directory is resolved from the instance root one component
+/// at a time, through `checked`, the stage's record, which the walks then read, a dry run's
+/// included ([`stage::resolve_spelled_apart`]), and is taken at the path it resolves to on disk,
+/// as a walk listing the spellings takes them: a directory the tree holds, held on disk under two
+/// or more spellings, takes the tree's spelling under `Keep` and under `Rename` the last in byte
+/// order of those that differ from the tree's; one the tree holds no spelling of takes the last
+/// in byte order; every other spelling is merged into it. The record lists each directory once and
+/// settles it once, however many targets lie below it. A target its own spelling resolves to
+/// nothing, as one the targets were brought onto a spelling the working tree does not hold, is
+/// resolved under each other spelling the targets gave its directory. A target held nowhere, and a
+/// target below no such directory, is left as given.
+///
+/// A cold path, boxed by its caller: only targets that spell a directory in two cases reach it.
+async fn settle_targets_spelled_apart(
     operation: &InstanceOperationImpl,
-    respelled: Vec<(RelativePath, RelativePath)>,
-) -> Result<(), StageError> {
-    for (kept, other) in &respelled {
-        if other.name() == kept.name() {
-            continue;
-        }
-        let other =
-            RelativePath::new_from_clean_parts(kept.parent().unwrap_or_default(), other.name());
-        if operation
-            .names_one_entry(&other, kept)
-            .await
-            .forward_any::<StageError>("Failed to compare two spellings of a directory")?
-            == Some(false)
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    antichain: Vec<RelativePath>,
+    noted: RespelledDirectories,
+    case_change: stage::StageCaseChange,
+    checked: &crate::util::fs::ResolvedPrefixes,
+) -> Result<Vec<RelativePath>, StageError> {
+    for (kept, other) in &noted.0 {
+        if matches!(case_change, stage::StageCaseChange::Error)
+            && held_apart(operation, kept, other).await?
         {
-            lore_debug!("Unifying {other} into {kept}, the spelling the tree carries");
-            stage::unify_case(operation, &other, kept).await?;
+            lore_error!(
+                "The paths to stage spell one name as {kept} and as {other}, which differ only in case - use case keep to merge them into the repository's spelling, or case rename to take the other"
+            );
+            return Err(StageError::internal("A name case mismatch was detected"));
         }
     }
-    Ok(())
+    let base = NodeMapping {
+        repository: repository.clone(),
+        state: state.clone(),
+        path: RelativePath::new(),
+        node: ROOT_NODE,
+    };
+    let mut settled = Vec::with_capacity(antichain.len());
+    for target in antichain {
+        if !noted.0.iter().any(|(kept, _)| kept.covers(&target)) {
+            settled.push(target);
+            continue;
+        }
+        let mut held = stage::resolve_spelled_apart(
+            operation,
+            &base,
+            &base.path,
+            &target,
+            case_change,
+            Some(checked),
+        )
+        .await?
+        .held;
+        for (kept, other) in &noted.0 {
+            if held.is_some() {
+                break;
+            }
+            let Some(below) = target.below(kept) else {
+                continue;
+            };
+            let respelled = RelativePath::new_from_clean_parts(other.as_str(), below);
+            held = stage::resolve_spelled_apart(
+                operation,
+                &base,
+                &base.path,
+                &respelled,
+                case_change,
+                Some(checked),
+            )
+            .await?
+            .held;
+        }
+        settled.push(held.unwrap_or(target));
+    }
+    Ok(RelativePath::dedup_to_supersets(settled))
+}
+
+/// Whether the working tree holds `kept` and `other`, two spellings of one directory, as two
+/// entries: `false` where either names nothing, or both name one entry, as on a file system that
+/// folds case. Its caller fails the stage under `Error` where the resolution of each target does
+/// not: where the other spelling is a file, which is no spelling of a directory there.
+async fn held_apart(
+    operation: &InstanceOperationImpl,
+    kept: &RelativePath,
+    other: &RelativePath,
+) -> Result<bool, StageError> {
+    for (from, to) in [(other, kept), (kept, other)] {
+        if operation
+            .names_one_entry(from, to)
+            .await
+            .forward_any::<StageError>("Failed to compare two spellings of a directory")?
+            != Some(false)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The child each walk of a level of shared ancestors names below its start, from one listing of
@@ -1102,15 +1110,29 @@ pub async fn stage(
         // A root target covers the whole tree; otherwise collapse overlaps so a
         // parent target subsumes anything that would be staged beneath it.
         let stage_root = current_repository_paths.iter().any(|p| p.is_empty());
-        let mut respelled = RespelledDirectories::default();
+        let mut checked: Option<Box<crate::util::fs::ResolvedPrefixes>> = None;
         let antichain: Vec<RelativePath> = if stage_root {
             vec![RelativePath::new()]
-        } else if matches!(options.case_change, stage::StageCaseChange::Keep) {
-            RelativePath::dedup_to_supersets_noting(current_repository_paths, |kept, other| {
-                respelled.note(kept, other);
-            })
         } else {
-            RelativePath::dedup_to_supersets(current_repository_paths)
+            let mut noted = RespelledDirectories::default();
+            let antichain =
+                RelativePath::dedup_to_supersets_noting(current_repository_paths, |kept, other| {
+                    noted.note(kept, other);
+                });
+            if noted.0.is_empty() {
+                antichain
+            } else {
+                Box::pin(settle_targets_spelled_apart(
+                    &operation,
+                    &repository,
+                    &state,
+                    antichain,
+                    noted,
+                    options.case_change,
+                    checked.insert(Box::default()),
+                ))
+                .await?
+            }
         };
         let shared_ancestors = created_first(&antichain, &alone);
         let main_count = antichain.len() + shared_ancestors.len();
@@ -1122,8 +1144,14 @@ pub async fn stage(
 
         let walk = StageWalk {
             prefixes: Some(
-                resolve_shared_prefixes(&operation, &repository, &shared_ancestors, options)
-                    .await?,
+                resolve_shared_prefixes(
+                    &operation,
+                    &repository,
+                    &shared_ancestors,
+                    options,
+                    checked,
+                )
+                .await?,
             ),
             operation,
             repository: repository.clone(),
@@ -1131,15 +1159,10 @@ pub async fn stage(
             stats: stats.clone(),
             link_tracker: link_tracker.clone(),
             global_mask: global_mask.clone(),
-            respelled,
             options,
         };
 
         let ancestors = precreate_shared_ancestors(&walk, &shared_ancestors, &discards).await?;
-        let unify = walk.respelled.not_created(&ancestors);
-        if !unify.is_empty() {
-            Box::pin(unify_other_spellings(&walk.operation, unify)).await?;
-        }
 
         let mut tasks: JoinSet<Result<crate::node::NodeLink, StageError>> = JoinSet::new();
         let mut failure =
@@ -2396,7 +2419,6 @@ pub mod test_util {
             link_tracker,
             global_mask: None,
             prefixes: None,
-            respelled: super::RespelledDirectories::default(),
             options: StageOptions::default(),
         };
         let shared = super::created_first(&RelativePath::dedup_to_supersets(targets.to_vec()), &[]);

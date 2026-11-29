@@ -8,6 +8,7 @@ import pytest
 from error_types import CaseMismatch, NotSupportedError
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
+    DEFAULT_LINKED_CONTENT,
     DEFAULT_LINKED_FILE,
     DEFAULT_PARENT_FILE,
     assert_crr_clean,
@@ -1082,3 +1083,27 @@ def test_link_stage_of_files_below_another_spelling_above_the_mount(
         assert not any(
             entry.get("flagStaged") for entry in status_by_path(parent_repo).values()
         )
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Requires case-sensitive filesystem"
+)
+def test_link_stage_error_case_of_targets_spelling_a_link_two_ways_fails(new_lore_repo):
+    """Targets that spell a link's directory two ways, where the working tree holds another
+    spelling of it beside the link: `error` fails, forced or not, staging and moving nothing."""
+    parent_repo, _ = make_parent_with_link(new_lore_repo)
+    parent = parent_repo.path
+    other = os.path.join(parent, "vendor", "LIB")
+    os.makedirs(other)
+    with open(os.path.join(other, "new.txt"), "w") as new:
+        new.write("new\n")
+    targets = [DEFAULT_LINKED_FILE, "vendor/LIB/new.txt"]
+    for force in [False, True]:
+        with pytest.raises(CaseMismatch):
+            parent_repo.stage(targets, case="error", force=force)
+        assert not any(
+            entry.get("flagStaged") for entry in status_by_path(parent_repo).values()
+        )
+        assert read_text(parent_repo, "vendor/LIB/new.txt") == "new\n"
+        assert read_text(parent_repo, DEFAULT_LINKED_FILE) == DEFAULT_LINKED_CONTENT

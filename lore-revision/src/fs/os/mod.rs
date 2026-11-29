@@ -201,8 +201,9 @@ impl OsOperation {
     }
 
     /// The entries a listing of `path` adds for the children a dry run answered for moving there
-    /// without moving them, each measured where the file system holds it. One that holds
-    /// nothing a listing yields is left out, as a listing leaves it out.
+    /// without moving them, each measured where the file system holds it, a symbolic link not
+    /// followed. One that holds nothing a listing yields as tracked is left out, a symbolic link
+    /// and any other reparse point among them.
     ///
     /// A cold path, boxed by its caller: only a dry run that met a spelling the tree does not
     /// carry takes it.
@@ -210,9 +211,12 @@ impl OsOperation {
         let children = self.unmoved.children_of(path);
         let mut entries = Vec::with_capacity(children.len());
         for (name, held) in children {
-            let info = match lore_io::IoDriver::global().stat(self.placed(&held)?).await {
-                Ok(stat) => FileInfo::from_stat(&stat),
-                Err(_) => continue,
+            let info = match lore_io::IoDriver::global()
+                .symlink_stat(self.placed(&held)?)
+                .await
+            {
+                Ok(stat) if !may_be_symlink(&stat) => FileInfo::from_stat(&stat),
+                _ => continue,
             };
             if info.is_dir() || info.is_file() {
                 entries.push(DirectoryEntry::new(name, info));
@@ -229,9 +233,12 @@ impl OsOperation {
     /// A file the rename would drop for holding what `to` holds stays, `to` answering for it.
     ///
     /// Walks a directory held under both spellings child by child, as the rename does, a child
-    /// whose name is not text left out: no path of the tree reaches it. A cold path, boxed by its
-    /// caller: only a dry run meeting a spelling the tree does not carry takes it, and it allocates a
-    /// path per child of such a directory.
+    /// whose name is not text left out: no path of the tree reaches it. The children of `from`
+    /// include those an earlier answered move left there, each from the path that holds it, so a
+    /// path two answered moves reach in turn answers from where the file system holds it. Notes
+    /// cannot lead into one another: each names a path the file system holds, and a read follows a
+    /// single note. A cold path, boxed by its caller: only a dry run meeting a spelling the tree
+    /// does not carry takes it, and it allocates a path per child of such a directory.
     pub(crate) async fn respell_unmoved(
         &self,
         from: &RelativePath,
@@ -239,18 +246,21 @@ impl OsOperation {
     ) -> Result<(), FsError> {
         let driver = lore_io::IoDriver::global();
         let held = self.unmoved.held_at(from).unwrap_or_else(|| from.clone());
-        let mut pending = vec![(held, to.clone())];
-        while let Some((from, to)) = pending.pop() {
-            let from_path = self.placed(&from)?;
-            match held_duplicate(&from_path, &self.absolute(&to)?, HeldFiles::Kept).await? {
-                HeldDuplicate::Nothing => self.unmoved.note(to, from),
+        let mut pending = vec![(from.clone(), held, to.clone())];
+        while let Some((from, held, to)) = pending.pop() {
+            let held_path = self.placed(&held)?;
+            match held_duplicate(&held_path, &self.absolute(&to)?, HeldFiles::Kept).await? {
+                HeldDuplicate::Nothing => self.unmoved.note(to, held),
                 HeldDuplicate::Alike | HeldDuplicate::OneEntry | HeldDuplicate::Files => {}
                 HeldDuplicate::Directories => {
-                    let mut listing = driver.read_dir(&from_path).await?;
+                    let mut listing = driver.read_dir(&held_path).await?;
                     while let Some(entry) = listing.next().await {
                         if let Some(name) = entry?.file_name.to_str() {
-                            pending.push((from.join(name), to.join(name)));
+                            pending.push((from.join(name), held.join(name), to.join(name)));
                         }
+                    }
+                    for (name, noted) in self.unmoved.children_of(&from) {
+                        pending.push((from.join(&name), noted, to.join(&name)));
                     }
                 }
             }

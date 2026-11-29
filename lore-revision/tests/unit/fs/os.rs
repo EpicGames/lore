@@ -1108,6 +1108,110 @@ async fn rename_to_spelling_in_a_dry_run_moves_nothing_and_reads_as_moved() {
     }
 }
 
+/// A dry run of two renames to another spelling in a row, the second merging a directory the
+/// first answered for into another spelling, reads a file the first left below it where the
+/// file system holds it: `a` into `A`, which leaves `a/b/y` at `A/b/y`, then `A/b` into `A/B`,
+/// which reads it at `A/B/y` and lists it there, alongside the files `A/b` and `A/B` hold
+/// themselves. Nothing moves. Only a file system that tells case apart holds the spellings apart.
+#[tokio::test]
+async fn rename_to_spelling_in_a_dry_run_follows_a_move_it_answered_before() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let root = dir.path();
+    for (file, content) in [("A/B/x", "x"), ("a/b/y", "y"), ("A/b/z", "z")] {
+        std::fs::create_dir_all(root.join(file).parent().expect("a parent"))
+            .expect("create directory");
+        std::fs::write(root.join(file), content).expect("write file");
+    }
+    let dry_run = crate::fs::filesystem_provider::test_execution_with(
+        lore_revision::interface::LoreGlobalArgs {
+            dry_run: 1,
+            ..Default::default()
+        },
+    );
+    let operation = LORE_CONTEXT.scope(dry_run, os_operation(root)).await;
+
+    for (from, to) in [("a", "A"), ("A/b", "A/B")] {
+        operation
+            .rename_to_spelling(&relative(from), &relative(to))
+            .await
+            .expect("a dry run of a rename that replaces nothing");
+    }
+
+    for moved in ["A/B/x", "A/B/y", "A/B/z"] {
+        let info = operation.file_info(&relative(moved)).await.expect("stat");
+        assert!(info.is_file(), "{moved} reads as moved");
+    }
+    let mut listing = operation
+        .read_directory(&relative("A/B"))
+        .await
+        .expect("list the merged directory");
+    let mut listed = Vec::new();
+    while let Some(entry) = listing.next().await {
+        listed.push(entry.expect("entry").name);
+    }
+    listed.sort();
+    assert_eq!(listed, ["x", "y", "z"]);
+    for held in ["A/B/x", "a/b/y", "A/b/z"] {
+        assert!(root.join(held).exists(), "{held} stays where it was");
+    }
+    assert!(!root.join("A/B/y").exists(), "A/B/y was not created");
+}
+
+/// A dry run's rename of a directory into another spelling it answers for without moving it lists
+/// the directory with the files it would have moved there, and passes over each symbolic link it
+/// would have moved, as a listing passes over one on disk: a link to a directory, to a file, and
+/// one that names nothing. Only a file system that tells case apart holds the spellings apart.
+#[cfg(unix)]
+#[tokio::test]
+async fn rename_to_spelling_in_a_dry_run_lists_no_symbolic_link_it_answered_for() {
+    let dir = temp_dir();
+    if case_insensitive(dir.path()) {
+        return;
+    }
+    let root = dir.path();
+    let outside = temp_dir();
+    std::fs::create_dir(outside.path().join("dir")).expect("create the outside directory");
+    std::fs::write(outside.path().join("dir/inside"), b"inside").expect("write file");
+    std::fs::write(outside.path().join("file"), b"file").expect("write file");
+    std::fs::create_dir_all(root.join("A")).expect("create directory");
+    std::fs::create_dir_all(root.join("a")).expect("create directory");
+    std::fs::write(root.join("A/x"), b"x").expect("write file");
+    std::fs::write(root.join("a/y"), b"y").expect("write file");
+    for (link, target) in [
+        ("a/to_dir", outside.path().join("dir")),
+        ("a/to_file", outside.path().join("file")),
+        ("a/dangling", outside.path().join("nothing")),
+    ] {
+        std::os::unix::fs::symlink(target, root.join(link)).expect("create the link");
+    }
+    let dry_run = crate::fs::filesystem_provider::test_execution_with(
+        lore_revision::interface::LoreGlobalArgs {
+            dry_run: 1,
+            ..Default::default()
+        },
+    );
+    let operation = LORE_CONTEXT.scope(dry_run, os_operation(root)).await;
+
+    operation
+        .rename_to_spelling(&relative("a"), &relative("A"))
+        .await
+        .expect("a dry run of a rename that replaces nothing");
+
+    let mut listing = operation
+        .read_directory(&relative("A"))
+        .await
+        .expect("list the merged directory");
+    let mut listed = Vec::new();
+    while let Some(entry) = listing.next().await {
+        listed.push(entry.expect("entry").name);
+    }
+    listed.sort();
+    assert_eq!(listed, ["x", "y"]);
+}
+
 /// A rename into a directory the file system lacks is refused for a directory as for a file: the
 /// source keeps what it holds, and nothing is created at the destination.
 #[tokio::test]
