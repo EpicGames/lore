@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: MIT
 import os
 import re
+import sys
 
 import pytest
-from error_types import NotSupportedError
+from error_types import CaseMismatch, NotSupportedError
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
     DEFAULT_LINKED_FILE,
@@ -1038,3 +1039,46 @@ def test_link_unstage_below_a_staged_deletion_keeps_the_path(new_lore_repo):
     )
 
     commit_unstaged_below_a_staged_deletion(parent_repo, f"{DEFAULT_LINK_MOUNT}/r")
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Requires case-sensitive filesystem"
+)
+@pytest.mark.parametrize("case", ["keep", "rename", "error"])
+def test_link_stage_of_files_below_another_spelling_above_the_mount(
+    new_lore_repo, case
+):
+    """Two linked files given as targets, held only below another spelling of a directory of the
+    parent repository above the mount: `keep` merges the other spelling into the repository's,
+    which moves the files back below the mount, and stages their change there; `rename` cannot
+    rename a directory above the linked repository's root and fails, as `error` does, staging
+    nothing."""
+    linked = ["Dir/a.txt", "Dir/b.txt"]
+    parent_repo, _ = make_parent_with_link(
+        new_lore_repo, link_files={name: f"{name}\n" for name in linked}
+    )
+    parent = parent_repo.path
+    targets = [f"{DEFAULT_LINK_MOUNT}/{name}" for name in linked]
+    other = os.path.join(parent, "Vendor", "lib", "Dir")
+    os.makedirs(other)
+    for target in targets:
+        moved = os.path.join(other, os.path.basename(target))
+        os.rename(os.path.join(parent, target), moved)
+        with open(moved, "w") as changed:
+            changed.write("changed\n")
+
+    if case == "keep":
+        parent_repo.stage(targets, case=case)
+        entries = status_by_path(parent_repo)
+        for target in targets:
+            assert read_text(parent_repo, target) == "changed\n"
+            assert entries[target]["flagStaged"] is True
+            assert entries[target]["action"] != "delete"
+        assert not os.path.exists(os.path.join(parent, "Vendor"))
+    else:
+        with pytest.raises(CaseMismatch):
+            parent_repo.stage(targets, case=case)
+        assert not any(
+            entry.get("flagStaged") for entry in status_by_path(parent_repo).values()
+        )

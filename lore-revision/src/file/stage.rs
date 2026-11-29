@@ -67,8 +67,9 @@ struct TreeWalkPath {
     at: NodeMapping,
     /// What is left of the target below `at`, which the walk consumes.
     remainder: RelativePath,
-    /// Resolutions memoized for the shared ancestors, keyed from the repository root, so they
-    /// answer only for a walk that starts there.
+    /// The stage's record of resolutions: those memoized for the shared ancestors, keyed from the
+    /// repository root, answer only for a walk that starts there; the directories it records as
+    /// read for another spelling answer for every walk.
     prefixes: Option<Arc<crate::util::fs::ResolvedPrefixes>>,
 }
 
@@ -309,7 +310,7 @@ impl StageWalk {
                     None => self.at(path, node),
                 },
                 remainder,
-                prefixes: None,
+                prefixes: self.prefixes.clone(),
             },
             WalkStart::FromRoot(remainder) => TreeWalkPath {
                 at: self.at(RelativePath::new(), ROOT_NODE),
@@ -331,20 +332,21 @@ impl StageWalk {
     }
 }
 
-/// Resolve the case of every directory the targets share once, so no target under them
-/// resolves it again.
+/// The stage's record of resolutions ([`crate::util::fs::ResolvedPrefixes`]), with the case of
+/// every directory the targets share resolved once, so no target under them resolves it again.
 ///
 /// Nothing is resolved under `Keep`, which stages by renaming the file system to match the
 /// tree: the first such rename would leave the map naming a directory that is no longer
-/// there.
+/// there. The record is built all the same, for the directories it records as read for another
+/// spelling.
 async fn resolve_shared_prefixes(
     operation: &Arc<InstanceOperationImpl>,
     repository: &Arc<RepositoryContext>,
     shared_ancestors: &[DepthPath],
     options: StageOptions,
-) -> Result<Option<Arc<crate::util::fs::ResolvedPrefixes>>, StageError> {
+) -> Result<Arc<crate::util::fs::ResolvedPrefixes>, StageError> {
     if matches!(options.case_change, stage::StageCaseChange::Keep) {
-        return Ok(None);
+        return Ok(Arc::default());
     }
 
     let prefixes = Arc::new(
@@ -356,7 +358,7 @@ async fn resolve_shared_prefixes(
         prefixes.len(),
         shared_ancestors.len()
     );
-    Ok(Some(prefixes))
+    Ok(prefixes)
 }
 
 /// What the creation of a shared ancestor starts from.
@@ -1119,8 +1121,10 @@ pub async fn stage(
             .collect();
 
         let walk = StageWalk {
-            prefixes: resolve_shared_prefixes(&operation, &repository, &shared_ancestors, options)
-                .await?,
+            prefixes: Some(
+                resolve_shared_prefixes(&operation, &repository, &shared_ancestors, options)
+                    .await?,
+            ),
             operation,
             repository: repository.clone(),
             state: state.clone(),

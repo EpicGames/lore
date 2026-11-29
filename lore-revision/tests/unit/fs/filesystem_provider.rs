@@ -266,6 +266,8 @@ impl FilesystemProvider for TestFilesystemProvider {
         Ok(Arc::new(InstanceOperationImpl::new(
             StaticDispatchInstanceOperation::Test(TestOperation {
                 file_info_count: self.file_info_count.clone(),
+                path_hook: None,
+                reads_spellings: false,
                 holds_name_count: self.holds_name_count.clone(),
                 names_folding_count: self.names_folding_count.clone(),
                 finalize_events: self.finalize_events.clone(),

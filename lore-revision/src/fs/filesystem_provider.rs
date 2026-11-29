@@ -2389,6 +2389,25 @@ pub mod test_util {
     /// handed over before the call)`.
     pub type StoredCalls = Arc<Mutex<Vec<(String, Address, u64, u16, bool)>>>;
 
+    /// What a [`TestOperation`] call a [`PathHook`] runs at answers for a path.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PathCall {
+        /// The file information of the path.
+        FileInfo,
+        /// Where the content at the path is read from.
+        ContentSource,
+        /// The spellings of a name the directory at the path holds.
+        Spellings,
+        /// The entries of the directory at the path.
+        Listing,
+    }
+
+    /// What a [`TestOperation`] awaits once it has answered a call for a path and before it hands
+    /// the answer back, given the call and the path: the points a test holds a task at.
+    pub type PathHook = Arc<
+        dyn Fn(PathCall, &RelativePath) -> futures::future::BoxFuture<'static, ()> + Send + Sync,
+    >;
+
     /// Answers the reads and the directory create these tests make, refuses each rename unless
     /// `refuses_rename` says otherwise, and records each finalize, `stored` and `committed` call,
     /// hold, warm-up of the held ignore file and recursive removal, which removes nothing. Where it
@@ -2397,6 +2416,12 @@ pub mod test_util {
     #[derive(Default)]
     pub struct TestOperation {
         pub file_info_count: Arc<AtomicUsize>,
+        /// Awaited once each file information, content source, spellings of a name and listing of
+        /// a directory is answered, where given.
+        pub path_hook: Option<PathHook>,
+        /// Whether `holds_name_exactly` and `names_folding_to` read the directory the provider
+        /// reads from, where it reads from one, rather than answering as `holds_paths` says.
+        pub reads_spellings: bool,
         pub holds_name_count: Arc<AtomicUsize>,
         pub names_folding_count: Arc<AtomicUsize>,
         pub finalize_events: Arc<Mutex<Vec<bool>>>,
@@ -2548,10 +2573,14 @@ pub mod test_util {
             {
                 return Err(FsError::internal("File information failed"));
             }
-            match &self.reads {
+            let info = match &self.reads {
                 Some(reads) => reads.file_info(path).await,
                 None => Ok(self.held()),
+            };
+            if let Some(hook) = &self.path_hook {
+                hook(PathCall::FileInfo, path).await;
             }
+            info
         }
 
         /// Reports what the provider was told to hold, without counting: the lookup counts
@@ -2561,36 +2590,53 @@ pub mod test_util {
         }
 
         /// Counts the lookup and reports the spelling asked about as the one held, so a
-        /// resolver reading through this one settles a path without reading a directory.
-        async fn holds_name_exactly(&self, _path: &RelativePath) -> Option<bool> {
+        /// resolver reading through this one settles a path without reading a directory; where
+        /// `reads_spellings` says so, answers as the directory the provider reads from holds it.
+        async fn holds_name_exactly(&self, path: &RelativePath) -> Option<bool> {
             self.holds_name_count.fetch_add(1, Ordering::AcqRel);
+            if self.reads_spellings
+                && let Some(reads) = &self.reads
+            {
+                return reads.holds_name_exactly(path).await;
+            }
             Some(self.holds_paths)
         }
 
+        /// Counts the read, and answers the spellings the directory the provider reads from holds
+        /// where `reads_spellings` says so, and otherwise the name alone where it holds paths.
         async fn names_folding_to(
             &self,
-            _path: &RelativePath,
+            path: &RelativePath,
             name: &str,
         ) -> Result<Vec<String>, FsError> {
             self.names_folding_count.fetch_add(1, Ordering::AcqRel);
-            Ok(if self.holds_paths {
-                vec![name.to_string()]
-            } else {
-                vec![]
-            })
+            let spellings = match &self.reads {
+                Some(reads) if self.reads_spellings => reads.names_folding_to(path, name).await,
+                _ if self.holds_paths => Ok(vec![name.to_string()]),
+                _ => Ok(vec![]),
+            };
+            if let Some(hook) = &self.path_hook {
+                hook(PathCall::Spellings, path).await;
+            }
+            spellings
         }
 
         fn case_lookup(&self) -> CaseLookup {
             self.case_lookup
         }
 
-        /// Lists the directory the provider reads from, and panics where it reads from none.
+        /// Counts the read and lists the directory the provider reads from, and panics where it
+        /// reads from none.
         async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
             self.directory_reads.fetch_add(1, Ordering::AcqRel);
-            match &self.reads {
+            let listing = match &self.reads {
                 Some(reads) => reads.read_directory(path).await,
                 None => panic!("Test operation reads no directory"),
+            };
+            if let Some(hook) = &self.path_hook {
+                hook(PathCall::Listing, path).await;
             }
+            listing
         }
 
         /// The file under the directory the provider reads from. Reports no file where the
@@ -2609,10 +2655,14 @@ pub mod test_util {
             if self.content_source_fails {
                 return Err(FsError::internal("Content source failed"));
             }
-            match &self.reads {
+            let source = match &self.reads {
                 Some(reads) => reads.content_source(path).await,
                 None => panic!("Test operation unimplemented except finalize"),
+            };
+            if let Some(hook) = &self.path_hook {
+                hook(PathCall::ContentSource, path).await;
             }
+            source
         }
 
         /// Compares the file under the directory the provider reads from, and panics where it

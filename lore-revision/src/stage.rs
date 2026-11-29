@@ -87,6 +87,7 @@ use crate::state::file_modified_against_node;
 use crate::util;
 use crate::util::path::RelativePath;
 use crate::util::path::RelativePathBuf;
+use crate::util::path::path_depth;
 
 /// Data for the event emitted when a stage operation begins.
 #[repr(C)]
@@ -572,6 +573,16 @@ async fn is_uncommitted_child(
 ///
 /// Nothing at or below a link is staged where the provider holds its state: it serves a link from
 /// its node, so what the working tree shows there is no change.
+///
+/// A path the file system holds under two or more spellings, none of them the one given, resolves
+/// under the case option where one of them is the tree's, and fails as ambiguous otherwise
+/// (`resolve_ambiguous`). A path it does not hold, where the tree holds no node, is staged where
+/// another spelling of a directory above it holds it (`held_spelled_apart`); held nowhere, a forced
+/// stage stages the move of the directory on its way `Rename` took under another spelling. A path
+/// the tree holds is staged where another spelling of a directory on its way holds it
+/// (`held_below_respelled_directory`), where `prefixes`, the record of a stage of targets, is
+/// given; without it, an uncommitted node is looked for as a path the tree holds no node at, and a
+/// committed node's deletion is staged.
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_filesystem_path(
@@ -605,8 +616,10 @@ pub(crate) fn stage_filesystem_path(
 /// end of `remainder_path` in the linked State it reached across a link, at the path the tree spells
 /// it at once staged. It leaves `reached_link` as it is where that node is in `base`'s State, or
 /// where it stages no node there.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn stage_filesystem_path_reaching(
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+pub(crate) fn stage_filesystem_path_reaching<'a>(
     operation: Arc<InstanceOperationImpl>,
     base: NodeMapping,
     remainder_path: RelativePath,
@@ -617,349 +630,1254 @@ pub(crate) async fn stage_filesystem_path_reaching(
     layer_mask: Option<Arc<Vec<String>>>,
     prefixes: Option<Arc<util::fs::ResolvedPrefixes>>,
     discards: PendingDiscards,
-    reached_link: Option<&mut Option<NodeMapping>>,
-) -> Result<NodeLink, StageError> {
-    debug_assert!(
-        matches!(known, KnownChild::Unresolved) || !remainder_path.is_empty(),
-        "a known child for an empty path"
-    );
-    let repository = base.repository.clone();
-    let state = base.state.clone();
+    reached_link: Option<&'a mut Option<NodeMapping>>,
+) -> impl Future<Output = Result<NodeLink, StageError>> + Send + 'a {
+    async move {
+        debug_assert!(
+            matches!(known, KnownChild::Unresolved) || !remainder_path.is_empty(),
+            "a known child for an empty path"
+        );
+        let repository = base.repository.clone();
+        let state = base.state.clone();
 
-    lore_trace!(
-        "Staging path: {}/{}",
-        base.path.as_str(),
-        remainder_path.as_str(),
-    );
-
-    let (remainder_path, resolved_info) = if remainder_path.is_empty() {
-        (remainder_path, None)
-    } else {
-        let resolved = util::fs::filesystem_path_and_info(
-            &operation,
+        lore_trace!(
+            "Staging path: {}/{}",
             base.path.as_str(),
-            &remainder_path,
-            prefixes.as_deref(),
-        )
-        .await;
-        match resolved {
-            Ok((resolved, resolved_info)) => (resolved, resolved_info),
-            Err(_) => (remainder_path, None),
-        }
-    };
+            remainder_path.as_str(),
+        );
 
-    let full_relative_path = if base.path.is_empty() {
-        remainder_path.clone()
-    } else {
-        RelativePath::new_from_clean_parts(base.path.as_str(), remainder_path.as_str())
-    };
-
-    let staged_info = if let Some(info) = resolved_info {
-        Some(info)
-    } else {
-        // A path the operation cannot describe is an error and not a missing path: reading it as
-        // missing would stage the deletion of a file that is there.
-        let info = operation
-            .file_info(&full_relative_path)
-            .await
-            .forward_any::<StageError>("Failed to describe a path to stage")?;
-        info.exists().then_some(info)
-    };
-
-    let force = execution_context().globals().force();
-    if let Some(info) = staged_info {
-        // The tree is searched only for a path the filter would drop, since a path the tree tracks
-        // as the kind the working tree holds is past the ignore slot.
-        let excluded = !force
-            && repository.filter.excludes_tree(
-                &full_relative_path,
-                info.is_dir(),
-                FilterMode::Full,
-            )
-            && {
-                let tracked = state
-                    .relative_path_tracked_as(
-                        repository.clone(),
-                        base.node,
-                        remainder_path.as_str(),
-                    )
-                    .await
-                    .forward::<StageError>("Failed to read the revision the tree was built on")?
-                    == Some(info.is_dir());
-                repository.filter.emit_excludes(
-                    &full_relative_path,
-                    info.is_dir(),
-                    FilterMode::TRACKED.at(tracked),
-                )
-            };
-        if excluded {
-            lore_trace!("Path excluded by filter: {}", full_relative_path.as_str());
-            let (replaced_states, replaced_excluded) = repository.filter.child_excludes_tree(
-                repository
-                    .filter
-                    .parent_exclusion_states(&full_relative_path),
-                &full_relative_path,
-                !info.is_dir(),
-                FilterMode::TRACKED,
-            );
-            if !replaced_excluded {
-                Box::pin(async {
-                    let Some(node) = state
-                        .locate_node_below(repository.clone(), base.node, remainder_path.as_str())
-                        .await
-                        .ok()
-                        .and_then(|found| found.own_node())
-                    else {
-                        return Ok(());
-                    };
-                    stage_replaced_node(
-                        repository.clone(),
-                        state.clone(),
-                        full_relative_path.clone(),
-                        KnownChild::Resolved(Some(node)),
-                        base.node,
-                        !info.is_dir(),
-                        replaced_states,
-                        options.node_flags,
-                        stats.clone(),
-                        link_tracker.clone(),
-                    )
-                    .await
-                })
-                .await?;
-            }
-            return Ok(NodeLink::invalid());
-        }
-
-        if info.is_dir() {
-            lore_trace!("Stage directory: {}", full_relative_path.as_str());
-        } else if info.is_file() {
-            lore_trace!("Stage file: {}", full_relative_path.as_str());
+        let (remainder_path, resolved_info) = if remainder_path.is_empty() {
+            (remainder_path, None)
         } else {
-            return Err(StageError::internal(format!(
-                "Failed to stage path {full_relative_path}, unsupported type"
-            )));
-        }
-
-        let mut descent = StageDescent::at(&base)?;
-        if let Some(node_link) = descent
-            .descend(
+            let resolved = util::fs::filesystem_path_and_info(
                 &operation,
-                remainder_path,
-                known,
-                info,
-                options,
-                &stats,
-                link_tracker.as_ref(),
-            )
-            .await?
-        {
-            return Ok(node_link);
-        }
-        if let Some(reached) = reached_link
-            && !Arc::ptr_eq(&descent.state, &state)
-        {
-            *reached = Some(descent.mapping());
-        }
-
-        // Finally, if the given path is a directory we should recurse and stage everything below it
-        if !options.no_children && (descent.node == ROOT_NODE || info.is_dir()) {
-            stats.task_count.fetch_add(1, Ordering::Release);
-
-            let result = stage_directory(
-                operation.clone(),
-                descent.repository.clone(),
-                descent.state.clone(),
-                descent.absolute_path.as_path(),
-                descent.relative_path,
-                descent.node,
-                1,
-                options,
-                stats.clone(),
-                link_tracker.clone(),
-                layer_mask.clone(),
-                discards
-                    .clone()
-                    .filter(|_| descent.repository.id == repository.id),
-                descent.states,
+                base.path.as_str(),
+                &remainder_path,
+                prefixes.as_deref().filter(|_| base.path.is_empty()),
             )
             .await;
-            stats.task_count.fetch_sub(1, Ordering::Release);
-            if !result?
-                && descent.unkept != INVALID_NODE
-                && descent.repository.id == repository.id
-                && let Some(queue) = discards.as_deref()
+            if resolved
+                .as_ref()
+                .is_err_and(util::fs::is_ambiguous_spelling)
             {
-                discard_unkept(
-                    &descent.repository,
-                    &descent.state,
-                    descent.node,
-                    descent.unkept,
-                    queue,
-                    &stats,
+                (
+                    Box::pin(resolve_ambiguous(
+                        &operation,
+                        &base,
+                        &remainder_path,
+                        options.case_change,
+                        prefixes.as_deref(),
+                    ))
+                    .await?,
+                    None,
                 )
-                .await?;
-                return Ok(NodeLink::default());
+            } else {
+                resolved.unwrap_or((remainder_path, None))
             }
-        }
-
-        return Ok(NodeLink {
-            node: descent.node,
-            repository: descent.repository.id,
-            revision: descent.state.revision(),
-        });
-    }
-
-    // Treat all errors as a non-existing file/directory. Otherwise if a subpath of the queried path
-    // is a file we will get platform specific not-a-directory error that cannot be platform independently
-    // matched along with not-found errors.
-    lore_debug!(
-        "Path not found, staging delete: {}/{}",
-        repository.path_for_display(),
-        full_relative_path.as_str(),
-    );
-    // The tree is searched before the filter is asked, since a path the tree tracks is past the
-    // ignore slot.
-    let filter = &repository.filter;
-    let mode = FilterMode::Full.absence(force);
-    let parent_states = filter.parent_exclusion_states(&full_relative_path);
-
-    let Ok(found) = find_known_relative(
-        &repository,
-        &state,
-        base.node,
-        remainder_path.as_str(),
-        known,
-        operation.holds_state(),
-    )
-    .await
-    else {
-        if filter
-            .child_emit_excludes(parent_states, &full_relative_path, true, mode)
-            .1
-        {
-            lore_trace!("Path excluded by filter: {}", full_relative_path.as_str());
-            return Ok(NodeLink::invalid());
-        }
-        lore_debug!("Path {} does not exist in repository", full_relative_path);
-        if operation
-            .unversioned_symlink_at(&full_relative_path)
-            .await
-            .forward::<StageError>("Failed to read the path")?
-        {
-            lore_trace!("Path is a symbolic link, which is not versioned: {full_relative_path}");
-            crate::path::emit_path_ignore(full_relative_path.as_str()).await;
-            return Ok(NodeLink::default());
-        }
-        if let Some(queue) = discards.as_deref()
-            && Box::pin(moved_away_from(
-                &repository,
-                &queue.committed,
-                &state,
-                &full_relative_path,
-            ))
-            .await?
-            .is_some()
-        {
-            lore_debug!(
-                "Path {full_relative_path} is the source of a move, staged at its destination"
-            );
-            return Ok(NodeLink::default());
-        }
-        if !force {
-            return Err(StageError::internal(format!(
-                "Invalid path {full_relative_path}"
-            )));
-        }
-        lore_debug!("Non-existing path ignored by force flag");
-        return Ok(NodeLink::default());
-    };
-    let node_link = found.identity();
-    if node_link.node == INVALID_NODE {
-        return Ok(NodeLink::invalid());
-    }
-    let own = !found.crossed_link();
-    let (node_id, numbering) = found.held((repository.clone(), state.clone())).into_parts();
-    let (current_repository, node_state) = match (link_tracker.as_ref(), numbering) {
-        // Every link crossed is tracked, so a delete nested two or more levels deep folds its pin
-        // up through all of them.
-        (Some(tracker), _) if !own => {
-            let chain = crate::link::resolve_tracked_link_chain(
-                base.clone(),
-                state.clone(),
-                remainder_path.clone(),
-                tracker,
-            )
-            .await
-            .forward::<StageError>("Failed to resolve link chain")?;
-            (chain.innermost.repository, chain.innermost.state)
-        }
-        (_, numbering) => numbering,
-    };
-    // A block of its own, so the future holds the node only until the discard check.
-    let (held, states) = {
-        let Some((node, states)) = absent_named_node(
-            filter,
-            &current_repository,
-            &node_state,
-            node_id,
-            &full_relative_path,
-            parent_states,
-            force,
-        )
-        .await?
-        else {
-            lore_trace!("Path excluded by filter: {}", full_relative_path.as_str());
-            return Ok(NodeLink::invalid());
         };
 
-        if own
-            && let Some(queue) = discards.as_deref()
-            && let Some(root) = uncommitted_absent_root(
+        let full_relative_path = if base.path.is_empty() {
+            remainder_path.clone()
+        } else {
+            RelativePath::new_from_clean_parts(base.path.as_str(), remainder_path.as_str())
+        };
+
+        let staged_info = if let Some(info) = resolved_info {
+            Some(info)
+        } else {
+            // A path the operation cannot describe is an error and not a missing path: reading it
+            // as missing would stage the deletion of a file that is there.
+            let info = operation
+                .file_info(&full_relative_path)
+                .await
+                .forward_any::<StageError>("Failed to describe a path to stage")?;
+            info.exists().then_some(info)
+        };
+
+        let force = execution_context().globals().force();
+        if let Some(info) = staged_info {
+            // The tree is searched only for a path the filter would drop, since a path the tree
+            // tracks as the kind the working tree holds is past the ignore slot.
+            let excluded = !force
+                && repository.filter.excludes_tree(
+                    &full_relative_path,
+                    info.is_dir(),
+                    FilterMode::Full,
+                )
+                && {
+                    let tracked = state
+                        .relative_path_tracked_as(
+                            repository.clone(),
+                            base.node,
+                            remainder_path.as_str(),
+                        )
+                        .await
+                        .forward::<StageError>(
+                            "Failed to read the revision the tree was built on",
+                        )?
+                        == Some(info.is_dir());
+                    repository.filter.emit_excludes(
+                        &full_relative_path,
+                        info.is_dir(),
+                        FilterMode::TRACKED.at(tracked),
+                    )
+                };
+            if excluded {
+                lore_trace!("Path excluded by filter: {}", full_relative_path.as_str());
+                let (replaced_states, replaced_excluded) = repository.filter.child_excludes_tree(
+                    repository
+                        .filter
+                        .parent_exclusion_states(&full_relative_path),
+                    &full_relative_path,
+                    !info.is_dir(),
+                    FilterMode::TRACKED,
+                );
+                if !replaced_excluded {
+                    Box::pin(async {
+                        let Some(node) = state
+                            .locate_node_below(
+                                repository.clone(),
+                                base.node,
+                                remainder_path.as_str(),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|found| found.own_node())
+                        else {
+                            return Ok(());
+                        };
+                        stage_replaced_node(
+                            repository.clone(),
+                            state.clone(),
+                            full_relative_path.clone(),
+                            KnownChild::Resolved(Some(node)),
+                            base.node,
+                            !info.is_dir(),
+                            replaced_states,
+                            options.node_flags,
+                            stats.clone(),
+                            link_tracker.clone(),
+                        )
+                        .await
+                    })
+                    .await?;
+                }
+                return Ok(NodeLink::invalid());
+            }
+
+            if info.is_dir() {
+                lore_trace!("Stage directory: {}", full_relative_path.as_str());
+            } else if info.is_file() {
+                lore_trace!("Stage file: {}", full_relative_path.as_str());
+            } else {
+                return Err(StageError::internal(format!(
+                    "Failed to stage path {full_relative_path}, unsupported type"
+                )));
+            }
+
+            let mut descent = StageDescent::at(&base)?;
+            if let Some(node_link) = descent
+                .descend(
+                    &operation,
+                    remainder_path,
+                    known,
+                    info,
+                    options,
+                    &stats,
+                    link_tracker.as_ref(),
+                )
+                .await?
+            {
+                return Ok(node_link);
+            }
+            if let Some(reached) = reached_link
+                && !Arc::ptr_eq(&descent.state, &state)
+            {
+                *reached = Some(descent.mapping());
+            }
+
+            // Finally, if the given path is a directory we should recurse and stage everything
+            // below it
+            if !options.no_children && (descent.node == ROOT_NODE || info.is_dir()) {
+                stats.task_count.fetch_add(1, Ordering::Release);
+
+                let result = stage_directory(
+                    operation.clone(),
+                    descent.repository.clone(),
+                    descent.state.clone(),
+                    descent.absolute_path.as_path(),
+                    descent.relative_path,
+                    descent.node,
+                    1,
+                    options,
+                    stats.clone(),
+                    link_tracker.clone(),
+                    layer_mask.clone(),
+                    discards
+                        .clone()
+                        .filter(|_| descent.repository.id == repository.id),
+                    descent.states,
+                )
+                .await;
+                stats.task_count.fetch_sub(1, Ordering::Release);
+                if !result?
+                    && descent.unkept != INVALID_NODE
+                    && descent.repository.id == repository.id
+                    && let Some(queue) = discards.as_deref()
+                {
+                    discard_unkept(
+                        &descent.repository,
+                        &descent.state,
+                        descent.node,
+                        descent.unkept,
+                        queue,
+                        &stats,
+                    )
+                    .await?;
+                    return Ok(NodeLink::default());
+                }
+            }
+
+            return Ok(NodeLink {
+                node: descent.node,
+                repository: descent.repository.id,
+                revision: descent.state.revision(),
+            });
+        }
+
+        // Treat all errors as a non-existing file/directory. Otherwise if a subpath of the queried
+        // path is a file we will get platform specific not-a-directory error that cannot be
+        // platform independently matched along with not-found errors.
+        lore_debug!(
+            "Path not found, staging delete: {}/{}",
+            repository.path_for_display(),
+            full_relative_path.as_str(),
+        );
+        // The tree is searched before the filter is asked, since a path the tree tracks is past the
+        // ignore slot.
+        let filter = &repository.filter;
+        let mode = FilterMode::Full.absence(force);
+        let parent_states = filter.parent_exclusion_states(&full_relative_path);
+
+        let Ok(found) = find_known_relative(
+            &repository,
+            &state,
+            base.node,
+            remainder_path.as_str(),
+            known,
+            operation.holds_state(),
+        )
+        .await
+        else {
+            if filter
+                .child_emit_excludes(parent_states, &full_relative_path, true, mode)
+                .1
+            {
+                lore_trace!("Path excluded by filter: {}", full_relative_path.as_str());
+                return Ok(NodeLink::invalid());
+            }
+            lore_debug!("Path {} does not exist in repository", full_relative_path);
+            if operation
+                .unversioned_symlink_at(&full_relative_path)
+                .await
+                .forward::<StageError>("Failed to read the path")?
+            {
+                lore_trace!(
+                    "Path is a symbolic link, which is not versioned: {full_relative_path}"
+                );
+                crate::path::emit_path_ignore(full_relative_path.as_str()).await;
+                return Ok(NodeLink::default());
+            }
+            if let Some(queue) = discards.as_deref()
+                && Box::pin(moved_away_from(
+                    &repository,
+                    &queue.committed,
+                    &state,
+                    &full_relative_path,
+                ))
+                .await?
+                .is_some()
+            {
+                lore_debug!(
+                    "Path {full_relative_path} is the source of a move, staged at its destination"
+                );
+                return Ok(NodeLink::default());
+            }
+            let found = match Box::pin(held_spelled_apart(
                 &operation,
-                &repository,
-                &state,
-                &queue.committed,
+                &base,
+                &remainder_path,
+                options.case_change,
+                prefixes.as_deref(),
+            ))
+            .await?
+            {
+                Some(Respelling::Held(at, held)) => Some((at, held, true)),
+                Some(Respelling::Directory(at, directory)) if force => Some((at, directory, false)),
+                _ => None,
+            };
+            if let Some((at, path, held)) = found {
+                let staged = restage(
+                    operation,
+                    at,
+                    path,
+                    stats,
+                    StageOptions {
+                        no_children: options.no_children || !held,
+                        ..options
+                    },
+                    link_tracker,
+                    layer_mask,
+                    prefixes,
+                    discards,
+                    reached_link.filter(|_| held),
+                )
+                .await?;
+                return Ok(if held { staged } else { NodeLink::default() });
+            }
+            if !force {
+                return Err(StageError::internal(format!(
+                    "Invalid path {full_relative_path}"
+                )));
+            }
+            lore_debug!("Non-existing path ignored by force flag");
+            return Ok(NodeLink::default());
+        };
+        let node_link = found.identity();
+        if node_link.node == INVALID_NODE {
+            return Ok(NodeLink::invalid());
+        }
+        let own = !found.crossed_link();
+        let (node_id, numbering) = found.held((repository.clone(), state.clone())).into_parts();
+        let (current_repository, node_state) = match (link_tracker.as_ref(), numbering) {
+            // Every link crossed is tracked, so a delete nested two or more levels deep folds its
+            // pin up through all of them.
+            (Some(tracker), _) if !own => {
+                let chain = crate::link::resolve_tracked_link_chain(
+                    base.clone(),
+                    state.clone(),
+                    remainder_path.clone(),
+                    tracker,
+                )
+                .await
+                .forward::<StageError>("Failed to resolve link chain")?;
+                (chain.innermost.repository, chain.innermost.state)
+            }
+            (_, numbering) => numbering,
+        };
+        // A block of its own, so the future holds the node only until the discard check.
+        let (held, states) = {
+            let Some((node, states)) = absent_named_node(
+                filter,
+                &current_repository,
+                &node_state,
                 node_id,
-                node,
                 &full_relative_path,
+                parent_states,
+                force,
             )
             .await?
-        {
-            lore_debug!("Path {full_relative_path} was never committed, dropping it");
-            queue.push(root);
-            return Ok(NodeLink::default());
+            else {
+                lore_trace!("Path excluded by filter: {}", full_relative_path.as_str());
+                return Ok(NodeLink::invalid());
+            };
+
+            if own {
+                let committed = discards.as_deref().map(|queue| &*queue.committed);
+                let absent = AbsentPath {
+                    path: &full_relative_path,
+                    base: &base,
+                    remainder: &remainder_path,
+                    node_id,
+                    node,
+                };
+                match absent_disposition(
+                    &operation,
+                    &repository,
+                    &state,
+                    committed,
+                    absent,
+                    options,
+                    prefixes.as_deref(),
+                )
+                .await?
+                {
+                    AbsentDisposition::Delete => {}
+                    AbsentDisposition::Drop(root) => {
+                        lore_debug!("Path {full_relative_path} was never committed, dropping it");
+                        if let Some(queue) = discards.as_deref() {
+                            queue.push(root);
+                        }
+                        return Ok(NodeLink::default());
+                    }
+                    AbsentDisposition::Respelled(at, held) => {
+                        return restage(
+                            operation,
+                            at,
+                            held,
+                            stats,
+                            options,
+                            link_tracker,
+                            layer_mask,
+                            prefixes,
+                            discards,
+                            reached_link,
+                        )
+                        .await;
+                    }
+                    AbsentDisposition::RespelledDirectory(at, directory, dropped) => {
+                        restage(
+                            operation.clone(),
+                            at,
+                            directory,
+                            stats.clone(),
+                            StageOptions {
+                                no_children: true,
+                                ..options
+                            },
+                            link_tracker.clone(),
+                            layer_mask.clone(),
+                            prefixes.clone(),
+                            discards.clone(),
+                            None,
+                        )
+                        .await?;
+                        if let Some(root) = dropped {
+                            lore_debug!(
+                                "Path {full_relative_path} was never committed, dropping it"
+                            );
+                            if let Some(queue) = discards.as_deref() {
+                                queue.push(root);
+                            }
+                            return Ok(NodeLink::default());
+                        }
+                    }
+                }
+            }
+            (NodeFlags::from_bits_retain(node.flags), states)
+        };
+
+        // Without its children a missing directory is only located: deleting it would delete
+        // everything below it, where the caller stages only some of that.
+        if options.no_children {
+            return Ok(if own { node_link } else { NodeLink::default() });
         }
-        (NodeFlags::from_bits_retain(node.flags), states)
-    };
 
-    // Without its children a missing directory is only located: deleting it would delete
-    // everything below it, where the caller stages only some of that.
-    if options.no_children {
-        return Ok(if own { node_link } else { NodeLink::default() });
+        lore_debug!(
+            "Path {} exist in repository, stage deletion",
+            full_relative_path
+        );
+        let links_registered = node_state.registers_link();
+        stage_absent_delete(
+            current_repository,
+            node_state,
+            full_relative_path,
+            node_id,
+            held,
+            options.node_flags,
+            stats,
+            link_tracker,
+            states,
+            force,
+            links_registered,
+        )
+        .await?;
+
+        Ok(NodeLink::default())
     }
+}
 
-    lore_debug!(
-        "Path {} exist in repository, stage deletion",
-        full_relative_path
-    );
-    let links_registered = node_state.registers_link();
-    stage_absent_delete(
-        current_repository,
-        node_state,
-        full_relative_path,
-        node_id,
-        held,
-        options.node_flags,
+/// [`stage_filesystem_path_reaching`] of a path a stage resolved again, boxed: the stage of a path
+/// held below another spelling of its directory takes it, a cold path.
+#[allow(clippy::too_many_arguments)]
+fn restage<'a>(
+    operation: Arc<InstanceOperationImpl>,
+    base: NodeMapping,
+    remainder_path: RelativePath,
+    stats: Arc<StageStats>,
+    options: StageOptions,
+    link_tracker: Option<Arc<crate::link::LinkTracker>>,
+    layer_mask: Option<Arc<Vec<String>>>,
+    prefixes: Option<Arc<util::fs::ResolvedPrefixes>>,
+    discards: PendingDiscards,
+    reached_link: Option<&'a mut Option<NodeMapping>>,
+) -> crate::BoxFuture<'a, Result<NodeLink, StageError>> {
+    Box::pin(stage_filesystem_path_reaching(
+        operation,
+        base,
+        remainder_path,
+        KnownChild::Unresolved,
         stats,
+        options,
         link_tracker,
-        states,
-        force,
-        links_registered,
-    )
-    .await?;
+        layer_mask,
+        prefixes,
+        discards,
+        reached_link,
+    ))
+}
 
-    Ok(NodeLink::default())
+/// Where the working tree holds `remainder` below `base`, whose directory stands at `from` on disk,
+/// where the file system holds a component of it under two or more spellings and one of them is
+/// the tree's: under `Keep` the tree's, the others merged into it ([`unify_case`]); under `Rename`
+/// the last of the others in byte order, every other spelling, the tree's among them, merged into
+/// it, which the stage then takes as the file system's spelling; under `Error` a case difference,
+/// which fails. No path where a component is held under no spelling, or under two or more and
+/// none of them the tree's ([`SpelledApart`]). Paths are answered from the instance root.
+///
+/// Each component is read off its directory ([`spellings_in`]), a component above the last among
+/// the directories alone, so the rest of the path is found below whichever spelling of a directory
+/// holds it; a directory that cannot be read fails the resolution, naming it. A tracked directory
+/// is resolved through `checked`, the stage's record, where given ([`recorded_directory_spelling`]),
+/// so that the walks of a stage settle it once, under its merge lock; it is then settled under the
+/// case option also where it is held under one other spelling than the tree's. A link the tree
+/// holds is settled outside the record and its merge lock. Otherwise a directory held under one
+/// spelling is taken as it is held. The case option applies to a
+/// directory as it is reached, before it is known whether the rest of the path is held below it,
+/// as a walk of the directory applies it: a path held nowhere, as a mistyped target or a file
+/// marked added and deleted since, still merges the directory into the tree's spelling under
+/// `Keep`, into the other under `Rename`, and fails under `Error`. Under `Rename` the deepest
+/// directory on the way taken under another spelling than the tree's is answered as well, for the
+/// stage to stage its move. A cold path, reached only through boxed callers: only a path the file
+/// system holds ambiguously, or a path it does not hold where the tree holds nothing committed,
+/// reaches it.
+async fn resolve_spelled_apart(
+    operation: &InstanceOperationImpl,
+    base: &NodeMapping,
+    from: &RelativePath,
+    remainder: &RelativePath,
+    case_change: StageCaseChange,
+    checked: Option<&util::fs::ResolvedPrefixes>,
+) -> Result<SpelledApart, StageError> {
+    let mut held = from.clone();
+    let mut tree_path = base.path.clone();
+    let mut respelled = None;
+    let mut parent = Some(base.node);
+    let mut names = remainder.as_str().split('/').peekable();
+    while let Some(name) = names.next() {
+        let directories = names.peek().is_some();
+        let tracked = match parent {
+            Some(node) => tree_child(base, node, name).await?,
+            None => None,
+        };
+        let spelled = match (checked, &tracked) {
+            (Some(checked), Some((Some(_), tracked_name))) if directories => {
+                tree_path = tree_path.join(tracked_name);
+                match recorded_directory_spelling(
+                    operation,
+                    checked,
+                    tree_path.as_str(),
+                    &held,
+                    tracked_name,
+                    case_change,
+                )
+                .await?
+                {
+                    util::fs::DirectorySpelling::Tree => tracked_name.clone(),
+                    util::fs::DirectorySpelling::Missing => {
+                        return Ok(SpelledApart {
+                            held: None,
+                            respelled,
+                        });
+                    }
+                    util::fs::DirectorySpelling::Settled(path) => {
+                        RelativePath::new_from_clean_parts(&path, "")
+                            .name()
+                            .to_owned()
+                    }
+                }
+            }
+            _ => {
+                let mut spellings = spellings_in(operation, &held, name, directories).await?;
+                let tracked_name = tracked.as_ref().map(|(_, name)| name.as_str());
+                match spellings.len() {
+                    0 => {
+                        return Ok(SpelledApart {
+                            held: None,
+                            respelled,
+                        });
+                    }
+                    1 => spellings.swap_remove(0),
+                    _ => {
+                        match tracked_name.filter(|tracked| spellings.iter().any(|s| s == tracked))
+                        {
+                            None => {
+                                return Ok(SpelledApart {
+                                    held: None,
+                                    respelled,
+                                });
+                            }
+                            Some(tracked) => {
+                                Box::pin(settle_spellings(
+                                    operation,
+                                    &held,
+                                    &spellings,
+                                    tracked,
+                                    case_change,
+                                ))
+                                .await?
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let moved = matches!(case_change, StageCaseChange::Rename)
+            && tracked
+                .as_ref()
+                .is_some_and(|(_, tracked)| *tracked != spelled);
+        parent = tracked.and_then(|(node, _)| node);
+        held = held.join(&spelled);
+        if moved {
+            respelled = Some(held.clone());
+        }
+    }
+    Ok(SpelledApart {
+        held: Some(held),
+        respelled,
+    })
+}
+
+/// What [`resolve_spelled_apart`] found of a path, each path from the instance root.
+struct SpelledApart {
+    /// The path the working tree holds the path at, none where it holds it nowhere.
+    held: Option<RelativePath>,
+    /// The deepest directory on the way, as it stands on disk, that `Rename` took under another
+    /// spelling than the tree's.
+    respelled: Option<RelativePath>,
+}
+
+/// Every spelling of `name` the directory at `directory` holds
+/// ([`InstanceOperation::names_folding_to`]), or, where `directories` says so, every one that is a
+/// directory ([`listing_of`]), a file being no spelling of a directory; none where the file system
+/// holds no directory there, so that nothing below it is held under any spelling. A directory that
+/// cannot be read otherwise fails, naming it.
+async fn spellings_in(
+    operation: &InstanceOperationImpl,
+    directory: &RelativePath,
+    name: &str,
+    directories: bool,
+) -> Result<Vec<String>, StageError> {
+    if directories {
+        let listed = listing_of(operation, directory, Some(hash::hash_string(name))).await?;
+        return Ok(listed.into_iter().map(|(_, spelled)| spelled).collect());
+    }
+    match operation.names_folding_to(directory, name).await {
+        Err(err) if err.is_file_not_found() => Ok(Vec::new()),
+        read => read.forward_any_with::<StageError, _>(|| {
+            if directory.is_empty() {
+                format!("listing the instance root for another spelling of {name}")
+            } else {
+                format!("listing {directory} for another spelling of {name}")
+            }
+        }),
+    }
+}
+
+/// [`resolve_spelled_apart`] where the file system holds the tree's spelling of `tracked` beside
+/// the other `spellings` of its name in `directory`: answers the spelling the stage takes, as that
+/// function describes, merging every other spelling into it under `Keep` and `Rename`, so that the
+/// rest of the path is found below it. A merge replaces no file unless the two hold the same
+/// content.
+async fn settle_spellings(
+    operation: &InstanceOperationImpl,
+    directory: &RelativePath,
+    spellings: &[String],
+    tracked: &str,
+    case_change: StageCaseChange,
+) -> Result<String, StageError> {
+    let others = spellings.iter().filter(|spelled| *spelled != tracked);
+    match case_change {
+        StageCaseChange::Error => {
+            lore_error!(
+                "The working tree holds {} under the spellings {}, which differ only in case - use case keep to merge them into the repository's spelling, or case rename to take the other",
+                directory.join(tracked),
+                spellings.join(", ")
+            );
+            Err(StageError::internal("A name case mismatch was detected"))
+        }
+        StageCaseChange::Keep | StageCaseChange::Rename => {
+            let winner = match case_change {
+                StageCaseChange::Rename => others.max().map_or(tracked, String::as_str),
+                _ => tracked,
+            };
+            let to = directory.join(winner);
+            for other in spellings.iter().filter(|spelled| *spelled != winner) {
+                unify_case(operation, &directory.join(other), &to).await?;
+            }
+            Ok(winner.to_owned())
+        }
+    }
+}
+
+/// The child of `node` in `base`'s state named as `name` folds, with the name the tree spells it
+/// in, where it holds one: the child itself, `None` for a link, below which `base`'s state holds
+/// nothing of the path.
+async fn tree_child(
+    base: &NodeMapping,
+    node: NodeID,
+    name: &str,
+) -> Result<Option<(Option<NodeID>, String)>, StageError> {
+    let Some((child, _)) = base
+        .state
+        .find_live_subnode_if_present(base.repository.clone(), node, hash::hash_string(name))
+        .await
+        .forward::<StageError>("finding the child a path names")?
+    else {
+        return Ok(None);
+    };
+    let link = base
+        .state
+        .node(base.repository.clone(), child)
+        .await
+        .forward::<StageError>("reading the child a path names")?
+        .is_link();
+    let spelled = base
+        .state
+        .node_name_clone(base.repository.clone(), child)
+        .await
+        .forward::<StageError>("reading the name of the child a path names")?;
+    Ok(Some(((!link).then_some(child), spelled)))
+}
+
+/// [`resolve_spelled_apart`] of a path [`util::fs::filesystem_path`] found ambiguous below `base`,
+/// answering the path below `base` it resolves to, and failing with the ambiguity where it
+/// resolves to nothing. The stage then fails and stages nothing, though the case option may
+/// already have merged spellings of a directory on its way on disk. A cold path, boxed by its
+/// caller.
+async fn resolve_ambiguous(
+    operation: &InstanceOperationImpl,
+    base: &NodeMapping,
+    remainder: &RelativePath,
+    case_change: StageCaseChange,
+    checked: Option<&util::fs::ResolvedPrefixes>,
+) -> Result<RelativePath, StageError> {
+    let found =
+        resolve_spelled_apart(operation, base, &base.path, remainder, case_change, checked).await?;
+    if let Some(below) = found.held.as_ref().and_then(|held| held.below(&base.path)) {
+        return Ok(RelativePath::new_from_clean_parts(below, ""));
+    }
+    let ambiguous = util::fs::AmbiguousSpelling(base.path.join(remainder.as_str()));
+    lore_error!("{ambiguous}");
+    Err(StageError::internal(ambiguous.to_string()))
+}
+
+/// Where a stage takes a path the file system does not hold as given, `remainder` below `base`,
+/// where the tree holds no node at it ([`resolve_spelled_apart`]): the path, where the working tree
+/// holds it below another spelling of a directory on its way, or else the directory on its way
+/// `Rename` took under another spelling, where a directory is on disk there, each below the
+/// mapping it is staged from. Given `checked`, the stage's record, the directories of `base` are
+/// resolved from the instance root first ([`directories_on_disk`]), so a walk starting below the
+/// instance root finds the path below another spelling of `base` itself; the path is then staged
+/// from `base` where it lies below it on disk, and otherwise from the parent of the first
+/// directory settled under another spelling ([`staged_from`]). Without the record only the
+/// directories below `base` are looked at. A cold path, boxed by its callers.
+///
+/// For each path it reads the last name, and each directory on the way the tree holds no directory
+/// at, outside the record: a stage of many paths held nowhere, as forced mistyped targets, lists
+/// such a directory once per path below it.
+async fn held_spelled_apart(
+    operation: &InstanceOperationImpl,
+    base: &NodeMapping,
+    remainder: &RelativePath,
+    case_change: StageCaseChange,
+    checked: Option<&util::fs::ResolvedPrefixes>,
+) -> Result<Option<Respelling>, StageError> {
+    let above = match checked.filter(|_| !base.path.is_empty()) {
+        Some(checked) => {
+            match directories_on_disk(operation, checked, base.path.as_str(), case_change).await? {
+                Some(above) => Some(above),
+                None => return Ok(None),
+            }
+        }
+        None => None,
+    };
+    let from = above.as_ref().map_or(&base.path, |above| &above.path);
+    let found =
+        resolve_spelled_apart(operation, base, from, remainder, case_change, checked).await?;
+    let respelled = found.respelled.or_else(|| {
+        above
+            .as_ref()
+            .filter(|above| above.respelled)
+            .map(|above| above.path.clone())
+    });
+    let (target, holds) = match found.held {
+        Some(held) if is_on_disk(operation, &held).await => (held, true),
+        _ => match respelled {
+            Some(directory)
+                if operation
+                    .file_info(&directory)
+                    .await
+                    .is_ok_and(|info| info.is_dir()) =>
+            {
+                (directory, false)
+            }
+            _ => return Ok(None),
+        },
+    };
+    let Some((at, below)) = (match above.and_then(|above| above.settled_at) {
+        Some(depth) => staged_from(base, &target, depth, case_change).await?,
+        None => target
+            .below(&base.path)
+            .map(|below| (base.clone(), RelativePath::new_from_clean_parts(below, ""))),
+    }) else {
+        return Ok(None);
+    };
+    Ok(Some(if holds {
+        Respelling::Held(at, below)
+    } else {
+        Respelling::Directory(at, below)
+    }))
+}
+
+/// A path the tree holds that the working tree does not, as a stage found it: at `path` from the
+/// instance root, `remainder` below `base`, where the walk started, and the node `node_id` the
+/// tree holds there.
+struct AbsentPath<'a> {
+    path: &'a RelativePath,
+    base: &'a NodeMapping,
+    remainder: &'a RelativePath,
+    node_id: NodeID,
+    node: Node,
+}
+
+/// What a stage does with an [`AbsentPath`] ([`absent_disposition`]).
+enum AbsentDisposition {
+    /// Stage its deletion.
+    Delete,
+    /// Drop the node, never committed, at this root of what the stage drops.
+    Drop(NodeID),
+    /// Stage the path below the mapping instead, where the working tree holds it below another
+    /// spelling of a directory on its way.
+    Respelled(NodeMapping, RelativePath),
+    /// Stage the directory below the mapping alone, which the case option took under another
+    /// spelling than the tree's, and then the path below it: its deletion, or, where a root is
+    /// given, the drop of the node never committed at that root.
+    RespelledDirectory(NodeMapping, RelativePath, Option<NodeID>),
+}
+
+/// What a stage does with `absent`, a path of `state` the working tree does not hold, where
+/// `checked`, the record of a stage of targets, is given: the stage looks for it below another
+/// spelling of a directory on its way ([`held_below_respelled_directory`]), and stages it where it
+/// is held so. Otherwise a node no commit holds is dropped ([`uncommitted_absent_root`]), where
+/// `committed`, the revision `state` is staged on, is given, and a committed node's deletion is
+/// staged, each under the spelling a directory took where the case option took another than the
+/// tree's, the move of that directory staged with it. A stage that takes no children does not look
+/// for a committed node below another spelling. A caller staging paths it removed itself gives no
+/// record, and a node no commit holds is then looked for below another spelling of a directory
+/// within `absent`'s remainder alone ([`held_spelled_apart`]). A node no commit holds whose path
+/// the working tree cannot be read to tell gone, as below a directory that cannot be listed,
+/// counts as present ([`is_on_disk`]): it is not dropped, and is staged as a committed node is.
+///
+/// One function, awaited once, so the stage's future holds what it carries to the deletion across
+/// one await rather than two.
+async fn absent_disposition(
+    operation: &InstanceOperationImpl,
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    committed: Option<&State>,
+    absent: AbsentPath<'_>,
+    options: StageOptions,
+    checked: Option<&util::fs::ResolvedPrefixes>,
+) -> Result<AbsentDisposition, StageError> {
+    let respelled = |checked| {
+        held_below_respelled_directory(
+            operation,
+            absent.base,
+            absent.remainder,
+            absent.node_id,
+            options.case_change,
+            checked,
+        )
+    };
+    if let Some(committed) = committed
+        && let Some(root) = uncommitted_absent_root(
+            operation,
+            repository,
+            state,
+            committed,
+            absent.node_id,
+            absent.node,
+            absent.path,
+        )
+        .await?
+    {
+        return Ok(match checked {
+            Some(checked) if checked.spelled_once(absent.path.as_str()) => {
+                AbsentDisposition::Drop(root)
+            }
+            Some(checked) => match Box::pin(respelled(checked)).await? {
+                Some(Respelling::Held(at, held)) => AbsentDisposition::Respelled(at, held),
+                Some(Respelling::Directory(at, directory)) => {
+                    AbsentDisposition::RespelledDirectory(at, directory, Some(root))
+                }
+                None => AbsentDisposition::Drop(root),
+            },
+            None => match Box::pin(held_spelled_apart(
+                operation,
+                absent.base,
+                absent.remainder,
+                options.case_change,
+                None,
+            ))
+            .await?
+            {
+                Some(Respelling::Held(at, held)) => AbsentDisposition::Respelled(at, held),
+                Some(Respelling::Directory(at, directory)) => {
+                    AbsentDisposition::RespelledDirectory(at, directory, Some(root))
+                }
+                None => AbsentDisposition::Drop(root),
+            },
+        });
+    }
+    if options.no_children {
+        return Ok(AbsentDisposition::Delete);
+    }
+    let Some(checked) = checked.filter(|checked| !checked.spelled_once(absent.path.as_str()))
+    else {
+        return Ok(AbsentDisposition::Delete);
+    };
+    Ok(match Box::pin(respelled(checked)).await? {
+        Some(Respelling::Held(at, held)) => AbsentDisposition::Respelled(at, held),
+        Some(Respelling::Directory(at, directory)) => {
+            AbsentDisposition::RespelledDirectory(at, directory, None)
+        }
+        None => AbsentDisposition::Delete,
+    })
+}
+
+/// Where a lookup for another spelling of the directories on the way to a missing path found it
+/// ([`held_below_respelled_directory`]), each below the mapping it is staged from.
+enum Respelling {
+    /// The path, held on disk below the spellings its directories resolved to.
+    Held(NodeMapping, RelativePath),
+    /// The directory of the path as it stands on disk, where the case option took another
+    /// spelling than the tree's for a directory on its way, the path itself held nowhere.
+    Directory(NodeMapping, RelativePath),
+}
+
+/// Where the working tree does not hold `remainder` below `base`, a path the tree holds as the node
+/// `node`, where it holds it below another spelling of a directory on its way. The path is spelled
+/// as the tree spells it, read up from `node` ([`tree_spelled_path`]), and each directory from the
+/// instance root down is resolved on disk ([`recorded_directory_spelling`]) below the spellings the
+/// directories above it resolved to. Where one settled under the case option, the path is answered
+/// as it then stands on disk, from the parent of the first so settled, or from `base` where it lies
+/// below `base`; where it is not on disk and the case option took another spelling than the tree's
+/// for a directory on its way, the directory of the path as it stands on disk is answered, for its
+/// spelling to be staged. `None` where every directory on the way is held under the tree's
+/// spelling alone, one is held under none, or the path is not on disk where they resolved to the
+/// tree's spellings, which leaves the path to stage as absent.
+///
+/// `checked`, the stage's record, holds what each directory resolved to and what each parent read
+/// holds ([`util::fs::ResolvedPrefixes`]), so each is resolved and each parent read once per stage;
+/// a walk that finds a directory resolved takes its spelling, whether or not the disk shows the
+/// merge, as a dry run leaves it. A directory is settled under the record's merge lock. A
+/// directory above `base` is staged from the node of its parent in `base`'s State; where that is
+/// above the State's root and the path does not lie below `base`, the stage fails under `Rename`,
+/// as the tree's spelling cannot be renamed there, and the path is answered as absent otherwise.
+/// Boxed by its callers, which take it only for a path the working tree does not hold below a
+/// directory the record has not settled ([`util::fs::ResolvedPrefixes::spelled_once`]).
+async fn held_below_respelled_directory(
+    operation: &InstanceOperationImpl,
+    base: &NodeMapping,
+    remainder: &RelativePath,
+    node: NodeID,
+    case_change: StageCaseChange,
+    checked: &util::fs::ResolvedPrefixes,
+) -> Result<Option<Respelling>, StageError> {
+    let full = tree_spelled_path(base, remainder, node).await?;
+    let Some((directories, name)) = full.as_str().rsplit_once('/') else {
+        return Ok(None);
+    };
+    let Some(on_disk) = directories_on_disk(operation, checked, directories, case_change).await?
+    else {
+        return Ok(None);
+    };
+    let Some(depth) = on_disk.settled_at else {
+        return Ok(None);
+    };
+    let held = on_disk.path.join(name);
+    let (target, holds) = if is_on_disk(operation, &held).await {
+        (held, true)
+    } else if on_disk.respelled {
+        (on_disk.path, false)
+    } else {
+        return Ok(None);
+    };
+    Ok(staged_from(base, &target, depth, case_change)
+        .await?
+        .map(|(at, below)| {
+            if holds {
+                Respelling::Held(at, below)
+            } else {
+                Respelling::Directory(at, below)
+            }
+        }))
+}
+
+/// Where the directories of a path stand on disk ([`directories_on_disk`]).
+struct DirectoriesOnDisk {
+    /// The path of the deepest, from the instance root.
+    path: RelativePath,
+    /// The depth of the first the case option settled, where it settled one.
+    settled_at: Option<usize>,
+    /// Whether the case option took another spelling than the tree's for one.
+    respelled: bool,
+}
+
+/// Where each directory of `directories`, a path from the instance root as the tree spells it,
+/// stands on disk, each resolved below the spellings the directories above it resolved to
+/// ([`recorded_directory_spelling`]). `None` where one is held under no spelling, or under two or
+/// more and not the tree's.
+async fn directories_on_disk(
+    operation: &InstanceOperationImpl,
+    checked: &util::fs::ResolvedPrefixes,
+    directories: &str,
+    case_change: StageCaseChange,
+) -> Result<Option<DirectoriesOnDisk>, StageError> {
+    let mut on_disk = DirectoriesOnDisk {
+        path: RelativePath::new(),
+        settled_at: None,
+        respelled: false,
+    };
+    let mut end = 0;
+    for (depth, name) in directories.split('/').enumerate() {
+        end += name.len();
+        let directory = &directories[..end];
+        end += 1;
+        let spelling = recorded_directory_spelling(
+            operation,
+            checked,
+            directory,
+            &on_disk.path,
+            name,
+            case_change,
+        )
+        .await?;
+        on_disk.path = match spelling {
+            util::fs::DirectorySpelling::Tree => on_disk.path.join(name),
+            util::fs::DirectorySpelling::Missing => return Ok(None),
+            util::fs::DirectorySpelling::Settled(path) => {
+                on_disk.settled_at.get_or_insert(depth);
+                let path = RelativePath::new_from_clean_parts(&path, "");
+                on_disk.respelled |= path.name() != name;
+                path
+            }
+        };
+    }
+    Ok(Some(on_disk))
+}
+
+/// The mapping a stage takes `target`, a path on disk from the instance root, from, with the path
+/// below it: `base` where `target` lies below its path, and otherwise the directory of `base`'s
+/// State above the directory at `depth` the case option settled first. Where that is above the
+/// State's root, the stage fails under `Rename`, as the tree's spelling cannot be renamed there,
+/// and `None` is answered otherwise.
+async fn staged_from(
+    base: &NodeMapping,
+    target: &RelativePath,
+    depth: usize,
+    case_change: StageCaseChange,
+) -> Result<Option<(NodeMapping, RelativePath)>, StageError> {
+    if let Some(below) = target.below(&base.path).filter(|below| !below.is_empty()) {
+        return Ok(Some((
+            base.clone(),
+            RelativePath::new_from_clean_parts(below, ""),
+        )));
+    }
+    let split = target
+        .as_str()
+        .match_indices('/')
+        .nth(depth.saturating_sub(1))
+        .map_or(0, |(at, _)| at);
+    let (parent, below) = if depth == 0 {
+        (RelativePath::new(), target.as_str())
+    } else {
+        (
+            RelativePath::new_from_clean_parts(&target.as_str()[..split], ""),
+            &target.as_str()[split + 1..],
+        )
+    };
+    let base_depth = if base.path.is_empty() {
+        0
+    } else {
+        path_depth(base.path.as_str())
+    };
+    match ancestor_mapping(base, base_depth.saturating_sub(depth), &parent).await? {
+        Some(at) => Ok(Some((at, RelativePath::new_from_clean_parts(below, "")))),
+        None if matches!(case_change, StageCaseChange::Rename) => {
+            lore_error!(
+                "{target} takes another spelling above the root of the repository linked at {}",
+                base.path
+            );
+            Err(StageError::internal("A name case mismatch was detected"))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The path of `node`, `remainder` below `base`, as the tree spells it: the names of `node` and
+/// its parents up to `base`'s node, below `base`'s path.
+async fn tree_spelled_path(
+    base: &NodeMapping,
+    remainder: &RelativePath,
+    node: NodeID,
+) -> Result<RelativePath, StageError> {
+    let depth = path_depth(remainder.as_str());
+    let mut names = Vec::with_capacity(depth);
+    let mut at = node;
+    while at != base.node && names.len() < depth {
+        names.push(
+            base.state
+                .node_name_clone(base.repository.clone(), at)
+                .await
+                .forward::<StageError>("reading the name of a node a path names")?,
+        );
+        at = base
+            .state
+            .node(base.repository.clone(), at)
+            .await
+            .forward::<StageError>("reading the parent of a node a path names")?
+            .parent;
+    }
+    if at != base.node {
+        return Ok(base.path.join(remainder.as_str()));
+    }
+    let mut spelled = base.path.clone();
+    for name in names.iter().rev() {
+        spelled = spelled.join(name);
+    }
+    Ok(spelled)
+}
+
+/// What the directory at `directory`, as the tree spells it, `name` in `parent` on disk, resolved
+/// to ([`util::fs::DirectorySpelling`]): as `checked`, the stage's record, holds it, and otherwise
+/// from the directories `parent` holds ([`listed_directory_spellings`]), and recorded. The tree's
+/// spelling where `parent` holds the name under it and no other; none where it holds no spelling of
+/// it, or two or more and not the tree's ([`held_spelling`]); and otherwise the spelling the case
+/// option settles on among those it holds ([`settle_spellings`]), as for a directory held under
+/// one other spelling than the tree's or under two or more: `Keep` renames or merges them into the
+/// tree's spelling, `Rename` takes the other, the others merged into it, and `Error` fails. The
+/// case option so applies before it is known whether the path below the directory is held. Only
+/// the settling holds the record's merge lock, and it is skipped where another walk recorded the
+/// directory meanwhile, so the walks of a stage settle a directory once and list in parallel.
+async fn recorded_directory_spelling(
+    operation: &InstanceOperationImpl,
+    checked: &util::fs::ResolvedPrefixes,
+    directory: &str,
+    parent: &RelativePath,
+    name: &str,
+    case_change: StageCaseChange,
+) -> Result<util::fs::DirectorySpelling, StageError> {
+    if let Some(spelling) = checked.directory_spelling(directory) {
+        return Ok(spelling);
+    }
+    let spellings = listed_directory_spellings(operation, checked, parent, name).await?;
+    if let Some(spelling) = held_spelling(&spellings, name) {
+        checked.record_directory_spelling(directory, spelling.clone());
+        return Ok(spelling);
+    }
+    let _merging = checked.merging().await;
+    if let Some(spelling) = checked.directory_spelling(directory) {
+        return Ok(spelling);
+    }
+    let settled = settle_spellings(operation, parent, &spellings, name, case_change).await?;
+    let spelling = util::fs::DirectorySpelling::Settled(parent.join(&settled).as_str().to_owned());
+    checked.record_directory_spelling(directory, spelling.clone());
+    Ok(spelling)
+}
+
+/// The spellings of the directory `name` the directory `parent` on disk holds, from its listing as
+/// `checked`, the stage's record, keeps it, and otherwise listed ([`listing_of`]) and recorded.
+/// Walks that miss the record together each list `parent`, and the record keeps the first listing.
+async fn listed_directory_spellings(
+    operation: &InstanceOperationImpl,
+    checked: &util::fs::ResolvedPrefixes,
+    parent: &RelativePath,
+    name: &str,
+) -> Result<Vec<String>, StageError> {
+    let fold = hash::hash_string(name);
+    if let Some(spellings) = checked.listed_spellings(parent.as_str(), fold) {
+        return Ok(spellings);
+    }
+    checked.record_listing(parent.as_str(), listing_of(operation, parent, None).await?);
+    Ok(checked
+        .listed_spellings(parent.as_str(), fold)
+        .unwrap_or_default())
+}
+
+/// What `spellings`, those of the directory `name` its parent holds, resolve it to without the
+/// case option: the tree's spelling where they are it alone, none where they are none, or two or
+/// more without it; `None` where the case option settles them.
+fn held_spelling(spellings: &[String], name: &str) -> Option<util::fs::DirectorySpelling> {
+    let tracked = spellings.iter().any(|spelled| spelled == name);
+    match spellings.len() {
+        0 => Some(util::fs::DirectorySpelling::Missing),
+        1 if tracked => Some(util::fs::DirectorySpelling::Tree),
+        1 => None,
+        _ if !tracked => Some(util::fs::DirectorySpelling::Missing),
+        _ => None,
+    }
+}
+
+/// The names of the directories the directory at `path` holds, each with its fold, read in one
+/// listing, only those of the fold `only` where given; none where the file system holds no
+/// directory there. A file is left out: it is no spelling of a directory. A directory that cannot
+/// be read otherwise fails, naming it.
+async fn listing_of(
+    operation: &InstanceOperationImpl,
+    path: &RelativePath,
+    only: Option<u64>,
+) -> Result<Vec<(u64, String)>, StageError> {
+    let context = || {
+        if path.is_empty() {
+            "listing the instance root for other spellings".to_owned()
+        } else {
+            format!("listing {path} for other spellings")
+        }
+    };
+    let mut listing = match operation.read_directory(path).await {
+        Err(err) if err.is_file_not_found() => return Ok(Vec::new()),
+        listing => listing.forward_any_with::<StageError, _>(context)?,
+    };
+    let mut names = Vec::new();
+    loop {
+        let Some(entry) = listing.next().await else {
+            break;
+        };
+        let entry = entry.forward_any_with::<StageError, _>(context)?;
+        if entry.info.is_dir() && only.is_none_or(|fold| fold == entry.name_hash) {
+            names.push((entry.name_hash, entry.name));
+        }
+    }
+    Ok(names)
+}
+
+/// The mapping of the directory `levels` above `base`, in `base`'s State, at `path`. `None` where
+/// that is above the State's root.
+async fn ancestor_mapping(
+    base: &NodeMapping,
+    levels: usize,
+    path: &RelativePath,
+) -> Result<Option<NodeMapping>, StageError> {
+    let mut node = base.node;
+    for _ in 0..levels {
+        if node == ROOT_NODE {
+            return Ok(None);
+        }
+        node = base
+            .state
+            .node(base.repository.clone(), node)
+            .await
+            .forward::<StageError>("reading the parent of a directory")?
+            .parent;
+    }
+    Ok(Some(NodeMapping {
+        repository: base.repository.clone(),
+        state: base.state.clone(),
+        path: path.clone(),
+        node,
+    }))
 }
 
 /// The node the staged tree `state` holds moved away from `path`, where `committed`, the revision
