@@ -3956,60 +3956,71 @@ mod tests {
         real
     }
 
-    /// Under `Keep`, a walk listing a tracked file beside another spelling of its name holding
-    /// the same content drops the duplicate and stages nothing, as a stage given the other
-    /// spelling as its target does
-    /// ([`stage_keep_case_of_a_file_spelled_two_ways_replaces_no_file`]).
+    /// A walk listing a tracked file beside another spelling of its name: with the same content,
+    /// `Keep` drops the other spelling and stages nothing, and `Rename` takes the other spelling,
+    /// dropping the tree's; with other content both fail and keep both files. A dry run stages
+    /// what the stage does and moves nothing, and a forced stage succeeds or fails as the stage
+    /// does and leaves the same files on disk.
     #[tokio::test]
-    #[ignore = "a walk listing two spellings of a file fails the stage even where both hold the same content"]
     #[allow(clippy::large_futures)]
-    async fn stage_keep_case_walk_drops_a_file_spelled_two_ways_with_the_same_content() {
+    async fn stage_walk_of_a_file_spelled_two_ways_follows_the_case_option() {
         if !spellings_coexist() {
             return;
         }
         in_execution(async {
             let committed: Layout<'_> = &[("Orange.txt", "held")];
-            let on_disk: Layout<'_> = &[("Orange.txt", "held"), ("orange.txt", "held")];
-            let stage = stage_layout(
-                committed,
-                on_disk,
-                &[""],
-                stage::StageCaseChange::Keep,
-                true,
-                plain(),
-            )
-            .await;
-            assert!(stage.staged, "{stage:?}");
-            assert_eq!(files_on_disk(&stage), expected_on_disk(committed));
-            assert_eq!(stage.tree, unchanged(committed));
-        })
-        .await;
-    }
-
-    /// Under `Keep`, a walk listing a tracked file beside another spelling of its name holding
-    /// other content fails, and both files keep their content.
-    #[tokio::test]
-    #[allow(clippy::large_futures)]
-    async fn stage_keep_case_walk_fails_on_a_file_spelled_two_ways_with_other_content() {
-        if !spellings_coexist() {
-            return;
-        }
-        in_execution(async {
-            let committed: Layout<'_> = &[("Orange.txt", "held")];
-            let on_disk: Layout<'_> = &[("Orange.txt", "held"), ("orange.txt", "other")];
-            for dry in [false, true] {
-                let stage = stage_layout(
-                    committed,
-                    on_disk,
-                    &[""],
+            let alike: Layout<'_> = &[("Orange.txt", "held"), ("orange.txt", "held")];
+            let apart: Layout<'_> = &[("Orange.txt", "held"), ("orange.txt", "other")];
+            for (case_change, on_disk, staged, tree, disk) in [
+                (
                     stage::StageCaseChange::Keep,
+                    alike,
                     true,
-                    if dry { dry_run() } else { plain() },
-                )
-                .await;
-                assert!(!stage.staged, "dry run {dry}: {stage:?}");
-                assert_eq!(stage.before, stage.after, "dry run {dry}");
-                assert_eq!(stage.next, unchanged(committed), "dry run {dry}");
+                    unchanged(committed),
+                    &[("Orange.txt", "held")][..],
+                ),
+                (
+                    stage::StageCaseChange::Rename,
+                    alike,
+                    true,
+                    layout_of(&[("orange.txt", "R")]),
+                    &[("orange.txt", "held")][..],
+                ),
+                (
+                    stage::StageCaseChange::Keep,
+                    apart,
+                    false,
+                    Vec::new(),
+                    apart,
+                ),
+                (
+                    stage::StageCaseChange::Rename,
+                    apart,
+                    false,
+                    Vec::new(),
+                    apart,
+                ),
+            ] {
+                let label = format!("{case_change:?}, {on_disk:?}");
+                let stage =
+                    dry_run_matches_stage(committed, on_disk, &[""], case_change, true).await;
+                assert_eq!(stage.staged, staged, "{label}: {stage:?}");
+                assert_eq!(stage.tree, tree, "{label}");
+                assert_eq!(files_on_disk(&stage), expected_on_disk(disk), "{label}");
+                if !staged {
+                    assert_eq!(stage.next, unchanged(committed), "{label}");
+                }
+                let forced_stage =
+                    stage_layout(committed, on_disk, &[""], case_change, true, forced()).await;
+                assert_eq!(
+                    forced_stage.staged, staged,
+                    "{label}, forced: {forced_stage:?}"
+                );
+                assert_eq!(
+                    files_on_disk(&forced_stage),
+                    expected_on_disk(disk),
+                    "{label}, forced"
+                );
             }
         })
         .await;
@@ -4911,34 +4922,39 @@ mod tests {
     /// A file under another spelling of the name of a tracked directory, and a directory under
     /// another spelling of a tracked file, beside the tracked one: under every case option the
     /// stage fails, whether a walk lists the two or the other spelling is given, as a dry run, a
-    /// stage and a forced stage, and changes nothing on disk or staged. Neither can be merged into
-    /// the other, and the tree cannot hold both.
+    /// stage and a forced stage, and changes nothing on disk or staged. So does a walk listing an
+    /// untracked file and directory so spelled. Neither can be merged into the other, and the tree
+    /// cannot hold both.
     #[tokio::test]
-    #[ignore = "a file and a directory differing only in case are staged side by side, under every case option"]
     #[allow(clippy::large_futures)]
     async fn stage_fails_on_a_file_and_a_directory_spelled_apart() {
         if !spellings_coexist() {
             return;
         }
         in_execution(async {
-            let directory_tracked: (Layout<'_>, Layout<'_>, &str) = (
+            let directory_tracked: (Layout<'_>, Layout<'_>, &[&[&str]]) = (
                 &[("Data/x.txt", "x")],
                 &[("Data/x.txt", "x"), ("data", "file")],
-                "data",
+                &[&[""], &["data"]],
             );
-            let file_tracked: (Layout<'_>, Layout<'_>, &str) = (
+            let file_tracked: (Layout<'_>, Layout<'_>, &[&[&str]]) = (
                 &[("Data", "file")],
                 &[("Data", "file"), ("data/x.txt", "x")],
-                "data/x.txt",
+                &[&[""], &["data/x.txt"]],
+            );
+            let untracked: (Layout<'_>, Layout<'_>, &[&[&str]]) = (
+                &[("Other.txt", "o")],
+                &[("Other.txt", "o"), ("Data/x.txt", "x"), ("data", "file")],
+                &[&[""]],
             );
             let mut wrong = Vec::new();
-            for (committed, on_disk, other) in [directory_tracked, file_tracked] {
+            for (committed, on_disk, givens) in [directory_tracked, file_tracked, untracked] {
                 for case_change in [
                     stage::StageCaseChange::Error,
                     stage::StageCaseChange::Keep,
                     stage::StageCaseChange::Rename,
                 ] {
-                    for given in [&[""][..], &[other]] {
+                    for &given in givens {
                         for globals in [plain(), dry_run(), forced()] {
                             let stage = stage_layout(
                                 committed,
@@ -5345,61 +5361,136 @@ mod tests {
         .await;
     }
 
+    /// A tracked directory replaced by two files under its spelling and another, reached by a
+    /// walk or by either spelling as the target: with the same content, `Keep` merges the other
+    /// into the tree's spelling and stages the directory as replaced by the file there, `Rename`
+    /// merges the tree's spelling into the other and stages the file under it, and `Error` fails;
+    /// with other content the stage fails under every case option. A stage that fails changes
+    /// nothing. A dry run stages what the stage does and moves nothing.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_two_file_spellings_replacing_a_tracked_directory_follows_the_case_option() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Data/x.txt", "x")];
+            let alike: Layout<'_> = &[("Data", "file"), ("data", "file")];
+            let apart: Layout<'_> = &[("Data", "file"), ("data", "other")];
+            let mut wrong = Vec::new();
+            for (on_disk, case_change) in [alike, apart]
+                .into_iter()
+                .flat_map(|on_disk| CASE_OPTIONS.map(|case_change| (on_disk, case_change)))
+            {
+                for given in [&[""][..], &["Data"], &["data"]] {
+                    let stage =
+                        dry_run_matches_stage(committed, on_disk, given, case_change, true).await;
+                    let right = match (on_disk == alike, case_change) {
+                        (true, stage::StageCaseChange::Keep) => {
+                            stage.staged
+                                && stage.tree == layout_of(&[("Data", "A"), ("Data/x.txt", "D")])
+                                && files_on_disk(&stage) == expected_on_disk(&[("Data", "file")])
+                        }
+                        (true, stage::StageCaseChange::Rename) => {
+                            stage.staged
+                                && stage.tree == layout_of(&[("Data/x.txt", "D"), ("data", "A")])
+                                && files_on_disk(&stage) == expected_on_disk(&[("data", "file")])
+                        }
+                        _ => {
+                            !stage.staged
+                                && stage.before == stage.after
+                                && stage.next == unchanged(committed)
+                        }
+                    };
+                    if !right {
+                        wrong.push(format!(
+                            "{:?} {case_change:?} {given:?}: {stage:?}",
+                            on_disk[1].1
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
     /// A tracked directory replaced by a file under another spelling of its name, and a tracked
     /// file replaced by a directory so: `Error` fails and changes nothing, `Keep` stages the new
     /// kind under the tree's spelling and renames it on disk, and `Rename` stages it under the
-    /// working tree's spelling. A dry run stages what the stage does and moves nothing.
+    /// working tree's spelling. A dry run stages what the stage does and moves nothing, and a
+    /// forced stage under `Error` and `Keep` does what the stage does.
     #[tokio::test]
-    #[ignore = "a kind change replaces the node under the working tree's spelling with no case check, under Error and Keep"]
     #[allow(clippy::large_futures)]
     async fn stage_of_a_kind_change_together_with_a_case_change() {
         if !spellings_coexist() {
             return;
         }
         in_execution(async {
-            let directory_tracked: (Layout<'_>, Layout<'_>, &str) =
-                (&[("Data/x.txt", "x")], &[("data", "file")], "data");
-            let file_tracked: (Layout<'_>, Layout<'_>, &str) =
-                (&[("Data", "file")], &[("data/x.txt", "x")], "data/x.txt");
+            let directory_tracked: (Layout<'_>, Layout<'_>, &str, Layout<'_>) = (
+                &[("Data/x.txt", "x")],
+                &[("data", "file")],
+                "data",
+                &[("Data", "file")],
+            );
+            let file_tracked: (Layout<'_>, Layout<'_>, &str, Layout<'_>) = (
+                &[("Data", "file")],
+                &[("data/x.txt", "x")],
+                "data/x.txt",
+                &[("Data/x.txt", "x")],
+            );
             let mut wrong = Vec::new();
-            for (committed, on_disk, other) in [directory_tracked, file_tracked] {
+            for (committed, on_disk, other, kept_as) in [directory_tracked, file_tracked] {
                 for given in [&[""][..], &[other]] {
-                    let error = stage_layout(
-                        committed,
-                        on_disk,
-                        given,
-                        stage::StageCaseChange::Error,
-                        true,
-                        plain(),
-                    )
-                    .await;
-                    if error.staged || error.before != error.after {
-                        wrong.push(format!("{committed:?}, Error, {given:?}: {:?}", error.tree));
-                    }
-                    let keep = dry_run_matches_stage(
-                        committed,
-                        on_disk,
-                        given,
-                        stage::StageCaseChange::Keep,
-                        true,
-                    )
-                    .await;
-                    let kept: Vec<String> = keep
-                        .after
-                        .keys()
-                        .filter(|path| path.starts_with("data"))
-                        .cloned()
-                        .collect();
-                    if !keep.staged
-                        || !kept.is_empty()
-                        || keep.tree.iter().any(|(path, _)| path.starts_with("data"))
-                    {
-                        wrong.push(format!(
-                            "{committed:?}, Keep, {given:?}: staged {} {:?}, on disk {:?}",
-                            keep.staged,
-                            keep.tree,
-                            keep.after.keys().collect::<Vec<_>>()
-                        ));
+                    for globals in [plain(), forced()] {
+                        let error = stage_layout(
+                            committed,
+                            on_disk,
+                            given,
+                            stage::StageCaseChange::Error,
+                            true,
+                            globals.clone(),
+                        )
+                        .await;
+                        if error.staged || error.before != error.after {
+                            wrong.push(format!(
+                                "{committed:?}, Error, {given:?}, force {}: {:?}",
+                                globals.force, error.tree
+                            ));
+                        }
+                        let keep = if globals.force == 0 {
+                            dry_run_matches_stage(
+                                committed,
+                                on_disk,
+                                given,
+                                stage::StageCaseChange::Keep,
+                                true,
+                            )
+                            .await
+                        } else {
+                            stage_layout(
+                                committed,
+                                on_disk,
+                                given,
+                                stage::StageCaseChange::Keep,
+                                true,
+                                globals.clone(),
+                            )
+                            .await
+                        };
+                        if !keep.staged
+                            || files_on_disk(&keep) != expected_on_disk(kept_as)
+                            || !keep.tree.contains(&(kept_as[0].0.to_string(), "A"))
+                            || keep.tree.iter().any(|(path, _)| path.starts_with("data"))
+                        {
+                            wrong.push(format!(
+                                "{committed:?}, Keep, {given:?}, force {}: staged {} {:?}, on disk {:?}",
+                                globals.force,
+                                keep.staged,
+                                keep.tree,
+                                keep.after.keys().collect::<Vec<_>>()
+                            ));
+                        }
                     }
                     let rename = dry_run_matches_stage(
                         committed,
@@ -6050,6 +6141,8 @@ mod tests {
     struct ReadingThrough {
         root: std::path::PathBuf,
         path_hook: Option<lore_revision::fs::filesystem_provider::test_util::PathHook>,
+        /// Directories whose read for the spellings of a name fails.
+        failing_spellings: Vec<String>,
     }
 
     #[async_trait::async_trait]
@@ -6070,6 +6163,9 @@ mod tests {
                         ),
                         reads_spellings: true,
                         path_hook: self.path_hook.clone(),
+                        failing_spellings: Arc::new(parking_lot::Mutex::new(
+                            self.failing_spellings.clone(),
+                        )),
                         refuses_rename: Some(|_| None),
                         ..TestOperation::default()
                     }),
@@ -6087,7 +6183,53 @@ mod tests {
         case_change: stage::StageCaseChange,
         path_hook: Option<lore_revision::fs::filesystem_provider::test_util::PathHook>,
     ) -> (bool, Vec<(String, &'static str)>) {
-        let context = Arc::new(
+        stage_reading_through_with(
+            fixture,
+            targets,
+            StageOptions {
+                case_change,
+                ..Default::default()
+            },
+            path_hook,
+        )
+        .await
+    }
+
+    /// [`stage_reading_through`] under `options`.
+    async fn stage_reading_through_with(
+        fixture: &TestRepository,
+        targets: &[&str],
+        options: StageOptions,
+        path_hook: Option<lore_revision::fs::filesystem_provider::test_util::PathHook>,
+    ) -> (bool, Vec<(String, &'static str)>) {
+        let context = reading_through(fixture, path_hook, Vec::new());
+        let staged = file::stage::stage(
+            context.clone(),
+            &fixture.write_token,
+            LoreArray::from_vec(
+                targets
+                    .iter()
+                    .map(|target| LoreString::from(&fixture.path.join(target)))
+                    .collect(),
+            ),
+            options,
+        )
+        .await;
+        let tree = match &staged {
+            Ok(signature) => staged_layout(&context, *signature).await,
+            Err(_) => Vec::new(),
+        };
+        (staged.is_ok(), tree)
+    }
+
+    /// A context for `fixture` over [`ReadingThrough`], with `path_hook` and the directories whose
+    /// read for the spellings of a name fails.
+    fn reading_through(
+        fixture: &TestRepository,
+        path_hook: Option<lore_revision::fs::filesystem_provider::test_util::PathHook>,
+        failing_spellings: Vec<String>,
+    ) -> Arc<RepositoryContext> {
+        Arc::new(
             RepositoryContext::new(
                 default_repository_creation_args(
                     fixture.repository.immutable_store(),
@@ -6103,30 +6245,11 @@ mod tests {
                 .with_filesystem_provider(Arc::new(ReadingThrough {
                     root: fixture.path.clone(),
                     path_hook,
+                    failing_spellings,
                 })),
             )
             .with_write_token(fixture.write_token.share()),
-        );
-        let staged = file::stage::stage(
-            context.clone(),
-            &fixture.write_token,
-            LoreArray::from_vec(
-                targets
-                    .iter()
-                    .map(|target| LoreString::from(&fixture.path.join(target)))
-                    .collect(),
-            ),
-            StageOptions {
-                case_change,
-                ..Default::default()
-            },
         )
-        .await;
-        let tree = match &staged {
-            Ok(signature) => staged_layout(&context, *signature).await,
-            Err(_) => Vec::new(),
-        };
-        (staged.is_ok(), tree)
     }
 
     /// The calls a stage makes through [`ReadingThrough`], each with the path it answers for.
@@ -7386,6 +7509,172 @@ mod tests {
                 ],
                 "{reported:?}"
             );
+        })
+        .await;
+    }
+
+    /// A tracked file replaced by a directory the working tree holds under the file's spelling and
+    /// another, staged by a walk and given as a target, the directory under either spelling or a
+    /// file below it: under `Keep` the other spelling is merged into the tree's, and the file is
+    /// staged as replaced by the directory there; under `Rename` the tree's is merged into the
+    /// other, and the file is staged as replaced by the directory under that spelling; under
+    /// `Error` the stage fails. Where the two hold one file with other content, the stage fails
+    /// under every case option and changes nothing. A dry run stages the same and moves nothing.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_a_tracked_file_replaced_by_two_spellings_of_a_directory() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Data", "d"), ("Other.txt", "o")];
+            let alike: Layout<'_> = &[("Data/x.txt", "x"), ("data/x.txt", "x"), ("Other.txt", "o")];
+            let apart: Layout<'_> = &[("Data/x.txt", "x"), ("data/x.txt", "y"), ("Other.txt", "o")];
+            let mut wrong = Vec::new();
+            for (on_disk, case_change) in [alike, apart]
+                .into_iter()
+                .flat_map(|on_disk| CASE_OPTIONS.map(|case_change| (on_disk, case_change)))
+            {
+                for (given, scan) in [
+                    (&[""][..], true),
+                    (&["Data"][..], false),
+                    (&["Data/x.txt"][..], false),
+                    (&["data"][..], false),
+                ] {
+                    let stage =
+                        dry_run_matches_stage(committed, on_disk, given, case_change, scan).await;
+                    let right = match (on_disk == alike, case_change) {
+                        (true, stage::StageCaseChange::Keep) => {
+                            stage.staged
+                                && stage.tree
+                                    == layout_of(&[
+                                        ("Data", "D"),
+                                        ("Data/x.txt", "A"),
+                                        ("Other.txt", "-"),
+                                    ])
+                                && files_on_disk(&stage)
+                                    == expected_on_disk(&[("Data/x.txt", "x"), ("Other.txt", "o")])
+                        }
+                        (true, stage::StageCaseChange::Rename) => {
+                            stage.staged
+                                && stage.tree
+                                    == layout_of(&[
+                                        ("Data", "D"),
+                                        ("Other.txt", "-"),
+                                        ("data/x.txt", "A"),
+                                    ])
+                                && files_on_disk(&stage)
+                                    == expected_on_disk(&[("Other.txt", "o"), ("data/x.txt", "x")])
+                        }
+                        _ => !stage.staged && stage.before == stage.after,
+                    };
+                    if !right {
+                        wrong.push(format!(
+                            "{:?} {case_change:?} {given:?}: {stage:?}",
+                            on_disk[1].1
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A walk of a directory where several tracked files are replaced by directories of the same
+    /// names reads the directory, for listings and spellings alike, as often as a walk of it where
+    /// nothing changes kind, and stages each kind change.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn walk_of_kind_changes_reads_the_directory_no_more_than_one_without() {
+        use lore_revision::fs::filesystem_provider::test_util::PathCall;
+        in_execution(async {
+            let committed: Layout<'_> = &[
+                ("Top/a", "a"),
+                ("Top/b", "b"),
+                ("Top/c", "c"),
+                ("Top/k.txt", "k"),
+            ];
+            let retyped: Layout<'_> = &[
+                ("Top/a/x", "x"),
+                ("Top/b/x", "x"),
+                ("Top/c/x", "x"),
+                ("Top/k.txt", "k"),
+            ];
+            let mut reads = Vec::new();
+            for on_disk in [committed, retyped] {
+                let fixture = layout_repository(committed, on_disk).await;
+                let (calls, hook) = recorded_calls();
+                let (staged, tree) = stage_reading_through_with(
+                    &fixture,
+                    &["Top"],
+                    StageOptions {
+                        case_change: stage::StageCaseChange::Keep,
+                        scan: true,
+                        ..Default::default()
+                    },
+                    Some(hook),
+                )
+                .await;
+                assert!(staged, "{on_disk:?}");
+                if on_disk == retyped {
+                    assert_eq!(
+                        tree.iter()
+                            .filter(|(path, action)| path.ends_with("/x") && *action == "A")
+                            .count(),
+                        3,
+                        "{tree:?}"
+                    );
+                }
+                reads.push(calls_of(
+                    &calls.lock(),
+                    &[PathCall::Listing, PathCall::Spellings],
+                    &["Top"],
+                ));
+            }
+            assert_eq!(
+                reads[0], reads[1],
+                "reads of Top without and with kind changes"
+            );
+        })
+        .await;
+    }
+
+    /// A kind change given as a target, where the directory holding it cannot be read for the
+    /// spellings of its name, fails the stage rather than reading as no other spelling, under every
+    /// case option; staged by a walk, which settled the spellings already, it reads nothing and is
+    /// staged.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn kind_change_below_a_directory_it_cannot_read_for_spellings_fails() {
+        in_execution(async {
+            let committed: Layout<'_> = &[("Top/a", "a"), ("Top/k.txt", "k")];
+            let on_disk: Layout<'_> = &[("Top/a/x", "x"), ("Top/k.txt", "k")];
+            for case_change in CASE_OPTIONS {
+                for (target, scan) in [("Top/a", false), ("Top", true)] {
+                    let fixture = layout_repository(committed, on_disk).await;
+                    let context = reading_through(&fixture, None, vec!["Top".to_string()]);
+                    let staged = file::stage::stage(
+                        context,
+                        &fixture.write_token,
+                        LoreArray::from_vec(vec![LoreString::from(&fixture.path.join(target))]),
+                        StageOptions {
+                            case_change,
+                            scan,
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                    if scan {
+                        assert!(staged.is_ok(), "{case_change:?} walk: {staged:?}");
+                    } else {
+                        assert!(
+                            staged.as_ref().is_err_and(stage::StageError::is_internal),
+                            "{case_change:?} target: {staged:?}"
+                        );
+                    }
+                }
+            }
         })
         .await;
     }

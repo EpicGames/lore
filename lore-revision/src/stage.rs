@@ -3180,21 +3180,23 @@ fn stage_absent_delete_recurse(
 /// On a case-sensitive filesystem, multiple entries differing only in case can coexist
 /// (e.g., directories `Assets/` and `assets/`, or files `Readme.txt` and `README.txt`).
 ///
-/// For directories in `Rename` or `Keep` mode, this picks a single winner per
-/// case-insensitive group and merges the losers' contents into the winner on disk.
+/// In `Rename` or `Keep` mode, this picks a single winner per case-insensitive group and merges
+/// the losers into the winner on disk.
 /// For `Rename`, the winner is the variant that differs from the current state name
 /// (last alphabetically if multiple). For `Keep`, the winner matches the state name.
 ///
-/// For files (or mixed file/directory groups), case-variant collisions always produce an
-/// error because silently discarding content is not safe.
+/// A group of files is unified as one of directories is, each file into the winner: one holding
+/// the content the winner holds is dropped, and one holding other content fails the stage, as it
+/// does for a path given in another spelling ([`unify_case`]). A file and a directory of one
+/// folded name fail the stage: neither can be merged into the other.
 ///
 /// In `Error` mode (default `stage` without `--case`), no resolution is attempted so the
 /// downstream code can report the mismatch to the user.
 ///
 /// A merge that fails, as one that would replace a file with other content does, fails the
-/// stage with the entries left as listed. A dry run merges nothing and reads the winner as merged
-/// ([`unify_case`]). The merge is boxed as the cold path it is: only a directory holding two
-/// spellings of a name takes it.
+/// stage; a stage that fails can leave some spellings already merged. A dry run merges nothing
+/// and reads the winner as merged ([`unify_case`]). The merge is boxed as the cold path it is:
+/// only a directory holding two spellings of a name takes it.
 #[allow(clippy::too_many_arguments)]
 async fn resolve_case_variant_collisions(
     operation: &Arc<InstanceOperationImpl>,
@@ -3225,18 +3227,11 @@ async fn resolve_case_variant_collisions(
         }
 
         let group = &items[group_start..group_end];
-        let all_dirs = group.iter().all(|e| e.info.is_dir());
-
-        if !all_dirs {
+        if group.iter().any(|e| e.info.is_dir()) != group.iter().all(|e| e.info.is_dir()) {
             let names: Vec<&str> = group.iter().map(|e| e.name.as_str()).collect();
-            lore_error!(
-                "Multiple files with case-only differences found: {} - remove duplicates before staging",
-                names.join(", ")
-            );
-            return Err(StageError::internal("A name case mismatch was detected"));
+            return Err(case_variants_refused(&names.join(", ")));
         }
 
-        // All directories — pick a winner and unify the filesystem
         let state_name = if let Ok(node_id) = state
             .find_subnode(repository.clone(), directory_node, hash)
             .await
@@ -3267,7 +3262,14 @@ async fn resolve_case_variant_collisions(
                     let from_path = relative_path.clone().push_and_freeze(&entry.name);
                     let to_path = relative_path.clone().push_and_freeze(winner_name);
                     lore_debug!("Case variant collision: unifying {from_path} into {to_path}");
-                    Box::pin(unify_case(operation, &from_path, &to_path)).await?;
+                    if let Err(err) = Box::pin(unify_case(operation, &from_path, &to_path)).await {
+                        if !entry.info.is_dir()
+                            && Box::pin(hold_other_content(operation, &from_path, &to_path)).await
+                        {
+                            log_case_variants_refused(&format!("{from_path}, {to_path}"));
+                        }
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -3970,7 +3972,7 @@ pub(crate) async fn stage_directory(
                 }
             }
 
-            let staged = match stage_node_from_metadata(
+            let staged = match stage_walked_node_from_metadata(
                 &operation,
                 NodeMapping {
                     repository: repository.clone(),
@@ -4112,7 +4114,7 @@ pub(crate) async fn stage_directory(
                 }
             }
 
-            let result = stage_node_from_metadata(
+            let result = stage_walked_node_from_metadata(
                 &operation,
                 NodeMapping {
                     repository: repository.clone(),
@@ -4466,6 +4468,163 @@ pub(crate) async fn unify_case(
         })
 }
 
+/// Stages the deletion of the node `replaced` of `state`, a child of `directory`, whose node is at
+/// `node_index` of `block`, which the file system holds as the other kind under `name`, before
+/// the node of that kind is added in its place: under the spelling the stage takes for it
+/// ([`settle_retyped_spelling`]), which `name` is set to.
+///
+/// A cold path, boxed by its caller: only a kind change reaches it.
+#[allow(clippy::too_many_arguments)]
+async fn stage_retyped<const WALKED: bool>(
+    operation: &InstanceOperationImpl,
+    block: &NodeBlock,
+    node_index: usize,
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    replaced: NodeID,
+    directory: &RelativePath,
+    name: &mut String,
+    options: StageOptions,
+    stats: Arc<StageStats>,
+    link_tracker: Option<Arc<crate::link::LinkTracker>>,
+) -> Result<(), StageError> {
+    let node = block.node(node_index);
+    let link = node.is_link().then(|| node.address.context.into());
+    if let Some(taken) = settle_retyped_spelling::<WALKED>(
+        operation,
+        block,
+        node_index,
+        directory,
+        name,
+        options.case_change,
+    )
+    .await?
+    {
+        *name = taken;
+    }
+    lore_debug!("Node kind differs, stage delete of node {replaced} and recreate new node");
+    stage_delete_replaced(
+        repository,
+        state,
+        directory.join(name.as_str()),
+        replaced,
+        link,
+        options.node_flags,
+        stats,
+        link_tracker,
+    )
+    .await
+}
+
+/// The spelling a stage takes for the node at `node_index` of `block`, a child of `directory`
+/// that the file system holds as the other kind, a file for a directory or a directory for a
+/// file, under `observed`: `None` where it is `observed`. Where the file system holds spellings of
+/// the name other than `observed`, the tree's among them or not, that are not of the kind it holds
+/// `observed` as ([`held_as_one_kind`]), the stage fails and leaves them in place. Otherwise the
+/// spellings are settled under the case option as two spellings of a directory are
+/// ([`settle_spellings`]): under `Keep` every other spelling is merged into the tree's on disk and
+/// the tree's taken; under `Rename` the last in byte order of those other than the tree's is
+/// taken, every other merged into it; under `Error` a spelling other than the tree's fails the
+/// stage. The directory is read for other spellings at each kind change ([`spellings_in`]), a
+/// directory that cannot be read failing the stage, but where `WALKED` says a walk has settled
+/// them, which leaves `observed` the only one.
+///
+/// A cold path, reached through [`stage_retyped`].
+async fn settle_retyped_spelling<const WALKED: bool>(
+    operation: &InstanceOperationImpl,
+    block: &NodeBlock,
+    node_index: usize,
+    directory: &RelativePath,
+    observed: &str,
+    case_change: StageCaseChange,
+) -> Result<Option<String>, StageError> {
+    let tracked = block
+        .node_name_ref(node_index)
+        .forward::<StageError>("Failed to resolve node name")?
+        .to_string();
+    let mut spellings = if WALKED {
+        vec![observed.to_owned()]
+    } else {
+        spellings_in(operation, directory, observed, false).await?
+    };
+    if tracked == observed && spellings.iter().all(|spelled| *spelled == tracked) {
+        return Ok(None);
+    }
+    for spelled in spellings.iter().filter(|spelled| *spelled != observed) {
+        if !Box::pin(held_as_one_kind(operation, directory, spelled, observed)).await {
+            return Err(case_variants_refused(&format!(
+                "{}, {}",
+                directory.join(spelled),
+                directory.join(observed)
+            )));
+        }
+    }
+    if !spellings.iter().any(|spelled| spelled == observed) {
+        spellings.push(observed.to_owned());
+    }
+    let taken = settle_spellings(operation, directory, &spellings, &tracked, case_change).await?;
+    Ok((taken != observed).then_some(taken))
+}
+
+/// Whether the file system holds `spelled` and `observed` in `directory` as one kind, two files or
+/// two directories, which a merge of the two can unify. A cold path, boxed by its caller.
+async fn held_as_one_kind(
+    operation: &InstanceOperationImpl,
+    directory: &RelativePath,
+    spelled: &str,
+    observed: &str,
+) -> bool {
+    let kind = async |name: &str| {
+        operation
+            .file_info(&directory.join(name))
+            .await
+            .map(|info| info.is_dir())
+            .ok()
+    };
+    let spelled = kind(spelled).await;
+    spelled.is_some() && spelled == kind(observed).await
+}
+
+/// The failure of a stage that finds the entries `names`, which differ only in case, and can merge
+/// none into another: a file and a directory, or files of other content. Logged with what resolves
+/// it ([`log_case_variants_refused`]).
+fn case_variants_refused(names: &str) -> StageError {
+    log_case_variants_refused(names);
+    StageError::internal("A name case mismatch was detected")
+}
+
+/// Logs that the entries `names`, which differ only in case, cannot be merged into another, with
+/// what resolves it.
+fn log_case_variants_refused(names: &str) {
+    lore_error!(
+        "Multiple files with case-only differences found: {names} - remove duplicates before staging"
+    );
+}
+
+/// Whether the merge of `from` into `to`, another spelling of its name, meets a file of other
+/// content, as the provider's check before a merge answers it
+/// ([`InstanceOperationImpl::check_respelling`]); `false` where the check fails or the provider
+/// checks nothing. A cold path, taken only once a merge failed, boxed by its caller.
+async fn hold_other_content(
+    operation: &InstanceOperationImpl,
+    from: &RelativePath,
+    to: &RelativePath,
+) -> bool {
+    operation
+        .check_respelling(from, to)
+        .await
+        .is_ok_and(|clashes| !clashes.is_empty())
+}
+
+/// The failure of a stage under `Error` that finds `observed` in `directory`, where the tree
+/// spells the name `tracked`, logged with the case options that resolve it.
+fn case_mismatch_refused(directory: &RelativePath, tracked: &str, observed: &str) -> StageError {
+    lore_error!(
+        "Node name {tracked} does not match file system name {observed} in path {directory} - use case rename if you want to rename the repository to match the file system, or case keep if you want to update the file system to match the repository"
+    );
+    StageError::internal("A name case mismatch was detected")
+}
+
 /// Whether `directory` holds, as a file or a directory, the spelling the tree carries and the one
 /// the file system showed, `(tracked, observed)`. A case-sensitive file system can hold the two
 /// side by side as separate entries. A symbolic link is held as neither, a listing holding no
@@ -4576,12 +4735,71 @@ async fn leaves_out_listed_merge_copy(
 /// moved, whether or not its content changed ([`State::staged_edit_flags`]). A directory marked dirty
 /// as moved and not staged takes a bare staged bit, outside a merge, which the caller stages as the
 /// directory's whole move once its walks are done ([`crate::file::stage::stage_promoted_moves`]).
-#[allow(clippy::too_many_arguments, unused_assignments)]
+///
+/// A kind change reads the directory for every spelling of `name` and settles them
+/// ([`settle_retyped_spelling`]); a walk, which has settled them already, stages through
+/// [`stage_walked_node_from_metadata`].
+#[allow(clippy::too_many_arguments)]
 #[lore_macro::test_pub]
-pub(crate) async fn stage_node_from_metadata(
+pub(crate) fn stage_node_from_metadata(
     operation: &Arc<InstanceOperationImpl>,
     base: NodeMapping,
     name: String,
+    info: FileInfo,
+    options: StageOptions,
+    stats: Arc<StageStats>,
+    link_tracker: Option<Arc<crate::link::LinkTracker>>,
+    known_child: KnownChild,
+    parent_states: FilterStates,
+) -> impl Future<Output = Result<StagedChild, StageError>> + '_ {
+    stage_node_from_metadata_as::<false>(
+        operation,
+        base,
+        name,
+        info,
+        options,
+        stats,
+        link_tracker,
+        known_child,
+        parent_states,
+    )
+}
+
+/// [`stage_node_from_metadata`] of an entry a walk listed, whose spellings of `name` the walk has
+/// settled ([`resolve_case_variant_collisions`]), so `name` is the only one: a kind change reads
+/// no listing.
+#[allow(clippy::too_many_arguments)]
+fn stage_walked_node_from_metadata(
+    operation: &Arc<InstanceOperationImpl>,
+    base: NodeMapping,
+    name: String,
+    info: FileInfo,
+    options: StageOptions,
+    stats: Arc<StageStats>,
+    link_tracker: Option<Arc<crate::link::LinkTracker>>,
+    known_child: KnownChild,
+    parent_states: FilterStates,
+) -> impl Future<Output = Result<StagedChild, StageError>> + '_ {
+    stage_node_from_metadata_as::<true>(
+        operation,
+        base,
+        name,
+        info,
+        options,
+        stats,
+        link_tracker,
+        known_child,
+        parent_states,
+    )
+}
+
+/// [`stage_node_from_metadata`], where `WALKED` says `name` is the only spelling the directory
+/// holds of it ([`stage_walked_node_from_metadata`]).
+#[allow(clippy::too_many_arguments, unused_assignments)]
+async fn stage_node_from_metadata_as<const WALKED: bool>(
+    operation: &Arc<InstanceOperationImpl>,
+    base: NodeMapping,
+    mut name: String,
     info: FileInfo,
     options: StageOptions,
     stats: Arc<StageStats>,
@@ -4727,22 +4945,20 @@ pub(crate) async fn stage_node_from_metadata(
                 node.is_file() == info.is_dir()
             };
             if retype {
-                lore_debug!(
-                    "Node kind differs, stage delete of node {} and recreate new node",
-                    found_node_id
-                );
-                stage_delete_replaced(
+                Box::pin(stage_retyped::<WALKED>(
+                    operation,
+                    &block,
+                    node_index,
                     repository.clone(),
                     state.clone(),
-                    relative_path.join(name.as_str()),
                     found_node_id,
-                    node.is_link().then(|| node.address.context.into()),
-                    options.node_flags,
+                    &relative_path,
+                    &mut name,
+                    options,
                     stats.clone(),
                     link_tracker.clone(),
-                )
+                ))
                 .await?;
-
                 NodeLink::invalid()
             } else {
                 NodeLink {
@@ -4889,8 +5105,6 @@ pub(crate) async fn stage_node_from_metadata(
         event_action = Some(LoreFileAction::Add);
     }
 
-    let mut name = name;
-
     // Check for case mismatch and get the repository name before dropping the read lock.
     // The read lock held by node_name must be released before any block.write() call to
     // avoid deadlocking on the RwLock.
@@ -4971,11 +5185,7 @@ pub(crate) async fn stage_node_from_metadata(
                 }
             }
             StageCaseChange::Error => {
-                // Error out
-                lore_error!(
-                    "Node name {node_name} does not match file system name {name} in path {relative_path} - use case rename if you want to rename the repository to match the file system, or case keep if you want to update the file system to match the repository"
-                );
-                return Err(StageError::internal("A name case mismatch was detected"));
+                return Err(case_mismatch_refused(&relative_path, &node_name, &name));
             }
         }
     }

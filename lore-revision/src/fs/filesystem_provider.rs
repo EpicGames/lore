@@ -2434,6 +2434,8 @@ pub mod test_util {
         pub file_info_fails: bool,
         /// Paths the provider cannot describe.
         pub failing_file_infos: Arc<Mutex<Vec<String>>>,
+        /// Directories the provider cannot read for the spellings of a name.
+        pub failing_spellings: Arc<Mutex<Vec<String>>>,
         pub holds_paths: bool,
         /// Whether the provider cannot name the content at any path.
         pub content_source_fails: bool,
@@ -2604,14 +2606,23 @@ pub mod test_util {
             Some(self.holds_paths)
         }
 
-        /// Counts the read, and answers the spellings the directory the provider reads from holds
-        /// where `reads_spellings` says so, and otherwise the name alone where it holds paths.
+        /// Counts the read, fails where the directory is among `failing_spellings`, and answers the
+        /// spellings the directory the provider reads from holds where `reads_spellings` says so,
+        /// and otherwise the name alone where it holds paths.
         async fn names_folding_to(
             &self,
             path: &RelativePath,
             name: &str,
         ) -> Result<Vec<String>, FsError> {
             self.names_folding_count.fetch_add(1, Ordering::AcqRel);
+            if self
+                .failing_spellings
+                .lock()
+                .iter()
+                .any(|failing| failing == path.as_str())
+            {
+                return Err(FsError::internal("Reading the spellings failed"));
+            }
             let spellings = match &self.reads {
                 Some(reads) if self.reads_spellings => reads.names_folding_to(path, name).await,
                 _ if self.holds_paths => Ok(vec![name.to_string()]),
