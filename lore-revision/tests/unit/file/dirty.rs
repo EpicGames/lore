@@ -19,6 +19,7 @@ use lore_revision::node::NodeFlags;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::State;
+use lore_revision::state::StateNodeChildrenIterator;
 use lore_revision::state::step_counting;
 use lore_revision::util::path::RelativePath;
 use lore_revision::util::path::RelativePathBuf;
@@ -29,12 +30,17 @@ use crate::dirty_move_fixture::committed;
 use crate::dirty_move_fixture::dirtied;
 use crate::dirty_move_fixture::dirty_moved;
 use crate::dirty_move_fixture::holds as fixture_holds;
+use crate::dirty_move_fixture::linked_node;
 use crate::dirty_move_fixture::made_directory;
 use crate::dirty_move_fixture::node_at;
 use crate::dirty_move_fixture::node_id_at;
+use crate::dirty_move_fixture::removed;
 use crate::dirty_move_fixture::removed_directory;
+use crate::dirty_move_fixture::restaged;
 use crate::dirty_move_fixture::stage_path;
+use crate::dirty_move_fixture::staged;
 use crate::dirty_move_fixture::staged_moved;
+use crate::dirty_move_fixture::statused;
 use crate::dirty_move_fixture::tree_paths;
 use crate::dirty_move_fixture::with_instance;
 use crate::dirty_move_fixture::written;
@@ -43,7 +49,10 @@ use crate::fs::filesystem_provider::test_store_create;
 use crate::helper::RepositoryContextCreationArgsExt;
 use crate::helper::TestRepository;
 use crate::helper::default_repository_creation_args;
+use crate::helper::mount_intermediate_at;
+use crate::helper::next_tree;
 use crate::helper::test_commit;
+use crate::helper::test_file_write;
 
 /// Every path a call names is read through the one operation it opens, whatever the call
 /// finds: a provider that freezes hands out one snapshot, and a walk opening a second
@@ -182,6 +191,7 @@ async fn a_tracked_layer_path_the_ignore_file_names_is_looked_up_below_the_sourc
             )
             .await
             .expect("reading the link registry");
+            let walk = CheckedWalk::<MarkEvery>::new(walk);
 
             let root = DirtyNodes {
                 current: ROOT_NODE,
@@ -612,6 +622,7 @@ async fn walk_root(repository: &Arc<RepositoryContext>, state: &Arc<State>) -> A
     )
     .await
     .expect("reading the link registry");
+    let walk = CheckedWalk::<MarkEvery>::new(walk);
     let root = DirtyNodes {
         current: ROOT_NODE,
         staged: ROOT_NODE,
@@ -620,13 +631,17 @@ async fn walk_root(repository: &Arc<RepositoryContext>, state: &Arc<State>) -> A
     dirty_directory(
         &walk,
         root,
+        StagedParent {
+            base: ROOT_NODE,
+            names: None,
+        },
         &RelativePath::new(),
         (FilterStates::ROOT, false),
     )
     .await
     .expect("marking the working tree");
 
-    walk.stats
+    walk.stats.clone()
 }
 
 /// Whether `state` holds a node at `path`.
@@ -987,6 +1002,7 @@ async fn a_directory_held_as_a_link_is_walked(count: usize) {
         )
         .await
         .expect("reading the link registry");
+        let walk = CheckedWalk::<MarkEvery>::new(walk);
         let root = DirtyNodes {
             current: ROOT_NODE,
             staged: ROOT_NODE,
@@ -995,6 +1011,10 @@ async fn a_directory_held_as_a_link_is_walked(count: usize) {
         dirty_directory(
             &walk,
             root,
+            StagedParent {
+                base: ROOT_NODE,
+                names: None,
+            },
             &RelativePath::new(),
             (FilterStates::ROOT, false),
         )
@@ -1325,5 +1345,772 @@ async fn a_walk_marks_deleted_a_kept_directory_and_one_holding_a_kept_file() {
             *deleted,
             "{view:?} with {removed:?} removed"
         );
+    }
+}
+
+/// Marks the working tree's `paths` dirty, checking each file the current revision holds against
+/// its modified-time record.
+async fn checked(instance: &TestRepository, paths: &[&str]) -> Arc<State> {
+    let signature = check_dirty(
+        instance.repository.clone(),
+        LoreArray::from_vec(
+            paths
+                .iter()
+                .map(|path| LoreString::from(&instance.path.join(path)))
+                .collect(),
+        ),
+    )
+    .await
+    .expect("the paths checked and marked");
+    staged(instance, signature).await
+}
+
+/// Records the time the working tree's `path` holds, as a sync records the files it writes.
+async fn recorded(instance: &TestRepository, path: &str) {
+    let mtime = lore_revision::util::fs::file_mtime(
+        &std::fs::metadata(instance.path.join(path)).expect("the file's metadata"),
+    );
+    lore_revision::state::file_modified_time_store(
+        instance.repository.clone(),
+        &crate::helper::relative_path(path),
+        mtime,
+    )
+    .await;
+}
+
+/// Sets the modified time of the working tree's `path` to `mtime`.
+fn set_modified(instance: &TestRepository, path: &str, mtime: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(instance.path.join(path))
+        .expect("the file opened")
+        .set_modified(mtime)
+        .expect("the modified time set");
+}
+
+/// The modified time of the working tree's `path`.
+fn modified(instance: &TestRepository, path: &str) -> std::time::SystemTime {
+    std::fs::metadata(instance.path.join(path))
+        .expect("the file's metadata")
+        .modified()
+        .expect("the modified time")
+}
+
+/// A directory checked against the records leaves unmarked the file whose time matches its record,
+/// and marks the one whose time moved though its content did not: the content is never read.
+#[tokio::test]
+async fn checking_records_marks_only_the_file_whose_time_moved() {
+    with_instance(|instance| async move {
+        committed(&instance, &["d/same.txt", "d/touched.txt"]).await;
+        recorded(&instance, "d/same.txt").await;
+        recorded(&instance, "d/touched.txt").await;
+        let at = modified(&instance, "d/touched.txt");
+        set_modified(
+            &instance,
+            "d/touched.txt",
+            at + std::time::Duration::from_secs(1),
+        );
+
+        let staged = checked(&instance, &["d"]).await;
+        let same = node_at(&instance, &staged, "d/same.txt").await;
+        assert!(!same.is_dirty(), "d/same.txt: flags {:#x}", same.flags);
+        let touched = node_at(&instance, &staged, "d/touched.txt").await;
+        assert!(
+            touched.is_dirty_modify(),
+            "d/touched.txt: flags {:#x}",
+            touched.flags
+        );
+    })
+    .await;
+}
+
+/// A file whose size changed is marked though its time matches its record.
+#[tokio::test]
+async fn checking_records_marks_a_file_whose_size_changed_at_its_recorded_time() {
+    with_instance(|instance| async move {
+        committed(&instance, &["f.txt"]).await;
+        recorded(&instance, "f.txt").await;
+        let at = modified(&instance, "f.txt");
+        std::fs::write(
+            instance.path.join("f.txt"),
+            b"grown past its committed size",
+        )
+        .expect("the edit");
+        set_modified(&instance, "f.txt", at);
+
+        let staged = checked(&instance, &["f.txt"]).await;
+        let node = node_at(&instance, &staged, "f.txt").await;
+        assert!(node.is_dirty_modify(), "f.txt: flags {:#x}", node.flags);
+    })
+    .await;
+}
+
+/// A file with no modified-time record is marked, even at time zero, which a missing record reads
+/// as: nothing vouches for it without reading it.
+#[tokio::test]
+async fn checking_records_marks_a_file_with_no_record() {
+    with_instance(|instance| async move {
+        committed(&instance, &["f.txt"]).await;
+        lore_revision::state::file_modified_time_clear(
+            instance.repository.clone(),
+            &crate::helper::relative_path("f.txt"),
+        )
+        .await;
+        set_modified(&instance, "f.txt", std::time::UNIX_EPOCH);
+
+        let staged = checked(&instance, &["f.txt"]).await;
+        let node = node_at(&instance, &staged, "f.txt").await;
+        assert!(node.is_dirty_modify(), "f.txt: flags {:#x}", node.flags);
+    })
+    .await;
+}
+
+/// A file marked dirty whose time matches its record has its mark cleared, and the directory above
+/// it with it, in the staged tree the call stores.
+#[tokio::test]
+async fn checking_records_clears_the_mark_of_a_file_matching_its_record() {
+    with_instance(|instance| async move {
+        committed(&instance, &["d/f.txt", "g.txt"]).await;
+        dirtied(&instance, "g.txt").await;
+        let marked = dirtied(&instance, "d/f.txt").await;
+        assert!(
+            node_at(&instance, &marked, "d/f.txt")
+                .await
+                .is_dirty_modify()
+        );
+        recorded(&instance, "d/f.txt").await;
+
+        checked(&instance, &["d/f.txt"]).await;
+        let staged = stored_staged(&instance).await;
+        for path in ["d/f.txt", "d"] {
+            let node = node_at(&instance, &staged, path).await;
+            assert!(!node.is_dirty(), "{path}: flags {:#x}", node.flags);
+        }
+    })
+    .await;
+}
+
+/// A file whose mode changed is marked though its size and time match its record.
+#[cfg(unix)]
+#[tokio::test]
+async fn checking_records_marks_a_file_whose_mode_changed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    with_instance(|instance| async move {
+        committed(&instance, &["f.sh"]).await;
+        recorded(&instance, "f.sh").await;
+        let at = modified(&instance, "f.sh");
+        std::fs::set_permissions(
+            instance.path.join("f.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("the mode set");
+        set_modified(&instance, "f.sh", at);
+
+        let staged = checked(&instance, &["f.sh"]).await;
+        let node = node_at(&instance, &staged, "f.sh").await;
+        assert!(node.is_dirty_modify(), "f.sh: flags {:#x}", node.flags);
+    })
+    .await;
+}
+
+/// The staged tree the instance's staged anchor names, where it has one.
+async fn anchored_staged(instance: &TestRepository) -> Option<Arc<State>> {
+    State::deserialize_current_and_staged(instance.repository.clone())
+        .await
+        .expect("the states")
+        .1
+}
+
+/// The staged tree the instance's staged anchor names.
+async fn stored_staged(instance: &TestRepository) -> Arc<State> {
+    anchored_staged(instance).await.expect("the staged anchor")
+}
+
+/// A file renamed with `lore dirty move` to its own name in another case keeps its move mark where
+/// its time matches its record: the current revision holds it at that path, its name folding the
+/// same, and a clear would drop the rename.
+#[tokio::test]
+async fn checking_records_keeps_the_move_of_a_file_renamed_in_case() {
+    with_instance(|instance| async move {
+        committed(&instance, &["r1", "other.txt"]).await;
+        dirty_moved(&instance, "r1", "R1").await;
+        recorded(&instance, "R1").await;
+
+        checked(&instance, &["R1"]).await;
+        let node = node_at(&instance, &*stored_staged(&instance).await, "R1").await;
+        assert!(
+            node.is_dirty_move() && !node.is_dirty_modify(),
+            "R1: flags {:#x}",
+            node.flags
+        );
+    })
+    .await;
+}
+
+/// A file renamed in the working tree to its own name in another case, with no move marked, keeps
+/// its mark though its size and time match its record: the trees hold it by its old spelling, and
+/// a clear would drop the rename.
+#[tokio::test]
+async fn checking_records_keeps_the_mark_of_a_file_renamed_in_case_alone() {
+    with_instance(|instance| async move {
+        committed(&instance, &["r1", "other.txt"]).await;
+        recorded(&instance, "r1").await;
+        crate::dirty_move_fixture::rename(&instance, "r1", "R1");
+        dirtied(&instance, "R1").await;
+
+        checked(&instance, &["R1"]).await;
+        let node = node_at(&instance, &*stored_staged(&instance).await, "r1").await;
+        assert!(node.is_dirty_modify(), "r1: flags {:#x}", node.flags);
+    })
+    .await;
+}
+
+/// A directory checked against the records marks a file in it renamed in the working tree to its
+/// own name in another case, though its size and time match its record: the directory's listing
+/// spells the name as the file system holds it, and the current revision holds the old spelling.
+#[tokio::test]
+async fn checking_records_of_a_directory_marks_a_file_renamed_in_case_alone() {
+    with_instance(|instance| async move {
+        committed(&instance, &["d/r1", "other.txt"]).await;
+        recorded(&instance, "d/r1").await;
+        crate::dirty_move_fixture::rename(&instance, "d/r1", "d/R1");
+
+        let staged = checked(&instance, &["d"]).await;
+        let node = node_at(&instance, &staged, "d/r1").await;
+        assert!(node.is_dirty_modify(), "d/r1: flags {:#x}", node.flags);
+    })
+    .await;
+}
+
+/// A file named in another case than the one the file system and the trees hold it by has its mark
+/// cleared where its size and time match its record: the spelling a caller gives is not the file's.
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test]
+async fn checking_records_clears_the_mark_of_a_file_named_in_another_case() {
+    with_instance(|instance| async move {
+        committed(&instance, &["r1", "other.txt"]).await;
+        dirtied(&instance, "other.txt").await;
+        dirtied(&instance, "r1").await;
+        recorded(&instance, "r1").await;
+
+        checked(&instance, &["R1"]).await;
+        let node = node_at(&instance, &*stored_staged(&instance).await, "r1").await;
+        assert!(!node.is_dirty(), "r1: flags {:#x}", node.flags);
+    })
+    .await;
+}
+
+/// A staged rebase onto a revision the working tree holds keeps the mark of a file renamed in the
+/// working tree to its own name in another case, though its content matches the revision's: the
+/// trees hold it by its old spelling.
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test]
+async fn a_rebase_keeps_the_mark_of_a_file_renamed_in_case_alone() {
+    with_instance(|instance| async move {
+        committed(&instance, &["r1", "other.txt"]).await;
+        crate::dirty_move_fixture::rename(&instance, "r1", "R1");
+        let staged = dirtied(&instance, "R1").await.revision();
+        let (current, _) = lore_revision::instance::load_current_anchor_boxed(&instance.repository)
+            .await
+            .expect("the current anchor");
+
+        let rebased = lore_revision::state::rebase_staged_state(
+            instance.repository.clone(),
+            staged,
+            current,
+            false,
+        )
+        .await
+        .expect("the rebase");
+        assert!(rebased.is_some(), "the rebased marks");
+    })
+    .await;
+}
+
+/// A file staged and marked dirty again keeps both marks where its time matches its record: a
+/// clear would leave the staged edit unmarked as dirty.
+#[tokio::test]
+async fn checking_records_keeps_the_marks_of_a_staged_file() {
+    with_instance(|instance| async move {
+        committed(&instance, &["f.txt", "g.txt"]).await;
+        let at = modified(&instance, "f.txt");
+        std::fs::write(instance.path.join("f.txt"), b"staged edit").expect("the edit");
+        stage_path(&instance, "f.txt").await;
+        std::fs::write(instance.path.join("f.txt"), b"f.txt").expect("the edit undone");
+        set_modified(&instance, "f.txt", at);
+        let marked = dirtied(&instance, "f.txt").await;
+        let node = node_at(&instance, &marked, "f.txt").await;
+        assert!(
+            node.is_staged() && node.is_dirty(),
+            "f.txt before: flags {:#x}",
+            node.flags
+        );
+        recorded(&instance, "f.txt").await;
+
+        checked(&instance, &["f.txt"]).await;
+        let node = node_at(&instance, &*stored_staged(&instance).await, "f.txt").await;
+        assert!(
+            node.is_staged() && node.is_dirty(),
+            "f.txt: flags {:#x}",
+            node.flags
+        );
+    })
+    .await;
+}
+
+/// A directory checked against the records clears the mark of a file in it that matches its
+/// record, and keeps the directory marked over a file in it still marked.
+#[tokio::test]
+async fn checking_records_of_a_directory_clears_a_matching_mark_beside_a_kept_one() {
+    with_instance(|instance| async move {
+        committed(&instance, &["d/a.txt", "d/b.txt", "g.txt"]).await;
+        dirtied(&instance, "d/a.txt").await;
+        dirtied(&instance, "d/b.txt").await;
+        recorded(&instance, "d/a.txt").await;
+        recorded(&instance, "d/b.txt").await;
+        let at = modified(&instance, "d/b.txt");
+        set_modified(&instance, "d/b.txt", at + std::time::Duration::from_secs(1));
+
+        checked(&instance, &["d"]).await;
+        let staged = stored_staged(&instance).await;
+        let cleared = node_at(&instance, &staged, "d/a.txt").await;
+        assert!(!cleared.is_dirty(), "d/a.txt: flags {:#x}", cleared.flags);
+        let kept = node_at(&instance, &staged, "d/b.txt").await;
+        assert!(kept.is_dirty_modify(), "d/b.txt: flags {:#x}", kept.flags);
+        let directory = node_at(&instance, &staged, "d").await;
+        assert!(directory.is_dirty(), "d: flags {:#x}", directory.flags);
+    })
+    .await;
+}
+
+/// A directory whose last N children, in the order it holds them, are marked dirty behind N clean
+/// ones, all matching their records, is checked in a few steps through its children per child at
+/// most, where reading its children again for each cleared file reads the N clean ones each time,
+/// N² steps, and has every mark in it cleared, its own with them.
+#[tokio::test]
+async fn checking_records_of_a_wide_directory_steps_through_each_child_a_few_times_at_most() {
+    with_instance(|instance| async move {
+        const N: usize = 256;
+        let files = files_in("d", 2 * N);
+        let committing: Vec<&str> = ["g.txt"]
+            .into_iter()
+            .chain(files.iter().map(String::as_str))
+            .collect();
+        let revision = committed(&instance, &committing).await;
+        let dir = node_id_at(&instance, &revision, "d").await;
+        let mut children =
+            StateNodeChildrenIterator::new(revision.clone(), instance.repository.clone(), dir)
+                .await
+                .expect("the directory's children");
+        let mut held = Vec::new();
+        while let Some((child, _)) = children.next().await.expect("the next child") {
+            held.push(child);
+        }
+        let mut marked = Vec::new();
+        for &child in &held[N..] {
+            let name = revision
+                .node_name_clone(instance.repository.clone(), child)
+                .await
+                .expect("the child's name");
+            marked.push(format!("d/{name}"));
+        }
+        dirtied(&instance, "g.txt").await;
+        dirty(
+            instance.repository.clone(),
+            LoreArray::from_vec(
+                marked
+                    .iter()
+                    .map(|path| LoreString::from(&instance.path.join(path)))
+                    .collect(),
+            ),
+        )
+        .await
+        .expect("the dirty marks");
+        for path in &marked {
+            recorded(&instance, path).await;
+        }
+
+        let before = steps_on_this_thread();
+        checked(&instance, &["d"]).await;
+        let steps = steps_on_this_thread() - before;
+        assert!(steps < 12 * N as u64, "the check took {steps} steps");
+        let staged = stored_staged(&instance).await;
+        for path in marked.iter().map(String::as_str).chain(["d"]) {
+            let node = node_at(&instance, &staged, path).await;
+            assert!(!node.is_dirty(), "{path}: flags {:#x}", node.flags);
+        }
+    })
+    .await;
+}
+
+/// A directory whose last N subdirectories, in the order it holds them, each hold one file marked
+/// dirty that matches its record, behind N subdirectories holding nothing marked, is checked in a
+/// few steps through its children per child at most, where each subdirectory clearing the marks
+/// above it reads the N unmarked ones each time, N² steps, and has every mark in it cleared.
+#[tokio::test]
+async fn checking_records_of_a_directory_of_directories_steps_through_each_child_a_few_times_at_most()
+ {
+    with_instance(|instance| async move {
+        const N: usize = 128;
+        let files: Vec<String> = (0..2 * N).map(|index| format!("d/s{index}/f")).collect();
+        let committing: Vec<&str> = ["g.txt"]
+            .into_iter()
+            .chain(files.iter().map(String::as_str))
+            .collect();
+        let revision = committed(&instance, &committing).await;
+        let dir = node_id_at(&instance, &revision, "d").await;
+        let mut children =
+            StateNodeChildrenIterator::new(revision.clone(), instance.repository.clone(), dir)
+                .await
+                .expect("the directory's children");
+        let mut held = Vec::new();
+        while let Some((child, _)) = children.next().await.expect("the next child") {
+            held.push(child);
+        }
+        let mut subdirectories = Vec::new();
+        for &child in &held[N..] {
+            let name = revision
+                .node_name_clone(instance.repository.clone(), child)
+                .await
+                .expect("the child's name");
+            subdirectories.push(format!("d/{name}"));
+        }
+        let marked: Vec<String> = subdirectories
+            .iter()
+            .map(|subdirectory| format!("{subdirectory}/f"))
+            .collect();
+        dirtied(&instance, "g.txt").await;
+        dirty(
+            instance.repository.clone(),
+            LoreArray::from_vec(
+                marked
+                    .iter()
+                    .map(|path| LoreString::from(&instance.path.join(path)))
+                    .collect(),
+            ),
+        )
+        .await
+        .expect("the dirty marks");
+        for path in &marked {
+            recorded(&instance, path).await;
+        }
+
+        let before = steps_on_this_thread();
+        checked(&instance, &["d"]).await;
+        let steps = steps_on_this_thread() - before;
+        assert!(steps < 24 * N as u64, "the check took {steps} steps");
+        let staged = stored_staged(&instance).await;
+        for path in marked
+            .iter()
+            .chain(&subdirectories)
+            .map(String::as_str)
+            .chain(["d"])
+        {
+            let node = node_at(&instance, &staged, path).await;
+            assert!(!node.is_dirty(), "{path}: flags {:#x}", node.flags);
+        }
+    })
+    .await;
+}
+
+/// A file marked dirty as deleted that is back at its place, its time matching its record, has its
+/// deletion mark cleared, and with no mark left, the staged anchor is deleted.
+#[tokio::test]
+async fn checking_records_clears_the_deletion_mark_of_a_file_back_at_its_place() {
+    with_instance(|instance| async move {
+        committed(&instance, &["f.txt", "g.txt"]).await;
+        recorded(&instance, "f.txt").await;
+        crate::dirty_move_fixture::rename(&instance, "f.txt", "f.away");
+        let marked = dirtied(&instance, "f.txt").await;
+        let node = node_at(&instance, &marked, "f.txt").await;
+        assert!(
+            node.is_dirty_delete(),
+            "f.txt before: flags {:#x}",
+            node.flags
+        );
+        crate::dirty_move_fixture::rename(&instance, "f.away", "f.txt");
+
+        checked(&instance, &["f.txt"]).await;
+        assert!(
+            anchored_staged(&instance).await.is_none(),
+            "the staged anchor is left with nothing marked"
+        );
+    })
+    .await;
+}
+
+/// A record check that clears the last mark keeps the staged anchor where a merge is in progress
+/// in the staged state: deleting it would drop the merge from the next commit.
+#[tokio::test]
+async fn checking_records_keeps_the_staged_merge_beside_the_last_cleared_mark() {
+    with_instance(|instance| async move {
+        committed(&instance, &["f.txt", "g.txt"]).await;
+        dirtied(&instance, "f.txt").await;
+        recorded(&instance, "f.txt").await;
+        let merging = stored_staged(&instance).await;
+        merging.set_merge();
+        merging.mark_dirty();
+        let merging = merging
+            .serialize(instance.repository.clone(), &instance.write_token)
+            .await
+            .expect("the staged merge");
+        lore_revision::instance::store_staged_anchor(&instance.repository, merging)
+            .await
+            .expect("the staged anchor");
+
+        checked(&instance, &["f.txt"]).await;
+        let staged = stored_staged(&instance).await;
+        assert!(staged.is_merge(), "the staged merge");
+        let node = node_at(&instance, &staged, "f.txt").await;
+        assert!(!node.is_dirty(), "f.txt: flags {:#x}", node.flags);
+    })
+    .await;
+}
+
+/// Mounts `linked` at `mount`, staged, its tree holding the empty file `src/Intermediate`, which
+/// the working tree holds there too.
+async fn mounted(
+    instance: &TestRepository,
+    mount: &str,
+    linked: lore_revision::lore::RepositoryId,
+) {
+    mount_intermediate_at(&instance.repository, mount, linked, true).await;
+    std::fs::create_dir_all(instance.path.join(mount).join("src")).expect("mkdir");
+    test_file_write(&instance.path.join(mount).join("src/Intermediate"), b"");
+}
+
+/// The revision the link mounted at `mount` pins in the tree the next commit takes.
+async fn pinned(instance: &TestRepository, mount: &str) -> Hash {
+    node_at(instance, &*next_tree(&instance.repository).await, mount)
+        .await
+        .address
+        .hash
+}
+
+/// A record check of a file below one of two mounts of one linked folder keeps the mark an edit
+/// below the other mount left on the node both expose, and each mount keeps its pin: the file
+/// matching its record below one mount says nothing of its copy below the other.
+#[tokio::test]
+async fn checking_records_below_one_of_two_mounts_of_a_folder_keeps_the_mark_below_the_other() {
+    with_instance(|instance| async move {
+        committed(&instance, &["g.txt"]).await;
+        let linked = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
+        for mount in ["m1", "m2"] {
+            mounted(&instance, mount, linked).await;
+        }
+        test_commit(&instance, "Linked").await;
+        let committed_pin = pinned(&instance, "m1").await;
+        assert_eq!(
+            pinned(&instance, "m2").await,
+            committed_pin,
+            "the mounts' pins"
+        );
+        test_file_write(&instance.path.join("m2/src/Intermediate"), b"edited");
+        dirtied(&instance, "m2/src/Intermediate").await;
+        let pins = (pinned(&instance, "m1").await, pinned(&instance, "m2").await);
+        assert_ne!(pins.1, committed_pin, "the pin of the edit's mount");
+        recorded(&instance, "m1/src/Intermediate").await;
+
+        checked(&instance, &["m1/src/Intermediate"]).await;
+        assert_eq!(
+            (pinned(&instance, "m1").await, pinned(&instance, "m2").await),
+            pins,
+            "the mounts' pins after the check"
+        );
+        let edited = linked_node(
+            &instance,
+            &next_tree(&instance.repository).await,
+            "m2/src/Intermediate",
+        )
+        .await
+        .expect("the linked file");
+        assert!(edited.is_dirty_modify(), "flags {:#x}", edited.flags);
+    })
+    .await;
+}
+
+/// A new file in a link marked dirty, removed and marked dirty again pins the link to its committed
+/// revision: the linked tree holds nothing staged or marked, which a staged pin would carry.
+#[tokio::test]
+async fn dirtying_a_new_file_in_a_link_removed_again_pins_the_committed_revision() {
+    with_instance(|instance| async move {
+        committed(&instance, &["g.txt"]).await;
+        mounted(
+            &instance,
+            "lib",
+            lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7()),
+        )
+        .await;
+        test_commit(&instance, "Linked").await;
+        let committed_pin = pinned(&instance, "lib").await;
+        written(&instance, &["lib/new.txt"]);
+        dirtied(&instance, "lib/new.txt").await;
+        assert_ne!(
+            pinned(&instance, "lib").await,
+            committed_pin,
+            "the pin with the add"
+        );
+        removed(&instance, "lib/new.txt");
+
+        dirtied(&instance, "lib/new.txt").await;
+        assert_eq!(pinned(&instance, "lib").await, committed_pin, "the pin");
+    })
+    .await;
+}
+
+/// Mounts a layer at `lay`, drawn from the root of a revision of its own repository that holds
+/// nothing, with nothing staged.
+async fn layered(instance: &TestRepository) {
+    #[derive(serde::Serialize)]
+    struct LayerConfig {
+        layers: Vec<lore_revision::layer::Layer>,
+    }
+
+    let layer = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
+    let tree = State::new();
+    tree.set_revision_number(1);
+    let revision = tree
+        .serialize(
+            instance.repository.to_layer_context(layer).await,
+            &instance.write_token,
+        )
+        .await
+        .expect("the layer's revision");
+    lore_revision::util::config::save(
+        &LayerConfig {
+            layers: vec![lore_revision::layer::Layer {
+                target_path: "lay".to_string(),
+                source_path: String::new(),
+                repository: layer,
+                metadata: None,
+                current: revision,
+                staged: Hash::default(),
+            }],
+        },
+        lore_revision::layer::layer_config_path(&instance.repository).expect("the layer set path"),
+    )
+    .await
+    .expect("the layer set");
+}
+
+/// The staged revision the instance's one layer pins, zero for none.
+async fn layer_staged(instance: &TestRepository) -> Hash {
+    lore_revision::layer::list(instance.repository.clone())
+        .await
+        .expect("the layers")[0]
+        .staged
+}
+
+/// A new file in a layer marked dirty, removed and marked dirty again leaves the layer with no
+/// staged revision: the layer holds nothing staged or marked, which the next commit would commit as
+/// an empty revision of the layer.
+#[tokio::test]
+async fn dirtying_a_new_file_in_a_layer_removed_again_leaves_the_layer_unstaged() {
+    with_instance(|instance| async move {
+        committed(&instance, &["g.txt"]).await;
+        layered(&instance).await;
+        written(&instance, &["lay/new.txt"]);
+        dirtied(&instance, "lay/new.txt").await;
+        assert!(
+            !layer_staged(&instance).await.is_zero(),
+            "the layer's staged revision with the add"
+        );
+        removed(&instance, "lay/new.txt");
+
+        dirtied(&instance, "lay/new.txt").await;
+        assert!(
+            layer_staged(&instance).await.is_zero(),
+            "the layer's staged revision"
+        );
+    })
+    .await;
+}
+
+/// A check of dirty marks, by a status or by [`check_dirty`], that clears the last mark below a
+/// link keeps the link pinned to its staged revision where that revision carries a merge: the
+/// committed revision the link would go back to carries none, so the next commit would leave the
+/// merge out.
+#[tokio::test]
+async fn a_check_clearing_the_last_mark_below_a_link_carrying_a_merge_keeps_its_pin() {
+    for by_status in [true, false] {
+        with_instance(|instance| async move {
+            committed(&instance, &["g.txt", "h.txt"]).await;
+            let linked = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
+            mounted(&instance, "lib", linked).await;
+            test_commit(&instance, "Linked").await;
+            let committed_pin = pinned(&instance, "lib").await;
+            restaged(&instance, "h.txt").await;
+            dirtied(&instance, "lib/src/Intermediate").await;
+            recorded(&instance, "lib/src/Intermediate").await;
+            let linked_repository = instance.repository.to_link_context(linked).await;
+            let merging =
+                State::deserialize(linked_repository.clone(), pinned(&instance, "lib").await)
+                    .await
+                    .expect("the linked staged state");
+            merging.set_merge();
+            merging.mark_dirty();
+            let merging = merging
+                .serialize(linked_repository.clone(), &instance.write_token)
+                .await
+                .expect("the linked merge");
+            let parent = next_tree(&instance.repository).await;
+            lore_revision::link::repin_staged_mounts(
+                &parent,
+                &instance.repository,
+                linked,
+                lore_revision::lore::BranchId::default(),
+                merging,
+                |_| true,
+            )
+            .await
+            .expect("the link pinned to the merge");
+            let parent = parent
+                .serialize(instance.repository.clone(), &instance.write_token)
+                .await
+                .expect("the staged tree");
+            lore_revision::instance::store_staged_anchor(&instance.repository, parent)
+                .await
+                .expect("the staged anchor");
+            if by_status {
+                statused(
+                    &instance,
+                    lore_revision::repository::status::StatusOptions {
+                        staged: true,
+                        scan: false,
+                        check_dirty: true,
+                        reset: false,
+                        sync_point: false,
+                        revision_only: false,
+                        count: false,
+                    },
+                )
+                .await;
+            } else {
+                checked(&instance, &["lib/src/Intermediate"]).await;
+            }
+            let pin = pinned(&instance, "lib").await;
+            assert_ne!(pin, committed_pin, "status {by_status}: the link's pin");
+            let cleared = linked_node(
+                &instance,
+                &next_tree(&instance.repository).await,
+                "lib/src/Intermediate",
+            )
+            .await
+            .expect("the linked file");
+            assert!(
+                !cleared.is_dirty(),
+                "status {by_status}: flags {:#x}",
+                cleared.flags
+            );
+            assert!(
+                State::deserialize(linked_repository, pin)
+                    .await
+                    .expect("the pinned state")
+                    .is_merge(),
+                "status {by_status}: the pinned state's merge"
+            );
+        })
+        .await;
     }
 }

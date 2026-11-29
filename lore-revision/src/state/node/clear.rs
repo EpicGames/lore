@@ -438,6 +438,7 @@ fn walk_stretch(
     one: bool,
     visit: &mut impl FnMut(&Node) -> bool,
 ) -> Stretch {
+    let mut steps = crate::state::step_counting::Steps::walk();
     while let Some(mut child) = at {
         let block_index = NodeBlock::index(child);
         let mut resident: Option<Arc<NodeBlock>> = None;
@@ -461,6 +462,7 @@ fn walk_stretch(
                 hook_walk_changed(state, one);
                 return Stretch::Done(false);
             }
+            steps.step();
             if !visit(node) {
                 return Stretch::Done(false);
             }

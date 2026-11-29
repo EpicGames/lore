@@ -1820,6 +1820,43 @@ def test_layer_check_dirty_clearing_the_only_marker_clears_the_pin(new_lore_repo
 
 
 @pytest.mark.smoke
+def test_layer_dirty_check_dirty_clears_matching_markers_and_then_the_pin(
+    new_lore_repo,
+):
+    """`dirty --check-dirty` of a layer file matching its modified-time record clears its mark:
+    the layer keeps its staged pin while another marker remains, a dry run clears nothing, and
+    with the last marker gone, the pin is cleared.
+
+    Both files are marked though unchanged, and the records the sync wrote vouch for them, so the
+    check matches them without reading their content.
+    """
+    repo, _third_repo, _originals = _setup_repo_with_two_layer_files(new_lore_repo)
+    repo.dirty([THR_MOUNT_FILE, THR_OTHER_MOUNT_FILE])
+    marker_pin = _assert_layer_staged_advanced(repo, "thr")
+
+    repo.check_dirty(THR_MOUNT_FILE, dry_run=True)
+    assert _layer_config_staged(repo, "thr") == marker_pin, (
+        "Expected a dry run to leave the layer pin as it was"
+    )
+
+    repo.check_dirty(THR_MOUNT_FILE)
+    assert _assert_layer_staged_advanced(repo, "thr") != marker_pin, (
+        "Expected the layer pin moved off the state that carried the cleared marker"
+    )
+    remaining = parse_status_json(repo.status(json=True))
+    assert [e.get("path") for e in remaining] == [THR_OTHER_MOUNT_PATH], (
+        f"Expected only the marker left uncleared, got: {remaining}"
+    )
+
+    repo.check_dirty(THR_OTHER_MOUNT_FILE)
+    _assert_layer_nothing_staged(repo, "thr")
+    persisted = parse_status_json(repo.status(json=True))
+    assert persisted == [], (
+        f"Expected nothing marked once the last marker was cleared, got: {persisted}"
+    )
+
+
+@pytest.mark.smoke
 def test_layer_scan_persists_reconciled_markers_at_the_mount(new_lore_repo):
     """`status --scan` reconciles a layer's markers against the working tree and persists them.
 

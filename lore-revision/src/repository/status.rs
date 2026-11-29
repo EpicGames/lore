@@ -40,6 +40,7 @@ use crate::layer;
 use crate::link::LinkedStagedContent;
 use crate::link::LinkedState;
 use crate::link::settle_linked_staged_state;
+use crate::link::shares_mounted_node;
 use crate::link::sharing_mounts;
 use crate::lore::BranchId;
 use crate::lore::Hash;
@@ -975,7 +976,11 @@ async fn settle_cleared_links(
 
         let cleared = take_cleared(pending, link);
         let is_cleared = cleared.is_some();
-        if is_cleared && shares_mounted_node(repository, state, &links, link).await? {
+        if is_cleared
+            && shares_mounted_node(repository, state, &links, link, &[link.signature()])
+                .await
+                .forward::<StatusError>("reading a mount to settle")?
+        {
             continue;
         }
         let linked = if let Some(linked) = cleared {
@@ -1041,35 +1046,6 @@ fn take_cleared(pending: &mut Vec<LinkedState>, link: LinkReference) -> Option<L
         }
         _ => None,
     }
-}
-
-/// Whether another mount in `links`, the registry of `state`, pins `link`'s revision and exposes
-/// the node `link` exposes: a marker cleared against one working tree copy of a folder may stand
-/// for a change in the other, so neither persists the clear.
-async fn shares_mounted_node(
-    repository: &Arc<RepositoryContext>,
-    state: &State,
-    links: &[LinkReference],
-    link: LinkReference,
-) -> Result<bool, StatusError> {
-    let mounted = async |node| {
-        state
-            .node(repository.clone(), node)
-            .await
-            .forward::<StatusError>("reading a mount to settle")
-            .map(|node| node.child)
-    };
-    let others = links.iter().filter(|other| {
-        other.repository() == link.repository()
-            && other.signature() == link.signature()
-            && other.local_node() != link.local_node()
-    });
-    let (child, others) = futures::future::try_join(
-        mounted(link.local_node()),
-        futures::future::try_join_all(others.map(|other| mounted(other.local_node()))),
-    )
-    .await?;
-    Ok(others.contains(&child))
 }
 
 /// Compare a repository's own tree against its staged state below `path`, or the whole of it where

@@ -5354,6 +5354,13 @@ typedef struct lore_file_stage_move_args_t {
 typedef struct lore_file_dirty_args_t {
   // An array of paths
   struct lore_string_array_t paths;
+  // Marks a file the current revision holds only where its name as the file system spells it
+  // differs from the name Lore holds for it, a rename marked with `lore dirty move` included,
+  // its size or its mode from that revision, or its modified time from its modified-time record.
+  // A file that matches has its dirty mark cleared, unless it is staged or marked moved, or lies
+  // in a folder of a linked repository that another link also mounts. No content is read, so a
+  // file with no record, or of a FUSE instance, is marked.
+  uint8_t check_dirty;
 } lore_file_dirty_args_t;
 
 // Arguments for marking a file dirty-moved (relocates the staged node, no filesystem checks).
@@ -9606,7 +9613,12 @@ void lore_file_stage_move_async(const struct lore_global_args_t *globals,
 // Mark files as dirty in the staged state without staging their content.
 //
 // Action is determined by checking filesystem existence and current revision state
-// (modify, add, delete, or revert-add). Respects ignore and view filters.
+// (modify, add, delete, or revert-add). Respects ignore and view filters. With `check_dirty`, a
+// file the current revision holds is marked modified only where its name as the file system spells
+// it differs from the name Lore holds for it, a rename marked with `lore dirty move` included, its
+// size or its mode from that revision, or its modified time from its modified-time record, and a
+// file that matches has its dirty mark cleared, unless it is staged or marked moved, or lies in a
+// folder of a linked repository that another link also mounts.
 //
 // # Events
 //

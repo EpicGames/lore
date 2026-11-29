@@ -522,6 +522,18 @@ pub struct FileDirtyPathsArgs {
     /// Path to a targets file containing all the paths to all files
     #[clap(long, value_name = "file")]
     targets: Option<String>,
+
+    /// Mark a file the current revision holds only where its name, size, mode or modified time
+    /// changed.
+    ///
+    /// Its name as the file system spells it is compared with the name Lore holds for it, a rename
+    /// marked with `lore dirty move` included, its size and its mode with the current revision, and
+    /// its modified time with its modified-time record. A file that matches is left unmarked, and
+    /// its dirty mark is cleared unless it is staged or marked moved, or lies in a folder of a
+    /// linked repository that another link also mounts. No content is read, so a file with no
+    /// record is marked, as is each file of a FUSE instance.
+    #[clap(long, action)]
+    check_dirty: bool,
 }
 
 #[derive(Args)]
@@ -1265,7 +1277,10 @@ pub fn handle_file_dirty(globals: LoreGlobalArgs, args: &FileDirtyArgs) -> u8 {
             return 1;
         }
 
-        let dirty_args = LoreFileDirtyArgs { paths };
+        let dirty_args = LoreFileDirtyArgs {
+            paths,
+            check_dirty: u8::from(args.paths.check_dirty),
+        };
 
         return run_command(globals, dirty_args.into(), callback) as u8;
     }

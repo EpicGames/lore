@@ -91,6 +91,29 @@ pub async fn node_of(instance: &TestRepository, state: &State, node: NodeID) -> 
         .expect("the node")
 }
 
+/// The record of the node `state` holds at `path`, read in the State of the link the path crosses,
+/// or `None` where it holds none; a lookup failing other than for a missing name fails the test.
+pub async fn linked_node(
+    instance: &TestRepository,
+    state: &Arc<State>,
+    path: &str,
+) -> Option<Node> {
+    let link = match state
+        .find_node_link(instance.repository.clone(), path)
+        .await
+    {
+        Ok(link) if link.is_valid() => link,
+        Ok(_) => return None,
+        Err(error) if error.is_node_not_found() => return None,
+        Err(error) => panic!("{path}: {error}"),
+    };
+    let (repository, held) = link
+        .resolve(instance.repository.clone(), state.clone())
+        .await
+        .expect("the State holding the node");
+    Some(held.node(repository, link.node).await.expect("the node"))
+}
+
 /// Renames `from` to `to` below `instance`'s working tree.
 pub fn rename(instance: &TestRepository, from: &str, to: &str) {
     std::fs::rename(instance.path.join(from), instance.path.join(to)).expect("the move on disk");
@@ -187,9 +210,29 @@ pub async fn dirtied(instance: &TestRepository, path: &str) -> Arc<State> {
     staged(instance, signature).await
 }
 
-/// Scans the whole working tree, as `lore status --scan` does, recording first the metadata of
-/// the instance's branch that a status reads.
+/// Scans the whole working tree, as `lore status --scan` does ([`statused`]).
 pub async fn scanned(instance: &TestRepository) {
+    statused(
+        instance,
+        lore_revision::repository::status::StatusOptions {
+            staged: true,
+            scan: true,
+            check_dirty: false,
+            reset: false,
+            sync_point: false,
+            revision_only: false,
+            count: false,
+        },
+    )
+    .await;
+}
+
+/// Runs a status of the whole working tree with `options`, recording first the metadata of the
+/// instance's branch that a status reads.
+pub async fn statused(
+    instance: &TestRepository,
+    options: lore_revision::repository::status::StatusOptions,
+) {
     let (_, branch) = lore_revision::instance::load_current_anchor_boxed(&instance.repository)
         .await
         .expect("the current anchor");
@@ -211,21 +254,9 @@ pub async fn scanned(instance: &TestRepository) {
     lore_revision::branch::mutable_store_metadata(instance.repository.clone(), branch, hash)
         .await
         .expect("the branch metadata recorded");
-    lore_revision::repository::status::status_boxed(
-        instance.repository.clone(),
-        None,
-        lore_revision::repository::status::StatusOptions {
-            staged: true,
-            scan: true,
-            check_dirty: false,
-            reset: false,
-            sync_point: false,
-            revision_only: false,
-            count: false,
-        },
-    )
-    .await
-    .expect("the scan");
+    lore_revision::repository::status::status_boxed(instance.repository.clone(), None, options)
+        .await
+        .expect("the status");
 }
 
 /// Asserts that the instance's staged tree, where it holds one, marks no node dirty with an action

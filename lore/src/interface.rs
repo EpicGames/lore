@@ -2856,7 +2856,12 @@ pub type LoreFileDirtyArgs = crate::file::LoreFileDirtyArgs;
 /// Mark files as dirty in the staged state without staging their content.
 ///
 /// Action is determined by checking filesystem existence and current revision state
-/// (modify, add, delete, or revert-add). Respects ignore and view filters.
+/// (modify, add, delete, or revert-add). Respects ignore and view filters. With `check_dirty`, a
+/// file the current revision holds is marked modified only where its name as the file system spells
+/// it differs from the name Lore holds for it, a rename marked with `lore dirty move` included, its
+/// size or its mode from that revision, or its modified time from its modified-time record, and a
+/// file that matches has its dirty mark cleared, unless it is staged or marked moved, or lies in a
+/// folder of a linked repository that another link also mounts.
 ///
 /// # Events
 ///

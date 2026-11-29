@@ -396,9 +396,9 @@ pub mod lock_counting {
 /// Counts of the chain nodes a find by name ([`State::find_subnode`],
 /// [`State::find_subnode_resident`]) steps through, while enabled, per thread and process-wide,
 /// so a test can show what a path's finds cost, and apart from them those a children walk steps
-/// through (a listing, a search since a mark). A find or a walk counts its steps locally and adds
-/// them once as it ends, on the thread it ends on. Disabled, it costs one relaxed load of a flag
-/// nothing writes. Built with `test-util` only.
+/// through (a listing, a search since a mark, a clear's check of a directory's children). A find
+/// or a walk counts its steps locally and adds them once as it ends, on the thread it ends on.
+/// Disabled, it costs one relaxed load of a flag nothing writes. Built with `test-util` only.
 #[cfg(feature = "test-util")]
 pub mod step_counting {
     use std::cell::Cell;
@@ -7458,17 +7458,29 @@ pub(crate) async fn rebase_staged_state_in(
     };
 
     let state_current = State::deserialize(repository.clone(), new_current_signature).await?;
-    let signature = crate::file::dirty::dirty_drawn_paths_in(
-        operation,
-        repository,
-        state_current.clone(),
-        state_current,
-        (mount, source),
-        &paths,
-        mask,
-        realized,
-    )
-    .await
+    let signature = if realized {
+        crate::file::dirty::dirty_drawn_paths_in::<crate::file::dirty::ContentCheck>(
+            operation,
+            repository,
+            state_current.clone(),
+            state_current,
+            (mount, source),
+            &paths,
+            mask,
+        )
+        .await
+    } else {
+        crate::file::dirty::dirty_drawn_paths_in::<crate::file::dirty::MarkEvery>(
+            operation,
+            repository,
+            state_current.clone(),
+            state_current,
+            (mount, source),
+            &paths,
+            mask,
+        )
+        .await
+    }
     .forward::<StateError>("Failed to apply dirty paths during staged rebase")?;
 
     Ok((signature != new_current_signature).then_some(signature))
@@ -11490,18 +11502,13 @@ pub async fn file_modification(
     }
 
     let by_time = !force_check_hash && !operation.holds_state();
-    let node_mtime = if by_time {
-        file_modified_time(repository.clone(), file_path).await
-    } else {
-        0
-    };
-    if by_time && file_mtime == node_mtime {
+    if by_time && recorded_time_matches(&repository, file_path, file_mtime).await {
         lore_trace!("File {file_path} unmodified, size {file_size} and mtime {file_mtime} match");
         return Ok(FileModification::UnmodifiedByMtime);
     }
 
     lore_trace!(
-        "Hash check file {file_path} - file size {file_size} node size {node_size}, file mtime {file_mtime}, node mtime {node_mtime}, force {force_check_hash}"
+        "Hash check file {file_path} - file size {file_size} node size {node_size}, file mtime {file_mtime}, force {force_check_hash}"
     );
 
     Ok(
@@ -11521,6 +11528,17 @@ pub async fn file_modification(
             NodeComparison::Unreadable => FileModification::Unreadable,
         },
     )
+}
+
+/// Whether the time recorded for `file_path` vouches for a file whose modified time is
+/// `file_mtime`: a record equal to it. No record, which reads as zero, vouches for none.
+pub(crate) async fn recorded_time_matches(
+    repository: &Arc<RepositoryContext>,
+    file_path: &impl WalkPath,
+    file_mtime: u64,
+) -> bool {
+    let recorded = file_modified_time(repository.clone(), file_path).await;
+    recorded != 0 && recorded == file_mtime
 }
 
 /// How the file on disk compares to `node`, recording the modified time when a hash check is

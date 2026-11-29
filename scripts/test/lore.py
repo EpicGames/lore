@@ -2429,6 +2429,21 @@ class Lore:
             ["dirty"] + paths + (["--targets", targets] if targets else []), **kwargs
         )
 
+    def check_dirty(
+        self,
+        paths: str | list[str] | Path | list[Path] | None = None,
+        targets: str | None = None,
+        relative_paths: bool = False,
+        **kwargs: Unpack[GlobalOptions],
+    ):
+        paths = self._paths_arg(paths, relative_paths)
+        return self.run(
+            ["dirty", "--check-dirty"]
+            + paths
+            + (["--targets", targets] if targets else []),
+            **kwargs,
+        )
+
     def dirty_move(self, from_path: str, to_path: str, **kwargs: Unpack[GlobalOptions]):
         return self.run(
             [

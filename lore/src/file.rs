@@ -3,6 +3,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use futures::future::Either;
 use lore_base::types::Address;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
@@ -710,6 +711,13 @@ fn stage_move_local(
 pub struct LoreFileDirtyArgs {
     /// An array of paths
     pub paths: LoreArray<LoreString>,
+    /// Marks a file the current revision holds only where its name as the file system spells it
+    /// differs from the name Lore holds for it, a rename marked with `lore dirty move` included,
+    /// its size or its mode from that revision, or its modified time from its modified-time record.
+    /// A file that matches has its dirty mark cleared, unless it is staged or marked moved, or lies
+    /// in a folder of a linked repository that another link also mounts. No content is read, so a
+    /// file with no record, or of a FUSE instance, is marked.
+    pub check_dirty: u8,
 }
 
 pub fn dirty(
@@ -730,7 +738,13 @@ fn dirty_local(
         callback,
         args,
         dirty,
-        move |repository, _token, args| file::dirty::dirty(repository, args.paths),
+        move |repository, _token, args| {
+            if args.check_dirty != 0 {
+                Either::Left(file::dirty::check_dirty(repository, args.paths))
+            } else {
+                Either::Right(file::dirty::dirty(repository, args.paths))
+            }
+        },
     )
 }
 

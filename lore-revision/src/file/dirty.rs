@@ -4,6 +4,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use futures::FutureExt;
 use futures::future::Either;
 use lore_error_set::prelude::*;
 use smallvec::SmallVec;
@@ -17,6 +18,7 @@ use crate::file::stage::route_layer_paths;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
+use crate::fs::filesystem_provider::CaseLookup;
 use crate::fs::filesystem_provider::DirectoryEntry;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
@@ -32,6 +34,7 @@ use crate::link::group_by;
 use crate::link::mounts_holding_changes;
 use crate::link::open_shared_linked_state;
 use crate::link::settle_linked_staged_state;
+use crate::link::shares_mounted_node;
 use crate::link::sharing_mounts;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
@@ -41,6 +44,7 @@ use crate::lore_trace;
 use crate::lore_warn;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
+use crate::node::NodeBlock;
 use crate::node::NodeExtFlags;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
@@ -66,10 +70,12 @@ use crate::state::Ext;
 use crate::state::LinkReference;
 use crate::state::Mark;
 use crate::state::NameChange;
+use crate::state::OwnFlags;
 use crate::state::Return;
 use crate::state::ReturnOptions;
 use crate::state::State;
 use crate::state::StateNodeChildrenIterator;
+use crate::state::recorded_time_matches;
 use crate::util::path::RelativePath;
 
 #[error_set]
@@ -127,6 +133,8 @@ pub struct DirtyStats {
     pub modify_count: std::sync::atomic::AtomicU64,
     pub add_count: std::sync::atomic::AtomicU64,
     pub delete_count: std::sync::atomic::AtomicU64,
+    /// How many stale marks a walk checking records cleared ([`check_dirty`]).
+    pub clear_count: std::sync::atomic::AtomicU64,
     /// How many paths ran through a node that is no directory, which the walk did not mark.
     through_count: std::sync::atomic::AtomicU64,
     /// What the first of them was, as [`skip_through_no_directory`] words it.
@@ -146,6 +154,57 @@ pub async fn dirty(
     repository: Arc<RepositoryContext>,
     paths: LoreArray<LoreString>,
 ) -> Result<Hash, DirtyError> {
+    let relative_paths = relative_user_paths(&repository, &paths).await?;
+    dirty_relative_paths(repository, relative_paths).await
+}
+
+/// Mark files as dirty in the staged state as [`dirty`] does, except a file both the working tree
+/// and the current revision hold: it is marked modified only where its size or mode differs from
+/// that revision, its modified time from its modified-time record, or its name as the file system
+/// spells it from the name the trees hold it by, and a file that matches has its dirty mark
+/// cleared, unless it is staged or marked moved, or lies below a link mount whose node another
+/// mount of the same repository exposes. No content is read, so a file with no record, or one a
+/// provider holding its state serves, is marked.
+///
+/// Where the instance's staged tree is left holding nothing staged or dirty, with no merge,
+/// cherry-pick or revert in progress, its staged anchor is deleted and the call answers the current
+/// revision.
+pub async fn check_dirty(
+    repository: Arc<RepositoryContext>,
+    paths: LoreArray<LoreString>,
+) -> Result<Hash, DirtyError> {
+    let relative_paths = relative_user_paths(&repository, &paths).await?;
+    with_operation(repository.file_system(), async |operation| {
+        let marked = mark_paths_in_operation::<RecordCheck>(
+            &operation,
+            repository.clone(),
+            relative_paths,
+            None,
+        )
+        .await?;
+        if let Some(staged) = &marked.changed
+            && !staged.is_merge_or_cherry_pick_or_revert()
+            && !staged
+                .node_has_staged_or_dirty_children(repository.clone(), ROOT_NODE)
+                .await
+                .forward::<DirtyError>("Failed to read the staged tree's root")?
+        {
+            crate::instance::delete_staged_anchor(&repository)
+                .await
+                .forward::<DirtyError>("Failed to delete staged anchor")?;
+            return Ok(marked.current_revision);
+        }
+        marked.anchored(&repository).await
+    })
+    .await
+}
+
+/// `paths`, each relative to the root of `repository`. A path that does not land inside the
+/// repository is reported ignored and left out.
+async fn relative_user_paths(
+    repository: &RepositoryContext,
+    paths: &LoreArray<LoreString>,
+) -> Result<Vec<RelativePath>, DirtyError> {
     let mut relative_paths: Vec<RelativePath> = Vec::with_capacity(paths.as_slice().len());
     for path in paths.as_slice().iter() {
         if let Ok(rp) = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
@@ -156,8 +215,7 @@ pub async fn dirty(
             lore_trace!("Ignoring invalid path: {path}");
         }
     }
-
-    dirty_relative_paths(repository, relative_paths).await
+    Ok(relative_paths)
 }
 
 /// Apply dirty markers for already-resolved relative paths. Skips the
@@ -238,12 +296,49 @@ pub(crate) struct MovedNode {
 /// the paths' marks in one save: a path replayed first would add a node at the path a move then
 /// takes its node to. The path of each move that cannot be marked again is replayed with the
 /// paths, and the path of a node a move marked again replaced is not.
-pub(crate) async fn dirty_relative_paths_in_operation(
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+pub(crate) fn dirty_relative_paths_in_operation<'a>(
+    operation: &'a Arc<InstanceOperationImpl>,
+    repository: Arc<RepositoryContext>,
+    paths: Vec<RelativePath>,
+    carried: Option<&'a CarriedMarks>,
+) -> impl Future<Output = Result<Hash, DirtyError>> + Send + 'a {
+    mark_paths_in_operation::<MarkEvery>(operation, repository.clone(), paths, carried)
+        .then(move |marked| async move { marked?.anchored(&repository).await })
+}
+
+/// What [`mark_paths_in_operation`] left of an instance's staged tree.
+struct Marked {
+    /// The staged tree's signature.
+    signature: Hash,
+    /// The revision the instance is on.
+    current_revision: Hash,
+    /// The staged tree, where its signature differs from the current revision's and from the one
+    /// the instance had staged: only such a tree is anchored.
+    changed: Option<Arc<State>>,
+}
+
+impl Marked {
+    /// Anchors the staged tree where it changed, and answers its signature.
+    async fn anchored(self, repository: &Arc<RepositoryContext>) -> Result<Hash, DirtyError> {
+        if self.changed.is_some() {
+            crate::instance::store_staged_anchor(repository, self.signature)
+                .await
+                .forward::<DirtyError>("Failed to serialize staged anchor")?;
+        }
+        Ok(self.signature)
+    }
+}
+
+/// [`dirty_relative_paths_in_operation`] settling each file both the working tree and the current
+/// revision hold by `C`, leaving the staged anchor to the caller.
+async fn mark_paths_in_operation<C: FileCheck>(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     mut paths: Vec<RelativePath>,
     carried: Option<&CarriedMarks>,
-) -> Result<Hash, DirtyError> {
+) -> Result<Marked, DirtyError> {
     let moves = carried.map_or(&[][..], |carried| &carried.moves[..]);
     // The walk reaches a node by name hash, which folds case, so a path through the repository's
     // own directory is dropped here rather than resolved to a node a revision holds by that name.
@@ -300,7 +395,7 @@ pub(crate) async fn dirty_relative_paths_in_operation(
 
     let mask = (!layers.is_empty()).then(|| Arc::new(layer::mount_paths(&layers)));
 
-    let signature = dirty_relative_paths_in_masked(
+    let signature = dirty_relative_paths_in_masked::<C>(
         operation,
         repository.clone(),
         state_current,
@@ -322,7 +417,7 @@ pub(crate) async fn dirty_relative_paths_in_operation(
     };
 
     for (layer_index, remains) in layer_jobs {
-        dirty_into_layer(
+        dirty_into_layer::<C>(
             operation,
             repository.clone(),
             &layers[layer_index],
@@ -333,13 +428,13 @@ pub(crate) async fn dirty_relative_paths_in_operation(
 
     // Current is never anchored as staged, and matching either input state
     // means nothing was dirtied.
-    if signature != current_revision && signature != staged_revision {
-        crate::instance::store_staged_anchor(&repository, signature)
-            .await
-            .forward::<DirtyError>("Failed to serialize staged anchor")?;
-    }
-
-    Ok(signature)
+    let changed =
+        (signature != current_revision && signature != staged_revision).then_some(state_staged);
+    Ok(Marked {
+        signature,
+        current_revision,
+        changed,
+    })
 }
 
 /// Marks again in `state_staged`, staged on `state_current`, what a commit carries past it beside
@@ -509,7 +604,10 @@ async fn staged_apart(
 /// Each `remain` names a path below the layer's mount, which the layer draws from the same offset
 /// below its source. The subtree is named by its node in each of the layer's trees, so the walk
 /// carries the mount path alone and the layer's own spelling never leaves this function.
-async fn dirty_into_layer(
+///
+/// A staged tree left holding nothing, as a cleared mark or a discarded add can leave it, is stored
+/// as no staged revision ([`layer::store_staged_or_clear`]). A dry run stores nothing.
+async fn dirty_into_layer<C: FileCheck>(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     layer: &layer::Layer,
@@ -531,16 +629,18 @@ async fn dirty_into_layer(
 
     let current_revision = layer_state.state_current.revision();
 
-    let mut walk = DirtyWalk::new(
-        operation.clone(),
-        layer_state.repository.clone(),
-        layer_state.state_current.clone(),
-        layer_state.state_staged.clone(),
-        Arc::new(DirtyStats::default()),
-        None,
-    )
-    .await?;
-    walk.mount = Some(Box::new(Mount {
+    let mut walk = CheckedWalk::<C>::new(
+        DirtyWalk::new(
+            operation.clone(),
+            layer_state.repository.clone(),
+            layer_state.state_current.clone(),
+            layer_state.state_staged.clone(),
+            Arc::new(DirtyStats::default()),
+            None,
+        )
+        .await?,
+    );
+    walk.walk.mount = Some(Box::new(Mount {
         at: mount_path.clone(),
         source: source_path.clone(),
     }));
@@ -574,32 +674,23 @@ async fn dirty_into_layer(
 
     state_staged.reparent_onto(current_revision);
 
+    if execution_context().globals().dry_run() {
+        return Ok(());
+    }
     let token = repository
         .try_write_token()
         .expect("dirty requires write access");
-    let signature = state_staged
-        .serialize(layer_state.repository.clone(), token)
-        .await
-        .forward::<DirtyError>("Failed to serialize layer staged revision state")?;
-
-    if signature != layer.current && !execution_context().globals().dry_run() {
-        layer::store_layer_staged(
-            repository.clone(),
-            token,
-            layer.target_path.as_str(),
-            layer.repository,
-            signature,
-        )
+    let signature = layer::store_staged_or_clear(repository.clone(), token, layer, &layer_state)
         .await
         .forward::<DirtyError>("Failed to store layer staged state")?;
-    }
 
     lore_debug!(
-        "Dirtied {} paths in layer at {}, staged {signature}",
+        "Dirtied {} paths in layer at {}, {} marks cleared, staged {signature}",
         stats.modify_count.load(Ordering::Relaxed)
             + stats.add_count.load(Ordering::Relaxed)
             + stats.delete_count.load(Ordering::Relaxed),
-        layer.target_path
+        layer.target_path,
+        stats.clear_count.load(Ordering::Relaxed)
     );
 
     Ok(())
@@ -621,7 +712,7 @@ pub(crate) async fn dirty_relative_paths_in(
     paths: Vec<RelativePath>,
 ) -> Result<Hash, DirtyError> {
     with_operation(repository.file_system(), async |operation| {
-        dirty_relative_paths_in_masked(
+        dirty_relative_paths_in_masked::<MarkEvery>(
             &operation,
             repository,
             state_current,
@@ -636,8 +727,9 @@ pub(crate) async fn dirty_relative_paths_in(
 
 /// [`dirty_relative_paths_in`] with the layer mount subtrees the parent walk must not descend
 /// into, so layer content is never enqueued as parent nodes, against `operation`, the one the
-/// call reads the working tree through.
-async fn dirty_relative_paths_in_masked(
+/// call reads the working tree through, settling each file both the working tree and the current
+/// revision hold by `C`.
+async fn dirty_relative_paths_in_masked<C: FileCheck>(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
@@ -645,7 +737,7 @@ async fn dirty_relative_paths_in_masked(
     paths: Vec<RelativePath>,
     mask: Option<Arc<Vec<String>>>,
 ) -> Result<Hash, DirtyError> {
-    dirty_drawn_paths_in(
+    dirty_drawn_paths_in::<C>(
         operation,
         repository,
         state_current,
@@ -656,7 +748,6 @@ async fn dirty_relative_paths_in_masked(
             .map(|path| (path.clone(), path))
             .collect::<Vec<_>>(),
         mask,
-        false,
     )
     .await
 }
@@ -664,12 +755,10 @@ async fn dirty_relative_paths_in_masked(
 /// [`dirty_relative_paths_in_masked`] for a tree drawn from `source_path` to `mount_path`, each of
 /// `paths` pairing the names below `source_path` with the working-tree path that holds them.
 ///
-/// `compare` marks a file the working tree and the current revision both hold only where its
-/// content differs, for a caller whose recorded modified times speak for the current revision.
-/// A path running through a node that is no directory is left unmarked, with one warning
+/// Each file both the working tree and the current revision hold is settled by `C`. A path
+/// running through a node that is no directory is left unmarked, with one warning
 /// ([`warn_through_no_directory`]).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn dirty_drawn_paths_in(
+pub(crate) async fn dirty_drawn_paths_in<C: FileCheck>(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
@@ -677,22 +766,22 @@ pub(crate) async fn dirty_drawn_paths_in(
     (mount_path, source_path): (&RelativePath, &RelativePath),
     paths: &[(RelativePath, RelativePath)],
     mask: Option<Arc<Vec<String>>>,
-    compare: bool,
 ) -> Result<Hash, DirtyError> {
     let current_revision = state_current.revision();
 
-    let mut walk = DirtyWalk::new(
-        operation.clone(),
-        repository.clone(),
-        state_current,
-        state_staged,
-        Arc::new(DirtyStats::default()),
-        mask,
-    )
-    .await?;
-    walk.compare = compare;
+    let mut walk = CheckedWalk::<C>::new(
+        DirtyWalk::new(
+            operation.clone(),
+            repository.clone(),
+            state_current,
+            state_staged,
+            Arc::new(DirtyStats::default()),
+            mask,
+        )
+        .await?,
+    );
     if !mount_path.is_empty() || !source_path.is_empty() {
-        walk.mount = Some(Box::new(Mount {
+        walk.walk.mount = Some(Box::new(Mount {
             at: mount_path.clone(),
             source: source_path.clone(),
         }));
@@ -714,11 +803,14 @@ pub(crate) async fn dirty_drawn_paths_in(
     let modify = stats.modify_count.load(Ordering::Relaxed);
     let add = stats.add_count.load(Ordering::Relaxed);
     let delete = stats.delete_count.load(Ordering::Relaxed);
-    let total = modify + add + delete;
+    let clear = stats.clear_count.load(Ordering::Relaxed);
 
-    lore_debug!("Dirtied {total} paths: {modify} modified, {add} added, {delete} deleted");
+    lore_debug!(
+        "Dirtied {} paths: {modify} modified, {add} added, {delete} deleted, {clear} marks cleared",
+        modify + add + delete
+    );
 
-    if total == 0 {
+    if modify + add + delete + clear == 0 {
         return Ok(state_staged.revision());
     }
 
@@ -743,7 +835,7 @@ pub(crate) async fn dirty_drawn_paths_in(
 /// marked spells them as — which is what a layer drawn from somewhere other than its mount
 /// needs.
 #[lore_macro::test_pub]
-struct DirtyWalk {
+pub(crate) struct DirtyWalk {
     /// The operation the whole call reads the working tree through. A layer's or link's walk
     /// marks its own trees while its paths and its filesystem are the parent's, so this is the
     /// parent's operation whatever `repository` names. `None` for a walk that marks deletions
@@ -755,31 +847,75 @@ struct DirtyWalk {
     stats: Arc<DirtyStats>,
     mask: Option<Arc<Vec<String>>>,
     link_references: Vec<LinkReference>,
-    linked: Arc<LinkedWalks>,
-    /// Whether a file both the working tree and the current revision hold is marked only where it
-    /// differs.
-    compare: bool,
     /// Where a layer's or link's walk mounts its tree, `None` for the instance's own, whose paths
     /// the walk spells as the tree holds them.
     mount: Option<Box<Mount>>,
 }
 
+/// A [`DirtyWalk`] that settles each file both the working tree and the current revision hold by
+/// its check, with the walks of the links it enters.
+#[lore_macro::test_pub]
+struct CheckedWalk<C> {
+    walk: DirtyWalk,
+    linked: Arc<LinkedWalks<C>>,
+    check: C,
+}
+
+impl<C: FileCheck> CheckedWalk<C> {
+    /// `walk`, as a call starts it, settling files by `C`'s default check.
+    #[lore_macro::test_pub]
+    fn new(walk: DirtyWalk) -> Self {
+        CheckedWalk {
+            walk,
+            linked: Default::default(),
+            check: C::default(),
+        }
+    }
+}
+
+impl<C> std::ops::Deref for CheckedWalk<C> {
+    type Target = DirtyWalk;
+
+    fn deref(&self) -> &DirtyWalk {
+        &self.walk
+    }
+}
+
 /// The walks of the links a tree holds, which the walks of every mount of that tree share.
-#[derive(Default)]
-struct LinkedWalks {
+struct LinkedWalks<C> {
     /// The trees each linked repository's mounts share, by repository.
-    trees: SharedByPin<RepositoryId, LinkedTrees>,
+    trees: SharedByPin<RepositoryId, LinkedTrees<C>>,
     /// The walk of each mount, by its link row.
-    mounts: parking_lot::Mutex<Vec<(LinkReference, Arc<DirtyWalk>)>>,
+    mounts: parking_lot::Mutex<Vec<(LinkReference, Arc<CheckedWalk<C>>)>>,
+}
+
+impl<C> Default for LinkedWalks<C> {
+    fn default() -> Self {
+        LinkedWalks {
+            trees: SharedByPin::default(),
+            mounts: parking_lot::Mutex::default(),
+        }
+    }
 }
 
 /// The trees the walks of every mount of one linked repository mark.
 #[derive(Clone)]
-struct LinkedTrees {
+struct LinkedTrees<C> {
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
-    linked: Arc<LinkedWalks>,
+    linked: Arc<LinkedWalks<C>>,
+}
+
+impl<C> LinkedTrees<C> {
+    /// The pins of the mounts that share these trees: the staged tree's revision and the revision
+    /// it is staged on.
+    fn pins(&self) -> [Hash; 2] {
+        [
+            self.state_staged.revision(),
+            self.state_staged.committed_revision(),
+        ]
+    }
 }
 
 /// Where a layer's or link's walk mounts its tree: the path the walk spells for the node its paths
@@ -817,8 +953,6 @@ impl DirtyWalk {
             stats,
             mask,
             link_references,
-            linked: Default::default(),
-            compare: false,
             mount: None,
         })
     }
@@ -842,8 +976,6 @@ impl DirtyWalk {
             stats: Arc::new(DirtyStats::default()),
             mask: None,
             link_references: Vec::new(),
-            linked: Default::default(),
-            compare: false,
             mount: None,
         }
     }
@@ -866,7 +998,7 @@ impl DirtyWalk {
 /// The node a path names in each tree, `INVALID_NODE` where a tree holds none.
 #[lore_macro::test_pub]
 #[derive(Clone, Copy)]
-struct DirtyNodes {
+pub(crate) struct DirtyNodes {
     current: NodeID,
     staged: NodeID,
 }
@@ -954,8 +1086,8 @@ async fn staged_node(walk: &DirtyWalk, nodes: DirtyNodes) -> Option<Node> {
 /// describe is an error and not an absent path: reading it as absent would mark a file that is
 /// there as deleted.
 #[lore_macro::test_pub]
-async fn dirty_named_path(
-    walk: &DirtyWalk,
+async fn dirty_named_path<C: FileCheck>(
+    walk: &CheckedWalk<C>,
     base: DirtyNodes,
     names: &RelativePath,
     path: &RelativePath,
@@ -970,8 +1102,8 @@ async fn dirty_named_path(
 /// [`dirty_named_path`] past the answer its parent gives, `parent` being the filter verdict at the
 /// parent, `force` whether the walk is forced past the filter, and `pruned` whether the filter
 /// leaves out the path whatever it holds.
-async fn dirty_resolved_path(
-    walk: &DirtyWalk,
+async fn dirty_resolved_path<C: FileCheck>(
+    walk: &CheckedWalk<C>,
     base: DirtyNodes,
     names: &RelativePath,
     path: &RelativePath,
@@ -1052,7 +1184,7 @@ async fn dirty_resolved_path(
                 FilterMode::TRACKED.absence(true),
             )
         };
-        let staged_parent = StagedParent::below(base.staged, names.parent());
+        let staged_parent = StagedParent::below(base.staged, names.parent().unwrap_or_default());
         if excluded {
             lore_trace!("Path excluded by filter: {}", path.as_str());
             if !info.exists() || !holds_any(nodes) {
@@ -1097,8 +1229,8 @@ fn holds_any(nodes: DirtyNodes) -> bool {
 ///
 /// A cold path, which its callers box: a walk meets it only for an entry the filter leaves out
 /// where the trees hold a node.
-async fn dirty_replaced_node(
-    walk: &DirtyWalk,
+async fn dirty_replaced_node<C: FileCheck>(
+    walk: &CheckedWalk<C>,
     (nodes, staged): (DirtyNodes, Option<Node>),
     parent: StagedParent<'_>,
     path: &RelativePath,
@@ -1178,12 +1310,12 @@ async fn tracks(
 
 /// The walk marking the trees of the link `reference` names, pinned at `pin` and mounted at `at`,
 /// opened once per call and mount path, and the nodes it starts from.
-async fn linked_walk(
-    walk: &DirtyWalk,
+async fn linked_walk<C: FileCheck>(
+    walk: &CheckedWalk<C>,
     reference: LinkReference,
     pin: NodeLink,
     at: &str,
-) -> Result<(Arc<DirtyWalk>, DirtyNodes), DirtyError> {
+) -> Result<(Arc<CheckedWalk<C>>, DirtyNodes), DirtyError> {
     let cached = walk
         .linked
         .mounts
@@ -1200,7 +1332,7 @@ async fn linked_walk(
     let linked = if let Some(linked) = cached {
         linked
     } else {
-        let linked = Arc::new(Box::pin(open_linked_walk(walk, pin, at)).await?);
+        let linked = Arc::new(Box::pin(open_linked_walk(walk, &reference, pin, at)).await?);
         walk.linked.mounts.lock().push((reference, linked.clone()));
         linked
     };
@@ -1212,24 +1344,21 @@ async fn linked_walk(
     Ok((linked, base))
 }
 
-/// The walk marking the trees of the link pinned at `pin` and mounted at `at`, opened for
-/// [`linked_walk`]. Boxed there, as each link opens one walk a call.
-async fn open_linked_walk(
-    walk: &DirtyWalk,
+/// The walk marking the trees of the link `reference` names, pinned at `pin` and mounted at `at`,
+/// opened for [`linked_walk`] with the check `walk`'s check gives it ([`FileCheck::linked`]).
+/// Boxed there, as each link opens one walk a call.
+async fn open_linked_walk<C: FileCheck>(
+    walk: &CheckedWalk<C>,
+    reference: &LinkReference,
     pin: NodeLink,
     at: &str,
-) -> Result<DirtyWalk, DirtyError> {
+) -> Result<CheckedWalk<C>, DirtyError> {
     let trees = walk
         .linked
         .trees
         .get_or_open(
             (pin.repository, pin.revision),
-            |trees| {
-                [
-                    trees.state_staged.revision(),
-                    trees.state_staged.committed_revision(),
-                ]
-            },
+            LinkedTrees::pins,
             || async {
                 let staged = open_shared_linked_state(
                     &walk.repository,
@@ -1250,6 +1379,7 @@ async fn open_linked_walk(
             },
         )
         .await?;
+    let check = walk.check.linked(walk, reference, trees.pins()).await?;
     let LinkedTrees {
         repository,
         state_current,
@@ -1270,21 +1400,23 @@ async fn open_linked_walk(
         None,
     )
     .await?;
-    walk_linked.compare = walk.compare;
-    walk_linked.linked = linked;
     walk_linked.mount = Some(Box::new(Mount {
         at: RelativePath::new_from_clean_parts(at, ""),
         source,
     }));
-    Ok(walk_linked)
+    Ok(CheckedWalk {
+        walk: walk_linked,
+        linked,
+        check,
+    })
 }
 
 /// The trees the mounts of `linked` marking `state_staged` mark, with the revision it is staged on.
-async fn open_linked_trees(
+async fn open_linked_trees<C>(
     walk: &DirtyWalk,
     linked: RepositoryId,
     state_staged: Arc<State>,
-) -> Result<LinkedTrees, DirtyError> {
+) -> Result<LinkedTrees<C>, DirtyError> {
     let repository = walk.repository.to_link_context(linked).await;
     let committed = state_staged.committed_revision();
     let state_current = if committed == state_staged.revision() {
@@ -1303,8 +1435,9 @@ async fn open_linked_trees(
 }
 
 /// Pin the mounts of each repository the walk marked inside to its linked staged state, innermost
-/// first.
-async fn repin_dirty_links(walk: &DirtyWalk) -> Result<(), DirtyError> {
+/// first, or to its committed revision where that state holds nothing staged or dirty and has no
+/// merge, cherry-pick or revert in progress.
+async fn repin_dirty_links<C: FileCheck>(walk: &CheckedWalk<C>) -> Result<(), DirtyError> {
     let mounts = std::mem::take(&mut *walk.linked.mounts.lock());
     if mounts.is_empty() {
         return Ok(());
@@ -1337,14 +1470,13 @@ async fn repin_dirty_links(walk: &DirtyWalk) -> Result<(), DirtyError> {
         )
         .await
         .forward::<DirtyError>("Failed to read the mounts the walk marked")?;
-        // A walk only adds markers, so a state it mutated holds one.
         settle_linked_staged_state(
             &walk.state_staged,
             walk.repository.clone(),
             sharing_mounts(&linked.state_staged, &holding),
             reference.branch,
             &(linked.repository.clone(), linked.state_staged.clone()),
-            LinkedStagedContent::Dirty,
+            LinkedStagedContent::of(&linked.state_staged, &linked.repository).await,
             token,
         )
         .await
@@ -1358,8 +1490,9 @@ async fn repin_dirty_links(walk: &DirtyWalk) -> Result<(), DirtyError> {
 /// A walk descending a directory holds that directory's node and names nothing further. A path a
 /// caller names outright has ancestors nothing has visited, so `names` reaches from the node the
 /// walk starts at down to the path's parent.
+#[lore_macro::test_pub]
 #[derive(Clone, Copy)]
-struct StagedParent<'a> {
+pub(crate) struct StagedParent<'a> {
     base: NodeID,
     names: Option<&'a str>,
 }
@@ -1371,8 +1504,17 @@ impl<'a> StagedParent<'a> {
     }
 
     /// The node `names` reaches from `base`, for a path a caller named outright.
-    fn below(base: NodeID, names: Option<&'a str>) -> Self {
-        StagedParent { base, names }
+    fn below(base: NodeID, names: &'a str) -> Self {
+        StagedParent {
+            base,
+            names: Some(names),
+        }
+    }
+
+    /// Whether the path is one a caller named, spelled as the caller spelled it rather than as the
+    /// file system holds it.
+    fn named(self) -> bool {
+        self.names.is_some()
     }
 
     /// The directory node, creating the ones that lead to it where the staged tree lacks them, or
@@ -1519,15 +1661,17 @@ async fn dirty_directory_node(
 ///
 /// `staged` is the node `nodes` names in the staged tree, and `info` what the working tree holds at
 /// `relative_path`, as the caller read them. A file the staged tree marks moved and not staged is
-/// marked modified as well, keeping its move ([`content_change`]).
+/// marked modified as well, keeping its move ([`content_change`]). A file the walk's check matches
+/// is settled by it only where the file system spells its name as the trees hold it
+/// ([`spelled_as_held`]).
 ///
 /// `states` is the filter verdict the caller reached for `relative_path`, which
 /// the recursions below inherit instead of folding the path again per node.
 ///
 /// Answers whether it added a node to the staged directory `parent` reaches, prepending it there.
 #[allow(clippy::too_many_arguments)]
-async fn dirty_path(
-    walk: &DirtyWalk,
+async fn dirty_path<C: FileCheck>(
+    walk: &CheckedWalk<C>,
     nodes: DirtyNodes,
     staged: Option<Node>,
     parent: StagedParent<'_>,
@@ -1540,7 +1684,7 @@ async fn dirty_path(
         state_staged,
         mask,
         ..
-    } = walk;
+    } = &walk.walk;
 
     if let Some(mask) = mask.as_deref()
         && is_path_under_layer_mask(relative_path.as_str(), mask)
@@ -1622,6 +1766,7 @@ async fn dirty_path(
                 current: nodes.current,
                 staged: staged_node,
             },
+            parent,
             relative_path,
             (states, moved_here),
         )
@@ -1629,7 +1774,13 @@ async fn dirty_path(
         return Ok(added);
     } else if exists_on_disk && in_current_revision {
         let action = marks.change;
-        if walk.compare && file_matches_current(walk, nodes.current, relative_path, &info).await? {
+        if walk
+            .check
+            .matches(walk, nodes.current, relative_path, &info)
+            .await?
+            && spelled_as_held(walk, nodes, relative_path, parent).await?
+        {
+            walk.check.matched(walk, nodes, marks, parent).await?;
             return Ok(false);
         }
 
@@ -1734,8 +1885,9 @@ async fn dirty_path(
 
 /// What [`dirty_path`] reads of the staged node at its path, taken before the walk awaits anything,
 /// so the node is not held across the awaits.
+#[lore_macro::test_pub]
 #[derive(Clone, Copy)]
-struct StagedMarks {
+pub(crate) struct StagedMarks {
     /// Marked dirty as moved.
     moved: bool,
     /// Marked dirty as added.
@@ -1746,6 +1898,8 @@ struct StagedMarks {
     moved_file: bool,
     /// The dirty action a change to its content marks ([`content_change`]).
     change: NodeFlags,
+    /// Marked dirty and not staged.
+    dirty: bool,
 }
 
 impl StagedMarks {
@@ -1757,6 +1911,7 @@ impl StagedMarks {
             moved_directory: unstaged_move.is_some_and(|node| node.is_directory()),
             moved_file: unstaged_move.is_some_and(|node| node.is_file()),
             change: content_change(staged),
+            dirty: staged.is_some_and(|node| node.is_dirty() && !node.is_staged()),
         }
     }
 }
@@ -1784,8 +1939,8 @@ fn deletes_beside(staged: &Node, is_dir: bool) -> bool {
 /// caller, as only such an entry takes it. Answers whether it added the entry's node, as
 /// [`dirty_path`] does.
 #[allow(clippy::too_many_arguments)]
-async fn dirty_path_beside(
-    walk: &DirtyWalk,
+async fn dirty_path_beside<C: FileCheck>(
+    walk: &CheckedWalk<C>,
     nodes: DirtyNodes,
     staged: Option<Node>,
     parent: StagedParent<'_>,
@@ -1880,38 +2035,260 @@ async fn apart_from_moved_away(
     }
 }
 
-/// Whether the file at `path`, which `info` describes, holds what the current revision's node
-/// `current` holds, as `status --scan` would answer.
-///
-/// The comparison is boxed: only a walk that compares takes it, and inline its future would be
-/// held by every step of every walk.
-async fn file_matches_current(
+/// How a dirty walk settles a file both the working tree and the current revision hold: whether
+/// the file matches the revision, which leaves it unmarked, what a match does, and the check of the
+/// walk of each link the walk enters. A walk is generic over its check, so its futures hold only
+/// what its own check reads.
+#[lore_macro::test_pub]
+pub(crate) trait FileCheck: Copy + Default + Send + Sync + 'static {
+    /// Whether the file at `path`, which `info` describes, holds what the current revision's node
+    /// `current` holds.
+    fn matches(
+        self,
+        walk: &DirtyWalk,
+        current: NodeID,
+        path: &RelativePath,
+        info: &FileInfo,
+    ) -> impl Future<Output = Result<bool, DirtyError>> + Send;
+
+    /// What a match does to the nodes `nodes` names, the staged one carrying `marks`, at a path
+    /// `parent` reaches: nothing.
+    fn matched(
+        self,
+        _walk: &DirtyWalk,
+        _nodes: DirtyNodes,
+        _marks: StagedMarks,
+        _parent: StagedParent<'_>,
+    ) -> impl Future<Output = Result<(), DirtyError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// The check of the walk `walk` opens for the link `reference` names, whose trees the mounts
+    /// pinning `pins` share: this one.
+    fn linked(
+        self,
+        _walk: &DirtyWalk,
+        _reference: &LinkReference,
+        _pins: [Hash; 2],
+    ) -> impl Future<Output = Result<Self, DirtyError>> + Send {
+        async move { Ok(self) }
+    }
+}
+
+/// A check no file matches: the walk marks every file both trees hold modified.
+#[lore_macro::test_pub]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MarkEvery;
+
+impl FileCheck for MarkEvery {
+    /// Not an `async fn`, which would hold its arguments in every walk step's state.
+    #[allow(clippy::manual_async_fn)]
+    fn matches(
+        self,
+        _walk: &DirtyWalk,
+        _current: NodeID,
+        _path: &RelativePath,
+        _info: &FileInfo,
+    ) -> impl Future<Output = Result<bool, DirtyError>> + Send {
+        async { Ok(false) }
+    }
+}
+
+/// A check matching a file whose size and mode match the current revision's and whose modified
+/// time matches its modified-time record. Its content is never read, so a file with no record, or
+/// one a provider holding its state serves, is marked. A match clears the file's dirty mark,
+/// unless the file is staged or marked moved, or the walk keeps marks.
+#[derive(Clone, Copy, Default)]
+struct RecordCheck {
+    /// Whether a file matching its record keeps its mark: another mount of the linked repository,
+    /// pinning a revision the walk's staged tree is or is staged on, exposes the node this walk's
+    /// mount exposes, so the mark may stand for an edit below that mount.
+    keeps_marks: bool,
+}
+
+impl FileCheck for RecordCheck {
+    async fn matches(
+        self,
+        walk: &DirtyWalk,
+        current: NodeID,
+        path: &RelativePath,
+        info: &FileInfo,
+    ) -> Result<bool, DirtyError> {
+        if walk.operation()?.holds_state() {
+            return Ok(false);
+        }
+        let sized = current_file(walk, current, info)
+            .await?
+            .is_some_and(|node| node.size == info.size());
+        Ok(sized && recorded_time_matches(&walk.repository, path, info.mtime()).await)
+    }
+
+    /// Clears the mark of a file marked dirty, neither staged nor marked moved, that the staged
+    /// tree holds at the place the current revision holds it, unless the walk keeps marks
+    /// ([`clear_mark`]).
+    async fn matched(
+        self,
+        walk: &DirtyWalk,
+        nodes: DirtyNodes,
+        marks: StagedMarks,
+        parent: StagedParent<'_>,
+    ) -> Result<(), DirtyError> {
+        if !self.keeps_marks && marks.dirty && !marks.moved && nodes.staged == nodes.current {
+            clear_mark(walk, nodes.staged, parent).await?;
+        }
+        Ok(())
+    }
+
+    /// Keeps marks where another mount of the linked repository pinning one of `pins` exposes the
+    /// node the link's mount exposes, and below a walk that keeps them.
+    async fn linked(
+        self,
+        walk: &DirtyWalk,
+        reference: &LinkReference,
+        pins: [Hash; 2],
+    ) -> Result<Self, DirtyError> {
+        if self.keeps_marks {
+            return Ok(self);
+        }
+        let keeps_marks = shares_mounted_node(
+            &walk.repository,
+            &walk.state_staged,
+            &walk.link_references,
+            *reference,
+            &pins,
+        )
+        .await
+        .forward::<DirtyError>("Failed to read the mounts of a link")?;
+        Ok(RecordCheck { keeps_marks })
+    }
+}
+
+/// A check matching a file whose content matches the current revision's, as `status --scan`
+/// compares it, where the modified-time records speak for the current revision.
+#[lore_macro::test_pub]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ContentCheck;
+
+impl FileCheck for ContentCheck {
+    /// The comparison is boxed: inline, its future would be held by every step of the walk.
+    async fn matches(
+        self,
+        walk: &DirtyWalk,
+        current: NodeID,
+        path: &RelativePath,
+        info: &FileInfo,
+    ) -> Result<bool, DirtyError> {
+        let Some(node) = current_file(walk, current, info).await? else {
+            return Ok(false);
+        };
+        let modification = Box::pin(crate::state::file_modified_against_node(
+            walk.repository.clone(),
+            &node,
+            info.mtime(),
+            info.size(),
+            path,
+            true,
+            walk.operation()?,
+            &lore_storage::ContentHashes::default(),
+        ))
+        .await
+        .forward::<DirtyError>("Failed to compare a file to the current revision")?;
+        Ok(!modification.is_modified())
+    }
+}
+
+/// The current revision's node `current`, where it is a file and the file `info` describes has
+/// its mode.
+async fn current_file(
     walk: &DirtyWalk,
     current: NodeID,
-    path: &RelativePath,
     info: &FileInfo,
-) -> Result<bool, DirtyError> {
+) -> Result<Option<Node>, DirtyError> {
     let node = walk
         .state_current
         .node(walk.repository.clone(), current)
         .await
         .forward::<DirtyError>("Failed to get current node")?;
-    if !node.is_file() || info.mode_differs_from(node.mode) {
-        return Ok(false);
+    Ok((node.is_file() && !info.mode_differs_from(node.mode)).then_some(node))
+}
+
+/// Whether the working tree holds the file at `path` under the name the staged tree holds the node
+/// `nodes` names by, or the current revision where the staged tree holds none, so a rename marked
+/// in the staged tree stands for the spelling. A path a walk reached through a directory listing
+/// is spelled as the file system holds it, and so is a path a caller named where a path names only
+/// the entry spelled as it ([`CaseLookup::OnMiss`]), the file having been found at it. Any other
+/// path a caller named is spelled as the caller spelled it, so the file system is asked whether it
+/// holds that spelling, and its directory read for the spelling it holds where it holds another or
+/// declines to say. Both questions are boxed: only those paths ask them, and inline the provider's
+/// answer, 1568 bytes through SWFS's listing, would be held by every step of the walk.
+async fn spelled_as_held(
+    walk: &DirtyWalk,
+    nodes: DirtyNodes,
+    path: &RelativePath,
+    parent: StagedParent<'_>,
+) -> Result<bool, DirtyError> {
+    let (tree, node) = if nodes.staged.is_valid_node_id() {
+        (&walk.state_staged, nodes.staged)
+    } else {
+        (&walk.state_current, nodes.current)
+    };
+    let held = tree
+        .node_name_is(walk.repository.clone(), node, path.name())
+        .await
+        .forward::<DirtyError>("Failed to read the name of a node")?;
+    if !parent.named() {
+        return Ok(held);
     }
-    let modification = Box::pin(crate::state::file_modified_against_node(
-        walk.repository.clone(),
-        &node,
-        info.mtime(),
-        info.size(),
-        path,
-        true,
-        walk.operation()?,
-        &lore_storage::ContentHashes::default(),
-    ))
-    .await
-    .forward::<DirtyError>("Failed to compare a file to the current revision")?;
-    Ok(!modification.is_modified())
+    let operation = walk.operation()?;
+    if operation.case_lookup() == CaseLookup::OnMiss {
+        return Ok(held);
+    }
+    match Box::pin(operation.holds_name_exactly(path)).await {
+        Some(true) => return Ok(held),
+        Some(false) if held => return Ok(false),
+        _ => {}
+    }
+    let directory = RelativePath::new_from_clean_parts(path.parent().unwrap_or_default(), "");
+    let spellings = Box::pin(operation.names_folding_to(&directory, path.name()))
+        .await
+        .unwrap_or_default();
+    let [spelling] = spellings.as_slice() else {
+        return Ok(false);
+    };
+    tree.node_name_is(walk.repository.clone(), node, spelling)
+        .await
+        .forward::<DirtyError>("Failed to read the name of a node")
+}
+
+/// Clears the dirty mark of the staged tree's `node`, a file found matching the current revision
+/// at the place the current revision holds it, and counts it so the walk stores the staged
+/// tree. `node` is neither staged nor marked moved: a staged or moved node carries an action its
+/// content does not settle.
+///
+/// A file a caller named has the marks above it cleared with its own, where nothing below keeps
+/// them. A file a directory's listing reached has its own cleared alone, and the walk clears the
+/// directory's once its entries are done ([`dirty_directory`]), so a directory of N cleared files
+/// has its children read once rather than once per file.
+async fn clear_mark(
+    walk: &DirtyWalk,
+    node: NodeID,
+    parent: StagedParent<'_>,
+) -> Result<(), DirtyError> {
+    let state = &walk.state_staged;
+    if parent.named() {
+        state
+            .node_clear(&walk.repository, node, Clear::Dirty)
+            .await
+            .forward::<DirtyError>("Failed to clear a stale dirty mark")?;
+    } else {
+        let block = state
+            .block(walk.repository.clone(), NodeBlock::index(node))
+            .await
+            .forward::<DirtyError>("Failed to read the block of a stale dirty mark")?;
+        state.node_clear_own(&block, node, OwnFlags::Dirty);
+    }
+    walk.stats.clear_count.fetch_add(1, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Mark a node as Dirty+Delete, recursing into directory children.
@@ -2629,14 +3006,19 @@ const SEARCHED_CHILDREN: usize = 8;
 /// No slot of the staged listing's chain is freed while its mark lives: an entry whose staged
 /// node the walk marks deleted before adding the entry beside it ([`deletes_beside`]), or whose
 /// replaced node it marks, drops the mark first, as the mark may free a node only marked added.
+///
+/// Where the walk cleared a mark while in the directory, the directory's mark is settled last,
+/// as `parent` says it was reached ([`settle_directory`]).
 #[lore_macro::test_pub]
-fn dirty_directory<'a>(
-    walk: &'a DirtyWalk,
+fn dirty_directory<'a, C: FileCheck>(
+    walk: &'a CheckedWalk<C>,
     nodes: DirtyNodes,
+    parent: StagedParent<'a>,
     dir_path: &'a RelativePath,
     (states, moved_here): (FilterStates, bool),
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DirtyError>> + Send + 'a>> {
     Box::pin(async move {
+        let cleared = walk.stats.clear_count.load(Ordering::Relaxed);
         let entries = directory_entries(walk, dir_path).await?;
         let mut listed = if entries.len() > SEARCHED_CHILDREN {
             Some(ListedChildren::list(walk, nodes).await?)
@@ -2745,8 +3127,50 @@ fn dirty_directory<'a>(
             ))
             .await?;
         }
+        if walk.stats.clear_count.load(Ordering::Relaxed) != cleared {
+            settle_directory(walk, nodes.staged, parent).await?;
+        }
         Ok(())
     })
+}
+
+/// Clears the dirty mark of the staged tree's directory `dir`, in which the walk cleared a mark,
+/// where nothing below keeps it. A directory the walk reached through its parent's listing, whose
+/// parent node is the one `parent` names, has its own cleared alone, unless it carries an action
+/// of its own, and its parent's settle climbs on, so a directory of N such directories has its
+/// children read once rather than once per directory. Any other, a directory a caller named, a
+/// link's mount or the root, has the marks above it cleared with its own, where nothing below
+/// keeps them, the root's own aside ([`State::node_clear`]).
+async fn settle_directory(
+    walk: &DirtyWalk,
+    dir: NodeID,
+    parent: StagedParent<'_>,
+) -> Result<(), DirtyError> {
+    let state = &walk.state_staged;
+    let node = state
+        .node(walk.repository.clone(), dir)
+        .await
+        .forward::<DirtyError>("Failed to read a directory")?;
+    if parent.named() || dir == ROOT_NODE || node.parent != parent.base {
+        return state
+            .node_clear(&walk.repository, dir, Clear::Vacated)
+            .await
+            .forward::<DirtyError>("Failed to clear the mark of a directory");
+    }
+    if node.flags & NodeFlags::DirtyBits.bits() != NodeFlags::Dirty.bits()
+        || state
+            .node_has_dirty_children(walk.repository.clone(), dir)
+            .await
+            .forward::<DirtyError>("Failed to read the children of a directory")?
+    {
+        return Ok(());
+    }
+    let block = state
+        .block(walk.repository.clone(), NodeBlock::index(dir))
+        .await
+        .forward::<DirtyError>("Failed to read the block of a directory")?;
+    state.node_clear_own(&block, dir, OwnFlags::Dirty);
+    Ok(())
 }
 
 /// Marks the children of the current directory `nodes` names that no entry of the working tree's
@@ -2755,8 +3179,8 @@ fn dirty_directory<'a>(
 /// taken before one that is ([`live_in_listing`]): no entry carries its name hash, so no node the
 /// walk added does. The staged listing's mark is dropped first, since the pass may discard a child
 /// ([`DirectoryChildren::drop_mark`]).
-async fn dirty_unclaimed(
-    walk: &DirtyWalk,
+async fn dirty_unclaimed<C: FileCheck>(
+    walk: &CheckedWalk<C>,
     nodes: DirtyNodes,
     dir_path: &RelativePath,
     states: FilterStates,
@@ -2781,8 +3205,8 @@ async fn dirty_unclaimed(
 /// of the staged chain, or from a listing of the staged directory for more than
 /// [`SEARCHED_CHILDREN`] of them, a child not marked deleted taken before one that is
 /// ([`State::find_live_subnode`], [`live_in_listing`]).
-async fn dirty_unnamed(
-    walk: &DirtyWalk,
+async fn dirty_unnamed<C: FileCheck>(
+    walk: &CheckedWalk<C>,
     nodes: DirtyNodes,
     dir_path: &RelativePath,
     states: FilterStates,
@@ -2835,8 +3259,8 @@ async fn dirty_unnamed(
 /// A function of its own, so the child's path sits in the directory's future only while it runs.
 /// The child's node is read in a block of its own, so the future holds only its type across the
 /// marking.
-async fn dirty_absent_child(
-    walk: &DirtyWalk,
+async fn dirty_absent_child<C: FileCheck>(
+    walk: &CheckedWalk<C>,
     parent: NodeID,
     dir_path: &RelativePath,
     states: FilterStates,
@@ -3016,8 +3440,8 @@ async fn live_in_listing(
 /// working tree lacks there, its name hash not among `present`, as a walk marks a child the
 /// current revision holds and the working tree lacks; one staged for deletion is left as it is.
 /// Boxed by its caller, which takes it only for such a directory.
-async fn mark_moved_children_absent(
-    walk: &DirtyWalk,
+async fn mark_moved_children_absent<C: FileCheck>(
+    walk: &CheckedWalk<C>,
     directory: NodeID,
     (dir_path, present): (&RelativePath, &[u64]),
     states: FilterStates,

@@ -266,6 +266,34 @@ def test_link_check_dirty_persists_verified_markers_inside_a_link(new_lore_repo)
 
 
 @pytest.mark.smoke
+def test_link_dirty_check_dirty_clears_matching_markers_and_then_restores_the_pin(
+    new_lore_repo,
+):
+    """`dirty --check-dirty` of a linked file matching its modified-time record clears its
+    mark: the link stays pinned apart while another marker remains, and with the last marker
+    gone, the committed pin is restored."""
+    parent_repo, link_repo = make_parent_with_link(
+        new_lore_repo, link_files={"a.txt": "a\n", "b.txt": "b\n"}
+    )
+    committed_pin = link_pin(parent_repo, link_repo.get_id())
+    first, second = f"{DEFAULT_LINK_MOUNT}/a.txt", f"{DEFAULT_LINK_MOUNT}/b.txt"
+    parent_repo.dirty([first, second])
+    assert status_by_path(parent_repo).keys() == {first, second}
+
+    parent_repo.check_dirty(first)
+    assert link_pin(parent_repo, link_repo.get_id()) != committed_pin, (
+        "Expected the link pinned apart while a marker remains"
+    )
+    assert status_by_path(parent_repo).keys() == {second}
+
+    parent_repo.check_dirty(second)
+    assert link_pin(parent_repo, link_repo.get_id()) == committed_pin, (
+        "Expected the link pin restored to the committed revision once no marker remains"
+    )
+    assert status_by_path(parent_repo) == {}
+
+
+@pytest.mark.smoke
 def test_link_switch_drops_the_dirty_marker_of_a_linked_file_it_restores(
     new_lore_repo,
 ):

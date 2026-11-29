@@ -1558,6 +1558,49 @@ async fn a_dirty_mark_through_the_mount_records_the_action_alone() {
         .await;
 }
 
+/// `lore dirty --check-dirty` through the mount marks a file it serves unchanged, though a record
+/// holds the time the mount reports for it: a provider that holds its state is compared by content
+/// alone, so no record vouches for its files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_check_through_the_mount_marks_a_file_served_unchanged() {
+    use lore_revision::interface::LoreArray;
+    use lore_revision::interface::LoreString;
+    use lore_revision::node::NodeExtFlags;
+    use staged_state::Action;
+
+    let instance = Instance::new(&[("a.txt", b"alpha"), ("b.txt", b"bee")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = provider(&instance).await;
+            let token =
+                lore_revision::repository::RepositoryWriteToken::acquire(&instance.fixture.path)
+                    .await;
+            let context = instance.command_context(&fs, Some(token.share()));
+            lore_revision::state::file_modified_time_store(
+                context.clone(),
+                &lore_revision::util::path::RelativePath::new_from_initial_path("a.txt")
+                    .expect("a path"),
+                BASE_TIME,
+            )
+            .await;
+            lore_revision::file::dirty::check_dirty(
+                context,
+                LoreArray::from_vec(vec![LoreString::from(&instance.fixture.path.join("a.txt"))]),
+            )
+            .await
+            .expect("lore dirty --check-dirty");
+
+            let staged = instance.staged().await;
+            assert_eq!(
+                staged_state::dirty_actions(&instance.fixture.repository, &staged).await,
+                [("a.txt".to_string(), (Action::Modify, NodeExtFlags::NoFlags))]
+                    .into_iter()
+                    .collect()
+            );
+        })
+        .await;
+}
+
 /// The provider over a fresh rebuild of `instance`, not mounted: requests go to it directly.
 async fn provider(instance: &Instance) -> Arc<FuseFilesystem> {
     FuseFilesystem::new_writable(

@@ -1760,6 +1760,35 @@ async fn a_file_of_another_size_is_modified_unread() {
     ));
 }
 
+/// A file whose modified time is zero, with no time recorded, is read: no record vouches for it.
+#[tokio::test]
+async fn a_file_at_time_zero_with_no_record_is_read() {
+    let dir = lore_base::test_util::TempDir::new("lore-state-test-");
+    let repository = working_tree_repository(dir.path()).await;
+    let content = pseudo_random_bytes(20 * 1024);
+    let path = write_working_file(&repository, "epoch.bin", &content).await;
+    let mut committed = content.clone();
+    committed[0] ^= 0xff;
+    let node = content_node(&committed);
+
+    let operation = working_operation(&repository).await;
+    assert!(matches!(
+        file_modification(
+            repository,
+            &node,
+            0,
+            node.size,
+            &path,
+            false,
+            &operation,
+            &lore_storage::ContentHashes::default(),
+        )
+        .await
+        .expect("comparing a readable file must not error"),
+        FileModification::ModifiedByHash
+    ));
+}
+
 fn link_id(byte: u8) -> RepositoryId {
     RepositoryId::from([byte; 16])
 }

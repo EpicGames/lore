@@ -1,0 +1,10 @@
+---
+type: breaking
+---
+
+- `lore-client`: `lore file dirty --check-dirty` and `lore dirty --check-dirty` mark a file the current revision holds only where its name as the file system spells it differs from the name Lore holds for it, a rename marked with `lore dirty move` included, its size or its mode from that revision, or its modified time from its modified-time record. A file that matches is left unmarked, so a file a sync just wrote stays unmarked, and its dirty mark is cleared unless it is staged or marked moved, or lies in a folder of a linked repository that another link also mounts. No content is read, so a file with no record is marked, as is each file of a FUSE instance.
+- `lore`: `lore_file_dirty_args_t` gains `check_dirty`, which does the same for `lore_file_dirty` and `lore_file_dirty_async`. The struct changes size, so a program that calls either must be rebuilt against the new `lore.h`. A zero-initialized struct leaves the check off.
+- `lore-revision`: Fixed a file whose modified time is at or before the Unix epoch, with no modified time recorded for it, being taken as unmodified without being read, so that `lore status --scan` and the other commands that compare files with a revision missed an edit that kept its size.
+- `lore-revision`: Fixed `lore dirty` of a new file in a layer or link that was removed again, where it was the last change there: the layer was left pinned to a staged revision holding nothing, so the next commit made an empty revision in the layer, and the link was left pinned to such a revision in place of its committed revision.
+- `lore-revision`: Fixed `lore status --check-dirty` moving a link back to its committed revision when it cleared the last dirty mark below the link while the link's staged revision held a merge, cherry-pick or revert in progress, so the next commit left it out.
+- `lore-revision`: Fixed `lore sync`, `lore branch switch` and `lore commit` dropping a dirty mark they carried onto the new revision from a file renamed only in letter case whose content matches, on a file system that ignores letter case, so the rename went unnoticed until a scan.

@@ -1534,6 +1534,35 @@ pub(crate) fn sharing_mounts<'a>(
     move |row| holding.contains(&row.local_node()) || uncommitted == Some(row.signature())
 }
 
+/// Whether another mount of `link`'s repository in `links`, the registry of `state`, pins one of
+/// `pins` and exposes the node `link` exposes: a marker cleared against one working tree copy of a
+/// folder may stand for a change in the other, so neither clears it.
+pub(crate) async fn shares_mounted_node(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    links: &[LinkReference],
+    link: LinkReference,
+    pins: &[Hash],
+) -> Result<bool, StateError> {
+    let mounted = async |node| {
+        state
+            .node(repository.clone(), node)
+            .await
+            .map(|node| node.child)
+    };
+    let others = links.iter().filter(|other| {
+        other.repository() == link.repository()
+            && pins.contains(&other.signature())
+            && other.local_node() != link.local_node()
+    });
+    let (child, others) = futures::future::try_join(
+        mounted(link.local_node()),
+        futures::future::try_join_all(others.map(|other| mounted(other.local_node()))),
+    )
+    .await?;
+    Ok(others.contains(&child))
+}
+
 /// The mounts of `walked`, link nodes of `parent_state` mounting `linked`, below which `linked`
 /// holds a staged or dirty node: a walk through a mount below which the shared state holds no
 /// change keeps its pin.
@@ -1644,13 +1673,13 @@ async fn carry_mount(
 /// A linked repository's state, with the context reaching it.
 pub type LinkedState = (Arc<RepositoryContext>, Arc<State>);
 
-/// What a linked staged state holds below its root, which decides how
-/// [`settle_linked_staged_state`] pins its link.
+/// What a linked staged state holds below its root, a merge, cherry-pick or revert in progress
+/// counting as staged, which decides how [`settle_linked_staged_state`] pins its link.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LinkedStagedContent {
     /// At least one dirty marker, with or without staged nodes.
     Dirty,
-    /// Staged nodes and no dirty marker.
+    /// Staged nodes, or a merge, cherry-pick or revert in progress, and no dirty marker.
     Staged,
     /// Neither.
     Empty,
@@ -1666,10 +1695,11 @@ impl LinkedStagedContent {
             .unwrap_or(true)
         {
             LinkedStagedContent::Dirty
-        } else if state
-            .node_has_staged_children(repository.clone(), ROOT_NODE)
-            .await
-            .unwrap_or(true)
+        } else if state.is_merge_or_cherry_pick_or_revert()
+            || state
+                .node_has_staged_children(repository.clone(), ROOT_NODE)
+                .await
+                .unwrap_or(true)
         {
             LinkedStagedContent::Staged
         } else {

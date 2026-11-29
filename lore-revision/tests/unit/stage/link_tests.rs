@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use lore_revision::link::LinkTracker;
 use lore_revision::lore::RepositoryId;
-use lore_revision::node::Node;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::stage::StageCaseChange;
 use lore_revision::stage::StageOptions;
@@ -19,6 +18,7 @@ use super::staged_as_marked;
 use super::staged_with;
 use crate::dirty_move_fixture::committed;
 use crate::dirty_move_fixture::dirtied;
+use crate::dirty_move_fixture::linked_node;
 use crate::dirty_move_fixture::removed;
 use crate::dirty_move_fixture::rename;
 use crate::dirty_move_fixture::with_instance;
@@ -59,25 +59,6 @@ async fn committed_with_links_in_vendor(instance: &TestRepository, mounts: &[&st
         written(instance, &[format!("{mount}/src/Intermediate").as_str()]);
     }
     test_commit(instance, "Linked").await;
-}
-
-/// The record of the node `state` holds at `path`, read in the State of the link the path crosses,
-/// or `None` where it holds none; a lookup failing other than for a missing name fails the test.
-async fn linked_node(instance: &TestRepository, state: &Arc<State>, path: &str) -> Option<Node> {
-    let link = match state
-        .find_node_link(instance.repository.clone(), path)
-        .await
-    {
-        Ok(link) if link.is_valid() => link,
-        Ok(_) => return None,
-        Err(error) if error.is_node_not_found() => return None,
-        Err(error) => panic!("{path}: {error}"),
-    };
-    let (repository, held) = link
-        .resolve(instance.repository.clone(), state.clone())
-        .await
-        .expect("the State holding the node");
-    Some(held.node(repository, link.node).await.expect("the node"))
 }
 
 /// A file of a linked repository replaced by a directory holding a file, the path marked dirty and
