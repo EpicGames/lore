@@ -66,6 +66,7 @@ use rand::random;
 use tokio::io::AsyncWriteExt;
 use zerocopy::IntoBytes;
 
+use crate::quic::config_on_loopback_socket;
 use crate::store::test_support::test_store_create;
 
 fn untrusted_client_cert_paths() -> anyhow::Result<(PathBuf, PathBuf)> {
@@ -141,14 +142,11 @@ async fn serve_and_connect_with_window(
     protocol: &'static str,
     stream_window: Option<u32>,
 ) -> Harness {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let server_addr = socket.local_addr().expect("Failed socket setup");
-    drop(socket);
+    let (builder, server_addr) = config_on_loopback_socket();
 
     let (cert_path, key_path, _) = server_certs().expect("Bad cert paths");
     let server = QuinnServer::start(
-        QuinnConfigBuilder::new()
-            .address(server_addr)
+        builder
             .cert_file(cert_path)
             .pkey_file(key_path)
             .stream_handler_factory(factory)
@@ -522,18 +520,14 @@ async fn server_with_mtls_rejects_clients_without_certs() {
         // Unfortunately, there's no way to mock or otherwise fake Quinn Send/Recv streams, so in
         // order to test the stream handler we need to spin up an actual server instance.
 
-        // Find an available port.
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = socket.local_addr().expect("Failed socket setup");
-        drop(socket);
+        let (builder, server_addr) = config_on_loopback_socket();
 
         let client_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
 
         let (cert_path, key_path, ca_cert) = server_certs().expect("Bad cert paths");
 
         let _server = QuinnServer::start(
-            QuinnConfigBuilder::new()
-                .address(server_addr)
+            builder
                 .cert_file(cert_path)
                 .pkey_file(key_path)
                 .cert_chain(Some(ca_cert.clone()))
@@ -612,17 +606,13 @@ async fn server_with_mtls_accepts_clients_with_certs() {
         // Unfortunately, there's no way to mock or otherwise fake Quinn Send/Recv streams, so in
         // order to test the stream handler we need to spin up an actual server instance.
 
-        // Find an available port.
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = socket.local_addr().expect("Failed socket setup");
-        drop(socket);
+        let (builder, server_addr) = config_on_loopback_socket();
 
         let (cert_path, key_path, ca_cert) = server_certs().expect("Bad cert paths");
         let (client_cert, client_key) = trusted_client_cert_paths().expect("Bad client cert paths");
 
         let _server = QuinnServer::start(
-            QuinnConfigBuilder::new()
-                .address(server_addr)
+            builder
                 .cert_file(cert_path)
                 .pkey_file(key_path)
                 .cert_chain(Some(ca_cert.clone()))
@@ -695,18 +685,14 @@ async fn server_with_mtls_rejects_clients_with_invalid_certs() {
         // Unfortunately, there's no way to mock or otherwise fake Quinn Send/Recv streams, so in
         // order to test the stream handler we need to spin up an actual server instance.
 
-        // Find an available port.
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = socket.local_addr().expect("Failed socket setup");
-        drop(socket);
+        let (builder, server_addr) = config_on_loopback_socket();
 
         let (cert_path, key_path, ca_cert) = server_certs().expect("Bad cert paths");
         let (untrusted_cert, untrusted_key) =
             untrusted_client_cert_paths().expect("Bad untrusted cert paths");
 
         let _server = QuinnServer::start(
-            QuinnConfigBuilder::new()
-                .address(server_addr)
+            builder
                 .cert_file(cert_path.clone())
                 .pkey_file(key_path.clone())
                 .cert_chain(Some(ca_cert.clone()))
@@ -785,17 +771,13 @@ async fn server_without_mtls_accepts_clients_without_certs() {
         // Unfortunately, there's no way to mock or otherwise fake Quinn Send/Recv streams, so in
         // order to test the stream handler we need to spin up an actual server instance.
 
-        // Find an available port.
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = socket.local_addr().expect("Failed socket setup");
-        drop(socket);
+        let (builder, server_addr) = config_on_loopback_socket();
 
         let (cert_path, key_path, _) = server_certs().expect("Bad cert paths");
 
         let _server = QuinnServer::start(
             // no client_cert_verifier which defaults to NoClientAuth verifier
-            QuinnConfigBuilder::new()
-                .address(server_addr)
+            builder
                 .cert_file(cert_path.clone())
                 .pkey_file(key_path.clone())
                 .stream_handler_factory(Box::new(TestHandlerFactory::new(
@@ -860,18 +842,14 @@ async fn unsupported_protocol_rejects_client() {
         // Unfortunately, there's no way to mock or otherwise fake Quinn Send/Recv streams, so in
         // order to test the stream handler we need to spin up an actual server instance.
 
-        // Find an available port.
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = socket.local_addr().expect("Failed socket setup");
-        drop(socket);
+        let (builder, server_addr) = config_on_loopback_socket();
 
         let client_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
 
         let (cert_path, key_path, _) = server_certs().expect("Bad cert paths");
 
         let _server = QuinnServer::start(
-            QuinnConfigBuilder::new()
-                .address(server_addr)
+            builder
                 .cert_file(cert_path)
                 .pkey_file(key_path)
                 .stream_handler_factory(Box::new(TestHandlerFactory::new(
@@ -1248,16 +1226,13 @@ async fn test_v4_authorize_put_get_query_stop() {
     let (_, other_address, _) = generate_random();
 
     lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = socket.local_addr().expect("Failed socket setup");
-        drop(socket);
+        let (builder, server_addr) = config_on_loopback_socket();
 
         let client_addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
         let (cert_path, key_path, _) = server_certs().expect("Bad cert paths");
 
         let _server = QuinnServer::start(
-            QuinnConfigBuilder::new()
-                .address(server_addr)
+            builder
                 .cert_file(cert_path)
                 .pkey_file(key_path)
                 .stream_handler_factory(Box::new(TestHandlerFactory::new(
@@ -1866,14 +1841,9 @@ async fn a_socket_the_caller_bound_is_served_alone() {
     let (_immutable_store, _mutable_store, execution) =
         test_store_create().await.expect("Failed to create store");
     lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = socket.local_addr().expect("Failed socket setup");
+        let (builder, addr) = config_on_loopback_socket();
 
-        let server = serve_mock(
-            QuinnConfigBuilder::new()
-                .socket(socket)
-                .num_sockets(SOCKETS),
-        );
+        let server = serve_mock(builder.num_sockets(SOCKETS));
 
         let addrs = server
             .socket_addrs()

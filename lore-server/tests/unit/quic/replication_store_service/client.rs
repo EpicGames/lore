@@ -12,7 +12,6 @@ use lore_transport::quic::QuicClientError;
 
 mod integration {
     use std::net::SocketAddr;
-    use std::net::UdpSocket;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -24,7 +23,6 @@ mod integration {
     use lore_server::protocol::client_identify::UserAgentValue;
     use lore_server::protocol::replication_store::get::Get;
     use lore_server::protocol::replication_store::header::ReplicationHeader;
-    use lore_server::quic::quinn::QuinnConfigBuilder;
     use lore_server::quic::quinn::QuinnServer;
     use lore_server::quic::replication_store_service::client::CommandBehavior;
     use lore_server::quic::replication_store_service::client::ReplicationStoreClient;
@@ -44,23 +42,21 @@ mod integration {
     use rand::random;
 
     use super::*;
+    use crate::quic::config_on_loopback_socket;
     use crate::store::test_support::test_store_create;
 
     fn start_test_server(
         immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
         mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
     ) -> (SocketAddr, QuinnServer, ObservedContexts) {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = socket.local_addr().unwrap();
-        drop(socket);
+        let (builder, server_addr) = config_on_loopback_socket();
 
         let factory = TestHandlerFactory::new(immutable_store, mutable_store);
         let contexts = factory.observed_contexts();
 
         let (cert_path, key_path, _ca) = server_certs().expect("Bad server cert paths");
         let server = QuinnServer::start(
-            QuinnConfigBuilder::new()
-                .address(server_addr)
+            builder
                 .cert_file(cert_path)
                 .pkey_file(key_path)
                 .stream_handler_factory(Box::new(factory))
