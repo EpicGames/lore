@@ -6044,8 +6044,9 @@ mod tests {
 
     /// A filesystem provider whose operations read and write in the working tree at `root`, carry
     /// out renames there, and read each directory a stage looks in for another spelling; each
-    /// answer of file information, a content source, the spellings of a name or the listing of a
-    /// directory awaits `path_hook` before it is handed back, where given.
+    /// answer of file information, a content source, the spellings of a name, the listing of a
+    /// directory or the create of a directory awaits `path_hook` before it is handed back, where
+    /// given.
     struct ReadingThrough {
         root: std::path::PathBuf,
         path_hook: Option<lore_revision::fs::filesystem_provider::test_util::PathHook>,

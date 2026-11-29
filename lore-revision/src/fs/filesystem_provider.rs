@@ -2400,6 +2400,8 @@ pub mod test_util {
         Spellings,
         /// The entries of the directory at the path.
         Listing,
+        /// The create of the directory at the path and its ancestors.
+        DirectoryCreate,
     }
 
     /// What a [`TestOperation`] awaits once it has answered a call for a path and before it hands
@@ -2416,8 +2418,8 @@ pub mod test_util {
     #[derive(Default)]
     pub struct TestOperation {
         pub file_info_count: Arc<AtomicUsize>,
-        /// Awaited once each file information, content source, spellings of a name and listing of
-        /// a directory is answered, where given.
+        /// Awaited once each file information, content source, spellings of a name, listing of a
+        /// directory and directory create is answered, where given.
         pub path_hook: Option<PathHook>,
         /// Whether `holds_name_exactly` and `names_folding_to` read the directory the provider
         /// reads from, where it reads from one, rather than answering as `holds_paths` says.
@@ -2703,16 +2705,19 @@ pub mod test_util {
 
         /// Creates the directory under the directory the provider reads from, where it reads from
         /// one, and otherwise succeeds without a tree behind it; fails where the provider was told
-        /// writes fail. Counts each call in `directory_creates`.
+        /// writes fail. Counts each call in `directory_creates`, and awaits `path_hook` before it
+        /// hands the result back, where given.
         async fn create_dir_all(&self, path: &RelativePath) -> Result<(), FsError> {
             self.directory_creates.fetch_add(1, Ordering::Relaxed);
-            if self.write_fails {
-                return Err(FsError::internal("Write failed"));
+            let created = match (&self.reads, self.write_fails) {
+                (_, true) => Err(FsError::internal("Write failed")),
+                (Some(reads), false) => reads.create_dir_all(path).await,
+                (None, false) => Ok(()),
+            };
+            if let Some(hook) = &self.path_hook {
+                hook(PathCall::DirectoryCreate, path).await;
             }
-            match &self.reads {
-                Some(reads) => reads.create_dir_all(path).await,
-                None => Ok(()),
-            }
+            created
         }
 
         /// Writes under the directory the provider reads from, and panics where it reads from none.

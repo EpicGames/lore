@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use lore_base::error::AddressNotFound;
 use lore_base::error::BranchNotFound;
@@ -23,6 +24,8 @@ use lore_revision::filter::Filter;
 use lore_revision::filter::FilterMode;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::fs::filesystem_provider::test_util::PathCall;
+use lore_revision::fs::filesystem_provider::test_util::PathHook;
 use lore_revision::fs::os::OsFilesystem;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::node::BLOCK_NODE_COUNT;
@@ -315,16 +318,43 @@ async fn adversarial_concurrent_calls_same_parent() {
     assert_eq!(stats.created_parents.len(), 1);
 }
 
+/// A hook that holds each directory create until the sender is sent `true`, and lets every other
+/// call through. The receiver reads how many directory creates the hook has reached, each counted
+/// before the hook waits for the release.
+fn directory_creates_held_until_released() -> (
+    PathHook,
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::watch::Receiver<usize>,
+) {
+    let (release, released) = tokio::sync::watch::channel(false);
+    let (held, held_creates) = tokio::sync::watch::channel(0);
+    let hook: PathHook = Arc::new(move |call, _path| {
+        let mut released = released.clone();
+        let held = held.clone();
+        Box::pin(async move {
+            if call == PathCall::DirectoryCreate {
+                held.send_modify(|count| *count += 1);
+                released
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("the release is kept");
+            }
+        })
+    });
+    (hook, release, held_creates)
+}
+
 /// Files of one new directory whose writers start together create it with one call, and a create
-/// that fails fails each of them.
+/// that fails fails each of them. The writers are polled until the hook holds the create, which
+/// must be the only one held, so each writer starts before the create finishes.
 #[tokio::test]
 async fn concurrent_files_of_a_new_directory_share_its_create() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             for blocked in [false, true] {
                 let temp = TempDir::new("lore-clone-shared-create-");
-                let provider =
-                    crate::fs::filesystem_provider::TestFilesystemProvider::reading(temp.path());
+                let (hook, release, mut held_creates) = directory_creates_held_until_released();
+                let provider = TestFilesystemProvider::reading(temp.path()).with_path_hook(hook);
                 let creates = provider.directory_creates.clone();
                 let operation = provider
                     .begin_operation()
@@ -336,10 +366,22 @@ async fn concurrent_files_of_a_new_directory_share_its_create() {
                 let stats = CloneStats::default();
                 let directory = relative_path("shared/nested");
 
-                let results = futures::future::join_all(
+                let mut writers = std::pin::pin!(futures::future::join_all(
                     (0..8).map(|_| ensure_directory(&directory, &operation, &stats, false)),
-                )
+                ));
+                let held = tokio::time::timeout(Duration::from_secs(30), async {
+                    tokio::select! {
+                        held = held_creates.wait_for(|count| *count > 0) => {
+                            held.is_ok()
+                        }
+                        _ = writers.as_mut() => false,
+                    }
+                })
                 .await;
+                assert_eq!(held, Ok(true), "blocked {blocked}: the hook holds a create");
+                assert_eq!(*held_creates.borrow(), 1, "blocked {blocked}");
+                release.send_replace(true);
+                let results = writers.await;
 
                 assert_eq!(creates.load(Ordering::Relaxed), 1, "blocked {blocked}");
                 assert!(

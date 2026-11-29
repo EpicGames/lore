@@ -24,6 +24,7 @@ use lore_revision::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use lore_revision::fs::filesystem_provider::create_empty_directory;
 use lore_revision::fs::filesystem_provider::test_util::CommittedCalls;
 use lore_revision::fs::filesystem_provider::test_util::HoldCalls;
+use lore_revision::fs::filesystem_provider::test_util::PathHook;
 use lore_revision::fs::filesystem_provider::test_util::StoredCalls;
 use lore_revision::fs::filesystem_provider::test_util::TestIdentity;
 use lore_revision::fs::filesystem_provider::test_util::TestOperation;
@@ -82,6 +83,9 @@ pub struct TestFilesystemProvider {
     /// The error that refuses each rename its operations are asked for, by the number asked for
     /// before it ([`TestOperation::refuses_rename`]).
     refuses_rename: Option<fn(usize) -> Option<FsError>>,
+    /// What its operations await once they answer a call for a path
+    /// ([`TestOperation::path_hook`]).
+    path_hook: Option<PathHook>,
 }
 
 impl TestFilesystemProvider {
@@ -104,6 +108,14 @@ impl TestFilesystemProvider {
     ) -> TestFilesystemProvider {
         Self {
             refuses_rename: Some(refuses_rename),
+            ..self
+        }
+    }
+
+    /// This provider, its operations awaiting `path_hook` once they answer a call for a path.
+    pub fn with_path_hook(self, path_hook: PathHook) -> TestFilesystemProvider {
+        Self {
+            path_hook: Some(path_hook),
             ..self
         }
     }
@@ -266,7 +278,7 @@ impl FilesystemProvider for TestFilesystemProvider {
         Ok(Arc::new(InstanceOperationImpl::new(
             StaticDispatchInstanceOperation::Test(TestOperation {
                 file_info_count: self.file_info_count.clone(),
-                path_hook: None,
+                path_hook: self.path_hook.clone(),
                 reads_spellings: false,
                 holds_name_count: self.holds_name_count.clone(),
                 names_folding_count: self.names_folding_count.clone(),
