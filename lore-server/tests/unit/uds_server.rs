@@ -343,7 +343,7 @@ async fn serve(
             exchange_issuer: None,
         },
         Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         )),
         Arc::new(UserAgentFilter::default()),
         shutdown,

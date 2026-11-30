@@ -9,24 +9,26 @@ use lore_proto::lore::user::v1::RepositoryRenameRequest;
 use lore_proto::lore::user::v1::RepositoryUnregisterRequest;
 use lore_proto::rebac::CreateResourceRequest;
 use lore_proto::rebac::DeleteResourceRequest;
-use lore_revision::environment::EnvironmentConfig;
 use tonic::Code;
 use tonic::Status;
+use tonic::transport::Channel;
 use tonic_types::StatusExt;
 use tracing::info;
 
-use super::auth::grpc_get_repository_registry_client;
+use super::auth::auth_service_channel;
+use super::auth::repository_registry_client;
 use super::common::create_request_with_authorization;
 use super::rebac::RebacApiClient;
-use super::rebac::grpc_get_rebac_client;
+use super::rebac::RebacClientHelper;
 use crate::grpc::ServerResultExt;
 use crate::grpc::warn_error_to_status;
+use crate::settings::AuthServiceClientSettings;
 
-/// Where the server registers the repositories it creates, renames and
-/// deletes, so that the directory answering the repository catalog learns of
-/// them.
+/// Which service the server registers the repositories it creates, renames
+/// and deletes with, so that the directory answering the repository catalog
+/// learns of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RepositoryRegistry {
+pub enum RegistrySelection {
     Unregistered,
     /// `RebacApi.CreateResource` / `DeleteResource` at this `auth_url`.
     AuthService(String),
@@ -35,27 +37,51 @@ pub enum RepositoryRegistry {
     UserService(String),
 }
 
-impl RepositoryRegistry {
-    /// `user_url` if set, else `auth_url` if set, else no registration: the
-    /// rule the client picks its user directory by and the catalog its mode.
-    pub fn select(auth_url: Option<&str>, user_url: Option<&str>) -> Self {
-        // An empty `user_url` counts as unset, as it does for the client and
-        // the catalog.
-        match (user_url.filter(|url| !url.is_empty()), auth_url) {
-            (Some(user_url), _) => Self::UserService(user_url.to_string()),
-            (None, Some(auth_url)) => Self::AuthService(auth_url.to_string()),
-            (None, None) => Self::Unregistered,
+/// `user_url` if set, else `auth_url` if set, else no registration: the rule
+/// the client picks its user directory by and the catalog its mode.
+pub fn select_repository_registry(
+    auth_url: Option<&str>,
+    user_url: Option<&str>,
+) -> RegistrySelection {
+    // An empty `user_url` counts as unset, as it does for the client and the
+    // catalog.
+    match (user_url.filter(|url| !url.is_empty()), auth_url) {
+        (Some(user_url), _) => RegistrySelection::UserService(user_url.to_string()),
+        (None, Some(auth_url)) => RegistrySelection::AuthService(auth_url.to_string()),
+        (None, None) => RegistrySelection::Unregistered,
+    }
+}
+
+/// Creates the registry [`select_repository_registry`] picks for this
+/// configuration, with its channel made but not yet dialed.
+pub fn repository_registry(
+    auth_url: Option<&str>,
+    user_url: Option<&str>,
+    client: &AuthServiceClientSettings,
+) -> Result<RepositoryRegistry, Status> {
+    let selection = select_repository_registry(auth_url, user_url);
+    info!("Repository registry: {selection}");
+    Ok(match selection {
+        RegistrySelection::Unregistered => RepositoryRegistry::Unregistered,
+        RegistrySelection::AuthService(url) => {
+            RepositoryRegistry::AuthService(auth_service_channel(&url, "rebac service", client)?)
         }
-    }
+        RegistrySelection::UserService(url) => RepositoryRegistry::UserService(
+            auth_service_channel(&url, "repository registry", client)?,
+        ),
+    })
+}
 
-    pub fn of(environment: &EnvironmentConfig) -> Self {
-        let endpoint = environment.endpoint.as_ref();
-        Self::select(
-            endpoint.and_then(|endpoint| endpoint.auth_url.as_deref()),
-            endpoint.and_then(|endpoint| endpoint.user_url.as_deref()),
-        )
-    }
+#[derive(Clone, Debug)]
+pub enum RepositoryRegistry {
+    Unregistered,
+    /// A channel to `RebacApi` at `auth_url`.
+    AuthService(Channel),
+    /// A channel to `lore.user.v1.RepositoryRegistryService` at `user_url`.
+    UserService(Channel),
+}
 
+impl RepositoryRegistry {
     /// Registers a repository the server is about to create. Called before
     /// the repository is stored, so a refusal leaves no repository behind.
     pub async fn add(
@@ -66,13 +92,13 @@ impl RepositoryRegistry {
     ) -> Result<(), Status> {
         match self {
             Self::Unregistered => Ok(()),
-            Self::AuthService(auth_url) => {
-                let client = Box::new(grpc_get_rebac_client(auth_url.clone()).await?);
+            Self::AuthService(channel) => {
+                let client = Box::new(RebacClientHelper::new(channel.clone()));
                 repository_create_auth_resource(client, authorization, repository_id, name).await
             }
-            Self::UserService(user_url) => {
+            Self::UserService(channel) => {
                 info!("Repository register {repository_id} with name {name}");
-                let mut client = grpc_get_repository_registry_client(user_url).await?;
+                let mut client = repository_registry_client(channel.clone());
                 let request = create_request_with_authorization(
                     RepositoryRegisterRequest {
                         id: repository_id.into(),
@@ -110,9 +136,9 @@ impl RepositoryRegistry {
     ) -> Result<(), Status> {
         match self {
             Self::Unregistered => Ok(()),
-            Self::AuthService(auth_url) => {
+            Self::AuthService(channel) => {
                 info!("Repository delete auth resource for {repository_id}");
-                let mut client = grpc_get_rebac_client(auth_url.clone()).await?;
+                let mut client = RebacClientHelper::new(channel.clone());
                 let request = create_request_with_authorization(
                     DeleteResourceRequest {
                         resource_id: format!("urc-{repository_id}"),
@@ -124,9 +150,9 @@ impl RepositoryRegistry {
                     "auth delete_resource",
                 )
             }
-            Self::UserService(user_url) => {
+            Self::UserService(channel) => {
                 info!("Repository unregister {repository_id}");
-                let mut client = grpc_get_repository_registry_client(user_url).await?;
+                let mut client = repository_registry_client(channel.clone());
                 let request = create_request_with_authorization(
                     RepositoryUnregisterRequest {
                         id: repository_id.into(),
@@ -156,9 +182,9 @@ impl RepositoryRegistry {
             Self::AuthService(_) => Err(Status::unimplemented(
                 "The repository registry RebacApi cannot rename repositories",
             )),
-            Self::UserService(user_url) => {
+            Self::UserService(channel) => {
                 info!(requested_repo_id = %repository_id, requested_name = name, "Repository rename");
-                let mut client = grpc_get_repository_registry_client(user_url).await?;
+                let mut client = repository_registry_client(channel.clone());
                 let request = create_request_with_authorization(
                     RepositoryRenameRequest {
                         id: repository_id.into(),
@@ -176,7 +202,7 @@ impl RepositoryRegistry {
     }
 }
 
-impl fmt::Display for RepositoryRegistry {
+impl fmt::Display for RegistrySelection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unregistered => f.write_str("none"),

@@ -158,7 +158,7 @@ mod replication_service_tests {
                 None,
                 notification,
                 hooks,
-                lore_revision::environment::EnvironmentConfig::default(),
+                lore_server::authnz::repository_registry::RepositoryRegistry::Unregistered,
                 None,
                 Arc::new(AllowAllRepositoryAuthorizer),
                 lore_server::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_CONCURRENCY,

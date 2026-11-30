@@ -513,6 +513,35 @@ Without `[server.auth]`, the server records every caller as `<unknown>`, so a lo
 
 The identity names the caller and grants nothing: permissions stay as described above for a server without `[server.auth]`. Any caller can claim any identity, and hooks receive the token's `is_service_account` claim as given. No caller holds `owner` or `admin`, so only a caller naming the lock's owner can release it: `lore --identity <owner> lock release <path>`. A lock that a client without an identity took is owned by `<unknown>`.
 
+#### Auth service client
+
+Permission checks, the repository catalog and the repository registry each keep one channel to the
+service they call: the URL `[environment.endpoint]` names in `auth_url` or `user_url`, or the
+catalog's `repository_catalog_url`. Every call each of them makes shares its channel, so the server
+looks a service's name up and makes a connection only when it first needs one or a connection drops.
+A server therefore holds at most three connections to these services. A malformed URL stops it at
+startup if a component it selected uses that URL; one no selected component uses is never read.
+Calls to these services have no deadline. A call sent on a connection that died without closing
+waits for the next keep-alive PING to go unanswered, up to the interval plus the timeout, and then
+fails. A call made while its channel redials waits for the redial. Its TCP connect
+is bounded by the connect timeout, but its name lookup and TLS handshake have no limit of their own.
+
+`[server.auth_service_client]` tunes how a connection is made and kept open. Each duration is a
+whole number of seconds from 1 to 86400 (one day).
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `connect_timeout_seconds` | `5` | How long the TCP connect may take, split evenly across the service's addresses of each IP family, with the two families racing. It covers neither the name lookup nor the TLS handshake. Calls made while a channel redials wait on the connect, so it bounds how long an address that answers nothing holds them. |
+| `tcp_keepalive_seconds` | `30` | Idle time before TCP keep-alive probes start. Holds open any NAT or proxy flow state on the path while the channel is idle between calls. |
+| `http2_keepalive_interval_seconds` | `20` | HTTP/2 keep-alive PING interval while a call is open. Keep below the idle timeout of anything on the path that reaps idle connections, and above the shortest PING interval the service allows: a gRPC server may close a connection that PINGs more often than it permits. |
+| `http2_keepalive_timeout_seconds` | `10` | How long a keep-alive PING may go unanswered before the connection is dropped and redialed. |
+| `http2_keepalive_while_idle` | `false` | Also send PINGs while no call is open. A gRPC server may close a connection that PINGs often with no call open, so turn this on only where the service allows it. |
+
+```toml
+[server.auth_service_client]
+http2_keepalive_interval_seconds = 30
+```
+
 ### Container sockets
 
 `[server.uds]` serves the containers of one machine over stream sockets in the filesystem, one socket per container: Unix domain sockets on Linux and macOS, and `AF_UNIX` sockets on Windows. A server that does so is the machine's [machine server](../glossary.md#machine-server); [Run a machine server for containers](../how-to/run-a-machine-server-for-containers.md) sets one up. A client reaches a socket through a `lore-unix://<upstream host>/<repository>` remote, with `LORE_UDS_SOCKET` naming the socket (see the [Lore CLI configuration reference](lore-cli-config.md#environment-variables)). A connection that opens with the storage handshake speaks the storage protocol, and the server answers it from its stores with the same storage service as `[server.quic]`. A connection that opens with the HTTP/2 client preface carries gRPC over plaintext HTTP/2, which the server forwards to the host each request names (see [Forwarded gRPC](#forwarded-grpc)). The server closes a connection that opens with neither. The table does nothing unless it sets `enabled = true`.

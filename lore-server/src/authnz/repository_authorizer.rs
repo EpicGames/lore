@@ -11,16 +11,19 @@ use lore_proto::auth::CheckUserPermissionRequest;
 use lore_proto::auth::CheckUserPermissionResponse;
 use tonic::Code;
 use tonic::Status;
+use tonic::transport::Channel;
 use tracing::info;
 use tracing::warn;
 
-use super::auth::grpc_get_permission_client;
+use super::auth::LoreAuthClientHelper;
+use super::auth::auth_service_channel;
 use super::common::create_request_with_authorization;
 use super::global_grants_authorizer::GlobalGrantsAuthorizer;
 use super::resource_grants_authorizer::ResourceGrantsAuthorizer;
 use crate::auth::jwt::AuthorizationToken;
 use crate::auth::jwt::ResourceMatcher;
 use crate::grpc::rpc_code_to_str;
+use crate::settings::AuthServiceClientSettings;
 use crate::settings::AuthSettings;
 
 /// An action a caller may be asked to hold on a partition. Grants name
@@ -393,12 +396,12 @@ impl RepositoryAuthorizer for AllowAllRepositoryAuthorizer {
 
 /// Checks repository access against the Lore auth service.
 pub struct AuthClientAuthorizer {
-    auth_url: String,
+    channel: Channel,
 }
 
 impl AuthClientAuthorizer {
-    pub fn new(auth_url: String) -> Self {
-        Self { auth_url }
+    pub fn new(channel: Channel) -> Self {
+        Self { channel }
     }
 
     /// Takes the `authorization` header value verbatim.
@@ -419,9 +422,7 @@ impl AuthClientAuthorizer {
         authorization: Option<String>,
         resource_id: &str,
     ) -> Result<CheckUserPermissionResponse, Status> {
-        let mut client = grpc_get_permission_client(self.auth_url.clone())
-            .await
-            .map_err(|err| auth_service_failure(&err))?;
+        let mut client = LoreAuthClientHelper::new(self.channel.clone());
         let request = check_user_permission_request(resource_id.to_string(), authorization)?;
 
         let permissions = client.check_user_permission(request).await.map_err(|err| {
@@ -695,14 +696,19 @@ pub fn select_repository_authorizer(
 pub fn repository_authorizer(
     auth: Option<&AuthSettings>,
     auth_url: Option<String>,
+    client: &AuthServiceClientSettings,
 ) -> anyhow::Result<Arc<dyn RepositoryAuthorizer>> {
     let selection = select_repository_authorizer(auth, auth_url.as_deref())?;
     info!("Repository authorizer: {selection}");
     Ok(match selection {
         AuthorizerSelection::AllowAll => Arc::new(AllowAllRepositoryAuthorizer),
-        AuthorizerSelection::AuthClient => Arc::new(AuthClientAuthorizer::new(
-            auth_url.expect("AuthClient is only selected when auth_url is set"),
-        )),
+        AuthorizerSelection::AuthClient => {
+            Arc::new(AuthClientAuthorizer::new(auth_service_channel(
+                &auth_url.expect("AuthClient is only selected when auth_url is set"),
+                "lore auth service",
+                client,
+            )?))
+        }
         AuthorizerSelection::GlobalGrants => {
             let auth = auth.expect("GlobalGrants is only selected under [server.auth]");
             Arc::new(GlobalGrantsAuthorizer::new(

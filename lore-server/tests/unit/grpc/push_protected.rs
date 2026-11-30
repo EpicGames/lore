@@ -46,7 +46,7 @@ impl Tier {
             )),
             Self::Resource => Arc::new(resource_grants_authorizer()),
             Self::AuthClient => Arc::new(AuthClientAuthorizer::new(
-                "https://auth.invalid".to_string(),
+                crate::util::test_support::auth_channel("https://auth.invalid"),
             )),
         }
     }

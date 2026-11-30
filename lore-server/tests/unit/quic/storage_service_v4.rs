@@ -282,7 +282,7 @@ mod authorized_session {
         StorageServiceV4::new(
             Arc::new(TokenVerification::Verify(verifier())),
             Arc::new(AuthClientAuthorizer::new(
-                "https://auth.invalid".to_string(),
+                crate::util::test_support::auth_channel("https://auth.invalid"),
             )),
             immutable_store.clone(),
             immutable_store,

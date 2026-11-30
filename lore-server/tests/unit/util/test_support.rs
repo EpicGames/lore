@@ -194,3 +194,14 @@ pub async fn wait_for_message<T: PartialEq + std::fmt::Debug>(
     let next = tokio::time::timeout(Duration::from_secs(10), received.recv()).await;
     assert_eq!(next.ok().flatten(), Some(message), "{expected}");
 }
+
+/// A channel to the service at `url`, with the default client settings. It
+/// dials on its first call, so building it makes no connection.
+pub(crate) fn auth_channel(url: &str) -> tonic::transport::Channel {
+    lore_server::authnz::auth::auth_service_channel(
+        url,
+        "auth service",
+        &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+    )
+    .expect("a channel to a well-formed URL")
+}

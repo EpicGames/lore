@@ -198,6 +198,7 @@ pub(crate) mod net_common {
                     lore_server::auth::jwt::TokenVerification::Ignore,
                     authorizer,
                     repository_catalog,
+                    lore_server::authnz::repository_registry::RepositoryRegistry::Unregistered,
                 )
                 .unwrap()
                 .serve_with_listener(listener, async {

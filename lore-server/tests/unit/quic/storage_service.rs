@@ -36,7 +36,7 @@ async fn service() -> StorageService {
     StorageService::new(
         Arc::new(TokenVerification::Ignore),
         Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         )),
         immutable_store.clone(),
         immutable_store,

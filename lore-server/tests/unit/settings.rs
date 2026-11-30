@@ -2650,6 +2650,98 @@ mod quic_settings_slow_send_threshold {
     }
 }
 
+mod auth_service_client_settings {
+    use super::*;
+
+    fn seconds(value: u64) -> NonZeroU64 {
+        NonZeroU64::new(value).expect("non-zero")
+    }
+
+    #[test]
+    fn an_absent_table_takes_the_defaults() {
+        let server: ServerSettings = toml::from_str("").expect("[server] with no tables");
+
+        assert_eq!(
+            server.auth_service_client,
+            AuthServiceClientSettings {
+                connect_timeout_seconds: seconds(5),
+                tcp_keepalive_seconds: seconds(30),
+                http2_keepalive_interval_seconds: seconds(20),
+                http2_keepalive_timeout_seconds: seconds(10),
+                http2_keepalive_while_idle: false,
+            }
+        );
+    }
+
+    #[test]
+    fn each_key_the_table_leaves_out_takes_its_default() {
+        let server: ServerSettings = toml::from_str(
+            "[auth_service_client]\nhttp2_keepalive_interval_seconds = 45\nhttp2_keepalive_while_idle = true",
+        )
+        .expect("[server.auth_service_client] naming two keys");
+
+        assert_eq!(
+            server.auth_service_client,
+            AuthServiceClientSettings {
+                http2_keepalive_interval_seconds: seconds(45),
+                http2_keepalive_while_idle: true,
+                ..AuthServiceClientSettings::DEFAULT
+            }
+        );
+    }
+
+    /// A zero would fail every dial, PING without pause, drop a connection at
+    /// its first PING, or fail to set TCP keep-alive, so each duration
+    /// refuses it.
+    #[test]
+    fn a_zero_duration_is_refused() {
+        for key in [
+            "connect_timeout_seconds",
+            "tcp_keepalive_seconds",
+            "http2_keepalive_interval_seconds",
+            "http2_keepalive_timeout_seconds",
+        ] {
+            let err =
+                toml::from_str::<ServerSettings>(&format!("[auth_service_client]\n{key} = 0"))
+                    .expect_err("a zero duration");
+            assert!(err.message().contains("nonzero"), "{key}: {err}");
+        }
+    }
+
+    /// The HTTP/2 client adds each duration to the current instant, so one
+    /// past a day is refused rather than overflowing the clock.
+    #[test]
+    fn a_duration_over_a_day_is_refused() {
+        for key in [
+            "connect_timeout_seconds",
+            "tcp_keepalive_seconds",
+            "http2_keepalive_interval_seconds",
+            "http2_keepalive_timeout_seconds",
+        ] {
+            let err =
+                toml::from_str::<ServerSettings>(&format!("[auth_service_client]\n{key} = 86401"))
+                    .expect_err("a duration over a day");
+            assert!(
+                err.message()
+                    .contains("86401 seconds is more than the 86400 allowed"),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_duration_of_a_day_is_taken() {
+        let server: ServerSettings =
+            toml::from_str("[auth_service_client]\nhttp2_keepalive_interval_seconds = 86400")
+                .expect("a duration of a day");
+
+        assert_eq!(
+            server.auth_service_client.http2_keepalive_interval_seconds,
+            seconds(86400)
+        );
+    }
+}
+
 /// Settings with the given `[feature]` keys.
 fn settings_with_feature_keys(feature_keys: &str) -> Settings {
     let config = format!(

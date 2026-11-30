@@ -90,7 +90,7 @@ async fn source_without_a_grant_is_denied_in_band() {
     let source = random::<RepositoryId>();
     let destination = random::<RepositoryId>();
     let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(AuthClientAuthorizer::new(
-        "https://auth.invalid".to_string(),
+        crate::util::test_support::auth_channel("https://auth.invalid"),
     ));
     let code = item_code(
         Some(access_token(&[format!("urc-{destination}")])),
@@ -111,7 +111,7 @@ async fn granted_source_reaches_the_store() {
     let source = random::<RepositoryId>();
     let destination = random::<RepositoryId>();
     let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(AuthClientAuthorizer::new(
-        "https://auth.invalid".to_string(),
+        crate::util::test_support::auth_channel("https://auth.invalid"),
     ));
     let code = item_code(
         Some(access_token(&[
@@ -134,7 +134,7 @@ async fn granted_source_reaches_the_store() {
 async fn in_partition_item_skips_the_authorizer() {
     let repository = random::<RepositoryId>();
     let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(AuthClientAuthorizer::new(
-        "https://auth.invalid".to_string(),
+        crate::util::test_support::auth_channel("https://auth.invalid"),
     ));
     let code = item_code(
         Some(access_token(&[])),

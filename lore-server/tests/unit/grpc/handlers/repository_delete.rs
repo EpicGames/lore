@@ -368,7 +368,7 @@ async fn a_repository_the_token_cannot_look_up_is_answered_as_missing() {
 
     Box::pin(LORE_CONTEXT.scope(execution, async move {
         let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         ));
         let existing = random::<RepositoryId>();
         let missing = random::<RepositoryId>();

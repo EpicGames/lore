@@ -13,7 +13,6 @@ use lore_proto::lock::forwarded_lock_service_server::ForwardedLockServiceServer;
 use lore_proto::lore::repository::v1::forwarded_repository_service_server::ForwardedRepositoryServiceServer;
 use lore_proto::lore::revision::v1::forwarded_revision_service_server::ForwardedRevisionServiceServer;
 use lore_proto::rpc::replication_service_server::ReplicationServiceServer;
-use lore_revision::environment::EnvironmentConfig;
 use lore_revision::lock::LockStore;
 use lore_revision::notification::NotificationSender;
 use lore_storage::ImmutableStore;
@@ -28,6 +27,7 @@ use tracing::info;
 
 use crate::auth::jwt::JwtVerifier;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::correlation::layer::CorrelationIdLayerBuilder;
 use crate::correlation::layer::TraceLayerConfig;
 use crate::grpc;
@@ -94,7 +94,7 @@ impl GrpcInternalServerBuilder<WantsComponents> {
         lock_store: Option<Arc<dyn LockStore>>,
         notification_sender: Arc<dyn NotificationSender>,
         hook_dispatcher: Arc<HookDispatcher>,
-        environment: EnvironmentConfig,
+        registry: RepositoryRegistry,
         jwt_verifier: Option<JwtVerifier>,
         repository_authorizer: Arc<dyn RepositoryAuthorizer>,
         branch_list_concurrency: NonZeroUsize,
@@ -111,7 +111,7 @@ impl GrpcInternalServerBuilder<WantsComponents> {
             lock_store,
             notification_sender,
             hook_dispatcher,
-            environment,
+            registry,
             jwt_verifier,
             repository_authorizer,
             branch_list_concurrency,
@@ -127,7 +127,7 @@ pub struct WantsTlsConfig {
     lock_store: Option<Arc<dyn LockStore>>,
     notification_sender: Arc<dyn NotificationSender>,
     hook_dispatcher: Arc<HookDispatcher>,
-    environment: EnvironmentConfig,
+    registry: RepositoryRegistry,
     jwt_verifier: Option<JwtVerifier>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     branch_list_concurrency: NonZeroUsize,
@@ -181,7 +181,7 @@ impl GrpcInternalServerBuilder<WantsTlsConfig> {
             lock_store: self.0.lock_store,
             notification_sender: self.0.notification_sender,
             hook_dispatcher: self.0.hook_dispatcher,
-            environment: self.0.environment,
+            registry: self.0.registry,
             jwt_verifier: self.0.jwt_verifier,
             repository_authorizer: self.0.repository_authorizer,
             branch_list_concurrency: self.0.branch_list_concurrency,
@@ -198,7 +198,7 @@ pub struct WantsHttp2Config {
     lock_store: Option<Arc<dyn LockStore>>,
     notification_sender: Arc<dyn NotificationSender>,
     hook_dispatcher: Arc<HookDispatcher>,
-    environment: EnvironmentConfig,
+    registry: RepositoryRegistry,
     jwt_verifier: Option<JwtVerifier>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     branch_list_concurrency: NonZeroUsize,
@@ -254,7 +254,7 @@ impl GrpcInternalServerBuilder<WantsHttp2Config> {
 
         router = router.add_service(ForwardedRepositoryServiceServer::new(
             LoreForwardedRepositoryV1Service::new(
-                self.0.environment,
+                self.0.registry,
                 self.0.jwt_verifier,
                 self.0.repository_authorizer,
                 self.0.immutable_store,

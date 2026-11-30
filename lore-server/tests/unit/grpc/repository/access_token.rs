@@ -38,7 +38,7 @@ use crate::store::test_support::test_store_create;
 fn authorizers() -> [Arc<dyn RepositoryAuthorizer>; 2] {
     [
         Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         )),
         Arc::new(ResourceGrantsAuthorizer::new(
             "resources".to_string(),

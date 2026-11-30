@@ -122,7 +122,7 @@ async fn the_shared_authorizer_decides_the_repository_path() {
                 .expect("Failed to put data in immutable store");
 
             let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(AuthClientAuthorizer::new(
-                "https://auth.invalid".to_string(),
+                crate::util::test_support::auth_channel("https://auth.invalid"),
             ));
             let state = ServerState {
                 immutable_store,
@@ -242,7 +242,7 @@ async fn any_grant_reads_and_put_needs_write() {
                 mutable_store,
                 token_verification: TokenVerification::Verify(verifier()),
                 repository_authorizer: Arc::new(AuthClientAuthorizer::new(
-                    "https://auth.invalid".to_string(),
+                    crate::util::test_support::auth_channel("https://auth.invalid"),
                 )),
                 max_file_size: 100,
                 presign_config: None,
@@ -322,7 +322,7 @@ async fn presign_needs_presign() {
             let legacy = server(
                 TokenVerification::Verify(verifier()),
                 Arc::new(AuthClientAuthorizer::new(
-                    "https://auth.invalid".to_string(),
+                    crate::util::test_support::auth_channel("https://auth.invalid"),
                 )),
             );
             let auth_header = HeaderName::from_static("authorization");

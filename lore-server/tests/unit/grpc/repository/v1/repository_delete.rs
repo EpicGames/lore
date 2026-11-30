@@ -26,6 +26,7 @@ use rand::random;
 use tonic::Request;
 
 use crate::store::test_support::test_store_create;
+use crate::util::test_support::auth_channel;
 
 struct TestInstrumentProvider;
 
@@ -198,9 +199,15 @@ async fn a_registry_is_asked_only_after_the_token_check() {
         test_store_create().await.expect("Failed to create stores");
 
     Box::pin(LORE_CONTEXT.scope(execution, async move {
-        for registry in [
-            RepositoryRegistry::AuthService("http://127.0.0.1:1".to_string()),
-            RepositoryRegistry::UserService("http://127.0.0.1:1".to_string()),
+        for (name, registry) in [
+            (
+                "AuthService",
+                RepositoryRegistry::AuthService(auth_channel("http://127.0.0.1:1")),
+            ),
+            (
+                "UserService",
+                RepositoryRegistry::UserService(auth_channel("http://127.0.0.1:1")),
+            ),
         ] {
             let id = random::<RepositoryId>();
             seed_repository(immutable_store.clone(), mutable_store.clone(), id, "alice").await;
@@ -218,7 +225,7 @@ async fn a_registry_is_asked_only_after_the_token_check() {
             assert_eq!(
                 status.code(),
                 tonic::Code::PermissionDenied,
-                "{registry}: refused before asking the registry"
+                "{name}: refused before asking the registry"
             );
 
             let status = handler(
@@ -234,7 +241,7 @@ async fn a_registry_is_asked_only_after_the_token_check() {
             assert_ne!(
                 status.code(),
                 tonic::Code::PermissionDenied,
-                "{registry}: owner passes the local check and reaches the registry"
+                "{name}: owner passes the local check and reaches the registry"
             );
 
             let repository = Arc::new(RepositoryContext::new_server_context(
@@ -410,7 +417,7 @@ async fn a_repository_the_token_cannot_look_up_is_answered_as_missing() {
 
     Box::pin(LORE_CONTEXT.scope(execution, async move {
         let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         ));
         let existing = random::<RepositoryId>();
         let missing = random::<RepositoryId>();

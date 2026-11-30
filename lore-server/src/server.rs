@@ -78,6 +78,7 @@ use crate::auth::jwt::TokenVerification;
 use crate::auth::oidc::advertised_oidc;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_catalog::RepositoryCatalog;
+use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::grpc::GrpcInternalServerBuilder;
 use crate::grpc::GrpcServerBuilder;
 use crate::grpc::GrpcTimeouts;
@@ -516,6 +517,7 @@ async fn launch_grpc_server(
     token_verification: TokenVerification,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     repository_catalog: Arc<dyn RepositoryCatalog>,
+    repository_registry: RepositoryRegistry,
     settings: Settings,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
@@ -599,6 +601,7 @@ async fn launch_grpc_server(
             token_verification,
             repository_authorizer,
             repository_catalog,
+            repository_registry,
         )?
         .serve(addr, async move {
             let _ = shutdown_rx.wait_for(|&v| v).await;
@@ -669,6 +672,7 @@ async fn launch_grpc_internal_server(
     hook_dispatcher: Arc<HookDispatcher>,
     jwt_verifier: Option<JwtVerifier>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
+    repository_registry: RepositoryRegistry,
     branch_list_reads: Arc<BranchListReads>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
@@ -705,7 +709,7 @@ async fn launch_grpc_internal_server(
             lock_store,
             notification_sender,
             hook_dispatcher,
-            settings.environment.clone().unwrap_or_default(),
+            repository_registry,
             jwt_verifier,
             repository_authorizer,
             settings.feature.as_ref().map_or(
@@ -2262,6 +2266,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
     let repository_authorizer = crate::authnz::repository_authorizer::repository_authorizer(
         settings.server.auth.as_ref(),
         auth_url.clone(),
+        &settings.server.auth_service_client,
     )?;
     let user_url = settings
         .environment
@@ -2272,16 +2277,15 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         settings.server.auth.as_ref(),
         auth_url.as_deref(),
         user_url,
+        &settings.server.auth_service_client,
         immutable_store.clone(),
         mutable_store.clone(),
     )?;
-    info!(
-        "Repository registry: {}",
-        crate::authnz::repository_registry::RepositoryRegistry::select(
-            auth_url.as_deref(),
-            user_url
-        )
-    );
+    let repository_registry = crate::authnz::repository_registry::repository_registry(
+        auth_url.as_deref(),
+        user_url,
+        &settings.server.auth_service_client,
+    )?;
 
     let forwarded_requests: Option<Arc<dyn ForwardedRequests>> =
         if let Some(forwarded_requests_settings) =
@@ -2383,6 +2387,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
             let token_verification = token_verification.clone();
             let repository_authorizer = repository_authorizer.clone();
             let repository_catalog = repository_catalog.clone();
+            let repository_registry = repository_registry.clone();
             let settings = settings.clone();
             let notification = notification.clone();
             let user_agent_filter = user_agent_filter.clone();
@@ -2404,6 +2409,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 token_verification,
                 repository_authorizer,
                 repository_catalog,
+                repository_registry,
                 settings,
                 notification,
                 notification_service,
@@ -2440,6 +2446,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 let hook_dispatcher = hook_dispatcher.clone();
                 let jwt_verifier = jwt_verifier.clone();
                 let repository_authorizer = repository_authorizer.clone();
+                let repository_registry = repository_registry.clone();
                 let branch_list_reads = branch_list_reads.clone();
                 let shutdown_rx = _shutdown_rx.clone();
                 launch_grpc_internal_server(
@@ -2452,6 +2459,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                     hook_dispatcher,
                     jwt_verifier,
                     repository_authorizer,
+                    repository_registry,
                     branch_list_reads,
                     shutdown_rx,
                 )

@@ -47,6 +47,7 @@ use crate::auth::jwt::TokenVerification;
 use crate::auth::jwt_interceptor::JWTInterceptor;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_catalog::RepositoryCatalog;
+use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::correlation::layer::CorrelationIdLayer;
 use crate::correlation::layer::CorrelationIdLayerBuilder;
 use crate::correlation::layer::TraceLayerConfig;
@@ -731,6 +732,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
         token_verification: TokenVerification,
         repository_authorizer: Arc<dyn RepositoryAuthorizer>,
         repository_catalog: Arc<dyn RepositoryCatalog>,
+        repository_registry: RepositoryRegistry,
     ) -> Result<GrpcServerBuilder<WantsAddress>> {
         let rpc_timeout = self.0.request_handler_timeout;
         let authorization_timeout = self.0.authorization_timeout;
@@ -837,7 +839,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             self.0.branch_list_reads,
         );
         let repository_svc = LoreRepositoryService::new(
-            self.0.environment.clone(),
+            repository_registry.clone(),
             repository_authorizer.clone(),
             repository_catalog.clone(),
             self.0.immutable_store.clone(),
@@ -846,7 +848,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             rpc_timeout,
         );
         let repository_v1_svc = LoreRepositoryV1Service::new(
-            self.0.environment.clone(),
+            repository_registry,
             repository_authorizer.clone(),
             repository_catalog,
             self.0.immutable_store.clone(),

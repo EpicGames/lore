@@ -16,17 +16,18 @@ use lore_proto::lore::user::v1::RepositoryUnregisterResponse;
 use lore_proto::lore::user::v1::repository_registry_service_server::RepositoryRegistryService;
 use lore_proto::lore::user::v1::repository_registry_service_server::RepositoryRegistryServiceServer;
 use lore_proto::rebac::CreateResourceRequest;
-use lore_revision::environment::EnvironmentConfig;
 use lore_revision::lore::RepositoryId;
 use lore_server::authnz::rebac::RebacApiClient;
 use lore_server::authnz::repository_registry::*;
-use lore_transport::Endpoint;
+use lore_server::settings::AuthServiceClientSettings;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
 use tonic::Request;
 use tonic::Status;
 use tonic_types::ErrorDetails;
 use tonic_types::StatusExt;
+
+use crate::util::test_support::auth_channel;
 
 const AUTH_URL: &str = "https://auth.example.com";
 const USER_URL: &str = "https://directory.example.com";
@@ -56,19 +57,19 @@ fn repository() -> RepositoryId {
 
 #[test]
 fn selection_follows_user_url_then_auth_url() {
-    let user_service = RepositoryRegistry::UserService(USER_URL.to_string());
-    let auth_service = RepositoryRegistry::AuthService(AUTH_URL.to_string());
+    let user_service = RegistrySelection::UserService(USER_URL.to_string());
+    let auth_service = RegistrySelection::AuthService(AUTH_URL.to_string());
     let cases = [
         (Some(AUTH_URL), Some(USER_URL), &user_service),
         (None, Some(USER_URL), &user_service),
         (Some(AUTH_URL), None, &auth_service),
         (Some(AUTH_URL), Some(""), &auth_service),
-        (None, Some(""), &RepositoryRegistry::Unregistered),
-        (None, None, &RepositoryRegistry::Unregistered),
+        (None, Some(""), &RegistrySelection::Unregistered),
+        (None, None, &RegistrySelection::Unregistered),
     ];
     for (auth_url, user_url, expected) in cases {
         assert_eq!(
-            &RepositoryRegistry::select(auth_url, user_url),
+            &select_repository_registry(auth_url, user_url),
             expected,
             "auth_url {auth_url:?}, user_url {user_url:?}"
         );
@@ -76,34 +77,14 @@ fn selection_follows_user_url_then_auth_url() {
 }
 
 #[test]
-fn selection_reads_the_environment_endpoint() {
-    let environment = EnvironmentConfig {
-        endpoint: Some(Endpoint {
-            auth_url: Some(AUTH_URL.to_string()),
-            user_url: Some(USER_URL.to_string()),
-            ..Endpoint::default()
-        }),
-        ..EnvironmentConfig::default()
-    };
-    assert_eq!(
-        RepositoryRegistry::of(&environment),
-        RepositoryRegistry::UserService(USER_URL.to_string())
-    );
-    assert_eq!(
-        RepositoryRegistry::of(&EnvironmentConfig::default()),
-        RepositoryRegistry::Unregistered
-    );
-}
-
-#[test]
 fn display_names_the_registry() {
-    assert_eq!(RepositoryRegistry::Unregistered.to_string(), "none");
+    assert_eq!(RegistrySelection::Unregistered.to_string(), "none");
     assert_eq!(
-        RepositoryRegistry::AuthService(AUTH_URL.to_string()).to_string(),
+        RegistrySelection::AuthService(AUTH_URL.to_string()).to_string(),
         format!("RebacApi({AUTH_URL})")
     );
     assert_eq!(
-        RepositoryRegistry::UserService(USER_URL.to_string()).to_string(),
+        RegistrySelection::UserService(USER_URL.to_string()).to_string(),
         format!("RepositoryRegistryService({USER_URL})")
     );
 }
@@ -338,7 +319,12 @@ async fn serve(status: Option<Status>) -> (RepositoryRegistry, Arc<Registry>) {
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
     });
-    let registry = RepositoryRegistry::select(Some(AUTH_URL), Some(&format!("http://{address}")));
+    let registry = repository_registry(
+        Some(AUTH_URL),
+        Some(&format!("http://{address}")),
+        &AuthServiceClientSettings::DEFAULT,
+    )
+    .expect("a registry for well-formed URLs");
     (registry, stub)
 }
 
@@ -611,7 +597,7 @@ async fn auth_service_rename_is_unimplemented_without_a_call() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
-    let registry = RepositoryRegistry::AuthService(format!("http://{address}"));
+    let registry = RepositoryRegistry::AuthService(auth_channel(&format!("http://{address}")));
 
     let rename = registry.rename(
         Some("Bearer caller".to_string()),

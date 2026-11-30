@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lore_revision::environment::EnvironmentConfig;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
@@ -41,7 +40,7 @@ impl InstrumentProvider for LoreRepositoryService {
 
 impl LoreRepositoryService {
     pub fn new(
-        environment: EnvironmentConfig,
+        registry: RepositoryRegistry,
         authorizer: Arc<dyn RepositoryAuthorizer>,
         repository_catalog: Arc<dyn RepositoryCatalog>,
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
@@ -50,7 +49,7 @@ impl LoreRepositoryService {
         rpc_timeout: Duration,
     ) -> Self {
         Self {
-            registry: RepositoryRegistry::of(&environment),
+            registry,
             authorizer,
             repository_catalog,
             immutable_store,

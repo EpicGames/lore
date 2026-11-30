@@ -132,7 +132,7 @@ fn bad_key_service() -> MockTestJWKService {
 /// the URL is never reached.
 fn legacy_authorizer() -> Arc<dyn RepositoryAuthorizer> {
     Arc::new(AuthClientAuthorizer::new(
-        "https://auth.invalid".to_string(),
+        crate::util::test_support::auth_channel("https://auth.invalid"),
     ))
 }
 

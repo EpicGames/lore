@@ -469,7 +469,7 @@ async fn test_handle_source_check_on_the_legacy_tier() {
         insert_verified_token(&context_map, &resource_id);
         let authorizer: Arc<dyn RepositoryAuthorizer> = Arc::new(
             lore_server::authnz::repository_authorizer::AuthClientAuthorizer::new(
-                "https://auth.invalid".to_string(),
+                crate::util::test_support::auth_channel("https://auth.invalid"),
             ),
         );
         let store: Arc<dyn ImmutableStore> = Arc::new(MockCopySuccessStore);

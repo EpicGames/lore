@@ -27,7 +27,6 @@ use lore_proto::lore::repository::v1::ScopeGetResponse;
 use lore_proto::lore::repository::v1::ScopeRenameRequest;
 use lore_proto::lore::repository::v1::ScopeRenameResponse;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryService;
-use lore_revision::environment::EnvironmentConfig;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
@@ -85,7 +84,7 @@ pub struct LoreRepositoryV1Service {
 impl LoreRepositoryV1Service {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        environment: EnvironmentConfig,
+        registry: RepositoryRegistry,
         authorizer: Arc<dyn RepositoryAuthorizer>,
         repository_catalog: Arc<dyn RepositoryCatalog>,
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
@@ -95,7 +94,7 @@ impl LoreRepositoryV1Service {
         rpc_timeout: Duration,
     ) -> Self {
         Self {
-            registry: RepositoryRegistry::of(&environment),
+            registry,
             authorizer,
             repository_catalog,
             immutable_store,

@@ -755,6 +755,10 @@ pub struct ServerSettings {
     /// Disk space monitoring for the local store paths.
     #[serde(default)]
     pub local_store_monitor: LocalStoreMonitorSettings,
+    /// The channels to the services the environment's `auth_url` and
+    /// `user_url` name.
+    #[serde(default)]
+    pub auth_service_client: AuthServiceClientSettings,
 }
 
 /// The machine server's Unix sockets, one per container, each carrying the storage protocol and
@@ -917,6 +921,70 @@ impl GrpcInternalClientSettings {
 
     fn default_http2_keepalive_timeout_seconds() -> u64 {
         10
+    }
+}
+
+/// Longest duration an auth service client setting takes. The HTTP/2 client
+/// adds its durations to the current instant, which panics past the clock's
+/// range, so a setting above this is refused when the settings are read.
+const MAX_AUTH_SERVICE_CLIENT_SECONDS: u64 = 24 * 60 * 60;
+
+fn bounded_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroU64, D::Error> {
+    let seconds = NonZeroU64::deserialize(deserializer)?;
+    if seconds.get() > MAX_AUTH_SERVICE_CLIENT_SECONDS {
+        return Err(serde::de::Error::custom(format!(
+            "{seconds} seconds is more than the {MAX_AUTH_SERVICE_CLIENT_SECONDS} allowed"
+        )));
+    }
+    Ok(seconds)
+}
+
+// For when this server acts as a client to the auth service, the repository
+// catalog's service and the repository registry. Permission checks, the catalog
+// and the registry each keep one channel that all of their calls share.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AuthServiceClientSettings {
+    /// How long the TCP connect may take, split evenly across the service's
+    /// addresses of each IP family, with the two families racing. It covers neither the name lookup nor
+    /// the TLS handshake. Calls made while a channel redials wait on the
+    /// connect, so it bounds how long an address that answers nothing holds
+    /// them.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub connect_timeout_seconds: NonZeroU64,
+    /// Idle time before TCP keep-alive probes start. Holds open any NAT or
+    /// proxy flow state on the path while the channel is idle between calls.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub tcp_keepalive_seconds: NonZeroU64,
+    /// HTTP/2 keep-alive PING interval. Keep below the idle timeout of
+    /// anything on the path that reaps idle connections, and above the
+    /// shortest PING interval the service allows.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub http2_keepalive_interval_seconds: NonZeroU64,
+    /// How long a keep-alive PING may go unanswered before the connection is
+    /// dropped and redialed.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub http2_keepalive_timeout_seconds: NonZeroU64,
+    /// Also PING while no call is open. Off by default: a gRPC server may close
+    /// a connection that PINGs often with no call open.
+    pub http2_keepalive_while_idle: bool,
+}
+
+impl AuthServiceClientSettings {
+    pub const DEFAULT: Self = Self {
+        connect_timeout_seconds: NonZeroU64::new(5).unwrap(),
+        tcp_keepalive_seconds: NonZeroU64::new(30).unwrap(),
+        http2_keepalive_interval_seconds: NonZeroU64::new(20).unwrap(),
+        http2_keepalive_timeout_seconds: NonZeroU64::new(10).unwrap(),
+        http2_keepalive_while_idle: false,
+    };
+}
+
+impl Default for AuthServiceClientSettings {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 

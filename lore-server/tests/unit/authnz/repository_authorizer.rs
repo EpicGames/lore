@@ -96,16 +96,18 @@ mod resources_claim {
     async fn check(claims: &AuthorizationToken, action: Action) -> Result<(), Status> {
         // A URL nothing listens on: reaching for the network here would
         // hang or error, so a verdict proves the claim answered in place.
-        AuthClientAuthorizer::new("https://auth.invalid".to_string())
-            .check_repository_access(
-                Some(&VerifiedToken {
-                    raw: "raw.jwt",
-                    claims,
-                }),
-                repository(),
-                action,
-            )
-            .await
+        AuthClientAuthorizer::new(crate::util::test_support::auth_channel(
+            "https://auth.invalid",
+        ))
+        .check_repository_access(
+            Some(&VerifiedToken {
+                raw: "raw.jwt",
+                claims,
+            }),
+            repository(),
+            action,
+        )
+        .await
     }
 
     /// The auth service refuses exchanged access tokens as
@@ -146,7 +148,9 @@ mod resources_claim {
     /// derivation, so their verdicts must agree for every access token.
     #[tokio::test]
     async fn enumeration_agrees_with_the_per_question_path() {
-        let authorizer = AuthClientAuthorizer::new("https://auth.invalid".to_string());
+        let authorizer = AuthClientAuthorizer::new(crate::util::test_support::auth_channel(
+            "https://auth.invalid",
+        ));
         let tokens = [
             access_token_claims(&format!("urc-{}", repository()), &["read", "migrate"]),
             access_token_claims("urc-somewhere-else", &["read"]),
@@ -246,7 +250,9 @@ mod sync_check {
     /// agrees with its async path. An identity token needs the network.
     #[tokio::test]
     async fn auth_client_answers_access_tokens_and_declines_identity_tokens() {
-        let authorizer = AuthClientAuthorizer::new("https://auth.invalid".to_string());
+        let authorizer = AuthClientAuthorizer::new(crate::util::test_support::auth_channel(
+            "https://auth.invalid",
+        ));
         let granted = AuthorizationToken {
             resources: Some(vec![lore_server::auth::jwt::ResourcePermission {
                 resource_id: format!("urc-{}", repository()),
@@ -296,7 +302,9 @@ mod sync_check {
     /// No token is answered locally: nothing to forward upstream.
     #[tokio::test]
     async fn auth_client_denies_no_token_without_going_upstream() {
-        let authorizer = AuthClientAuthorizer::new("https://auth.invalid".to_string());
+        let authorizer = AuthClientAuthorizer::new(crate::util::test_support::auth_channel(
+            "https://auth.invalid",
+        ));
         let err = authorizer
             .check_repository_access(None, repository(), Action::Read)
             .await
@@ -383,7 +391,7 @@ mod granted_access {
             claims: &claims,
         };
         let enumerable: Arc<dyn RepositoryAuthorizer> = Arc::new(AuthClientAuthorizer::new(
-            "https://auth.invalid".to_string(),
+            crate::util::test_support::auth_channel("https://auth.invalid"),
         ));
         let err = enumerable
             .granted_access(Some(&token), repository())
@@ -676,7 +684,12 @@ fn selection_follows_the_flowchart() {
             "auth: {auth:?}, auth_url: {auth_url:?}"
         );
         // Construction agrees with selection for every valid row.
-        repository_authorizer(auth.as_ref(), auth_url.map(ToString::to_string)).unwrap();
+        repository_authorizer(
+            auth.as_ref(),
+            auth_url.map(ToString::to_string),
+            &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+        )
+        .unwrap();
     }
 }
 
@@ -714,7 +727,12 @@ fn implicit_actions_reach_the_tier_1_authorizer() {
         vec![Action::Read, Action::Obliterate]
     );
     assert_eq!(auth_settings("").implicit_actions(), vec![Action::Write]);
-    repository_authorizer(Some(&auth), None).unwrap();
+    repository_authorizer(
+        Some(&auth),
+        None,
+        &lore_server::settings::AuthServiceClientSettings::DEFAULT,
+    )
+    .unwrap();
 }
 
 /// Action names are checked when the config is parsed, so a misspelt or
@@ -885,7 +903,7 @@ mod failed_checks {
         let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let auth_url = format!("http://{}", unused.local_addr().unwrap());
         drop(unused);
-        let err = AuthClientAuthorizer::new(auth_url)
+        let err = AuthClientAuthorizer::new(crate::util::test_support::auth_channel(&auth_url))
             .check_repository_access(Some(&token), Context::default().into(), Action::Read)
             .await
             .unwrap_err();

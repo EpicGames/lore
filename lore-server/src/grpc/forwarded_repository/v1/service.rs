@@ -9,7 +9,6 @@ use lore_proto::lore::repository::v1::RepositoryCreateResponse;
 use lore_proto::lore::repository::v1::RepositoryGetRequest;
 use lore_proto::lore::repository::v1::RepositoryGetResponse;
 use lore_proto::lore::repository::v1::forwarded_repository_service_server::ForwardedRepositoryService;
-use lore_revision::environment::EnvironmentConfig;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
@@ -47,7 +46,7 @@ pub struct LoreForwardedRepositoryV1Service {
 
 impl LoreForwardedRepositoryV1Service {
     pub fn new(
-        environment: EnvironmentConfig,
+        registry: RepositoryRegistry,
         jwt_verifier: Option<JwtVerifier>,
         authorizer: Arc<dyn RepositoryAuthorizer>,
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
@@ -57,7 +56,7 @@ impl LoreForwardedRepositoryV1Service {
     ) -> Self {
         let instrument_provider = ForwardedRepositoryServiceInstrumentProvider;
         Self {
-            registry: RepositoryRegistry::of(&environment),
+            registry,
             jwt_verifier,
             authorizer,
             immutable_store,
