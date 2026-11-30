@@ -1883,6 +1883,19 @@ impl StateRuntime {
         }
     }
 
+    /// Keeps `block` in memory until [`MAX_BLOCK_CACHE`] blocks cached after it have taken its
+    /// place.
+    fn cache_block(&mut self, block: &Arc<NodeBlock>) {
+        if self.block_cache.len() < MAX_BLOCK_CACHE {
+            self.block_cache.push(block.clone());
+        } else {
+            let cache_index =
+                self.block_cache_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
+            self.block_cache[cache_index % MAX_BLOCK_CACHE] = block.clone();
+        }
+    }
+
     /// Node blocks the tree has, whether or not any of them is in memory.
     fn block_count(&self) -> usize {
         self.tree
@@ -3529,6 +3542,9 @@ impl State {
                             block_index,
                             crate::state::node::hooks::log::Install::Loaded { zeroed: true },
                         );
+                        // Kept as a block read from the store is: nothing else holds it, and a
+                        // block no one holds is made again by the next read of a node in it.
+                        lock.cache_block(&block);
                     }
                     return Ok(block);
                 }
@@ -3569,15 +3585,7 @@ impl State {
                 block_index,
                 crate::state::node::hooks::log::Install::Loaded { zeroed: true },
             );
-            if lock.block_cache.len() < MAX_BLOCK_CACHE {
-                lock.block_cache.push(block.clone());
-            } else {
-                let cache_index = lock
-                    .block_cache_counter
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    as usize;
-                lock.block_cache[cache_index % MAX_BLOCK_CACHE] = block.clone();
-            }
+            lock.cache_block(&block);
             return Ok(block);
         }
 
@@ -3613,15 +3621,7 @@ impl State {
                 block_index,
                 crate::state::node::hooks::log::Install::Loaded { zeroed: false },
             );
-            if lock.block_cache.len() < MAX_BLOCK_CACHE {
-                lock.block_cache.push(block.clone());
-            } else {
-                let cache_index = lock
-                    .block_cache_counter
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    as usize;
-                lock.block_cache[cache_index % MAX_BLOCK_CACHE] = block.clone();
-            }
+            lock.cache_block(&block);
         }
         lore_trace!("Deserialized state node block {block_index}");
 
@@ -5352,6 +5352,28 @@ impl State {
             .node_children_map(repository, node, with_name_hash, keep_last_with_name_hash)
             .await?;
         Ok(without_walk_index(children))
+    }
+
+    /// The children of a directory node in sibling order, each with the record the walk read for
+    /// it, which carries its name hash. After a walk that may have repeated, each child comes
+    /// once, at its last position in the walk and as it was read there.
+    pub async fn node_children_with_node(
+        &self,
+        repository: Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> Result<Vec<(NodeID, Node)>, StateError> {
+        let (children, ()) = self
+            .node_children_map(
+                repository,
+                node,
+                |child_id, child, index| (child_id, index, *child),
+                |children| keep_last_in_walk_order(children, |&(id, index, _)| (id, index)),
+            )
+            .await?;
+        Ok(children
+            .into_iter()
+            .map(|(id, _, node)| (id, node))
+            .collect())
     }
 
     /// [`Self::node_children_with_name_hash`], with the mark of the chain the listing began

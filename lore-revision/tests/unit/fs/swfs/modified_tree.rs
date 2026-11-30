@@ -951,3 +951,28 @@ async fn a_rebuild_takes_a_path_swfs_calls_new_as_the_revision_has_it_since() {
     })
     .await;
 }
+
+/// A record holds nothing until a path is recorded and again once it is cleared, and says of
+/// every path that it is unchanged while it holds nothing.
+#[tokio::test]
+async fn a_record_holding_nothing_says_every_path_is_unchanged() {
+    with_tree(async |tree| {
+        assert!(tree.holds_nothing().await);
+        assert_eq!(
+            tree.coverage("d1/b.txt").await.unwrap(),
+            Coverage::Unchanged
+        );
+
+        tree.mark_deleted("d1/b.txt").await.unwrap();
+        assert!(!tree.holds_nothing().await);
+        assert_eq!(tree.coverage("d1/b.txt").await.unwrap(), Coverage::Deleted);
+
+        tree.clear();
+        assert!(tree.holds_nothing().await);
+        assert_eq!(
+            tree.coverage("d1/b.txt").await.unwrap(),
+            Coverage::Unchanged
+        );
+    })
+    .await;
+}

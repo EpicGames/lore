@@ -1,4 +1,5 @@
 pub mod absent_paths;
+pub mod across_threads;
 pub mod api_interface;
 pub mod callback_counters;
 pub mod file;

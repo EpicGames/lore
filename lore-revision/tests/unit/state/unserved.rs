@@ -2465,6 +2465,26 @@ async fn an_unserved_detach_its_condition_refuses_leaves_the_directories_above_c
     .await;
 }
 
+/// The root block of a State that stores nothing stays in memory once a node in it was read, as
+/// a block read from the store does: read again, it is the same block.
+#[tokio::test]
+async fn the_root_block_of_an_empty_state_stays_in_memory_once_read() {
+    with_state(|repository, state| async move {
+        let read = state
+            .block(repository.clone(), NodeBlock::index(ROOT_NODE))
+            .await
+            .expect("reading the root block");
+        let address = Arc::as_ptr(&read);
+        drop(read);
+
+        let resident = state
+            .resident_block(NodeBlock::index(ROOT_NODE))
+            .expect("the root block is in memory");
+        assert_eq!(Arc::as_ptr(&resident), address);
+    })
+    .await;
+}
+
 /// A dirty rewrite, of content the working tree holds, keeps the file's unmergeability decision,
 /// which the working tree doesn't hold, while a plain rewrite takes the mode it is given.
 #[tokio::test]

@@ -24,6 +24,7 @@ use lore_revision::fs::swfs::paths::RelativePathKey;
 use lore_revision::fs::swfs::paths::SwfsPath;
 use lore_revision::fs::swfs::served_tree::Served;
 use lore_revision::fs::swfs::served_tree::ServedTree;
+use lore_revision::fs::swfs::state::directories_leading_to;
 use lore_revision::global::external_dir::external_dir_for_instance;
 use lore_revision::global::external_dir::resolve::resolve;
 use lore_revision::immutable::is_stored_local;
@@ -645,4 +646,80 @@ async fn a_callback_runs_with_its_thread_running_its_own_file_operations() {
             assert!(!after, "and no longer");
         })
         .await;
+}
+
+/// The directories a description found are noted as the directories of the written paths are:
+/// those SWFS has not listed, and none where nothing was written.
+#[tokio::test]
+async fn the_directories_a_description_found_are_noted_as_those_of_the_written_paths_are() {
+    in_context(async {
+        let revision = [
+            ("src/lib/a.rs", Held::File(b"a")),
+            ("top.txt", Held::File(b"t")),
+        ];
+        let directories = ["", "src", "src/lib", "src/other"];
+        for written_paths in [
+            &["src/lib/a.rs", "top.txt"][..],
+            &["src", "src/lib/a.rs"][..],
+            &["top.txt"][..],
+            &[][..],
+        ] {
+            for listed in [&[][..], &["\\", "\\src"][..]] {
+                let mount = TempDir::new("swfs-mount-resources");
+                let from_written = resources(&revision, &mount).await;
+                let from_described = resources(&revision, &mount).await;
+                for directory in listed {
+                    assert!(lists(&from_written, directory).await);
+                    assert!(lists(&from_described, directory).await);
+                }
+                let written = DashSet::new();
+                for path in written_paths {
+                    written.insert(RelativePathKey(
+                        RelativePath::new_from_initial_path(path).expect("a relative path"),
+                    ));
+                }
+                // The directories a description finds: those leading to the written paths, and
+                // the root where anything was written.
+                let mut sorted: Vec<String> = written_paths
+                    .iter()
+                    .map(|path| (*path).to_owned())
+                    .collect();
+                sorted.sort_unstable();
+                let mut described = directories_leading_to(&sorted);
+                if !sorted.is_empty() {
+                    described.push(String::new());
+                }
+
+                from_written.note_described_unlisted(&written);
+                from_described.note_described_unlisted_among(&described);
+
+                for directory in directories {
+                    assert_eq!(
+                        from_described.described_unlisted_for_test(directory),
+                        from_written.described_unlisted_for_test(directory),
+                        "{directory:?} with {written_paths:?} written and {listed:?} listed"
+                    );
+                }
+                // A listed directory is not noted; one not listed is where something was
+                // written in it or below it.
+                let below_src = written_paths.contains(&"src/lib/a.rs");
+                assert_eq!(
+                    from_described.described_unlisted_for_test(""),
+                    !written_paths.is_empty() && listed.is_empty(),
+                    "the root with {written_paths:?} written and {listed:?} listed"
+                );
+                assert_eq!(
+                    from_described.described_unlisted_for_test("src"),
+                    below_src && listed.is_empty(),
+                    "src with {written_paths:?} written and {listed:?} listed"
+                );
+                assert_eq!(
+                    from_described.described_unlisted_for_test("src/lib"),
+                    below_src,
+                    "src/lib with {written_paths:?} written and {listed:?} listed"
+                );
+            }
+        }
+    })
+    .await;
 }

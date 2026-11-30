@@ -16,6 +16,7 @@ use lore_base::types::Fragment;
 use lore_error_set::ForwardAny;
 use lore_error_set::WrapInternal;
 use lore_error_set::error_set;
+use lore_storage::StoreMatch;
 use lore_storage::WindowRead;
 
 use crate::change::NodeChange;
@@ -33,6 +34,8 @@ use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::StaticDispatchInstanceOperation;
 use crate::fs::os::OsFilesystem;
 use crate::fs::os::OsOperation;
+use crate::fs::swfs::across_threads::answered_across_threads;
+use crate::fs::swfs::across_threads::sorted_across_threads;
 use crate::fs::swfs::api_interface::SwfsInterface;
 use crate::fs::swfs::api_interface::swfs_api::SWFSNodeModFlag_Deleted;
 use crate::fs::swfs::callback_counters::CallbackMark;
@@ -52,6 +55,7 @@ use crate::fs::swfs::record_diff;
 use crate::fs::swfs::renamed_at_risk::give_renamed_files_at_risk_bytes_of_their_own;
 use crate::fs::swfs::served_tree::MountChange;
 use crate::fs::swfs::served_tree::Served;
+use crate::fs::swfs::served_tree::ServedCursor;
 use crate::fs::swfs::served_tree::ServedMount;
 use crate::fs::swfs::served_tree::ServedTree;
 use crate::fs::swfs::served_tree::mount_changes;
@@ -243,6 +247,62 @@ impl FilesystemProvider for SwfsFilesystem {
 /// How much of a file [`SwfsOperation::copy_file`] holds at once: the window content is hashed
 /// and chunked in.
 const COPY_WINDOW: usize = 2 * lore_storage::FRAGMENT_SIZE_THRESHOLD;
+
+/// Makes the content at `address` local and returns its size. Fetches only the fragments the
+/// local store lacks ([`immutable::cache_through`]); of those it holds, only fragment lists are
+/// read. Without a cache session the content is read instead, which fails where a fragment can
+/// be had from neither the store nor a remote.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+#[lore_macro::test_pub]
+pub(crate) fn cache_contents<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    address: Address,
+) -> impl Future<Output = Result<u64, FsError>> + 'a {
+    async move {
+        if address.is_zero() {
+            return Ok(0);
+        }
+        let Ok((session, permits)) = immutable::cache_session(repository).await else {
+            let options = immutable::read_options_from_repository(repository);
+            let content = immutable::read(repository.clone(), address, None, options)
+                .await
+                .forward_any::<FsError>("reading file contents into the store")?;
+            return Ok(content.len() as u64);
+        };
+        immutable::cache_through(repository.clone(), session, permits, vec![address], true)
+            .await
+            .into_result()
+            .forward_any::<FsError>("caching file contents")?;
+        let held = repository
+            .immutable_store()
+            .get_metadata(repository.id, address)
+            .await
+            .forward_any::<FsError>("reading the size of cached file contents")?;
+        if held.match_made == StoreMatch::MatchNone {
+            return Err(FsError::internal(
+                "the store holds no entry for file contents it cached",
+            ));
+        }
+        Ok(held.fragment.size_content)
+    }
+}
+
+/// Whether `view` excludes each of `paths`, with whether it is a directory, and everything below
+/// it, in their order: what [`MountResources::view_hides`] answers for each under that view.
+#[lore_macro::test_pub]
+async fn view_hides_each(
+    view: Arc<Filter>,
+    paths: Vec<(RelativePath, bool)>,
+) -> Result<Vec<bool>, FsError> {
+    let hidden = answered_across_threads(Arc::new(paths), move |(path, is_directory)| {
+        !path.is_empty() && view.excludes_tree(path, *is_directory, FilterMode::View)
+    })
+    .await
+    .internal("Asking the view of the paths an operation wrote")?;
+    Ok(hidden)
+}
 
 /// SWFS-backed filesystem operation context.
 pub struct SwfsOperation {
@@ -539,45 +599,63 @@ fn mount_holding<'a>(
 }
 
 /// For each directory, the names of its children through which an operation's intents to make
-/// something lie, each with how many: the directories an operation means to create, which the
-/// mount does not hold until the operation finalizes, and what it means to create in each.
+/// something lie: the directories an operation means to create, which the mount does not hold
+/// until the operation finalizes, and what it means to create in each.
 /// Kept beside the intents rather than found by scanning them, which a clone holds one of for
 /// every file it writes.
+///
+/// A name's count is one if an intent makes something at that path, plus the number of names
+/// counted in the directory at that path. So a directory has an entry exactly while an intent
+/// makes something below it, and making or forgetting a path changes the counts of the
+/// directories above it only as far up as a name appears or goes.
 #[derive(Default)]
 struct IntendedChildren(DashMap<RelativePathKey, HashMap<String, usize>>);
 
 impl IntendedChildren {
-    /// Counts an intent to make something at `path` in every directory above it.
+    /// Counts an intent to make something at `path`.
     // The entry's shard lock is held for one count, with no await while it is.
     #[allow(clippy::disallowed_methods)]
     fn add(&self, path: &RelativePath) {
-        let mut directory = RelativePath::default();
-        for name in path.as_str().split('/') {
-            *self
-                .0
-                .entry(RelativePathKey(directory.clone()))
-                .or_default()
-                .entry(name.to_owned())
-                .or_default() += 1;
-            directory = directory.join(name);
+        let mut at = path.clone();
+        while !at.is_empty() {
+            let directory = at.parent_path();
+            let made = {
+                let mut children = self
+                    .0
+                    .entry(RelativePathKey(directory.clone()))
+                    .or_default();
+                let count = children.entry(at.name().to_owned()).or_default();
+                *count += 1;
+                *count == 1
+            };
+            if !made {
+                break;
+            }
+            at = directory;
         }
     }
 
     /// Takes back what [`Self::add`] counted for `path`.
     fn remove(&self, path: &RelativePath) {
-        let mut directory = RelativePath::default();
-        for name in path.as_str().split('/') {
+        let mut at = path.clone();
+        while !at.is_empty() {
+            let directory = at.parent_path();
             let key = RelativePathKey(directory.clone());
+            let mut gone = false;
             if let Some(mut children) = self.0.get_mut(&key)
-                && let Some(count) = children.get_mut(name)
+                && let Some(count) = children.get_mut(at.name())
             {
                 *count -= 1;
                 if *count == 0 {
-                    children.remove(name);
+                    children.remove(at.name());
+                    gone = true;
                 }
             }
+            if !gone {
+                break;
+            }
             self.0.remove_if(&key, |_, children| children.is_empty());
-            directory = directory.join(name);
+            at = directory;
         }
     }
 
@@ -603,7 +681,11 @@ impl IntendedChildren {
 /// rather than found by scanning them, so a listing of a directory the operation removes nothing
 /// in costs nothing in proportion to how much it removes elsewhere.
 #[derive(Default)]
-struct RemovedChildren(DashMap<RelativePathKey, usize>);
+struct RemovedChildren {
+    by_directory: DashMap<RelativePathKey, usize>,
+    /// How many intents to remove something there are, in any directory.
+    removals: AtomicUsize,
+}
 
 impl RemovedChildren {
     /// Counts an intent to remove `path` in the directory holding it.
@@ -611,27 +693,37 @@ impl RemovedChildren {
     #[allow(clippy::disallowed_methods)]
     fn add(&self, path: &RelativePath) {
         *self
-            .0
+            .by_directory
             .entry(RelativePathKey(path.parent_path()))
             .or_default() += 1;
+        self.removals.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Takes back what [`Self::add`] counted for `path`.
     fn remove(&self, path: &RelativePath) {
         let directory = RelativePathKey(path.parent_path());
-        if let Some(mut count) = self.0.get_mut(&directory) {
+        if let Some(mut count) = self.by_directory.get_mut(&directory) {
             *count -= 1;
+            self.removals.fetch_sub(1, Ordering::Relaxed);
         }
-        self.0.remove_if(&directory, |_, count| *count == 0);
+        self.by_directory
+            .remove_if(&directory, |_, count| *count == 0);
+    }
+
+    /// Whether the operation means anything gone at all.
+    fn any(&self) -> bool {
+        self.removals.load(Ordering::Relaxed) != 0
     }
 
     /// Whether the operation means a child of the directory at `path` gone.
     fn removes_in(&self, path: &RelativePath) -> bool {
-        self.0.contains_key(&RelativePathKey(path.clone()))
+        self.by_directory
+            .contains_key(&RelativePathKey(path.clone()))
     }
 
     fn clear(&self) {
-        self.0.clear();
+        self.by_directory.clear();
+        self.removals.store(0, Ordering::Relaxed);
     }
 }
 
@@ -816,7 +908,8 @@ impl SwfsOperation {
     /// Whether the intent nearest at or above `path` is a removal, whatever the operation wrote
     /// below `path` since.
     fn removal_reaches(&self, path: &RelativePath) -> bool {
-        if self.intents.is_empty() {
+        // No intent is a removal, so none at or above `path` is.
+        if !self.removed_children.any() {
             return false;
         }
         let mut ancestor = path.clone();
@@ -1396,17 +1489,38 @@ impl SwfsOperation {
             !(matches!(change, MountChange::Removed) && self.view.froze_file_at(mount))
         });
         // Collected first, so no shard guard is held across an await.
-        let mut intents: Vec<(RelativePath, Intent)> = self
+        let intents: Vec<(RelativePath, Intent)> = self
             .intents
             .iter()
             .map(|entry| (entry.key().0.clone(), entry.value().clone()))
             .collect();
-        // Removals last, deepest first, so a directory removed alone is empty by then.
-        intents.sort_by_key(|(path, intent)| match intent {
-            Intent::Removed => (1, std::cmp::Reverse(path.as_str().len())),
-            _ => (0, std::cmp::Reverse(0)),
-        });
-        for (path, intent) in intents {
+        // Removals last, deepest first, so a directory removed alone is empty by then. What the
+        // operation made comes in path order, so each path is resolved from the directory it
+        // shares with the one before it rather than from the root.
+        let intents = sorted_across_threads(
+            intents,
+            |(path, intent), (other_path, other_intent)| match (intent, other_intent) {
+                (Intent::Removed, Intent::Removed) => {
+                    other_path.as_str().len().cmp(&path.as_str().len())
+                }
+                (Intent::Removed, _) => std::cmp::Ordering::Greater,
+                (_, Intent::Removed) => std::cmp::Ordering::Less,
+                _ => path.as_str().cmp(other_path.as_str()),
+            },
+        )
+        .await
+        .internal("Sorting what the operation means its paths to hold")?;
+        // Of every intent, a removal included, whose answer goes unread.
+        let hidden = view_hides_each(
+            resources.served_filter(),
+            intents
+                .iter()
+                .map(|(path, intent)| (path.clone(), matches!(intent, Intent::Directory)))
+                .collect(),
+        )
+        .await?;
+        let mut made_cursor = ServedCursor::new(&served);
+        for ((path, intent), view_hides) in intents.into_iter().zip(hidden) {
             let description = match intent {
                 Intent::Removed => {
                     self.realize_removal(&path, &changed_mounts, &served, state.is_some())
@@ -1423,8 +1537,9 @@ impl SwfsOperation {
                             address,
                         },
                         &changed_mounts,
-                        &served,
+                        &mut made_cursor,
                         state.is_some(),
+                        view_hides,
                     )
                     .await?
                 }
@@ -1433,8 +1548,9 @@ impl SwfsOperation {
                         &path,
                         Made::Directory,
                         &changed_mounts,
-                        &served,
+                        &mut made_cursor,
                         state.is_some(),
+                        view_hides,
                     )
                     .await?
                 }
@@ -1614,16 +1730,19 @@ impl SwfsOperation {
         Ok(())
     }
 
-    /// Realizes on the mount what the operation `made` at `path`, unless `served`, the tree the
-    /// thaw describes from, holds it, with `changed_mounts` the links and layers described by
-    /// their mount paths, and `has_revision` whether there is a current revision to describe from.
+    /// Realizes on the mount what the operation `made` at `path`, unless the tree the thaw
+    /// describes from, which `cursor` resolves paths of, holds it, with `changed_mounts` the links
+    /// and layers described by their mount paths, `has_revision` whether there is a current
+    /// revision to describe from, and `view_hides` whether the view the mount serves under leaves
+    /// `path` out ([`MountResources::view_hides`]).
     async fn realize_made(
         &self,
         path: &RelativePath,
         made: Made,
         changed_mounts: &[(RelativePath, MountChange)],
-        served: &ServedTree,
+        cursor: &mut ServedCursor<'_>,
         has_revision: bool,
+        view_hides: bool,
     ) -> Result<Description, FsError> {
         let resources = self.mount.resources();
         // A directory the operation means at a removed mount path, as removing a link staged for
@@ -1639,7 +1758,7 @@ impl SwfsOperation {
         // Thaw describes from the served tree, which below a link or layer is the repository
         // mounted there. With no revision it describes nothing.
         let held = if has_revision {
-            served
+            cursor
                 .resolve(path)
                 .await
                 .internal("Finding a written path's node")?
@@ -1656,7 +1775,7 @@ impl SwfsOperation {
         // What is served leaves out what the working tree does not hold, as the view it was
         // loaded with sees it; a widening view is written only after the sync that applies it, so
         // what it brings in goes to the mount (ADR-00034).
-        let holds = holds && !resources.hides(path, directory);
+        let holds = holds && !view_hides && !resources.is_absent(path);
         // What the served tree holds is left to the thaw, a path the user deleted on the mount
         // included: the thaw names the path and every directory leading to it, which brings it
         // back from the source. Written through the mount, it would be a copy SWFS holds as the
@@ -2160,12 +2279,16 @@ impl SwfsOperation {
     /// moves the record rather than emptying it, as [`ModifiedTree::begin_thaw`] has begun the
     /// thaw.
     async fn note_held_deleted(&self, removals: &mut ThawRemovals) {
+        let record = self.mount.resources().modified().clone();
+        // A record holding nothing holds nothing deleted.
+        if record.holds_nothing().await {
+            return;
+        }
         let paths: Vec<RelativePath> = self
             .touched_nodes
             .iter()
             .map(|path| path.0.clone())
             .collect();
-        let record = self.mount.resources().modified().clone();
         for path in paths {
             let key = RelativePathKey(path.clone());
             if removals.held_deleted.contains(&key) || removals.committed.contains(&key) {
@@ -2205,11 +2328,30 @@ impl SwfsOperation {
             .iter()
             .map(|path| path.0.clone())
             .collect();
-        for path in touched {
-            if !resources.view_hides(&path, false) {
+        let view = resources.served_filter();
+        let hidden = match view_hides_each(
+            view.clone(),
+            touched.iter().map(|path| (path.clone(), false)).collect(),
+        )
+        .await
+        {
+            Ok(hidden) => hidden,
+            Err(error) => {
+                lore_warn!(
+                    "Asking the view of the paths the thaw describes across tasks failed, \
+                     asking on one task: {error}"
+                );
+                touched
+                    .iter()
+                    .map(|path| resources.view_hides(path, false))
+                    .collect()
+            }
+        };
+        for (path, hidden) in touched.into_iter().zip(hidden) {
+            if !hidden {
                 continue;
             }
-            let directory = !resources.view_hides(&path, true)
+            let directory = !view.excludes_tree(&path, true, FilterMode::View)
                 && served
                     .resolve(&path)
                     .await
@@ -2670,10 +2812,7 @@ impl InstanceOperation for SwfsOperation {
         } else {
             self.refuse_a_directory_over_a_file(&path.parent_path())?;
         }
-        let options = immutable::read_options_from_repository(&repository);
-        immutable::read(repository.clone(), node.address, None, options)
-            .await
-            .internal("Failed to cache file contents")?;
+        cache_contents(&repository, node.address).await?;
 
         if node.is_directory() {
             self.record_written(path);
@@ -2693,7 +2832,6 @@ impl InstanceOperation for SwfsOperation {
         path: &RelativePath,
     ) -> Result<(Fragment, Option<FileInfo>), FsError> {
         self.refuse_a_directory_over_a_file(&path.parent_path())?;
-        let options = immutable::read_options_from_repository(&repository);
         self.intend(
             path,
             Intent::Content {
@@ -2701,16 +2839,14 @@ impl InstanceOperation for SwfsOperation {
                 address,
             },
         );
-        let content = immutable::read(repository, address, None, options)
-            .await
-            .internal("Failed to cache file contents")?;
+        let size_content = cache_contents(&repository, address).await?;
 
         self.record_written(path);
-        // The content was fetched whole into the store, which is what a clone reports
-        // transferring (ADR-00033 writes it to the mount, or SWFS fetches it, from there).
+        // The content is whole in the store, which is what a clone reports transferring
+        // (ADR-00033 writes it to the mount, or SWFS fetches it, from there).
         Ok((
             Fragment {
-                size_content: content.len() as u64,
+                size_content,
                 ..Fragment::default()
             },
             None,

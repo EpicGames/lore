@@ -401,14 +401,18 @@ mod swfs_impl {
             removals: &ThawRemovals,
             operation: OperationGuard,
         ) -> Result<OperationGuard, SwfsWorkError> {
-            let (files, served, named, described) = match self
+            let (files, served, named, directories, described) = match self
                 .describe_written(token, apply_changes, written_paths, removals)
                 .await
             {
-                Ok((files, served, named)) => {
-                    (SwfsFileArray::new(files), Some(served), Some(named), Ok(()))
-                }
-                Err(error) => (SwfsFileArray::empty(), None, None, Err(error)),
+                Ok((files, served, named, directories)) => (
+                    SwfsFileArray::new(files),
+                    Some(served),
+                    Some(named),
+                    directories,
+                    Ok(()),
+                ),
+                Err(error) => (SwfsFileArray::empty(), None, None, None, Err(error)),
             };
             let conflicts = THAW_CONFLICTS.load(Ordering::Acquire);
             let thawed = self
@@ -448,7 +452,12 @@ mod swfs_impl {
                 (Thaw::Thawed, Some(operation)) => {
                     if let Some(served) = served.filter(|_| apply_changes) {
                         self.resources.set_described(served);
-                        self.resources.note_described_unlisted(written_paths);
+                        match &directories {
+                            Some(directories) => {
+                                self.resources.note_described_unlisted_among(directories);
+                            }
+                            None => self.resources.note_described_unlisted(written_paths),
+                        }
                     }
                     Ok(operation)
                 }
@@ -547,8 +556,9 @@ mod swfs_impl {
         /// Reloads the state the mount serves, whatever `apply_changes` is, so the mount serves the
         /// state the operation left, then returns the files a thaw applies for the changes to
         /// `written_paths`, described as that state holds them, none unless `apply_changes`, and
-        /// the tree they are described from, and the paths it names other than as directories. The
-        /// paths in `removals` are named as [`written_files`] names them.
+        /// the tree they are described from, the paths it names other than as directories, and
+        /// the directories holding what was written, `None` where the files were not described.
+        /// The paths in `removals` are named as [`written_files`] names them.
         ///
         /// The modified-file record moves to the state reloaded, rather than being emptied by it,
         /// until the thaw is applied to it ([`ModifiedTree::end_thaw`]).
@@ -580,7 +590,7 @@ mod swfs_impl {
             self.resources.update_state(token).await?;
             let served = self.resources.served_tree();
             if !apply_changes {
-                return Ok((Vec::new(), served, Vec::new()));
+                return Ok((Vec::new(), served, Vec::new(), None));
             }
             // SWFS lists a moved file by its new path, and its origin as a deletion. A thaw naming only
             // the new path commits the add and leaves the origin deleted in SWFS's list, so a path the
@@ -618,11 +628,12 @@ mod swfs_impl {
             }
             let mut files = Vec::new();
             let mut named = Vec::new();
+            let mut directories = None;
             // With no revision there is nothing to describe from: what the operation wrote that
             // no state holds was written to the mount when it finalized (ADR-00033), which is all
             // of it, such as during a clone that tracks no remote branch.
             if served.current().is_some() {
-                named = written_files(
+                let (described, holding) = written_files(
                     &mut files,
                     &served,
                     self.resources.mount_path(),
@@ -632,11 +643,13 @@ mod swfs_impl {
                     file_time,
                 )
                 .await?;
+                named = described;
+                directories = Some(holding);
             }
             self.resources
                 .list_directories_described_again(written_paths)
                 .await;
-            Ok((files, served, named))
+            Ok((files, served, named, directories))
         }
 
         /// Ends a freeze of the mount of `handle` that no operation holds, applying the files of a
@@ -982,8 +995,14 @@ mod swfs_impl {
     static THAW_CONFLICTS: AtomicU64 = AtomicU64::new(0);
 
     /// What [`SwfsInterface::describe_written`] gives a thaw: its files, the tree they are described
-    /// from, and the paths it names other than as directories.
-    type DescribedThaw = (Vec<SwfsFile>, Arc<ServedTree>, Vec<RelativePath>);
+    /// from, the paths it names other than as directories, and the directories holding what was
+    /// written ([`written_files`]), `None` where the files were not described.
+    type DescribedThaw = (
+        Vec<SwfsFile>,
+        Arc<ServedTree>,
+        Vec<RelativePath>,
+        Option<Vec<String>>,
+    );
 
     /// The one buffer frozen reads are made in, one read at a time.
     static FROZEN_READ_SERIAL: parking_lot::Mutex<FrozenReadBuffer> =

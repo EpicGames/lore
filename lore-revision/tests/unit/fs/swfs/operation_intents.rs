@@ -827,3 +827,178 @@ async fn a_removed_file_written_to_the_mount_leaves_its_removed_directory_gone()
     })
     .await;
 }
+
+async fn write(fixture: &Fixture, path: &str) {
+    fixture
+        .operation
+        .write_node(fixture.repository.clone(), &file_node(), &node(path))
+        .await
+        .expect("writing the node");
+}
+
+async fn remove(fixture: &Fixture, path: &str) {
+    fixture
+        .operation
+        .remove_recursive(&node(path))
+        .await
+        .expect("removing the node");
+}
+
+async fn info(fixture: &Fixture, path: &str) -> Option<FileInfo> {
+    fixture.operation.file_info(&node(path)).await.ok()
+}
+
+/// The directories leading to two nodes written in one directory stay while either node does,
+/// and go with the last of them.
+#[tokio::test]
+async fn the_directories_leading_to_written_nodes_stay_until_the_last_node_goes() {
+    in_context(async {
+        let fixture = operation().await;
+        write(&fixture, "a/b/x.txt").await;
+        write(&fixture, "a/b/y.txt").await;
+
+        remove(&fixture, "a/b/x.txt").await;
+        assert_eq!(info(&fixture, "a").await, Some(FileInfo::Directory));
+        assert_eq!(info(&fixture, "a/b").await, Some(FileInfo::Directory));
+        assert_eq!(names(&fixture.operation, "a").await, ["b"]);
+        assert_eq!(names(&fixture.operation, "a/b").await, ["y.txt"]);
+
+        remove(&fixture, "a/b/y.txt").await;
+        assert_eq!(info(&fixture, "a/b").await, Some(FileInfo::NotExist));
+        assert_eq!(info(&fixture, "a").await, Some(FileInfo::NotExist));
+        assert_eq!(names(&fixture.operation, "").await, ["tracked.txt"]);
+    })
+    .await;
+}
+
+/// A directory two written trees share stays while one of them does, and lists only that one.
+#[tokio::test]
+async fn a_directory_two_written_trees_share_stays_while_one_remains() {
+    in_context(async {
+        let fixture = operation().await;
+        write(&fixture, "a/b/x.txt").await;
+        write(&fixture, "a/c/y.txt").await;
+
+        remove(&fixture, "a/b/x.txt").await;
+
+        assert_eq!(info(&fixture, "a").await, Some(FileInfo::Directory));
+        assert_eq!(info(&fixture, "a/b").await, Some(FileInfo::NotExist));
+        assert_eq!(names(&fixture.operation, "a").await, ["c"]);
+    })
+    .await;
+}
+
+/// A directory the operation created stays a directory once the node written in it is removed.
+#[tokio::test]
+async fn a_created_directory_outlives_the_node_written_and_removed_in_it() {
+    in_context(async {
+        let fixture = operation().await;
+        fixture
+            .operation
+            .create_dir_all(&node("a/b"))
+            .await
+            .expect("creating the directory");
+        write(&fixture, "a/b/f.txt").await;
+
+        remove(&fixture, "a/b/f.txt").await;
+
+        assert_eq!(info(&fixture, "a/b").await, Some(FileInfo::Directory));
+        assert_eq!(names(&fixture.operation, "a").await, ["b"]);
+        assert_eq!(names(&fixture.operation, "a/b").await, Vec::<String>::new());
+    })
+    .await;
+}
+
+/// A node written twice at one path is one node: removed once, it and the directory leading to
+/// it are gone.
+#[tokio::test]
+async fn a_node_written_twice_is_gone_once_removed() {
+    in_context(async {
+        let fixture = operation().await;
+        write(&fixture, "dir/file.txt").await;
+        write(&fixture, "dir/file.txt").await;
+
+        remove(&fixture, "dir/file.txt").await;
+
+        assert_eq!(info(&fixture, "dir").await, Some(FileInfo::NotExist));
+        assert_eq!(names(&fixture.operation, "").await, ["tracked.txt"]);
+    })
+    .await;
+}
+
+/// A removal reaches what the revision serves below it for as long as it stands, whatever other
+/// removals the operation has taken back by writing over them, and no longer once it is written
+/// over itself.
+#[tokio::test]
+async fn a_removal_reaches_below_it_until_it_is_written_over() {
+    in_context(async {
+        let fixture = operation_serving(&["one/kept.txt", "two/kept.txt"]).await;
+        remove(&fixture, "one").await;
+        remove(&fixture, "two").await;
+        assert_eq!(
+            info(&fixture, "one/kept.txt").await,
+            Some(FileInfo::NotExist)
+        );
+
+        write(&fixture, "two").await;
+        assert_eq!(
+            info(&fixture, "one/kept.txt").await,
+            Some(FileInfo::NotExist),
+            "the removal of the other directory was taken back, not this one"
+        );
+
+        write(&fixture, "one").await;
+        assert!(
+            info(&fixture, "one")
+                .await
+                .is_some_and(|info| info.exists()),
+            "the path written over its removal exists"
+        );
+    })
+    .await;
+}
+
+/// Nodes written and removed by many tasks at once in a few directories leave each directory
+/// listing exactly the nodes left in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn nodes_written_and_removed_by_many_tasks_leave_each_directory_listing_what_is_left() {
+    const TASKS: usize = 8;
+    const NODES: usize = 200;
+    in_context(async {
+        let fixture = Arc::new(operation().await);
+        let mut tasks = tokio::task::JoinSet::new();
+        for task in 0..TASKS {
+            let fixture = fixture.clone();
+            lore_base::lore_spawn!(tasks, async move {
+                for index in 0..NODES {
+                    let path = format!("d{}/s{}/t{task}-{index}.txt", index % 2, index % 3);
+                    write(&fixture, &path).await;
+                    // Every other node goes again, while other tasks write beside it.
+                    if index % 2 == 1 {
+                        remove(&fixture, &path).await;
+                    }
+                }
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            joined.expect("a writing task");
+        }
+
+        // What index % 2 == 1 wrote into d1 is all removed again.
+        assert_eq!(info(&fixture, "d1").await, Some(FileInfo::NotExist));
+        assert_eq!(names(&fixture.operation, "").await, ["d0", "tracked.txt"]);
+        assert_eq!(names(&fixture.operation, "d0").await, ["s0", "s1", "s2"]);
+        for sub in 0..3 {
+            let mut left: Vec<String> = (0..TASKS)
+                .flat_map(|task| {
+                    (0..NODES)
+                        .filter(move |index| index % 2 == 0 && index % 3 == sub)
+                        .map(move |index| format!("t{task}-{index}.txt"))
+                })
+                .collect();
+            left.sort();
+            assert_eq!(names(&fixture.operation, &format!("d0/s{sub}")).await, left);
+        }
+    })
+    .await;
+}

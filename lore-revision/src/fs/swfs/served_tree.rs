@@ -12,6 +12,7 @@ use crate::fs::linked::EnteredNode;
 use crate::fs::linked::LinkedStates;
 use crate::fs::linked::open_link;
 use crate::fs::swfs::paths::rest_below;
+use crate::fs::swfs::paths::rest_below_exactly;
 use crate::layer::Layer;
 use crate::lore_warn;
 use crate::node::Node;
@@ -234,13 +235,6 @@ impl ServedTree {
         !self.mounts.is_empty()
     }
 
-    /// Whether `path` is a directory above a mount path.
-    fn leads_to_a_mount(&self, path: &RelativePath) -> bool {
-        self.mounts
-            .iter()
-            .any(|mount| next_component(path, &mount.path).is_some())
-    }
-
     /// What the mount serves at `path`, or `None` where it serves nothing.
     pub async fn resolve(&self, path: &RelativePath) -> Result<Option<Served>, StateError> {
         if let Some((mount, rest)) = self.mount_of(path) {
@@ -260,7 +254,11 @@ impl ServedTree {
                 .await;
         }
         let Some(current) = &self.current else {
-            return Ok((path.is_empty() || self.leads_to_a_mount(path)).then_some(Served::Leading));
+            return Ok(if path.is_empty() {
+                Some(Served::Leading)
+            } else {
+                self.leading(path.as_str(), None)
+            });
         };
         let root = current.node(self.repository.clone(), ROOT_NODE).await?;
         match self
@@ -275,9 +273,118 @@ impl ServedTree {
             .await?
         {
             Some(served) => Ok(Some(served)),
-            None if self.leads_to_a_mount(path) => Ok(Some(Served::Leading)),
-            None => Ok(None),
+            None => Ok(self.leading(path.as_str(), None)),
         }
+    }
+
+    /// What the mount serves at `path`, the child `name` of the directory at `parent`, given what
+    /// it serves there: what [`Self::resolve`] of `path` answers, without walking down to the
+    /// parent again. `path` holds no empty name.
+    ///
+    /// The first child asked of a directory is found as a walk finds it. From the second, the
+    /// directory is listed into `parent.children`, each child with its record, ordered by name
+    /// hash, and names are looked up in the listing: a find walks the directory's chain, and reads
+    /// the block of the child it finds, for each name.
+    ///
+    /// A mount path is resolved from the top, boxed as it comes once for each mount.
+    async fn resolve_child(
+        &self,
+        parent: &mut ServedAbove,
+        path: &str,
+        name: &str,
+    ) -> Result<Option<Served>, StateError> {
+        // A mount path is served from its mount, whatever the parent's tree holds there.
+        if self
+            .mounts
+            .iter()
+            .any(|mount| mount.path.as_str().eq_ignore_ascii_case(path))
+        {
+            let path = RelativePath::new_from_initial_path(path)
+                .forward::<StateError>("Parsing a mount path to resolve")?;
+            return Box::pin(self.resolve(&path)).await;
+        }
+        let (repository, state, node_id, node, mount) = match &parent.served {
+            // Nothing is served below a path nothing is served at.
+            None => return Ok(None),
+            // No state holds the directory, so what is below it either leads to a mount or is
+            // nothing.
+            Some(Served::Leading) => return Ok(self.leading(path, None)),
+            Some(Served::Node {
+                repository,
+                state,
+                node_id,
+                node,
+                mount,
+            }) => (repository, state, *node_id, node, mount),
+        };
+        if is_reserved_node_name(name) || !node.is_directory() {
+            return Ok(self.leading(path, mount.as_ref()));
+        }
+        let name_hash = hash::hash_string(name);
+        let found = if parent.asked {
+            if parent.children.is_none() {
+                let mut listed = state
+                    .node_children_with_node(repository.clone(), node_id)
+                    .await?;
+                // Stable, so the children of one name hash stay in sibling order and the
+                // first of them is the one `State::find_subnode` finds.
+                listed.sort_by_key(|(_, child)| child.name_hash);
+                parent.children = Some(listed);
+            }
+            let listed = parent.children.as_deref().unwrap_or_default();
+            let first = listed.partition_point(|(_, child)| child.name_hash < name_hash);
+            listed
+                .get(first)
+                .filter(|(_, child)| child.name_hash == name_hash)
+                .copied()
+        } else {
+            parent.asked = true;
+            match state
+                .find_subnode(repository.clone(), node_id, name_hash)
+                .await
+            {
+                Ok(child_id) => Some((child_id, state.node(repository.clone(), child_id).await?)),
+                Err(error) if error.is_node_not_found() => None,
+                Err(error) => return Err(error),
+            }
+        };
+        let Some((child_id, child)) = found else {
+            return Ok(self.leading(path, mount.as_ref()));
+        };
+        if child.is_staged_delete() || (child.is_link() && mount.is_none()) {
+            return Ok(self.leading(path, mount.as_ref()));
+        }
+        let Some(EnteredNode {
+            repository,
+            state,
+            node_id,
+            node,
+            ..
+        }) = self
+            .entered
+            .enter(repository.clone(), state.clone(), child_id, child)
+            .await?
+        else {
+            return Ok(self.leading(path, mount.as_ref()));
+        };
+        Ok(Some(Served::Node {
+            repository,
+            state,
+            node_id,
+            node,
+            mount: mount.clone(),
+        }))
+    }
+
+    /// What is served at `path` where no state holds a node there: a directory leading to a mount
+    /// path in the parent's own tree, and nothing below `mount`, the link or layer the path lies
+    /// under.
+    fn leading(&self, path: &str, mount: Option<&RelativePath>) -> Option<Served> {
+        let leads = mount.is_none()
+            && self.mounts.iter().any(|mount| {
+                rest_below(mount.path.as_str(), path).is_some_and(|rest| !rest.is_empty())
+            });
+        leads.then_some(Served::Leading)
     }
 
     /// The children of the served directory at `path`, or `None` where the mount serves no
@@ -436,6 +543,102 @@ impl ServedTree {
             node,
             mount,
         }))
+    }
+}
+
+/// Resolves paths of one served tree, each from the deepest directory it shares with the path
+/// resolved before it, so paths taken in sorted order cost a walk of the tree rather than a walk
+/// from the root each. Answers what [`ServedTree::resolve`] does, in any order.
+///
+/// Holds a listing of each directory on the way to the last path that more than one child was
+/// asked of, 104 bytes a child, until a path outside the directory is resolved.
+pub struct ServedCursor<'a> {
+    tree: &'a ServedTree,
+    /// What is served at the root, once a path was resolved.
+    root: Option<ServedAbove>,
+    /// The path of the deepest of `above`.
+    last: String,
+    /// What is served at a path and at each directory leading to it, the deepest last, each
+    /// with where its path ends in `last`.
+    above: Vec<(usize, ServedAbove)>,
+}
+
+/// What is served at a path later paths may lie below, with what is known of its children.
+struct ServedAbove {
+    served: Option<Served>,
+    /// Whether a child was asked for.
+    asked: bool,
+    /// The children with their records, ordered by name hash, those of one hash in sibling order:
+    /// listed when a second child is asked for.
+    children: Option<Vec<(NodeID, Node)>>,
+}
+
+impl<'a> ServedCursor<'a> {
+    /// A cursor on `tree` that has resolved nothing.
+    pub fn new(tree: &'a ServedTree) -> Self {
+        Self {
+            tree,
+            root: None,
+            last: String::new(),
+            above: Vec::new(),
+        }
+    }
+
+    /// What the tree serves at `path`, or `None` where it serves nothing.
+    pub async fn resolve(&mut self, path: &RelativePath) -> Result<Option<Served>, StateError> {
+        let Self {
+            tree,
+            root,
+            last,
+            above,
+        } = self;
+        // A walk passes over an empty name, which has no place among the directories kept here.
+        let spelling = path.as_str();
+        if spelling.starts_with('/') || spelling.ends_with('/') || spelling.contains("//") {
+            return tree.resolve(path).await;
+        }
+        let path = spelling;
+        let root = match root {
+            Some(root) => root,
+            None => root.insert(ServedAbove {
+                served: tree.resolve(&RelativePath::default()).await?,
+                asked: false,
+                children: None,
+            }),
+        };
+        while let Some(&(end, _)) = above.last() {
+            if rest_below_exactly(path, &last[..end]).is_some() {
+                break;
+            }
+            above.pop();
+        }
+        let mut end = above.last().map_or(0, |&(end, _)| end);
+        last.truncate(end);
+        while end < path.len() {
+            let from = if end == 0 { 0 } else { end + 1 };
+            let name_end = path[from..].find('/').map_or(path.len(), |at| from + at);
+            let parent = match above.last_mut() {
+                Some((_, parent)) => parent,
+                None => &mut *root,
+            };
+            let served = tree
+                .resolve_child(parent, &path[..name_end], &path[from..name_end])
+                .await?;
+            last.push_str(&path[end..name_end]);
+            above.push((
+                name_end,
+                ServedAbove {
+                    served,
+                    asked: false,
+                    children: None,
+                },
+            ));
+            end = name_end;
+        }
+        Ok(match above.last() {
+            Some((_, at)) => at.served.clone(),
+            None => root.served.clone(),
+        })
     }
 }
 

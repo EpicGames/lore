@@ -553,7 +553,7 @@ fn chain_tree(chains: usize, depth: usize, files: usize) -> Vec<TreeNode> {
 /// How the advantage scales with depth, which is what the fold pays for.
 ///
 /// Node count is held roughly constant so only depth varies: a whole-path query
-/// walks one step per ancestor component on a memo miss, a threaded walk one
+/// walks one step per ancestor the memo does not hold, a threaded walk one
 /// step per node whatever the depth.
 #[test]
 #[ignore = "benchmark: run on demand with --ignored"]

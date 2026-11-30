@@ -931,9 +931,10 @@ struct Ancestor {
 /// lookup already matches on -- see [`Node::name_hash`](crate::node::Node) and
 /// `State::find_subnode`. Clones share the map.
 ///
-/// One entry per directory the operation asks about. A filter is built per
-/// repository open -- see `repository::load_and_connect_with_token` -- and is not
-/// cached between them, so the map is freed with the operation and needs no cap.
+/// One entry per directory asked about and per directory above it. A filter is
+/// built per repository open -- see `repository::load_and_connect_with_token` --
+/// and is not cached between them, so the map is freed with the operation and
+/// needs no cap.
 ///
 /// `lines` records the line counts both slots had when the map was last valid.
 /// [`FilterInstance::add_exclusion`] and [`FilterInstance::add_inclusion`] are
@@ -2530,7 +2531,8 @@ impl Filter {
     }
 
     /// The folded verdict for a directory, from the memo where it is already
-    /// known.
+    /// known. A miss is folded on from the deepest directory above that the memo
+    /// holds, and each directory folded on the way is kept.
     ///
     /// Every component of a parent chain is stepped as a directory, which is what
     /// makes a directory-only rule apply to it.
@@ -2539,11 +2541,12 @@ impl Filter {
     /// mode. A slot with no lines folds over nothing, which is the usual shape: an
     /// ignore filter with an empty view, or the reverse.
     fn ancestor(&self, parent: &str) -> Ancestor {
+        let mut ancestor = Ancestor {
+            states: FilterStates::ROOT,
+            depth: 0,
+        };
         if parent.is_empty() {
-            return Ancestor {
-                states: FilterStates::ROOT,
-                depth: 0,
-            };
+            return ancestor;
         }
         self.memo
             .revalidate(self.ignore.lines.len(), self.view.lines.len());
@@ -2552,11 +2555,28 @@ impl Filter {
             return *hit;
         }
 
-        let mut ancestor = Ancestor {
-            states: FilterStates::ROOT,
-            depth: 0,
-        };
+        // How much of `parent` names the deepest directory above that the memo holds.
+        let mut held = 0;
+        let mut above = parent;
+        while let Some((up, _)) = above.rsplit_once('/') {
+            if up.is_empty() {
+                break;
+            }
+            if let Some(hit) = self
+                .memo
+                .entries
+                .get(&crate::util::path::lowercase_hash(up))
+            {
+                ancestor = *hit;
+                held = up.len();
+                break;
+            }
+            above = up;
+        }
         for (prefix, component, _, depth) in path_prefixes(parent, true) {
+            if prefix.len() <= held {
+                continue;
+            }
             ancestor.states.ignore =
                 self.ignore
                     .step(ancestor.states.ignore, prefix, component, true, depth);
@@ -2564,9 +2584,10 @@ impl Filter {
                 self.view
                     .step(ancestor.states.view, prefix, component, true, depth);
             ancestor.depth = depth;
+            self.memo
+                .entries
+                .insert(crate::util::path::lowercase_hash(prefix), ancestor);
         }
-
-        self.memo.entries.insert(key, ancestor);
         ancestor
     }
 

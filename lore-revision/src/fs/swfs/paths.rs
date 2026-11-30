@@ -16,8 +16,11 @@ use crate::util::path::RelativePath;
 pub struct RelativePathKey(pub RelativePath);
 
 impl Hash for RelativePathKey {
+    /// Feeds the hasher the path's 64-bit xxh3 digest rather than its bytes, which the default
+    /// hasher takes a round for every eight of. The digest is unkeyed, as the name hashes a
+    /// [`State`](crate::state::State) finds children by are.
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.as_str().hash(state);
+        state.write_u64(crate::hash::hash_string_bytes(self.0.as_str().as_bytes()));
     }
 }
 

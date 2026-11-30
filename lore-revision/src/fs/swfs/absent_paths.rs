@@ -118,9 +118,12 @@ impl AbsentPaths {
         let changed = {
             let mut paths = self.paths.write();
             let mut changed = false;
-            for path in present {
-                for path in self_and_ancestors(&path.as_str().to_lowercase()) {
-                    changed |= paths.remove(path);
+            // With nothing absent, no path is there to take out.
+            if !paths.is_empty() {
+                for path in present {
+                    for path in self_and_ancestors(&path.as_str().to_lowercase()) {
+                        changed |= paths.remove(path);
+                    }
                 }
             }
             for path in absent {

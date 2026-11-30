@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -8,14 +7,17 @@ use lore_error_set::ForwardStrict;
 use lore_error_set::WrapInternal;
 
 use crate::fs::filesystem_provider::FileInfo;
+use crate::fs::swfs::across_threads::sorted_across_threads;
 use crate::fs::swfs::api_interface::swfs_api::swfs_u64;
 use crate::fs::swfs::file::SwfsFile;
 use crate::fs::swfs::mount_io::MountIo;
 use crate::fs::swfs::mount_resources::SwfsWorkError;
 use crate::fs::swfs::paths::RelativePathKey;
 use crate::fs::swfs::paths::SwfsPath;
+use crate::fs::swfs::paths::rest_below_exactly;
 use crate::fs::swfs::paths::self_and_ancestors;
 use crate::fs::swfs::served_tree::Served;
+use crate::fs::swfs::served_tree::ServedCursor;
 use crate::fs::swfs::served_tree::ServedTree;
 use crate::state::file_modified_time;
 use crate::util::path::RelativePath;
@@ -126,7 +128,8 @@ async fn mount_holds(path: &Path) -> bool {
 /// `served` serves something at is not named, as the commit did not take in its removal. A link
 /// or layer is described as the directory it mounts. Directory entries are stamped with
 /// `directory_time`. Returns each path named other than as a directory, which takes the source's
-/// state and comes off SWFS's list of what it holds modified.
+/// state and comes off SWFS's list of what it holds modified, and each directory holding a
+/// written path or leading to one, once, the root as the empty path.
 pub async fn written_files(
     files: &mut Vec<SwfsFile>,
     served: &ServedTree,
@@ -135,26 +138,44 @@ pub async fn written_files(
     removed_below_mounts: &DashSet<RelativePathKey>,
     written_paths: &DashSet<RelativePathKey>,
     directory_time: swfs_u64,
-) -> Result<Vec<RelativePath>, SwfsWorkError> {
+) -> Result<(Vec<RelativePath>, Vec<String>), SwfsWorkError> {
     let mut named = Vec::new();
     // Sorted, so a directory always precedes what it holds, which SWFS needs to see in that
     // order. Built before any await so no `DashSet` shard guard is held across one.
-    let mut paths = BTreeSet::new();
-    for written in written_paths.iter() {
-        let mut path = written.0.as_str();
+    let mut alone = Vec::new();
+    let mut written = Vec::new();
+    for path in written_paths.iter() {
         // What a commit removed is named alone. It is spelled as SWFS lists it, which may be
         // how a directory above it was spelled before the user renamed it, and an entry naming
         // that directory would give it the spelling back. One the user deleted whole is the
         // user's deletion still, which an entry naming it would commit.
-        if removals.committed.contains(&*written) {
-            paths.insert(path.to_owned());
-            continue;
-        }
-        while !path.is_empty() && paths.insert(path.to_owned()) {
-            path = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if removals.committed.contains(&*path) {
+            alone.push(path.0.as_str().to_owned());
+        } else {
+            written.push(path.0.as_str().to_owned());
         }
     }
+    alone.sort_unstable();
+    let written = sorted_across_threads(written, String::cmp)
+        .await
+        .internal("Sorting the written paths")?;
+    let mut directories = directories_leading_to(&written);
+    let paths = merged_paths(merged_paths(written, &directories), &alone);
+    // What is named alone is described in the directory holding it as any other path is, though
+    // no entry names the directories leading to it.
+    if !alone.is_empty() {
+        directories.extend(directories_leading_to(&alone));
+        directories.sort_unstable();
+        directories.dedup();
+    }
+    // The root holds the paths at the top.
+    if !paths.is_empty() {
+        directories.push(String::new());
+    }
 
+    // In sorted order each path is resolved from the directory it shares with the one before it
+    // rather than from the root.
+    let mut cursor = ServedCursor::new(served);
     for path in paths {
         let relative = RelativePath::new_from_initial_path(&path)
             .forward::<SwfsWorkError>("Parsing written path")?;
@@ -162,7 +183,7 @@ pub async fn written_files(
         let node = if removed_below_mounts.contains(&key) {
             None
         } else {
-            served
+            cursor
                 .resolve(&relative)
                 .await
                 .forward::<SwfsWorkError>("Unable to find written node")?
@@ -198,5 +219,56 @@ pub async fn written_files(
         files.push(file);
     }
 
-    Ok(named)
+    Ok((named, directories))
+}
+
+/// The directories leading to each of `written`, which is sorted: each once, and sorted.
+#[lore_macro::test_pub]
+fn directories_leading_to(written: &[String]) -> Vec<String> {
+    let mut directories = Vec::new();
+    let mut previous = "";
+    for path in written {
+        let mut directory = path.as_str();
+        while let Some((parent, _)) = directory.rsplit_once('/') {
+            match rest_below_exactly(previous, parent) {
+                // The path before is `parent`, so what leads to it is listed.
+                Some("") => {
+                    directories.push(parent.to_owned());
+                    break;
+                }
+                // The path before lies below `parent`, which was listed for it.
+                Some(_) => break,
+                None => {
+                    directories.push(parent.to_owned());
+                    directory = parent;
+                }
+            }
+        }
+        previous = path;
+    }
+    directories.sort_unstable();
+    directories.dedup();
+    directories
+}
+
+/// `written` and `directories`, each sorted and holding no path twice, as one sorted list, a
+/// path both hold coming once.
+#[lore_macro::test_pub]
+fn merged_paths(written: Vec<String>, directories: &[String]) -> Vec<String> {
+    let mut paths = Vec::with_capacity(written.len() + directories.len());
+    let mut directories = directories.iter().peekable();
+    for path in written {
+        while let Some(directory) = directories.next_if(|directory| **directory < path) {
+            paths.push(directory.clone());
+        }
+        if directories
+            .peek()
+            .is_some_and(|directory| **directory == path)
+        {
+            directories.next();
+        }
+        paths.push(path);
+    }
+    paths.extend(directories.cloned());
+    paths
 }

@@ -20,6 +20,7 @@ use lore_revision::fs::swfs::modified_tree::ModifiedTree;
 use lore_revision::fs::swfs::paths::RelativePathKey;
 use lore_revision::fs::swfs::served_tree::MountChange;
 use lore_revision::fs::swfs::served_tree::Served;
+use lore_revision::fs::swfs::served_tree::ServedCursor;
 use lore_revision::fs::swfs::served_tree::ServedTree;
 use lore_revision::fs::swfs::served_tree::mount_changes;
 use lore_revision::fs::swfs::state::ThawRemovals;
@@ -519,7 +520,7 @@ async fn the_directories_leading_to_what_a_commit_removed_are_not_named() {
 
         let mount = mount_holding("the_directories_leading_to_a_removal", &[]);
         let mut files = Vec::new();
-        written_files(
+        let (_, directories) = written_files(
             &mut files,
             &tree,
             &mount,
@@ -547,6 +548,8 @@ async fn the_directories_leading_to_what_a_commit_removed_are_not_named() {
                 r"\gone\removed.txt"
             ]
         );
+        // What a commit removed is described in its directory, which is given though not named.
+        assert_eq!(directories, vec!["DIR", "dir", "gone", ""]);
     })
     .await;
 }
@@ -570,7 +573,7 @@ async fn a_written_path_below_a_link_is_described_from_the_linked_state() {
 
         let mount = mount_holding("a_written_path_below_a_link", &["gone.txt"]);
         let mut files = Vec::new();
-        let named = written_files(
+        let (named, directories) = written_files(
             &mut files,
             &tree,
             &mount,
@@ -601,6 +604,37 @@ async fn a_written_path_below_a_link_is_described_from_the_linked_state() {
         let mut named: Vec<String> = named.iter().map(|path| path.as_str().to_owned()).collect();
         named.sort();
         assert_eq!(named, vec!["gone.txt", "lib/lib.txt"]);
+        // Every directory holding a written path, the root last.
+        assert_eq!(directories, vec!["lib", ""]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn with_nothing_written_no_directory_holds_a_written_path() {
+    in_context(async {
+        let fixture = Fixture::new().await;
+        let current = fixture.state(&[("file.txt", Held::File(b"parent"))]).await;
+        let tree = fixture.tree(current, None, &[]).await;
+
+        let mount = mount_holding("with_nothing_written", &[]);
+        let mut files = Vec::new();
+        let (named, directories) = written_files(
+            &mut files,
+            &tree,
+            &mount,
+            &ThawRemovals::default(),
+            &DashSet::new(),
+            &DashSet::new(),
+            0,
+        )
+        .await
+        .expect("describing the written paths");
+        std::fs::remove_dir_all(&mount).expect("removing the stand-in mount");
+
+        assert!(files.is_empty());
+        assert!(named.is_empty());
+        assert!(directories.is_empty(), "got {directories:?}");
     })
     .await;
 }
@@ -628,7 +662,7 @@ async fn a_removed_path_the_mount_holds_nothing_at_or_swfs_holds_deleted_is_not_
             &["gone.txt", "kept.txt"],
         );
         let mut files = Vec::new();
-        let named = written_files(
+        let (named, directories) = written_files(
             &mut files,
             &tree,
             &mount,
@@ -646,6 +680,8 @@ async fn a_removed_path_the_mount_holds_nothing_at_or_swfs_holds_deleted_is_not_
             vec![(r"\gone.txt".to_owned(), false, 0)]
         );
         assert_eq!(named, vec![node("gone.txt")]);
+        // The directory of a written path is given whether or not the path is named.
+        assert_eq!(directories, vec![""]);
     })
     .await;
 }
@@ -667,7 +703,7 @@ async fn a_path_a_commit_removed_is_described_where_the_revision_holds_nothing_t
         // take in its removal, and it is not named.
         let mount = mount_holding("a_path_a_commit_removed", &[]);
         let mut files = Vec::new();
-        let named = written_files(
+        let (named, _) = written_files(
             &mut files,
             &tree,
             &mount,
@@ -913,6 +949,191 @@ async fn what_a_staged_pin_deletes_is_not_served() {
                 file(linked_id(), b"linked one")
             )])
         );
+    })
+    .await;
+}
+
+/// What a path resolves to, down to the node and the mount it lies under, for comparing two
+/// resolves of one path.
+#[derive(Debug, PartialEq)]
+enum Exactly {
+    Node {
+        repository: RepositoryId,
+        node_id: u32,
+        mount: Option<String>,
+        directory: bool,
+        content: Hash,
+    },
+    Leading,
+    Nothing,
+}
+
+fn exactly(served: Option<Served>) -> Exactly {
+    match served {
+        None => Exactly::Nothing,
+        Some(Served::Leading) => Exactly::Leading,
+        Some(Served::Node {
+            repository,
+            node_id,
+            node,
+            mount,
+            ..
+        }) => Exactly::Node {
+            repository: repository.id,
+            node_id,
+            mount: mount.map(|mount| mount.as_str().to_owned()),
+            directory: node.is_directory(),
+            content: node.address.hash,
+        },
+    }
+}
+
+/// Resolves each of `paths` through one cursor, in the order given, and checks each answer
+/// against a resolve from the top.
+async fn check_cursor_against_resolve(tree: &ServedTree, paths: &[&str]) -> Vec<Exactly> {
+    let mut cursor = ServedCursor::new(tree);
+    let mut answers = Vec::new();
+    for path in paths {
+        // Not through `node`, which would clean a path spelled with an empty name.
+        let path = RelativePath::default().join(path);
+        let from_the_top = exactly(tree.resolve(&path).await.expect("resolving the path"));
+        let through_the_cursor = exactly(
+            cursor
+                .resolve(&path)
+                .await
+                .expect("resolving the path through the cursor"),
+        );
+        assert_eq!(through_the_cursor, from_the_top, "{path} of {paths:?}");
+        answers.push(from_the_top);
+    }
+    answers
+}
+
+/// A cursor answers for a path what a resolve from the top answers, whatever path it resolved
+/// before: in the parent's own tree, at and below a link, across a nested link, at a link only
+/// the staged state holds and the directories leading to it, at and below a layer, where the tree
+/// holds nothing and below that, below a file, in another spelling, at a reserved name, where a
+/// pin deletes a file, and at a path spelled with an empty name.
+#[tokio::test]
+async fn a_cursor_answers_what_a_resolve_from_the_top_answers_in_any_order() {
+    in_context(async {
+        let fixture = Fixture::new().await;
+        let nested = fixture.parent.to_link_context(nested_id()).await;
+        let nested_state = revision_state(&nested, &[("deep.txt", Held::File(b"nested"))]).await;
+        let nested_pin = stored(&nested, &nested_state).await;
+        let outer = revision_state(
+            &fixture.linked,
+            &[
+                ("src/lib.txt", Held::File(b"linked one")),
+                ("src/gone.txt", Held::StagedDeleteFile(b"linked two")),
+                ("src/sub/more.txt", Held::File(b"linked two")),
+                (
+                    "src/inner",
+                    Held::LinkTo {
+                        repository: nested_id(),
+                        pin: nested_pin,
+                        source: ROOT_NODE,
+                    },
+                ),
+            ],
+        )
+        .await;
+        let outer_pin = stored(&fixture.linked, &outer).await;
+        let src = fixture.src(outer_pin).await;
+        let own: [(&str, Held<'_>); 5] = [
+            ("dir/file.txt", Held::File(b"parent")),
+            ("dir/sub/other.txt", Held::File(b"parent")),
+            ("dir.txt", Held::File(b"parent")),
+            ("file.txt", Held::File(b"parent")),
+            ("lib", Fixture::link(outer_pin, src)),
+        ];
+        let current = fixture.state(&own).await;
+        let mut with_staged_link = own.to_vec();
+        // At the pin the other link is at: one state holds a repository's links at one pin.
+        with_staged_link.push(("new/dir/lib", Fixture::link(outer_pin, src)));
+        let staged = fixture.state(&with_staged_link).await;
+        let layers = [layer(&fixture, "deps/lay").await];
+        let tree = fixture.tree(current, Some(staged), &layers).await;
+
+        let mut paths = vec![
+            "",
+            "dir",
+            "dir/file.txt",
+            "dir/file.txt",
+            "dir/sub",
+            "dir/sub/other.txt",
+            "dir/missing.txt",
+            "dir/missing/below.txt",
+            "dir.txt",
+            "file.txt",
+            "file.txt/below",
+            "DIR/File.txt",
+            "dir/.lore",
+            ".lore/below",
+            "/dir",
+            "dir/",
+            "dir//file.txt",
+            "/lib",
+            "/lib/lib.txt",
+            "lib//lib.txt",
+            "/new",
+            "lib",
+            "lib/lib.txt",
+            "LIB/Lib.txt",
+            "lib/gone.txt",
+            "lib/sub/more.txt",
+            "lib/missing.txt",
+            "lib/inner",
+            "lib/inner/deep.txt",
+            "lib/inner/missing.txt",
+            "new",
+            "new/dir",
+            "new/dir/lib",
+            "new/dir/lib/lib.txt",
+            "new/other",
+            "new/dir/other",
+            "deps",
+            "deps/lay",
+            "deps/lay/layered.txt",
+            "deps/other",
+            "missing",
+            "missing/below.txt",
+        ];
+        paths.sort_unstable();
+        let answers = check_cursor_against_resolve(&tree, &paths).await;
+        // The cases the comparison is meant to cover are in the tree.
+        let resolves_to = |wanted: fn(&Exactly) -> bool| answers.iter().any(wanted);
+        assert!(resolves_to(|answer| *answer == Exactly::Leading));
+        assert!(resolves_to(|answer| *answer == Exactly::Nothing));
+        for repository in [fixture.parent.id, linked_id(), nested_id(), layered_id()] {
+            assert!(
+                answers.iter().any(|answer| matches!(
+                    answer,
+                    Exactly::Node { repository: of, directory: false, .. } if *of == repository
+                )),
+                "a file of {repository:?} is resolved"
+            );
+        }
+
+        paths.reverse();
+        check_cursor_against_resolve(&tree, &paths).await;
+        // An order that is neither: by the paths spelled backwards.
+        paths.sort_unstable_by_key(|path| path.chars().rev().collect::<String>());
+        check_cursor_against_resolve(&tree, &paths).await;
+    })
+    .await;
+}
+
+/// A cursor on a tree with no current revision answers as a resolve from the top does.
+#[tokio::test]
+async fn a_cursor_on_a_tree_with_no_revision_answers_what_a_resolve_answers() {
+    in_context(async {
+        let fixture = Fixture::new().await;
+        let tree = ServedTree::load(fixture.parent.clone(), None, None, &[])
+            .await
+            .expect("loading the served tree");
+
+        check_cursor_against_resolve(&tree, &["", "dir", "dir/file.txt"]).await;
     })
     .await;
 }

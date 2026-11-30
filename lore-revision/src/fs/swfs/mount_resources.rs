@@ -579,6 +579,10 @@ impl MountResources {
     /// directory that cannot be listed, such as one an earlier thaw described as removed, is left
     /// alone.
     pub async fn list_directories_described_again(&self, written: &DashSet<RelativePathKey>) {
+        // Only a directory an earlier thaw described unlisted is listed.
+        if self.described_unlisted.is_empty() {
+            return;
+        }
         for directory in self.unlisted_directories(written) {
             if !self
                 .described_unlisted
@@ -598,9 +602,6 @@ impl MountResources {
         }
     }
 
-    /// Notes each directory holding one of `written` that SWFS has not listed, which a later thaw
-    /// describing something in it again lists first ([`Self::list_directories_described_again`]).
-    /// Called after a thaw that described `written`.
     /// Notes that the thaw ending the operation describes `path` as holding nothing.
     pub fn note_removed_below_mount(&self, path: RelativePath) {
         self.removed_below_mounts.insert(path.as_str().to_owned());
@@ -618,6 +619,21 @@ impl MountResources {
         taken
     }
 
+    /// Notes each of `directories` that SWFS has not listed, as [`Self::note_described_unlisted`]
+    /// does for the directories of the written paths. `directories` is every directory holding a
+    /// written path or leading to one.
+    pub fn note_described_unlisted_among(&self, directories: &[String]) {
+        for directory in directories {
+            let lowercase = directory.to_ascii_lowercase();
+            if !self.listed.contains(&lowercase) {
+                self.described_unlisted.insert(lowercase);
+            }
+        }
+    }
+
+    /// Notes each directory holding one of `written` that SWFS has not listed, which a later thaw
+    /// describing something in it again lists first ([`Self::list_directories_described_again`]).
+    /// Called after a thaw that described `written`.
     pub fn note_described_unlisted(&self, written: &DashSet<RelativePathKey>) {
         for directory in self.unlisted_directories(written) {
             self.described_unlisted
@@ -628,25 +644,32 @@ impl MountResources {
     /// The directories holding one of `written` that SWFS has not listed since the mount,
     /// shallowest first, the root as the empty path.
     fn unlisted_directories(&self, written: &DashSet<RelativePathKey>) -> Vec<String> {
-        let mut directories = std::collections::BTreeSet::new();
+        // Each directory is looked at once: one seen before had every directory above it looked
+        // at then, so the walk up from a path ends at it.
+        let mut seen = std::collections::HashSet::new();
+        let mut directories = Vec::new();
         for path in written.iter() {
-            let mut directory = path.0.parent_path();
+            let mut text = path.0.as_str();
             loop {
-                let text = directory.as_str();
+                text = text.rsplit_once('/').map_or("", |(directory, _)| directory);
+                if seen.contains(text) {
+                    break;
+                }
+                seen.insert(text.to_owned());
                 if !self.listed.contains(&text.to_ascii_lowercase()) {
                     let depth = if text.is_empty() {
                         0
                     } else {
                         text.matches('/').count() + 1
                     };
-                    directories.insert((depth, text.to_owned()));
+                    directories.push((depth, text.to_owned()));
                 }
-                if directory.is_empty() {
+                if text.is_empty() {
                     break;
                 }
-                directory = directory.parent_path();
             }
         }
+        directories.sort_unstable();
         directories
             .into_iter()
             .map(|(_, directory)| directory)

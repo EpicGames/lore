@@ -669,6 +669,63 @@ fn a_staged_node_passes_the_view_slot_only_in_a_comparison() {
     assert!(filter.excludes_tree(&child, false, FilterMode::TRACKED));
 }
 
+/// The states a whole-path query folds for a directory are the ones a walk stepping down from
+/// the root reaches there, whichever directories were asked about before: deepest first, where
+/// nothing above is known yet, and shallowest first, where each is folded on from the one above.
+#[test]
+fn the_states_folded_for_a_directory_are_those_a_walk_from_the_root_reaches() {
+    let ignore = ["*.tmp", "/a/*/c/", "!/a/b/c/keep/", "build/"];
+    let view = ["/a/b/c/d/", "!/a/b/c/d/e/", "/x/*"];
+    let directories = [
+        "a",
+        "a/b",
+        "a/b/c",
+        "a/b/c/d",
+        "a/b/c/d/e",
+        "a/b/c/keep",
+        "a/other/c",
+        "x",
+        "x/build",
+    ];
+    let stepped = |filter: &Filter, directory: &str| {
+        let mut states = FilterStates::ROOT;
+        let mut at = String::new();
+        for name in directory.split('/') {
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(name);
+            (states, _) = filter.child_exclusion_states(states, &path(&at), true, FilterMode::Full);
+        }
+        states
+    };
+    let deepest_first: Vec<&str> = directories.iter().rev().copied().collect();
+    for order in [&directories[..], &deepest_first[..]] {
+        // A filter of its own for each order, so nothing is known before the first question.
+        let filter = crate::helper::test_filter(&ignore, &view);
+        for directory in order {
+            assert_eq!(
+                filter.exclusion_states(&path(directory)),
+                stepped(&filter, directory),
+                "{directory} asked in the order {order:?}"
+            );
+            // What a rule anchored at a depth says of a child, against a filter asked nothing
+            // before.
+            for name in ["c", "d", "e", "keep", "f.tmp"] {
+                let child = path(&format!("{directory}/{name}"));
+                let unasked = crate::helper::test_filter(&ignore, &view);
+                for mode in [FilterMode::Full, FilterMode::View] {
+                    assert_eq!(
+                        filter.excludes_tree(&child, true, mode),
+                        unasked.excludes_tree(&child, true, mode),
+                        "{child} asked in the order {order:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The state `filter` steps a walk to at the directory `directory`, one component at a time from
 /// the root.
 fn walked_directory_state(filter: &FilterInstance, directory: &str) -> FilterState {
