@@ -12,6 +12,7 @@ from link_helpers import (
     DEFAULT_LINKED_FILE,
     DEFAULT_PARENT_FILE,
     add_a_link,
+    assert_pin_committed,
     build_nested_link_repos_at,
     diverge,
     make_parent_with_link,
@@ -23,11 +24,12 @@ from link_helpers import (
     push_revision,
     remount,
     revision_delta,
+    scoped_link_commit,
     update_link,
 )
 from lore_parsers import parse_commit_stats_json, parse_jsonl, parse_status_json
 from service_util import LORE_SERVICE_ENVIRONMENT, SERVICE_UNAVAILABLE
-from test_utils import working_tree_files
+from test_utils import status_by_path, working_tree_files
 
 from lore import Lore
 
@@ -82,7 +84,6 @@ def test_link_unchanged_commit(new_lore_repo):
 
     # Commit the source repository changes
     output = repo.commit("Modify source files only", debug=True)
-    assert "Commit succeeded" in output, "Commit should succeed"
     assert "Before committing link node" not in output, "Expected no link changes"
 
     repo.write_files({expected_link_file1: "modified link content\n"})
@@ -500,18 +501,13 @@ def test_link_scoped_commit_no_parent_change(new_lore_repo):
     repo.write_files({linked_file: "modified link content\n"})
     repo.stage(linked_file)
 
-    # Commit only the link
-    output = repo.commit("Link-only commit", link=link_path)
-    assert "Commit succeeded" in output
+    pin = scoped_link_commit(repo, "Link-only commit", link_path)
+    assert "parent-file.txt" in status_by_path(repo), (
+        "the parent's own staged change must survive the scoped commit"
+    )
 
-    # Parent should still have staged changes (parent-file.txt + link pin)
-    status = repo.status()
-    assert "Changes staged for commit" in status
-    assert "parent-file.txt" in status
-
-    # Commit the parent — should include both the file change and link pin
-    output = repo.commit("Parent commit with file and link pin")
-    assert "Commit succeeded" in output
+    repo.commit("Parent commit with file and link pin")
+    assert_pin_committed(repo, link_path, pin)
 
 
 @pytest.mark.smoke
@@ -566,19 +562,16 @@ def test_link_scoped_commit_consecutive(new_lore_repo):
     repo.write_files({f"{link_path}/first.txt": "first file\n"})
     repo.stage(f"{link_path}/first.txt")
 
-    output = repo.commit("First link commit", link=link_path)
-    assert "Commit succeeded" in output
+    scoped_link_commit(repo, "First link commit", link_path)
 
     # No parent revision in between
     repo.write_files({f"{link_path}/second.txt": "second file\n"})
     repo.stage(f"{link_path}/second.txt")
 
-    output = repo.commit("Second link commit", link=link_path)
-    assert "Commit succeeded" in output
+    second = scoped_link_commit(repo, "Second link commit", link_path)
 
-    # Finalize parent
-    output = repo.commit("Update link pin")
-    assert "Commit succeeded" in output
+    repo.commit("Update link pin")
+    assert_pin_committed(repo, link_path, second)
 
 
 @pytest.mark.smoke
@@ -610,8 +603,7 @@ def test_link_scoped_commit_push_propagates_to_link(new_lore_repo):
     repo.stage(f"{link_path}/link-file.txt")
 
     link_commit_message = "Link-only update via --link"
-    output = repo.commit(link_commit_message, link=link_path)
-    assert "Commit succeeded" in output
+    repo.commit(link_commit_message, link=link_path)
 
     # Parent should have no new revision to push (the commit only advanced the link)
     assert repo.branch_info().local_latest == parent_remote_before, (
@@ -687,16 +679,12 @@ def test_link_scoped_commit_subdirectory_source_path_translation(new_lore_repo):
     # Link-scoped commit must succeed. The bug caused this to fail because
     # the commit code looked for the file at
     # FolderReceivingLink/FolderProvidingLink/SharedFile2.txt on disk.
-    output = receiving_repo.commit(
-        "File added to linked folder", link="FolderReceivingLink"
-    )
-    assert "Commit succeeded" in output, (
-        f"Link-scoped commit should succeed, got output: {output}"
+    scoped_link_commit(
+        receiving_repo, "File added to linked folder", "FolderReceivingLink"
     )
 
     # Finalize the parent so the new link pin is recorded.
-    output = receiving_repo.commit("Update link pin")
-    assert "Commit succeeded" in output
+    receiving_repo.commit("Update link pin")
     receiving_repo.push()
 
     # The new file must be reachable through the link in a fresh clone.

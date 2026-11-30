@@ -20,6 +20,7 @@ from link_helpers import (
     assert_conflict_marked,
     assert_files_hold,
     assert_link_holds,
+    assert_link_on_branch,
     assert_linked_main_merged_settings,
     assert_merge_settled,
     assert_nothing_staged,
@@ -64,7 +65,13 @@ from link_helpers import (
     update_link,
 )
 from lore_parsers import parse_status_json
-from test_utils import read_text, registered_links, revision_metadata_keys
+from test_utils import (
+    assert_in_sync,
+    has_pending_merge,
+    read_text,
+    registered_links,
+    revision_metadata_keys,
+)
 
 from lore import Lore
 
@@ -305,11 +312,7 @@ def test_link_merge_all(new_lore_repo):
         "After sync, main branch link repo file should still be present (pin is correct)"
     )
 
-    # Verify post-merge state is clean
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean after merge commit - Got:\n{status}"
-    )
+    assert_in_sync(urc)
 
 
 @pytest.mark.smoke
@@ -376,10 +379,7 @@ def test_link_merge_abort_ignore_links(new_lore_repo):
     assert "reviewed-by" not in revision_metadata_keys(urc)
     urc.push()
 
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean after commit - Got:\n{status}"
-    )
+    assert_in_sync(urc)
 
 
 @pytest.mark.smoke
@@ -435,10 +435,7 @@ def test_link_merge_resume(new_lore_repo):
         "Main link file should persist after manual commit and sync"
     )
 
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean - Got:\n{status}"
-    )
+    assert_in_sync(urc)
 
 
 @pytest.mark.smoke
@@ -481,11 +478,7 @@ def test_link_merge_dry_run(new_lore_repo):
         "Feature link file should NOT exist after dry-run"
     )
 
-    # Verify: no staged state remains
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean after dry-run - Got:\n{status}"
-    )
+    assert_in_sync(urc)
 
 
 @pytest.mark.smoke
@@ -527,11 +520,7 @@ def test_link_merge_all_file_conflict_resolve_in_place(new_lore_repo):
     urc.commit("Merge feature-branch with resolved link conflict")
     urc.push()
 
-    # Working tree clean
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean after commit - Got:\n{status}"
-    )
+    assert_in_sync(urc)
 
     # Resolved content survived the commit
     content = read_text(urc, conflict_file)
@@ -649,9 +638,7 @@ def test_link_merge_all_mixed_clean_and_conflict(new_lore_repo):
     b_content = read_text(urc, f"{path_b}/b-shared.txt")
     assert "resolved B content" in b_content
 
-    # Working tree clean
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower()
+    assert_in_sync(urc)
 
 
 @pytest.mark.smoke
@@ -763,7 +750,7 @@ def test_link_merge_all_mixed_eligibility(new_lore_repo):
 @pytest.mark.smoke
 def test_link_merge_all_preserves_tracked_branches(new_lore_repo):
     """After default merge, each link's tracked branch stays on main (not feature-branch)."""
-    urc, _ = make_parent_with_links(
+    urc, (repo_a, repo_b) = make_parent_with_links(
         new_lore_repo,
         {"libs/a": {"a.txt": "a base\n"}, "libs/b": {"b.txt": "b base\n"}},
         {"main-file.txt": "main base\n"},
@@ -779,15 +766,8 @@ def test_link_merge_all_preserves_tracked_branches(new_lore_repo):
     urc.branch_merge_start("feature-branch", message="Default merge")
     urc.push()
 
-    # After merge on main, both links should still track main (not feature-branch)
-    link_list_after = urc.link_list()
-    assert "feature-branch" not in link_list_after, (
-        f"No link should track 'feature-branch' after merge.\nGot: {link_list_after}"
-    )
-    # "main" should appear (as tracked branch of each link)
-    assert "main" in link_list_after, (
-        f"Links should track 'main'.\nGot: {link_list_after}"
-    )
+    assert_link_on_branch(urc, "libs/a", repo_a, "main")
+    assert_link_on_branch(urc, "libs/b", repo_b, "main")
 
 
 @pytest.mark.smoke
@@ -835,11 +815,7 @@ def test_link_merge_abort_all_restores_link_pins(new_lore_repo):
             f"Before: {pin_before}\nAfter: {pin_after}"
         )
 
-    # No merge should still be in progress
-    status = urc.status()
-    assert "pending merge" not in status.lower(), (
-        f"No merge should be in progress after abort - Got:\n{status}"
-    )
+    assert not has_pending_merge(urc), "No merge should be in progress after abort"
 
 
 @pytest.mark.smoke
@@ -1034,10 +1010,7 @@ def test_link_merge_abort_ignore_links_no_conflicts(new_lore_repo):
     urc.commit("Commit only the link pin updates")
     urc.push()
 
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean after commit - Got:\n{status}"
-    )
+    assert_in_sync(urc)
 
 
 @pytest.mark.smoke
@@ -1163,10 +1136,7 @@ def test_link_merge_start_ignore_links(new_lore_repo):
     )
 
     urc.push()
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean after --ignore-links merge - Got:\n{status}"
-    )
+    assert_in_sync(urc)
 
 
 @pytest.mark.smoke
@@ -1208,10 +1178,7 @@ def test_link_merge_start_ignore_links_link_conflict(new_lore_repo):
     assert pin_before == pin_after
 
     urc.push()
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean - Got:\n{status}"
-    )
+    assert_in_sync(urc)
 
 
 @pytest.mark.smoke

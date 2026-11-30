@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
 import os
-import re
 import stat
 import sys
 
 import pytest
 from error_types import UnresolvedConflictError
 from link_helpers import (
+    assert_link_on_branch,
     assert_mount_exposes,
     diverge,
     link_pin,
@@ -16,7 +16,7 @@ from link_helpers import (
     setup_link_merge_conflict,
 )
 from lore_parsers import find_status_entry, parse_status_json
-from test_utils import read_text
+from test_utils import assert_in_sync, has_pending_merge, read_text, registered_links
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -66,23 +66,12 @@ def test_link_merge_specific(new_lore_repo):
     )
 
     # Verify link pin was updated via link list
-    link_list_output = urc.link_list()
-    assert link_repo.get_id() in link_list_output, (
+    assert registered_links(urc) == {link_path: link_repo.get_id()}, (
         "Link should still be in the link list after merge"
     )
-    assert "feature-branch" not in link_list_output, (
-        f"Link should track 'main' branch after merge, not 'feature-branch'.\n"
-        f"Got: {link_list_output}"
-    )
-    assert "main" in link_list_output, (
-        f"Link should still track 'main' branch after merge.\nGot: {link_list_output}"
-    )
+    assert_link_on_branch(urc, link_path, link_repo, "main")
 
-    # Verify post-merge state is clean
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean after merge commit - Got:\n{status}"
-    )
+    assert_in_sync(urc)
 
 
 @pytest.mark.smoke
@@ -135,10 +124,7 @@ def test_link_merge_sequential(new_lore_repo):
         "Second file should be present after second merge"
     )
 
-    status = repo.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean after second merge - Got:\n{status}"
-    )
+    assert_in_sync(repo)
 
 
 @pytest.mark.smoke
@@ -228,19 +214,12 @@ def test_link_merge_abort_restores_link_state(new_lore_repo):
     )
 
     # Verify link state is restored to pre-merge state
-    link_list_after = repo.link_list()
-    assert re.search(
-        rf"Link\s+{link_repo.get_id()}.*?Branch:\s+main", link_list_after, re.DOTALL
-    ), f"Link should still track 'main' branch after abort.\nGot: {link_list_after}"
+    assert_link_on_branch(repo, link_path, link_repo, "main")
     assert link_pin(repo, link_repo.get_id()) == pin_before, (
         "Aborting the link merge must restore the link's pre-merge pin"
     )
 
-    # Verify no merge is in progress — status should not say "pending merge"
-    status = repo.status()
-    assert "pending merge" not in status.lower(), (
-        f"No merge should be in progress after abort - Got:\n{status}"
-    )
+    assert not has_pending_merge(repo), "No merge should be in progress after abort"
 
 
 @pytest.mark.smoke
@@ -290,10 +269,7 @@ def test_link_merge_abort_preserves_parent_staged_state(new_lore_repo):
         f"Parent file should still be staged after link merge abort - Got:\n{status_after}"
     )
 
-    # The merge state should be cleared
-    assert "pending merge" not in status_after.lower(), (
-        f"No merge should be in progress after abort - Got:\n{status_after}"
-    )
+    assert not has_pending_merge(repo), "No merge should be in progress after abort"
 
     # Should be able to commit the parent change normally
     repo.commit("Commit parent staged change after abort")
@@ -335,11 +311,7 @@ def test_link_merge_file_conflict_resolve(new_lore_repo):
     urc.commit("Merge with resolved conflict in linked repo")
     urc.push()
 
-    # Verify post-merge state
-    status = urc.status()
-    assert "local branch in sync with remote" in status.lower(), (
-        f"Working tree should be clean after merge commit - Got:\n{status}"
-    )
+    assert_in_sync(urc)
 
     # Verify the resolved content is present
     content = read_text(urc, conflict_file)

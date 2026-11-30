@@ -7,7 +7,7 @@ instance that pushed still stands at the revision it pushed."""
 
 import pytest
 from error_types import BranchDivergedError
-from lore_parsers import parse_jsonl
+from test_utils import status_revisions
 
 from lore import Lore
 
@@ -27,11 +27,13 @@ def _instances_on_one_store(new_lore_repo, scratch_dir) -> tuple[Lore, Lore, str
 
 def _ahead(repo: Lore) -> tuple[int, int]:
     """Whether the branch is ahead of the remote, and whether the remote is ahead of it."""
-    status = parse_jsonl(repo.status(json=True), "repositoryStatusRevision")[0]
+    status = status_revisions(repo, offline=False)
     return status["isLocalAhead"], status["isRemoteAhead"]
 
 
-@pytest.mark.own_vfs("puts a branch latest back through a second instance on one shared store")
+@pytest.mark.own_vfs(
+    "puts a branch latest back through a second instance on one shared store"
+)
 @pytest.mark.smoke
 def test_push_records_the_revision_the_remote_holds(new_lore_repo, scratch_dir):
     """The push finds the revision already pushed and records it as the branch's latest."""
@@ -47,9 +49,13 @@ def test_push_records_the_revision_the_remote_holds(new_lore_repo, scratch_dir):
     assert _ahead(repo) == (0, 0)
 
 
-@pytest.mark.own_vfs("puts a branch latest back through a second instance on one shared store")
+@pytest.mark.own_vfs(
+    "puts a branch latest back through a second instance on one shared store"
+)
 @pytest.mark.smoke
-def test_push_after_the_remote_moved_on_records_the_revision(new_lore_repo, scratch_dir):
+def test_push_after_the_remote_moved_on_records_the_revision(
+    new_lore_repo, scratch_dir
+):
     """With the remote moved past the revision pushed, the push sends nothing, records the
     revision as the branch's latest and leaves the branch behind the remote. The CLI reports the
     remote moved forward once the push has succeeded, which is the output under test."""
@@ -83,7 +89,9 @@ def test_push_of_a_revision_the_remote_moved_past_diverges(new_lore_repo):
     assert MOVED_FORWARD not in str(error.value), error.value
 
 
-@pytest.mark.own_vfs("puts a branch latest back through a second instance on one shared store")
+@pytest.mark.own_vfs(
+    "puts a branch latest back through a second instance on one shared store"
+)
 @pytest.mark.smoke
 def test_push_to_a_branch_deleted_on_the_remote_diverges(new_lore_repo, scratch_dir):
     """With the branch deleted on the remote after another instance moved it on, the push keeps

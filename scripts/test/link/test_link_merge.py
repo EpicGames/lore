@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 import json
 import os
-import re
 import stat
 import sys
 
@@ -17,6 +16,7 @@ from error_types import (
 )
 from link_helpers import (
     DEFAULT_PARENT_FILE,
+    DISABLE_AUTO_FOLLOW,
     LINK_FILE_EDITS,
     MERGED_EDITS,
     NESTED_LINK,
@@ -30,6 +30,7 @@ from link_helpers import (
     assert_holds_link,
     assert_holds_side,
     assert_holds_side_in_merge,
+    assert_link_on_branch,
     assert_mains_hold_the_merge,
     assert_merge_settled,
     assert_merge_settled_on_side,
@@ -54,7 +55,7 @@ from link_helpers import (
     link_added_on_branch_and_main_moved,
     link_added_on_feature_branch,
     link_edited_on_both_sides,
-    link_field,
+    link_flags,
     link_holding_a_link_added_on_branch,
     link_pin,
     link_pins,
@@ -85,6 +86,7 @@ from link_helpers import (
 )
 from lore_parsers import parse_jsonl, parse_status_json
 from test_utils import (
+    assert_verifies,
     is_executable,
     link_entries,
     read_text,
@@ -127,20 +129,15 @@ def test_link_add_on_branch_merge_start(new_lore_repo):
         repo,
         expected_files_present=["main-file.txt", f"{link_path}/link-file.txt"],
         expected_files_absent=[],
-        expected_link_registry={source_repo.get_id(): True, link_path: True},
+        expected_links={link_path: source_repo.get_id()},
     )
 
-    # The merged link tracks the branch it landed on, not the source branch.
-    link_output = repo.link_list()
-    assert re.search(
-        rf"Link\s+{source_repo.get_id()}.*?Branch:\s+main", link_output, re.DOTALL
-    ), f"Merged link should track 'main'.\nGot: {link_output}"
+    assert_link_on_branch(repo, link_path, source_repo, "main")
 
     # A fresh clone of main resolves the same link.
     clone = repo.clone()
-    clone_link_output = clone.link_list()
-    assert source_repo.get_id() in clone_link_output, (
-        f"Merged link should be listed in a fresh clone.\nGot: {clone_link_output}"
+    assert registered_links(clone) == {link_path: source_repo.get_id()}, (
+        "Merged link should be listed in a fresh clone"
     )
     assert clone.file_exists(f"{link_path}/link-file.txt"), (
         "Linked content should be cloned from the merged revision"
@@ -153,8 +150,7 @@ def test_link_add_on_branch_merge_start(new_lore_repo):
     linked_file = f"{link_path}/link-file.txt"
     repo.write_files({linked_file: "changed through the mount path after the merge\n"})
     repo.stage(scan=True)
-    output = repo.commit("Change inside the merged link")
-    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
+    repo.commit("Change inside the merged link")
     repo.push()
 
     assert "changed through the mount path after the merge" in read_text(
@@ -170,7 +166,7 @@ def test_link_add_on_branch_merge_start(new_lore_repo):
         repo,
         expected_files_present=[linked_file],
         expected_files_absent=[],
-        expected_link_registry={source_repo.get_id(): True, link_path: True},
+        expected_links={link_path: source_repo.get_id()},
     )
 
 
@@ -187,7 +183,7 @@ def test_link_add_on_branch_merge_into(new_lore_repo):
         repo,
         expected_files_present=["main-file.txt", f"{link_path}/link-file.txt"],
         expected_files_absent=[],
-        expected_link_registry={source_repo.get_id(): True, link_path: True},
+        expected_links={link_path: source_repo.get_id()},
     )
 
 
@@ -221,12 +217,7 @@ def test_link_add_merged_into_another_branch_pushes(new_lore_repo, merge_into):
         repo.branch_merge_start("feature-branch", message="Merge feature-branch")
     repo.write_commit_push("Change on release", {"after-merge.txt": "after\n"})
 
-    link_output = repo.link_list()
-    assert re.search(
-        rf"Link\s+{source_repo.get_id()}.*?Branch:\s+release",
-        link_output,
-        re.DOTALL,
-    ), f"Merged link should track 'release'.\nGot: {link_output}"
+    assert_link_on_branch(repo, link_path, source_repo, "release")
     clone = repo.clone(branch="release")
     assert clone.file_exists(f"{link_path}/link-file.txt"), (
         "A fresh clone of the merged branch should expose the linked content"
@@ -950,13 +941,10 @@ def test_link_add_on_branch_merge_start_preserves_link_flags(new_lore_repo):
     repo.branch_merge_start("feature-branch", message="Merge feature-branch")
     repo.push()
 
-    assert link_field(repo, source_repo.get_id(), "Flags") == "DisableAutoFollow", (
+    assert link_flags(repo, link_path) == DISABLE_AUTO_FOLLOW, (
         "Merged link should keep the DisableAutoFollow flag"
     )
-    link_output = repo.link_list()
-    assert re.search(
-        rf"Link\s+{source_repo.get_id()}.*?Branch:\s+main", link_output, re.DOTALL
-    ), f"Merged fixed link should keep tracking 'main'.\nGot: {link_output}"
+    assert_link_on_branch(repo, link_path, source_repo, "main")
 
 
 @pytest.mark.smoke
@@ -985,7 +973,7 @@ def test_link_remove_on_branch_merge_start(new_lore_repo):
         repo,
         expected_files_present=["main-file.txt"],
         expected_files_absent=[f"{link_path}/link-file.txt"],
-        expected_link_registry={source_repo.get_id(): False, link_path: False},
+        expected_links={},
     )
 
 
@@ -1021,7 +1009,7 @@ def test_link_pin_update_on_branch_merge_start(new_lore_repo):
         repo,
         expected_files_present=["main-file.txt", linked_file],
         expected_files_absent=[],
-        expected_link_registry={source_repo.get_id(): True, link_path: True},
+        expected_links={link_path: source_repo.get_id()},
     )
 
 
@@ -1147,9 +1135,12 @@ def test_link_autofollow_pin_not_carried_by_merge_into(new_lore_repo):
         {f"{link_path}/link-file.txt": "changed on main after merge into\n"}
     )
     repo.stage(scan=True)
-    output = repo.commit("Change inside the link on main")
-    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
+    repo.commit("Change inside the link on main")
     repo.push()
+    source_repo.sync()
+    assert (
+        read_text(source_repo, "link-file.txt") == "changed on main after merge into\n"
+    )
 
 
 _REVISION_TWO_CONTENT = "link source revision two\n"
@@ -1194,8 +1185,8 @@ def test_link_pin_conflict_resolve_theirs_takes_merged_branch_pin(new_lore_repo)
         "Resolving theirs should realize the merged branch's revision at the mount"
     )
 
-    output = repo.commit("Merge divergent link pins")
-    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
+    repo.commit("Merge divergent link pins")
+    assert_nothing_staged(repo, "the merge must commit")
     assert link_pin(repo, source_repo.get_id()) == revision_three, (
         "The committed pin should be the revision the merged branch held"
     )
@@ -1238,8 +1229,8 @@ def test_link_pin_conflict_is_not_read_as_an_already_merged_link(new_lore_repo):
     )
 
     repo.branch_merge_resolve_mine(link_path)
-    output = repo.commit("Merge divergent link pins")
-    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
+    repo.commit("Merge divergent link pins")
+    assert_nothing_staged(repo, "the merge must commit")
     assert link_pin(repo, source_repo.get_id()) == revision_two, (
         "The committed pin should be the row this branch held"
     )
@@ -1355,8 +1346,8 @@ def test_merge_conflicts_list_follows_file_and_link_conflicts_until_settled(
         "Settling again should realize this branch's revision at the mount"
     )
 
-    output = repo.commit("Merge divergent link pins")
-    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
+    repo.commit("Merge divergent link pins")
+    assert_nothing_staged(repo, "the merge must commit")
     assert link_pin(repo, source_repo.get_id()) == revision_two, (
         "The committed pin should be the one the last resolve chose"
     )
@@ -1368,7 +1359,7 @@ def test_merge_conflicts_list_follows_file_and_link_conflicts_until_settled(
 @pytest.mark.smoke
 @pytest.mark.parametrize(
     ("fixed", "flags"),
-    [(True, "DisableAutoFollow"), (False, "None")],
+    [(True, DISABLE_AUTO_FOLLOW), (False, 0)],
     ids=["fixed", "unfixed"],
 )
 def test_link_row_flags_travel_with_a_one_sided_merge(new_lore_repo, fixed, flags):
@@ -1386,7 +1377,7 @@ def test_link_row_flags_travel_with_a_one_sided_merge(new_lore_repo, fixed, flag
     assert link_pin(repo, source_repo.get_id()) == revision_two, (
         "The merge should carry the merged branch's pin"
     )
-    assert link_field(repo, source_repo.get_id(), "Flags") == flags, (
+    assert link_flags(repo, link_path) == flags, (
         "The merge should carry the merged branch's flags with its pin"
     )
 
@@ -1435,8 +1426,8 @@ def test_link_conflict_abort_of_one_link_keeps_the_others(new_lore_repo):
         repo.commit("Merge feature-branch")
 
     repo.branch_merge_resolve_theirs("linked/second")
-    output = repo.commit("Merge feature-branch")
-    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
+    repo.commit("Merge feature-branch")
+    assert_nothing_staged(repo, "the merge must commit")
     assert (
         link_pin(repo, sources["linked/second"].get_id()) == pins["linked/second"][1]
     ), "The committed row should be the one the merged branch held"
@@ -1563,13 +1554,13 @@ def test_link_fixed_on_the_merged_branch_conflicts_with_its_own_merge(
     )
 
     repo.branch_merge_resolve_theirs(link_path)
-    assert link_field(repo, source_repo.get_id(), "Flags") == "DisableAutoFollow"
+    assert link_flags(repo, link_path) == DISABLE_AUTO_FOLLOW
     assert link_pin(repo, source_repo.get_id()) == main_pin, (
         "Theirs should be the merged branch's row with its own pin"
     )
 
     repo.branch_merge_abort()
-    assert link_field(repo, source_repo.get_id(), "Flags") == "None"
+    assert link_flags(repo, link_path) == 0
     assert link_pin(repo, source_repo.get_id()) == feature_pin, (
         "Abort should restore the row this branch held before the link's own merge"
     )
@@ -1726,12 +1717,10 @@ def test_link_pin_conflict_follows_a_branch_created_while_the_merge_is_open(
 
     repo.branch_create("followed")
     repo.branch_merge_resolve_mine(link_path)
-    output = repo.commit("Merge divergent link pins", non_interactive=True)
-    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
+    repo.commit("Merge divergent link pins", non_interactive=True)
+    assert_nothing_staged(repo, "the merge must commit")
 
-    assert link_field(repo, source_repo.get_id(), "Branch") == "followed", (
-        "The settled row should follow the branch created during the merge"
-    )
+    assert_link_on_branch(repo, link_path, source_repo, "followed")
     assert link_pin(repo, source_repo.get_id()) == revision_two, (
         "The settled row should keep the pin this branch held"
     )
@@ -1766,7 +1755,7 @@ def test_link_pin_conflict_resolve_writes_the_chosen_rows_flags(new_lore_repo):
     and settling it writes the flags of the side chosen.
     """
     link_path = "linked/repo"
-    repo, source_repo, revision_two = link_readded_fixed_on_feature(
+    repo, _source_repo, revision_two = link_readded_fixed_on_feature(
         new_lore_repo, link_path
     )
     repo.link_update(link_path, pin=revision_two)
@@ -1781,21 +1770,21 @@ def test_link_pin_conflict_resolve_writes_the_chosen_rows_flags(new_lore_repo):
     )
 
     repo.branch_merge_resolve_mine(link_path)
-    assert link_field(repo, source_repo.get_id(), "Flags") == "None", (
+    assert link_flags(repo, link_path) == 0, (
         "Resolving mine should keep this branch's flags"
     )
 
     repo.branch_merge_resolve_theirs(link_path)
-    assert link_field(repo, source_repo.get_id(), "Flags") == "DisableAutoFollow", (
+    assert link_flags(repo, link_path) == DISABLE_AUTO_FOLLOW, (
         "Resolving theirs should write the merged branch's flags"
     )
 
-    output = repo.commit("Merge divergent link rows", non_interactive=True)
-    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
+    repo.commit("Merge divergent link rows", non_interactive=True)
+    assert_nothing_staged(repo, "the merge must commit")
     repo.push()
-    assert (
-        link_field(repo.clone(), source_repo.get_id(), "Flags") == "DisableAutoFollow"
-    ), "The committed row should carry the flags of the side chosen"
+    assert link_flags(repo.clone(), link_path) == DISABLE_AUTO_FOLLOW, (
+        "The committed row should carry the flags of the side chosen"
+    )
 
 
 @pytest.mark.smoke
@@ -1834,10 +1823,10 @@ def test_link_pin_conflict_abort_restores_the_whole_row(
     repo.branch_merge_abort(**abort_options)
 
     flags, pin, content = {
-        "mine": ("None", revision_three, "three\n"),
-        "theirs": ("DisableAutoFollow", revision_two, "two\n"),
+        "mine": (0, revision_three, "three\n"),
+        "theirs": (DISABLE_AUTO_FOLLOW, revision_two, "two\n"),
     }[kept]
-    assert link_field(repo, source_repo.get_id(), "Flags") == flags
+    assert link_flags(repo, link_path) == flags
     assert link_pin(repo, source_repo.get_id()) == pin
     assert read_text(repo, f"{link_path}/link-file.txt") == content
 
@@ -1933,8 +1922,7 @@ def test_link_remount_divergent_is_a_conflict_either_side_settles(new_lore_repo)
     repo.branch_merge_resolve_theirs(link_path)
     assert_mount_exposes(repo, link_path, "second", ["b.txt"])
 
-    output = repo.commit("Merge divergent remounts")
-    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
+    repo.commit("Merge divergent remounts")
     repo.push()
     assert_mount_source(repo.clone(), link_path, "second")
 
@@ -1986,12 +1974,10 @@ def test_merge_outside_the_folder_keeps_a_link_replacing_it(new_lore_repo):
     assert "root changed on main" in read_text(parent, "root.txt"), (
         "the merge must carry the change made outside the folder"
     )
-    assert "Verified repository state integrity" in parent.repository_verify(), (
-        "the merged revision must verify"
-    )
+    assert_verifies(parent)
 
     clone = parent.clone(branch="feature")
-    assert source.get_id() in clone.link_info("shared"), (
+    assert registered_links(clone) == {"shared": source.get_id()}, (
         "a fresh clone of the merged revision must hold the link"
     )
     assert clone.compare_file(source, "shared/b.txt", "b.txt"), (
@@ -2025,9 +2011,8 @@ def test_merge_of_a_link_replaced_by_another_repository_lands_the_new_one(
     repo.branch_merge_start("feature-branch", message="Merge feature-branch")
     repo.push()
 
-    linked = re.findall(r"^Link\s+(\w+)", repo.link_list(), re.MULTILINE)
-    assert linked == [second.get_id()], (
-        f"The merged registry should hold only the second repository, got {linked}"
+    assert registered_links(repo) == {link_path: second.get_id()}, (
+        "The merged registry should hold only the second repository"
     )
     assert_mount_exposes(repo, link_path, "/", ["b.txt"])
     assert_mount_exposes(repo.clone(), link_path, "/", ["b.txt"])
@@ -2045,12 +2030,10 @@ def test_merge_of_a_link_replacing_a_folder_lands_the_link(new_lore_repo):
     parent.push()
 
     assert_holds_link(parent, source, pin)
-    assert "Verified repository state integrity" in parent.repository_verify(), (
-        "the merged revision must verify"
-    )
+    assert_verifies(parent)
 
     clone = parent.clone(branch="main")
-    assert source.get_id() in clone.link_info("shared"), (
+    assert registered_links(clone) == {"shared": source.get_id()}, (
         "a fresh clone of the merged revision must hold the link"
     )
 
@@ -2406,7 +2389,9 @@ def test_merge_of_the_same_link_replacing_a_folder_on_both_branches_lands_one_li
     parent.branch_switch(current)
     head_before = parent.branch_info().local_latest
 
-    output = parent.branch_merge_start(merged_branch, message=f"Merge {merged_branch}")
+    output = parent.branch_merge_start(
+        merged_branch, message=f"Merge {merged_branch}", json=True
+    )
     parent.push()
 
     assert conflicted_count(output) == 0, f"the merge must not conflict, got:\n{output}"
@@ -2415,9 +2400,7 @@ def test_merge_of_the_same_link_replacing_a_folder_on_both_branches_lands_one_li
         "the merge must hold the one link"
     )
     assert_holds_link(parent, source, pin)
-    assert "Verified repository state integrity" in parent.repository_verify(), (
-        "the merged revision must verify"
-    )
+    assert_verifies(parent)
     clone = parent.clone(branch=current)
     assert registered_links(clone) == {"shared": source.get_id()}, (
         "a fresh clone must hold the one link"
@@ -2426,7 +2409,7 @@ def test_merge_of_the_same_link_replacing_a_folder_on_both_branches_lands_one_li
         "a fresh clone must serve the linked repository's content at the mount"
     )
 
-    output = parent.branch_merge_start(merged_branch, message="Merge again")
+    output = parent.branch_merge_start(merged_branch, message="Merge again", json=True)
     assert conflicted_count(output) == 0, (
         f"a second merge must not conflict, got:\n{output}"
     )
@@ -2474,7 +2457,7 @@ def test_merge_of_the_same_repository_linked_otherwise_on_both_branches_conflict
     mine = shared_link_row(parent)
     assert mine != theirs, "the branches must link the repository otherwise"
 
-    output = parent.branch_merge_start("feature", message="Merge feature")
+    output = parent.branch_merge_start("feature", message="Merge feature", json=True)
 
     assert conflicted_count(output) == 0, f"the tree must not conflict, got:\n{output}"
     assert link_row_conflicts(parent) == ["shared"], (
@@ -2486,7 +2469,8 @@ def test_merge_of_the_same_repository_linked_otherwise_on_both_branches_conflict
     else:
         parent.branch_merge_resolve_theirs("shared")
         expected = theirs
-    assert "Commit succeeded" in parent.commit("Merge feature")
+    parent.commit("Merge feature")
+    assert_nothing_staged(parent, "the merge must commit")
     parent.push()
 
     assert registered_links(parent) == {"shared": source.get_id()}, (
@@ -2496,9 +2480,7 @@ def test_merge_of_the_same_repository_linked_otherwise_on_both_branches_conflict
         f"the link must hold the {resolution} side's row"
     )
     assert_holds_link(parent, source, expected[0])
-    assert "Verified repository state integrity" in parent.repository_verify(), (
-        "the revision must verify"
-    )
+    assert_verifies(parent)
 
 
 @pytest.mark.smoke
@@ -2514,7 +2496,7 @@ def test_merge_of_the_same_link_following_each_branch_in_place_of_a_folder_lands
     replace_folder_with_a_link(parent, source)
     later = link_pin(parent, source.get_id())
 
-    output = parent.branch_merge_start("feature", message="Merge feature")
+    output = parent.branch_merge_start("feature", message="Merge feature", json=True)
 
     assert conflicted_count(output) == 0, f"the merge must not conflict, got:\n{output}"
     assert_nothing_staged(parent, "the merge must commit")
@@ -2718,7 +2700,9 @@ def test_abort_restores_a_link_holding_a_nested_link(new_lore_repo):
         repo.get_id(): link_pin(parent, repo.get_id()) for repo in (repo_b, repo_c)
     }
 
-    output = parent.branch_merge_start("feature", message="Merge feature", check=False)
+    output = parent.branch_merge_start(
+        "feature", message="Merge feature", check=False, json=True
+    )
     assert conflicted_count(output) == 1, (
         f"the merge must report the conflict inside the link, got:\n{output}"
     )
@@ -2737,7 +2721,7 @@ def test_abort_restores_a_link_holding_a_nested_link(new_lore_repo):
         parent,
         expected_files_present=[f"{nested_mount}/c-data/inner.txt"],
         expected_files_absent=[],
-        expected_link_registry=dict.fromkeys(pins_before, True),
+        expected_links={b_mount: repo_b.get_id(), nested_mount: repo_c.get_id()},
     )
 
 
@@ -2876,7 +2860,9 @@ def test_resolving_a_file_against_a_folder_holding_a_link_is_refused(new_lore_re
     )
 
     parent.branch_merge_abort()
-    assert source.get_id() in parent.link_list(), "aborting must keep the link"
+    assert registered_links(parent) == {"thing/lib": source.get_id()}, (
+        "aborting must keep the link"
+    )
 
 
 @pytest.mark.smoke

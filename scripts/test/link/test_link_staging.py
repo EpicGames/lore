@@ -13,6 +13,7 @@ from link_helpers import (
     DEFAULT_PARENT_FILE,
     assert_crr_clean,
     assert_mount_exposes,
+    assert_nothing_staged,
     make_parent_with_link,
     make_repo,
     remount,
@@ -23,6 +24,7 @@ from test_utils import (
     commit_unstaged_below_a_staged_deletion,
     has_staged_anchor,
     read_text,
+    registered_links,
     status_by_path,
     status_paths,
     unstaged_entries,
@@ -184,19 +186,9 @@ def test_link_staging(new_lore_repo):
 
     # Test Case 5: Commit and Verify State Serialization
 
-    commit_output = repo.commit("Stage files in link by path")
+    repo.commit("Stage files in link by path")
 
-    # Verify commit success
-    assert "Commit succeeded" in commit_output, "Commit should succeed"
-
-    # Verify clean status after commit
-    post_commit_status = repo.status()
-    assert "Changes staged for commit" not in post_commit_status, (
-        "Status should be clean after commit"
-    )
-    assert "Changes to be committed" not in post_commit_status, (
-        "Status should be clean after commit"
-    )
+    assert_nothing_staged(repo, "Status should be clean after commit")
 
     # Push changes before cloning
     repo.push()
@@ -612,7 +604,7 @@ def test_link_remount_unstaged_restores_the_committed_mount(new_lore_repo):
         repo,
         expected_files_present=[f"{link_path}/a.txt"],
         expected_files_absent=[f"{link_path}/b.txt"],
-        expected_link_registry={source_repo.get_id(): True},
+        expected_links={link_path: source_repo.get_id()},
     )
 
 
@@ -868,7 +860,7 @@ def test_link_stage_a_file_written_over_the_mount_replaces_the_link(new_lore_rep
     assert read_text(clone, "shared") == "file\n", (
         "shared must hold the replacement file"
     )
-    assert "No links found" in clone.link_list()
+    assert registered_links(clone) == {}
 
 
 _MOVED_FILE = "docs/a.txt"

@@ -21,6 +21,8 @@ if TYPE_CHECKING:
 
 _LORE_DIRECTORIES = frozenset({".urc", ".lore"})
 
+ZERO_HASH = "0" * 64
+
 
 def posix_join(*parts: str) -> str:
     """Join path components using forward slashes.
@@ -126,13 +128,38 @@ def status_by_path(repo: "Lore", **kwargs) -> dict[str, dict]:
     }
 
 
-def status_revisions(repo: "Lore") -> dict:
-    """What `repo` reports of the revisions it stands on."""
+def status_revisions(repo: "Lore", offline: bool = True) -> dict:
+    """What `repo` reports of the revisions it stands on, against its remote unless
+    `offline`."""
     entries = parse_jsonl(
-        repo.status(json=True, offline=True, revision_only=True),
+        repo.status(json=True, offline=offline, revision_only=True),
         "repositoryStatusRevision",
     )
     return entries[-1]
+
+
+def assert_in_sync(repo: "Lore"):
+    """The local branch of `repo` holds exactly what its remote branch holds."""
+    revision = status_revisions(repo, offline=False)
+    assert (
+        revision["remoteBranchExist"],
+        revision["isLocalAhead"],
+        revision["isRemoteAhead"],
+    ) == (1, 0, 0), f"the local branch must be in sync with the remote: {revision}"
+
+
+def has_pending_merge(repo: "Lore") -> bool:
+    """Whether `repo` holds a merge started and not committed."""
+    revision = status_revisions(repo)
+    return revision["revisionStaged"] not in (ZERO_HASH, revision["revision"]) and (
+        revision["revisionMerged"] != ZERO_HASH
+    )
+
+
+def assert_verifies(repo: "Lore"):
+    """`repository verify` finds the state of `repo` sound, with nothing to heal."""
+    [end] = parse_jsonl(repo.repository_verify(json=True), "repositoryVerifyStateEnd")
+    assert end["healedStagedState"] == ZERO_HASH, f"the state must verify: {end}"
 
 
 def current_revision(repo: "Lore") -> str:
@@ -146,7 +173,7 @@ def staged_revision(repo: "Lore") -> str:
 
 def has_staged_anchor(repo: "Lore") -> bool:
     """Whether `status` reports a staged revision, the state every staged or dirty mark lives in."""
-    return staged_revision(repo) != "0" * 64
+    return staged_revision(repo) != ZERO_HASH
 
 
 def get_unstage_counts(output: str) -> dict:

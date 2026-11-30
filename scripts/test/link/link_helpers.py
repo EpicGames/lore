@@ -4,6 +4,7 @@
 
 import os
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -11,12 +12,14 @@ import pytest
 from error_types import OverlappingLinkError, UnresolvedConflictError
 from lore_parsers import parse_jsonl, parse_status_json, parse_status_summary_json
 from test_utils import (
+    assert_verifies,
     current_revision,
     link_entries,
     read_text,
     registered_links,
     source_paths_by_link_path,
     staged_revision,
+    has_staged_anchor,
     status_paths,
     unstaged_entries,
     working_tree_files,
@@ -32,6 +35,8 @@ DEFAULT_LINKED_FILE = f"{DEFAULT_LINK_MOUNT}/linked.txt"
 DEFAULT_LINKED_CONTENT = "linked content\n"
 MAX_LINK_DEPTH = 8
 SHARED_FOLDER = {"shared/a.txt": "a original\n", "shared/b.txt": "b original\n"}
+#: The `flags` value of a link that does not follow its parent's branches.
+DISABLE_AUTO_FOLLOW = 1
 
 
 def make_repo(
@@ -301,14 +306,6 @@ def with_another_scheme(url: str) -> str:
     return f"{'lores' if scheme == 'lore' else 'lore'}://{rest}"
 
 
-def link_field(repo: Lore, source_id: str, field: str) -> str:
-    """The first word of `field` in the `link list` entry for `source_id`."""
-    output = repo.link_list()
-    match = re.search(rf"Link\s+{source_id}.*?{field}:\s*(\w+)", output, re.DOTALL)
-    assert match, f"No {field} for {source_id} in link list:\n{output}"
-    return match.group(1)
-
-
 def link_pins(repo: Lore, source_id: str) -> list[str]:
     """The revisions the links to `source_id` pin, read from `link list`."""
     return [e["revision"] for e in link_entries(repo) if e["link"] == source_id]
@@ -330,6 +327,18 @@ def link_tracks(repo: Lore, link_path: str) -> bool:
     return bool(link_entry(repo, link_path)["tracking"])
 
 
+def link_flags(repo: Lore, link_path: str) -> int:
+    """The `flags` of the link at `link_path`, read from `link list`."""
+    return link_entry(repo, link_path)["flags"]
+
+
+def assert_link_on_branch(repo: Lore, link_path: str, source: Lore, branch: str):
+    """The link at `link_path` names the branch `branch` of `source`."""
+    assert link_entry(repo, link_path)["branch"] == source.branch_info(branch).id, (
+        f"the link at {link_path} must be on {branch}"
+    )
+
+
 def assert_pinned_at_linked_main(repo: Lore, source_repo: Lore):
     """The link to `source_repo` pins the latest revision of its remote main."""
     assert link_pin(repo, source_repo.get_id()) == (
@@ -347,13 +356,9 @@ def assert_crr_clean(
     repo: Lore,
     expected_files_present: list[str],
     expected_files_absent: list[str],
-    expected_link_registry: dict[str, bool],
+    expected_links: dict[str, str],
 ):
-    """Clean status, realized disk, registry-correct.
-
-    `expected_link_registry` maps a needle (repo id or link path) to whether
-    it should appear in `link_list()` output.
-    """
+    """Clean status, realized disk, and `expected_links` as the link registry."""
     assert_nothing_staged(repo, "Expected clean staged status")
     unstaged = unstaged_entries(repo)
     assert unstaged == [], f"Expected clean unstaged status, got {unstaged}"
@@ -361,16 +366,7 @@ def assert_crr_clean(
         assert repo.file_exists(path), f"Expected file present: {path}"
     for path in expected_files_absent:
         assert not repo.file_exists(path), f"Expected file absent: {path}"
-    link_list_output = repo.link_list()
-    for needle, present in expected_link_registry.items():
-        if present:
-            assert needle in link_list_output, (
-                f"Expected {needle!r} in link_list, got: {link_list_output}"
-            )
-        else:
-            assert needle not in link_list_output, (
-                f"Expected {needle!r} not in link_list, got: {link_list_output}"
-            )
+    assert registered_links(repo) == expected_links
 
 
 def assert_files_hold(repo: Lore, files: dict[str, str]):
@@ -502,11 +498,10 @@ def assert_holds_folder(repo: Lore, files: dict[str, str] = SHARED_FOLDER):
 
 def assert_holds_link(repo: Lore, source: Lore, pin: str | None = None):
     """`shared/` is the link to `source`, at `pin` when given, serving its content."""
-    info = repo.link_info("shared")
-    assert source.get_id() in info, f"shared must link the repository:\n{info}"
-    assert "Link path: shared" in info, f"shared must be a link:\n{info}"
+    entry = link_entry(repo, "shared")
+    assert entry["link"] == source.get_id(), "shared must link the repository"
     if pin:
-        assert f"Revision: {pin}" in info, f"shared must hold its pin:\n{info}"
+        assert entry["revision"] == pin, "shared must hold its pin"
     assert repo.compare_file(source, "shared/b.txt", "b.txt"), (
         "the mount must serve the linked repository's content"
     )
@@ -519,11 +514,18 @@ def assert_merge_settled(repo: Lore, merged: str, assert_holds: Callable[[Lore],
     nothing to merge."""
     repo.push()
     assert_holds(repo)
-    assert "Verified repository state integrity" in repo.repository_verify()
+    assert_verifies(repo)
     assert_holds(repo.clone(branch=repo.branch_info().name))
-    again = repo.branch_merge_start(merged, message="Merge again")
-    assert "0 updated, 0 deleted, 0 merged, 0 conflicted" in again, (
-        f"a merge after the resolve must have nothing left to merge:\n{again}"
+    again = merge_stats(
+        repo.branch_merge_start(merged, message="Merge again", json=True)
+    )
+    assert (
+        again["fileUpdate"],
+        again["fileDelete"],
+        again["fileAutomerge"],
+        again["fileConflict"],
+    ) == (0, 0, 0, 0), (
+        f"a merge after the resolve must have nothing left to merge: {again}"
     )
 
 
@@ -544,9 +546,8 @@ def mounted_files(repo: Lore, link_path: str) -> dict[str, str]:
 
 def assert_mount_source(repo: Lore, link_path: str, source_path: str):
     """The link at `link_path` names `source_path` as what it exposes."""
-    info = repo.link_info(link_path)
-    assert f"Source path: {source_path}" in info, (
-        f"Link at {link_path} should mount {source_path!r}.\nGot:\n{info}"
+    assert link_entry(repo, link_path)["sourcePath"] == source_path, (
+        f"Link at {link_path} should mount {source_path!r}"
     )
 
 
@@ -747,6 +748,25 @@ def assert_link_holds(repo: Lore, link_path: str, files: dict[str, str]):
     """The link at `link_path` exposes exactly `files`, with their contents."""
     assert mount_listing(repo, link_path) == sorted(files)
     assert mounted_files(repo, link_path) == files
+
+
+def scoped_link_commit(repo: Lore, message: str, link_path: str) -> str:
+    """Commits what is staged inside the link at `link_path` alone, and returns the pin of the
+    new revision, which the commit stages on `repo`."""
+    pin_before = link_pin_at(repo, link_path)
+    repo.commit(message, link=link_path)
+    pin = link_pin_at(repo, link_path)
+    assert pin != pin_before, "the commit must repin the link to its new revision"
+    assert has_staged_anchor(repo), "the commit must stage the new pin"
+    return pin
+
+
+def assert_pin_committed(repo: Lore, link_path: str, pin: str):
+    """The link at `link_path` pins `pin`, and nothing is left staged."""
+    assert link_pin_at(repo, link_path) == pin, (
+        f"the link at {link_path} must pin {pin}"
+    )
+    assert_nothing_staged(repo, "the commit must leave nothing staged")
 
 
 def commit_through_mount(
@@ -1171,11 +1191,9 @@ def file_history_entries(repo: Lore, path: str) -> list[tuple[str, str]]:
 
 
 def assert_link_follows_feature(repo: Lore, source: Lore):
-    assert re.search(
-        rf"Link\s+{source.get_id()}.*?Branch:\s+feature\b[^\n]*\[tracking\]",
-        repo.link_list(),
-        re.DOTALL,
-    ), "the link must follow the parent onto the new branch"
+    [link_path] = (p for p, r in registered_links(repo).items() if r == source.get_id())
+    assert link_tracks(repo, link_path), "the link must follow the parent's branches"
+    assert_link_on_branch(repo, link_path, source, "feature")
 
 
 def stage_a_link_removal(parent: Lore, _source: Lore):
@@ -1680,11 +1698,18 @@ def change_actions(output: str, path: str) -> set[str]:
     return actions
 
 
+def merge_stats(output: str) -> Counter:
+    """The file counts the `--json` output of a merge reports, summed over each repository
+    it merges."""
+    return sum(
+        (Counter(e["stats"]) for e in parse_jsonl(output, "branchMergeStartEnd")),
+        Counter(),
+    )
+
+
 def conflicted_count(output: str) -> int:
-    """The conflict count a merge reported."""
-    match = re.search(r"(\d+) conflicted", output)
-    assert match, f"merge did not report a conflict count:\n{output}"
-    return int(match.group(1))
+    """The conflicts the `--json` output of a merge reports, over each repository it merges."""
+    return merge_stats(output)["fileConflict"]
 
 
 def assert_mount_conflict(
@@ -1695,7 +1720,9 @@ def assert_mount_conflict(
     """Merging `merged_branch` conflicts at the mount, commits nothing, and aborts cleanly."""
     head_before = parent.branch_info().local_latest
 
-    output = parent.branch_merge_start(merged_branch, message=message, check=False)
+    output = parent.branch_merge_start(
+        merged_branch, message=message, check=False, json=True
+    )
 
     assert conflicted_count(output) == 1, (
         f"the merge must report the replaced mount as its one conflict, got:\n{output}"
@@ -1755,7 +1782,9 @@ def mount_conflict(new_lore_repo, layout: str, into: str):
         (link_branch, folder_branch) if into == "link" else (folder_branch, link_branch)
     )
     parent.branch_switch(current)
-    output = parent.branch_merge_start(merged, message=f"Merge {merged}", check=False)
+    output = parent.branch_merge_start(
+        merged, message=f"Merge {merged}", check=False, json=True
+    )
     assert conflicted_count(output) == 1, f"the merge must conflict:\n{output}"
     assert parent.unresolved_paths() == {"shared"}, (
         "the conflict must stand at the mount"
@@ -1984,7 +2013,7 @@ def assert_link_put_back(parent: Lore, link_repo: Lore, source_path: str):
         parent,
         expected_files_present=[],
         expected_files_absent=[],
-        expected_link_registry={link_repo.get_id(): True},
+        expected_links={"shared": link_repo.get_id()},
     )
     assert_mount_exposes(parent, "shared", source_path, names)
     assert mounted_files(parent, "shared") == files

@@ -76,6 +76,12 @@ DIVERGENT = 42
 #: The exit status of a command refused for its arguments.
 INVALID_ARGUMENTS = 3
 
+#: The exit status of a command line the argument parser rejects.
+USAGE_ERROR = 2
+
+#: The exit status of a command naming a path that is not a link.
+NOT_A_LINK = 6
+
 #: The exit status of a command that needs a remote the repository has none of.
 NO_REMOTE = 111
 

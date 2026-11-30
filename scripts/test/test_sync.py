@@ -21,7 +21,7 @@ from lore_parsers import (
     parse_status_json,
     parse_status_summary_json,
 )
-from test_utils import is_executable, to_posix
+from test_utils import is_executable, status_revisions, to_posix
 
 from lore import Lore
 
@@ -1133,7 +1133,7 @@ def test_sync_to_a_divergent_latest_the_remote_holds_records_it_convergent(
     repo.stage("file1.txt")
     repo.commit("Commit 3")
     repo.push()
-    [status] = parse_jsonl(clone.status(json=True), "repositoryStatusRevision")
+    status = status_revisions(clone, offline=False)
     assert status["isLocalAhead"] == 0
     assert status["isRemoteAhead"] == 1
     assert clone.branch_info("main").local_latest == revisions[reset_to]
@@ -1161,7 +1161,7 @@ def test_sync_to_a_divergent_latest_keeps_it_divergent_with_local_or_dry_run(
     repo.stage("file1.txt")
     repo.commit("Commit 3")
     repo.push()
-    [status] = parse_jsonl(clone.status(json=True), "repositoryStatusRevision")
+    status = status_revisions(clone, offline=False)
     assert status["isLocalAhead"] == 1
     assert status["isRemoteAhead"] == 1
 
@@ -1185,7 +1185,7 @@ def test_sync_to_an_unpushed_latest_the_remote_numbers_otherwise_keeps_it_diverg
 
     clone.sync(local_revision)
 
-    [status] = parse_jsonl(clone.status(json=True), "repositoryStatusRevision")
+    status = status_revisions(clone, offline=False)
     assert status["isLocalAhead"] == 1
     assert clone.branch_info("main").local_latest == local_revision
 
@@ -1594,7 +1594,7 @@ def test_sync_merge_of_divergent_history_leaves_the_branch_ahead_of_the_remote(
         clone.branch_merge_resolve("conflict.txt")
         clone.commit("Merge")
 
-    [status] = parse_jsonl(clone.status(json=True), "repositoryStatusRevision")
+    status = status_revisions(clone, offline=False)
     assert status["isLocalAhead"] == 1
     assert status["isRemoteAhead"] == 0
 

@@ -29,7 +29,13 @@ from link_helpers import (
     replace_mount_with_a_file,
 )
 from lore_parsers import parse_status_json
-from test_utils import has_staged_anchor, read_text, status_by_path
+from test_utils import (
+    has_staged_anchor,
+    link_entries,
+    read_text,
+    registered_links,
+    status_by_path,
+)
 
 from lore import Lore
 
@@ -461,7 +467,7 @@ def test_link_reset_staged_add(new_lore_repo):
 
     for p in expected:
         assert main_repo.file_exists(p), f"Pre-reset: expected {p} on disk"
-    assert source_repo.get_id() in main_repo.link_list()
+    assert registered_links(main_repo) == {link_path: source_repo.get_id()}
 
     output = main_repo.reset(link_path, json=True)
 
@@ -483,7 +489,7 @@ def test_link_reset_staged_add(new_lore_repo):
             main_repo,
             expected_files_present=["main.txt"],
             expected_files_absent=expected,
-            expected_link_registry={source_repo.get_id(): False, link_path: False},
+            expected_links={},
         )
 
 
@@ -510,7 +516,7 @@ def test_link_reset_staged_add_into_existing_directory(new_lore_repo):
         main_repo,
         expected_files_present=["main.txt"],
         expected_files_absent=[f"{link_path}/a.txt"],
-        expected_link_registry={source_repo.get_id(): False},
+        expected_links={},
     )
     assert main_repo.path_exists(link_path), (
         "Pre-existing committed directory must survive reset"
@@ -566,7 +572,7 @@ def test_link_reset_staged_add_creates_parent_directories(new_lore_repo):
         main_repo,
         expected_files_present=["main.txt"],
         expected_files_absent=[f"{link_path}/a.txt"],
-        expected_link_registry={source_repo.get_id(): False},
+        expected_links={},
     )
     assert not main_repo.path_exists("deep"), (
         "Parent chain that didn't exist before the link must be gone"
@@ -605,11 +611,9 @@ def test_link_reset_staged_remove(new_lore_repo):
         main_repo,
         expected_files_present=["main.txt", *expected, f"{unrelated_link}/b.txt"],
         expected_files_absent=[],
-        expected_link_registry={
-            source_repo.get_id(): True,
-            link_path: True,
-            unrelated_repo.get_id(): True,
-            unrelated_link: True,
+        expected_links={
+            link_path: source_repo.get_id(),
+            unrelated_link: unrelated_repo.get_id(),
         },
     )
     for p in expected:
@@ -732,7 +736,7 @@ def test_link_reset_staged_update(new_lore_repo):
     link_path = "linked"
     add_a_link(main_repo, source_repo, link_path=link_path, pin="main@LATEST")
 
-    pre_link_list = main_repo.link_list()
+    pre_link_list = link_entries(main_repo)
     assert main_repo.file_exists(f"{link_path}/v1.txt")
     assert not main_repo.file_exists(f"{link_path}/v2.txt")
 
@@ -747,9 +751,9 @@ def test_link_reset_staged_update(new_lore_repo):
         main_repo,
         expected_files_present=["main.txt", f"{link_path}/v1.txt"],
         expected_files_absent=[f"{link_path}/v2.txt"],
-        expected_link_registry={source_repo.get_id(): True, link_path: True},
+        expected_links={link_path: source_repo.get_id()},
     )
-    assert main_repo.link_list() == pre_link_list, (
+    assert link_entries(main_repo) == pre_link_list, (
         "Registry must match pre-update exactly (branch + signature)"
     )
 
@@ -816,7 +820,7 @@ def test_link_undo_puts_back_a_link_replaced_by_another_repository(
 
     assert link_entry(parent, link_path) == committed
     assert parent.read_files() == files
-    assert_crr_clean(parent, [], [], {other_repo.get_id(): False})
+    assert_crr_clean(parent, [], [], {link_path: committed["link"]})
 
 
 @pytest.mark.smoke
@@ -838,7 +842,7 @@ def test_link_reset_root_handles_staged_link_changes(new_lore_repo):
         main_repo,
         expected_files_present=["main.txt"],
         expected_files_absent=[f"{link_path}/a.txt"],
-        expected_link_registry={source_repo.get_id(): False},
+        expected_links={},
     )
 
     # --- staged-remove ---
@@ -849,23 +853,23 @@ def test_link_reset_root_handles_staged_link_changes(new_lore_repo):
         main_repo,
         expected_files_present=["main.txt", f"{link_path}/a.txt"],
         expected_files_absent=[],
-        expected_link_registry={source_repo.get_id(): True, link_path: True},
+        expected_links={link_path: source_repo.get_id()},
     )
 
     # --- staged-update ---
     source_repo.branch_create("feature")
     source_repo.write_commit_push("feature a", {"a.txt": "feature a\n"})
 
-    pre_link_list = main_repo.link_list()
+    pre_link_list = link_entries(main_repo)
     main_repo.link_update(link_path, pin="feature@LATEST")
     main_repo.reset(".")
     assert_crr_clean(
         main_repo,
         expected_files_present=["main.txt", f"{link_path}/a.txt"],
         expected_files_absent=[],
-        expected_link_registry={source_repo.get_id(): True, link_path: True},
+        expected_links={link_path: source_repo.get_id()},
     )
-    assert main_repo.link_list() == pre_link_list, (
+    assert link_entries(main_repo) == pre_link_list, (
         "Registry must match pre-update after root reset"
     )
 
@@ -880,23 +884,23 @@ def test_dry_run_unstage_and_reset_keep_a_staged_link_change(new_lore_repo, chan
     link_repo = make_repo(new_lore_repo, {"linked.txt": "linked\n"})
     if change == "relinked":
         add_a_link(repo, link_repo, link_path="lnk")
-    committed = (repo.link_list(), repo.read_files())
+    committed = (link_entries(repo), repo.read_files())
     if change == "relinked":
         other_repo = make_repo(new_lore_repo, {"linked.txt": "other\n"})
         remount(repo, "lnk", other_repo.get_id(), "/", None)
     else:
         repo.link_add("lnk", link_repo.get_id(), "/")
-    staged = (repo.link_list(), repo.read_files())
+    staged = (link_entries(repo), repo.read_files())
 
     repo.unstage("lnk", dry_run=True)
     repo.reset("lnk", dry_run=True)
     repo.reset(dry_run=True)
 
-    assert (repo.link_list(), repo.read_files()) == staged
+    assert (link_entries(repo), repo.read_files()) == staged
 
     repo.unstage("lnk")
 
-    assert (repo.link_list(), repo.read_files()) == committed
+    assert (link_entries(repo), repo.read_files()) == committed
 
 
 @pytest.mark.smoke

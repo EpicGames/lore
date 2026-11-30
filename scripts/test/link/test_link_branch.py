@@ -9,6 +9,9 @@ from functools import partial
 import pytest
 from error_types import (
     DIVERGENT,
+    INVALID_ARGUMENTS,
+    NOT_A_LINK,
+    USAGE_ERROR,
     BranchDivergedError,
     LinkDivergedError,
     LocalChanges,
@@ -17,18 +20,20 @@ from error_types import (
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
     DEFAULT_PARENT_FILE,
+    DISABLE_AUTO_FOLLOW,
     add_a_link,
     assert_holds_folder,
     assert_holds_link,
     assert_link_follows_feature,
     assert_link_holds,
+    assert_link_on_branch,
     assert_local_work_kept,
     assert_nothing_staged,
     branch_over_a_link_on_another_branch,
     build_nested_link_repos_at,
     commit_through_mount,
     folder_replaced_by_a_link,
-    link_field,
+    link_flags,
     link_on_feature_with_local_work,
     link_pin_at,
     link_replaced_by_its_folder,
@@ -153,14 +158,8 @@ def test_link_branching_and_pinning(new_lore_repo):
         "Case A: feature-test branch should be created in linked repo"
     )
 
-    # Verify link list shows the feature-test branch
-    link_output = parent_repo.link_list()
-    pattern_a = rf"Link\s+{link_repo_a.get_id()}.*?Branch:\s+feature-test"
-    assert re.search(pattern_a, link_output, re.DOTALL), (
-        "Case A: link list should show feature-test as the branch"
-    )
-
-    assert link_field(parent_repo, link_repo_a.get_id(), "Flags") == "None", (
+    assert_link_on_branch(parent_repo, "link-a", link_repo_a, "feature-test")
+    assert link_flags(parent_repo, "link-a") == 0, (
         "Case A: link should have no flags set"
     )
 
@@ -184,20 +183,11 @@ def test_link_branching_and_pinning(new_lore_repo):
         "Case B: feature-test branch should be created in linked repo even with --pin"
     )
 
-    # Verify link list shows the feature-test branch (not the pinned revision's branch)
-    link_output = parent_repo.link_list()
-    pattern_b = rf"Link\s+{link_repo_b.get_id()}.*?Branch:\s+feature-test"
-    assert re.search(pattern_b, link_output, re.DOTALL), (
-        "Case B: link list should show feature-test as the branch"
-    )
-
-    # Verify the revision is the pinned one
-    pattern_b_rev = rf"Link\s+{link_repo_b.get_id()}.*?Revision:\s+{main_latest_b}"
-    assert re.search(pattern_b_rev, link_output, re.DOTALL), (
+    assert_link_on_branch(parent_repo, "link-b", link_repo_b, "feature-test")
+    assert link_pin_at(parent_repo, "link-b") == main_latest_b, (
         "Case B: link should be pinned to the specified revision"
     )
-
-    assert link_field(parent_repo, link_repo_b.get_id(), "Flags") == "None", (
+    assert link_flags(parent_repo, "link-b") == 0, (
         "Case B: link should have no flags set"
     )
 
@@ -218,16 +208,10 @@ def test_link_branching_and_pinning(new_lore_repo):
         "Case C: feature-test branch should NOT be created when --disable-branching"
     )
 
-    # Verify link list shows the default branch (main), not feature-test
-    link_output = parent_repo.link_list()
-    pattern_c = rf"Link\s+{link_repo_c.get_id()}.*?Branch:\s+main"
-    assert re.search(pattern_c, link_output, re.DOTALL), (
-        "Case C: link list should show main as the branch (default branch fallback)"
+    assert_link_on_branch(parent_repo, "link-c", link_repo_c, "main")
+    assert link_flags(parent_repo, "link-c") == DISABLE_AUTO_FOLLOW, (
+        "Case C: link should have DisableAutoFollow flag"
     )
-
-    assert (
-        link_field(parent_repo, link_repo_c.get_id(), "Flags") == "DisableAutoFollow"
-    ), "Case C: link should have DisableAutoFollow flag"
 
     parent_repo.commit("Add link C")
     parent_repo.push()
@@ -255,24 +239,13 @@ def test_link_branching_and_pinning(new_lore_repo):
         "Case D: feature-test branch should NOT be created when --disable-branching"
     )
 
-    # Verify link list shows the pinned branch (pinned-branch), not the parent's branch
-    link_output = parent_repo.link_list()
-    pattern_d = rf"Link\s+{link_repo_d.get_id()}.*?Branch:\s+pinned-branch"
-    assert re.search(pattern_d, link_output, re.DOTALL), (
-        "Case D: link list should show pinned-branch as the branch"
-    )
-
-    # Verify the revision is from the pinned branch
-    pattern_d_rev = (
-        rf"Link\s+{link_repo_d.get_id()}.*?Revision:\s+{pinned_branch_latest_d}"
-    )
-    assert re.search(pattern_d_rev, link_output, re.DOTALL), (
+    assert_link_on_branch(parent_repo, "link-d", link_repo_d, "pinned-branch")
+    assert link_pin_at(parent_repo, "link-d") == pinned_branch_latest_d, (
         "Case D: link should be pinned to the pinned-branch revision"
     )
-
-    assert (
-        link_field(parent_repo, link_repo_d.get_id(), "Flags") == "DisableAutoFollow"
-    ), "Case D: link should have DisableAutoFollow flag"
+    assert link_flags(parent_repo, "link-d") == DISABLE_AUTO_FOLLOW, (
+        "Case D: link should have DisableAutoFollow flag"
+    )
 
     parent_repo.commit("Add link D")
     parent_repo.push()
@@ -599,10 +572,8 @@ def test_link_update_after_reusing_link_branch_pulls_branch_head(new_lore_repo):
         "link update must materialise content from the reused branch's head"
     )
 
-    link_output = parent.link_list()
-    assert link_head in link_output, (
-        "link list must report the reused branch's head as the pin.\n"
-        f"Expected: {link_head}\nOutput:\n{link_output}"
+    assert link_pin_at(parent, DEFAULT_LINK_MOUNT) == link_head, (
+        "link list must report the reused branch's head as the pin"
     )
 
 
@@ -1302,11 +1273,9 @@ def test_link_branch_archive_multiple_links(new_lore_repo):
         )
 
     repo.branch_switch("main")
-    output = repo.branch_archive("feature", include_links=True)
+    output = repo.branch_archive("feature", include_links=True, json=True)
 
-    assert output.count("Archived branch") == 1, (
-        f"Expected one archive line for the outer repository, got: {output}"
-    )
+    assert parse_jsonl(output, "branchArchive") == [{"name": "feature"}], output
     for archived in (repo, second_repo, third_repo):
         assert remote_branch_names(archived) == ["main"], (
             f"Expected only 'main' remaining in {archived.name}, got: {archived.branch_list(remote=True)}"
@@ -1341,11 +1310,10 @@ def test_link_branch_archive_unknown_link_errors(new_lore_repo):
     repo.push()
     repo.branch_switch("main")
 
-    output = repo.branch_archive("feature", link=DEFAULT_PARENT_FILE, check=False)
+    with pytest.raises(LoreException) as refused:
+        repo.branch_archive("feature", link=DEFAULT_PARENT_FILE)
 
-    assert "not a link" in output.lower(), (
-        f"Expected a non-link path to be reported, got: {output}"
-    )
+    assert refused.value.returncode == NOT_A_LINK, str(refused.value)
     assert link_repo.branch_list(remote=True).has_remote_branch("feature"), (
         f"Expected the link to be left alone, got: {link_repo.branch_list(remote=True)}"
     )
@@ -1356,13 +1324,10 @@ def test_link_branch_archive_link_flags_conflict(new_lore_repo):
     """`--include-links` and `--link` are mutually exclusive."""
     repo, _link_repo = make_parent_with_link(new_lore_repo)
 
-    output = repo.branch_archive(
-        "feature", include_links=True, link=DEFAULT_LINK_MOUNT, check=False
-    )
+    with pytest.raises(LoreException) as refused:
+        repo.branch_archive("feature", include_links=True, link=DEFAULT_LINK_MOUNT)
 
-    assert "cannot be used with" in output.lower(), (
-        f"Expected clap to reject the flag combination, got: {output}"
-    )
+    assert refused.value.returncode == USAGE_ERROR, str(refused.value)
 
 
 @pytest.mark.smoke
@@ -1459,11 +1424,10 @@ def test_link_branch_archive_single_auto_follow_disabled_link_errors(new_lore_re
     repo.push()
     repo.branch_switch("main")
 
-    output = repo.branch_archive("feature", link=DEFAULT_LINK_MOUNT, check=False)
+    with pytest.raises(LoreException) as refused:
+        repo.branch_archive("feature", link=DEFAULT_LINK_MOUNT)
 
-    assert "does not follow the parent's branches" in output.lower(), (
-        f"Expected the opted-out link to be reported, got: {output}"
-    )
+    assert refused.value.returncode == INVALID_ARGUMENTS, str(refused.value)
     assert remote_branch_names(link_repo) == branches_before, (
         f"Expected link branches {branches_before}, got: {link_repo.branch_list(remote=True)}"
     )
@@ -1493,11 +1457,9 @@ def test_link_branch_archive_repository_linked_twice(new_lore_repo):
     repo.push()
     repo.branch_switch("main")
 
-    output = repo.branch_archive("feature", include_links=True)
+    output = repo.branch_archive("feature", include_links=True, json=True)
 
-    assert output.count("Archived branch") == 1, (
-        f"Expected one archive line for the outer repository, got: {output}"
-    )
+    assert parse_jsonl(output, "branchArchive") == [{"name": "feature"}], output
     assert remote_branch_names(link_repo) == branches_before, (
         f"Expected link branches {branches_before}, got: {link_repo.branch_list(remote=True)}"
     )

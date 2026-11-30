@@ -32,6 +32,7 @@ from link_helpers import (
     error_line,
     link_entry,
     link_pin,
+    link_pin_at,
     make_parent_with_link,
     make_parent_with_pin_move,
     make_parent_with_remount,
@@ -254,9 +255,7 @@ def test_link(new_lore_repo):
     assert "D " + link_deleted_file in output, "Deleted file not staged"
 
     # Commit staged files in link repository
-    output = clone.commit("Update link files")
-
-    assert "Commit succeeded" in output, "Commit did not succeed"
+    clone.commit("Update link files")
 
     # Check unstaged status
     output = clone.status(unstaged=True)
@@ -305,9 +304,9 @@ def test_link(new_lore_repo):
     assert new_link_hash in matches, "Link revision not pushed"
 
     # List linked repositories
-    output = clone.link_list()
-
-    assert link_repo.get_id() in output, "Link not found in list"
+    assert link_repo.get_id() in registered_links(clone).values(), (
+        "Link not found in list"
+    )
 
     # Check whether changes sync
     sync_repo.sync()
@@ -318,14 +317,11 @@ def test_link(new_lore_repo):
     assert sync_repo.compare_file(clone, some_file)
 
     # Remove link
-    output = clone.link_remove(link_relative_path)
+    clone.link_remove(link_relative_path)
 
-    assert "Removed link" in output, "Link was not removed"
-
-    # List links to verify link that one link was removed
-    output = clone.link_list()
-
-    assert link_repo.get_id() not in output, "Initial subrepository still linked"
+    assert link_relative_path not in registered_links(clone), (
+        "Initial subrepository still linked"
+    )
 
     clone.commit()
     clone.push()
@@ -391,13 +387,9 @@ def test_link_update(new_lore_repo):
     repo.push()
 
     # Update link pin to different branch (feature-branch)
-    output = repo.link_update(
+    repo.link_update(
         link_path,
         pin="feature-branch@LATEST",
-    )
-
-    assert "Link updated" in output or "updated" in output.lower(), (
-        "Link update should succeed"
     )
 
     # Verify that files from feature branch are now present
@@ -411,9 +403,7 @@ def test_link_update(new_lore_repo):
         "Main update file should no longer be present"
     )
 
-    # Verify the link list shows the new pin
-    link_output = repo.link_list()
-    assert feature_latest in link_output, (
+    assert link_pin_at(repo, link_path) == feature_latest, (
         "Link should now point to feature branch latest"
     )
 
@@ -421,13 +411,9 @@ def test_link_update(new_lore_repo):
     repo.push()
 
     # Update link pin to different revision on same branch (earlier commit on main)
-    output = repo.link_update(
+    repo.link_update(
         link_path,
         pin=f"{main_latest}",
-    )
-
-    assert "Link updated" in output or "updated" in output.lower(), (
-        "Link update to specific revision should succeed"
     )
 
     # Verify that we now have the earlier state of main (without the update file)
@@ -441,9 +427,7 @@ def test_link_update(new_lore_repo):
         "Feature file should not be present (back to main)"
     )
 
-    # Verify the link list shows the specific revision
-    link_output = repo.link_list()
-    assert main_latest in link_output, (
+    assert link_pin_at(repo, link_path) == main_latest, (
         "Link should now point to specific main branch revision"
     )
 
@@ -569,23 +553,13 @@ def test_link_with_url(new_lore_repo):
     repo.commit("Added links using URLs")
     repo.push()
 
-    # Verify both links appear in link list
-    link_list_output = repo.link_list()
     mounts = [
         entry["linkPath"]
         for entry in link_entries(repo)
         if entry["link"] == link_repo_id
     ]
-    assert len(mounts) == 2, (
+    assert sorted(mounts) == sorted([full_url_link_path, link_path_repo_url]), (
         "Repository should be mounted twice (once for each URL method)"
-    )
-
-    # Verify both link paths exist
-    assert full_url_link_path in link_list_output, (
-        "Full URL link path should be in link list"
-    )
-    assert link_path_repo_url in link_list_output, (
-        "repo ID URL link path should be in link list"
     )
 
     logger.info("URL-based linking functionality validated successfully")
@@ -619,19 +593,14 @@ def test_link_add_remove(new_lore_repo):
         "Linked file 1 should be accessible after add for unstage test"
     )
 
-    link_list_before_unstage = main_repo.link_list()
-    assert source_repo.get_id() in link_list_before_unstage, (
+    assert registered_links(main_repo) == {link_path: source_repo.get_id()}, (
         "Source repo should appear in link list before unstage"
     )
 
     main_repo.unstage(link_path)
 
-    link_list_after_unstage_add = main_repo.link_list()
-    assert source_repo.get_id() not in link_list_after_unstage_add, (
+    assert registered_links(main_repo) == {}, (
         "Source repo should not appear in link list after unstaging a staged-add link"
-    )
-    assert link_path not in link_list_after_unstage_add, (
-        "Link path should not appear in link list after unstaging a staged-add link"
     )
 
     # Unstaging a staged-add link must remove the cloned files from the
@@ -656,11 +625,9 @@ def test_link_add_remove(new_lore_repo):
     )
 
     # Verify link appears in link list
-    link_list_after_add = main_repo.link_list()
-    assert source_repo.get_id() in link_list_after_add, (
+    assert registered_links(main_repo) == {link_path: source_repo.get_id()}, (
         "Source repo should appear in link list after add"
     )
-    assert link_path in link_list_after_add, "Link path should appear in link list"
 
     # Check status using JSON - should show staged changes for link directory only
     status_output_after_add = main_repo.status(json=True)
@@ -684,8 +651,7 @@ def test_link_add_remove(new_lore_repo):
     )
 
     # Remove the link WITHOUT committing first
-    remove_output = main_repo.link_remove(link_path)
-    assert "Removed link" in remove_output, "Link removal should succeed"
+    main_repo.link_remove(link_path)
 
     # Verify link directory still exists but contents are gone
     assert main_repo.path_exists(link_path), (
@@ -699,12 +665,8 @@ def test_link_add_remove(new_lore_repo):
     )
 
     # Verify link no longer appears in link list
-    link_list_after_remove = main_repo.link_list()
-    assert source_repo.get_id() not in link_list_after_remove, (
+    assert registered_links(main_repo) == {}, (
         "Source repo should not appear in link list after removal"
-    )
-    assert link_path not in link_list_after_remove, (
-        "Link path should not appear in link list after removal"
     )
 
     # Check status using JSON - should be clean after link add/remove cycle
@@ -752,12 +714,8 @@ def test_link_add_remove(new_lore_repo):
     )
 
     # Verify link appears in link list again
-    link_list_after_readd = main_repo.link_list()
-    assert source_repo.get_id() in link_list_after_readd, (
+    assert registered_links(main_repo) == {link_path: source_repo.get_id()}, (
         "Source repo should appear in link list after re-adding"
-    )
-    assert link_path in link_list_after_readd, (
-        "Link path should appear in link list after re-adding"
     )
 
     # Final commit to clean up
@@ -765,17 +723,10 @@ def test_link_add_remove(new_lore_repo):
     main_repo.push()
 
     # Removed committed link without committing again, then re-add
-    remove_output_committed = main_repo.link_remove(link_path)
-    assert "Removed link" in remove_output_committed, (
-        "Committed link removal should succeed"
-    )
+    main_repo.link_remove(link_path)
 
-    link_list_after_committed_remove = main_repo.link_list()
-    assert source_repo.get_id() not in link_list_after_committed_remove, (
+    assert registered_links(main_repo) == {}, (
         "Source repo should not appear in link list after committed link removal"
-    )
-    assert link_path not in link_list_after_committed_remove, (
-        "Link path should not appear in link list after committed link removal"
     )
 
     assert not main_repo.file_exists(expected_file1), (
@@ -801,12 +752,8 @@ def test_link_add_remove(new_lore_repo):
         "Linked file 2 content should match after re-adding committed link"
     )
 
-    link_list_after_committed_readd = main_repo.link_list()
-    assert source_repo.get_id() in link_list_after_committed_readd, (
+    assert registered_links(main_repo) == {link_path: source_repo.get_id()}, (
         "Source repo should appear in link list after re-adding committed link"
-    )
-    assert link_path in link_list_after_committed_readd, (
-        "Link path should appear in link list after re-adding committed link"
     )
 
     main_repo.push()
@@ -884,7 +831,7 @@ def test_link_validation_checks(new_lore_repo):
     with pytest.raises(PathExistChildrenLinkError):
         main_repo.link_add(main_subdir, repo_to_link.get_id(), "/")
 
-    assert "No links found in this repository" in main_repo.link_list(), (
+    assert registered_links(main_repo) == {}, (
         "A refused link add must not register a link"
     )
 
@@ -1109,7 +1056,7 @@ def test_link_add_accepts_a_scoped_bare_name(new_lore_repo, lore_remote_url):
     # The bare, schemeless, slash-carrying identifier is the point of the test.
     repo.link_add("vendor", scoped_name, "/")
 
-    assert link_repo.get_id() in repo.link_list(), (
+    assert registered_links(repo) == {"vendor": link_repo.get_id()}, (
         f"link add should have resolved {scoped_name!r} against this repository's remote"
     )
 

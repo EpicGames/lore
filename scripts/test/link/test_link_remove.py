@@ -5,7 +5,7 @@ import os
 import pytest
 from error_types import LocalModificationsError
 from link_helpers import make_parent_with_link, mount_listing
-from test_utils import read_text
+from test_utils import read_text, registered_links
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -35,7 +35,7 @@ def test_link_remove_keeps_local_edit(new_lore_repo, staged, mount):
         parent_repo.link_remove(mount)
 
     assert read_text(parent_repo, edited_file) == "locally edited\n"
-    assert link_path in parent_repo.link_list(), (
+    assert link_path in registered_links(parent_repo), (
         "A refused remove must leave the link in place"
     )
 
@@ -74,7 +74,7 @@ def test_link_remove_force_discards_local_edit(new_lore_repo):
     assert not parent_repo.file_exists(edited_file), (
         "A forced remove must discard the edited file with the mount"
     )
-    assert "No links found in this repository" in parent_repo.link_list()
+    assert registered_links(parent_repo) == {}
 
 
 @pytest.mark.smoke
@@ -96,7 +96,7 @@ def test_link_remove_of_a_case_variant_of_a_pinned_file(new_lore_repo, edited):
         assert read_text(parent_repo, variant) == "locally edited\n"
     else:
         parent_repo.link_remove(link_path)
-        assert "No links found in this repository" in parent_repo.link_list()
+        assert registered_links(parent_repo) == {}
 
 
 @pytest.mark.smoke
@@ -116,7 +116,7 @@ def test_link_remove_ignores_changes_outside_the_mount(new_lore_repo):
 
     parent_repo.link_remove(link_path)
 
-    assert "No links found in this repository" in parent_repo.link_list()
+    assert registered_links(parent_repo) == {}
     assert parent_repo.file_exists("libs/shared-extra/sibling.txt")
 
 
@@ -210,4 +210,4 @@ def test_link_remove_then_replace_at_the_mount_commits(new_lore_repo):
         assert read_text(clone, path) == content, (
             f"{path} must hold the replacement content"
         )
-    assert "No links found" in clone.link_list()
+    assert registered_links(clone) == {}
