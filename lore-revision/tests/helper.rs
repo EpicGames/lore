@@ -1054,6 +1054,64 @@ pub async fn stage_paths(
     .expect("Stage failed");
 }
 
+/// Gives the file at `path` in `repository`'s staged revision the bits `bits` in place of those of
+/// `mask` in its mode, staged as a modify of the file, as Lore writes the bits of a mode the
+/// working tree doesn't hold. Starts the staged revision from the current one where nothing is
+/// staged.
+#[allow(dead_code)]
+pub async fn stage_mode_bits(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    token: &lore_revision::repository::RepositoryWriteToken,
+    path: &str,
+    mask: u16,
+    bits: u16,
+) {
+    use lore_revision::node::Node;
+    use lore_revision::node::NodeBlock;
+    use lore_revision::node::NodeFlags;
+    use lore_revision::state::Mark;
+    use lore_revision::state::State;
+
+    let (current, staged, _) = State::deserialize_current_and_staged(repository.clone())
+        .await
+        .expect("Failed to read the current and staged revisions");
+    let staged = staged.unwrap_or_else(|| {
+        current.reparent_onto(current.revision());
+        current
+    });
+    let node = staged
+        .find_node_link(repository.clone(), path)
+        .await
+        .expect("Failed to find the file")
+        .node;
+    let block = staged
+        .block(repository.clone(), NodeBlock::index(node))
+        .await
+        .expect("Failed to read the file's block");
+    let held = block.node(Node::index(node));
+    let changed =
+        staged.node_change_in_place(&block, node, (held.parent, held.name_hash), |held| {
+            held.set_mode((held.mode & !mask) | bits);
+            true
+        });
+    assert!(changed, "Failed to give {path} the bits");
+    staged
+        .node_mark(
+            repository,
+            node,
+            Mark::staged(NodeFlags::StagedModify, true),
+        )
+        .await
+        .expect("Failed to stage the bits");
+    let signature = staged
+        .serialize(repository.clone(), token)
+        .await
+        .expect("Failed to store the staged revision");
+    lore_revision::instance::store_staged_anchor(repository, signature)
+        .await
+        .expect("Failed to store the staged anchor");
+}
+
 /// A repository holding `committed` and, committed after them, the rule `ignore` in its
 /// `.loreignore`. Answers a context that reads the rule and one that does not, which stands
 /// for what was done before the rule was added.

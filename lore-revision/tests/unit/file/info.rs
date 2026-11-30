@@ -17,6 +17,7 @@ use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreEvent;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::node::Node;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::relay::EventDispatcher;
@@ -123,6 +124,17 @@ async fn info_sizes_at(
     path: &str,
     revision: Option<String>,
 ) -> (u64, u64) {
+    let (local, filtered, _) = info_reported(repository, path, revision).await;
+    (local, filtered)
+}
+
+/// The local and filtered sizes and the mode `file info` reports of `path` in `repository`, read
+/// from `revision` where given.
+async fn info_reported(
+    repository: &Arc<RepositoryContext>,
+    path: &str,
+    revision: Option<String>,
+) -> (u64, u64, u16) {
     let reported = Arc::new(Mutex::new(None));
     let recorded = reported.clone();
     let execution = Arc::new(ExecutionContext::new_client(
@@ -130,7 +142,7 @@ async fn info_sizes_at(
         EventDispatcher::new(Some(Box::new(move |event: &LoreEvent| {
             if let LoreEvent::FileInfo(data) = event {
                 *recorded.lock().expect("recording the sizes") =
-                    Some((data.local_size, data.filter_size));
+                    Some((data.local_size, data.filter_size, data.mode));
             }
         }))),
     ));
@@ -387,6 +399,31 @@ async fn a_revision_decides_what_file_info_tracks() {
             info_sizes_at(&ruled, "dir", Some(holding)).await.0
         );
         assert_eq!(committed, info_sizes(&ruled, "dir").await.0);
+    })
+    .await;
+}
+
+/// `file info` reports bits 0 to 12 of a file's mode, the caller's, and leaves out bits 13 to 15,
+/// which Lore reserves.
+#[tokio::test]
+async fn file_info_leaves_out_the_mode_bits_lore_reserves() {
+    crate::helper::in_execution(async {
+        let (ruled, _, _tempdir) =
+            crate::helper::ignoring_repository(&["dir/keep.txt"], "*.log\n").await;
+        let token = ruled
+            .try_write_token()
+            .expect("The repository was opened for writing");
+        crate::helper::stage_mode_bits(
+            &ruled,
+            token,
+            "dir/keep.txt",
+            NodeFileMode::RESERVED,
+            NodeFileMode::RESERVED,
+        )
+        .await;
+        commit(&ruled, "Reserved").await;
+        let (_, _, mode) = info_reported(&ruled, "dir/keep.txt", None).await;
+        assert_eq!(mode & NodeFileMode::RESERVED, 0, "mode {mode:#06x}");
     })
     .await;
 }

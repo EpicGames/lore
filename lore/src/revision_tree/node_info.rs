@@ -15,6 +15,7 @@ use lore_revision::interface::LoreNodeStagedAction;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
 use lore_revision::node::INVALID_NODE;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::NodeIDExt;
 use lore_revision::node::ROOT_NODE;
@@ -185,7 +186,7 @@ async fn node_info_impl(
                 parent_id: node.parent,
                 kind,
                 staged_action,
-                mode: node.mode,
+                mode: NodeFileMode::caller_bits(node.mode),
                 size: node.size,
                 address,
                 file_id: address.context,

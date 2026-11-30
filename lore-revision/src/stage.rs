@@ -6694,9 +6694,10 @@ async fn removed_empty_directory(
     Ok(!held)
 }
 
-/// Gives the staged file `node` the executable bit `mode`, which a resolve realized it with:
-/// staging it from the working tree records no bit, and a commit records the staged bit where it
-/// reads none from the working tree. Does nothing for an invalid `node`.
+/// Gives the staged file `node` the mode `mode`, which a resolve realized it with: staging it from
+/// the working tree records no executable bit, and committing records the staged bit where it reads
+/// none from the working tree, and the staged unmergeability decision always. Does nothing for an
+/// invalid `node`.
 async fn stage_resolved_mode(
     repository: &Arc<RepositoryContext>,
     state: &State,
@@ -6711,10 +6712,11 @@ async fn stage_resolved_mode(
         .forward::<StageError>("Failed to stage the resolved file's mode")
 }
 
-/// The file `chosen`, the side a resolve takes, with the executable bit of `merged`, the file the
-/// merge staged at its path, where the two are one file: a resolve chooses the content where the
-/// sides conflict and never undoes a change of the bit, on every file it touches, conflicted or
-/// merged cleanly. A file of another identity, added again on that side, keeps its own bit.
+/// The file `chosen`, the side a resolve takes, with the mode of `merged`, the file the merge
+/// staged at its path, where the two are one file: a resolve chooses the content where the sides
+/// conflict and never undoes the mode the merge gave the file, its executable bit and its
+/// unmergeability decision, on every file it touches, conflicted or merged cleanly. A file of
+/// another identity, added again on that side, keeps its own mode.
 fn with_merged_mode(chosen: Node, merged: &Node) -> Node {
     if merged.is_file() && merged.address.context == chosen.address.context {
         Node {

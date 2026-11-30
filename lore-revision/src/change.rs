@@ -193,8 +193,8 @@ pub struct NodeChangeState {
     /// node, and where the file system holds content that has not been fragmented and so has no
     /// address yet.
     pub address: Address,
-    /// The mode the node holds, which is the executable bit and nothing else. Zero where the side
-    /// holds no node, the file system's own being what `observed` answers.
+    /// The mode the node holds, [`NodeFileMode`]. Zero where the side holds no node, the file
+    /// system's own executable bit being what `observed` answers.
     pub mode: u16,
 }
 
@@ -234,7 +234,7 @@ impl NodeChangeState {
     }
 
     /// Whether the two sides hold the file differently, which is a modification either way: its
-    /// content differs, or its content stands and the executable bit does not.
+    /// content differs, or its content stands and its mode does not.
     pub fn differs_from(&self, other: &Self) -> bool {
         self.address.hash != other.address.hash
             || crate::util::fs::mode_changed(self.mode, other.mode)
@@ -312,12 +312,11 @@ impl NodeChange {
             && self.from.flags.contains(NodeFlags::File)
     }
 
-    /// Whether the change gives a file another executable bit, where the file keeps its identity.
-    /// A file deleted and added again is another file, which takes its own mode: its bit is no
-    /// change of the bit the first one held.
+    /// Whether the change gives a file another mode, its executable bit or its unmergeability
+    /// decision, where the file keeps its identity. A file deleted and added again is another
+    /// file, which takes its own mode: its mode is no change of the mode the first one held.
     pub fn changes_mode(&self) -> bool {
-        is_one_file(&self.from, &self.to)
-            && crate::util::fs::mode_changed(self.from.mode, self.to.mode)
+        changes_mode_flags(self, NodeFileMode::SUPPORTED)
     }
 
     /// The side the change resolves to: `from` for a delete, `to` otherwise.
@@ -477,18 +476,50 @@ fn is_one_file(lhs: &NodeChangeState, rhs: &NodeChangeState) -> bool {
         && lhs.address.context == rhs.address.context
 }
 
-/// The executable bit a merge gives the file the source's change `source` and the target's change
-/// `target` both leave: the bit a side changes it to, and the target's where neither does. One bit
-/// from a common base can't be changed two ways, so the sides never conflict on it. `None` where
-/// the two leave no one file, such as where either deletes it or puts another file in its place.
+/// The mode a merge gives the file the source's change `source` and the target's change `target`
+/// both leave, taken in two parts: the rest of the mode with the executable bit, from the side that
+/// changes the bit, and the unmergeability decision, both its flags together, as
+/// [`decision_side`] picks it. One bit from a common base can't be changed two ways, and two
+/// decisions merge to the stronger, so the sides never conflict on the mode. `None` where the two
+/// leave no one file, such as where either deletes it or puts another file in its place.
 pub fn merged_mode(source: &NodeChange, target: &NodeChange) -> Option<u16> {
-    is_one_file(&source.to, &target.to).then(|| {
-        if source.changes_mode() {
-            source.to.mode
-        } else {
-            target.to.mode
+    if !is_one_file(&source.to, &target.to) {
+        return None;
+    }
+    let executable = if changes_mode_flags(source, NodeFileMode::Executable.bits()) {
+        source
+    } else {
+        target
+    };
+    let decision = NodeFileMode::UNMERGEABLE;
+    Some((executable.to.mode & !decision) | (decision_side(source, target).to.mode & decision))
+}
+
+/// The side whose unmergeability decision a merge takes: the side that changes it, the target
+/// where neither does, and where both change it, the one whose decision resolves stronger, as
+/// [`NodeFileMode::unmergeable`] orders them: unmergeable over mergeable over auto, the target on
+/// a tie.
+fn decision_side<'a>(source: &'a NodeChange, target: &'a NodeChange) -> &'a NodeChange {
+    let decision = NodeFileMode::UNMERGEABLE;
+    match (
+        changes_mode_flags(source, decision),
+        changes_mode_flags(target, decision),
+    ) {
+        (true, false) => source,
+        (true, true)
+            if NodeFileMode::unmergeable(source.to.mode)
+                > NodeFileMode::unmergeable(target.to.mode) =>
+        {
+            source
         }
-    })
+        _ => target,
+    }
+}
+
+/// Whether `change` changes a flag of `mask` in the mode of a file that keeps its identity, as
+/// [`NodeChange::changes_mode`] counts a change.
+fn changes_mode_flags(change: &NodeChange, mask: u16) -> bool {
+    is_one_file(&change.from, &change.to) && (change.from.mode ^ change.to.mode) & mask != 0
 }
 
 /// The subtree moves between repositories along with a mount replaced between a directory and a

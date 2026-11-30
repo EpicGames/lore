@@ -521,6 +521,45 @@ fn only_a_file_carries_a_mode() {
     assert_eq!(0, mode_from_observed(false, None, EXEC));
 }
 
+/// The disk holds no unmergeability decision, so a mode rebuilt from it keeps the stored one beside
+/// the observed bit, and one rebuilt with no bit observed keeps the whole stored mode.
+#[test]
+fn an_observed_bit_keeps_the_stored_decision() {
+    for decision in [
+        NodeFileMode::UnmergeableSet.bits(),
+        NodeFileMode::UNMERGEABLE,
+        NodeFileMode::UnmergeableValue.bits(),
+    ] {
+        assert_eq!(
+            EXEC | decision,
+            mode_from_observed(true, Some(true), decision)
+        );
+        assert_eq!(
+            decision,
+            mode_from_observed(true, Some(false), EXEC | decision)
+        );
+        assert_eq!(
+            EXEC | decision,
+            mode_from_observed(true, None, EXEC | decision)
+        );
+        assert_eq!(0, mode_from_observed(false, Some(true), EXEC | decision));
+    }
+}
+
+/// A change of the decision alone changes a node's mode, as a change of the executable bit does,
+/// while the disk, which holds the executable bit alone, sees only the latter.
+#[test]
+fn a_decision_changes_the_mode_and_not_the_executable_bit() {
+    let decision = NodeFileMode::UNMERGEABLE;
+    assert!(mode_changed(0, decision));
+    assert!(mode_changed(NodeFileMode::UnmergeableSet.bits(), decision));
+    assert!(mode_changed(0, EXEC));
+    assert!(!mode_changed(EXEC | decision, EXEC | decision));
+    assert!(!executable_changed(0, decision));
+    assert!(!executable_changed(EXEC, EXEC | decision));
+    assert!(executable_changed(decision, EXEC | decision));
+}
+
 /// An unlink holds no `Metadata` across the removal it awaits: the stat it decides by is reduced
 /// to the kind, and the permissions a retry needs are read in a boxed future of their own.
 #[cfg(target_os = "linux")]

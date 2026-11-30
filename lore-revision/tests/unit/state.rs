@@ -31,6 +31,7 @@ mod attach;
 mod chain_log;
 mod diff;
 mod discard;
+mod dump;
 mod found;
 mod hierarchy_walk;
 mod link_target;
@@ -348,7 +349,7 @@ async fn record(state: &State, repository: &Arc<RepositoryContext>, node: NodeID
 
 /// `state` saved to the in-memory store and loaded again: no block is in memory but the ones
 /// the load reads, and none is recorded changed.
-async fn reload(state: &Arc<State>, repository: &Arc<RepositoryContext>) -> Arc<State> {
+pub(crate) async fn reload(state: &Arc<State>, repository: &Arc<RepositoryContext>) -> Arc<State> {
     let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
     let signature = state
         .serialize(repository.clone(), &token)

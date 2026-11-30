@@ -18,6 +18,7 @@ use crate::lore::Address;
 use crate::node::Node;
 use crate::node::NodeBlock;
 use crate::node::NodeExtFlags;
+use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
@@ -46,9 +47,11 @@ pub enum Rewrite {
     /// A file's content where the file is not dirty, whose content a local change may have
     /// replaced.
     IfClean,
-    /// A file's content, and its dirty action and extension flags in the same write, so no
-    /// reader sees the one without the other. Its ancestors are not marked: a caller marks them
-    /// after, from the parent up, as the unserved marks climb ([`State::node_mark`]).
+    /// A file's content as the working tree holds it, and its dirty action and extension flags in
+    /// the same write, so no reader sees the one without the other. The node keeps its
+    /// unmergeability decision, which the working tree doesn't hold ([`write_content_keeping`]).
+    /// Its ancestors are not marked: a caller marks them after, from the parent up, as the
+    /// unserved marks climb ([`State::node_mark`]).
     Dirty(NodeFlags, NodeExtFlags),
     /// A node staged for deletion taken back, its staged flags and delete action dropped, with the
     /// content its kind carries: a file all of it, a link its mode and address, a directory its
@@ -67,6 +70,17 @@ fn write_content(node: &mut Node, content: &Content) {
     if node.address.context.is_zero() {
         node.address.context = file_id;
     }
+}
+
+/// Writes `content` into `node` as [`write_content`] does, keeping the bits of `kept` the node's
+/// mode holds in place of those `content` carries: the unmergeability decision for content the
+/// working tree holds, which holds none, and every bit Lore reserves for a caller's edit or
+/// restore, which writes none of them.
+#[inline]
+fn write_content_keeping(node: &mut Node, content: &Content, kept: u16) {
+    let held = node.mode & kept;
+    write_content(node, content);
+    node.mode = (node.mode & !kept) | held;
 }
 
 /// Whether a node holding `flags` is a live file, one neither `Discarded` nor staged for
@@ -96,7 +110,7 @@ fn rewrite_record(node: &mut Node, content: &Content, rewrite: Rewrite) -> Resul
             write_content(node, content);
         }
         Rewrite::Dirty(flags, ext) => {
-            write_content(node, content);
+            write_content_keeping(node, content, NodeFileMode::UNMERGEABLE);
             node.flags &= !NodeFlags::DirtyBits;
             node.flags |= flags & NodeFlags::DirtyBits;
             node.ext_flags = ext.bits();
@@ -116,7 +130,7 @@ fn edit_record(node: &mut Node, content: &Content) -> Result<(), u16> {
     if !live_file(node.flags) {
         return Err(node.flags);
     }
-    write_content(node, content);
+    write_content_keeping(node, content, NodeFileMode::RESERVED);
     let (staged, dirty) = State::staged_edit_flags(node);
     Mark::staged_and_dirty(staged, dirty).apply_to(node);
     Ok(())
@@ -131,12 +145,12 @@ fn restore_refuses(flags: u16) -> bool {
 }
 
 /// [`Rewrite::Restore`] of `node`, which [`restore_refuses`] admits: it takes the content its
-/// kind carries and loses its staged flags with the delete action its two halves share, a dirty
-/// node staying dirty.
+/// kind carries, keeping the bits of its mode Lore reserves, and loses its staged flags with the
+/// delete action its two halves share, a dirty node staying dirty.
 fn restore_record(node: &mut Node, content: &Content) {
     let file_id = node.address.context;
     node.flags &= !NodeFlags::StagedBits.bits();
-    node.mode = content.mode;
+    node.mode = (content.mode & !NodeFileMode::RESERVED) | (node.mode & NodeFileMode::RESERVED);
     if node.is_file() {
         node.size = content.size;
         node.address = content.address;
@@ -300,7 +314,7 @@ impl ServedNodes<'_> {
                         },
                     );
                     let node = locks.child_mut();
-                    write_content(node, content);
+                    write_content_keeping(node, content, NodeFileMode::UNMERGEABLE);
                     node.flags &= !NodeFlags::DirtyBits;
                     node.flags |= flags & NodeFlags::DirtyBits;
                     node.ext_flags = ext.bits();
@@ -471,8 +485,8 @@ impl State {
         }
     }
 
-    /// Takes node `node`, staged for deletion, back into the revision with `content`
-    /// ([`Rewrite::Restore`]), for the C API's add of a deleted name: marked staged and dirty
+    /// Takes node `node`, staged for deletion, back into the revision with `content`, keeping the
+    /// bits of its mode Lore reserves ([`Rewrite::Restore`]), for the C API's add of a deleted name: marked staged and dirty
     /// modified in the same write, then its ancestors staged and dirty: it is in the revision the
     /// State was loaded from, so what is staged is a change to it. Only the node named is
     /// restored; its children stay staged for deletion until each is. Unlike the C API's other
@@ -535,15 +549,16 @@ impl State {
     }
 
     /// Rewrites file `node`'s content as an edit records it, for the C API's modify: the content,
-    /// and the staged and dirty flags of an edit in the same write, staged and dirty modified, or
-    /// added or moved still where the file is staged so ([`State::staged_edit_flags`]). Before
-    /// the rewrite, its parent and their ancestors are marked staged and dirty with the base bits,
-    /// each up to the first holding them (H8), and a modify that fails or is dropped after the
-    /// climb began and before the rewrite notes an unfinished change
-    /// ([`Self::note_unfinished_change`]), but under the root, whose climb only dirties block 0;
-    /// a file another task moved meanwhile climbs from its new parent after. Refused as
-    /// [`State::node_rewrite`] refuses a [`Rewrite::Plain`], a node read as no live file before
-    /// any mark. A detached directory ends a climb, and the rewrite decides.
+    /// keeping the bits of its mode Lore reserves ([`NodeFileMode::RESERVED`]), and the staged and
+    /// dirty flags of an edit in the same write, staged and dirty modified, or added or moved still
+    /// where the file is staged so ([`State::staged_edit_flags`]). Before the rewrite, its parent
+    /// and their ancestors are marked staged and dirty with the base bits, each up to the first
+    /// holding them (H8), and a modify that fails or is dropped after the climb began and before
+    /// the rewrite notes an unfinished change ([`Self::note_unfinished_change`]), but under the
+    /// root, whose climb only dirties block 0; a file another task moved meanwhile climbs from its
+    /// new parent after. Refused as [`State::node_rewrite`] refuses a [`Rewrite::Plain`], a node
+    /// read as no live file before any mark. A detached directory ends a climb, and the rewrite
+    /// decides.
     pub async fn node_modify_staged(
         &self,
         repository: &Arc<RepositoryContext>,

@@ -20,6 +20,7 @@ use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::Node;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
@@ -32,6 +33,7 @@ use crate::call::test_support::take_recorded;
 use crate::revision_tree::support::handle_state;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::release;
+use crate::revision_tree::support::set_mode_bits;
 
 fn children(events: &[LoreEvent]) -> Vec<(u64, String, u32, LoreErrorCode)> {
     events
@@ -661,6 +663,40 @@ async fn list_children_through_a_dangling_link_returns_invalid_arguments() {
         "a link to a missing node must report InvalidArguments, got {events:?}"
     );
     assert!(children(&events).is_empty());
+
+    release(handle, store_handle_id);
+}
+
+/// A child's mode reports bits 0 to 12, the caller's, and leaves out bits 13 to 15, which Lore
+/// reserves, so a caller writing back the mode it read is not refused.
+#[tokio::test]
+async fn list_children_leaves_out_the_mode_bits_lore_reserves() {
+    let (handle, store_handle_id) =
+        load_handle("lc-reserved-mode", Partition::from([0x8cu8; 16])).await;
+    let node_id = add_file_with_metadata(handle, "art.psd", 0o644, 10, Address::default()).await;
+    set_mode_bits(handle, node_id, NodeFileMode::RESERVED).await;
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 7,
+            handle,
+            parent_node_id: ROOT_NODE,
+        },
+        callback,
+    )
+    .await;
+    assert_eq!(status, 0);
+    let events = take_recorded(&sink);
+    let mode = events
+        .iter()
+        .find_map(|event| match event {
+            LoreEvent::RevisionTreeChild(data) if data.node_id == node_id => Some(data.mode),
+            _ => None,
+        })
+        .expect("child event for art.psd");
+    assert_eq!(mode, 0o644, "got {events:?}");
 
     release(handle, store_handle_id);
 }

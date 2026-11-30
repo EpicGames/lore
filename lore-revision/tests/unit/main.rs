@@ -55,6 +55,7 @@ mod service_state;
 mod stage;
 mod state;
 mod store;
+mod unmergeable;
 mod util;
 /// The seeded xorshift these tests share with the FUSE tests' own binaries.
 #[path = "../support/xorshift.rs"]

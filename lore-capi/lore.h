@@ -1485,7 +1485,8 @@ typedef struct lore_file_info_event_data_t {
   uint8_t flag_added;
   // Set when the entry is in conflict.
   uint8_t flag_conflict;
-  // File mode bits.
+  // File mode bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable bit.
+  // Bits 13 to 15, which Lore reserves, read as zero.
   uint16_t mode;
   // Size of the entry in the repository, in bytes.
   uint64_t size;
@@ -2302,7 +2303,8 @@ typedef struct lore_repository_state_dump_node_event_data_t {
   uint32_t parent;
   // Identifier of the next sibling node.
   uint32_t sibling;
-  // File mode of the node.
+  // File mode of the node, bits 0 to 12, the caller's. Bits 13 to 15, which Lore reserves,
+  // read as zero.
   uint16_t mode;
   // Size of the node's content in bytes.
   uint64_t size;
@@ -3044,7 +3046,8 @@ typedef struct lore_revision_tree_child_event_data_t {
   // The change staged on the node, as a `LoreNodeStagedAction`. A child
   // staged for deletion is still listed, carrying the deletion here.
   uint32_t staged_action;
-  // The file mode bits.
+  // The node's mode, bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable
+  // bit. Bits 13 to 15, which Lore reserves, read as zero.
   uint16_t mode;
   // The size of the node's content in bytes.
   uint64_t size;
@@ -3080,7 +3083,8 @@ typedef struct lore_revision_tree_node_info_event_data_t {
   // The change staged on the node, as a `LoreNodeStagedAction`. A node
   // staged for deletion still reports, carrying the deletion here.
   uint32_t staged_action;
-  // The file mode bits.
+  // The node's mode, bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable
+  // bit. Bits 13 to 15, which Lore reserves, read as zero.
   uint16_t mode;
   // The size of the node's content in bytes.
   uint64_t size;
@@ -6982,7 +6986,10 @@ typedef struct lore_revision_tree_add_entry_t {
   struct lore_string_t name;
   // `LoreNodeType` encoding: `DIRECTORY = 0`, `FILE = 1`, `LINK = 2`
   uint32_t kind;
-  // POSIX permission bits for the new node
+  // Mode of the new node. Bits 0 to 12 hold the caller's mode, such as POSIX permission bits,
+  // of which Lore reads bit 0 as the executable bit. Bits 13 to 15 are reserved for Lore: an
+  // entry setting any of them is rejected with `LORE_ERROR_CODE_INVALID_ARGUMENTS`, and a node
+  // the entry restores keeps its own.
   uint16_t mode;
   // Content size in bytes (leaf nodes); `0` for a directory
   uint64_t size;
@@ -7042,7 +7049,9 @@ typedef struct lore_revision_tree_modify_entry_t {
   uint64_t entry_id;
   // Leaf node to rewrite; non-leaf targets are rejected
   lore_node_id_t node_id;
-  // New POSIX permission bits
+  // New mode. Bits 0 to 12 hold the caller's mode, such as POSIX permission bits, of which Lore
+  // reads bit 0 as the executable bit. Bits 13 to 15 are reserved for Lore, and the node keeps
+  // its own: an entry setting any of them is rejected with `LORE_ERROR_CODE_INVALID_ARGUMENTS`.
   uint16_t mode;
   // New content size in bytes
   uint64_t size;
@@ -14470,8 +14479,10 @@ void lore_revision_tree_delete_async(const struct lore_global_args_t *globals,
 // commit and a link's address is its target. A zero `address.context` preserves
 // the node's existing file id rather than generating one, which is the opposite
 // of `lore_revision_tree_add` — the node already has an identity, and replacing
-// it would record the edit as a move. A file added or moved through this handle
-// stays an addition or a move, which the commit records with the new content.
+// it would record the edit as a move. An entry's `mode` replaces bits 0 to 12 of
+// the node's, and the node keeps bits 13 to 15, which Lore reserves. A file added
+// or moved through this handle stays an addition or a move, which the commit
+// records with the new content.
 // Entries touch no parent or sibling chain, so the whole batch applies
 // concurrently.
 //

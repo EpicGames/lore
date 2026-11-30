@@ -802,3 +802,76 @@ async fn a_write_symlink_over_a_tracked_file_modifies_it() {
         "f keeps its file id"
     );
 }
+
+/// `fixture`'s revision with the file at `path` given the unmergeability decision `decision`,
+/// stored and read back.
+async fn with_decision(
+    fixture: &fuse_fixture::FuseFixture,
+    path: &str,
+    decision: u16,
+) -> Arc<State> {
+    let repository = &fixture.repository;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let state = &fixture.state;
+            let (node_id, node) = node_at(state, repository, path)
+                .await
+                .expect("the revision holds the file");
+            let block = state
+                .block(
+                    repository.clone(),
+                    lore_revision::node::NodeBlock::index(node_id),
+                )
+                .await
+                .expect("the file's block");
+            assert!(
+                state.node_change_in_place(
+                    &block,
+                    node_id,
+                    (node.parent, node.name_hash),
+                    |held| {
+                        held.set_mode(held.mode | decision);
+                        true
+                    }
+                ),
+                "the file takes the decision"
+            );
+            let revision = state
+                .serialize(repository.clone(), &fixture.write_token)
+                .await
+                .expect("the revision stores");
+            State::deserialize(repository.clone(), revision)
+                .await
+                .expect("the revision reads back")
+        })
+        .await
+}
+
+/// A tracked file under `write/` takes the host file's executable bit and keeps the decision its
+/// node holds, which the host file can't hold.
+#[tokio::test]
+async fn a_tracked_file_under_write_keeps_its_unmergeability_decision() {
+    let fixture = fuse_fixture::committed(&[("dir/tracked.txt", b"old")]).await;
+    let decided = with_decision(&fixture, "dir/tracked.txt", NodeFileMode::UNMERGEABLE).await;
+    let external = External::new();
+    external.executable("dir/tracked.txt", b"changed");
+
+    let fs = LORE_CONTEXT
+        .scope(
+            fuse_fixture::setup_test_execution(),
+            FuseFilesystem::new_writable(
+                fixture.repository.clone(),
+                decided,
+                attr_context(),
+                external.path(),
+            ),
+        )
+        .await
+        .expect("writable provider construction");
+    let modified = node(&fs.state(), &fixture.repository, "dir/tracked.txt").await;
+    assert!(modified.is_dirty_modify(), "flags {:#x}", modified.flags);
+    assert_eq!(
+        modified.mode,
+        NodeFileMode::UNMERGEABLE | NodeFileMode::Executable.bits()
+    );
+}

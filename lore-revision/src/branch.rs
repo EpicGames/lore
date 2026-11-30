@@ -5389,8 +5389,8 @@ fn emit_diff_item_with_auto_resolve(
 }
 
 /// The change the conflict between `change_from` and `change_to` resolves to where its text merges
-/// cleanly by [`crate::merge::TextRules::Lossy`]. It carries the executable bit
-/// [`change::merged_mode`] gives the file.
+/// cleanly by [`crate::merge::TextRules::Lossy`]. It carries the mode [`change::merged_mode`] gives
+/// the file.
 ///
 /// A side whose content can't be read leaves the conflict, so that a diff still reports it.
 #[lore_macro::test_pub]

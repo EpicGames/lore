@@ -33,6 +33,7 @@ use crate::node;
 use crate::node::Node;
 use crate::node::NodeFileMetadata;
 use crate::node::NodeFileMetadataBlock;
+use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::ROOT_NODE;
@@ -127,7 +128,8 @@ pub struct LoreFileInfoEventData {
     /// Set when the entry is in conflict.
     #[serde(with = "u8_as_bool")]
     pub flag_conflict: u8,
-    /// File mode bits.
+    /// File mode bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable bit.
+    /// Bits 13 to 15, which Lore reserves, read as zero.
     pub mode: u16,
     /// Size of the entry in the repository, in bytes.
     pub size: u64,
@@ -398,7 +400,7 @@ async fn info_path(
             flag_added: 0,
             flag_conflict: 0,
             size: node_size,
-            mode: node.mode,
+            mode: NodeFileMode::caller_bits(node.mode),
             local_size: local_filtered.local_size,
             local_hash: local_filtered.local_hash,
             filter_size: local_filtered.filtered_size,

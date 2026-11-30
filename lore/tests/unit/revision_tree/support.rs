@@ -155,6 +155,27 @@ pub(crate) async fn settle(handle: LoreRevisionTree, node_ids: &[NodeID]) {
     }
 }
 
+/// Sets `bits` in the mode of `node_id`, as Lore sets the bits it reserves, which no verb of the
+/// revision tree API takes.
+pub(crate) async fn set_mode_bits(handle: LoreRevisionTree, node_id: NodeID, bits: u16) {
+    let (state, repository) = handle_state(handle);
+    let block = state
+        .block(repository, NodeBlock::index(node_id))
+        .await
+        .expect("the block must be readable");
+    block.write_for_tests().node(Node::index(node_id)).mode |= bits;
+}
+
+/// The mode the tree holds for `node_id`, every bit of it.
+pub(crate) async fn stored_mode(handle: LoreRevisionTree, node_id: NodeID) -> u16 {
+    let (state, repository) = handle_state(handle);
+    state
+        .node(repository, node_id)
+        .await
+        .expect("the node must be readable")
+        .mode
+}
+
 /// Every child the listing reports for `parent`, as `(node_id, staged_action)`.
 pub(crate) async fn children_of(handle: LoreRevisionTree, parent: NodeID) -> Vec<(NodeID, u32)> {
     let (events, callback) = recording_callback();

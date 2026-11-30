@@ -18,6 +18,7 @@ use lore_revision::event::revision_tree::LoreRevisionTreeListChildrenBeginEventD
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
 use lore_revision::node::Node;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::NodeIDExt;
 use lore_revision::repository::RepositoryContext;
@@ -77,7 +78,7 @@ fn emit_child(id: u64, node_id: NodeID, name: &str, parent_id: NodeID, node: &No
         parent_id,
         kind,
         staged_action: node.staged_action() as u32,
-        mode: node.mode,
+        mode: NodeFileMode::caller_bits(node.mode),
         size: node.size,
         address: node.address,
         error_code: LoreErrorCode::None,

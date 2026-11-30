@@ -821,3 +821,63 @@ fn an_entry_below_a_failed_entry_fails_as_its_parent_did() {
     lost.lost();
     assert_eq!(lost.strongest, EntryFailure::INTERNAL, "a task that died");
 }
+
+/// An entry's mode is stored and reported as given in bits 0 to 12, the caller's, and an entry
+/// setting any of bits 13 to 15, which Lore reserves, rejects the batch as an invalid argument,
+/// naming the entry and adding nothing.
+#[tokio::test]
+async fn add_stores_the_callers_mode_and_refuses_the_bits_lore_reserves() {
+    let partition = Partition::from([0x89u8; 16]);
+    let (handle, store_handle_id) = load_handle("add-mode-bits", partition).await;
+
+    for (index, mode) in [0o644u16, 0o755, 0x1FFF].into_iter().enumerate() {
+        let id = 10 + index as u64;
+        let name = format!("kept{index}.bin");
+        let (status, events) = run_add(
+            handle,
+            vec![LoreRevisionTreeAddEntry {
+                mode,
+                ..entry(id, ROOT_NODE, &name, LoreNodeType::File)
+            }],
+        )
+        .await;
+        assert_eq!(
+            status, 0,
+            "mode {mode:#06x} must be accepted, got {events:?}"
+        );
+        let (node_id, _) = add_outcome(&events, id).expect("AddComplete must fire");
+        let info = node_info_events(handle, 100 + id, node_id).await;
+        assert_eq!(node_info_event(&info).expect("node info").mode, mode);
+    }
+
+    for (index, bit) in [0x2000u16, 0x4000, 0x8000].into_iter().enumerate() {
+        let id = 50 + index as u64;
+        let name = format!("refused{index}.bin");
+        let (status, events) = run_add(
+            handle,
+            vec![LoreRevisionTreeAddEntry {
+                mode: 0o644 | bit,
+                ..entry(id, ROOT_NODE, &name, LoreNodeType::File)
+            }],
+        )
+        .await;
+        assert_eq!(
+            status,
+            InvalidArguments::FFI_CODE,
+            "bit {bit:#06x} must be refused, got {events:?}"
+        );
+        assert_eq!(
+            add_outcome(&events, id),
+            Some((INVALID_NODE, LoreErrorCode::InvalidArguments)),
+            "the refusal must name the entry, got {events:?}"
+        );
+    }
+    let listed = list(handle, 200, ROOT_NODE).await;
+    assert_eq!(
+        child_names(&listed).len(),
+        3,
+        "a refused entry must add nothing, got {listed:?}"
+    );
+
+    release(handle, store_handle_id);
+}

@@ -1720,7 +1720,7 @@ async fn carry_file_mode(
     carried: u16,
     wanted: u16,
 ) -> Result<(), SyncError> {
-    if !util::fs::mode_changed(carried, wanted) || execution_context().globals().dry_run() {
+    if !util::fs::executable_changed(carried, wanted) || execution_context().globals().dry_run() {
         return Ok(());
     }
     operation
@@ -1736,7 +1736,7 @@ async fn carry_file_mode(
 /// brings in with the executable bit `held`: the bit to carry where it differs from the change's
 /// own and is no local one, and nothing to do otherwise.
 fn held_content_verdict(change: &NodeChange, held: u16) -> Verdict {
-    if !change.flags.is_local_mode() && util::fs::mode_changed(held, change.to.mode) {
+    if !change.flags.is_local_mode() && util::fs::executable_changed(held, change.to.mode) {
         Verdict::CarryMode
     } else {
         Verdict::Drop
@@ -5305,9 +5305,9 @@ pub(crate) async fn stage_realized_delete(
 ///
 /// A move relinks the staged node ([`relink_moved_node`]), which keeps its identity and the nodes
 /// below it. A moved file or link the move modifies then takes `node`'s content, and one it does
-/// not keeps the staged node's, a file taking the change's executable bit
-/// ([`carry_staged_mode`]). Any other change stages `node` at the change's path, a merge's with
-/// `StagedMerge` and a directory a merge adds with `StagedAdd`.
+/// not keeps the staged node's, a file taking the change's mode ([`carry_staged_mode`]). Any other
+/// change stages `node` at the change's path, a merge's with `StagedMerge` and a directory a merge
+/// adds with `StagedAdd`.
 ///
 /// Recording a staged link in the registry is boxed: only a link reaches it, and inline it would
 /// make the future of every change staged as large as its own.
@@ -5391,7 +5391,7 @@ pub(crate) fn stage_realized_change<'a>(
     }
 }
 
-/// Gives the staged file `node_id` the executable bit `mode`, where it holds another.
+/// Gives the staged file `node_id` the mode `mode`, where it holds another.
 pub(crate) async fn carry_staged_mode(
     state_stage: &State,
     repository: &Arc<RepositoryContext>,
@@ -5483,8 +5483,7 @@ async fn realize_changes_merge(
 }
 
 /// Merges the file of the pair of changes at `index` in `merges`, which both sides changed, giving a
-/// file both leave the executable bit [`change::merged_mode`] gives it, whatever the content's
-/// merge leaves.
+/// file both leave the mode [`change::merged_mode`] gives it, whatever the content's merge leaves.
 ///
 /// Takes the shared list and an index rather than the pair, so that the task holds an `Arc` in place
 /// of two changes. Not an `async fn`, which would hold a second copy of its arguments.
@@ -5935,8 +5934,8 @@ async fn stage_merged_file(
     Ok(size)
 }
 
-/// `node`, the side a merge stages of a file both sides changed at the same path, with the
-/// executable bit [`change::merged_mode`] gives it and flagged with how the merge left it.
+/// `node`, the side a merge stages of a file both sides changed at the same path, with the mode
+/// [`change::merged_mode`] gives it and flagged with how the merge left it.
 pub(crate) fn merged_file_node(
     mut node: Node,
     change_from: &NodeChange,

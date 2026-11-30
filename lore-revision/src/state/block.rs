@@ -312,9 +312,52 @@ bitflags! {
         const None = 0;
         /// Node file is executable
         const Executable = 0b1;
+        /// The file carries an explicit unmergeability decision, which `UnmergeableValue`
+        /// holds. Without it the repository's extension list decides, and `UnmergeableValue`
+        /// has no meaning.
+        const UnmergeableSet = 0x4000;
+        /// With `UnmergeableSet`, the file's decision: unmergeable where set, mergeable where
+        /// clear.
+        const UnmergeableValue = 0x8000;
     }
 }
 bitflagsops!(NodeFileMode, u16);
+
+impl NodeFileMode {
+    /// The flags of a file's unmergeability decision, which a merge takes together from one
+    /// side.
+    pub const UNMERGEABLE: u16 = Self::UnmergeableSet.bits() | Self::UnmergeableValue.bits();
+
+    /// The flags of a node's mode that Lore reads, each a property of the file in a revision. The
+    /// disk holds only `Executable`; rebuilding a mode from the disk keeps the others.
+    pub const SUPPORTED: u16 = Self::Executable.bits() | Self::UNMERGEABLE;
+
+    /// The bit of a node's mode reserved for a symbolic link flag.
+    const SYMBOLIC_LINK_RESERVED: u16 = 0x2000;
+
+    /// The bits of a node's mode that Lore holds for itself, the unmergeability decision and the
+    /// bit reserved for a symbolic link flag. The other bits are a caller's, and Lore reads only
+    /// `Executable` of them. No caller of the revision tree API writes these bits or reads them
+    /// back ([`Self::caller_bits`]), and an edit or a restore of a node through it keeps them.
+    pub const RESERVED: u16 = Self::UNMERGEABLE | Self::SYMBOLIC_LINK_RESERVED;
+
+    /// The bits of `mode` that belong to a caller, as Lore reports a node's mode: all but
+    /// [`Self::RESERVED`].
+    #[inline]
+    pub const fn caller_bits(mode: u16) -> u16 {
+        mode & !Self::RESERVED
+    }
+
+    /// The file's explicit unmergeability decision in `mode`: `Some(true)` for unmergeable,
+    /// `Some(false)` for mergeable, and `None` where the file carries none and the extension
+    /// list decides.
+    #[inline]
+    pub fn unmergeable(mode: u16) -> Option<bool> {
+        let mode = Self::from_bits_retain(mode);
+        mode.contains(Self::UnmergeableSet)
+            .then(|| mode.contains(Self::UnmergeableValue))
+    }
+}
 
 bitflags! {
     /// Flags held in [`Node::ext_flags`]. Every bit of [`NodeFlags`] is taken, while this word
@@ -372,7 +415,8 @@ pub struct NodeV2 {
 pub struct Node {
     /// Flags
     pub flags: u16,
-    /// File - Executable flag in first bit
+    /// File - mode, [`NodeFileMode`]: a caller's bits, of which Lore reads the executable bit, and
+    /// Lore's own flags, the unmergeability decision among them
     pub mode: u16,
     /// Unused
     pub _unused: u32,

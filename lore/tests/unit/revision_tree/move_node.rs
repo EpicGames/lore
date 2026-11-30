@@ -39,6 +39,7 @@ use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::MAX_NODE_NAME_LEN;
 use lore_revision::node::NodeBlock;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 
@@ -54,7 +55,9 @@ use crate::revision_tree::support::children_of;
 use crate::revision_tree::support::fetch_node_info;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::release;
+use crate::revision_tree::support::set_mode_bits;
 use crate::revision_tree::support::settle;
+use crate::revision_tree::support::stored_mode;
 
 /// Call-level id every test batch is submitted under, distinct from the
 /// per-entry ids so the two cannot be confused in an assertion.
@@ -2122,5 +2125,29 @@ async fn a_batch_checks_its_entries_after_it_takes_the_moves_permit() {
         "the entry must be refused as checked, not fail as applied"
     );
     assert_eq!(fetch_node_info(handle, node_id).await.parent_id, ROOT_NODE);
+    release(handle, store_handle_id);
+}
+
+/// A moved and renamed file keeps its whole mode, the bits Lore reserves beside the caller's, as
+/// it keeps its file id.
+#[tokio::test]
+async fn move_keeps_the_whole_mode_of_the_file() {
+    let partition = Partition::from([0x8bu8; 16]);
+    let (handle, store_handle_id) = load_handle("move-mode-bits", partition).await;
+
+    let destination = seed(handle, ROOT_NODE, "dst", LoreNodeType::Directory).await;
+    let node_id = seed(handle, ROOT_NODE, "art.psd", LoreNodeType::File).await;
+    settle(handle, &[destination, node_id]).await;
+    set_mode_bits(handle, node_id, NodeFileMode::UNMERGEABLE).await;
+    let before = stored_mode(handle, node_id).await;
+
+    let (status, events) =
+        run_move(handle, vec![entry(10, node_id, destination, "renamed.psd")]).await;
+    assert_eq!(status, 0, "moving the file must succeed, got {events:?}");
+    assert_eq!(stored_mode(handle, node_id).await, before);
+    assert_eq!(
+        before & NodeFileMode::UNMERGEABLE,
+        NodeFileMode::UNMERGEABLE
+    );
     release(handle, store_handle_id);
 }

@@ -92,7 +92,8 @@ pub struct LoreRevisionTreeChildEventData {
     /// The change staged on the node, as a `LoreNodeStagedAction`. A child
     /// staged for deletion is still listed, carrying the deletion here.
     pub staged_action: u32,
-    /// The file mode bits.
+    /// The node's mode, bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable
+    /// bit. Bits 13 to 15, which Lore reserves, read as zero.
     pub mode: u16,
     /// The size of the node's content in bytes.
     pub size: u64,
@@ -179,7 +180,8 @@ pub struct LoreRevisionTreeNodeInfoEventData {
     /// The change staged on the node, as a `LoreNodeStagedAction`. A node
     /// staged for deletion still reports, carrying the deletion here.
     pub staged_action: u32,
-    /// The file mode bits.
+    /// The node's mode, bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable
+    /// bit. Bits 13 to 15, which Lore reserves, read as zero.
     pub mode: u16,
     /// The size of the node's content in bytes.
     pub size: u64,

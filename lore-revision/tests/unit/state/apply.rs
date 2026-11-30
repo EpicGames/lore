@@ -263,8 +263,31 @@ async fn edited(repository: &Arc<RepositoryContext>, base: Hash, edits: &[Edit])
             )
             .await
             .expect("modifying and staging the file");
+        set_whole_mode(repository, &state, node, mode).await;
     }
     commit(repository, &state, base, branch_id()).await
+}
+
+/// Gives file `node` of `state` the whole mode `mode`, the bits Lore reserves among them, which a
+/// staged edit keeps as the node holds them.
+async fn set_whole_mode(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    node: NodeID,
+    mode: u16,
+) {
+    let block = state
+        .block(repository.clone(), NodeBlock::index(node))
+        .await
+        .expect("reading the file's block");
+    let held = block.node(Node::index(node));
+    assert!(
+        state.node_change_in_place(&block, node, (held.parent, held.name_hash), |held| {
+            held.set_mode(mode);
+            true
+        }),
+        "the file takes the mode"
+    );
 }
 
 /// The content of every node in `state`, by path. A node carrying a staged or a dirty flag fails
@@ -321,7 +344,23 @@ async fn diff_with(
     target: &[Edit],
     include_same: bool,
 ) -> DiffResult {
+    diff_on(repository, &[], source, target, include_same).await
+}
+
+/// [`diff_with`] of the two sides' edits on the base with `on_base` made on it.
+async fn diff_on(
+    repository: &Arc<RepositoryContext>,
+    on_base: &[Edit],
+    source: &[Edit],
+    target: &[Edit],
+    include_same: bool,
+) -> DiffResult {
     let base = base(repository).await;
+    let base = if on_base.is_empty() {
+        base
+    } else {
+        edited(repository, base, on_base).await
+    };
     let source = edited(repository, base, source).await;
     let target = edited(repository, base, target).await;
     diff3_collect(repository.clone(), base, source, target, None, include_same)
@@ -4027,4 +4066,146 @@ async fn check_merge_invariants(
         }
     }
     Ok(())
+}
+
+/// The mode of a file at version 1 with the unmergeability decision `decision`.
+const fn decided(decision: u16) -> u16 {
+    0o644 | decision
+}
+
+/// The decision that makes a file unmergeable.
+const UNMERGEABLE: u16 = NodeFileMode::UNMERGEABLE;
+
+/// The decision that makes a file mergeable.
+const MERGEABLE: u16 = NodeFileMode::UnmergeableSet.bits();
+
+/// A change of a file's unmergeability decision alone merges with the other side's change of the
+/// executable bit, edit of the file or move of it, whichever side makes which: the merged file
+/// holds the decision, the other side's bit and content, where the move put it.
+#[tokio::test]
+async fn a_decision_merges_with_a_mode_change_an_edit_or_a_move() {
+    run(|repository| async move {
+        let decide = |path| Edit::Chmod(path, decided(UNMERGEABLE));
+        for (other, at, expected) in [
+            (
+                vec![Edit::Chmod("File.txt", 0o755)],
+                "File.txt",
+                content(1, 0o755 | UNMERGEABLE),
+            ),
+            (
+                vec![Edit::Write("File.txt", 3)],
+                "File.txt",
+                content(3, decided(UNMERGEABLE)),
+            ),
+            (
+                vec![Edit::Move("File.txt", "Moved.txt")],
+                "Moved.txt",
+                content(1, decided(UNMERGEABLE)),
+            ),
+        ] {
+            let path = if at == "Moved.txt" { "File.txt" } else { at };
+            for (source, target) in [
+                (vec![decide(path)], other.clone()),
+                (other.clone(), vec![decide(path)]),
+            ] {
+                let merged = merge(&repository, &source, &target).await;
+                assert_eq!(
+                    merged.get(at),
+                    Some(&expected),
+                    "{source:?} against {target:?}: {merged:?}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+/// Two sides changing one file's decision to different ones merge with no conflict, to the
+/// stronger decision: unmergeable over mergeable over auto, ranked by the decision each resolves
+/// to, so a value without its set flag ranks as auto, and the target's where the two rank alike.
+/// So they do where the file stands, alongside an edit of the content alike, and where the source
+/// moved it.
+#[tokio::test]
+async fn different_decisions_on_both_sides_merge_to_the_stronger() {
+    const AUTO: u16 = 0;
+    const VALUE_ALONE: u16 = NodeFileMode::UnmergeableValue.bits();
+    run(|repository| async move {
+        for (base, source, target, expected) in [
+            (AUTO, MERGEABLE, UNMERGEABLE, UNMERGEABLE),
+            (AUTO, UNMERGEABLE, MERGEABLE, UNMERGEABLE),
+            (AUTO, VALUE_ALONE, MERGEABLE, MERGEABLE),
+            (AUTO, MERGEABLE, VALUE_ALONE, MERGEABLE),
+            (AUTO, VALUE_ALONE, UNMERGEABLE, UNMERGEABLE),
+            (MERGEABLE, AUTO, UNMERGEABLE, UNMERGEABLE),
+            (MERGEABLE, UNMERGEABLE, AUTO, UNMERGEABLE),
+            (UNMERGEABLE, AUTO, MERGEABLE, MERGEABLE),
+            (UNMERGEABLE, MERGEABLE, AUTO, MERGEABLE),
+            (UNMERGEABLE, AUTO, VALUE_ALONE, VALUE_ALONE),
+            (UNMERGEABLE, VALUE_ALONE, AUTO, AUTO),
+        ] {
+            let on_base = [Edit::Chmod("File.txt", decided(base))];
+            for (sources, target, at, version) in [
+                (
+                    vec![Edit::Chmod("File.txt", decided(source))],
+                    Edit::Chmod("File.txt", decided(target)),
+                    "File.txt",
+                    1,
+                ),
+                (
+                    vec![Edit::WriteMode("File.txt", 3, decided(source))],
+                    Edit::WriteMode("File.txt", 3, decided(target)),
+                    "File.txt",
+                    3,
+                ),
+                (
+                    vec![
+                        Edit::Move("File.txt", "Moved.txt"),
+                        Edit::Chmod("Moved.txt", decided(source)),
+                    ],
+                    Edit::Chmod("File.txt", decided(target)),
+                    "Moved.txt",
+                    1,
+                ),
+            ] {
+                let diff = diff_on(&repository, &on_base, &sources, &[target], false).await;
+                let context = format!("{sources:?} against {target:?} on {base:#06x}");
+                assert!(diff.conflicts.is_empty(), "{context}: {:?}", outcome(&diff));
+                let stored = apply(&repository, &diff).await;
+                let merged =
+                    contents(&repository, &*revision_state(&repository, stored).await).await;
+                assert_eq!(
+                    merged.get(at),
+                    Some(&content(version, decided(expected))),
+                    "{context}: {merged:?}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+/// A change of a file's decision alone merges with the other side's change of another file, and
+/// gives way to the other side's delete of the file, whichever side makes which.
+#[tokio::test]
+async fn a_decision_merges_with_another_change_and_gives_way_to_a_delete() {
+    run(|repository| async move {
+        let decide = vec![Edit::Chmod("File.txt", decided(UNMERGEABLE))];
+        for (other, expected) in [
+            (
+                vec![Edit::Write("Other.txt", 3)],
+                Some(content(1, decided(UNMERGEABLE))),
+            ),
+            (vec![Edit::Delete("File.txt")], None),
+        ] {
+            for (source, target) in [(&decide, &other), (&other, &decide)] {
+                let merged = merge(&repository, source, target).await;
+                assert_eq!(
+                    merged.get("File.txt"),
+                    expected.as_ref(),
+                    "{source:?} against {target:?}: {merged:?}"
+                );
+            }
+        }
+    })
+    .await;
 }

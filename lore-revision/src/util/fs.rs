@@ -105,21 +105,28 @@ fn executable_permissions(metadata: &Metadata, executable: bool) -> Option<std::
 
 /// The mode to store on a node whose mode is `previous`: the observed executable bit
 /// where the platform gave one, `previous`'s where it did not, and none for a path that
-/// is not a file.
+/// is not a file. The disk holds no unmergeability decision, so the file keeps `previous`'s.
 pub fn mode_from_observed(is_file: bool, executable: Option<bool>, previous: u16) -> u16 {
     if !is_file {
         return 0;
     }
+    let kept = previous & NodeFileMode::UNMERGEABLE;
     match executable {
-        Some(true) => NodeFileMode::Executable.bits(),
-        Some(false) => 0,
-        None => previous & NodeFileMode::Executable.bits(),
+        Some(true) => kept | NodeFileMode::Executable.bits(),
+        Some(false) => kept,
+        None => previous & NodeFileMode::SUPPORTED,
     }
 }
 
+/// Whether a node's mode `to` differs from `from` in a flag of [`NodeFileMode::SUPPORTED`],
+/// which is a change of the file in a revision.
 pub fn mode_changed(from: u16, to: u16) -> bool {
-    // Only care about the executable bit
-    (from & NodeFileMode::Executable.bits()) != (to & NodeFileMode::Executable.bits())
+    (from ^ to) & NodeFileMode::SUPPORTED != 0
+}
+
+/// Whether the modes `from` and `to` differ in the executable bit, the only flag the disk holds.
+pub fn executable_changed(from: u16, to: u16) -> bool {
+    (from ^ to) & NodeFileMode::Executable.bits() != 0
 }
 
 pub fn file_mtime(metadata: &Metadata) -> u64 {

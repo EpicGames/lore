@@ -9114,8 +9114,10 @@ pub type LoreRevisionTreeModifyArgs = crate::revision_tree::modify::LoreRevision
 /// commit and a link's address is its target. A zero `address.context` preserves
 /// the node's existing file id rather than generating one, which is the opposite
 /// of `lore_revision_tree_add` — the node already has an identity, and replacing
-/// it would record the edit as a move. A file added or moved through this handle
-/// stays an addition or a move, which the commit records with the new content.
+/// it would record the edit as a move. An entry's `mode` replaces bits 0 to 12 of
+/// the node's, and the node keeps bits 13 to 15, which Lore reserves. A file added
+/// or moved through this handle stays an addition or a move, which the commit
+/// records with the new content.
 /// Entries touch no parent or sibling chain, so the whole batch applies
 /// concurrently.
 ///

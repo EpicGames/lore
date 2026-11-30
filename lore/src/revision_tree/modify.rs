@@ -22,6 +22,7 @@ use lore_revision::event::revision_tree::LoreRevisionTreeBatchCompleteEventData;
 use lore_revision::event::revision_tree::LoreRevisionTreeModifyCompleteEventData;
 use lore_revision::interface::LoreArray;
 use lore_revision::node::INVALID_NODE;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
@@ -57,7 +58,9 @@ pub struct LoreRevisionTreeModifyEntry {
     pub entry_id: u64,
     /// Leaf node to rewrite; non-leaf targets are rejected
     pub node_id: NodeID,
-    /// New POSIX permission bits
+    /// New mode. Bits 0 to 12 hold the caller's mode, such as POSIX permission bits, of which Lore
+    /// reads bit 0 as the executable bit. Bits 13 to 15 are reserved for Lore, and the node keeps
+    /// its own: an entry setting any of them is rejected with `LORE_ERROR_CODE_INVALID_ARGUMENTS`.
     pub mode: u16,
     /// New content size in bytes
     pub size: u64,
@@ -177,6 +180,10 @@ async fn plan_entries(
                 index,
                 "two entries modify one node; send the intended final value once",
             ));
+        }
+
+        if entry.mode & NodeFileMode::RESERVED != 0 {
+            return Err(reject(entry_id, index, "mode sets a bit reserved for Lore"));
         }
 
         let Ok(node) = state.node(context.clone(), entry.node_id).await else {

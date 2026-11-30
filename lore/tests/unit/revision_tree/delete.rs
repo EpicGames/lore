@@ -29,6 +29,7 @@ use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
 use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::node::INVALID_NODE;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
@@ -45,6 +46,7 @@ use crate::revision_tree::support::children_of;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::node_info_event;
 use crate::revision_tree::support::release;
+use crate::revision_tree::support::set_mode_bits;
 use crate::revision_tree::support::settle;
 
 /// Call-level id every test batch is submitted under, distinct from the
@@ -755,8 +757,9 @@ async fn delete_discards_a_node_that_was_added_then_modified() {
     release(handle, store_handle_id);
 }
 
-/// Adding the name back restores the node itself, keeping its id and its file
-/// id, and stages it as a modification because it is in the loaded revision.
+/// Adding the name back restores the node itself, keeping its id, its file id
+/// and the bits of its mode Lore reserves, and stages it as a modification
+/// because it is in the loaded revision.
 #[tokio::test]
 async fn add_restores_a_node_staged_for_deletion_of_the_same_kind() {
     let partition = Partition::from([0x56u8; 16]);
@@ -764,6 +767,7 @@ async fn add_restores_a_node_staged_for_deletion_of_the_same_kind() {
 
     let node_id = seed(handle, ROOT_NODE, "a.bin", LoreNodeType::File).await;
     settle(handle, &[node_id]).await;
+    set_mode_bits(handle, node_id, NodeFileMode::UNMERGEABLE).await;
     let seeded_file_id = file_id_of(handle, node_id).await;
     assert_eq!(
         marks_of(handle, node_id).await.0,
@@ -808,7 +812,11 @@ async fn add_restores_a_node_staged_for_deletion_of_the_same_kind() {
         .expect("the node must be readable");
     assert_eq!(
         (held.mode, held.size, held.address.hash),
-        (0o755, 77, address(5, Context::default()).hash),
+        (
+            0o755 | NodeFileMode::UNMERGEABLE,
+            77,
+            address(5, Context::default()).hash
+        ),
         "the restore must take the content the entry carries"
     );
     assert_eq!(

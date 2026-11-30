@@ -180,6 +180,7 @@ use crate::node::NodeExtFlags;
 use crate::node::NodeFileMetadata;
 use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeFileMetadataBlockData;
+use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
@@ -239,7 +240,8 @@ pub struct LoreRepositoryStateDumpNodeEventData {
     pub parent: u32,
     /// Identifier of the next sibling node.
     pub sibling: u32,
-    /// File mode of the node.
+    /// File mode of the node, bits 0 to 12, the caller's. Bits 13 to 15, which Lore reserves,
+    /// read as zero.
     pub mode: u16,
     /// Size of the node's content in bytes.
     pub size: u64,
@@ -8015,6 +8017,7 @@ pub struct TreePath {
     pub address: Option<Address>,
     pub flags: NodeFlags,
     pub size: u64,
+    /// The node's mode as a caller reads it ([`NodeFileMode::caller_bits`]).
     pub mode: u64,
     /// True when a link node tracks its parent's branch; false for pinned
     /// links and all non-link nodes.
@@ -8497,7 +8500,7 @@ async fn gather_tree_paths_node(
         address,
         flags,
         size: node.size,
-        mode: node.mode as u64,
+        mode: u64::from(NodeFileMode::caller_bits(node.mode)),
         tracking,
         last_revision,
     });

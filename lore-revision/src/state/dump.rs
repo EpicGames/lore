@@ -17,6 +17,7 @@ use super::State;
 use super::StateError;
 use crate::event;
 use crate::lore_debug;
+use crate::node::NodeFileMode;
 use crate::repository::RepositoryContext;
 use crate::util::path::RelativePath;
 use crate::util::path::RelativePathBuf;
@@ -132,7 +133,7 @@ pub async fn dump_node(
             id: node_id,
             parent: node.parent,
             sibling: node.sibling,
-            mode: node.mode,
+            mode: NodeFileMode::caller_bits(node.mode),
             size: node.size,
             flags: node.flags,
             type_data: type_data.into(),

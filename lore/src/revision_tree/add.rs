@@ -26,6 +26,7 @@ use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::Node;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
 use lore_revision::node::NodeNameError;
@@ -75,7 +76,10 @@ pub struct LoreRevisionTreeAddEntry {
     pub name: LoreString,
     /// `LoreNodeType` encoding: `DIRECTORY = 0`, `FILE = 1`, `LINK = 2`
     pub kind: u32,
-    /// POSIX permission bits for the new node
+    /// Mode of the new node. Bits 0 to 12 hold the caller's mode, such as POSIX permission bits,
+    /// of which Lore reads bit 0 as the executable bit. Bits 13 to 15 are reserved for Lore: an
+    /// entry setting any of them is rejected with `LORE_ERROR_CODE_INVALID_ARGUMENTS`, and a node
+    /// the entry restores keeps its own.
     pub mode: u16,
     /// Content size in bytes (leaf nodes); `0` for a directory
     pub size: u64,
@@ -500,6 +504,9 @@ async fn plan_entries(
         let Some(flags) = node_flags_for_kind(entry.kind) else {
             return Err(reject(entry_id, index, "kind is not a supported node type"));
         };
+        if entry.mode & NodeFileMode::RESERVED != 0 {
+            return Err(reject(entry_id, index, "mode sets a bit reserved for Lore"));
+        }
 
         let parent = if entry.parent_node_id == INVALID_NODE {
             let target = entry.parent_entry_index as usize;

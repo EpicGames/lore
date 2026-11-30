@@ -33,6 +33,11 @@ use crate::metadata::store_binary_payload;
 use crate::repository;
 use crate::repository::RepositoryContext;
 
+/// The key holding the extensions whose files are unmergeable, a comma-separated list that
+/// [`UnmergeableExtensions`](crate::unmergeable::UnmergeableExtensions) parses. Absent or empty,
+/// no extension is unmergeable.
+pub const UNMERGEABLE: &str = "unmergeable";
+
 /// Keys that cannot be modified or removed via the metadata API.
 pub const READ_ONLY_KEYS: &[&str] = &[
     repository::NAME,

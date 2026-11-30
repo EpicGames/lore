@@ -1150,8 +1150,8 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
     Ok(joined)
 }
 
-/// Whether `change` puts another file in place of its node, holding the content and the executable
-/// bit the node held: a walk reports one where only the file ID differs, at the path the node stood
+/// Whether `change` puts another file in place of its node, holding the content and the mode the
+/// node held: a walk reports one where only the file ID differs, at the path the node stood
 /// at or where a rename of a directory above it carried the node. In a 3-way diff it stands only
 /// where [`drop_kept_file_ids`] keeps it and the other side made no change at the path.
 fn is_file_id_only_churn(change: &NodeChange) -> bool {
@@ -1246,7 +1246,7 @@ fn take_piece(rest: &mut &[u8], piece: &str) -> Option<std::cmp::Ordering> {
 }
 
 /// Whether `change` changes what a node other than a directory holds: a file's content or a link's
-/// pin. A file's executable bit merges on its own, as [`change::merged_mode`] gives it.
+/// pin. A file's mode merges on its own, as [`change::merged_mode`] gives it.
 fn edits(change: &NodeChange) -> bool {
     !change.to.flags.is_directory() && change.from.address.hash != change.to.address.hash
 }
@@ -1263,7 +1263,7 @@ fn edits_both(source: &NodeChange, target: &NodeChange) -> bool {
 }
 
 /// The target's mounts, `target_mounts`, that win against the source's changes below them: those
-/// below which the source changes only the executable bits of files, which give way to the mount
+/// below which the source changes only the modes of files, which give way to the mount
 /// as to a delete. Adds to `conflicting_mounts` each mount below which the source changes anything
 /// else.
 fn won_mounts(
@@ -1309,7 +1309,7 @@ fn is_below_any(mounts: &[RelativePath], path: &RelativePath) -> bool {
     mounts.iter().any(|mount| is_below(mount, path))
 }
 
-/// Whether `change` changes a file's executable bit and nothing else: the file stays where it
+/// Whether `change` changes a file's mode and nothing else: the file stays where it
 /// stood, or where a rename of a directory above it carried it, with the content it held.
 fn changes_mode_alone(change: &NodeChange) -> bool {
     change.action == FileAction::Keep && !edits(change) && change.changes_mode()
@@ -1364,8 +1364,8 @@ fn on_target(
 
 /// Puts `change`, the source's change of a node the target changed too, onto the target's node:
 /// its `from` side where the target holds the node, its `to` side at `at`, holding what the
-/// target's node holds where `takes_content` says, and the executable bit `mode` where the merge
-/// gives one.
+/// target's node holds where `takes_content` says, and the mode `mode` where the merge gives
+/// one.
 fn onto_target_node(
     change: &mut NodeChange,
     target: &NodeChange,
@@ -1405,8 +1405,8 @@ fn push_conflict(
     conflicts.push((source, target));
 }
 
-/// The executable bit [`change::merged_mode`] gives the file `source` and `target` both leave, and
-/// whether it is another bit than `target` leaves it with.
+/// The mode [`change::merged_mode`] gives the file `source` and `target` both leave, and
+/// whether it is another mode than `target` leaves it with.
 fn mode_against_target(source: &NodeChange, target: &NodeChange) -> (Option<u16>, bool) {
     let mode = change::merged_mode(source, target);
     let differs = mode.is_some_and(|mode| crate::util::fs::mode_changed(mode, target.to.mode));
@@ -1415,7 +1415,7 @@ fn mode_against_target(source: &NodeChange, target: &NodeChange) -> (Option<u16>
 
 /// What is left to apply of the source's move where the target made the same move: the source's
 /// edit, as a change of the node where the target holds it, standing where the source's change
-/// stands, with the executable bit the merge gives it. `None` where the source left the node as it
+/// stands, with the mode the merge gives it. `None` where the source left the node as it
 /// was or as the target holds it, or moved a directory, unless `include_same` asks for the changes
 /// the two sides make alike.
 fn onto_target_move(
@@ -1449,10 +1449,10 @@ enum AtPath {
 
 /// Settles `source` with `target`, the target's change at the path `source` stands at. A change
 /// that only replaces a file's ID ([`is_file_id_only_churn`]) gives way. A change of a file's
-/// executable bit alone gives the bit to the file the other side's change leaves, and gives way to
+/// mode alone gives the mode to the file the other side's change leaves, and gives way to
 /// a delete or a replacement of the file. Two changes of a link that leave it at one pin give way
 /// to the target's, which leaves what each mounts to a link merge where one runs. Any other pair
-/// conflicts where [`is_conflict`] says so, and leaves the file the bit [`change::merged_mode`]
+/// conflicts where [`is_conflict`] says so, and leaves the file the mode [`change::merged_mode`]
 /// gives it, on the target's node where the two leave one content, so the realize finds the file
 /// holding it. A pair that leaves the path alike lets the source's change stand only for
 /// `include_same`.
@@ -1501,9 +1501,9 @@ fn is_carried(change: &NodeChange) -> bool {
 /// Settles `source`, a change that leaves its node at another path, with `target`, the target's
 /// change of the node at the path the target holds it at. A source change that only replaces the
 /// file's ID ([`is_file_id_only_churn`]) gives way. A delete or a replacement of the file wins
-/// against a source change of its executable bit alone and conflicts with any other. An edit of a
+/// against a source change of its mode alone and conflicts with any other. An edit of a
 /// file the source edits too conflicts, and a source change that leaves the content as it was takes
-/// the target's. The file takes the executable bit [`change::merged_mode`] gives it.
+/// the target's. The file takes the mode [`change::merged_mode`] gives it.
 fn settle_with_target_change(
     source: &mut NodeChange,
     target: &NodeChange,
@@ -2008,7 +2008,7 @@ async fn settle_moved(
 ///   file, and a move that leaves the content as it was carries the other side's content.
 /// - Where both sides change a file's content, where one side moves a node and the other deletes
 ///   or replaces it, and where the two move it to different paths, the pair conflicts. A change of
-///   a file's executable bit conflicts with none: the file takes the bit [`change::merged_mode`]
+///   a file's mode conflicts with none: the file takes the mode [`change::merged_mode`]
 ///   gives it. Two moves of a node to one place in the merged tree are one move, however each side
 ///   spells the directories above it.
 /// - The target's changes below a directory the source moves travel with the directory, and the
@@ -2297,14 +2297,14 @@ impl<'a> MovePairing<'a> {
     ///   move.
     /// - A delete, a replacement, and an edit of a file the target edits too conflict with the
     ///   move, a delete where the move put the node. The source's changes below a directory it
-    ///   deletes wait for that conflict. A delete or a replacement of a file whose executable bit
+    ///   deletes wait for that conflict. A delete or a replacement of a file whose mode
     ///   alone the target changes, where a rename of a directory above it carried it, wins
     ///   instead, and follows to where the target holds the file.
     /// - Where the move leaves the content as it was, where the source's change gives the file
-    ///   another executable bit, or where the diff lists the changes the two sides make alike, the
+    ///   another mode, or where the diff lists the changes the two sides make alike, the
     ///   source's change follows the move, as [`Self::follow_destination`] says where to, or
     ///   conflicts with it. A change of a file that follows takes the content the move left where
-    ///   it holds no edit of its own and is no other file, and the bit [`change::merged_mode`]
+    ///   it holds no edit of its own and is no other file, and the mode [`change::merged_mode`]
     ///   gives the file. The target's change where the move put the node, the move's other half,
     ///   goes with the change that follows.
     /// - Any other source change gives way to the move.

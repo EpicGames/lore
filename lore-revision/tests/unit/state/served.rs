@@ -1800,6 +1800,36 @@ async fn a_served_copy_up_marks_its_directory_or_finds_the_file_detached() {
     .await;
 }
 
+/// A copy-up writes the mode the working tree holds and keeps the file's unmergeability decision,
+/// which the working tree doesn't hold.
+#[tokio::test]
+async fn a_served_copy_up_keeps_the_unmergeability_decision() {
+    with_state(|repository, state| async move {
+        let dirs = chain(&state, &repository, ROOT_NODE, &["a"]).await;
+        let decided = Node {
+            mode: NodeFileMode::UNMERGEABLE,
+            ..file("f")
+        };
+        let f = add(&state, &repository, dirs[0], decided, "f").await;
+        state
+            .served()
+            .node_copy_up(
+                &repository,
+                f,
+                dirs[0],
+                (NodeFileMode::Executable.bits(), 4),
+                (NodeFlags::DirtyModify, NodeExtFlags::LocalContent),
+            )
+            .await
+            .expect("the copy-up succeeds");
+        assert_eq!(
+            record(&state, &repository, f).await.mode,
+            NodeFileMode::UNMERGEABLE | NodeFileMode::Executable.bits()
+        );
+    })
+    .await;
+}
+
 /// A node of kind `file` or directory named `name`, holding content `seed`, a file with mode
 /// 0o644.
 fn holding(name: &str, file: bool, seed: u64) -> Node {

@@ -35,6 +35,7 @@ mod merge_local_work;
 #[cfg(unix)]
 mod merge_modes;
 mod merge_moves;
+mod mode_flags;
 mod moved_out;
 mod remote_comparison;
 mod replaced_mounts;

@@ -2464,3 +2464,34 @@ async fn an_unserved_detach_its_condition_refuses_leaves_the_directories_above_c
     })
     .await;
 }
+
+/// A dirty rewrite, of content the working tree holds, keeps the file's unmergeability decision,
+/// which the working tree doesn't hold, while a plain rewrite takes the mode it is given.
+#[tokio::test]
+async fn a_dirty_rewrite_keeps_the_unmergeability_decision() {
+    with_state(|repository, state| async move {
+        let t = chain(&state, &repository).await;
+        edit(&state, &repository, t.f, |node| {
+            node.mode = NodeFileMode::UNMERGEABLE;
+        })
+        .await;
+        rewrite(
+            &state,
+            &repository,
+            t.f,
+            &content(5, 2, 0),
+            Rewrite::Dirty(NodeFlags::DirtyModify, NodeExtFlags::LocalContent),
+        )
+        .await
+        .expect("rewrite");
+        assert_eq!(
+            record(&state, &repository, t.f).await.mode,
+            0o644 | NodeFileMode::UNMERGEABLE
+        );
+        rewrite(&state, &repository, t.f, &content(6, 2, 0), Rewrite::Plain)
+            .await
+            .expect("rewrite");
+        assert_eq!(record(&state, &repository, t.f).await.mode, 0o644);
+    })
+    .await;
+}

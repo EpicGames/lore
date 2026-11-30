@@ -27,6 +27,7 @@ use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::node::Node;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::relay::EventDispatcher;
@@ -242,6 +243,9 @@ pub(crate) enum Edit {
     /// Gives the file at the path the executable bit, or takes it away.
     #[cfg(unix)]
     Chmod(&'static str, bool),
+    /// Gives the file at the path, once staged, the unmergeability decision the flags of
+    /// [`NodeFileMode::UNMERGEABLE`] hold, in the staged revision: the working tree holds none.
+    Unmergeable(&'static str, u16),
 }
 
 /// Makes `edits` in the working tree, stages each move as one, and commits them, answering the
@@ -285,9 +289,25 @@ pub(super) async fn commit_edits(instance: &Instance, edits: &[Edit], message: &
                 )
                 .expect("Failed to change the mode");
             }
+            Edit::Unmergeable(..) => {}
         }
     }
-    stage_and_commit(instance, &instance.path, message).await
+    stage(instance, &instance.path).await;
+    for edit in edits {
+        if let Edit::Unmergeable(path, flags) = *edit {
+            crate::helper::stage_mode_bits(
+                &instance.repository,
+                &instance.write_token,
+                path,
+                NodeFileMode::UNMERGEABLE,
+                flags,
+            )
+            .await;
+        }
+    }
+    commit(instance, message)
+        .await
+        .expect("The commit succeeds without --force")
 }
 
 pub(super) async fn switch_to(instance: &Instance, branch: &str) {
