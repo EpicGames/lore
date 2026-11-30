@@ -131,13 +131,23 @@ def make_repo(exchange_env, new_lore_repo, scratch_dir):
     return _make_repo
 
 
-def granted_repository(exchange_env, make_repo) -> tuple[Lore, str]:
+def created_repository(
+    exchange_env,
+    make_repo,
+    grant: list[str] | None = GRANTED,
+    token_lifetime: int | None = None,
+) -> tuple[Lore, str]:
     """A repository created on the server after a login, which the stub
-    grants `GRANTED` on, and its id."""
+    grants `grant` on, or nothing when `grant` is None, and its ID. With
+    `token_lifetime`, the tokens the stub mints after the login last that many
+    seconds."""
     repo_id = uuid.uuid4().hex
-    exchange_env.provider.grants[repo_id] = GRANTED
+    if grant is not None:
+        exchange_env.provider.grants[repo_id] = grant
     repo = make_repo(repo_id)
     repo.run(urc_args=["auth", "login", exchange_env.remote_url, "--no-browser"])
+    if token_lifetime is not None:
+        exchange_env.provider.token_lifetime = token_lifetime
     repo.repository_create(repo_id=repo_id)
     return repo, repo_id
 
@@ -213,7 +223,7 @@ def test_a_push_exchanges_the_login_token_for_the_partition(exchange_env, make_r
     exactly one parameter, the configured carrier, and the server accepts
     the exchanged token's `resources` claim for it."""
     provider = exchange_env.provider
-    repo, repo_id = granted_repository(exchange_env, make_repo)
+    repo, repo_id = created_repository(exchange_env, make_repo)
 
     seed_commit_and_push(repo)
 
@@ -242,7 +252,7 @@ def test_a_push_after_the_login_expires_refreshes_before_the_exchange(
     provider = exchange_env.provider
     # Long enough to log in and create the repository, short enough to wait out.
     provider.token_lifetime = 3
-    repo, _ = granted_repository(exchange_env, make_repo)
+    repo, _ = created_repository(exchange_env, make_repo)
     time.sleep(4)
     provider.token_lifetime = 3600
     provider.reset_requests()
@@ -256,18 +266,13 @@ def test_a_push_after_the_login_expires_refreshes_before_the_exchange(
 
 
 @pytest.mark.smoke
-@pytest.mark.own_vfs(
-    "withdraws the grant after the repository is created, where a virtual clone's mount "
-    "exchanged its token for the partition when it connected"
-)
 def test_a_partition_the_provider_will_not_grant_is_not_reached(
     exchange_env, make_repo
 ):
     """The stub refuses the exchange for a partition it grants nothing on, so
-    the client has no token for it and the server refuses the push."""
+    the client holds no token for it and the push fails."""
     provider = exchange_env.provider
-    repo, repo_id = granted_repository(exchange_env, make_repo)
-    del provider.grants[repo_id]
+    repo, _ = created_repository(exchange_env, make_repo, grant=None)
 
     with pytest.raises(LoreException):
         seed_commit_and_push(repo)
@@ -276,13 +281,38 @@ def test_a_partition_the_provider_will_not_grant_is_not_reached(
 
 
 @pytest.mark.smoke
+def test_a_withdrawn_grant_is_refused_once_the_partition_token_expires(
+    exchange_env, make_repo
+):
+    """A push after the stub withdraws the grant is refused once the client
+    counts the partition token it holds expired, half its lifetime after
+    receiving it: the client asks for the partition again, and the stub
+    refuses. The push before the withdrawal leaves that token with the
+    client."""
+    provider = exchange_env.provider
+    lifetime = 4
+    repo, repo_id = created_repository(exchange_env, make_repo, token_lifetime=lifetime)
+    seed_commit_and_push(repo)
+    del provider.grants[repo_id]
+    commit_a_file(repo, "after.txt", "after\n")
+    provider.reset_requests()
+    time.sleep(lifetime / 2)
+
+    with pytest.raises(LoreException) as refused:
+        repo.push()
+
+    assert refused.value.returncode == 17, "the refusal must keep its exit code"
+    assert exchanges(provider), "the client never asked for the partition again"
+
+
+@pytest.mark.smoke
 def test_a_partition_scoped_token_reaches_its_partition_alone(exchange_env, make_repo):
     """A token whose `resources` claim names one partition is accepted for
     that partition and denied for another: it clones the first and not the
     second."""
     provider = exchange_env.provider
-    first, first_id = granted_repository(exchange_env, make_repo)
-    second, _ = granted_repository(exchange_env, make_repo)
+    first, first_id = created_repository(exchange_env, make_repo)
+    second, _ = created_repository(exchange_env, make_repo)
     seed_commit_and_push(first)
     seed_commit_and_push(second)
     scoped = resources_token(provider, first_id)
@@ -298,7 +328,7 @@ def test_the_login_token_alone_reads_no_partition(exchange_env, make_repo):
     login token, sent as the authorization itself, cannot clone one, while a
     token scoped to the partition can."""
     provider = exchange_env.provider
-    repo, repo_id = granted_repository(exchange_env, make_repo)
+    repo, repo_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(repo)
     login_token = provider.mint_token(USER)
 
@@ -318,7 +348,7 @@ def test_repository_operations_need_only_the_stored_login_token(
     exchanged token: clone by name and by id, info with and without a URL,
     metadata set and get, and delete."""
     remote_url = exchange_env.remote_url
-    repo, repo_id = granted_repository(exchange_env, make_repo)
+    repo, repo_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(repo)
 
     repo.clone()
@@ -346,7 +376,7 @@ def test_a_lookup_by_name_does_not_open_an_ungranted_partition(
     from a client with a token store of its own, which holds no partition
     token from the owner's push."""
     provider = exchange_env.provider
-    repo, repo_id = granted_repository(exchange_env, make_repo)
+    repo, repo_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(repo)
     del provider.grants[repo_id]
     other = new_lore_repo(
@@ -383,7 +413,7 @@ def test_a_link_to_an_ungranted_repository_is_refused_naming_it(
     token store of its own, which holds no partition token from the linked
     repository's push."""
     provider = exchange_env.provider
-    linked, linked_id = granted_repository(exchange_env, make_repo)
+    linked, linked_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(linked)
     pin = pin_in_form(linked, pin_form) if pin_form else None
     del provider.grants[linked_id]
@@ -410,7 +440,7 @@ def test_a_link_that_cannot_branch_the_linked_repository_is_refused_naming_it(
     access to that repository, fails as an authorization failure when creating
     the branch there, naming the linked repository."""
     provider = exchange_env.provider
-    linked, linked_id = granted_repository(exchange_env, make_repo)
+    linked, linked_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(linked)
     provider.grants[linked_id] = ["read"]
 
@@ -438,9 +468,9 @@ def denied_clone_of_a_link(
     holds no partition token from the link's addition. `prepare(linked, parent)` runs once the
     link is pushed, while the grant still holds."""
     provider = exchange_env.provider
-    linked, linked_id = granted_repository(exchange_env, make_repo)
+    linked, linked_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(linked)
-    parent, _ = granted_repository(exchange_env, make_repo)
+    parent, _ = created_repository(exchange_env, make_repo)
     seed_commit_and_push(parent)
     parent.link_add("lib", linked_id, "/")
     parent.commit("link lib")
@@ -473,7 +503,7 @@ def test_listing_links_from_a_clone_without_access_to_one_lists_the_others(
     denied, linked_id, _, parent = denied_clone_of_a_link(
         exchange_env, make_repo, new_lore_repo, scratch_dir
     )
-    app, app_id = granted_repository(exchange_env, make_repo)
+    app, app_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(app)
     parent.link_add("app", app_id, "/")
     parent.commit("link app")
@@ -693,14 +723,14 @@ def test_a_sync_removing_a_link_around_one_the_clone_cannot_read_keeps_what_its_
     the outer mount while the inner one holds files, and removes it once the
     inner mount is empty."""
     provider = exchange_env.provider
-    inner, inner_id = granted_repository(exchange_env, make_repo)
+    inner, inner_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(inner)
-    outer, outer_id = granted_repository(exchange_env, make_repo)
+    outer, outer_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(outer)
     outer.link_add("inner", inner_id, "/")
     outer.commit("link inner")
     outer.push()
-    parent, _ = granted_repository(exchange_env, make_repo)
+    parent, _ = created_repository(exchange_env, make_repo)
     seed_commit_and_push(parent)
     parent.link_add("lib", outer_id, "/")
     parent.commit("link lib")
@@ -738,9 +768,9 @@ def test_a_reset_in_a_clone_that_lost_access_skips_a_link_staged_at_a_pin_it_can
     linked repository, with a merge staging a pin it never read, leaves the
     link's mount alone."""
     provider = exchange_env.provider
-    linked, linked_id = granted_repository(exchange_env, make_repo)
+    linked, linked_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(linked)
-    parent, _ = granted_repository(exchange_env, make_repo)
+    parent, _ = created_repository(exchange_env, make_repo)
     seed_commit_and_push(parent)
     parent.link_add("lib", linked_id, "/")
     parent.commit("link lib")
@@ -776,11 +806,11 @@ def test_a_switch_in_a_clone_that_lost_access_leaves_a_folder_link_pinned_where_
     """A switch in a clone that lost access to a linked repository, from a pin
     of a folder link it never read to one it holds, succeeds."""
     provider = exchange_env.provider
-    linked, linked_id = granted_repository(exchange_env, make_repo)
+    linked, linked_id = created_repository(exchange_env, make_repo)
     Path(linked.path, "a").mkdir()
     commit_a_file(linked, "a/a.txt", "a\n")
     linked.push()
-    parent, _ = granted_repository(exchange_env, make_repo)
+    parent, _ = created_repository(exchange_env, make_repo)
     seed_commit_and_push(parent)
     parent.link_add("lib", linked_id, "/a")
     parent.commit("link lib")
@@ -819,9 +849,9 @@ def test_a_sync_replacing_a_link_with_one_the_clone_cannot_read_removes_the_old_
     read removes the replaced link's mount, and a switch back to a branch
     holding the replaced link materializes it again."""
     provider = exchange_env.provider
-    readable, readable_id = granted_repository(exchange_env, make_repo)
-    refusing, refusing_id = granted_repository(exchange_env, make_repo)
-    parent, _ = granted_repository(exchange_env, make_repo)
+    readable, readable_id = created_repository(exchange_env, make_repo)
+    refusing, refusing_id = created_repository(exchange_env, make_repo)
+    parent, _ = created_repository(exchange_env, make_repo)
     for repo in (readable, refusing, parent):
         seed_commit_and_push(repo)
     parent.link_add("lib", readable_id, "/")
@@ -859,8 +889,8 @@ def test_a_push_repinning_a_link_the_token_cannot_read_is_refused_naming_it(
     parent alone, is refused with the authorization failure's exit code before
     anything is pushed, and names the link and the linked repository."""
     provider = exchange_env.provider
-    linked, linked_id = granted_repository(exchange_env, make_repo)
-    parent, parent_id = granted_repository(exchange_env, make_repo)
+    linked, linked_id = created_repository(exchange_env, make_repo)
+    parent, parent_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(linked)
     seed_commit_and_push(parent)
     parent.link_add("lib", linked_id, "/")
@@ -894,10 +924,10 @@ def test_a_branch_create_skips_the_linked_repositories_that_refuse_it_and_keeps_
     repository, takes it back from a repository linked only below a refusing
     one, and leaves the links to the two at their pins and branch."""
     provider = exchange_env.provider
-    parent, parent_id = granted_repository(exchange_env, make_repo)
-    healthy, healthy_id = granted_repository(exchange_env, make_repo)
-    refusing = [granted_repository(exchange_env, make_repo)[0] for _ in range(2)]
-    nested, nested_id = granted_repository(exchange_env, make_repo)
+    parent, parent_id = created_repository(exchange_env, make_repo)
+    healthy, healthy_id = created_repository(exchange_env, make_repo)
+    refusing = [created_repository(exchange_env, make_repo)[0] for _ in range(2)]
+    nested, nested_id = created_repository(exchange_env, make_repo)
     for repo in (parent, healthy, nested, *refusing):
         seed_commit_and_push(repo)
     refusing[0].link_add("nested", nested_id, "/")
