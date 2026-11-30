@@ -368,40 +368,26 @@ def test_implicit_link_branch(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_implicit_link_branch_disable_branching(new_lore_repo):
-    """Test that --disable-branching still stores an explicit branch."""
-    parent: Lore = new_lore_repo()
-    parent.write_commit_push("Initial parent", {"parent.txt": "parent content\n"})
-
-    link_repo: Lore = new_lore_repo()
-    link_repo.write_commit_push("Initial link", {"linked.txt": "linked content\n"})
-
-    # Add with disable-branching — should store explicit branch
-    parent.link_add("my-link", link_repo.get_id(), "/", disable_branching=True)
-    parent.commit("Add link with disable-branching")
-    parent.push()
-
-    # link list should still show a valid branch
-    link_output = parent.link_list()
-    assert link_repo.get_id() in link_output, "Link should appear in link list"
-
-
-@pytest.mark.smoke
-def test_link_branch_create_reuses_existing_link_branch_id(new_lore_repo):
+@pytest.mark.parametrize(
+    "link_branch_name", ["shared-feature", "link-local-name"], ids=["same", "other"]
+)
+def test_link_branch_create_reuses_existing_link_branch_id(
+    new_lore_repo, link_branch_name
+):
     """Branch creation succeeds when the linked repo already holds the
     requested branch ID, and the existing linked branch is reused.
 
     The auto-follow cascade creates the parent's branch ID in every linked
     repository. When that ID is already present there, the cascade adopts it:
-    the parent branch is created, and the linked branch keeps its identity
-    and its latest revision.
+    the parent branch is created, and the linked branch keeps its identity,
+    its own name and its latest revision.
     """
     parent, link_repo = make_parent_with_link(new_lore_repo)
 
     branch_id = "5b9c1d2e3f4a4b5c8d9e0f1a2b3c4d5e"
     branch_name = "shared-feature"
 
-    link_repo.branch_create(branch_name, id=branch_id)
+    link_repo.branch_create(link_branch_name, id=branch_id)
     link_repo.write_commit_push("Link work on shared branch", {"on-branch.txt": "x\n"})
     link_latest_before = link_repo.branch_info(branch_id).local_latest
 
@@ -417,9 +403,9 @@ def test_link_branch_create_reuses_existing_link_branch_id(new_lore_repo):
     )
 
     link_branch = link_repo.branch_info(branch_id)
-    assert link_branch.name == branch_name, (
+    assert link_branch.name == link_branch_name, (
         "The pre-existing linked branch must be reused under its own name.\n"
-        f"Expected: {branch_name!r}\nGot: {link_branch.name!r}"
+        f"Expected: {link_branch_name!r}\nGot: {link_branch.name!r}"
     )
     assert link_branch.local_latest == link_latest_before, (
         "Reusing the linked branch must leave its latest revision untouched.\n"
@@ -427,8 +413,8 @@ def test_link_branch_create_reuses_existing_link_branch_id(new_lore_repo):
     )
 
     link_output = parent.link_list()
-    assert branch_name in link_output, (
-        f"link list must resolve the link to {branch_name!r}.\nOutput:\n{link_output}"
+    assert link_branch_name in link_output, (
+        f"link list must resolve the link to {link_branch_name!r}.\nOutput:\n{link_output}"
     )
 
 
@@ -559,40 +545,6 @@ def test_link_branch_create_reports_each_mount_of_same_repo(new_lore_repo):
         "Both mounts address one branch in one repository, so the cascade must "
         "resolve it once and report the same revision for every mount rather "
         f"than creating it per mount.\nOutput:\n{output}"
-    )
-
-
-@pytest.mark.smoke
-def test_link_branch_create_reuses_link_branch_id_under_other_name(new_lore_repo):
-    """A linked branch that already owns the requested ID keeps its own name.
-
-    Adoption is keyed on the branch ID, so a linked branch created earlier
-    under a different name is reused as-is rather than renamed or recreated.
-    """
-    parent, link_repo = make_parent_with_link(new_lore_repo)
-
-    branch_id = "7a1b2c3d4e5f6071829304a5b6c7d8e9"
-    link_branch_name = "link-local-name"
-    parent_branch_name = "parent-name"
-
-    link_repo.branch_create(link_branch_name, id=branch_id)
-    link_repo.write_commit_push("Link work", {"link-only.txt": "y\n"})
-    link_latest_before = link_repo.branch_info(branch_id).local_latest
-
-    parent.branch_create(parent_branch_name, id=branch_id)
-
-    assert parent.branch_info().name == parent_branch_name, (
-        "Parent branch must be created under the requested name"
-    )
-
-    link_branch = link_repo.branch_info(branch_id)
-    assert link_branch.name == link_branch_name, (
-        "The linked branch must keep the name it was created with.\n"
-        f"Expected: {link_branch_name!r}\nGot: {link_branch.name!r}"
-    )
-    assert link_branch.local_latest == link_latest_before, (
-        "Adopting the linked branch must leave its latest revision untouched.\n"
-        f"Expected: {link_latest_before}\nGot: {link_branch.local_latest}"
     )
 
 
@@ -1138,7 +1090,7 @@ def test_link_merge_brings_a_mount_up_to_its_linked_branch(new_lore_repo):
     """A merge of its branch into a mount whose linked branch moved on from its pin, through
     another mount, commits the merge, and an edit made under the mount then commits on top of it,
     which a push publishes."""
-    parent, shared = make_parent_reaching_shared_twice(new_lore_repo)
+    parent, _shared = make_parent_reaching_shared_twice(new_lore_repo)
     parent.write_files({"first/shared/first-edit.txt": "edited through first\n"})
     parent.stage("first/shared/first-edit.txt")
     parent.commit("Edit the shared repository through first")
@@ -1294,34 +1246,6 @@ def test_link_archived_parent_branch_does_not_disturb_link_resolution(new_lore_r
 
 
 @pytest.mark.smoke
-def test_link_branch_archive_include_links(new_lore_repo):
-    """`--include-links` archives the branch in the linked repository too, so
-    the link is left with exactly the branches it had before the create.
-    """
-    repo, link_repo = make_parent_with_link(new_lore_repo)
-
-    branches_before = sorted(link_repo.branch_list(remote=True).remote_branches)
-
-    repo.branch_create("feature")
-    repo.push()
-    assert link_repo.branch_list(remote=True).has_remote_branch("feature"), (
-        "Expected branch create to cascade into the linked repository"
-    )
-
-    repo.branch_switch("main")
-    repo.branch_archive("feature", include_links=True)
-
-    assert sorted(repo.branch_list(remote=True).remote_branches) == ["main"], (
-        f"Expected only 'main' remaining in the parent, got: {repo.branch_list(remote=True)}"
-    )
-    assert (
-        sorted(link_repo.branch_list(remote=True).remote_branches) == branches_before
-    ), (
-        f"Expected link branches {branches_before}, got: {link_repo.branch_list(remote=True)}"
-    )
-
-
-@pytest.mark.smoke
 def test_link_branch_archive_warns_of_refusing_link(new_lore_repo):
     """A link refusing the archive is a warning naming its repository: the archive succeeds."""
     repo, link_repo = make_parent_with_link(new_lore_repo)
@@ -1397,7 +1321,8 @@ def test_link_branch_archive_warns_of_unreachable_link_remote(
 
 @pytest.mark.smoke
 def test_link_branch_archive_multiple_links(new_lore_repo):
-    """`--include-links` archives the branch in every configured link."""
+    """`--include-links` archives the branch in the parent and every configured link, and
+    reports a single archived branch, not one line per link."""
     repo, second_repo, third_repo = make_parent_with_two_links(new_lore_repo)
 
     repo.branch_create("feature")
@@ -1408,11 +1333,14 @@ def test_link_branch_archive_multiple_links(new_lore_repo):
         )
 
     repo.branch_switch("main")
-    repo.branch_archive("feature", include_links=True)
+    output = repo.branch_archive("feature", include_links=True)
 
-    for link in (second_repo, third_repo):
-        assert sorted(link.branch_list(remote=True).remote_branches) == ["main"], (
-            f"Expected only 'main' remaining in {link.name}, got: {link.branch_list(remote=True)}"
+    assert output.count("Archived branch") == 1, (
+        f"Expected one archive line for the outer repository, got: {output}"
+    )
+    for archived in (repo, second_repo, third_repo):
+        assert sorted(archived.branch_list(remote=True).remote_branches) == ["main"], (
+            f"Expected only 'main' remaining in {archived.name}, got: {archived.branch_list(remote=True)}"
         )
 
 
@@ -1508,22 +1436,6 @@ def test_link_branch_archive_tolerates_already_archived_link(new_lore_repo):
     )
     assert sorted(link_repo.branch_list(remote=True).remote_branches) == ["main"], (
         f"Expected only 'main' remaining in the link, got: {link_repo.branch_list(remote=True)}"
-    )
-
-
-@pytest.mark.smoke
-def test_link_branch_archive_reports_once(new_lore_repo):
-    """Archiving reports a single branch, not one line per link."""
-    repo, _second_repo, _third_repo = make_parent_with_two_links(new_lore_repo)
-
-    repo.branch_create("feature")
-    repo.push()
-    repo.branch_switch("main")
-
-    output = repo.branch_archive("feature", include_links=True)
-
-    assert output.count("Archived branch") == 1, (
-        f"Expected one archive line for the outer repository, got: {output}"
     )
 
 

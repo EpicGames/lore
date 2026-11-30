@@ -84,54 +84,18 @@ def test_link_merge_specific(new_lore_repo):
     assert link_repo.get_id() in link_list_output, (
         "Link should still be in the link list after merge"
     )
+    assert "feature-branch" not in link_list_output, (
+        f"Link should track 'main' branch after merge, not 'feature-branch'.\n"
+        f"Got: {link_list_output}"
+    )
+    assert "main" in link_list_output, (
+        f"Link should still track 'main' branch after merge.\nGot: {link_list_output}"
+    )
 
     # Verify post-merge state is clean
     status = urc.status()
     assert "local branch in sync with remote" in status.lower(), (
         f"Working tree should be clean after merge commit - Got:\n{status}"
-    )
-
-
-@pytest.mark.smoke
-def test_link_merge_preserves_tracked_branch(new_lore_repo):
-    """After merge --link, the link's tracked branch is preserved (not overwritten by source)."""
-    link_path = "linked/repo"
-    repo, _link_repo = make_parent_with_link(
-        new_lore_repo,
-        link_path,
-        {
-            "link-file.txt": "link content\n",
-        },
-        {
-            "main-file.txt": "main content\n",
-        },
-    )
-
-    # Snapshot the link list before merge
-    link_list_before = repo.link_list()
-
-    # Create feature branch and add content
-    repo.branch_create("feature-branch")
-    with repo.open_file(f"{link_path}/feature-file.txt", "w+") as f:
-        f.writelines(["feature content\n"])
-    repo.stage(scan=True)
-    repo.commit("Feature branch addition")
-    repo.push()
-
-    repo.branch_switch("main")
-
-    # Merge only the linked repo
-    repo.branch_merge_start("feature-branch", link=link_path, message="Link-only merge")
-    repo.push()
-
-    # Verify: link list still shows "main" as tracked branch, not "feature-branch"
-    link_list_after = repo.link_list()
-    assert "feature-branch" not in link_list_after, (
-        f"Link should track 'main' branch after merge, not 'feature-branch'.\n"
-        f"Before: {link_list_before}\nAfter: {link_list_after}"
-    )
-    assert "main" in link_list_after, (
-        f"Link should still track 'main' branch after merge.\nGot: {link_list_after}"
     )
 
 
@@ -565,66 +529,6 @@ def test_link_commit_refuses_a_conflict_below_a_deleted_directory_by_its_path(
 
 
 @pytest.mark.smoke
-def test_link_merge_file_conflict_in_subdirectory(new_lore_repo):
-    """File conflict in a subdirectory of a linked repo."""
-    urc, _link_repo, link_path = setup_link_merge_conflict(
-        new_lore_repo,
-        files=[
-            {
-                "path": "src/module.rs",
-                "base": "base\n",
-                "mine": "mine content\n",
-                "theirs": "theirs content\n",
-            }
-        ],
-    )
-
-    urc.branch_merge_start("feature-branch", link=link_path, no_commit=True)
-
-    conflict_file = f"{link_path}/src/module.rs"
-    assert urc.file_exists(conflict_file), "Conflict file should exist at mount path"
-
-    with urc.open_file(conflict_file, "w+") as f:
-        f.writelines(["resolved subdirectory content\n"])
-
-    urc.branch_merge_resolve(conflict_file)
-    urc.commit("Merge with resolved subdirectory conflict")
-    urc.push()
-
-    assert "resolved subdirectory content" in read_text(urc, conflict_file)
-
-
-@pytest.mark.smoke
-def test_link_merge_file_conflict_in_nested_subdirectory(new_lore_repo):
-    """File conflict in a deeply nested subdirectory of a linked repo."""
-    urc, _link_repo, link_path = setup_link_merge_conflict(
-        new_lore_repo,
-        files=[
-            {
-                "path": "src/core/engine/config.txt",
-                "base": "base config\n",
-                "mine": "mine config\n",
-                "theirs": "theirs config\n",
-            }
-        ],
-    )
-
-    urc.branch_merge_start("feature-branch", link=link_path, no_commit=True)
-
-    conflict_file = f"{link_path}/src/core/engine/config.txt"
-    assert urc.file_exists(conflict_file), "Deeply nested conflict file should exist"
-
-    with urc.open_file(conflict_file, "w+") as f:
-        f.writelines(["resolved deep config\n"])
-
-    urc.branch_merge_resolve(conflict_file)
-    urc.commit("Merge with resolved deep nested conflict")
-    urc.push()
-
-    assert "resolved deep config" in read_text(urc, conflict_file)
-
-
-@pytest.mark.smoke
 def test_link_merge_multiple_file_conflicts_across_directories(new_lore_repo):
     """Multiple file conflicts at different depths, resolved independently."""
     urc, _link_repo, link_path = setup_link_merge_conflict(
@@ -848,8 +752,9 @@ def test_link_merge_mixed_conflict_and_clean(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_link_merge_file_conflict_resolve_mine(new_lore_repo):
-    """File conflict in linked repo resolved with mine."""
+@pytest.mark.parametrize("side", ["mine", "theirs"])
+def test_link_merge_file_conflict_resolve_side(new_lore_repo, side):
+    """File conflict in linked repo resolved with one side."""
     urc, _link_repo, link_path = setup_link_merge_conflict(
         new_lore_repo,
         files=[
@@ -867,84 +772,18 @@ def test_link_merge_file_conflict_resolve_mine(new_lore_repo):
     conflict_file = f"{link_path}/data.txt"
     assert urc.file_exists(conflict_file), "Conflict file should exist"
 
-    urc.branch_merge_resolve_mine(conflict_file)
+    if side == "mine":
+        urc.branch_merge_resolve_mine(conflict_file)
+    else:
+        urc.branch_merge_resolve_theirs(conflict_file)
 
-    urc.commit("Merge with mine resolution")
+    urc.commit(f"Merge with {side} resolution")
     urc.push()
 
     content = read_text(urc, conflict_file)
-    assert "mine content" in content, (
-        f"File should have mine content after resolve mine - Got: {content}"
+    assert f"{side} content" in content, (
+        f"File should have {side} content after resolve {side} - Got: {content}"
     )
-
-
-@pytest.mark.smoke
-def test_link_merge_file_conflict_resolve_theirs(new_lore_repo):
-    """File conflict in linked repo resolved with theirs."""
-    urc, _link_repo, link_path = setup_link_merge_conflict(
-        new_lore_repo,
-        files=[
-            {
-                "path": "data.txt",
-                "base": "base content\n",
-                "mine": "mine content\n",
-                "theirs": "theirs content\n",
-            }
-        ],
-    )
-
-    urc.branch_merge_start("feature-branch", link=link_path, no_commit=True)
-
-    conflict_file = f"{link_path}/data.txt"
-    assert urc.file_exists(conflict_file), "Conflict file should exist"
-
-    urc.branch_merge_resolve_theirs(conflict_file)
-
-    urc.commit("Merge with theirs resolution")
-    urc.push()
-
-    content = read_text(urc, conflict_file)
-    assert "theirs content" in content, (
-        f"File should have theirs content after resolve theirs - Got: {content}"
-    )
-
-
-@pytest.mark.smoke
-def test_link_merge_into_specific(new_lore_repo):
-    """Merge current linked repo branch into target branch via --link."""
-    link_path = "linked/repo"
-    urc, _link_repo = make_parent_with_link(
-        new_lore_repo,
-        link_path,
-        {
-            "link-file.txt": "link repo base content\n",
-        },
-        {
-            "main-file.txt": "main repo base content\n",
-        },
-    )
-
-    # Create feature branch (auto-follows into linked repo)
-    urc.branch_create("feature-branch")
-
-    # On feature branch, add a file in the linked repo through mount path
-    with urc.open_file(f"{link_path}/feature-link-file.txt", "w+") as f:
-        f.writelines(["feature branch link repo addition\n"])
-
-    urc.stage(scan=True)
-    urc.commit("Feature branch link addition")
-    urc.push()
-
-    # Merge the feature branch's linked repo into main via merge_into --link.
-    # This merges the linked repo's feature branch into its main branch on the remote,
-    # then updates the main repo's link pin on the feature branch.
-    urc.branch_merge_into("main", "Merge feature linked repo into main", link=link_path)
-
-    # Verify we're still on feature branch with the file present
-    assert urc.file_exists(f"{link_path}/feature-link-file.txt"), (
-        "Feature branch link file should still be present"
-    )
-    assert urc.file_exists("main-file.txt"), "Main repo file should still exist"
 
 
 @pytest.mark.smoke

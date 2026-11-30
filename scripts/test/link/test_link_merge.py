@@ -138,6 +138,35 @@ def test_link_add_on_branch_merge_start(new_lore_repo):
         "Linked content should be cloned from the merged revision"
     )
 
+    # Without a registry entry the merged link node is unreachable: staging under
+    # the mount path fails with `Link not found`.
+    pin_before = link_pin(repo, source_repo.get_id())
+
+    linked_file = f"{link_path}/link-file.txt"
+    with repo.open_file(linked_file, "w+") as f:
+        f.writelines(["changed through the mount path after the merge\n"])
+
+    repo.stage(scan=True)
+    output = repo.commit("Change inside the merged link")
+    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
+    repo.push()
+
+    assert "changed through the mount path after the merge" in read_text(
+        repo, linked_file
+    ), "Committed content should remain on disk"
+
+    pin_after = link_pin(repo, source_repo.get_id())
+    assert pin_after != pin_before, (
+        "Committing into the merged link should advance its pin"
+    )
+
+    assert_crr_clean(
+        repo,
+        expected_files_present=[linked_file],
+        expected_files_absent=[],
+        expected_link_registry={source_repo.get_id(): True, link_path: True},
+    )
+
 
 @pytest.mark.smoke
 def test_link_add_on_branch_merge_into(new_lore_repo):
@@ -802,7 +831,7 @@ def test_link_added_on_branch_merge_abort_restores_the_working_tree(
     """Aborting a merge stopped on a conflict inside a link the merged branch adds removes the
     link with the merge."""
     link_path = "linked/repo"
-    repo, source_repo = link_added_on_branch_and_main_moved(
+    repo, _source_repo = link_added_on_branch_and_main_moved(
         new_lore_repo,
         link_path,
         "edited on feature\n",
@@ -930,48 +959,6 @@ def test_link_remount_with_content_change_undone_by_branch_merge_abort(
         "the abort should restore main's link content"
     )
     assert unstaged_entries(repo) == [], "the working tree should match the mount"
-
-
-@pytest.mark.smoke
-def test_link_add_on_branch_merge_start_link_usable(new_lore_repo):
-    """A merged-in link still stages and commits through its mount path.
-
-    Without a registry entry the link node is unreachable: staging under the
-    mount path fails with `Link not found`.
-    """
-    link_path = "linked/repo"
-    repo, source_repo = link_added_on_feature_branch(new_lore_repo, link_path)
-
-    repo.branch_switch("main")
-    repo.branch_merge_start("feature-branch", message="Merge feature-branch")
-    repo.push()
-
-    pin_before = link_pin(repo, source_repo.get_id())
-
-    linked_file = f"{link_path}/link-file.txt"
-    with repo.open_file(linked_file, "w+") as f:
-        f.writelines(["changed through the mount path after the merge\n"])
-
-    repo.stage(scan=True)
-    output = repo.commit("Change inside the merged link")
-    assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
-    repo.push()
-
-    assert "changed through the mount path after the merge" in read_text(
-        repo, linked_file
-    ), "Committed content should remain on disk"
-
-    pin_after = link_pin(repo, source_repo.get_id())
-    assert pin_after != pin_before, (
-        "Committing into the merged link should advance its pin"
-    )
-
-    assert_crr_clean(
-        repo,
-        expected_files_present=[linked_file],
-        expected_files_absent=[],
-        expected_link_registry={source_repo.get_id(): True, link_path: True},
-    )
 
 
 @pytest.mark.smoke

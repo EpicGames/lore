@@ -33,66 +33,46 @@ pytestmark = pytest.mark.own_vfs(
 
 
 @pytest.mark.smoke
-def test_link_add_rejects_source_path_inside_existing_mount(new_lore_repo):
-    """`sub/test` lives inside `sub`, so both mounts would materialize
-    `sub/test/inner.txt` on disk, each under its own pin.
+@pytest.mark.parametrize(
+    "first, second, named",
+    [
+        (
+            ("vendor/whole", "sub"),
+            ("vendor/part", "SUB/test"),
+            ["vendor/part", "sub/test", "vendor/whole"],
+        ),
+        (("vendor/part", "sub/test"), ("vendor/whole", "sub"), []),
+        (("vendor/all", "/"), ("vendor/part", "sub/test"), []),
+    ],
+    ids=["inside", "containing", "under-root"],
+)
+def test_link_add_rejects_an_overlapping_source_path(
+    new_lore_repo, first, second, named
+):
+    """A second mount of one repository whose source path lies inside or contains the
+    first's, or any source path when the first mounts the root, would materialize the same
+    files twice, each under its own pin.
 
-    The argument is spelled in a different case from the stored path, which
-    resolves to the same node, so the comparison has to run on the stored path.
+    A source path spelled in a different case from the stored path resolves to the same
+    node, so the comparison has to run on the stored path. The root is the empty stored
+    path, which no prefix comparison matches.
     """
     parent, link_repo = parent_and_link_for_overlap(new_lore_repo)
+    (first_mount, first_source), (second_mount, second_source) = first, second
 
-    parent.link_add("vendor/whole", link_repo.get_id(), "sub")
-    parent.commit("Add link at vendor/whole")
+    parent.link_add(first_mount, link_repo.get_id(), first_source)
+    parent.commit(f"Add link at {first_mount}")
     parent.push()
 
     with pytest.raises(OverlappingLinkError) as failure:
-        parent.link_add("vendor/part", link_repo.get_id(), "SUB/test")
+        parent.link_add(second_mount, link_repo.get_id(), second_source)
 
     error = error_line(failure)
-    for path in ("vendor/part", "sub/test", "vendor/whole"):
+    for path in named:
         assert path in error, error
 
-    assert source_paths_by_link_path(parent) == {"vendor/whole": "sub"}, (
+    assert source_paths_by_link_path(parent) == {first_mount: first_source}, (
         "A refused link add must leave the registry holding only the first mount"
-    )
-
-
-@pytest.mark.smoke
-def test_link_add_rejects_source_path_containing_existing_mount(new_lore_repo):
-    """The check is symmetric: mounting `sub` when `sub/test` is already mounted
-    from the same repository is refused too.
-    """
-    parent, link_repo = parent_and_link_for_overlap(new_lore_repo)
-
-    parent.link_add("vendor/part", link_repo.get_id(), "sub/test")
-    parent.commit("Add link at vendor/part")
-    parent.push()
-
-    with pytest.raises(OverlappingLinkError):
-        parent.link_add("vendor/whole", link_repo.get_id(), "sub")
-
-    assert source_paths_by_link_path(parent) == {"vendor/part": "sub/test"}, (
-        "A refused link add must leave the registry holding only the first mount"
-    )
-
-
-@pytest.mark.smoke
-def test_link_add_rejects_nesting_under_a_root_mount(new_lore_repo):
-    """A root mount exposes every subtree, so any other source path nests under
-    it. The root is the empty stored path, which no prefix comparison matches.
-    """
-    parent, link_repo = parent_and_link_for_overlap(new_lore_repo)
-
-    parent.link_add("vendor/all", link_repo.get_id(), "/")
-    parent.commit("Add root mount")
-    parent.push()
-
-    with pytest.raises(OverlappingLinkError):
-        parent.link_add("vendor/part", link_repo.get_id(), "sub/test")
-
-    assert source_paths_by_link_path(parent) == {"vendor/all": "/"}, (
-        "A refused link add must leave the registry holding only the root mount"
     )
 
 

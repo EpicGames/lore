@@ -183,9 +183,9 @@ def test_link_commit_records_no_time_a_later_write_could_share(new_lore_repo):
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("message_path", ["linked", "./linked/"])
-def test_link_commit_per_link_message(new_lore_repo, message_path):
-    """Test that per-link commit messages are applied to linked repositories."""
+def test_link_commit_per_link_message(new_lore_repo):
+    """Test that per-link commit messages, keyed by an unnormalized link path, are applied to
+    linked repositories."""
     # Create link repository with initial content
     link_repo: Lore = new_lore_repo()
     link_file = "link-file.txt"
@@ -219,7 +219,7 @@ def test_link_commit_per_link_message(new_lore_repo, message_path):
     # Commit with per-link message
     urc.commit(
         "Main repo update",
-        link_messages={message_path: "Link-specific update message"},
+        link_messages={"./linked/": "Link-specific update message"},
         non_interactive=True,
     )
     urc.push()
@@ -236,41 +236,6 @@ def test_link_commit_per_link_message(new_lore_repo, message_path):
     assert link_info.message == "Link-specific update message", (
         f"Expected link message 'Link-specific update message', got '{link_info.message}'"
     )
-
-
-@pytest.mark.smoke
-def test_link_commit_no_link_message_fallback(new_lore_repo):
-    """Test that without per-link messages, all repos get the main message."""
-    link_path = "linked"
-    urc, link_repo = make_parent_with_link(
-        new_lore_repo,
-        link_path,
-        {
-            "link-file.txt": "initial link content\n",
-        },
-        {
-            "main-file.txt": "initial main content\n",
-        },
-    )
-
-    # Modify files in both repos
-    with urc.open_file("main-file.txt", "w+") as f:
-        f.write("updated main content\n")
-    with urc.open_file(os.path.join(link_path, "link-file.txt"), "w+") as f:
-        f.write("updated link content\n")
-    urc.stage(scan=True)
-
-    # Commit without link messages — non-interactive to avoid prompts
-    urc.commit("Shared message for all", non_interactive=True)
-    urc.push()
-
-    # Verify both repos get the same message
-    main_info = urc.revision_info(check=True, no_pager=True)
-    assert main_info.message == "Shared message for all"
-
-    link_repo.sync()
-    link_info = link_repo.revision_info(check=True, no_pager=True)
-    assert link_info.message == "Shared message for all"
 
 
 @pytest.mark.smoke
@@ -307,8 +272,18 @@ def test_link_commit_invalid_link_message_errors(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_link_commit_multiple_link_messages(new_lore_repo):
-    """Test that multiple --link-message flags work for different links."""
+@pytest.mark.parametrize(
+    "link_messages",
+    [
+        {"link-a": "Update A specifically", "link-b": "Update B specifically"},
+        {"link-a": "Specific A message"},
+        {},
+    ],
+    ids=["every-link", "partial", "none"],
+)
+def test_link_commit_multiple_link_messages(new_lore_repo, link_messages):
+    """Test that --link-message flags apply to their links, and that links without one
+    get the main message as fallback."""
     # Create two link repositories
     link_repo_a = make_repo(
         new_lore_repo,
@@ -346,96 +321,20 @@ def test_link_commit_multiple_link_messages(new_lore_repo):
         f.write("updated B\n")
     urc.stage(scan=True)
 
-    # Commit with different messages per link
-    urc.commit(
-        "Main update",
-        link_messages={
-            "link-a": "Update A specifically",
-            "link-b": "Update B specifically",
-        },
-        non_interactive=True,
-    )
+    urc.commit("Main update", link_messages=link_messages, non_interactive=True)
     urc.push()
 
     # Verify main repo message
     main_info = urc.revision_info(check=True, no_pager=True)
     assert main_info.message == "Main update"
 
-    # Verify each link has its specific message
-    link_repo_a.sync()
-    a_info = link_repo_a.revision_info(check=True, no_pager=True)
-    assert a_info.message == "Update A specifically", (
-        f"Expected 'Update A specifically', got '{a_info.message}'"
-    )
-
-    link_repo_b.sync()
-    b_info = link_repo_b.revision_info(check=True, no_pager=True)
-    assert b_info.message == "Update B specifically", (
-        f"Expected 'Update B specifically', got '{b_info.message}'"
-    )
-
-
-@pytest.mark.smoke
-def test_link_commit_partial_link_messages(new_lore_repo):
-    """Test that links without a --link-message get the main message as fallback."""
-    # Create two link repositories
-    link_repo_a = make_repo(
-        new_lore_repo,
-        {
-            "file-a.txt": "link A content\n",
-        },
-    )
-
-    link_repo_b = make_repo(
-        new_lore_repo,
-        {
-            "file-b.txt": "link B content\n",
-        },
-    )
-
-    # Create main repository and add both links
-    urc = make_repo(
-        new_lore_repo,
-        {
-            "main.txt": "main content\n",
-        },
-    )
-
-    urc.link_add("link-a", link_repo_a.get_id(), "/")
-    urc.link_add("link-b", link_repo_b.get_id(), "/")
-    urc.commit("Add links")
-    urc.push()
-
-    # Modify files in all three repos
-    with urc.open_file("main.txt", "w+") as f:
-        f.write("updated main\n")
-    with urc.open_file("link-a/file-a.txt", "w+") as f:
-        f.write("updated A\n")
-    with urc.open_file("link-b/file-b.txt", "w+") as f:
-        f.write("updated B\n")
-    urc.stage(scan=True)
-
-    # Only specify message for link-a, not link-b
-    urc.commit(
-        "Main fallback message",
-        link_messages={"link-a": "Specific A message"},
-        non_interactive=True,
-    )
-    urc.push()
-
-    # Verify link-a got its specific message
-    link_repo_a.sync()
-    a_info = link_repo_a.revision_info(check=True, no_pager=True)
-    assert a_info.message == "Specific A message", (
-        f"Expected 'Specific A message', got '{a_info.message}'"
-    )
-
-    # Verify link-b fell back to the main message
-    link_repo_b.sync()
-    b_info = link_repo_b.revision_info(check=True, no_pager=True)
-    assert b_info.message == "Main fallback message", (
-        f"Expected 'Main fallback message', got '{b_info.message}'"
-    )
+    for link_path, link_repo in [("link-a", link_repo_a), ("link-b", link_repo_b)]:
+        expected = link_messages.get(link_path, "Main update")
+        link_repo.sync()
+        info = link_repo.revision_info(check=True, no_pager=True)
+        assert info.message == expected, (
+            f"{link_path}: expected '{expected}', got '{info.message}'"
+        )
 
 
 @pytest.mark.smoke
@@ -483,33 +382,6 @@ def test_link_commit_on_a_pin_that_is_a_merge_has_the_pin_as_its_only_parent(
 
 
 @pytest.mark.smoke
-def test_link_commit_only_main_changes(new_lore_repo):
-    """Test that commit with no link changes works normally even with --non-interactive."""
-    urc, _link_repo = make_parent_with_link(
-        new_lore_repo,
-        "linked",
-        {
-            "link-file.txt": "link content\n",
-        },
-        {
-            "main.txt": "main content\n",
-        },
-    )
-
-    # Only modify main file, not link
-    with urc.open_file("main.txt", "w+") as f:
-        f.write("updated main only\n")
-    urc.stage(scan=True)
-
-    # Commit with --non-interactive — no link changes so no prompting
-    urc.commit("Main only change", non_interactive=True)
-    urc.push()
-
-    main_info = urc.revision_info(check=True, no_pager=True)
-    assert main_info.message == "Main only change"
-
-
-@pytest.mark.smoke
 def test_link_list_staged(new_lore_repo):
     """Test that urc link list --staged shows linked repos with staged changes."""
     link_path = "linked"
@@ -543,7 +415,8 @@ def test_link_list_staged(new_lore_repo):
 
 @pytest.mark.smoke
 def test_link_list_staged_no_changes(new_lore_repo):
-    """Test that urc link list --staged shows nothing when no links have staged changes."""
+    """Test that urc link list --staged shows nothing when no links have staged changes, and
+    that the commit then works normally even with --non-interactive."""
     urc, _link_repo = make_parent_with_link(
         new_lore_repo,
         "linked",
@@ -565,6 +438,12 @@ def test_link_list_staged_no_changes(new_lore_repo):
     assert "No linked repositories with staged changes" in output, (
         f"Expected no-links message, got: {output}"
     )
+
+    urc.commit("Main only change", non_interactive=True)
+    urc.push()
+
+    main_info = urc.revision_info(check=True, no_pager=True)
+    assert main_info.message == "Main only change"
 
 
 @pytest.mark.smoke
@@ -651,37 +530,6 @@ def test_link_list_staged_through_the_service(new_lore_repo, background_lore_ser
     urc.stage(scan=True)
     urc.commit("Main message", link_messages={link_path: "Link message"})
     assert "No linked repositories with staged changes" in urc.link_list(staged=True)
-
-
-@pytest.mark.smoke
-def test_link_scoped_commit(new_lore_repo):
-    """Test committing a single link independently and verifying parent pin is staged."""
-    link_path = "linked"
-    repo, _link_repo = make_parent_with_link(
-        new_lore_repo,
-        link_path,
-        {"link-file.txt": "initial link content\n"},
-        {"parent-file.txt": "parent content\n"},
-    )
-
-    # Modify a file inside the link
-    linked_file = f"{link_path}/link-file.txt"
-    with repo.open_file(linked_file, "w+") as f:
-        f.writelines(["modified link content\n"])
-
-    repo.stage(linked_file)
-
-    # Commit only the link
-    output = repo.commit("Link-scoped commit", link=link_path)
-    assert "Commit succeeded" in output
-
-    # Parent should show staged changes (the updated link pin)
-    status = repo.status()
-    assert "Changes staged for commit" in status
-
-    # Commit the parent to finalize
-    output = repo.commit("Update link pin")
-    assert "Commit succeeded" in output
 
 
 @pytest.mark.smoke

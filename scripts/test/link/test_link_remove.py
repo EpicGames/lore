@@ -15,7 +15,14 @@ pytestmark = pytest.mark.own_vfs(
 
 
 @pytest.mark.smoke
-def test_link_remove_keeps_uncommitted_local_edit(new_lore_repo):
+@pytest.mark.parametrize(
+    "staged, mount",
+    [(False, "libs/shared"), (True, "libs/shared"), (False, "libs/SHARED")],
+    ids=["unstaged", "staged", "case-differs"],
+)
+def test_link_remove_keeps_local_edit(new_lore_repo, staged, mount):
+    """`link remove` is refused while a file under the mount holds a local edit, staged or
+    not, however the mount's case is spelled: unlinking would take the edit with it."""
     link_path = "libs/shared"
     edited_file = f"{link_path}/deep/inner.txt"
     parent_repo, _link_repo = make_parent_with_link(
@@ -23,33 +30,16 @@ def test_link_remove_keeps_uncommitted_local_edit(new_lore_repo):
     )
 
     parent_repo.write_files({edited_file: "locally edited\n"})
+    if staged:
+        parent_repo.stage(edited_file)
 
     with pytest.raises(LocalModificationsError):
-        parent_repo.link_remove(link_path)
+        parent_repo.link_remove(mount)
 
-    assert parent_repo.file_exists(edited_file)
     assert read_text(parent_repo, edited_file) == "locally edited\n"
     assert link_path in parent_repo.link_list(), (
         "A refused remove must leave the link in place"
     )
-
-
-@pytest.mark.smoke
-def test_link_remove_keeps_staged_local_edit(new_lore_repo):
-    """A staged edit is still uncommitted, and unlinking would take it with it."""
-    link_path = "libs/shared"
-    edited_file = f"{link_path}/deep/inner.txt"
-    parent_repo, _link_repo = make_parent_with_link(
-        new_lore_repo, link_path, {"deep/inner.txt": "pinned content\n"}
-    )
-
-    parent_repo.write_files({edited_file: "locally edited\n"})
-    parent_repo.stage(edited_file)
-
-    with pytest.raises(LocalModificationsError):
-        parent_repo.link_remove(link_path)
-
-    assert read_text(parent_repo, edited_file) == "locally edited\n"
 
 
 @pytest.mark.smoke
@@ -72,23 +62,6 @@ def test_link_remove_keeps_untracked_file_under_mount(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_link_remove_refuses_when_path_case_differs(new_lore_repo):
-    """Node lookup is case-insensitive, so the guard has to be too."""
-    link_path = "libs/shared"
-    edited_file = f"{link_path}/deep/inner.txt"
-    parent_repo, _link_repo = make_parent_with_link(
-        new_lore_repo, link_path, {"deep/inner.txt": "pinned content\n"}
-    )
-
-    parent_repo.write_files({edited_file: "locally edited\n"})
-
-    with pytest.raises(LocalModificationsError):
-        parent_repo.link_remove("libs/SHARED")
-
-    assert read_text(parent_repo, edited_file) == "locally edited\n"
-
-
-@pytest.mark.smoke
 def test_link_remove_force_discards_local_edit(new_lore_repo):
     link_path = "libs/shared"
     edited_file = f"{link_path}/deep/inner.txt"
@@ -107,23 +80,10 @@ def test_link_remove_force_discards_local_edit(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_link_remove_takes_a_case_variant_of_a_pinned_file(new_lore_repo):
-    """A file spelled in another case holding the pinned content is no local work."""
-    link_path = "libs/shared"
-    parent_repo, _link_repo = make_parent_with_link(
-        new_lore_repo, link_path, {"deep/inner.txt": "pinned content\n"}
-    )
-
-    parent_repo.move(f"{link_path}/deep/inner.txt", f"{link_path}/deep/Inner.txt")
-
-    parent_repo.link_remove(link_path)
-
-    assert "No links found in this repository" in parent_repo.link_list()
-
-
-@pytest.mark.smoke
-def test_link_remove_keeps_a_modified_case_variant_of_a_pinned_file(new_lore_repo):
-    """A file spelled in another case holding other content than the pinned file is local work."""
+@pytest.mark.parametrize("edited", [False, True], ids=["unchanged", "edited"])
+def test_link_remove_of_a_case_variant_of_a_pinned_file(new_lore_repo, edited):
+    """A file spelled in another case is local work only when it holds other content than the
+    pinned file."""
     link_path = "libs/shared"
     parent_repo, _link_repo = make_parent_with_link(
         new_lore_repo, link_path, {"deep/inner.txt": "pinned content\n"}
@@ -131,11 +91,14 @@ def test_link_remove_keeps_a_modified_case_variant_of_a_pinned_file(new_lore_rep
 
     variant = f"{link_path}/deep/Inner.txt"
     parent_repo.move(f"{link_path}/deep/inner.txt", variant)
-    parent_repo.write_files({variant: "locally edited\n"})
-    with pytest.raises(LocalModificationsError):
+    if edited:
+        parent_repo.write_files({variant: "locally edited\n"})
+        with pytest.raises(LocalModificationsError):
+            parent_repo.link_remove(link_path)
+        assert read_text(parent_repo, variant) == "locally edited\n"
+    else:
         parent_repo.link_remove(link_path)
-
-    assert read_text(parent_repo, variant) == "locally edited\n"
+        assert "No links found in this repository" in parent_repo.link_list()
 
 
 @pytest.mark.smoke

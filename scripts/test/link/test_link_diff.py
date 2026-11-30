@@ -47,7 +47,7 @@ def test_link_add_diff_reports_link_only(new_lore_repo):
     The negative-proof half is a contract assertion; on its own it would
     also pass if `file diff` were broken in some unrelated way. The
     walker's liveness is pinned by the symmetric content tests
-    (`test_link_diff_file_added_in_linked_repo` and siblings), which prove
+    (`test_link_diff_file_changed_in_linked_repo`), which prove
     `file diff` does emit hunks when the linked repository's content
     actually changes.
     """
@@ -263,71 +263,45 @@ def test_link_remove_diff_reports_link_only(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_link_diff_file_added_in_linked_repo(new_lore_repo):
-    """When a link is updated and the new pin adds a new file inside the
-    linked repository, `lore file diff` against the pin-bump must show the
-    added file as an addition under the link path.
+@pytest.mark.parametrize(
+    "v1, v2, expected",
+    [
+        (
+            {"existing.txt": "already here\n"},
+            {"new.txt": "brand new content\n"},
+            ["--- /dev/null\n+++ libs/shared/new.txt", "+brand new content"],
+        ),
+        (
+            {"shared.txt": "before\n"},
+            {"shared.txt": "after\n"},
+            [
+                "--- libs/shared/shared.txt",
+                "+++ libs/shared/shared.txt",
+                "-before",
+                "+after",
+            ],
+        ),
+        (
+            {"keep.txt": "keep me\n", "doomed.txt": "delete me\n"},
+            {"doomed.txt": None},
+            ["--- libs/shared/doomed.txt", "+++ /dev/null", "-delete me"],
+        ),
+    ],
+    ids=["added", "modified", "removed"],
+)
+def test_link_diff_file_changed_in_linked_repo(new_lore_repo, v1, v2, expected):
+    """When a link is updated and the new pin adds, modifies or removes a file
+    inside the linked repository, `lore file diff` against the pin-bump must
+    show that change, with its content, under the link path.
     """
-    # Link target with two revisions: P1 has only "existing.txt"; P2 also
-    # contains "new.txt".
-    link_repo = make_repo(
-        new_lore_repo,
-        {
-            "existing.txt": "already here\n",
-        },
-    )
+    link_repo = make_repo(new_lore_repo, v1)
     pin_v1 = link_repo.branch_info().local_latest
 
-    with link_repo.open_file("new.txt", "w+") as f:
-        f.writelines(["brand new content\n"])
-    link_repo.stage(scan=True)
-    link_repo.commit("add new file")
-    link_repo.push()
-    pin_v2 = link_repo.branch_info().local_latest
-
-    parent_repo = make_repo(new_lore_repo, {"README.txt": "baseline\n"})
-    link_path = "libs/shared"
-    added_file = f"{link_path}/new.txt"
-
-    parent_repo.link_add(link_path, link_repo.get_id(), "/", pin=pin_v1)
-    parent_repo.commit("Add link@v1")
-    parent_repo.push()
-    pre_update_revision = parent_repo.branch_info().local_latest
-
-    parent_repo.link_update(link_path, pin=pin_v2)
-    parent_repo.commit("Bump link to v2")
-    parent_repo.push()
-
-    output = parent_repo.file_diff(source=pre_update_revision, no_pager=True)
-
-    expected_header = f"--- /dev/null\n+++ {added_file}"
-    assert expected_header in output, (
-        "lore file diff must report the newly-added file inside the link "
-        f"as added.\nExpected to contain:\n{expected_header}\n"
-        f"Output:\n{output}"
-    )
-    assert "+brand new content" in output, (
-        "lore file diff must include the added file's content as additions."
-        f"\nOutput:\n{output}"
-    )
-
-
-@pytest.mark.smoke
-def test_link_diff_file_modified_in_linked_repo(new_lore_repo):
-    """When a link is updated and the new pin modifies an existing file
-    inside the linked repository, `lore file diff` must show that file as
-    modified under the link path with the correct hunk content.
-    """
-    link_repo = make_repo(
-        new_lore_repo,
-        {
-            "shared.txt": "before\n",
-        },
-    )
-    pin_v1 = link_repo.branch_info().local_latest
-
-    with link_repo.open_file("shared.txt", "w+") as f:
-        f.writelines(["after\n"])
+    for path, content in v2.items():
+        if content is None:
+            link_repo.remove_file(path)
+        else:
+            link_repo.write_files({path: content})
     link_repo.stage(scan=True)
     link_repo.commit("v2")
     link_repo.push()
@@ -335,7 +309,6 @@ def test_link_diff_file_modified_in_linked_repo(new_lore_repo):
 
     parent_repo = make_repo(new_lore_repo, {"README.txt": "baseline\n"})
     link_path = "libs/shared"
-    modified_file = f"{link_path}/shared.txt"
 
     parent_repo.link_add(link_path, link_repo.get_id(), "/", pin=pin_v1)
     parent_repo.commit("Add link@v1")
@@ -348,67 +321,11 @@ def test_link_diff_file_modified_in_linked_repo(new_lore_repo):
 
     output = parent_repo.file_diff(source=pre_update_revision, no_pager=True)
 
-    assert f"+++ {modified_file}" in output, (
-        "lore file diff must report the modified linked file under its "
-        f"link path.\nOutput:\n{output}"
-    )
-    assert f"--- {modified_file}" in output, (
-        "lore file diff must report the modified linked file's source "
-        f"side under its link path.\nOutput:\n{output}"
-    )
-    assert "-before" in output and "+after" in output, (
-        f"lore file diff must include the modified content hunk.\nOutput:\n{output}"
-    )
-
-
-@pytest.mark.smoke
-def test_link_diff_file_removed_in_linked_repo(new_lore_repo):
-    """When a link is updated and the new pin removes a file inside the
-    linked repository, `lore file diff` must show that file as removed
-    under the link path.
-    """
-    link_repo = make_repo(
-        new_lore_repo,
-        {
-            "keep.txt": "keep me\n",
-            "doomed.txt": "delete me\n",
-        },
-    )
-    pin_v1 = link_repo.branch_info().local_latest
-
-    link_repo.remove_file("doomed.txt")
-    link_repo.stage(scan=True)
-    link_repo.commit("v2 removes doomed.txt")
-    link_repo.push()
-    pin_v2 = link_repo.branch_info().local_latest
-
-    parent_repo = make_repo(new_lore_repo, {"README.txt": "baseline\n"})
-    link_path = "libs/shared"
-    removed_file = f"{link_path}/doomed.txt"
-
-    parent_repo.link_add(link_path, link_repo.get_id(), "/", pin=pin_v1)
-    parent_repo.commit("Add link@v1")
-    parent_repo.push()
-    pre_update_revision = parent_repo.branch_info().local_latest
-
-    parent_repo.link_update(link_path, pin=pin_v2)
-    parent_repo.commit("Bump link to v2")
-    parent_repo.push()
-
-    output = parent_repo.file_diff(source=pre_update_revision, no_pager=True)
-
-    assert f"--- {removed_file}" in output, (
-        "lore file diff must report the removed linked file under its "
-        f"link path.\nOutput:\n{output}"
-    )
-    assert "+++ /dev/null" in output, (
-        "lore file diff must report a deletion target of /dev/null for the "
-        f"removed linked file.\nOutput:\n{output}"
-    )
-    assert "-delete me" in output, (
-        f"lore file diff must include the removed file's content as a deletion."
-        f"\nOutput:\n{output}"
-    )
+    for fragment in expected:
+        assert fragment in output, (
+            f"lore file diff must report {fragment!r} under the link path."
+            f"\nOutput:\n{output}"
+        )
 
 
 @pytest.mark.smoke
@@ -693,134 +610,47 @@ def test_thin_client_tree_discriminates_tracking_from_pinned(
     )
 
 
-@pytest.mark.smoke
-def test_thin_client_diff_reports_tracking_on_added_link(
-    new_lore_repo, lore_grpc_target
-):
-    """Adding a tracking link is reported as a tracking link entry on the
-    thin-client revision diff."""
-    link_repo = make_repo(new_lore_repo, {"inner.txt": "initial content\n"})
-    repo = make_repo(new_lore_repo, {"own.txt": "initial content\n"})
-
-    repository_id, before = wire_identity(repo)
-
-    link_path = "linked"
-    repo.link_add(link_path, link_repo.get_id(), "/")
-    repo.commit()
-    repo.push()
-
-    _, after = wire_identity(repo)
-    changes = revision_diff(lore_grpc_target, repository_id, before, after)
-
-    mount_changes = changes_at_mount(changes, link_path)
-    assert mount_changes, f"Mount path must be reported as a link entry, got {changes}"
-    assert all(change.action == ACTION_ADD for change in mount_changes), (
-        f"A newly mounted link must be reported as an add, got {mount_changes}"
-    )
-    assert all(change.tracking for change in mount_changes), (
-        f"A link following its parent's branch must report tracking, "
-        f"got {mount_changes}"
-    )
-
-
-@pytest.mark.smoke
-def test_thin_client_diff_reports_tracking_on_removed_link(
-    new_lore_repo, lore_grpc_target
-):
-    """Removing a tracking link reports tracking on the delete entry. A delete
-    resolves against the "from" side, the only action that does."""
-    link_repo = make_repo(new_lore_repo, {"inner.txt": "initial content\n"})
-    repo = make_repo(new_lore_repo, {"own.txt": "initial content\n"})
-
-    link_path = "linked"
-    repo.link_add(link_path, link_repo.get_id(), "/")
-    repo.commit()
-    repo.push()
-
-    repository_id, before = wire_identity(repo)
-
-    repo.link_remove(link_path)
-    repo.commit()
-    repo.push()
-
-    _, after = wire_identity(repo)
-    changes = revision_diff(lore_grpc_target, repository_id, before, after)
-
-    mount_changes = changes_at_mount(changes, link_path)
-    assert mount_changes, f"Mount path must be reported as a link entry, got {changes}"
-    assert all(change.action == ACTION_DELETE for change in mount_changes), (
-        f"A removed link must be reported as a delete, got {mount_changes}"
-    )
-    assert all(change.tracking for change in mount_changes), (
-        f"A link following its parent's branch must report tracking, "
-        f"got {mount_changes}"
-    )
-
-
-@pytest.mark.smoke
-def test_thin_client_diff_reports_tracking_on_moved_pin(
-    new_lore_repo, lore_grpc_target
-):
-    """Committing content through a tracking link moves its pin, and the pin
-    move is reported as a tracking link entry on the thin-client revision
-    diff, while the parent's own file change is not."""
-    link_repo = make_repo(new_lore_repo, {"inner.txt": "initial content\n"})
-    repo = make_repo(new_lore_repo, {"own.txt": "initial content\n"})
-
-    link_path = "linked"
-    repo.link_add(link_path, link_repo.get_id(), "/")
-    repo.commit()
-    repo.push()
-
-    repository_id, before = wire_identity(repo)
-
-    with repo.open_file(os.path.join(link_path, "inner.txt"), "w+") as output_file:
-        output_file.writelines(["linked content, revised\n"])
-    with repo.open_file("own.txt", "w+") as output_file:
-        output_file.writelines(["parent content, revised\n"])
-    repo.stage(scan=True)
-    repo.commit()
-    repo.push()
-
-    _, after = wire_identity(repo)
-    changes = revision_diff(lore_grpc_target, repository_id, before, after)
-
-    mount_changes = changes_at_mount(changes, link_path)
-    assert mount_changes, (
-        f"Moved pin must be reported as a link entry for the mount path, got {changes}"
-    )
-    assert all(change.tracking for change in mount_changes), (
-        f"A link following its parent's branch must report tracking, "
-        f"got {mount_changes}"
-    )
-
-    own_changes = [change for change in changes if change.path == "own.txt"]
-    assert own_changes, f"Parent's own file change missing from diff: {changes}"
-    assert all(change.tracking is False for change in own_changes), (
-        f"Tracking is a link property, so a file change must report False, "
-        f"got {own_changes}"
-    )
-
-
 # ---------------------------------------------------------------------------
 # Link partitions on the thin-client wire.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.smoke
-def test_thin_client_diff_partitions_added_link_under_linked_repository(
-    new_lore_repo, lore_grpc_target
+@pytest.mark.parametrize(
+    "how, action",
+    [("added", ACTION_ADD), ("removed", ACTION_DELETE), ("moved", None)],
+    ids=["added", "removed", "moved"],
+)
+def test_thin_client_diff_reports_a_tracking_link_under_linked_repository(
+    new_lore_repo, lore_grpc_target, how, action
 ):
-    """A newly mounted link is the only diff entry for its mount path, and the
-    content it names is a revision of the linked repository, so the entry must
-    be partitioned there for a consumer to find that revision."""
+    """Adding or removing a tracking link, or committing content through it to move its pin,
+    is reported as a tracking link entry on the thin-client revision diff. The content it names
+    is a revision of the linked repository, so the entry must be partitioned there for a
+    consumer to find that revision. A delete resolves against the "from" side, the only action
+    that does. The parent's own file change is neither tracking nor in the linked repository's
+    partition."""
     link_repo = make_repo(new_lore_repo, {"inner.txt": "initial content\n"})
     repo = make_repo(new_lore_repo, {"own.txt": "initial content\n"})
 
+    link_path = "linked"
+    if how != "added":
+        repo.link_add(link_path, link_repo.get_id(), "/")
+        repo.commit()
+        repo.push()
+
     repository_id, before = wire_identity(repo)
 
-    link_path = "linked"
-    repo.link_add(link_path, link_repo.get_id(), "/")
+    if how == "added":
+        repo.link_add(link_path, link_repo.get_id(), "/")
+    elif how == "removed":
+        repo.link_remove(link_path)
+    else:
+        with repo.open_file(os.path.join(link_path, "inner.txt"), "w+") as output_file:
+            output_file.writelines(["linked content, revised\n"])
+        with repo.open_file("own.txt", "w+") as output_file:
+            output_file.writelines(["parent content, revised\n"])
+        repo.stage(scan=True)
     repo.commit()
     repo.push()
 
@@ -829,95 +659,30 @@ def test_thin_client_diff_partitions_added_link_under_linked_repository(
 
     mount_changes = changes_at_mount(changes, link_path)
     assert mount_changes, f"Mount path must be reported as a link entry, got {changes}"
-    assert all(change.action == ACTION_ADD for change in mount_changes), (
-        f"A newly mounted link must be reported as an add, got {mount_changes}"
+    if action is not None:
+        assert all(change.action == action for change in mount_changes), (
+            f"A {how} link must be reported with action {action}, got {mount_changes}"
+        )
+    assert all(change.tracking for change in mount_changes), (
+        f"A link following its parent's branch must report tracking, "
+        f"got {mount_changes}"
     )
     assert all(change.partition == link_repo.get_id() for change in mount_changes), (
         f"A link entry's content is a revision of the linked repository "
         f"{link_repo.get_id()}, so it must be partitioned there, got {mount_changes}"
     )
 
-
-@pytest.mark.smoke
-def test_thin_client_diff_partitions_removed_link_under_linked_repository(
-    new_lore_repo, lore_grpc_target
-):
-    """A removed link names the revision it was pinned to, which still lives in
-    the linked repository, so the delete entry must be partitioned there. A
-    delete resolves against the "from" side, the only action that does."""
-    link_repo = make_repo(new_lore_repo, {"inner.txt": "initial content\n"})
-    repo = make_repo(new_lore_repo, {"own.txt": "initial content\n"})
-
-    link_path = "linked"
-    repo.link_add(link_path, link_repo.get_id(), "/")
-    repo.commit()
-    repo.push()
-
-    repository_id, before = wire_identity(repo)
-
-    repo.link_remove(link_path)
-    repo.commit()
-    repo.push()
-
-    _, after = wire_identity(repo)
-    changes = revision_diff(lore_grpc_target, repository_id, before, after)
-
-    mount_changes = changes_at_mount(changes, link_path)
-    assert mount_changes, f"Mount path must be reported as a link entry, got {changes}"
-    assert all(change.action == ACTION_DELETE for change in mount_changes), (
-        f"A removed link must be reported as a delete, got {mount_changes}"
-    )
-    assert all(change.partition == link_repo.get_id() for change in mount_changes), (
-        f"A removed link's content is the revision of the linked repository "
-        f"{link_repo.get_id()} it was pinned to, so it must be partitioned there, "
-        f"got {mount_changes}"
-    )
-
-
-@pytest.mark.smoke
-def test_thin_client_diff_partitions_moved_pin_under_linked_repository(
-    new_lore_repo, lore_grpc_target
-):
-    """Committing through a link moves its pin, and every entry the diff reports
-    for the mount path must agree on the linked repository as its partition,
-    while the parent's own file stays in the parent's."""
-    link_repo = make_repo(new_lore_repo, {"inner.txt": "initial content\n"})
-    repo = make_repo(new_lore_repo, {"own.txt": "initial content\n"})
-
-    link_path = "linked"
-    repo.link_add(link_path, link_repo.get_id(), "/")
-    repo.commit()
-    repo.push()
-
-    repository_id, before = wire_identity(repo)
-
-    with repo.open_file(os.path.join(link_path, "inner.txt"), "w+") as output_file:
-        output_file.writelines(["linked content, revised\n"])
-    with repo.open_file("own.txt", "w+") as output_file:
-        output_file.writelines(["parent content, revised\n"])
-    repo.stage(scan=True)
-    repo.commit()
-    repo.push()
-
-    _, after = wire_identity(repo)
-    changes = revision_diff(lore_grpc_target, repository_id, before, after)
-
-    mount_changes = changes_at_mount(changes, link_path)
-    assert mount_changes, (
-        f"Moved pin must be reported as a link entry for the mount path, got {changes}"
-    )
-    assert all(change.partition == link_repo.get_id() for change in mount_changes), (
-        f"A moved pin names revisions of the linked repository "
-        f"{link_repo.get_id()}, so every entry for the mount path must be "
-        f"partitioned there, got {mount_changes}"
-    )
-
-    own_changes = [change for change in changes if change.path == "own.txt"]
-    assert own_changes, f"Parent's own file change missing from diff: {changes}"
-    assert all(change.partition == repo.get_id() for change in own_changes), (
-        f"The parent's own file lives in {repo.get_id()}, so its change must be "
-        f"partitioned there, got {own_changes}"
-    )
+    if how == "moved":
+        own_changes = [change for change in changes if change.path == "own.txt"]
+        assert own_changes, f"Parent's own file change missing from diff: {changes}"
+        assert all(change.tracking is False for change in own_changes), (
+            f"Tracking is a link property, so a file change must report False, "
+            f"got {own_changes}"
+        )
+        assert all(change.partition == repo.get_id() for change in own_changes), (
+            f"The parent's own file lives in {repo.get_id()}, so its change must be "
+            f"partitioned there, got {own_changes}"
+        )
 
 
 @pytest.mark.smoke

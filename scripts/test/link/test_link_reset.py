@@ -497,7 +497,8 @@ def test_link_sync_moves_a_mount_held_in_another_case(new_lore_repo):
 @pytest.mark.smoke
 def test_link_reset_staged_add(new_lore_repo):
     """`lore file reset` undoes a staged-add link: registry, on-disk content,
-    and parent state are restored to pre-add."""
+    and parent state are restored to pre-add. The summary counts the node it
+    reset, and a second reset is a no-op."""
     main_repo = make_repo(new_lore_repo, {"main.txt": "initial content\n"})
     source_files = ["a.txt", "nested/b.txt"]
     source_repo = make_repo(
@@ -513,25 +514,6 @@ def test_link_reset_staged_add(new_lore_repo):
         assert main_repo.file_exists(p), f"Pre-reset: expected {p} on disk"
     assert source_repo.get_id() in main_repo.link_list()
 
-    main_repo.reset(link_path)
-
-    assert_crr_clean(
-        main_repo,
-        expected_files_present=["main.txt"],
-        expected_files_absent=expected,
-        expected_link_registry={source_repo.get_id(): False, link_path: False},
-    )
-
-
-@pytest.mark.smoke
-def test_link_reset_staged_add_reports_reset(new_lore_repo):
-    """Resetting a staged-add link counts the node it reset in the summary."""
-    main_repo = make_repo(new_lore_repo, {"main.txt": "initial content\n"})
-    source_repo = make_repo(new_lore_repo, {"a.txt": "link source content\n"})
-
-    link_path = "linked"
-    main_repo.link_add(link_path, source_repo.get_id(), "/")
-
     output = main_repo.reset(link_path, json=True)
 
     events = [json.loads(line) for line in output.splitlines() if line.strip()]
@@ -544,6 +526,16 @@ def test_link_reset_staged_add_reports_reset(new_lore_repo):
         + count["fileDeleteCount"]
     )
     assert total >= 1, f"Reset of a staged link must count the reset, got: {count}"
+
+    for repeated in [False, True]:
+        if repeated:
+            main_repo.reset(link_path)
+        assert_crr_clean(
+            main_repo,
+            expected_files_present=["main.txt"],
+            expected_files_absent=expected,
+            expected_link_registry={source_repo.get_id(): False, link_path: False},
+        )
 
 
 @pytest.mark.smoke
@@ -632,19 +624,23 @@ def test_link_reset_staged_add_creates_parent_directories(new_lore_repo):
 @pytest.mark.smoke
 def test_link_reset_staged_remove(new_lore_repo):
     """`lore file reset` of a staged-remove link restores the registry, the
-    link node, and re-materializes content on disk."""
+    link node, and re-materializes content on disk, without touching an
+    unrelated committed link."""
     main_repo = make_repo(new_lore_repo, {"main.txt": "initial content\n"})
     source_files = ["a.txt", "nested/b.txt"]
     source_repo = make_repo(
         new_lore_repo,
         {path: f"link source content for {path}\n" for path in source_files},
     )
+    unrelated_repo = make_repo(new_lore_repo, {"b.txt": "link source content\n"})
 
     link_path = "linked"
+    unrelated_link = "linkB"
     expected = [f"{link_path}/{p}" for p in source_files]
 
     main_repo.link_add(link_path, source_repo.get_id(), "/")
-    main_repo.commit("add link")
+    main_repo.link_add(unrelated_link, unrelated_repo.get_id(), "/")
+    main_repo.commit("add links")
     main_repo.push()
 
     main_repo.link_remove(link_path)
@@ -657,9 +653,14 @@ def test_link_reset_staged_remove(new_lore_repo):
 
     assert_crr_clean(
         main_repo,
-        expected_files_present=["main.txt", *expected],
+        expected_files_present=["main.txt", *expected, f"{unrelated_link}/b.txt"],
         expected_files_absent=[],
-        expected_link_registry={source_repo.get_id(): True, link_path: True},
+        expected_link_registry={
+            source_repo.get_id(): True,
+            link_path: True,
+            unrelated_repo.get_id(): True,
+            unrelated_link: True,
+        },
     )
     for p in expected:
         source_relative = p.removeprefix(f"{link_path}/")
@@ -923,64 +924,6 @@ def test_link_reset_root_handles_staged_link_changes(new_lore_repo):
     )
     assert main_repo.link_list() == pre_link_list, (
         "Registry must match pre-update after root reset"
-    )
-
-
-@pytest.mark.smoke
-def test_link_reset_does_not_affect_unrelated_links(new_lore_repo):
-    """Reset of one staged link change must not touch unrelated committed
-    links."""
-    main_repo = make_repo(new_lore_repo, {"main.txt": "initial content\n"})
-    source_repo_a = make_repo(new_lore_repo, {"a.txt": "link source content\n"})
-    source_repo_b = make_repo(new_lore_repo, {"b.txt": "link source content\n"})
-
-    link_a = "linkA"
-    link_b = "linkB"
-
-    main_repo.link_add(link_a, source_repo_a.get_id(), "/")
-    main_repo.link_add(link_b, source_repo_b.get_id(), "/")
-    main_repo.commit("add both links")
-    main_repo.push()
-
-    # Stage a remove on linkA only; reset only that. linkB untouched.
-    main_repo.link_remove(link_a)
-    main_repo.reset(link_a)
-
-    assert_crr_clean(
-        main_repo,
-        expected_files_present=[
-            "main.txt",
-            f"{link_a}/a.txt",
-            f"{link_b}/b.txt",
-        ],
-        expected_files_absent=[],
-        expected_link_registry={
-            source_repo_a.get_id(): True,
-            link_a: True,
-            source_repo_b.get_id(): True,
-            link_b: True,
-        },
-    )
-
-
-@pytest.mark.smoke
-def test_link_reset_idempotent(new_lore_repo):
-    """Running reset twice on the same staged-add link change is a no-op
-    on the second call."""
-    main_repo = make_repo(new_lore_repo, {"main.txt": "initial content\n"})
-    source_repo = make_repo(new_lore_repo, {"a.txt": "link source content\n"})
-
-    link_path = "linked"
-    main_repo.link_add(link_path, source_repo.get_id(), "/")
-    main_repo.reset(link_path)
-    # Second reset is a no-op (path no longer exists).
-    main_repo.reset(link_path)
-
-    assert_crr_clean(
-        main_repo,
-        expected_files_present=["main.txt"],
-        expected_files_absent=[f"{link_path}/a.txt"],
-        expected_link_registry={source_repo.get_id(): False},
     )
 
 

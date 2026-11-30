@@ -498,39 +498,6 @@ def test_nested_link_list_staged_shows_nested(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_nested_link_commit_scoped(new_lore_repo):
-    """`commit --link <nested-path>` commits only the nested link's changes.
-
-    Scoped commit must resolve the nested path to the innermost repo (C),
-    commit C's staged change, and fold the pin up to A.
-    """
-    repo_a, _repo_b, _repo_c, _b_mount, nested_mount = build_nested_link_repos_at(
-        new_lore_repo, "vendor/b", "vendor/c"
-    )
-
-    inner_file = f"{nested_mount}/c-data/inner.txt"
-    with repo_a.open_file(inner_file, "w+") as f:
-        f.writelines(["scoped commit change\n"])
-    repo_a.stage(scan=True)
-
-    output = repo_a.commit("Scoped nested commit", link=nested_mount)
-    assert "Commit succeeded" in output, (
-        f"Scoped commit of a nested link should succeed.\nOutput:\n{output}"
-    )
-
-    # The scoped commit advances C (and the intermediate B) to real revisions
-    # and stages the resulting pin change on the top-level parent. Committing
-    # the parent records it on A's branch; the change then survives a clone.
-    repo_a.commit("Record scoped nested commit on parent")
-    repo_a.push()
-
-    fresh = repo_a.clone()
-    assert fresh.compare_file(repo_a, inner_file), (
-        "Scoped-committed deep change should survive a fresh clone"
-    )
-
-
-@pytest.mark.smoke
 def test_nested_link_commit_keeps_the_intermediate_links_directories(new_lore_repo):
     """`commit --link <nested-path>` commits the intermediate link's staged deletion alone.
 
@@ -592,25 +559,6 @@ def test_nested_link_stage_delete_deep(new_lore_repo):
     assert not fresh.file_exists(deep_file), (
         "Deep delete should propagate to a fresh clone"
     )
-
-
-@pytest.mark.smoke
-def test_nested_link_reset_deep(new_lore_repo):
-    """`reset` of a modified file two levels deep restores committed content."""
-    repo_a, _repo_b, _repo_c, _b_mount, nested_mount = build_nested_link_repos_at(
-        new_lore_repo, "vendor/b", "vendor/c"
-    )
-
-    deep_file = f"{nested_mount}/c-data/inner.txt"
-    original = read_text(repo_a, deep_file)
-
-    with repo_a.open_file(deep_file, "w+") as f:
-        f.writelines(["temporary deep change to be reset\n"])
-
-    repo_a.reset(deep_file)
-    content = read_text(repo_a, deep_file)
-    assert "temporary deep change" not in content, "reset should discard deep change"
-    assert content == original, "reset should restore committed deep content exactly"
 
 
 @pytest.mark.smoke

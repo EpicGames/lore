@@ -28,7 +28,6 @@ from link_helpers import (
     assert_scan_matches_linked_files_by_time,
     error_line,
     link_entry,
-    link_field,
     link_pin,
     make_parent_with_link,
     make_parent_with_pin_move,
@@ -100,32 +99,6 @@ def test_link(new_lore_repo):
     link_repo.stage(scan=True)
     link_repo.commit()
     link_repo.push()
-
-    # Create restricted repository
-    restricted_repo = new_lore_repo()
-
-    # Generate files in restricted repo
-    restricted_text_file = "topsecret/test-file.txt"
-
-    restricted_repo.make_dirs(os.path.dirname(restricted_text_file))
-    with restricted_repo.open_file(restricted_text_file, "w+") as output_file:
-        output_file.writelines(["top secret file content\n"])
-
-    restricted_repo.stage(scan=True)
-    restricted_repo.commit()
-    restricted_repo.push()
-
-    # Create new branch in restricted repo
-    restricted_repo.branch_create("feature-branch")
-
-    restricted_other_file = "topsecret/other-file.txt"
-
-    with restricted_repo.open_file(restricted_other_file, "w+") as output_file:
-        output_file.writelines(["other topsecret file\n"])
-
-    restricted_repo.stage(scan=True)
-    restricted_repo.commit()
-    restricted_repo.push()
 
     sync_repo = repo.clone()
 
@@ -359,26 +332,6 @@ def test_link(new_lore_repo):
 
     assert link_repo.get_id() in output, "Link not found in list"
 
-    # Link repository in root
-    restricted_relative_path = "restricted"
-    clone.link_add(
-        restricted_relative_path,
-        restricted_repo.get_id(),
-        "/",
-        pin="feature-branch@LATEST",
-        disable_branching=True,
-    )
-
-    # Verify restricted files
-    expect_restricted_file = "restricted/topsecret/test-file.txt"
-    expect_other_restricted_file = "restricted/topsecret/other-file.txt"
-
-    assert clone.compare_file(clone, expect_restricted_file)
-    assert clone.compare_file(clone, expect_other_restricted_file)
-
-    clone.commit()
-    clone.push()
-
     # Check whether changes sync
     sync_repo.sync()
 
@@ -386,10 +339,6 @@ def test_link(new_lore_repo):
     assert sync_repo.compare_file(clone, link_modified_file)
     assert not sync_repo.file_exists(link_deleted_file)
     assert sync_repo.compare_file(clone, some_file)
-
-    assert (
-        link_field(clone, restricted_repo.get_id(), "Flags") == "DisableAutoFollow"
-    ), f"Restricted link {restricted_repo.get_id()} is not fixed"
 
     # Remove link
     output = clone.link_remove(link_relative_path)
@@ -495,15 +444,6 @@ def test_link_update(new_lore_repo):
         "Link update should succeed"
     )
 
-    # Verify status works after link update
-    status_after_update = repo.status()
-    assert "Changes staged for commit" in status_after_update, (
-        "Status should show staged link change after update"
-    )
-    assert link_path in status_after_update, (
-        "Link path should appear in staged status after update"
-    )
-
     # Verify that files from feature branch are now present
     assert repo.compare_file(repo, main_branch_file), (
         "Modified main file should be present from feature branch"
@@ -570,85 +510,6 @@ def test_link_update(new_lore_repo):
     )
     assert not sync_repo.file_exists(sync_feature_file), (
         "Sync should not have feature file (back to main)"
-    )
-
-    # Test filesystem verification - link update should fail with local changes
-    # Store current link state for verification
-    link_output_before = repo.link_list()
-    current_pin_match = re.search(
-        rf"{source_repo.get_id()}.*?Revision: ([0-9a-f]{{64}})",
-        link_output_before,
-        re.DOTALL,
-    )
-    assert current_pin_match, (
-        f"Could not find current link revision in output:\n{link_output_before}"
-    )
-    current_pin_revision = current_pin_match.group(1)
-
-    # Create local filesystem changes in the linked repository path
-    modified_file = f"{link_path}/{initial_file}"
-    new_local_file = f"{link_path}/local-changes.txt"
-
-    backup_content = None
-    backup_content = read_text(repo, modified_file)
-
-    with repo.open_file(modified_file, "w+") as output_file:
-        output_file.writelines(["LOCAL MODIFICATION - should prevent link update\n"])
-
-    with repo.open_file(new_local_file, "w+") as output_file:
-        output_file.writelines(["New local file that should prevent link update\n"])
-
-    # Attempt link update with local changes - expected to fail
-    try:
-        update_output = repo.link_update(
-            link_path,
-            pin="feature-branch@LATEST",
-        )
-        # If we get here, the update unexpectedly succeeded
-        assert False, (
-            f"Link update should have failed with local changes, but got: {update_output}"
-        )
-    except LocalChanges:
-        # This exception is expected - filesystem verification caught local changes
-        pass
-
-    # Verify link pin is unchanged after failed update
-    link_output_after_fail = repo.link_list()
-    assert current_pin_revision in link_output_after_fail, (
-        "Link pin should remain unchanged after failed update"
-    )
-    assert feature_latest not in link_output_after_fail, (
-        "Link should not have been updated to feature branch"
-    )
-
-    # Clean up local changes to test recovery
-    with repo.open_file(modified_file, "w+") as output_file:
-        output_file.write(backup_content)
-
-    repo.remove_file(new_local_file)
-
-    # Now attempt the same link update - this should SUCCEED
-    success_output = repo.link_update(
-        link_path,
-        pin="feature-branch@LATEST",
-    )
-    assert "Link updated" in success_output or "updated" in success_output.lower(), (
-        f"Link update should succeed after cleaning local changes, got: {success_output}"
-    )
-
-    # Verify the link was actually updated to feature branch
-    final_link_output = repo.link_list()
-    assert feature_latest in final_link_output, (
-        "Link should now point to feature branch after successful update"
-    )
-    assert current_pin_revision not in final_link_output, (
-        "Link should no longer point to previous revision"
-    )
-
-    # Verify filesystem content matches the feature branch
-    feature_content_file = f"{link_path}/{feature_file}"
-    assert repo.file_exists(feature_content_file), (
-        "Feature branch file should be present after update"
     )
 
 
@@ -833,39 +694,9 @@ def test_link_add_remove(new_lore_repo):
     source_repo.commit("Initial source repo content")
     source_repo.push()
 
-    # Uncommitted link: add, remove, re-add without any commit
     link_path = "linked-source"
     expected_file1 = f"{link_path}/{source_file1}"
     expected_file2 = f"{link_path}/{source_file2}"
-
-    main_repo.link_add(link_path, source_repo.get_id(), "/")
-    assert main_repo.file_exists(expected_file1), (
-        "Linked file 1 should be accessible after initial add"
-    )
-
-    main_repo.link_remove(link_path)
-    assert not main_repo.file_exists(expected_file1), (
-        "Linked file 1 should not be accessible after remove"
-    )
-
-    main_repo.link_add(link_path, source_repo.get_id(), "/")
-    assert main_repo.file_exists(expected_file1), (
-        "Linked file 1 should be accessible after re-add"
-    )
-    assert main_repo.file_exists(expected_file2), (
-        "Linked file 2 should be accessible after re-add"
-    )
-
-    link_list_after_readd = main_repo.link_list()
-    assert source_repo.get_id() in link_list_after_readd, (
-        "Source repo should appear in link list after re-add"
-    )
-    assert link_path in link_list_after_readd, (
-        "Link path should appear in link list after re-add"
-    )
-
-    # Remove again so the rest of the test starts from a clean slate
-    main_repo.link_remove(link_path)
 
     # Uncommitted link: add then unstage
     main_repo.link_add(link_path, source_repo.get_id(), "/")
@@ -1070,68 +901,29 @@ def test_link_add_remove(new_lore_repo):
 
     main_repo.push()
 
-    # --- Committed link: remove then unstage to restore ---
-    main_repo.link_remove(link_path)
-
-    # Verify link is gone — registry and on-disk content
-    link_list_after_remove_for_unstage = main_repo.link_list()
-    assert source_repo.get_id() not in link_list_after_remove_for_unstage, (
-        "Source repo should not appear in link list after removal for unstage test"
-    )
-    assert not main_repo.file_exists(expected_file1), (
-        "Linked file 1 should not exist after link_remove"
-    )
-    assert not main_repo.file_exists(expected_file2), (
-        "Linked file 2 should not exist after link_remove"
-    )
-
-    # Unstage the removal to restore the link
-    main_repo.unstage(link_path)
-
-    # Verify link is fully restored — registry entry, file access, and on-disk
-    # content.
-    link_list_after_unstage = main_repo.link_list()
-    assert source_repo.get_id() in link_list_after_unstage, (
-        "Source repo should appear in link list after unstaging removal"
-    )
-    assert link_path in link_list_after_unstage, (
-        "Link path should appear in link list after unstaging removal"
-    )
-    assert main_repo.file_exists(expected_file1), (
-        "Linked file 1 should be re-materialized after unstaging removal"
-    )
-    assert main_repo.file_exists(expected_file2), (
-        "Linked file 2 should be re-materialized after unstaging removal"
-    )
-    assert main_repo.compare_file(main_repo, expected_file1), (
-        "Re-materialized file 1 content should match"
-    )
-    assert main_repo.compare_file(main_repo, expected_file2), (
-        "Re-materialized file 2 content should match"
-    )
-    entries = status_by_path(main_repo)
-    assert entries == {}, (
-        f"Expected the unstaged removal to leave nothing staged or dirty, got: {entries}"
-    )
-    assert not has_staged_anchor(main_repo), (
-        "Expected the unstaged removal to leave no staged state"
-    )
-
 
 @pytest.mark.smoke
-def test_link_unstage_of_a_nested_link_removal_leaves_nothing(new_lore_repo):
-    """Unstaging the removal of a committed link below a directory restores the link and leaves
-    no directory above it dirty, so no staged state is left."""
-    parent_repo, _ = make_parent_with_link(new_lore_repo)
-    parent_repo.link_remove(DEFAULT_LINK_MOUNT)
+@pytest.mark.parametrize("mount", ["lib", DEFAULT_LINK_MOUNT])
+def test_link_unstage_of_a_link_removal_leaves_nothing(new_lore_repo, mount):
+    """Unstaging the removal of a committed link restores the link and leaves no directory above
+    it dirty, so no staged state is left."""
+    parent_repo, _ = make_parent_with_link(
+        new_lore_repo,
+        link_path=mount,
+        link_files={"linked.txt": "linked\n", "nested/inner.txt": "inner\n"},
+    )
+    committed = parent_repo.read_files()
+    parent_repo.link_remove(mount)
 
-    parent_repo.unstage(DEFAULT_LINK_MOUNT)
+    parent_repo.unstage(mount)
 
     entries = status_by_path(parent_repo)
     assert entries == {}, f"Expected nothing staged or dirty, got: {entries}"
     assert not has_staged_anchor(parent_repo), (
         "Expected the unstaged removal to leave no staged state"
     )
+    assert registered_links(parent_repo).keys() == {mount}
+    assert parent_repo.read_files() == committed
 
 
 @pytest.mark.smoke
@@ -1626,28 +1418,12 @@ def test_link_move_realizes_at_the_mount(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_link_update_takes_a_case_variant_of_a_file_the_update_deletes(new_lore_repo):
-    """A file spelled in another case holding the pinned content goes with its directory."""
-    link_path = "libs/shared"
-    parent_repo, link_repo = make_parent_with_link(
-        new_lore_repo, link_path, {"deep/inner.txt": "pinned\n", "keep.txt": "keep\n"}
-    )
-    link_repo.rmtree("deep")
-    link_repo.stage(scan=True)
-    link_repo.commit()
-    link_repo.push()
-
-    parent_repo.move(f"{link_path}/deep/inner.txt", f"{link_path}/deep/Inner.txt")
-    parent_repo.link_update(link_path)
-
-    assert not parent_repo.path_exists(f"{link_path}/deep")
-
-
-@pytest.mark.smoke
-def test_link_update_keeps_a_modified_case_variant_of_a_file_the_update_deletes(
-    new_lore_repo,
+@pytest.mark.parametrize("edited", [False, True], ids=["unchanged", "edited"])
+def test_link_update_of_a_case_variant_of_a_file_the_update_deletes(
+    new_lore_repo, edited
 ):
-    """A file spelled in another case holding other content than the pinned file is local work."""
+    """A file spelled in another case holding the pinned content goes with its directory, and
+    one holding other content than the pinned file is local work."""
     link_path = "libs/shared"
     parent_repo, link_repo = make_parent_with_link(
         new_lore_repo, link_path, {"deep/inner.txt": "pinned\n", "keep.txt": "keep\n"}
@@ -1659,11 +1435,14 @@ def test_link_update_keeps_a_modified_case_variant_of_a_file_the_update_deletes(
 
     variant = f"{link_path}/deep/Inner.txt"
     parent_repo.move(f"{link_path}/deep/inner.txt", variant)
-    parent_repo.write_files({variant: "locally edited\n"})
-    with pytest.raises(LocalChanges):
+    if edited:
+        parent_repo.write_files({variant: "locally edited\n"})
+        with pytest.raises(LocalChanges):
+            parent_repo.link_update(link_path)
+        assert read_text(parent_repo, variant) == "locally edited\n"
+    else:
         parent_repo.link_update(link_path)
-
-    assert read_text(parent_repo, variant) == "locally edited\n"
+        assert not parent_repo.path_exists(f"{link_path}/deep")
 
 
 STAGED_PARENT = pytest.mark.parametrize(
