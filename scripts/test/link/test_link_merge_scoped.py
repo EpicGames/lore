@@ -9,6 +9,7 @@ import pytest
 from error_types import UnresolvedConflictError
 from link_helpers import (
     assert_mount_exposes,
+    diverge,
     link_pin,
     make_parent_with_link,
     make_parent_with_remount,
@@ -37,29 +38,14 @@ def test_link_merge_specific(new_lore_repo):
         },
     )
 
-    # Create feature branch (auto-follows into linked repo)
-    urc.branch_create("feature-branch")
-
-    # On feature branch, add new files in both main and linked repos
-    with urc.open_file("feature-main-file.txt", "w+") as f:
-        f.writelines(["feature branch main repo addition\n"])
-
-    with urc.open_file(f"{link_path}/feature-link-file.txt", "w+") as f:
-        f.writelines(["feature branch link repo addition\n"])
-
-    urc.stage(scan=True)
-    urc.commit("Feature branch additions")
-    urc.push()
-
-    # Switch back to main and add a different new file in main repo
-    urc.branch_switch("main")
-
-    with urc.open_file("main-only-file.txt", "w+") as f:
-        f.writelines(["main branch only addition\n"])
-
-    urc.stage(scan=True)
-    urc.commit("Main branch addition")
-    urc.push()
+    diverge(
+        urc,
+        {
+            "feature-main-file.txt": "feature branch main repo addition\n",
+            f"{link_path}/feature-link-file.txt": "feature branch link repo addition\n",
+        },
+        {"main-only-file.txt": "main branch only addition\n"},
+    )
 
     # Merge only the specific linked repo (auto-commit)
     urc.branch_merge_start(
@@ -116,11 +102,9 @@ def test_link_merge_sequential(new_lore_repo):
 
     # Create feature branch and add first file
     repo.branch_create("feature-branch")
-    with repo.open_file(f"{link_path}/first.txt", "w+") as f:
-        f.writelines(["first feature file\n"])
-    repo.stage(scan=True)
-    repo.commit("First feature commit")
-    repo.push()
+    repo.write_commit_push(
+        "First feature commit", {f"{link_path}/first.txt": "first feature file\n"}
+    )
 
     # First link merge
     repo.branch_switch("main")
@@ -133,11 +117,9 @@ def test_link_merge_sequential(new_lore_repo):
 
     # Add second file on feature branch
     repo.branch_switch("feature-branch")
-    with repo.open_file(f"{link_path}/second.txt", "w+") as f:
-        f.writelines(["second feature file\n"])
-    repo.stage(scan=True)
-    repo.commit("Second feature commit")
-    repo.push()
+    repo.write_commit_push(
+        "Second feature commit", {f"{link_path}/second.txt": "second feature file\n"}
+    )
 
     # Second link merge
     repo.branch_switch("main")
@@ -176,11 +158,9 @@ def test_link_update_after_merge(new_lore_repo):
 
     # Create feature branch, add content, merge the link
     repo.branch_create("feature-branch")
-    with repo.open_file(f"{link_path}/feature-file.txt", "w+") as f:
-        f.writelines(["feature content\n"])
-    repo.stage(scan=True)
-    repo.commit("Feature commit")
-    repo.push()
+    repo.write_commit_push(
+        "Feature commit", {f"{link_path}/feature-file.txt": "feature content\n"}
+    )
 
     repo.branch_switch("main")
     repo.branch_merge_start("feature-branch", link=link_path, message="Link merge")
@@ -189,11 +169,9 @@ def test_link_update_after_merge(new_lore_repo):
     # Now push a new commit to the linked repo directly (on main branch)
     # Sync first since the link merge advanced the linked repo's branch
     link_repo.sync()
-    with link_repo.open_file("direct-update.txt", "w+") as f:
-        f.writelines(["direct update content\n"])
-    link_repo.stage(scan=True)
-    link_repo.commit("Direct update to linked repo")
-    link_repo.push()
+    link_repo.write_commit_push(
+        "Direct update to linked repo", {"direct-update.txt": "direct update content\n"}
+    )
 
     # Link update should follow the link's tracked branch (main), not the feature branch
     repo.link_update(link_path)
@@ -225,11 +203,9 @@ def test_link_merge_abort_restores_link_state(new_lore_repo):
 
     # Create feature branch with linked content
     repo.branch_create("feature-branch")
-    with repo.open_file(f"{link_path}/feature-file.txt", "w+") as f:
-        f.writelines(["feature content\n"])
-    repo.stage(scan=True)
-    repo.commit("Feature commit")
-    repo.push()
+    repo.write_commit_push(
+        "Feature commit", {f"{link_path}/feature-file.txt": "feature content\n"}
+    )
 
     # Start link merge with no_commit to leave it pending
     repo.branch_switch("main")
@@ -284,16 +260,13 @@ def test_link_merge_abort_preserves_parent_staged_state(new_lore_repo):
 
     # Create feature branch with linked content
     repo.branch_create("feature-branch")
-    with repo.open_file(f"{link_path}/feature-file.txt", "w+") as f:
-        f.writelines(["feature content\n"])
-    repo.stage(scan=True)
-    repo.commit("Feature commit")
-    repo.push()
+    repo.write_commit_push(
+        "Feature commit", {f"{link_path}/feature-file.txt": "feature content\n"}
+    )
 
     # Switch back to main and stage a parent-level change BEFORE the merge
     repo.branch_switch("main")
-    with repo.open_file("parent-staged.txt", "w+") as f:
-        f.writelines(["staged parent content\n"])
+    repo.write_files({"parent-staged.txt": "staged parent content\n"})
     repo.stage(scan=True)
 
     # Verify parent file is staged
@@ -334,38 +307,17 @@ def test_link_merge_abort_preserves_parent_staged_state(new_lore_repo):
 @pytest.mark.smoke
 def test_link_merge_file_conflict_resolve(new_lore_repo):
     """File conflict in linked repo is resolvable from the main repo."""
-    link_path = "linked/repo"
-    urc, _link_repo = make_parent_with_link(
+    urc, _link_repo, link_path = setup_link_merge_conflict(
         new_lore_repo,
-        link_path,
-        {
-            "shared-data.txt": "base content\n",
-        },
-        {
-            "main-file.txt": "main repo base content\n",
-        },
+        files=[
+            {
+                "path": "shared-data.txt",
+                "base": "base content\n",
+                "mine": "main branch content\n",
+                "theirs": "feature branch content\n",
+            }
+        ],
     )
-
-    # Create feature branch (auto-follows into linked repo)
-    urc.branch_create("feature-branch")
-
-    # On feature branch, modify the shared file through the main repo's mount path
-    with urc.open_file(f"{link_path}/shared-data.txt", "w+") as f:
-        f.writelines(["feature branch content\n"])
-
-    urc.stage(scan=True)
-    urc.commit("Feature branch modifies shared data")
-    urc.push()
-
-    # Switch to main and modify the same file differently through the mount path
-    urc.branch_switch("main")
-
-    with urc.open_file(f"{link_path}/shared-data.txt", "w+") as f:
-        f.writelines(["main branch content\n"])
-
-    urc.stage(scan=True)
-    urc.commit("Main branch modifies shared data")
-    urc.push()
 
     # Merge with --link — should produce conflicts, not fail
     urc.branch_merge_start("feature-branch", link=link_path, no_commit=True)
@@ -375,8 +327,7 @@ def test_link_merge_file_conflict_resolve(new_lore_repo):
     assert urc.file_exists(conflict_file), "Conflicted file should exist at mount path"
 
     # Resolve the conflict by writing the desired content and marking as resolved
-    with urc.open_file(conflict_file, "w+") as f:
-        f.writelines(["manually resolved content\n"])
+    urc.write_files({conflict_file: "manually resolved content\n"})
 
     urc.branch_merge_resolve(conflict_file)
 
@@ -566,12 +517,13 @@ def test_link_merge_multiple_file_conflicts_across_directories(new_lore_repo):
     assert urc.file_exists(f3), "Nested subdirectory conflict file should exist"
 
     # Resolve each with different content
-    with urc.open_file(f1, "w+") as f:
-        f.writelines(["resolved readme\n"])
-    with urc.open_file(f2, "w+") as f:
-        f.writelines(["resolved lib\n"])
-    with urc.open_file(f3, "w+") as f:
-        f.writelines(["resolved helpers\n"])
+    urc.write_files(
+        {
+            f1: "resolved readme\n",
+            f2: "resolved lib\n",
+            f3: "resolved helpers\n",
+        }
+    )
 
     urc.branch_merge_resolve([f1, f2, f3])
     urc.commit("Merge with multiple resolved conflicts")
@@ -606,10 +558,12 @@ def test_link_merge_directory_level_resolve(new_lore_repo):
     urc.branch_merge_start("feature-branch", link=link_path, no_commit=True)
 
     # Manually resolve both files
-    with urc.open_file(f"{link_path}/src/a.txt", "w+") as f:
-        f.writelines(["resolved a\n"])
-    with urc.open_file(f"{link_path}/src/b.txt", "w+") as f:
-        f.writelines(["resolved b\n"])
+    urc.write_files(
+        {
+            f"{link_path}/src/a.txt": "resolved a\n",
+            f"{link_path}/src/b.txt": "resolved b\n",
+        }
+    )
 
     # Resolve by directory path
     urc.branch_merge_resolve(f"{link_path}/src")
@@ -648,11 +602,10 @@ def test_link_merge_delete_vs_modify_in_link(new_lore_repo):
 
     # Main branch: modify the same file via mount path
     urc.branch_switch("main")
-    with urc.open_file(f"{link_path}/doomed.txt", "w+") as f:
-        f.writelines(["main modified\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch modifies doomed.txt")
-    urc.push()
+    urc.write_commit_push(
+        "Main branch modifies doomed.txt",
+        {f"{link_path}/doomed.txt": "main modified\n"},
+    )
 
     # Default merge — must report the conflict, not auto-commit
     urc.branch_merge_start(
@@ -702,26 +655,15 @@ def test_link_merge_mixed_conflict_and_clean(new_lore_repo):
         },
     )
 
-    urc.branch_create("feature-branch")
-
-    # Feature branch: modify both files, and add a new file
-    with urc.open_file(f"{link_path}/conflict.txt", "w+") as f:
-        f.writelines(["theirs conflict\n"])
-    with urc.open_file(f"{link_path}/clean.txt", "w+") as f:
-        f.writelines(["clean modified by feature\n"])
-    with urc.open_file(f"{link_path}/new-feature-file.txt", "w+") as f:
-        f.writelines(["new file from feature\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch changes")
-    urc.push()
-
-    # Main branch: only modify the conflicting file
-    urc.branch_switch("main")
-    with urc.open_file(f"{link_path}/conflict.txt", "w+") as f:
-        f.writelines(["mine conflict\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch changes")
-    urc.push()
+    diverge(
+        urc,
+        {
+            f"{link_path}/conflict.txt": "theirs conflict\n",
+            f"{link_path}/clean.txt": "clean modified by feature\n",
+            f"{link_path}/new-feature-file.txt": "new file from feature\n",
+        },
+        {f"{link_path}/conflict.txt": "mine conflict\n"},
+    )
 
     # Merge
     urc.branch_merge_start("feature-branch", link=link_path, no_commit=True)
@@ -738,8 +680,7 @@ def test_link_merge_mixed_conflict_and_clean(new_lore_repo):
     )
 
     # Conflict file needs manual resolution
-    with urc.open_file(f"{link_path}/conflict.txt", "w+") as f:
-        f.writelines(["resolved conflict\n"])
+    urc.write_files({f"{link_path}/conflict.txt": "resolved conflict\n"})
     urc.branch_merge_resolve(f"{link_path}/conflict.txt")
 
     urc.commit("Merge with mixed conflict and clean changes")
@@ -804,14 +745,13 @@ def test_link_merge_into_scope_isolation(new_lore_repo):
     # Create feature branch with changes in BOTH main repo and linked repo
     repo.branch_create("feature-branch")
 
-    with repo.open_file("feature-main-only.txt", "w+") as f:
-        f.writelines(["feature main content\n"])
-    with repo.open_file(f"{link_path}/feature-link-only.txt", "w+") as f:
-        f.writelines(["feature link content\n"])
-
-    repo.stage(scan=True)
-    repo.commit("Feature branch additions in both repos")
-    repo.push()
+    repo.write_commit_push(
+        "Feature branch additions in both repos",
+        {
+            "feature-main-only.txt": "feature main content\n",
+            f"{link_path}/feature-link-only.txt": "feature link content\n",
+        },
+    )
 
     # Merge into main scoped to link only
     repo.branch_merge_into("main", "Merge only linked repo into main", link=link_path)
@@ -868,11 +808,9 @@ def test_link_merge_into_sequential(new_lore_repo):
 
     # Create feature branch, add first link file
     repo.branch_create("feature-branch")
-    with repo.open_file(f"{link_path}/first.txt", "w+") as f:
-        f.writelines(["first feature file\n"])
-    repo.stage(scan=True)
-    repo.commit("First feature commit")
-    repo.push()
+    repo.write_commit_push(
+        "First feature commit", {f"{link_path}/first.txt": "first feature file\n"}
+    )
 
     # First merge into main
     repo.branch_merge_into("main", "First link merge into main", link=link_path)
@@ -883,11 +821,9 @@ def test_link_merge_into_sequential(new_lore_repo):
     repo.push()
 
     # Add second link file on feature branch
-    with repo.open_file(f"{link_path}/second.txt", "w+") as f:
-        f.writelines(["second feature file\n"])
-    repo.stage(scan=True)
-    repo.commit("Second feature commit")
-    repo.push()
+    repo.write_commit_push(
+        "Second feature commit", {f"{link_path}/second.txt": "second feature file\n"}
+    )
 
     # Second merge into main
     repo.branch_merge_into("main", "Second link merge into main", link=link_path)

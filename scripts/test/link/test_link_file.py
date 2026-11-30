@@ -16,6 +16,7 @@ from link_helpers import (
     file_metadata_values,
     link_pin,
     make_parent_with_link,
+    remove_link,
     staged_file_with_owner,
     written_content,
 )
@@ -136,9 +137,7 @@ def test_file_history_of_a_path_a_removed_link_held_walks_the_linked_history(
 ):
     parent_repo, link_repo = make_parent_with_link(new_lore_repo)
     initial_pin = link_pin(parent_repo, link_repo.get_id())
-    parent_repo.link_remove(DEFAULT_LINK_MOUNT)
-    parent_repo.commit("Remove the link")
-    parent_repo.push()
+    remove_link(parent_repo, DEFAULT_LINK_MOUNT)
 
     assert file_history_entries(parent_repo, DEFAULT_LINKED_FILE) == [
         (initial_pin, "add")

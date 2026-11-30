@@ -36,14 +36,17 @@ from link_helpers import (
     assert_mount_conflict,
     assert_mount_exposes,
     assert_mount_source,
+    assert_nothing_staged,
     assert_pinned_at_linked_main,
     assert_warns_once,
     change_actions,
     change_inside_the_folder,
     committed_link_pin,
     conflicted_count,
+    delete_commit_push,
     delete_inside_the_folder,
     delete_the_folder,
+    diverge,
     diverge_link_pins,
     fail_unless_holds,
     fixed_link_pinned_on_main,
@@ -59,21 +62,26 @@ from link_helpers import (
     link_replaced_by_its_folder,
     link_row_conflicts,
     make_parent_with_link,
+    make_parent_with_links,
     make_parent_with_remount,
     make_repo,
     make_repo_renumbering_folder,
     merge_main_into_feature,
     mount_conflict,
+    mount_listing,
     mounted_files,
     move_linked_main_inside,
     parent_linking_at,
+    push_revision,
     remote_branch_entries,
     remote_branch_names,
     remount,
+    remove_link,
     replace_folder_with_a_link,
     replace_link_with_folder,
     shared_link_row,
     sorted_by_name,
+    update_link,
 )
 from lore_parsers import parse_jsonl, parse_status_json
 from test_utils import (
@@ -143,9 +151,7 @@ def test_link_add_on_branch_merge_start(new_lore_repo):
     pin_before = link_pin(repo, source_repo.get_id())
 
     linked_file = f"{link_path}/link-file.txt"
-    with repo.open_file(linked_file, "w+") as f:
-        f.writelines(["changed through the mount path after the merge\n"])
-
+    repo.write_files({linked_file: "changed through the mount path after the merge\n"})
     repo.stage(scan=True)
     output = repo.commit("Change inside the merged link")
     assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
@@ -203,9 +209,7 @@ def test_link_add_merged_into_another_branch_pushes(new_lore_repo, merge_into):
     repo.write_commit_push("Release change", {"release-file.txt": "release\n"})
     repo.branch_switch("main")
     repo.branch_create("feature-branch")
-    repo.link_add(link_path, source_repo.get_id(), "shared")
-    repo.commit("Add link on feature-branch")
-    repo.push()
+    add_a_link(repo, source_repo, "shared", link_path=link_path)
 
     if merge_into:
         repo.branch_merge_start("release", message="Merge release into feature-branch")
@@ -239,9 +243,7 @@ def test_link_add_merged_with_ignore_links_leaves_linked_branches(new_lore_repo)
     repo.branch_create("feature-branch")
     repo.write_commit_push("Feature change", {"feature-file.txt": "feature\n"})
     repo.branch_switch("main")
-    repo.link_add("linked/repo", source_repo.get_id(), "/")
-    repo.commit("Add link on main")
-    repo.push()
+    add_a_link(repo, source_repo, link_path="linked/repo")
 
     repo.branch_switch("feature-branch")
     output = repo.branch_merge_start("main", message="Merge main", ignore_links=True)
@@ -383,7 +385,7 @@ def test_link_added_on_branch_with_conflicting_edits_in_a_link_it_holds(
 
     def assert_nothing_merged():
         assert not repo.path_exists("vendor/b")
-        assert parse_status_json(repo.status(json=True)) == []
+        assert_nothing_staged(repo)
         assert [sorted_by_name(remote_branch_entries(r)) for r in (outer, inner)] == (
             branches
         )
@@ -429,12 +431,8 @@ def test_link_added_inside_a_subtree_link_conflicting_out_of_the_subtree_is_refu
     inner.branch_switch("main")
     inner.write_commit_push("Edit on main", {"x.txt": "main\n"})
     outer.branch_create("feature-branch", id=feature_id)
-    outer.link_add("deps/x", inner.get_id(), "/")
-    outer.commit("Link the inner repository on feature branch")
-    outer.push()
-    repo.link_add("vendor/b", outer.get_id(), "sub")
-    repo.commit("Add a subtree link on feature branch")
-    repo.push()
+    add_a_link(outer, inner, link_path="deps/x")
+    add_a_link(repo, outer, "sub", link_path="vendor/b")
     repo.branch_switch("main")
     repo.write_commit_push("Change on main", {"root.txt": "root\n"})
 
@@ -442,7 +440,7 @@ def test_link_added_inside_a_subtree_link_conflicting_out_of_the_subtree_is_refu
         repo.branch_merge_start("feature-branch", message="Merge feature-branch")
 
     assert not repo.path_exists("vendor/b")
-    assert parse_status_json(repo.status(json=True)) == []
+    assert_nothing_staged(repo)
 
 
 @pytest.mark.smoke
@@ -492,9 +490,7 @@ def test_links_a_merged_branch_adds_to_one_repository_at_two_levels_are_refused(
     for linked in (outer, inner):
         linked.branch_create("feature-branch", id=feature_id)
     inner.write_commit_push("Edit on feature branch", {"c.txt": "feature\n"})
-    outer.link_add("deps/c", inner.get_id(), "/")
-    outer.commit("Link the inner repository on feature branch")
-    outer.push()
+    add_a_link(outer, inner, link_path="deps/c")
     repo.link_add("vendor/b", outer.get_id(), "/")
     repo.link_add("vendor/c", inner.get_id(), "/")
     repo.commit("Add links to both repositories on feature branch")
@@ -509,7 +505,7 @@ def test_links_a_merged_branch_adds_to_one_repository_at_two_levels_are_refused(
         repo.branch_merge_start("feature-branch", message="Merge feature-branch")
 
     assert not repo.path_exists("vendor/b")
-    assert parse_status_json(repo.status(json=True)) == []
+    assert_nothing_staged(repo)
 
 
 @pytest.mark.smoke
@@ -527,18 +523,12 @@ def test_link_added_on_branch_whose_repository_both_branches_link_alike_merges_t
     for linked in (outer, inner):
         linked.branch_create("feature-branch", id=feature_id)
     inner.write_commit_push("Edit on feature branch", {"c.txt": LINK_FILE_EDITS[1]})
-    outer.link_add("deps/c", inner.get_id(), "/")
-    outer.commit("Link the inner repository on feature branch")
-    outer.push()
-    repo.link_add("vendor/b", outer.get_id(), "/")
-    repo.commit("Add a link holding a link on feature branch")
-    repo.push()
+    add_a_link(outer, inner, link_path="deps/c")
+    add_a_link(repo, outer, link_path="vendor/b")
     inner.branch_switch("main")
     inner.write_commit_push("Edit on main", {"c-main.txt": "main\n"})
     outer.branch_switch("main")
-    outer.link_add("deps/c", inner.get_id(), "/")
-    outer.commit("Link the inner repository on main")
-    outer.push()
+    add_a_link(outer, inner, link_path="deps/c")
     repo.branch_switch("main")
     repo.write_commit_push("Change on main", {"root.txt": "root\n"})
 
@@ -558,24 +548,18 @@ def test_link_added_on_branch_with_a_pin_both_branches_moved_inside_is_refused(n
     holds none of to settle the row in, refuses the merge."""
     inner = make_repo(new_lore_repo, {"c.txt": "c base\n"})
     outer = make_repo(new_lore_repo, {"b.txt": "b base\n"})
-    outer.link_add("deps/c", inner.get_id(), "/", disable_branching=True)
-    outer.commit("Link the inner repository")
-    outer.push()
-    pins = []
-    for side in ("feature", "main"):
-        inner.write_commit_push(f"Revision for {side}", {"c.txt": f"{side}\n"})
-        pins.append(inner.branch_info("main").remote_latest)
+    add_a_link(outer, inner, link_path="deps/c", disable_branching=True)
+    pins = [
+        push_revision(inner, f"Revision for {side}", {"c.txt": f"{side}\n"})
+        for side in ("feature", "main")
+    ]
     repo = make_repo(new_lore_repo, {"main-file.txt": "initial content\n"})
     repo.branch_create("feature-branch")
     outer.branch_create("feature-branch", id=repo.branch_info("feature-branch").id)
     for branch, pin in zip(("feature-branch", "main"), pins):
         outer.branch_switch(branch)
-        outer.link_update("deps/c", pin=pin)
-        outer.commit(f"Repin the inner repository on {branch}")
-        outer.push()
-    repo.link_add("vendor/b", outer.get_id(), "/")
-    repo.commit("Add a link holding a link on feature branch")
-    repo.push()
+        update_link(outer, "deps/c", pin=pin)
+    add_a_link(repo, outer, link_path="vendor/b")
     repo.branch_switch("main")
     repo.write_commit_push("Change on main", {"root.txt": "root\n"})
 
@@ -583,7 +567,7 @@ def test_link_added_on_branch_with_a_pin_both_branches_moved_inside_is_refused(n
         repo.branch_merge_start("feature-branch", message="Merge feature-branch")
 
     assert not repo.path_exists("vendor/b")
-    assert parse_status_json(repo.status(json=True)) == []
+    assert_nothing_staged(repo)
 
 
 @pytest.mark.smoke
@@ -607,13 +591,9 @@ def test_links_a_merged_branch_adds_inside_each_other_take_the_branch_they_land_
     linked = innermost
     for holder in reversed(holders):
         holder.branch_create("feature-branch", id=feature_id)
-        holder.link_add("deps/linked", linked.get_id(), "/")
-        holder.commit("Link a repository on feature branch")
-        holder.push()
+        add_a_link(holder, linked, link_path="deps/linked")
         linked = holder
-    repo.link_add("vendor/b", linked.get_id(), "/")
-    repo.commit("Add the outermost link on feature branch")
-    repo.push()
+    add_a_link(repo, linked, link_path="vendor/b")
 
     if merge_into:
         repo.branch_merge_into("release", message="Merge feature-branch into release")
@@ -649,9 +629,7 @@ def test_link_added_on_branch_to_a_repository_linked_already_shares_its_pin(
     )
     pin = link_pin(repo, source_repo.get_id())
     repo.branch_create("feature-branch")
-    repo.link_add("linked/b", source_repo.get_id(), "/b")
-    repo.commit("Add a second link on feature branch")
-    repo.push()
+    add_a_link(repo, source_repo, "/b", link_path="linked/b")
     source_repo.write_commit_push("Linked main moves on", {"main-only.txt": "main\n"})
     repo.branch_switch("main")
     repo.write_commit_push("Change on main", {"root.txt": "root\n"})
@@ -745,7 +723,7 @@ def test_link_added_on_branch_with_edits_that_merge_cleanly_merges_into(
 
     repo.branch_switch("main")
     repo.branch_merge_start("feature-branch", message="Merge feature-branch")
-    assert parse_status_json(repo.status(json=True)) == []
+    assert_nothing_staged(repo)
     assert mounted_files(repo, link_path) == MERGED_EDITS
 
 
@@ -818,7 +796,7 @@ def test_link_added_on_branch_merge_dry_run_writes_nothing(new_lore_repo):
     )
 
     assert not repo.path_exists(link_path)
-    assert parse_status_json(repo.status(json=True)) == []
+    assert_nothing_staged(repo)
     assert sorted_by_name(remote_branch_entries(source_repo)) == linked_branches
     assert source_repo.branch_info("main").remote_latest == linked_main
 
@@ -844,7 +822,7 @@ def test_link_added_on_branch_merge_abort_restores_the_working_tree(
 
     assert registered_links(repo) == {}
     assert not repo.path_exists(link_path)
-    assert parse_status_json(repo.status(json=True)) == []
+    assert_nothing_staged(repo)
 
 
 @pytest.mark.smoke
@@ -911,11 +889,10 @@ def test_link_remount_with_content_change_on_branch_merge_start(new_lore_repo):
         link_path,
     )
 
-    with repo.open_file(f"{link_path}/second.txt", "w+") as f:
-        f.writelines(["edited through the remounted subtree\n"])
-    repo.stage(scan=True)
-    repo.commit("Edit inside the link on feature branch")
-    repo.push()
+    repo.write_commit_push(
+        "Edit inside the link on feature branch",
+        {f"{link_path}/second.txt": "edited through the remounted subtree\n"},
+    )
 
     repo.branch_switch("main")
     repo.branch_merge_start("feature-branch", message="Merge feature-branch")
@@ -985,19 +962,16 @@ def test_link_add_on_branch_merge_start_preserves_link_flags(new_lore_repo):
 @pytest.mark.smoke
 def test_link_remove_on_branch_merge_start(new_lore_repo):
     """A link removed on a branch is gone from the registry after merging."""
-    repo = make_repo(new_lore_repo, {"main-file.txt": "initial content\n"})
-    source_repo = make_repo(new_lore_repo, {"link-file.txt": "link source content\n"})
-
     link_path = "linked/repo"
-    repo.link_add(link_path, source_repo.get_id(), "/")
-    repo.commit("Add link on main")
-    repo.push()
+    repo, source_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"link-file.txt": "link source content\n"},
+        {"main-file.txt": "initial content\n"},
+    )
 
-    # The link is removed only on the feature branch.
     repo.branch_create("feature-branch")
-    repo.link_remove(link_path)
-    repo.commit("Remove link on feature branch")
-    repo.push()
+    remove_link(repo, link_path)
 
     repo.branch_switch("main")
     assert repo.file_exists(f"{link_path}/link-file.txt"), (
@@ -1023,9 +997,7 @@ def test_link_pin_update_on_branch_merge_start(new_lore_repo):
     linked_file = f"{link_path}/link-file.txt"
 
     repo.branch_create("feature-branch")
-    repo.link_update(link_path)
-    repo.commit("Move link pin on feature branch")
-    repo.push()
+    update_link(repo, link_path)
 
     pin_feature = link_pin(repo, source_repo.get_id())
     assert pin_feature != pin_base, "link update should have moved the pin"
@@ -1065,17 +1037,13 @@ def test_link_pin_move_on_a_subtree_link_merges_into_the_registry(
     link_path = "linked/repo"
     source_repo, pin_one, pin_two = make_repo_renumbering_folder(new_lore_repo)
     repo = make_repo(new_lore_repo, {"main-file.txt": "initial content\n"})
-    repo.link_add(link_path, source_repo.get_id(), "sub", pin=pin_one)
-    repo.commit("Add link")
-    repo.push()
+    add_a_link(repo, source_repo, "sub", link_path=link_path, pin=pin_one)
 
     repo.branch_create("feature-branch")
     if remount_too:
         remount(repo, link_path, source_repo.get_id(), "other", pin=pin_two)
     else:
-        repo.link_update(link_path, pin=pin_two)
-        repo.commit("Move the pin on feature branch")
-        repo.push()
+        update_link(repo, link_path, pin=pin_two)
 
     repo.branch_switch("main")
     repo.write_commit_push("Change on main", {"main-only.txt": "main\n"})
@@ -1106,9 +1074,7 @@ def test_link_pin_update_on_branch_merge_into(new_lore_repo):
     linked_file = f"{link_path}/link-file.txt"
 
     repo.branch_create("feature-branch")
-    repo.link_update(link_path)
-    repo.commit("Move link pin on feature branch")
-    repo.push()
+    update_link(repo, link_path)
     pin_feature = link_pin(repo, source_repo.get_id())
 
     repo.branch_merge_into("main", message="Merge link pin update into main")
@@ -1148,23 +1114,22 @@ def test_link_autofollow_pin_not_carried_by_merge_into(new_lore_repo):
     pinned off the mirror its row resolves to, and the next commit into the link
     builds on the wrong mirror and fails to push.
     """
-    repo = make_repo(new_lore_repo, {"main-file.txt": "initial content\n"})
-    source_repo = make_repo(new_lore_repo, {"link-file.txt": "link source content\n"})
-
     link_path = "linked/repo"
-    repo.link_add(link_path, source_repo.get_id(), "/")
-    repo.commit("Add auto-following link on main")
-    repo.push()
+    repo, source_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"link-file.txt": "link source content\n"},
+        {"main-file.txt": "initial content\n"},
+    )
     pin_main = link_pin(repo, source_repo.get_id())
 
     # Advance the link through the mount path, which moves its pin onto the
     # linked repository's mirror of the feature branch.
     repo.branch_create("feature-branch")
-    with repo.open_file(f"{link_path}/feature-file.txt", "w+") as f:
-        f.writelines(["feature content\n"])
-    repo.stage(scan=True)
-    repo.commit("Add a file inside the link on feature branch")
-    repo.push()
+    repo.write_commit_push(
+        "Add a file inside the link on feature branch",
+        {f"{link_path}/feature-file.txt": "feature content\n"},
+    )
     assert link_pin(repo, source_repo.get_id()) != pin_main, (
         "Committing into the link should have moved its pin on the feature branch"
     )
@@ -1178,8 +1143,9 @@ def test_link_autofollow_pin_not_carried_by_merge_into(new_lore_repo):
 
     # The link stays usable on the target branch: its pin is still on main's own
     # mirror, so committing into it and pushing succeed.
-    with repo.open_file(f"{link_path}/link-file.txt", "w+") as f:
-        f.writelines(["changed on main after merge into\n"])
+    repo.write_files(
+        {f"{link_path}/link-file.txt": "changed on main after merge into\n"}
+    )
     repo.stage(scan=True)
     output = repo.commit("Change inside the link on main")
     assert "Commit succeeded" in output, f"Commit did not succeed - Got:\n{output}"
@@ -1287,21 +1253,16 @@ def test_merge_conflicts_list_names_a_branch_change(new_lore_repo):
     revision_two = source_repo.branch_info().local_latest
 
     source_repo.branch_create("other")
-    with source_repo.open_file("link-file.txt", "w+") as f:
-        f.writelines(["link source on another branch\n"])
-    source_repo.stage(scan=True)
-    source_repo.commit("Source revision on another branch")
-    source_repo.push()
+    source_repo.write_commit_push(
+        "Source revision on another branch",
+        {"link-file.txt": "link source on another branch\n"},
+    )
 
     repo.branch_create("feature-branch")
-    repo.link_update(link_path, pin="other@LATEST")
-    repo.commit("Track the other source branch on feature branch")
-    repo.push()
+    update_link(repo, link_path, pin="other@LATEST")
 
     repo.branch_switch("main")
-    repo.link_update(link_path, pin=f"{revision_two}")
-    repo.commit("Pin link to the second revision on main")
-    repo.push()
+    update_link(repo, link_path, pin=f"{revision_two}")
 
     repo.branch_merge_start("feature-branch", message="Merge divergent link rows")
     output = repo.branch_merge_conflicts_list()
@@ -1334,18 +1295,10 @@ def test_merge_conflicts_list_follows_file_and_link_conflicts_until_settled(
     )
 
     repo.branch_switch("feature-branch")
-    with repo.open_file("shared.txt", "w+") as f:
-        f.writelines(["feature\n"])
-    repo.stage(scan=True)
-    repo.commit("Feature edits shared.txt")
-    repo.push()
+    repo.write_commit_push("Feature edits shared.txt", {"shared.txt": "feature\n"})
 
     repo.branch_switch("main")
-    with repo.open_file("shared.txt", "w+") as f:
-        f.writelines(["main\n"])
-    repo.stage(scan=True)
-    repo.commit("Main edits shared.txt")
-    repo.push()
+    repo.write_commit_push("Main edits shared.txt", {"shared.txt": "main\n"})
 
     repo.branch_merge_start(
         "feature-branch", message="Merge divergent link pins", no_commit=True
@@ -1388,8 +1341,7 @@ def test_merge_conflicts_list_follows_file_and_link_conflicts_until_settled(
         f"The settled link row should have left the list - Got:\n{output}"
     )
 
-    with repo.open_file("shared.txt", "w+") as f:
-        f.writelines(["resolved by hand\n"])
+    repo.write_files({"shared.txt": "resolved by hand\n"})
     repo.branch_merge_resolve(["shared.txt", link_path])
     assert read_text(repo, f"{link_path}/link-file.txt") == _REVISION_THREE_CONTENT, (
         "A plain resolve should keep the side the row was settled to"
@@ -1442,21 +1394,21 @@ def test_link_row_flags_travel_with_a_one_sided_merge(new_lore_repo, fixed, flag
 @pytest.mark.smoke
 def test_link_conflict_abort_of_one_link_keeps_the_others(new_lore_repo):
     """Aborting one link of a merge restores that link and leaves the other rows to settle."""
-    repo = make_repo(new_lore_repo, {"main-file.txt": "main\n"})
-    sources = {
-        path: make_repo(new_lore_repo, {"file.txt": "one\n"})
-        for path in ("linked/first", "linked/second")
+    paths = ("linked/first", "linked/second")
+    repo, link_repos = make_parent_with_links(
+        new_lore_repo,
+        {path: {"file.txt": "one\n"} for path in paths},
+        {"main-file.txt": "main\n"},
+        disable_branching=True,
+    )
+    sources = dict(zip(paths, link_repos))
+    pins = {
+        path: (
+            push_revision(source, "Second revision", {"file.txt": "two\n"}),
+            push_revision(source, "Third revision", {"file.txt": "three\n"}),
+        )
+        for path, source in sources.items()
     }
-    for path, source in sources.items():
-        repo.link_add(path, source.get_id(), "/", disable_branching=True)
-    repo.commit("Add the links")
-    repo.push()
-    pins = {}
-    for path, source in sources.items():
-        source.write_commit_push("Second revision", {"file.txt": "two\n"})
-        two = source.branch_info().local_latest
-        source.write_commit_push("Third revision", {"file.txt": "three\n"})
-        pins[path] = (two, source.branch_info().local_latest)
 
     repo.branch_create("feature-branch")
     for path, (_two, three) in pins.items():
@@ -1544,8 +1496,7 @@ def test_link_conflict_abort_keeps_to_the_view(
     assert working_tree_files(repo, "linked", directories=True) == kept, (
         "aborting the merge must restore only what the view keeps"
     )
-    staged = [entry["path"] for entry in parse_status_json(repo.status(json=True))]
-    assert staged == [], "aborting the merge must leave nothing staged"
+    assert_nothing_staged(repo, "aborting the merge must leave nothing staged")
     assert link_pin(repo, source.get_id()) == pin_before, (
         "aborting the merge must restore the link's pin"
     )
@@ -1577,8 +1528,7 @@ def test_link_fixed_on_the_merged_branch_conflicts_with_its_own_merge(
     repo.push()
 
     def commit_inside_the_link(path, content, message):
-        with repo.open_file(f"{link_path}/{path}", "w+") as f:
-            f.write(content)
+        repo.write_files({f"{link_path}/{path}": content})
         repo.stage(scan=True)
         repo.commit(message, non_interactive=True)
         repo.push()
@@ -1639,8 +1589,7 @@ def test_link_pin_conflict_resolve_keeps_work_staged_in_the_link(new_lore_repo):
     )
     repo.branch_merge_start("feature-branch", message="Merge divergent link pins")
 
-    with repo.open_file(f"{link_path}/link-file.txt", "w+") as f:
-        f.write("staged during the merge\n")
+    repo.write_files({f"{link_path}/link-file.txt": "staged during the merge\n"})
     repo.stage(f"{link_path}/link-file.txt")
 
     repo.branch_merge_resolve()
@@ -1661,27 +1610,20 @@ def test_link_remount_kept_where_the_merged_pin_lacks_it_is_a_conflict(new_lore_
     link_path = "linked/repo"
     source_repo = make_repo(new_lore_repo, {"first/a.txt": "a\n", "top.txt": "top\n"})
     pin_with_folder = source_repo.branch_info().local_latest
-    source_repo.rmtree("first")
-    source_repo.stage("first", scan=True)
-    source_repo.commit("Remove first/")
-    source_repo.push()
+    delete_commit_push(source_repo, "first")
     pin_without_folder = source_repo.branch_info().local_latest
 
     repo = make_repo(new_lore_repo, {"main-file.txt": "main\n"})
-    repo.link_add(
-        link_path,
-        source_repo.get_id(),
-        "/",
+    add_a_link(
+        repo,
+        source_repo,
+        link_path=link_path,
         disable_branching=True,
         pin=pin_with_folder,
     )
-    repo.commit("Add the link")
-    repo.push()
 
     repo.branch_create("feature-branch")
-    repo.link_update(link_path, pin=pin_without_folder)
-    repo.commit("Repin to the revision without first/")
-    repo.push()
+    update_link(repo, link_path, pin=pin_without_folder)
 
     repo.branch_switch("main")
     repo.link_remove(link_path)
@@ -1714,13 +1656,13 @@ def test_link_pin_conflict_stays_unsettled_when_the_resolve_is_refused(new_lore_
     )
     source_repo = make_repo(new_lore_repo, {"link-file.txt": "one\n"})
     folder_repo = make_repo(new_lore_repo, {"a.txt": "a original\n"})
-    repo.link_add("linked/repo", source_repo.get_id(), "/", disable_branching=True)
-    repo.commit("Add a fixed link")
-    repo.push()
-    source_repo.write_commit_push("Second source revision", {"link-file.txt": "two\n"})
-    revision_two = source_repo.branch_info().local_latest
-    source_repo.write_commit_push("Third source revision", {"link-file.txt": "three\n"})
-    revision_three = source_repo.branch_info().local_latest
+    add_a_link(repo, source_repo, link_path="linked/repo", disable_branching=True)
+    revision_two = push_revision(
+        source_repo, "Second source revision", {"link-file.txt": "two\n"}
+    )
+    revision_three = push_revision(
+        source_repo, "Third source revision", {"link-file.txt": "three\n"}
+    )
 
     repo.branch_create("feature-branch")
     repo.link_update("linked/repo", pin=revision_three)
@@ -1765,8 +1707,9 @@ def test_link_pin_conflict_follows_a_branch_created_while_the_merge_is_open(
     repo.commit("Add a following link", non_interactive=True)
     repo.push()
     source_repo.branch_create("other")
-    source_repo.write_commit_push("Second source revision", {"link-file.txt": "two\n"})
-    revision_two = source_repo.branch_info().local_latest
+    revision_two = push_revision(
+        source_repo, "Second source revision", {"link-file.txt": "two\n"}
+    )
     source_repo.write_commit_push("Third source revision", {"link-file.txt": "three\n"})
 
     repo.branch_create("feature-branch")
@@ -1802,9 +1745,7 @@ def test_link_pin_conflict_creates_the_branch_for_a_merged_in_link(new_lore_repo
         new_lore_repo, "linked/repo"
     )
     other_repo = make_repo(new_lore_repo, {"other.txt": "other\n"})
-    repo.link_add("linked/other", other_repo.get_id(), "/")
-    repo.commit("Add a following link on main")
-    repo.push()
+    add_a_link(repo, other_repo, link_path="linked/other")
 
     repo.branch_switch("feature-branch")
     repo.branch_merge_start("main", message="Merge divergent link pins")
@@ -1879,8 +1820,9 @@ def test_link_pin_conflict_abort_restores_the_whole_row(
     repo, source_repo, revision_two = link_readded_fixed_on_feature(
         new_lore_repo, link_path
     )
-    source_repo.write_commit_push("Third source revision", {"link-file.txt": "three\n"})
-    revision_three = source_repo.branch_info().local_latest
+    revision_three = push_revision(
+        source_repo, "Third source revision", {"link-file.txt": "three\n"}
+    )
     repo.link_update(link_path, pin=revision_three)
     repo.commit("Pin the link to a newer revision", non_interactive=True)
     repo.push()
@@ -1912,8 +1854,7 @@ def test_link_pin_update_merge_ignore_links_keeps_pin(new_lore_repo):
 
     repo.branch_create("feature-branch")
     repo.link_update(link_path)
-    with repo.open_file("feature-file.txt", "w+") as f:
-        f.writelines(["feature content\n"])
+    repo.write_files({"feature-file.txt": "feature content\n"})
     repo.stage(scan=True)
     repo.commit("Move link pin and add a file on feature branch")
     repo.push()
@@ -1940,17 +1881,12 @@ def test_link_remount_on_the_target_survives_a_merged_pin_move(new_lore_repo):
         new_lore_repo, {"first/a.txt": "a\n", "second/b.txt": "b\n"}
     )
     pin_one = source_repo.branch_info().local_latest
-    source_repo.write_commit_push("Second revision", {"second/c.txt": "c\n"})
-    pin_two = source_repo.branch_info().local_latest
+    pin_two = push_revision(source_repo, "Second revision", {"second/c.txt": "c\n"})
     repo = make_repo(new_lore_repo, {"main-file.txt": "initial content\n"})
-    repo.link_add(link_path, source_repo.get_id(), "first", pin=pin_one)
-    repo.commit("Add link")
-    repo.push()
+    add_a_link(repo, source_repo, "first", link_path=link_path, pin=pin_one)
 
     repo.branch_create("feature-branch")
-    repo.link_update(link_path, pin=pin_two)
-    repo.commit("Move the pin on feature branch")
-    repo.push()
+    update_link(repo, link_path, pin=pin_two)
 
     repo.branch_switch("main")
     remount(repo, link_path, source_repo.get_id(), "second", pin=pin_one)
@@ -2073,18 +2009,16 @@ def test_merge_of_a_link_replaced_by_another_repository_lands_the_new_one(
     replaced rather than diffed.
     """
     link_path = "linked/repo"
-    first = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    repo, _first = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"a.txt": "a\n"},
+        {"main-file.txt": "initial content\n"},
+    )
     second = make_repo(new_lore_repo, {"b.txt": "b\n"})
-    repo = make_repo(new_lore_repo, {"main-file.txt": "initial content\n"})
-    repo.link_add(link_path, first.get_id(), "/")
-    repo.commit("Link the first repository")
-    repo.push()
 
     repo.branch_create("feature-branch")
-    repo.link_remove(link_path)
-    repo.link_add(link_path, second.get_id(), "/")
-    repo.commit("Link the second repository instead")
-    repo.push()
+    remount(repo, link_path, second.get_id(), "/")
 
     repo.branch_switch("main")
     repo.write_commit_push("Change on main", {"main-only.txt": "main\n"})
@@ -2282,7 +2216,7 @@ def test_aborting_a_resolved_mount_conflict_restores_the_branch(new_lore_repo, i
     parent.branch_merge_abort()
 
     assert_holds_side(parent, source, sides["mine"])
-    assert parse_status_json(parent.status(json=True)) == []
+    assert_nothing_staged(parent)
 
 
 @pytest.mark.smoke
@@ -2341,16 +2275,12 @@ def test_resolving_a_conflict_with_a_link_at_its_path_takes_the_side_named(
     parent = make_repo(new_lore_repo, {"root.txt": "root\n"})
     source = make_repo(new_lore_repo, {"link-file.txt": "from link\n"})
     parent.branch_create("feature")
-    parent.link_add(link_path, source.get_id(), "/")
-    parent.commit("Add a link")
-    parent.push()
+    add_a_link(parent, source, link_path=link_path)
 
     parent.branch_switch("main")
     if other == "another_repository":
         other_repo = make_repo(new_lore_repo, {"other.txt": "other\n"})
-        parent.link_add(link_path, other_repo.get_id(), "/")
-        parent.commit("Link another repository at the path")
-        parent.push()
+        add_a_link(parent, other_repo, link_path=link_path)
     else:
         parent.write_commit_push("Add a file at the path", {link_path: "plain\n"})
 
@@ -2398,10 +2328,11 @@ def test_resolving_mount_conflicts_of_links_to_one_repository_merges_it_once(new
     parent.write_commit_push(
         "Change both folders", {"one/a.txt": "one\n", "two/a.txt": "two\n"}
     )
-    source.write_commit_push(
-        "Move the linked repository on", {"one/b.txt": "b\n", "two/b.txt": "b\n"}
+    latest = push_revision(
+        source,
+        "Move the linked repository on",
+        {"one/b.txt": "b\n", "two/b.txt": "b\n"},
     )
-    latest = source.branch_info().local_latest
     parent.branch_merge_start("feature", message="Merge feature", check=False)
     assert parent.unresolved_paths() == {"one", "two"}
 
@@ -2436,10 +2367,10 @@ def test_resolving_a_picked_or_reverted_mount_conflict_takes_that_side(new_lore_
         parent.revision_cherry_pick(replacement, check=False)
     else:
         parent.branch_switch("feature")
-        source.write_commit_push("Change the linked repository", {"b.txt": "b changed\n"})
-        parent.link_update("shared", pin=source.branch_info().local_latest)
-        parent.commit("Repin the link")
-        parent.push()
+        pin = push_revision(
+            source, "Change the linked repository", {"b.txt": "b changed\n"}
+        )
+        update_link(parent, "shared", pin=pin)
         parent.revision_revert(replacement, check=False)
     assert parent.unresolved_paths() == {"shared"}, "the operation must conflict at the mount"
 
@@ -2586,7 +2517,7 @@ def test_merge_of_the_same_link_following_each_branch_in_place_of_a_folder_lands
     output = parent.branch_merge_start("feature", message="Merge feature")
 
     assert conflicted_count(output) == 0, f"the merge must not conflict, got:\n{output}"
-    assert parse_status_json(parent.status(json=True)) == [], "the merge must commit"
+    assert_nothing_staged(parent, "the merge must commit")
     assert_holds_link(parent, source, later)
 
 
@@ -2631,9 +2562,7 @@ def test_merge_into_refuses_the_same_repository_linked_at_two_pins_in_a_linked_r
     linked = make_repo(new_lore_repo, SHARED_FOLDER)
     nested = make_repo(new_lore_repo, {"a.txt": "a\n", "b.txt": "b\n"})
     parent.branch_create("feature")
-    parent.link_add("outer", linked.get_id(), "/")
-    parent.commit("Link outer/")
-    parent.push()
+    add_a_link(parent, linked, link_path="outer")
     parent.rmtree("outer/shared")
     parent.stage("outer/shared", scan=True)
     parent.link_add("outer/shared", nested.get_id(), "/", disable_branching=True)
@@ -2665,7 +2594,7 @@ def test_revert_of_a_link_add_removes_the_link(new_lore_repo):
     parent.revision_revert(parent.branch_info().local_latest)
     parent.push()
 
-    assert parse_status_json(parent.status(json=True)) == []
+    assert_nothing_staged(parent)
     for repo in (parent, parent.clone()):
         assert registered_links(repo) == {}
         assert not repo.path_exists("linked/repo")
@@ -2687,11 +2616,11 @@ def test_cherry_pick_and_revert_apply_the_part_inside_a_link(new_lore_repo, oper
         new_lore_repo, link_path, {"a.txt": "a\n"}, {"root.txt": "root\n"}
     )
     parent.branch_create("feature")
-    parent.write_commit_push(
+    revision = push_revision(
+        parent,
         "Edit inside and outside the link",
         {f"{link_path}/a.txt": "a on feature\n", "root.txt": "root on feature\n"},
     )
-    revision = parent.branch_info().local_latest
 
     if operation == "cherry_pick":
         parent.branch_switch("main")
@@ -2725,13 +2654,11 @@ def test_a_type_change_inside_a_link_conflicts_and_refuses_the_folder(
     folder = {f"{conflicted}/y.txt": "y\n"}
     file = {conflicted: "x is a file\n"}
 
-    parent.branch_create("feature")
-    parent.write_commit_push(
-        "Add x inside the link", folder if folder_on == "feature" else file
-    )
-    parent.branch_switch("main")
-    parent.write_commit_push(
-        "Add x inside the link", folder if folder_on == "main" else file
+    diverge(
+        parent,
+        folder if folder_on == "feature" else file,
+        folder if folder_on == "main" else file,
+        branch="feature",
     )
     pin_before = link_pin(parent, source.get_id())
 
@@ -2785,11 +2712,8 @@ def test_abort_restores_a_link_holding_a_nested_link(new_lore_repo):
     parent.branch_create("feature")
     parent.write_commit_push("Change B on feature", {conflicted: "theirs\n"})
     parent.branch_switch("main")
-    parent.link_add(nested_mount, repo_c.get_id(), "/")
-    parent.commit("Link C inside B")
-    parent.push()
-    parent.write_commit_push("Change B on main", {conflicted: "mine\n"})
-    head_before = parent.branch_info().local_latest
+    add_a_link(parent, repo_c, link_path=nested_mount)
+    head_before = push_revision(parent, "Change B on main", {conflicted: "mine\n"})
     pins_before = {
         repo.get_id(): link_pin(parent, repo.get_id()) for repo in (repo_b, repo_c)
     }
@@ -2835,10 +2759,7 @@ def test_abort_restores_a_conflict_inside_a_link_mounted_from_a_folder(
     )
     conflicted = f"{link_path}/data.txt"
 
-    parent.branch_create("feature")
-    parent.write_commit_push("Theirs", {conflicted: "theirs\n"})
-    parent.branch_switch("main")
-    parent.write_commit_push("Mine", {conflicted: "mine\n"})
+    diverge(parent, {conflicted: "theirs\n"}, {conflicted: "mine\n"}, branch="feature")
     pin_before = link_pin(parent, source.get_id())
 
     parent.branch_merge_start("feature", message="Merge feature", check=False)
@@ -2856,7 +2777,7 @@ def test_abort_restores_a_conflict_inside_a_link_mounted_from_a_folder(
     assert link_pin(parent, source.get_id()) == pin_before, (
         "aborting the merge must restore the link's pin"
     )
-    assert sorted(os.listdir(os.path.join(parent.path, link_path))) == ["data.txt"]
+    assert mount_listing(parent, link_path) == ["data.txt"]
     assert read_text(parent, conflicted) == "mine\n", (
         "aborting the merge must restore the conflicted file"
     )
@@ -2878,9 +2799,7 @@ def test_resolving_the_whole_tree_reaches_into_links(new_lore_repo, staging):
         source_path="src",
     )
     untouched = make_repo(new_lore_repo, {"other.txt": "other\n"})
-    parent.link_add("vendor/other", untouched.get_id(), "/")
-    parent.commit("Add a link no branch changes")
-    parent.push()
+    add_a_link(parent, untouched, link_path="vendor/other")
     untouched_pin = link_pin(parent, untouched.get_id())
     conflicted = ["root.txt", f"{link_path}/data.txt"]
     expected = "mine\n" if staging else "merged\n"
@@ -2892,10 +2811,12 @@ def test_resolving_the_whole_tree_reaches_into_links(new_lore_repo, staging):
             parent.write_files({path: expected})
             parent.branch_merge_resolve(".")
 
-    parent.branch_create("feature")
-    parent.write_commit_push("Theirs", dict.fromkeys(conflicted, "theirs\n"))
-    parent.branch_switch("main")
-    parent.write_commit_push("Mine", dict.fromkeys(conflicted, "mine\n"))
+    diverge(
+        parent,
+        dict.fromkeys(conflicted, "theirs\n"),
+        dict.fromkeys(conflicted, "mine\n"),
+        branch="feature",
+    )
 
     # A conflicted link merge holds back the parent's merge until it is resolved.
     parent.branch_merge_start("feature", message="Merge feature", check=False)
@@ -2938,9 +2859,7 @@ def test_resolving_a_file_against_a_folder_holding_a_link_is_refused(new_lore_re
     parent.write_commit_push("Add a file", {"thing": "a plain file\n"})
 
     parent.branch_switch("main")
-    parent.link_add("thing/lib", source.get_id(), "/")
-    parent.commit("Add a link inside a folder")
-    parent.push()
+    add_a_link(parent, source, link_path="thing/lib")
 
     parent.branch_merge_start("feature", message="Merge feature", check=False)
     assert parent.unresolved_paths() == {"thing"}, (
@@ -3031,14 +2950,12 @@ def test_link_merge_of_divergent_history_keeps_the_remote_history_off_a_local_fi
     )
     clone = repo.clone()
 
-    with repo.open_file(f"{link_path}/remote.txt", "w+") as f:
-        f.write("remote\n")
+    repo.write_files({f"{link_path}/remote.txt": "remote\n"})
     repo.stage(f"{link_path}/remote.txt")
     repo.commit("Add a remote file in the link", non_interactive=True)
     repo.push()
 
-    with clone.open_file(f"{link_path}/local.txt", "w+") as f:
-        f.write("local\n")
+    clone.write_files({f"{link_path}/local.txt": "local\n"})
     clone.stage(f"{link_path}/local.txt")
     clone.commit("Add a local file in the link", non_interactive=True, local=True)
     local_pin = link_pin(clone, link_repo.get_id())
@@ -3066,11 +2983,12 @@ def test_sync_of_divergent_history_records_a_link_the_local_history_repins(new_l
         new_lore_repo, link_path, {"a.txt": "a\n"}, {"p.txt": "p\n"}
     )
     clone = repo.clone()
-    link_clone = link_repo.clone()
-    link_clone.write_commit_push("Advance the linked repository", {"b.txt": "b\n"})
+    pin = push_revision(
+        link_repo.clone(), "Advance the linked repository", {"b.txt": "b\n"}
+    )
     repo.write_commit_push("Add a remote file", {"remote.txt": "remote\n"})
 
-    clone.link_update(link_path, pin=link_clone.branch_info().local_latest)
+    clone.link_update(link_path, pin=pin)
     clone.commit("Repin the link", non_interactive=True, local=True)
     clone.sync()
 
@@ -3189,9 +3107,7 @@ def test_link_merge_start_refuses_local_work_inside_the_link(
         )
         mount = "linked/repo/inner"
         inner = make_repo(new_lore_repo, link_files)
-        repo.link_add(mount, inner.get_id(), source_path)
-        repo.commit("Link a repository inside the link")
-        repo.push()
+        add_a_link(repo, inner, source_path, link_path=mount)
     else:
         mount = "linked/repo"
         repo, _ = make_parent_with_link(
@@ -3235,9 +3151,7 @@ def test_merge_refused_at_a_link_pin_leaves_the_bits(new_lore_repo):
     the working tree holds, keeps its mode. With the edit reset, the merge gives it the bit."""
     repo = make_repo(new_lore_repo, {"main.txt": "base\n"})
     fixed = make_repo(new_lore_repo, {"a.txt": "base\n", "tool.sh": "tool\n"})
-    repo.link_add("linked/fixed", fixed.get_id(), "/", disable_branching=True)
-    repo.commit("Add a fixed link")
-    repo.push()
+    add_a_link(repo, fixed, link_path="linked/fixed", disable_branching=True)
 
     repo.branch_create("feature-branch")
     fixed.write_files({"a.txt": "theirs\n"})
@@ -3274,15 +3188,14 @@ def test_merge_refused_at_another_link_pin_leaves_the_bits(new_lore_repo, edited
     link, changes no executable bit in another fixed link whose pin's move only gives a file the
     bit, whichever of the two the check reaches first. With the edit reset, the merge gives the
     file the bit."""
-    repo = make_repo(new_lore_repo, {"main.txt": "base\n"})
-    links = {
-        name: make_repo(new_lore_repo, {"a.txt": "base\n", "tool.sh": "tool\n"})
-        for name in ("one", "two")
-    }
-    for name, link in links.items():
-        repo.link_add(f"linked/{name}", link.get_id(), "/", disable_branching=True)
-    repo.commit("Add two fixed links")
-    repo.push()
+    names = ("one", "two")
+    repo, link_repos = make_parent_with_links(
+        new_lore_repo,
+        {f"linked/{name}": {"a.txt": "base\n", "tool.sh": "tool\n"} for name in names},
+        {"main.txt": "base\n"},
+        disable_branching=True,
+    )
+    links = dict(zip(names, link_repos))
 
     repo.branch_create("feature-branch")
     moved = "two" if edited == "one" else "one"

@@ -24,8 +24,11 @@ from link_helpers import (
     DEFAULT_LINK_MOUNT,
     DEFAULT_PARENT_FILE,
     SAME_SIZE_LINK_FILES,
+    add_a_link,
     assert_mount_exposes,
+    assert_nothing_staged,
     assert_scan_matches_linked_files_by_time,
+    delete_commit_push,
     error_line,
     link_entry,
     link_pin,
@@ -34,9 +37,12 @@ from link_helpers import (
     make_parent_with_remount,
     make_repo,
     make_repo_renumbering_folder,
+    mount_listing,
+    push_revision,
     remote_branch_entries,
     remote_branches_by_name,
     stage_a_parent_edit,
+    update_link,
     with_another_scheme,
 )
 from lore_parsers import parse_jsonl, parse_status_json
@@ -61,44 +67,24 @@ logger = logging.getLogger(__name__)
 
 @pytest.mark.smoke
 def test_link(new_lore_repo):
-    repo: Lore = new_lore_repo()
-
-    # Generate some files in source repo
     text_file = "text-File.txt"
     subpath_file = "path/to/some/file.uasset"
+    repo = make_repo(
+        new_lore_repo,
+        {
+            text_file: "source repository text file\n",
+            subpath_file: "something something in the source repository\n",
+        },
+    )
 
-    with repo.open_file(text_file, "w+") as output_file:
-        output_file.writelines(["source repository text file\n"])
-
-    repo.make_dirs(os.path.dirname(subpath_file))
-    with repo.open_file(subpath_file, "w+") as output_file:
-        output_file.writelines(["something something in the source repository\n"])
-
-    repo.stage(scan=True)
-    repo.commit()
-    repo.push()
-
-    # Create link repository
-    link_repo = new_lore_repo()
-
-    # Generate some files in link repo
-    link_text_file = "text-File.txt"
-    link_subpath_file = "another/path/with/a/file.uasset"
-    link_extra_file = "another/path/with/extra.file"
-
-    with link_repo.open_file(link_text_file, "w+") as output_file:
-        output_file.writelines(["link repository text file\n"])
-
-    link_repo.make_dirs(os.path.dirname(link_subpath_file))
-    with link_repo.open_file(link_subpath_file, "w+") as output_file:
-        output_file.writelines(["something something in the link repository\n"])
-
-    with link_repo.open_file(link_extra_file, "w+") as output_file:
-        output_file.writelines(["an extra file in the link repository\n"])
-
-    link_repo.stage(scan=True)
-    link_repo.commit()
-    link_repo.push()
+    link_repo = make_repo(
+        new_lore_repo,
+        {
+            "text-File.txt": "link repository text file\n",
+            "another/path/with/a/file.uasset": "something something in the link repository\n",
+            "another/path/with/extra.file": "an extra file in the link repository\n",
+        },
+    )
 
     sync_repo = repo.clone()
 
@@ -107,8 +93,9 @@ def test_link(new_lore_repo):
     link_relative_path_file = os.path.join(link_relative_path, "blocking.txt")
     repo.make_dirs(link_relative_path)
 
-    with repo.open_file(link_relative_path_file, "w+") as some_file:
-        some_file.writelines(["this file is supposed to block adding the link"])
+    repo.write_files(
+        {link_relative_path_file: "this file is supposed to block adding the link"}
+    )
 
     # Link repository in subpath, expected to fail because of the blocking file
     try:
@@ -180,17 +167,13 @@ def test_link(new_lore_repo):
     link_deleted_file = expect_subpath_file
     some_file = "path/to/some/file.uasset"
 
-    # Create a file
-    with clone.open_file(link_added_file, "w+") as output_file:
-        output_file.writelines(["AAAbbbCCCddd\n"])
-
-    # Modify a file
-    with clone.open_file(link_modified_file, "w+") as output_file:
-        output_file.writelines(["modified file content\n"])
-
-    # Modify some file
-    with clone.open_file(some_file, "w+") as output_file:
-        output_file.writelines(["MODIFIED.\n"])
+    clone.write_files(
+        {
+            link_added_file: "AAAbbbCCCddd\n",
+            link_modified_file: "modified file content\n",
+            some_file: "MODIFIED.\n",
+        }
+    )
 
     # Delete a file
     clone.remove_file(link_deleted_file)
@@ -241,17 +224,13 @@ def test_link(new_lore_repo):
     link_deleted_file = expect_subpath_file
     some_file = "path/to/some/file.uasset"
 
-    # Modify a file
-    with clone.open_file(link_added_file, "w+") as output_file:
-        output_file.writelines(["DDQQWJKHJALKSHLKA\n"])
-
-    # Modify a file
-    with clone.open_file(link_modified_file, "w+") as output_file:
-        output_file.writelines(["content file modified\n"])
-
-    # Modify some file
-    with clone.open_file(some_file, "w+") as output_file:
-        output_file.writelines(["MODIFIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIEEEED\n"])
+    clone.write_files(
+        {
+            link_added_file: "DDQQWJKHJALKSHLKA\n",
+            link_modified_file: "content file modified\n",
+            some_file: "MODIFIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIEEEED\n",
+        }
+    )
 
     # Force stage files
     output = clone.stage(scan=True, debug=True, force=True)
@@ -286,8 +265,7 @@ def test_link(new_lore_repo):
     assert "Untracked files" not in output, "Found unexpected untracked files"
 
     # Reset a modified file inside the linked directory
-    with clone.open_file(expect_extra_file, "w+") as output_file:
-        output_file.writelines(["TEMPORARY MODIFICATION for reset test\n"])
+    clone.write_files({expect_extra_file: "TEMPORARY MODIFICATION for reset test\n"})
 
     assert "TEMPORARY MODIFICATION" in read_text(clone, expect_extra_file), (
         "File should be modified before reset"
@@ -295,14 +273,13 @@ def test_link(new_lore_repo):
 
     clone.reset(expect_extra_file)
 
-    with clone.open_file(expect_extra_file, "r") as f:
-        content = f.read()
-        assert "TEMPORARY MODIFICATION" not in content, (
-            "File should be restored after reset"
-        )
-        assert "content file modified" in content, (
-            "File should have committed content after reset"
-        )
+    content = read_text(clone, expect_extra_file)
+    assert "TEMPORARY MODIFICATION" not in content, (
+        "File should be restored after reset"
+    )
+    assert "content file modified" in content, (
+        "File should have committed content after reset"
+    )
 
     # Dump repository for link change validation after commit
     output = clone.repository_dump()
@@ -363,49 +340,28 @@ def test_link(new_lore_repo):
 def test_link_update(new_lore_repo):
     repo: Lore = new_lore_repo()
 
-    # Create source repository for linking
-    source_repo = new_lore_repo()
-
-    # Generate initial files in source repo on main branch
     initial_file = "main-branch-file.txt"
-    with source_repo.open_file(initial_file, "w+") as output_file:
-        output_file.writelines(["Initial content on main branch\n"])
-
-    source_repo.stage(scan=True)
-    source_repo.commit("Initial commit on main")
-    source_repo.push()
-
-    # Get the current revision of main branch
+    source_repo = make_repo(
+        new_lore_repo, {initial_file: "Initial content on main branch\n"}
+    )
     main_latest = source_repo.branch_info().local_latest
 
-    # Create a feature branch with different content
     source_repo.branch_create("feature-branch")
-
     feature_file = "feature-branch-file.txt"
-    with source_repo.open_file(feature_file, "w+") as output_file:
-        output_file.writelines(["Content on feature branch\n"])
+    feature_latest = push_revision(
+        source_repo,
+        "Feature branch commit",
+        {
+            feature_file: "Content on feature branch\n",
+            initial_file: "Modified content on feature branch\n",
+        },
+    )
 
-    # Modify the initial file as well
-    with source_repo.open_file(initial_file, "w+") as output_file:
-        output_file.writelines(["Modified content on feature branch\n"])
-
-    source_repo.stage(scan=True)
-    source_repo.commit("Feature branch commit")
-    source_repo.push()
-
-    # Get feature branch revision
-    feature_latest = source_repo.branch_info().local_latest
-
-    # Switch back to main and make another commit
     source_repo.branch_switch("main")
-
     main_update_file = "main-update-file.txt"
-    with source_repo.open_file(main_update_file, "w+") as output_file:
-        output_file.writelines(["Additional content on main\n"])
-
-    source_repo.stage(scan=True)
-    source_repo.commit("Second commit on main")
-    source_repo.push()
+    source_repo.write_commit_push(
+        "Second commit on main", {main_update_file: "Additional content on main\n"}
+    )
 
     # Create main repository and add initial link to main branch
     link_path = "linked/repo"
@@ -523,41 +479,22 @@ def test_link_update_status(new_lore_repo):
     """
     repo: Lore = new_lore_repo()
 
-    # Create source repository with initial files
-    source_repo = new_lore_repo()
-
     initial_file = "initial.txt"
-    with source_repo.open_file(initial_file, "w+") as f:
-        f.writelines(["initial content\n"])
+    source_repo = make_repo(new_lore_repo, {initial_file: "initial content\n"})
 
-    source_repo.stage(scan=True)
-    source_repo.commit("Initial commit")
-    source_repo.push()
-
-    # Create a feature branch with additional content so the link update
-    # actually changes the tree structure
+    # Additional content so the link update actually changes the tree structure
     source_repo.branch_create("feature")
-
-    feature_file = "feature-file.txt"
-    with source_repo.open_file(feature_file, "w+") as f:
-        f.writelines(["feature content\n"])
-
-    with source_repo.open_file(initial_file, "w+") as f:
-        f.writelines(["modified on feature\n"])
-
-    source_repo.stage(scan=True)
-    source_repo.commit("Feature commit")
-    source_repo.push()
-
-    # Switch back to main
+    source_repo.write_commit_push(
+        "Feature commit",
+        {
+            "feature-file.txt": "feature content\n",
+            initial_file: "modified on feature\n",
+        },
+    )
     source_repo.branch_switch("main")
 
-    # Add link to main repository pinned to main branch
     link_path = "linked"
-    repo.link_add(link_path, source_repo.get_id(), "/", pin="main@LATEST")
-
-    repo.commit("Add link")
-    repo.push()
+    add_a_link(repo, source_repo, link_path=link_path, pin="main@LATEST")
 
     # Update the link to the feature branch (stages a link change)
     repo.link_update(link_path, pin="feature@LATEST")
@@ -591,18 +528,13 @@ def test_link_with_url(new_lore_repo):
     """Test link add functionality with repository URLs"""
     repo: Lore = new_lore_repo()
 
-    # Create a repository to link to
-    link_repo = new_lore_repo()
-
-    # Generate content in the link repository
-    for link_file in ("data/content.txt", "more/content.txt"):
-        link_repo.make_dirs(os.path.dirname(link_file))
-        with link_repo.open_file(link_file, "w+") as output_file:
-            output_file.writelines(["Content from linked repository\n"])
-
-    link_repo.stage(scan=True)
-    link_repo.commit("Initial content")
-    link_repo.push()
+    link_repo = make_repo(
+        new_lore_repo,
+        {
+            link_file: "Content from linked repository\n"
+            for link_file in ("data/content.txt", "more/content.txt")
+        },
+    )
 
     # Get repository details for URL construction
     link_repo_id = link_repo.get_id()
@@ -662,37 +594,20 @@ def test_link_with_url(new_lore_repo):
 @pytest.mark.smoke
 def test_link_add_remove(new_lore_repo):
     """Test adding a link and then removing it without committing in between."""
-    # Create main repository
-    main_repo: Lore = new_lore_repo()
-
-    # Create initial content in main repo
     main_file = "main-content.txt"
-    with main_repo.open_file(main_file, "w+") as output_file:
-        output_file.writelines(["Initial main repository content\n"])
+    main_repo = make_repo(
+        new_lore_repo, {main_file: "Initial main repository content\n"}
+    )
 
-    main_repo.stage(scan=True)
-    main_repo.commit("Initial main repo content")
-    main_repo.push()
-
-    # Create source repository to link
-    source_repo: Lore = new_lore_repo()
-
-    # Add content to source repository
     source_file1 = "data/source-file1.txt"
     source_file2 = "config/source-file2.txt"
-
-    source_repo.make_dirs("data")
-    source_repo.make_dirs("config")
-
-    with source_repo.open_file(source_file1, "w+") as output_file:
-        output_file.writelines(["Source repository file 1 content\n"])
-
-    with source_repo.open_file(source_file2, "w+") as output_file:
-        output_file.writelines(["Source repository file 2 content\n"])
-
-    source_repo.stage(scan=True)
-    source_repo.commit("Initial source repo content")
-    source_repo.push()
+    source_repo = make_repo(
+        new_lore_repo,
+        {
+            source_file1: "Source repository file 1 content\n",
+            source_file2: "Source repository file 2 content\n",
+        },
+    )
 
     link_path = "linked-source"
     expected_file1 = f"{link_path}/{source_file1}"
@@ -793,15 +708,10 @@ def test_link_add_remove(new_lore_repo):
     )
 
     # Check status using JSON - should be clean after link add/remove cycle
-    staged_output_after_remove = main_repo.status(json=True)
-    staged_entries_after_remove = parse_status_json(staged_output_after_remove)
-
-    unstaged_entries_after_remove = unstaged_entries(main_repo)
-
-    # Should have no staged changes
-    assert len(staged_entries_after_remove) == 0, (
-        "Should have no staged changes after link add/remove cycle"
+    assert_nothing_staged(
+        main_repo, "Should have no staged changes after link add/remove cycle"
     )
+    unstaged_entries_after_remove = unstaged_entries(main_repo)
 
     # Link directory should appear in unstaged status
     unstaged_paths = [entry.get("path", "") for entry in unstaged_entries_after_remove]
@@ -1017,17 +927,14 @@ def test_link_update_subdirectory_source(new_lore_repo):
 
     initial_revision = source_repo.branch_info().local_latest
 
-    # Add more files to TestFolder in a second commit
-    with source_repo.open_file("TestFolder/C.txt", "w+") as f:
-        f.writelines(["file C content\n"])
-    with source_repo.open_file("TestFolder/D.txt", "w+") as f:
-        f.writelines(["file D content\n"])
-
-    source_repo.stage(scan=True)
-    source_repo.commit("Added C and D to TestFolder")
-    source_repo.push()
-
-    updated_revision = source_repo.branch_info().local_latest
+    updated_revision = push_revision(
+        source_repo,
+        "Added C and D to TestFolder",
+        {
+            "TestFolder/C.txt": "file C content\n",
+            "TestFolder/D.txt": "file D content\n",
+        },
+    )
 
     # Create main repository with a link to source repo's TestFolder subdirectory
     main_repo: Lore = new_lore_repo()
@@ -1052,8 +959,8 @@ def test_link_update_subdirectory_source(new_lore_repo):
     assert main_repo.file_exists("Restricted/B.txt"), (
         "B.txt should be directly under Restricted"
     )
-    restricted_contents = os.listdir(os.path.join(main_repo.path, "Restricted"))
-    assert sorted(restricted_contents) == ["A.txt", "B.txt"], (
+    restricted_contents = mount_listing(main_repo, "Restricted")
+    assert restricted_contents == ["A.txt", "B.txt"], (
         f"Restricted should contain only the linked files, got: {restricted_contents}"
     )
 
@@ -1078,8 +985,8 @@ def test_link_update_subdirectory_source(new_lore_repo):
     )
 
     # TestFolder contents should be mounted directly at Restricted, not nested
-    restricted_contents = os.listdir(os.path.join(main_repo.path, "Restricted"))
-    assert sorted(restricted_contents) == ["A.txt", "B.txt", "C.txt", "D.txt"], (
+    restricted_contents = mount_listing(main_repo, "Restricted")
+    assert restricted_contents == ["A.txt", "B.txt", "C.txt", "D.txt"], (
         f"Restricted should contain only the linked files, got: {restricted_contents}"
     )
 
@@ -1101,8 +1008,8 @@ def test_link_update_subdirectory_source(new_lore_repo):
     assert sync_repo.file_exists("Restricted/D.txt"), (
         "Synced repo should have D.txt directly under Restricted"
     )
-    sync_contents = os.listdir(os.path.join(sync_repo.path, "Restricted"))
-    assert sorted(sync_contents) == ["A.txt", "B.txt", "C.txt", "D.txt"], (
+    sync_contents = mount_listing(sync_repo, "Restricted")
+    assert sync_contents == ["A.txt", "B.txt", "C.txt", "D.txt"], (
         f"Synced Restricted should contain only the linked files, got: {sync_contents}"
     )
 
@@ -1117,13 +1024,8 @@ def test_link_update_keeps_the_mount_where_node_ids_shift(new_lore_repo):
     source_repo, pin_one, pin_two = make_repo_renumbering_folder(new_lore_repo)
 
     repo = make_repo(new_lore_repo, {"main-file.txt": "initial content\n"})
-    repo.link_add(link_path, source_repo.get_id(), "sub", pin=pin_one)
-    repo.commit("Add link")
-    repo.push()
-
-    repo.link_update(link_path, pin=pin_two)
-    repo.commit("Update the pin")
-    repo.push()
+    add_a_link(repo, source_repo, "sub", link_path=link_path, pin=pin_one)
+    update_link(repo, link_path, pin=pin_two)
 
     assert_mount_exposes(repo, link_path, "sub", ["a.txt"])
     clone = repo.clone()
@@ -1143,17 +1045,11 @@ def test_link_update_replaces_a_directory_with_a_file(new_lore_repo):
     link_path = "linked/repo"
     source_repo = make_repo(new_lore_repo, {"foo/inner.txt": "inner\n"})
     pin_one = source_repo.branch_info().local_latest
-    source_repo.rmtree("foo")
-    source_repo.stage(scan=True)
-    source_repo.commit("Drop the directory")
-    source_repo.push()
-    source_repo.write_commit_push("Add a file in its place", {"foo": "file\n"})
-    pin_two = source_repo.branch_info().local_latest
+    delete_commit_push(source_repo, "foo")
+    pin_two = push_revision(source_repo, "Add a file in its place", {"foo": "file\n"})
 
     repo = make_repo(new_lore_repo, {"main-file.txt": "initial content\n"})
-    repo.link_add(link_path, source_repo.get_id(), "/", pin=pin_one)
-    repo.commit("Add link")
-    repo.push()
+    add_a_link(repo, source_repo, link_path=link_path, pin=pin_one)
 
     repo.link_update(link_path, pin=pin_two)
 
@@ -1203,16 +1099,11 @@ def test_link_add_accepts_a_scoped_bare_name(new_lore_repo, lore_remote_url):
     never configured and, in this test, does not exist.
     """
     scoped_name = f"scoped/{Lore.generate_random_name('')}"
-    link_repo: Lore = new_lore_repo(
-        remote_path=f"{lore_remote_url.rstrip('/')}/{scoped_name}"
+    link_repo = make_repo(
+        new_lore_repo,
+        {"linked-content.txt": "content behind a scoped name\n"},
+        remote_path=f"{lore_remote_url.rstrip('/')}/{scoped_name}",
     )
-
-    linked_file = "linked-content.txt"
-    with link_repo.open_file(linked_file, "w+") as output_file:
-        output_file.writelines(["content behind a scoped name\n"])
-    link_repo.stage(scan=True)
-    link_repo.commit("Seed the scoped repository")
-    link_repo.push()
 
     repo: Lore = new_lore_repo()
     # The bare, schemeless, slash-carrying identifier is the point of the test.
@@ -1265,35 +1156,20 @@ def test_link_update_of_a_subtree_reports_paths_at_the_mount(new_lore_repo):
     repository's own root names nothing in the working tree.
     """
     repo: Lore = new_lore_repo()
-    source_repo = new_lore_repo()
 
     source_dir = "content/assets"
     kept_file = f"{source_dir}/rock.mesh"
     added_file = f"{source_dir}/tree.mesh"
-    unexposed_file = "docs/readme.md"
-
-    source_repo.make_dirs(source_dir)
-    source_repo.make_dirs("docs")
-    with source_repo.open_file(kept_file, "w+") as output_file:
-        output_file.writelines(["rock\n"])
-    with source_repo.open_file(unexposed_file, "w+") as output_file:
-        output_file.writelines(["readme\n"])
-    source_repo.stage(scan=True)
-    source_repo.commit("Seed the exposed subtree")
-    source_repo.push()
+    source_repo = make_repo(
+        new_lore_repo, {kept_file: "rock\n", "docs/readme.md": "readme\n"}
+    )
     pinned = source_repo.branch_info().local_latest
-
-    with source_repo.open_file(added_file, "w+") as output_file:
-        output_file.writelines(["tree\n"])
-    source_repo.stage(scan=True)
-    source_repo.commit("Add a mesh to the exposed subtree")
-    source_repo.push()
-    updated = source_repo.branch_info().local_latest
+    updated = push_revision(
+        source_repo, "Add a mesh to the exposed subtree", {added_file: "tree\n"}
+    )
 
     mount = "linked/meshes"
-    repo.link_add(mount, source_repo.get_id(), source_dir, pin=pinned)
-    repo.commit("Add the link")
-    repo.push()
+    add_a_link(repo, source_repo, source_dir, link_path=mount, pin=pinned)
     before_update = repo.branch_info().local_latest
 
     assert repo.compare_file(source_repo, f"{mount}/rock.mesh", kept_file), (
@@ -1357,8 +1233,7 @@ def test_link_update_of_a_subtree_reports_paths_at_the_mount(new_lore_repo):
 
     # A file changed on disk inside the mount is reached by the walk of the working tree rather
     # than by the diff of two revisions, and is reported at the mount just the same.
-    with repo.open_file(f"{mount}/rock.mesh", "w+") as output_file:
-        output_file.writelines(["rock, modified\n"])
+    repo.write_files({f"{mount}/rock.mesh": "rock, modified\n"})
 
     scanned = [
         entry.get("path", "")
@@ -1428,10 +1303,7 @@ def test_link_update_of_a_case_variant_of_a_file_the_update_deletes(
     parent_repo, link_repo = make_parent_with_link(
         new_lore_repo, link_path, {"deep/inner.txt": "pinned\n", "keep.txt": "keep\n"}
     )
-    link_repo.rmtree("deep")
-    link_repo.stage(scan=True)
-    link_repo.commit()
-    link_repo.push()
+    delete_commit_push(link_repo, "deep")
 
     variant = f"{link_path}/deep/Inner.txt"
     parent_repo.move(f"{link_path}/deep/inner.txt", variant)
@@ -1736,9 +1608,7 @@ def test_scan_after_syncing_a_link_add_measures_no_linked_file(new_lore_repo):
     link_repo = make_repo(new_lore_repo, SAME_SIZE_LINK_FILES)
     clone: Lore = parent_repo.clone()
 
-    parent_repo.link_add(DEFAULT_LINK_MOUNT, link_repo.get_id(), "/")
-    parent_repo.commit("Add link")
-    parent_repo.push()
+    add_a_link(parent_repo, link_repo, link_path=DEFAULT_LINK_MOUNT)
 
     clone.sync()
 

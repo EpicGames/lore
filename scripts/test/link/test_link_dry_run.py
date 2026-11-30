@@ -51,10 +51,7 @@ def test_dry_run_merge_into_link_pushes_nothing(new_lore_repo):
         new_lore_repo, "lnk", {"linked.txt": "linked\n"}
     )
     parent.branch_create("feature")
-    parent.write_files({"lnk/feature.txt": "feature\n"})
-    parent.stage(scan=True)
-    parent.commit("Feature in the link")
-    parent.push()
+    parent.write_commit_push("Feature in the link", {"lnk/feature.txt": "feature\n"})
 
     def remote_latest() -> str:
         return parent.branch_info("main").remote_latest

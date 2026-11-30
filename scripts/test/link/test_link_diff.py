@@ -1,14 +1,18 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
-import os
 
 import pytest
 from link_helpers import (
+    add_a_link,
     changed_paths,
     changes_at_mount,
+    changes_since,
     make_parent_with_link,
     make_repo,
+    parent_linking_the_first_of_two_pins,
     parse_revision_diff,
+    remove_link,
+    update_link,
 )
 from test_utils import status_by_path, unstaged_actions
 from thin_client import (
@@ -16,7 +20,6 @@ from thin_client import (
     ACTION_DELETE,
     NODE_TYPE_FILE,
     NODE_TYPE_LINK,
-    revision_diff,
     revision_diff_with_partitions,
     revision_tree,
     wire_identity,
@@ -25,6 +28,11 @@ from thin_client import (
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
 )
+
+STABLE_MOUNTED_FILES = {
+    "mounted/stable.txt": "stable mounted content\n",
+    "outside/v1.txt": "outside v1\n",
+}
 
 
 @pytest.mark.smoke
@@ -125,36 +133,15 @@ def test_link_update_diff_reports_link_only(new_lore_repo):
     `file diff` does emit hunks when the linked repository's content
     actually changes between pins.
     """
-    # Link target with a stable mounted/ subtree and an evolving outside/
-    # file. The parent will mount only mounted/.
-    link_repo = make_repo(
-        new_lore_repo,
-        {
-            "mounted/stable.txt": "stable mounted content\n",
-            "outside/v1.txt": "outside v1\n",
-        },
-    )
-    pin_v1 = link_repo.branch_info().local_latest
-
-    # Modify only outside/, leaving the mounted/ subtree untouched, so
-    # v1 and v2 resolve to the same mounted/ tree.
-    with link_repo.open_file("outside/v2.txt", "w+") as f:
-        f.writelines(["outside v2\n"])
-    link_repo.stage(scan=True)
-    link_repo.commit("v2 changes only outside/")
-    link_repo.push()
-    pin_v2 = link_repo.branch_info().local_latest
-
-    # Parent: baseline -> add link pinned to v1 mounting only mounted/ ->
-    # re-pin to v2 (mounted/ subtree unchanged).
-    parent_repo = make_repo(new_lore_repo, {"README.txt": "baseline\n"})
     link_path = "libs/shared"
     linked_file = f"{link_path}/stable.txt"
-
-    parent_repo.link_add(link_path, link_repo.get_id(), "/mounted", pin=pin_v1)
-    parent_repo.commit("Add link at v1, mounting mounted/")
-    parent_repo.push()
-    pre_update_revision = parent_repo.branch_info().local_latest
+    parent_repo, _, pre_update_revision, pin_v2 = parent_linking_the_first_of_two_pins(
+        new_lore_repo,
+        link_path,
+        STABLE_MOUNTED_FILES,
+        {"outside/v2.txt": "outside v2\n"},
+        source_path="/mounted",
+    )
 
     parent_repo.link_update(link_path, pin=pin_v2)
 
@@ -225,9 +212,7 @@ def test_link_remove_diff_reports_link_only(new_lore_repo):
     link_path = "libs/shared"
     linked_file = f"{link_path}/shared.txt"
 
-    parent_repo.link_add(link_path, link_repo.get_id(), "/", pin=pinned_revision)
-    parent_repo.commit("Add link")
-    parent_repo.push()
+    add_a_link(parent_repo, link_repo, link_path=link_path, pin=pinned_revision)
     pre_remove_revision = parent_repo.branch_info().local_latest
 
     parent_repo.link_remove(link_path)
@@ -294,30 +279,17 @@ def test_link_diff_file_changed_in_linked_repo(new_lore_repo, v1, v2, expected):
     inside the linked repository, `lore file diff` against the pin-bump must
     show that change, with its content, under the link path.
     """
-    link_repo = make_repo(new_lore_repo, v1)
-    pin_v1 = link_repo.branch_info().local_latest
-
-    for path, content in v2.items():
-        if content is None:
-            link_repo.remove_file(path)
-        else:
-            link_repo.write_files({path: content})
-    link_repo.stage(scan=True)
-    link_repo.commit("v2")
-    link_repo.push()
-    pin_v2 = link_repo.branch_info().local_latest
-
-    parent_repo = make_repo(new_lore_repo, {"README.txt": "baseline\n"})
     link_path = "libs/shared"
-
-    parent_repo.link_add(link_path, link_repo.get_id(), "/", pin=pin_v1)
-    parent_repo.commit("Add link@v1")
-    parent_repo.push()
-    pre_update_revision = parent_repo.branch_info().local_latest
-
-    parent_repo.link_update(link_path, pin=pin_v2)
-    parent_repo.commit("Bump link to v2")
-    parent_repo.push()
+    parent_repo, _link_repo, pre_update_revision, pin_v2 = (
+        parent_linking_the_first_of_two_pins(
+            new_lore_repo,
+            link_path,
+            v1,
+            {path: content for path, content in v2.items() if content is not None},
+            deleted=tuple(path for path, content in v2.items() if content is None),
+        )
+    )
+    update_link(parent_repo, link_path, "Bump link to v2", pin=pin_v2)
 
     output = parent_repo.file_diff(source=pre_update_revision, no_pager=True)
 
@@ -346,9 +318,7 @@ def test_link_diff_scoped_to_mount_matches_unscoped_over_a_nested_link(
     )
     pre_nested_revision = parent_repo.branch_info().local_latest
     repo_c = make_repo(new_lore_repo, {"c-data/inner.txt": "c v1\n"})
-    parent_repo.link_add(f"{outer_mount}/nested", repo_c.get_id(), "/")
-    parent_repo.commit("Link C inside B")
-    parent_repo.push()
+    add_a_link(parent_repo, repo_c, link_path=f"{outer_mount}/nested")
     assert unstaged_actions(parent_repo, outer_mount) == []
 
     parent_repo.write_files({outer_file: "b edited\n"})
@@ -385,38 +355,18 @@ def test_link_pin_update_revision_diff_reports_link_and_content(new_lore_repo):
       - an unrelated parent-side change in the same revision is still
         reported.
     """
-    link_repo = make_repo(
-        new_lore_repo,
-        {
-            "a.txt": "v1\n",
-            "sub/b.txt": "b1\n",
-        },
-    )
-    pin_v1 = link_repo.branch_info().local_latest
-
-    # v2 modifies one mounted file and adds another.
-    with link_repo.open_file("a.txt", "w+") as f:
-        f.writelines(["v2\n"])
-    with link_repo.open_file("sub/c.txt", "w+") as f:
-        f.writelines(["c1\n"])
-    link_repo.stage(scan=True)
-    link_repo.commit("v2 modifies a.txt and adds sub/c.txt")
-    link_repo.push()
-    pin_v2 = link_repo.branch_info().local_latest
-
-    parent_repo = make_repo(new_lore_repo, {"README.txt": "baseline\n"})
     link_path = "libs/shared"
-
-    parent_repo.link_add(link_path, link_repo.get_id(), "/", pin=pin_v1)
-    parent_repo.commit("Add link@v1")
-    parent_repo.push()
-    pre_update_revision = parent_repo.branch_info().local_latest
+    parent_repo, _, pre_update_revision, pin_v2 = parent_linking_the_first_of_two_pins(
+        new_lore_repo,
+        link_path,
+        {"a.txt": "v1\n", "sub/b.txt": "b1\n"},
+        {"a.txt": "v2\n", "sub/c.txt": "c1\n"},
+    )
 
     # The pin update has to come first: `lore link update` refuses to run once
     # a scan has marked the mount point dirty.
     parent_repo.link_update(link_path, pin=pin_v2)
-    with parent_repo.open_file("README.txt", "w+") as f:
-        f.writelines(["baseline touched on this revision\n"])
+    parent_repo.write_files({"README.txt": "baseline touched on this revision\n"})
     parent_repo.stage("README.txt")
     parent_repo.commit("Bump link to v2 and touch README")
     parent_repo.push()
@@ -460,33 +410,15 @@ def test_link_pin_update_revision_diff_reports_link_when_content_identical(
     content walk finds nothing. Without an entry for the link node the diff
     comes back empty, reading as "this revision changed nothing".
     """
-    link_repo = make_repo(
-        new_lore_repo,
-        {
-            "mounted/stable.txt": "stable mounted content\n",
-            "outside/v1.txt": "outside v1\n",
-        },
-    )
-    pin_v1 = link_repo.branch_info().local_latest
-
-    with link_repo.open_file("outside/v2.txt", "w+") as f:
-        f.writelines(["outside v2\n"])
-    link_repo.stage(scan=True)
-    link_repo.commit("v2 changes only outside/")
-    link_repo.push()
-    pin_v2 = link_repo.branch_info().local_latest
-
-    parent_repo = make_repo(new_lore_repo, {"README.txt": "baseline\n"})
     link_path = "libs/shared"
-
-    parent_repo.link_add(link_path, link_repo.get_id(), "/mounted", pin=pin_v1)
-    parent_repo.commit("Add link at v1, mounting mounted/")
-    parent_repo.push()
-    pre_update_revision = parent_repo.branch_info().local_latest
-
-    parent_repo.link_update(link_path, pin=pin_v2)
-    parent_repo.commit("Bump link pin to v2 (no mounted/ change)")
-    parent_repo.push()
+    parent_repo, _, pre_update_revision, pin_v2 = parent_linking_the_first_of_two_pins(
+        new_lore_repo,
+        link_path,
+        STABLE_MOUNTED_FILES,
+        {"outside/v2.txt": "outside v2\n"},
+        source_path="/mounted",
+    )
+    update_link(parent_repo, link_path, pin=pin_v2)
 
     output = parent_repo.revision_diff(pre_update_revision, no_pager=True)
     entries = parse_revision_diff(output)
@@ -521,9 +453,7 @@ def test_link_add_remove_revision_diff_reports_link_only(new_lore_repo):
     link_path = "libs/shared"
     linked_file = f"{link_path}/shared.txt"
 
-    parent_repo.link_add(link_path, link_repo.get_id(), "/", pin=pinned_revision)
-    parent_repo.commit("Add link libs/shared")
-    parent_repo.push()
+    add_a_link(parent_repo, link_repo, link_path=link_path, pin=pinned_revision)
     post_add_revision = parent_repo.branch_info().local_latest
 
     add_output = parent_repo.revision_diff(baseline_revision, no_pager=True)
@@ -538,9 +468,7 @@ def test_link_add_remove_revision_diff_reports_link_only(new_lore_repo):
         f"additions.\nOutput:\n{add_output}"
     )
 
-    parent_repo.link_remove(link_path)
-    parent_repo.commit("Remove link libs/shared")
-    parent_repo.push()
+    remove_link(parent_repo, link_path)
 
     remove_output = parent_repo.revision_diff(post_add_revision, no_pager=True)
     remove_paths = {path: action for action, path in parse_revision_diff(remove_output)}
@@ -610,11 +538,6 @@ def test_thin_client_tree_discriminates_tracking_from_pinned(
     )
 
 
-# ---------------------------------------------------------------------------
-# Link partitions on the thin-client wire.
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.smoke
 @pytest.mark.parametrize(
     "how, action",
@@ -635,27 +558,26 @@ def test_thin_client_diff_reports_a_tracking_link_under_linked_repository(
 
     link_path = "linked"
     if how != "added":
-        repo.link_add(link_path, link_repo.get_id(), "/")
-        repo.commit()
-        repo.push()
+        add_a_link(repo, link_repo, link_path=link_path)
 
-    repository_id, before = wire_identity(repo)
+    _, before = wire_identity(repo)
 
     if how == "added":
         repo.link_add(link_path, link_repo.get_id(), "/")
     elif how == "removed":
         repo.link_remove(link_path)
     else:
-        with repo.open_file(os.path.join(link_path, "inner.txt"), "w+") as output_file:
-            output_file.writelines(["linked content, revised\n"])
-        with repo.open_file("own.txt", "w+") as output_file:
-            output_file.writelines(["parent content, revised\n"])
+        repo.write_files(
+            {
+                f"{link_path}/inner.txt": "linked content, revised\n",
+                "own.txt": "parent content, revised\n",
+            }
+        )
         repo.stage(scan=True)
     repo.commit()
     repo.push()
 
-    _, after = wire_identity(repo)
-    changes = revision_diff(lore_grpc_target, repository_id, before, after)
+    changes = changes_since(lore_grpc_target, repo, before)
 
     mount_changes = changes_at_mount(changes, link_path)
     assert mount_changes, f"Mount path must be reported as a link entry, got {changes}"
@@ -695,15 +617,14 @@ def test_thin_client_diff_partitions_each_link_under_its_own_repository(
     second_repo = make_repo(new_lore_repo, {"second.txt": "initial content\n"})
     repo = make_repo(new_lore_repo, {"own.txt": "initial content\n"})
 
-    repository_id, before = wire_identity(repo)
+    _, before = wire_identity(repo)
 
     repo.link_add("first", first_repo.get_id(), "/")
     repo.link_add("second", second_repo.get_id(), "/")
     repo.commit()
     repo.push()
 
-    _, after = wire_identity(repo)
-    changes = revision_diff(lore_grpc_target, repository_id, before, after)
+    changes = changes_since(lore_grpc_target, repo, before)
 
     for link_path, link_repo in (("first", first_repo), ("second", second_repo)):
         mount_changes = changes_at_mount(changes, link_path)
@@ -726,27 +647,17 @@ def test_thin_client_three_way_diff_partitions_pin_moved_over_unchanged_content(
     content diverges from main in a 3-way diff. The content walk finds nothing
     under the link, and the stream must still announce the linked repository,
     as it does to a caller who may not read it."""
-    link_repo = make_repo(
-        new_lore_repo,
-        {
-            "mounted/stable.txt": "stable mounted content\n",
-            "outside/v1.txt": "outside v1\n",
-        },
-    )
-    pin_v1 = link_repo.branch_info().local_latest
-    link_repo.write_commit_push("v2 changes only outside/", {"outside/v2.txt": "v2\n"})
-    pin_v2 = link_repo.branch_info().local_latest
-
-    repo = make_repo(new_lore_repo, {"README.txt": "baseline\n"})
     link_path = "libs/shared"
-    repo.link_add(link_path, link_repo.get_id(), "/mounted", pin=pin_v1)
-    repo.commit("Add link at v1, mounting mounted/")
-    repo.push()
+    repo, link_repo, _, pin_v2 = parent_linking_the_first_of_two_pins(
+        new_lore_repo,
+        link_path,
+        STABLE_MOUNTED_FILES,
+        {"outside/v2.txt": "v2\n"},
+        source_path="/mounted",
+    )
 
     repo.branch_create("feature")
-    repo.link_update(link_path, pin=pin_v2)
-    repo.commit("Move the pin to v2 (no mounted/ change)")
-    repo.push()
+    update_link(repo, link_path, pin=pin_v2)
     repository_id, source = wire_identity(repo)
 
     repo.branch_switch("main")

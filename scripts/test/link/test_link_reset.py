@@ -13,14 +13,18 @@ from error_types import (
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
     REPLACED_LINK_FILES,
+    add_a_link,
     assert_crr_clean,
     assert_link_put_back,
     build_nested_link_repos_at,
+    diverge,
     dumped_id,
     link_entry,
     make_parent_with_link,
+    make_parent_with_links,
     make_repo,
     make_repo_renumbering_folder,
+    mount_listing,
     remount,
     replace_mount_with_a_file,
 )
@@ -37,44 +41,23 @@ pytestmark = pytest.mark.own_vfs(
 @pytest.mark.smoke
 def test_link_reset(new_lore_repo):
     """Test resetting files within linked repositories."""
-    repo: Lore = new_lore_repo()
-
-    # Create source repository
     source_file = "source-file.txt"
-    with repo.open_file(source_file, "w+") as output_file:
-        output_file.writelines(["source repository content\n"])
-
-    repo.stage(scan=True)
-    repo.commit()
-    repo.push()
-
-    # Create link repository with multiple files
-    link_repo = new_lore_repo()
+    repo = make_repo(new_lore_repo, {source_file: "source repository content\n"})
 
     link_file1 = "file1.txt"
     link_file2 = "file2.txt"
     link_subdir_file = "subdir/file3.txt"
     link_deep_file = "deep/path/file4.txt"
+    link_repo = make_repo(
+        new_lore_repo,
+        {
+            link_file1: "link file 1 original\n",
+            link_file2: "link file 2 original\n",
+            link_subdir_file: "link subdir file original\n",
+            link_deep_file: "link deep file original\n",
+        },
+    )
 
-    with link_repo.open_file(link_file1, "w+") as output_file:
-        output_file.writelines(["link file 1 original\n"])
-
-    with link_repo.open_file(link_file2, "w+") as output_file:
-        output_file.writelines(["link file 2 original\n"])
-
-    link_repo.make_dirs("subdir")
-    with link_repo.open_file(link_subdir_file, "w+") as output_file:
-        output_file.writelines(["link subdir file original\n"])
-
-    link_repo.make_dirs(os.path.dirname(link_deep_file))
-    with link_repo.open_file(link_deep_file, "w+") as output_file:
-        output_file.writelines(["link deep file original\n"])
-
-    link_repo.stage(scan=True)
-    link_repo.commit()
-    link_repo.push()
-
-    # Add link to main repository
     link_path = "linked"
     repo.link_add(link_path, link_repo.get_id(), "/")
 
@@ -93,15 +76,13 @@ def test_link_reset(new_lore_repo):
     repo.push()
 
     # Test 1: Reset a single modified file inside a link
-    with repo.open_file(expected_file1, "w+") as output_file:
-        output_file.writelines(["MODIFIED file 1\n"])
+    repo.write_files({expected_file1: "MODIFIED file 1\n"})
 
     repo.reset(expected_file1)
 
-    with repo.open_file(expected_file1, "r") as f:
-        content = f.read()
-        assert "MODIFIED" not in content, "File1 should be restored after reset"
-        assert "link file 1 original" in content, "File1 should have original content"
+    content = read_text(repo, expected_file1)
+    assert "MODIFIED" not in content, "File1 should be restored after reset"
+    assert "link file 1 original" in content, "File1 should have original content"
 
     # Verify other files are unaffected
     assert "link file 2 original" in read_text(repo, expected_file2), (
@@ -109,36 +90,34 @@ def test_link_reset(new_lore_repo):
     )
 
     # Test 2: Reset a modified file in a link subdirectory
-    with repo.open_file(expected_subdir_file, "w+") as output_file:
-        output_file.writelines(["MODIFIED subdir file\n"])
+    repo.write_files({expected_subdir_file: "MODIFIED subdir file\n"})
 
     repo.reset(expected_subdir_file)
 
-    with repo.open_file(expected_subdir_file, "r") as f:
-        content = f.read()
-        assert "MODIFIED" not in content, "Subdir file should be restored after reset"
-        assert "link subdir file original" in content, (
-            "Subdir file should have original content"
-        )
+    content = read_text(repo, expected_subdir_file)
+    assert "MODIFIED" not in content, "Subdir file should be restored after reset"
+    assert "link subdir file original" in content, (
+        "Subdir file should have original content"
+    )
 
     # Test 3: Reset an entire linked subdirectory
-    with repo.open_file(expected_subdir_file, "w+") as output_file:
-        output_file.writelines(["MODIFIED subdir file again\n"])
-
     untracked_file = f"{link_path}/subdir/untracked.txt"
-    with repo.open_file(untracked_file, "w+") as output_file:
-        output_file.writelines(["untracked file content\n"])
+    repo.write_files(
+        {
+            expected_subdir_file: "MODIFIED subdir file again\n",
+            untracked_file: "untracked file content\n",
+        }
+    )
 
     repo.reset(f"{link_path}/subdir")
 
-    with repo.open_file(expected_subdir_file, "r") as f:
-        content = f.read()
-        assert "MODIFIED" not in content, (
-            "Subdir file should be restored after directory reset"
-        )
-        assert "link subdir file original" in content, (
-            "Subdir file should have original content"
-        )
+    content = read_text(repo, expected_subdir_file)
+    assert "MODIFIED" not in content, (
+        "Subdir file should be restored after directory reset"
+    )
+    assert "link subdir file original" in content, (
+        "Subdir file should have original content"
+    )
 
     # Untracked file should still exist (purge is off)
     assert repo.file_exists(untracked_file), (
@@ -149,14 +128,13 @@ def test_link_reset(new_lore_repo):
     repo.remove_file(untracked_file)
 
     # Test 4: Reset the entire link directory
-    with repo.open_file(expected_file1, "w+") as output_file:
-        output_file.writelines(["MODIFIED file 1 for test 4\n"])
-
-    with repo.open_file(expected_file2, "w+") as output_file:
-        output_file.writelines(["MODIFIED file 2 for test 4\n"])
-
-    with repo.open_file(expected_deep_file, "w+") as output_file:
-        output_file.writelines(["MODIFIED deep file for test 4\n"])
+    repo.write_files(
+        {
+            expected_file1: "MODIFIED file 1 for test 4\n",
+            expected_file2: "MODIFIED file 2 for test 4\n",
+            expected_deep_file: "MODIFIED deep file for test 4\n",
+        }
+    )
 
     repo.remove_file(expected_subdir_file)
 
@@ -182,11 +160,12 @@ def test_link_reset(new_lore_repo):
     )
 
     # Test 5: Reset entire repository traverses into links
-    with repo.open_file(source_file, "w+") as output_file:
-        output_file.writelines(["MODIFIED source file\n"])
-
-    with repo.open_file(expected_file1, "w+") as output_file:
-        output_file.writelines(["MODIFIED file 1 for test 5\n"])
+    repo.write_files(
+        {
+            source_file: "MODIFIED source file\n",
+            expected_file1: "MODIFIED file 1 for test 5\n",
+        }
+    )
 
     repo.reset(".")
 
@@ -200,8 +179,7 @@ def test_link_reset(new_lore_repo):
 
     # Test 6: Reset with purge removes untracked files in links
     untracked_link_file = f"{link_path}/untracked-purge.txt"
-    with repo.open_file(untracked_link_file, "w+") as output_file:
-        output_file.writelines(["untracked file for purge test\n"])
+    repo.write_files({untracked_link_file: "untracked file for purge test\n"})
 
     assert repo.file_exists(untracked_link_file), (
         "Untracked file should exist before purge reset"
@@ -214,15 +192,10 @@ def test_link_reset(new_lore_repo):
     )
 
     # Test 7: Reset with multiple links
-    second_link_repo = new_lore_repo()
-
     second_link_file = "second-file.txt"
-    with second_link_repo.open_file(second_link_file, "w+") as output_file:
-        output_file.writelines(["second link file original\n"])
-
-    second_link_repo.stage(scan=True)
-    second_link_repo.commit()
-    second_link_repo.push()
+    second_link_repo = make_repo(
+        new_lore_repo, {second_link_file: "second link file original\n"}
+    )
 
     second_link_path = "other-link"
     repo.link_add(second_link_path, second_link_repo.get_id(), "/")
@@ -234,11 +207,12 @@ def test_link_reset(new_lore_repo):
     repo.push()
 
     # Modify files in both links
-    with repo.open_file(expected_file1, "w+") as output_file:
-        output_file.writelines(["MODIFIED first link file\n"])
-
-    with repo.open_file(expected_second_file, "w+") as output_file:
-        output_file.writelines(["MODIFIED second link file\n"])
+    repo.write_files(
+        {
+            expected_file1: "MODIFIED first link file\n",
+            expected_second_file: "MODIFIED second link file\n",
+        }
+    )
 
     repo.reset(".")
 
@@ -269,9 +243,7 @@ def test_link_reset_refuses_a_staged_file_inside_a_link(new_lore_repo, layout):
     elif layout == "repinned":
         link_repo, first_pin, second_pin = make_repo_renumbering_folder(new_lore_repo)
         repo = make_repo(new_lore_repo, {"parent.txt": "parent\n"})
-        repo.link_add("linked", link_repo.get_id(), "/", pin=first_pin)
-        repo.commit("Add link")
-        repo.push()
+        add_a_link(repo, link_repo, link_path="linked", pin=first_pin)
         repo.link_update("linked", pin=second_pin)
         staged_directory = "linked/sub"
         staged_file = f"{staged_directory}/a.txt"
@@ -349,10 +321,14 @@ def test_link_reset_last_merged_refuses_a_file_inside_a_link(new_lore_repo):
     repo, _link_repo = make_parent_with_link(
         new_lore_repo, "linked", parent_files=parent_files
     )
-    repo.branch_create("feature")
-    repo.write_commit_push("Edit the linked file", {"linked/linked.txt": "feature\n"})
-    repo.branch_switch("main")
-    repo.write_commit_push("Edit the parent", {path: "main\n" for path in parent_files})
+    diverge(
+        repo,
+        {"linked/linked.txt": "feature\n"},
+        {path: "main\n" for path in parent_files},
+        "Edit the linked file",
+        "Edit the parent",
+        branch="feature",
+    )
     repo.branch_switch("feature")
     repo.branch_merge("main")
     files = repo.read_files()
@@ -378,29 +354,15 @@ def test_link_reset_purge_ignores_a_directory_rule_naming_the_mount(new_lore_rep
     deletes the untracked files in the mount and beside it, whatever the ignore
     rules say, even one naming the mount as a directory.
     """
-    repo: Lore = new_lore_repo()
-
     outside_file = "outside.txt"
-    with repo.open_file(outside_file, "w+") as output_file:
-        output_file.writelines(["outside original\n"])
-
-    repo.stage(scan=True)
-    repo.commit()
-    repo.push()
-
-    link_repo = new_lore_repo()
     link_file = "inside.txt"
-    with link_repo.open_file(link_file, "w+") as output_file:
-        output_file.writelines(["inside original\n"])
-
-    link_repo.stage(scan=True)
-    link_repo.commit()
-    link_repo.push()
-
     link_path = "linked"
-    repo.link_add(link_path, link_repo.get_id(), "/")
-    repo.commit()
-    repo.push()
+    repo, _link_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {link_file: "inside original\n"},
+        {outside_file: "outside original\n"},
+    )
 
     mounted_file = f"{link_path}/{link_file}"
     assert repo.compare_file(repo, mounted_file)
@@ -408,10 +370,9 @@ def test_link_reset_purge_ignores_a_directory_rule_naming_the_mount(new_lore_rep
     with repo.open_file(repo.ignore_file(), "w+") as ignore_file:
         ignore_file.write(f"/{link_path}/\n*.tmp\n")
 
-    with repo.open_file(mounted_file, "w+") as output_file:
-        output_file.writelines(["inside modified\n"])
-    with repo.open_file(outside_file, "w+") as output_file:
-        output_file.writelines(["outside modified\n"])
+    repo.write_files(
+        {mounted_file: "inside modified\n", outside_file: "outside modified\n"}
+    )
     untracked = [f"{link_path}/untracked.txt", f"{link_path}/build.tmp", "build.tmp"]
     repo.write_files({path: "untracked\n" for path in untracked})
 
@@ -431,15 +392,9 @@ def test_link_reset_purge_ignores_a_directory_rule_naming_the_mount(new_lore_rep
 def test_link_reset_puts_back_the_spelling_of_a_mount(new_lore_repo):
     """`lore reset .` renames a link's mount the working tree holds in another case
     back to the spelling the revision holds, with the linked content in it."""
-    repo: Lore = new_lore_repo()
-    repo.write_commit_push(None, {"outside.txt": b"outside"})
-
-    link_repo = new_lore_repo()
-    link_repo.write_commit_push(None, {"inside.txt": b"inside"})
-
-    repo.link_add("Linked", link_repo.get_id(), "/")
-    repo.commit()
-    repo.push()
+    repo, _link_repo = make_parent_with_link(
+        new_lore_repo, "Linked", {"inside.txt": b"inside"}, {"outside.txt": b"outside"}
+    )
 
     repo.move("Linked", "linked.tmp")
     repo.move("linked.tmp", "linked")
@@ -450,7 +405,7 @@ def test_link_reset_puts_back_the_spelling_of_a_mount(new_lore_repo):
     assert entries == ["Linked", "outside.txt"], (
         f"reset should put back the mount's spelling, left {entries}"
     )
-    assert os.listdir(os.path.join(repo.path, "Linked")) == ["inside.txt"]
+    assert mount_listing(repo, "Linked") == ["inside.txt"]
     with repo.open_file("Linked/inside.txt", "rb") as f:
         assert f.read() == b"inside"
 
@@ -460,15 +415,9 @@ def test_link_sync_moves_a_mount_held_in_another_case(new_lore_repo):
     """A sync of a link's mount renamed in case alone renames the mount a working tree
     holds in a third spelling, with the linked content in it, rather than mounting it
     beside."""
-    repo: Lore = new_lore_repo()
-    repo.write_commit_push(None, {"outside.txt": b"outside"})
-
-    link_repo = new_lore_repo()
-    link_repo.write_commit_push(None, {"inside.txt": b"inside"})
-
-    repo.link_add("Linked", link_repo.get_id(), "/")
-    repo.commit()
-    repo.push()
+    repo, _link_repo = make_parent_with_link(
+        new_lore_repo, "Linked", {"inside.txt": b"inside"}, {"outside.txt": b"outside"}
+    )
     other: Lore = repo.clone()
 
     repo.move("Linked", "linked.tmp")
@@ -486,7 +435,7 @@ def test_link_sync_moves_a_mount_held_in_another_case(new_lore_repo):
     assert entries == ["LINKED", "outside.txt"], (
         f"the sync should move the mount to the revision's spelling, left {entries}"
     )
-    assert os.listdir(os.path.join(other.path, "LINKED")) == ["inside.txt"]
+    assert mount_listing(other, "LINKED") == ["inside.txt"]
 
 
 # ---------------------------------------------------------------------------
@@ -499,17 +448,17 @@ def test_link_reset_staged_add(new_lore_repo):
     """`lore file reset` undoes a staged-add link: registry, on-disk content,
     and parent state are restored to pre-add. The summary counts the node it
     reset, and a second reset is a no-op."""
-    main_repo = make_repo(new_lore_repo, {"main.txt": "initial content\n"})
     source_files = ["a.txt", "nested/b.txt"]
-    source_repo = make_repo(
-        new_lore_repo,
-        {path: f"link source content for {path}\n" for path in source_files},
-    )
-
     link_path = "linked"
+    main_repo, source_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {path: f"link source content for {path}\n" for path in source_files},
+        {"main.txt": "initial content\n"},
+        commit=False,
+    )
     expected = [f"{link_path}/{p}" for p in source_files]
 
-    main_repo.link_add(link_path, source_repo.get_id(), "/")
     for p in expected:
         assert main_repo.file_exists(p), f"Pre-reset: expected {p} on disk"
     assert source_repo.get_id() in main_repo.link_list()
@@ -597,11 +546,14 @@ def test_link_unstage_of_an_add_over_a_committed_directory_leaves_nothing(
 def test_link_reset_staged_add_creates_parent_directories(new_lore_repo):
     """If `link add` had to auto-stage parent directories, reset removes
     both the link and the auto-staged parents."""
-    main_repo = make_repo(new_lore_repo, {"main.txt": "initial content\n"})
-    source_repo = make_repo(new_lore_repo, {"a.txt": "link source content\n"})
-
     link_path = "deep/parent/chain/linked"
-    main_repo.link_add(link_path, source_repo.get_id(), "/")
+    main_repo, source_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"a.txt": "link source content\n"},
+        {"main.txt": "initial content\n"},
+        commit=False,
+    )
 
     staged_paths = {e["path"] for e in parse_status_json(main_repo.status(json=True))}
     assert any(p.startswith("deep") for p in staged_paths), (
@@ -626,22 +578,20 @@ def test_link_reset_staged_remove(new_lore_repo):
     """`lore file reset` of a staged-remove link restores the registry, the
     link node, and re-materializes content on disk, without touching an
     unrelated committed link."""
-    main_repo = make_repo(new_lore_repo, {"main.txt": "initial content\n"})
     source_files = ["a.txt", "nested/b.txt"]
-    source_repo = make_repo(
-        new_lore_repo,
-        {path: f"link source content for {path}\n" for path in source_files},
-    )
-    unrelated_repo = make_repo(new_lore_repo, {"b.txt": "link source content\n"})
-
     link_path = "linked"
     unrelated_link = "linkB"
+    main_repo, (source_repo, unrelated_repo) = make_parent_with_links(
+        new_lore_repo,
+        {
+            link_path: {
+                path: f"link source content for {path}\n" for path in source_files
+            },
+            unrelated_link: {"b.txt": "link source content\n"},
+        },
+        {"main.txt": "initial content\n"},
+    )
     expected = [f"{link_path}/{p}" for p in source_files]
-
-    main_repo.link_add(link_path, source_repo.get_id(), "/")
-    main_repo.link_add(unrelated_link, unrelated_repo.get_id(), "/")
-    main_repo.commit("add links")
-    main_repo.push()
 
     main_repo.link_remove(link_path)
     for p in expected:
@@ -719,12 +669,13 @@ def test_link_unstage_keeps_local_work_at_the_mount(new_lore_repo, change, refus
     """`unstage` of a staged link change keeps the local work standing at the mount: it refuses
     where restoring the link would overwrite that work, changing nothing, and otherwise leaves it
     in place."""
-    parent = make_repo(new_lore_repo, {"README.txt": "baseline\n"})
-    link_repo = make_repo(new_lore_repo, {"linked.txt": "linked\n"})
-    parent.link_add("shared", link_repo.get_id(), "/")
-    if change in ("replaced", "removed-then-folder") or change.startswith("relinked"):
-        parent.commit("Add link")
-        parent.push()
+    parent, _link_repo = make_parent_with_link(
+        new_lore_repo,
+        "shared",
+        {"linked.txt": "linked\n"},
+        commit=change in ("replaced", "removed-then-folder")
+        or change.startswith("relinked"),
+    )
 
     local = {
         "add-edited": "shared/linked.txt",
@@ -776,16 +727,10 @@ def test_link_reset_staged_update(new_lore_repo):
     )
 
     source_repo.branch_create("feature")
-    with source_repo.open_file("v2.txt", "w+") as f:
-        f.writelines(["v2\n"])
-    source_repo.stage(scan=True)
-    source_repo.commit("v2")
-    source_repo.push()
+    source_repo.write_commit_push("v2", {"v2.txt": "v2\n"})
 
     link_path = "linked"
-    main_repo.link_add(link_path, source_repo.get_id(), "/", pin="main@LATEST")
-    main_repo.commit("add link")
-    main_repo.push()
+    add_a_link(main_repo, source_repo, link_path=link_path, pin="main@LATEST")
 
     pre_link_list = main_repo.link_list()
     assert main_repo.file_exists(f"{link_path}/v1.txt")
@@ -879,11 +824,15 @@ def test_link_reset_root_handles_staged_link_changes(new_lore_repo):
     """Root reset (`reset(".")`) traverses into the link node and reverts
     a staged add/remove/update there."""
     # --- staged-add ---
-    main_repo = make_repo(new_lore_repo, {"main.txt": "initial content\n"})
-    source_repo = make_repo(new_lore_repo, {"a.txt": "link source content\n"})
     # Nested, so the removal stages the directory above the mount too.
     link_path = "vendor/linked"
-    main_repo.link_add(link_path, source_repo.get_id(), "/")
+    main_repo, source_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"a.txt": "link source content\n"},
+        {"main.txt": "initial content\n"},
+        commit=False,
+    )
     main_repo.reset(".")
     assert_crr_clean(
         main_repo,
@@ -893,9 +842,7 @@ def test_link_reset_root_handles_staged_link_changes(new_lore_repo):
     )
 
     # --- staged-remove ---
-    main_repo.link_add(link_path, source_repo.get_id(), "/")
-    main_repo.commit("add link")
-    main_repo.push()
+    add_a_link(main_repo, source_repo, link_path=link_path)
     main_repo.link_remove(link_path)
     main_repo.reset(".")
     assert_crr_clean(
@@ -907,11 +854,7 @@ def test_link_reset_root_handles_staged_link_changes(new_lore_repo):
 
     # --- staged-update ---
     source_repo.branch_create("feature")
-    with source_repo.open_file("a.txt", "w+") as f:
-        f.writelines(["feature a\n"])
-    source_repo.stage(scan=True)
-    source_repo.commit("feature a")
-    source_repo.push()
+    source_repo.write_commit_push("feature a", {"a.txt": "feature a\n"})
 
     pre_link_list = main_repo.link_list()
     main_repo.link_update(link_path, pin="feature@LATEST")
@@ -936,9 +879,7 @@ def test_dry_run_unstage_and_reset_keep_a_staged_link_change(new_lore_repo, chan
     repo = make_repo(new_lore_repo, {"a.txt": "a\n"})
     link_repo = make_repo(new_lore_repo, {"linked.txt": "linked\n"})
     if change == "relinked":
-        repo.link_add("lnk", link_repo.get_id(), "/")
-        repo.commit("Add link")
-        repo.push()
+        add_a_link(repo, link_repo, link_path="lnk")
     committed = (repo.link_list(), repo.read_files())
     if change == "relinked":
         other_repo = make_repo(new_lore_repo, {"linked.txt": "other\n"})

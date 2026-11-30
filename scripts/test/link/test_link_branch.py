@@ -17,11 +17,13 @@ from error_types import (
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
     DEFAULT_PARENT_FILE,
+    add_a_link,
     assert_holds_folder,
     assert_holds_link,
     assert_link_follows_feature,
     assert_link_holds,
     assert_local_work_kept,
+    assert_nothing_staged,
     branch_over_a_link_on_another_branch,
     build_nested_link_repos_at,
     commit_through_mount,
@@ -35,13 +37,18 @@ from link_helpers import (
     make_parent_with_link,
     make_parent_with_two_links,
     make_repo,
+    push_revision,
     remote_branch_entries,
+    remote_branch_ids,
+    remote_branch_names,
+    remove_link,
     stage_a_divergent_merge,
     stage_a_link_add,
     stage_a_link_removal,
     stage_a_link_update,
     stage_a_parent_edit,
     stage_a_remount,
+    update_link,
 )
 from lore_parsers import parse_complete_json, parse_jsonl, parse_status_json
 from lore_server import allocate_free_port, generate_server_config, lore_local_server
@@ -52,8 +59,6 @@ from test_utils import (
     view_file,
     working_tree_files,
 )
-
-from lore import Lore
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -106,11 +111,9 @@ def test_link_branching_and_pinning(new_lore_repo):
 
     # Make a second commit so we can pin to the first one
     main_latest_b = link_repo_b.branch_info().local_latest
-    with link_repo_b.open_file("file-b2.txt", "w+") as f:
-        f.writelines(["link B second file\n"])
-    link_repo_b.stage(scan=True)
-    link_repo_b.commit("Second B commit")
-    link_repo_b.push()
+    link_repo_b.write_commit_push(
+        "Second B commit", {"file-b2.txt": "link B second file\n"}
+    )
 
     # --- Link repo C (Case C: no pin, disable-branching) ---
     link_repo_c = make_repo(
@@ -130,12 +133,11 @@ def test_link_branching_and_pinning(new_lore_repo):
 
     # Create a feature branch in repo D so we can pin to it
     link_repo_d.branch_create("pinned-branch")
-    with link_repo_d.open_file("file-d2.txt", "w+") as f:
-        f.writelines(["link D pinned branch content\n"])
-    link_repo_d.stage(scan=True)
-    link_repo_d.commit("D pinned branch commit")
-    link_repo_d.push()
-    pinned_branch_latest_d = link_repo_d.branch_info().local_latest
+    pinned_branch_latest_d = push_revision(
+        link_repo_d,
+        "D pinned branch commit",
+        {"file-d2.txt": "link D pinned branch content\n"},
+    )
 
     # === Case A: link add without --pin, without --disable-branching ===
     parent_repo.link_add("link-a", link_repo_a.get_id(), "/")
@@ -312,18 +314,12 @@ def test_implicit_link_branch(new_lore_repo):
     Branch creation in a repo with zero-branch links must not produce
     additional revisions in the parent (no bookkeeping revisions).
     """
-    # Create the parent repository
-    parent: Lore = new_lore_repo()
-    parent.write_commit_push("Initial parent", {"parent.txt": "parent content\n"})
-
-    # Create the linked repository
-    link_repo: Lore = new_lore_repo()
-    link_repo.write_commit_push("Initial link", {"linked.txt": "linked content\n"})
-
-    # Add the link (branching enabled by default — stores zero branch)
-    parent.link_add("my-link", link_repo.get_id(), "/")
-    parent.commit("Add link")
-    parent.push()
+    parent, link_repo = make_parent_with_link(
+        new_lore_repo,
+        "my-link",
+        {"linked.txt": "linked content\n"},
+        {"parent.txt": "parent content\n"},
+    )
 
     # Verify link list displays correct branch name (not empty/zero)
     link_output = parent.link_list()
@@ -351,14 +347,10 @@ def test_implicit_link_branch(new_lore_repo):
         f"Before: {rev_count_before}, After: {rev_count_after}"
     )
 
-    # Commit changes in the linked repo on the new branch
-    with parent.open_file("my-link/new-file.txt", "w+") as f:
-        f.write("new file in link\n")
-    parent.stage(scan=True)
-    parent.commit("Commit in link on feature branch")
-
-    # Push should succeed with zero-branch link
-    parent.push()
+    parent.write_commit_push(
+        "Commit in link on feature branch",
+        {"my-link/new-file.txt": "new file in link\n"},
+    )
 
     # Verify link list still shows correct branch after branch switch
     link_output_feature = parent.link_list()
@@ -388,8 +380,9 @@ def test_link_branch_create_reuses_existing_link_branch_id(
     branch_name = "shared-feature"
 
     link_repo.branch_create(link_branch_name, id=branch_id)
-    link_repo.write_commit_push("Link work on shared branch", {"on-branch.txt": "x\n"})
-    link_latest_before = link_repo.branch_info(branch_id).local_latest
+    link_latest_before = push_revision(
+        link_repo, "Link work on shared branch", {"on-branch.txt": "x\n"}
+    )
 
     parent.branch_create(branch_name, id=branch_id)
 
@@ -433,8 +426,7 @@ def test_link_branch_create_reports_reuse_in_event(new_lore_repo):
     branch_name = "evented-feature"
 
     link_repo.branch_create(branch_name, id=branch_id)
-    link_repo.write_commit_push("Link work", {"evented.txt": "w\n"})
-    link_head = link_repo.branch_info(branch_id).local_latest
+    link_head = push_revision(link_repo, "Link work", {"evented.txt": "w\n"})
 
     output = parent.branch_create(branch_name, id=branch_id, json=True)
 
@@ -512,12 +504,9 @@ def test_link_branch_create_reports_each_mount_of_same_repo(new_lore_repo):
     what distinguishes the two cascade entries - the repository ID is the same
     for both.
     """
-    parent: Lore = new_lore_repo()
-    parent.write_commit_push("Initial parent", {"parent.txt": "parent content\n"})
-
-    link_repo: Lore = new_lore_repo()
-    link_repo.write_commit_push(
-        "Initial link",
+    parent = make_repo(new_lore_repo, {"parent.txt": "parent content\n"})
+    link_repo = make_repo(
+        new_lore_repo,
         {
             "first/linked.txt": "linked content\n",
             "second/linked.txt": "linked content\n",
@@ -526,9 +515,7 @@ def test_link_branch_create_reports_each_mount_of_same_repo(new_lore_repo):
 
     mounts = ["vendor/first", "vendor/second"]
     for mount in mounts:
-        parent.link_add(mount, link_repo.get_id(), "/" + mount.rsplit("/", 1)[1])
-        parent.commit(f"Add link at {mount}")
-        parent.push()
+        add_a_link(parent, link_repo, "/" + mount.rsplit("/", 1)[1], link_path=mount)
 
     output = parent.branch_create("dual-mount", json=True)
 
@@ -567,12 +554,10 @@ def test_link_branch_create_commits_onto_reused_link_branch(new_lore_repo):
 
     parent.branch_create(branch_name, id=branch_id)
 
-    mounted_file = f"{DEFAULT_LINK_MOUNT}/through-mount.txt"
-    with parent.open_file(mounted_file, "w+") as f:
-        f.write("written through the mount\n")
-    parent.stage(scan=True)
-    parent.commit("Commit into adopted link branch")
-    parent.push()
+    parent.write_commit_push(
+        "Commit into adopted link branch",
+        {f"{DEFAULT_LINK_MOUNT}/through-mount.txt": "written through the mount\n"},
+    )
 
     link_repo.sync()
     link_branch_after = link_repo.branch_info()
@@ -602,16 +587,13 @@ def test_link_update_after_reusing_link_branch_pulls_branch_head(new_lore_repo):
     branch_name = "ahead-feature"
 
     link_repo.branch_create(branch_name, id=branch_id)
-    link_repo.write_commit_push(
-        "Work already on the linked branch", {"ahead.txt": "z\n"}
+    link_head = push_revision(
+        link_repo, "Work already on the linked branch", {"ahead.txt": "z\n"}
     )
-    link_head = link_repo.branch_info(branch_id).local_latest
 
     parent.branch_create(branch_name, id=branch_id)
 
-    parent.link_update(DEFAULT_LINK_MOUNT)
-    parent.commit("Update link to adopted branch head")
-    parent.push()
+    update_link(parent, DEFAULT_LINK_MOUNT)
 
     assert parent.file_exists(f"{DEFAULT_LINK_MOUNT}/ahead.txt"), (
         "link update must materialise content from the reused branch's head"
@@ -662,18 +644,15 @@ def test_push_names_parent_branch_for_parent_revision(new_lore_repo):
     )
 
     link_path = "linked"
-    parent_repo.link_add(link_path, child_repo.get_id(), "/")
-    parent_repo.commit("Add link")
-    parent_repo.push()
+    add_a_link(parent_repo, child_repo, link_path=link_path)
 
     parent_repo.branch_create("test")
     parent_branch_id = parent_repo.branch_info().id
     disambiguated_child_branch = f"test-{parent_branch_id}"
 
-    with parent_repo.open_file(f"{link_path}/child-file.txt", "w+") as f:
-        f.writelines(["updated via parent link mount\n"])
-    parent_repo.stage(f"{link_path}/child-file.txt")
-    parent_repo.commit("probe")
+    commit_through_mount(
+        parent_repo, {"child-file.txt": "updated via parent link mount\n"}, link_path
+    )
 
     parent_revision = parent_repo.branch_info().local_latest
 
@@ -717,9 +696,12 @@ def test_link_push_tells_a_layer_from_a_link(new_lore_repo):
     """
     parent_repo, _link_repo = make_parent_with_link(new_lore_repo, "vendor/lib")
 
-    layer_repo: Lore = new_lore_repo(parent_repo.name + "_layer")
-    layer_repo.make_dirs("lay")
-    layer_repo.write_commit_push(None, {"lay/layered.txt": b"layer content"})
+    layer_repo = make_repo(
+        new_lore_repo,
+        {"lay/layered.txt": b"layer content"},
+        message=None,
+        name=parent_repo.name + "_layer",
+    )
     parent_repo.layer_add("lay", layer_repo, "lay/")
 
     commit_through_mount(parent_repo, {"linked.txt": "edited through the mount\n"})
@@ -749,9 +731,7 @@ def test_link_update_along_the_parent_branch_keeps_the_link_tracking(
         in parent.link_update(DEFAULT_LINK_MOUNT)
     ), "updating a link whose repository has not moved must say it pins nothing"
     source.write_commit_push("Advance", {"advanced.txt": "advanced\n"})
-    parent.link_update(DEFAULT_LINK_MOUNT, pin=pin)
-    parent.commit("Move the link")
-    parent.push()
+    update_link(parent, DEFAULT_LINK_MOUNT, pin=pin)
     assert link_tracks(parent, DEFAULT_LINK_MOUNT), "the link must follow main"
     start = current_revision(parent)
 
@@ -765,9 +745,7 @@ def test_link_update_along_the_parent_branch_keeps_the_link_tracking(
 
     parent.branch_switch("main")
     source.write_commit_push("Advance again", {"again.txt": "again\n"})
-    parent.link_update(DEFAULT_LINK_MOUNT)
-    parent.commit("Move the link on main")
-    parent.push()
+    update_link(parent, DEFAULT_LINK_MOUNT)
     parent.branch_switch("feature")
     parent.branch_merge("main", message="Merge main")
     parent.push()
@@ -854,12 +832,8 @@ def test_branch_created_over_nested_links_takes_a_commit_and_pushes(new_lore_rep
         new_lore_repo, "vendor", "nested"
     )
     other = make_repo(new_lore_repo, {"other.txt": "other\n"})
-    parent.link_add("other", other.get_id(), "/")
-    parent.commit("Link other")
-    parent.push()
-    parent.link_add("other/nested", c.get_id(), "/")
-    parent.commit("Link C through other")
-    parent.push()
+    add_a_link(parent, other, link_path="other")
+    add_a_link(parent, c, link_path="other/nested")
     assert link_tracks(parent, b_mount), "the outer link must follow main"
     start = current_revision(parent)
 
@@ -869,9 +843,7 @@ def test_branch_created_over_nested_links_takes_a_commit_and_pushes(new_lore_rep
 
     branch_id = parent.branch_info("feature").id
     for linked in (b, other, c):
-        cascaded = [
-            e["id"] for e in remote_branch_entries(linked) if e["name"] == "feature"
-        ]
+        cascaded = remote_branch_ids(linked, "feature")
         assert cascaded == [branch_id], (
             f"branch create must make the branch at every level, got {cascaded}"
         )
@@ -893,9 +865,7 @@ def test_branch_created_over_a_nested_link_on_another_branch_moves_it_onto_the_b
     )
     c.branch_create("release")
     c.write_commit_push("Release", {"release.txt": "release\n"})
-    parent.link_update(nested_mount, pin="release@LATEST")
-    parent.commit("Pin the nested link to release")
-    parent.push()
+    update_link(parent, nested_mount, pin="release@LATEST")
     assert not link_tracks(parent, nested_mount), "the nested link must name release"
     outer_pin = link_pin_at(parent, b_mount)
 
@@ -929,9 +899,7 @@ def test_branch_created_over_a_staged_link_branches_the_linked_repository(
 
     parent.branch_create("feature")
 
-    cascaded = [
-        e["id"] for e in remote_branch_entries(source) if e["name"] == "feature"
-    ]
+    cascaded = remote_branch_ids(source, "feature")
     assert cascaded == [parent.branch_info("feature").id], (
         f"branch create must make the branch in the linked repository, got {cascaded}"
     )
@@ -969,7 +937,7 @@ def test_link_push_onto_a_moved_link_branch_fails_as_diverged(new_lore_repo):
         parent, DEFAULT_LINK_MOUNT, {"linked.txt": "edited through the mount\n"}
     )
     assert link_pin_at(parent, DEFAULT_LINK_MOUNT) == pin
-    assert parse_status_json(parent.status(json=True)) == []
+    assert_nothing_staged(parent)
 
     parent.link_update(DEFAULT_LINK_MOUNT, force=True)
 
@@ -1000,9 +968,7 @@ def test_link_push_reports_every_diverged_link(new_lore_repo):
     """A push that stops at several diverged links names each of them."""
     parent, first_link = make_parent_with_link(new_lore_repo, "vendor/first")
     second_link = make_repo(new_lore_repo, {"linked.txt": "second linked content\n"})
-    parent.link_add("vendor/second", second_link.get_id(), "/")
-    parent.commit("Add a second link")
-    parent.push()
+    add_a_link(parent, second_link, link_path="vendor/second")
 
     for link_repo in (first_link, second_link):
         link_repo.clone().write_commit_push(
@@ -1031,9 +997,12 @@ def test_link_push_reports_every_diverged_link(new_lore_repo):
 def test_push_of_a_diverged_layer_pushes_nothing(new_lore_repo):
     """A push whose layer has diverged fails before it pushes the repository."""
     parent = make_repo(new_lore_repo, {DEFAULT_PARENT_FILE: "baseline\n"})
-    layer_repo: Lore = new_lore_repo(parent.name + "_layer")
-    layer_repo.make_dirs("lay")
-    layer_repo.write_commit_push(None, {"lay/layered.txt": b"layer content"})
+    layer_repo = make_repo(
+        new_lore_repo,
+        {"lay/layered.txt": b"layer content"},
+        message=None,
+        name=parent.name + "_layer",
+    )
     parent.layer_add("lay", layer_repo, "lay/")
     pushed = parent.branch_info().remote_latest
 
@@ -1064,9 +1033,9 @@ def test_link_commit_onto_a_linked_branch_moved_since_its_pin_is_refused(
     the other mount committed, which a push publishes. Forced, the commit stores its revision over
     the branch's latest, a diverged revision of it, which a push refuses."""
     parent, shared = make_parent_reaching_shared_twice(new_lore_repo)
-    parent.write_files({"first/shared/first-edit.txt": "edited through first\n"})
-    parent.stage("first/shared/first-edit.txt")
-    parent.commit("Edit the shared repository through first")
+    commit_through_mount(
+        parent, {"first-edit.txt": "edited through first\n"}, "first/shared"
+    )
     committed = link_pin_at(parent, "first/shared")
     parent.write_files({"second/shared/second-edit.txt": "edited through second\n"})
     parent.stage("second/shared/second-edit.txt")
@@ -1091,10 +1060,10 @@ def test_link_merge_brings_a_mount_up_to_its_linked_branch(new_lore_repo):
     another mount, commits the merge, and an edit made under the mount then commits on top of it,
     which a push publishes."""
     parent, _shared = make_parent_reaching_shared_twice(new_lore_repo)
-    parent.write_files({"first/shared/first-edit.txt": "edited through first\n"})
-    parent.stage("first/shared/first-edit.txt")
-    parent.commit("Edit the shared repository through first")
-    parent.push()
+    parent.write_commit_push(
+        "Edit the shared repository through first",
+        {"first/shared/first-edit.txt": "edited through first\n"},
+    )
     parent.write_files({"second/shared/second-edit.txt": "edited through second\n"})
 
     parent.branch_merge_start(
@@ -1162,14 +1131,14 @@ def test_link_branch_archive_leaves_child_branch(new_lore_repo):
     parent.branch_create("feature")
     parent_branch_id = parent.branch_info("feature").id
 
-    cascaded = [e for e in remote_branch_entries(link_repo) if e["name"] == "feature"]
+    cascaded = remote_branch_ids(link_repo, "feature")
     assert len(cascaded) == 1, (
         f"Branch create should cascade one 'feature' branch into the linked "
         f"repository, got {cascaded}"
     )
-    assert cascaded[0]["id"] == parent_branch_id, (
+    assert cascaded[0] == parent_branch_id, (
         f"Cascaded branch should carry the parent branch ID {parent_branch_id}, "
-        f"got {cascaded[0]['id']}"
+        f"got {cascaded[0]}"
     )
 
     # The current branch cannot be archived, so step off it first.
@@ -1180,12 +1149,12 @@ def test_link_branch_archive_leaves_child_branch(new_lore_repo):
         "Archived branch should be gone from the parent's branch list"
     )
 
-    survivor = [e for e in remote_branch_entries(link_repo) if e["name"] == "feature"]
+    survivor = remote_branch_ids(link_repo, "feature")
     assert len(survivor) == 1, (
         f"The linked repository should keep its branch when the parent "
         f"archives, got {survivor}"
     )
-    assert survivor[0]["id"] == parent_branch_id, (
+    assert survivor[0] == parent_branch_id, (
         "The linked branch should be untouched by the parent archive, ID included"
     )
 
@@ -1339,7 +1308,7 @@ def test_link_branch_archive_multiple_links(new_lore_repo):
         f"Expected one archive line for the outer repository, got: {output}"
     )
     for archived in (repo, second_repo, third_repo):
-        assert sorted(archived.branch_list(remote=True).remote_branches) == ["main"], (
+        assert remote_branch_names(archived) == ["main"], (
             f"Expected only 'main' remaining in {archived.name}, got: {archived.branch_list(remote=True)}"
         )
 
@@ -1355,7 +1324,7 @@ def test_link_branch_archive_single_link(new_lore_repo):
 
     repo.branch_archive("feature", link="sec")
 
-    assert sorted(second_repo.branch_list(remote=True).remote_branches) == ["main"], (
+    assert remote_branch_names(second_repo) == ["main"], (
         f"Expected the scoped link to be archived, got: {second_repo.branch_list(remote=True)}"
     )
     assert third_repo.branch_list(remote=True).has_remote_branch("feature"), (
@@ -1431,10 +1400,10 @@ def test_link_branch_archive_tolerates_already_archived_link(new_lore_repo):
 
     repo.branch_archive("feature", include_links=True)
 
-    assert sorted(repo.branch_list(remote=True).remote_branches) == ["main"], (
+    assert remote_branch_names(repo) == ["main"], (
         f"Expected only 'main' remaining in the parent, got: {repo.branch_list(remote=True)}"
     )
-    assert sorted(link_repo.branch_list(remote=True).remote_branches) == ["main"], (
+    assert remote_branch_names(link_repo) == ["main"], (
         f"Expected only 'main' remaining in the link, got: {link_repo.branch_list(remote=True)}"
     )
 
@@ -1461,7 +1430,7 @@ def test_link_branch_archive_skips_auto_follow_disabled_link(new_lore_repo):
     """
     repo, link_repo = make_parent_with_link(new_lore_repo, disable_branching=True)
 
-    branches_before = sorted(link_repo.branch_list(remote=True).remote_branches)
+    branches_before = remote_branch_names(link_repo)
 
     repo.branch_create("feature")
     repo.push()
@@ -1469,12 +1438,10 @@ def test_link_branch_archive_skips_auto_follow_disabled_link(new_lore_repo):
 
     repo.branch_archive("feature", include_links=True)
 
-    assert sorted(repo.branch_list(remote=True).remote_branches) == ["main"], (
+    assert remote_branch_names(repo) == ["main"], (
         f"Expected only 'main' remaining in the parent, got: {repo.branch_list(remote=True)}"
     )
-    assert (
-        sorted(link_repo.branch_list(remote=True).remote_branches) == branches_before
-    ), (
+    assert remote_branch_names(link_repo) == branches_before, (
         f"Expected link branches {branches_before}, got: {link_repo.branch_list(remote=True)}"
     )
 
@@ -1486,7 +1453,7 @@ def test_link_branch_archive_single_auto_follow_disabled_link_errors(new_lore_re
     """
     repo, link_repo = make_parent_with_link(new_lore_repo, disable_branching=True)
 
-    branches_before = sorted(link_repo.branch_list(remote=True).remote_branches)
+    branches_before = remote_branch_names(link_repo)
 
     repo.branch_create("feature")
     repo.push()
@@ -1497,9 +1464,7 @@ def test_link_branch_archive_single_auto_follow_disabled_link_errors(new_lore_re
     assert "does not follow the parent's branches" in output.lower(), (
         f"Expected the opted-out link to be reported, got: {output}"
     )
-    assert (
-        sorted(link_repo.branch_list(remote=True).remote_branches) == branches_before
-    ), (
+    assert remote_branch_names(link_repo) == branches_before, (
         f"Expected link branches {branches_before}, got: {link_repo.branch_list(remote=True)}"
     )
 
@@ -1509,12 +1474,12 @@ def test_link_branch_archive_repository_linked_twice(new_lore_repo):
     """A repository mounted at two paths is archived once and reaches the
     branches it had before the create.
     """
-    repo: Lore = new_lore_repo()
-    link_repo: Lore = new_lore_repo(repo.name + "_link")
-
-    repo.write_commit_push(None, {"main.txt": b"main content"})
-    link_repo.write_commit_push(
-        None, {"first/link.txt": b"link content", "second/link.txt": b"link content"}
+    repo = make_repo(new_lore_repo, {"main.txt": b"main content"}, message=None)
+    link_repo = make_repo(
+        new_lore_repo,
+        {"first/link.txt": b"link content", "second/link.txt": b"link content"},
+        message=None,
+        name=repo.name + "_link",
     )
 
     repo.link_add("first", link_repo.get_id(), "/first")
@@ -1522,7 +1487,7 @@ def test_link_branch_archive_repository_linked_twice(new_lore_repo):
     repo.commit("add links")
     repo.push()
 
-    branches_before = sorted(link_repo.branch_list(remote=True).remote_branches)
+    branches_before = remote_branch_names(link_repo)
 
     repo.branch_create("feature")
     repo.push()
@@ -1533,9 +1498,7 @@ def test_link_branch_archive_repository_linked_twice(new_lore_repo):
     assert output.count("Archived branch") == 1, (
         f"Expected one archive line for the outer repository, got: {output}"
     )
-    assert (
-        sorted(link_repo.branch_list(remote=True).remote_branches) == branches_before
-    ), (
+    assert remote_branch_names(link_repo) == branches_before, (
         f"Expected link branches {branches_before}, got: {link_repo.branch_list(remote=True)}"
     )
 
@@ -1634,9 +1597,7 @@ def test_syncing_to_a_link_the_view_reincludes_into_realizes_what_it_keeps(
     source = make_repo(
         new_lore_repo, {"kept.txt": "kept\n", "dropped.txt": "dropped\n"}
     )
-    parent.link_add("linked/repo", source.get_id(), "/")
-    parent.commit("Add the link")
-    parent.push()
+    add_a_link(parent, source, link_path="linked/repo")
     view = view_file(scratch_dir, "narrow", ["/linked/repo/", "!/linked/repo/kept.txt"])
     parent.sync(unlinked, view=view)
 
@@ -1894,11 +1855,8 @@ def test_syncing_a_link_moved_to_another_repository_checks_the_mount(new_lore_re
     parent, _branched_from = link_on_feature_with_local_work(new_lore_repo, {})
     first = parent.branch_info().local_latest
     other = make_repo(new_lore_repo, {"other.txt": "other\n"})
-    parent.link_remove("vendor")
-    parent.commit("Remove the link")
-    parent.link_add("vendor", other.get_id(), "/")
-    parent.commit("Link another repository")
-    parent.push()
+    remove_link(parent, "vendor")
+    add_a_link(parent, other, link_path="vendor")
     parent.sync(first)
 
     parent.write_files({"vendor/linked.txt": "edited locally\n"})
@@ -1974,9 +1932,7 @@ def test_merging_the_removal_of_a_link_refuses_a_local_edit_in_the_mount(
     tracks holds a local edit, naming it and keeping it."""
     parent, _branched_from = link_on_feature_with_local_work(new_lore_repo, {})
     parent.branch_create("unlinked")
-    parent.link_remove("vendor")
-    parent.commit("Remove the link")
-    parent.push()
+    remove_link(parent, "vendor")
     parent.branch_switch("feature")
     parent.write_files({"vendor/linked.txt": "edited locally\n"})
 

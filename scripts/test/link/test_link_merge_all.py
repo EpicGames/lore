@@ -22,10 +22,13 @@ from link_helpers import (
     assert_link_holds,
     assert_linked_main_merged_settings,
     assert_merge_settled,
+    assert_nothing_staged,
     assert_pinned_alike,
     build_link_chain,
     build_nested_link_repos_at,
     change_through_both_links,
+    delete_commit_push,
+    diverge,
     diverge_both_mounts,
     diverge_one_repository_two_links_reach,
     diverge_pins_of_both_mounts,
@@ -37,8 +40,9 @@ from link_helpers import (
     link_row_conflicts,
     links_to_one_repository,
     make_parent_with_link,
-    mapped_links_in_mapped_links,
+    make_parent_with_links,
     make_repo,
+    mapped_links_in_mapped_links,
     merge_a_branch_moving_a_link,
     merge_a_branch_removing_a_link,
     merge_with_a_conflict_in_a_nested_link,
@@ -47,6 +51,8 @@ from link_helpers import (
     mount_part_inside_the_second_link_on_feature,
     mounted_files,
     parent_with_a_link_merging_into_a_failure,
+    push_revision,
+    remount,
     remove_link,
     repo_holding_links,
     resolve_the_conflict_inside_the_removed_link,
@@ -66,6 +72,14 @@ pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
 )
 
+SHARED_LINK_FILE_CONFLICT = [
+    {
+        "path": "shared-link-file.txt",
+        "base": "base content\n",
+        "mine": "main branch content\n",
+        "theirs": "feature branch content\n",
+    }
+]
 
 @pytest.mark.smoke
 def test_link_merge_all_conflict_in_a_link_exposing_a_subtree(new_lore_repo):
@@ -105,9 +119,7 @@ def test_link_merge_all_conflict_in_a_link_exposing_a_subtree(new_lore_repo):
         f"Expected conflict markers at the mount path, got:\n{content}"
     )
 
-    with urc.open_file(conflict_file, "w+") as f:
-        f.writelines(["resolved through the mount\n"])
-
+    urc.write_files({conflict_file: "resolved through the mount\n"})
     urc.branch_merge_resolve(conflict_file)
     urc.commit("Merge with a conflict resolved in a subtree link")
     urc.push()
@@ -170,7 +182,7 @@ def test_link_merge_all_refuses_a_conflict_outside_a_subtree_link(new_lore_repo)
     assert link_pin(parent, linked.get_id()) == pin_before
     assert parent.branch_info().local_latest == latest_before
     assert linked.branch_info("main").remote_latest == linked_latest_before
-    assert parse_status_json(parent.status(json=True)) == []
+    assert_nothing_staged(parent)
     assert read_text(parent, f"{SUBTREE_LINK}/a.txt") == "a base\n"
     assert read_text(parent, "root.txt") == "root\n"
 
@@ -195,9 +207,7 @@ def test_link_merge_all_refuses_deleting_the_subtree_a_link_mounts(
         parent, _ = make_parent_with_link(new_lore_repo, outer, {"root.txt": "root\n"})
         linked = make_repo(new_lore_repo, linked_files)
         p = f"{outer}/"
-        parent.link_add(f"{p}{SUBTREE_LINK}", linked.get_id(), "content/assets")
-        parent.commit("Add a nested link")
-        parent.push()
+        add_a_link(parent, linked, "content/assets", link_path=f"{p}{SUBTREE_LINK}")
     else:
         parent, linked = make_parent_with_link(
             new_lore_repo,
@@ -210,17 +220,14 @@ def test_link_merge_all_refuses_deleting_the_subtree_a_link_mounts(
     parent.branch_create("feature")
     parent.write_commit_push("Feature change", {f"{p}root.txt": "root on feature\n"})
     linked.branch_switch("feature")
-    linked.rmtree("content")
-    linked.stage(scan=True)
-    linked.commit("Delete content")
-    linked.push()
+    delete_commit_push(linked, "content")
     parent.branch_switch("main")
     pin_before = link_pin(parent, linked.get_id())
 
     with pytest.raises(NotSupportedError):
         parent.branch_merge_start("feature", message="Merge feature", link=link)
 
-    assert parse_status_json(parent.status(json=True)) == []
+    assert_nothing_staged(parent)
     assert link_pin(parent, linked.get_id()) == pin_before
     assert read_text(parent, f"{p}{SUBTREE_LINK}/a.txt") == "a base\n"
     assert read_text(parent, f"{p}root.txt") == "root\n"
@@ -248,32 +255,17 @@ def test_link_merge_all(new_lore_repo):
         },
     )
 
-    # Create feature branch (auto-follows into linked repo)
-    urc.branch_create("feature-branch")
-
-    # On feature branch, add a file in the linked repo
-    with urc.open_file("feature-main-file.txt", "w+") as f:
-        f.writelines(["feature branch main repo addition\n"])
-
-    with urc.open_file(f"{link_path}/feature-link-file.txt", "w+") as f:
-        f.writelines(["feature branch link repo addition\n"])
-
-    urc.stage(scan=True)
-    urc.commit("Feature branch additions")
-    urc.push()
-
-    # Switch back to main and add a DIFFERENT file in the linked repo
-    urc.branch_switch("main")
-
-    with urc.open_file("main-only-file.txt", "w+") as f:
-        f.writelines(["main branch only addition\n"])
-
-    with urc.open_file(f"{link_path}/main-link-file.txt", "w+") as f:
-        f.writelines(["main branch link repo addition\n"])
-
-    urc.stage(scan=True)
-    urc.commit("Main branch additions")
-    urc.push()
+    diverge(
+        urc,
+        {
+            "feature-main-file.txt": "feature branch main repo addition\n",
+            f"{link_path}/feature-link-file.txt": "feature branch link repo addition\n",
+        },
+        {
+            "main-only-file.txt": "main branch only addition\n",
+            f"{link_path}/main-link-file.txt": "main branch link repo addition\n",
+        },
+    )
 
     # Default merge (no --link flag) — should merge all repos
     urc.branch_merge_start(
@@ -337,23 +329,21 @@ def test_link_merge_abort_ignore_links(new_lore_repo):
     )
 
     urc.branch_create("feature-branch")
-
-    # Feature branch: modify the shared file (will conflict) and add link file
-    with urc.open_file("shared-file.txt", "w+") as f:
-        f.writelines(["feature branch content\n"])
-    with urc.open_file(f"{link_path}/feature-link-file.txt", "w+") as f:
-        f.writelines(["feature branch link addition\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch changes")
-    urc.push()
+    urc.write_commit_push(
+        "Feature branch changes",
+        {
+            "shared-file.txt": "feature branch content\n",
+            f"{link_path}/feature-link-file.txt": "feature branch link addition\n",
+        },
+    )
 
     urc.branch_switch("main")
-
-    # Main branch: modify the same shared file (creates conflict)
-    with urc.open_file("shared-file.txt", "w+") as f:
-        f.writelines(["main branch content\n"])
-    with urc.open_file(f"{link_path}/main-link-file.txt", "w+") as f:
-        f.writelines(["main branch link addition\n"])
+    urc.write_files(
+        {
+            "shared-file.txt": "main branch content\n",
+            f"{link_path}/main-link-file.txt": "main branch link addition\n",
+        }
+    )
     urc.stage(scan=True)
     urc.revision_metadata_set(["reviewed-by", "first.reviewer@example.com"])
     urc.commit("Main branch changes")
@@ -409,24 +399,17 @@ def test_link_merge_resume(new_lore_repo):
         },
     )
 
-    urc.branch_create("feature-branch")
-
-    with urc.open_file("feature-main-file.txt", "w+") as f:
-        f.writelines(["feature main addition\n"])
-    with urc.open_file(f"{link_path}/feature-link-file.txt", "w+") as f:
-        f.writelines(["feature link addition\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch changes")
-    urc.push()
-
-    urc.branch_switch("main")
-    with urc.open_file("main-only-file.txt", "w+") as f:
-        f.writelines(["main only addition\n"])
-    with urc.open_file(f"{link_path}/main-link-file.txt", "w+") as f:
-        f.writelines(["main link addition\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch changes")
-    urc.push()
+    diverge(
+        urc,
+        {
+            "feature-main-file.txt": "feature main addition\n",
+            f"{link_path}/feature-link-file.txt": "feature link addition\n",
+        },
+        {
+            "main-only-file.txt": "main only addition\n",
+            f"{link_path}/main-link-file.txt": "main link addition\n",
+        },
+    )
 
     # Start merge with --no-commit to keep staged state
     urc.branch_merge_start(
@@ -474,15 +457,13 @@ def test_link_merge_dry_run(new_lore_repo):
     )
 
     urc.branch_create("feature-branch")
-
-    with urc.open_file("feature-main-file.txt", "w+") as f:
-        f.writelines(["feature branch main repo addition\n"])
-    with urc.open_file(f"{link_path}/feature-link-file.txt", "w+") as f:
-        f.writelines(["feature branch link repo addition\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch additions")
-    urc.push()
-
+    urc.write_commit_push(
+        "Feature branch additions",
+        {
+            "feature-main-file.txt": "feature branch main repo addition\n",
+            f"{link_path}/feature-link-file.txt": "feature branch link repo addition\n",
+        },
+    )
     urc.branch_switch("main")
 
     # Run merge with --dry-run
@@ -512,31 +493,9 @@ def test_link_merge_all_file_conflict_resolve_in_place(new_lore_repo):
     """Default merge stages link file conflicts in place; resolve + commit finishes
     the merge without a `--link` re-entry."""
 
-    link_path = "linked/repo"
-    urc, link_repo = make_parent_with_link(
-        new_lore_repo,
-        link_path,
-        {
-            "shared-link-file.txt": "base content\n",
-        },
-        {
-            "main-file.txt": "main repo base content\n",
-        },
+    urc, link_repo, link_path = setup_link_merge_conflict(
+        new_lore_repo, files=SHARED_LINK_FILE_CONFLICT
     )
-
-    urc.branch_create("feature-branch")
-    with urc.open_file(f"{link_path}/shared-link-file.txt", "w+") as f:
-        f.writelines(["feature branch content\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch changes")
-    urc.push()
-
-    urc.branch_switch("main")
-    with urc.open_file(f"{link_path}/shared-link-file.txt", "w+") as f:
-        f.writelines(["main branch content\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch changes")
-    urc.push()
 
     # Capture the pre-merge link pin (main's committed link revision)
     # so we can verify it advances after the merge resolves.
@@ -560,8 +519,7 @@ def test_link_merge_all_file_conflict_resolve_in_place(new_lore_repo):
     )
 
     # Resolve the conflict in place — no `--link` re-entry needed
-    with urc.open_file(conflict_file, "w+") as f:
-        f.writelines(["resolved content\n"])
+    urc.write_files({conflict_file: "resolved content\n"})
     urc.branch_merge_resolve(conflict_file)
 
     # Commit finishes the merge: link committed first (commit_link_node),
@@ -593,31 +551,9 @@ def test_link_merge_all_file_conflict_resolve_in_place(new_lore_repo):
 def test_link_merge_all_file_conflict_abort(new_lore_repo):
     """Default merge with a link file conflict can be aborted, restoring everything."""
 
-    link_path = "linked/repo"
-    urc, link_repo = make_parent_with_link(
-        new_lore_repo,
-        link_path,
-        {
-            "shared-link-file.txt": "base content\n",
-        },
-        {
-            "main-file.txt": "main repo base content\n",
-        },
+    urc, link_repo, link_path = setup_link_merge_conflict(
+        new_lore_repo, files=SHARED_LINK_FILE_CONFLICT
     )
-
-    urc.branch_create("feature-branch")
-    with urc.open_file(f"{link_path}/shared-link-file.txt", "w+") as f:
-        f.writelines(["feature branch content\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch changes")
-    urc.push()
-
-    urc.branch_switch("main")
-    with urc.open_file(f"{link_path}/shared-link-file.txt", "w+") as f:
-        f.writelines(["main branch content\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch changes")
-    urc.push()
 
     # Capture pin AFTER main's commit (this is the value abort should restore to)
     pin_before = link_pin(urc, link_repo.get_id())
@@ -658,56 +594,25 @@ def test_link_merge_all_mixed_clean_and_conflict(new_lore_repo):
     """One link merges cleanly, another has a file conflict.
     The clean link's merge survives while the user resolves the conflict in place."""
 
-    urc = make_repo(
-        new_lore_repo,
-        {
-            "main-file.txt": "main base\n",
-        },
-    )
-
-    # Link A — will merge cleanly (changes on different files per branch)
-    link_a = make_repo(
-        new_lore_repo,
-        {
-            "a-base.txt": "a base\n",
-        },
-    )
-
-    # Link B — will conflict (both branches modify the same file)
-    link_b = make_repo(
-        new_lore_repo,
-        {
-            "b-shared.txt": "b base\n",
-        },
-    )
-
     path_a = "libs/a"
     path_b = "libs/b"
-    urc.link_add(path_a, link_a.get_id(), "/")
-    urc.link_add(path_b, link_b.get_id(), "/")
-    urc.commit("Add links")
-    urc.push()
+    urc, (link_a, link_b) = make_parent_with_links(
+        new_lore_repo,
+        {path_a: {"a-base.txt": "a base\n"}, path_b: {"b-shared.txt": "b base\n"}},
+        {"main-file.txt": "main base\n"},
+    )
 
-    # Feature branch: A gets a new file, B's shared file is changed
-    urc.branch_create("feature-branch")
-    with urc.open_file(f"{path_a}/feature-only.txt", "w+") as f:
-        f.writelines(["feature only\n"])
-    with urc.open_file(f"{path_b}/b-shared.txt", "w+") as f:
-        f.writelines(["feature B content\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch changes")
-    urc.push()
-
-    # Main: A gets a different new file (no conflict with feature),
-    # B's shared file is changed differently (conflict with feature)
-    urc.branch_switch("main")
-    with urc.open_file(f"{path_a}/main-only.txt", "w+") as f:
-        f.writelines(["main only\n"])
-    with urc.open_file(f"{path_b}/b-shared.txt", "w+") as f:
-        f.writelines(["main B content\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch changes")
-    urc.push()
+    diverge(
+        urc,
+        {
+            f"{path_a}/feature-only.txt": "feature only\n",
+            f"{path_b}/b-shared.txt": "feature B content\n",
+        },
+        {
+            f"{path_a}/main-only.txt": "main only\n",
+            f"{path_b}/b-shared.txt": "main B content\n",
+        },
+    )
 
     # Capture pre-merge pins after main's commit
     pin_a_before = link_pin(urc, link_a.get_id())
@@ -724,8 +629,7 @@ def test_link_merge_all_mixed_clean_and_conflict(new_lore_repo):
     assert urc.file_exists(f"{path_b}/b-shared.txt")
 
     # Resolve the B conflict
-    with urc.open_file(f"{path_b}/b-shared.txt", "w+") as f:
-        f.writelines(["resolved B content\n"])
+    urc.write_files({f"{path_b}/b-shared.txt": "resolved B content\n"})
     urc.branch_merge_resolve(f"{path_b}/b-shared.txt")
 
     urc.commit("Resolve B; merge done")
@@ -765,24 +669,17 @@ def test_link_merge_all_abort_specific_link(new_lore_repo):
         },
     )
 
-    urc.branch_create("feature-branch")
-
-    with urc.open_file("feature-main-file.txt", "w+") as f:
-        f.writelines(["feature main addition\n"])
-    with urc.open_file(f"{link_path}/feature-link-file.txt", "w+") as f:
-        f.writelines(["feature link addition\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch changes")
-    urc.push()
-
-    urc.branch_switch("main")
-    with urc.open_file("main-only-file.txt", "w+") as f:
-        f.writelines(["main only addition\n"])
-    with urc.open_file(f"{link_path}/main-link-file.txt", "w+") as f:
-        f.writelines(["main link addition\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch changes")
-    urc.push()
+    diverge(
+        urc,
+        {
+            "feature-main-file.txt": "feature main addition\n",
+            f"{link_path}/feature-link-file.txt": "feature link addition\n",
+        },
+        {
+            "main-only-file.txt": "main only addition\n",
+            f"{link_path}/main-link-file.txt": "main link addition\n",
+        },
+    )
 
     # Start merge with --no-commit
     urc.branch_merge_start(
@@ -817,52 +714,27 @@ def test_link_merge_all_abort_specific_link(new_lore_repo):
 @pytest.mark.smoke
 def test_link_merge_all_mixed_eligibility(new_lore_repo):
     """Default merge skips DisableAutoFollow links but still merges eligible ones."""
-    urc = make_repo(
-        new_lore_repo,
-        {
-            "main-file.txt": "main base\n",
-        },
-    )
-
-    link_follow = make_repo(
-        new_lore_repo,
-        {
-            "follow.txt": "follow base\n",
-        },
-    )
-
-    link_fixed = make_repo(
-        new_lore_repo,
-        {
-            "fixed.txt": "fixed base\n",
-        },
-    )
-
     path_follow = "libs/follow"
     path_fixed = "libs/fixed"
-    urc.link_add(path_follow, link_follow.get_id(), "/")
+    urc, _ = make_parent_with_link(
+        new_lore_repo,
+        path_follow,
+        {"follow.txt": "follow base\n"},
+        {"main-file.txt": "main base\n"},
+        commit=False,
+    )
+    link_fixed = make_repo(new_lore_repo, {"fixed.txt": "fixed base\n"})
     # disable_branching → no auto-follow, pin stays fixed even across branches
-    urc.link_add(path_fixed, link_fixed.get_id(), "/", disable_branching=True)
-    urc.commit("Add links (one follow, one fixed)")
-    urc.push()
+    add_a_link(urc, link_fixed, link_path=path_fixed, disable_branching=True)
 
     # Record the fixed link's pin revision — should be unchanged after merge
     fixed_before = link_pin(urc, link_fixed.get_id())
 
-    # Feature branch: add file in auto-follow link only
-    urc.branch_create("feature-branch")
-    with urc.open_file(f"{path_follow}/feature-follow.txt", "w+") as f:
-        f.writelines(["feature follow\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch addition to follow link")
-    urc.push()
-
-    urc.branch_switch("main")
-    with urc.open_file("main-only.txt", "w+") as f:
-        f.writelines(["main only\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch addition")
-    urc.push()
+    diverge(
+        urc,
+        {f"{path_follow}/feature-follow.txt": "feature follow\n"},
+        {"main-only.txt": "main only\n"},
+    )
 
     # Default merge — follow link should merge, fixed link should be skipped
     urc.branch_merge_start("feature-branch", message="Mixed eligibility merge")
@@ -891,40 +763,17 @@ def test_link_merge_all_mixed_eligibility(new_lore_repo):
 @pytest.mark.smoke
 def test_link_merge_all_preserves_tracked_branches(new_lore_repo):
     """After default merge, each link's tracked branch stays on main (not feature-branch)."""
-    urc = make_repo(
+    urc, _ = make_parent_with_links(
         new_lore_repo,
-        {
-            "main-file.txt": "main base\n",
-        },
+        {"libs/a": {"a.txt": "a base\n"}, "libs/b": {"b.txt": "b base\n"}},
+        {"main-file.txt": "main base\n"},
     )
-
-    link_a = make_repo(
-        new_lore_repo,
-        {
-            "a.txt": "a base\n",
-        },
-    )
-
-    link_b = make_repo(
-        new_lore_repo,
-        {
-            "b.txt": "b base\n",
-        },
-    )
-
-    urc.link_add("libs/a", link_a.get_id(), "/")
-    urc.link_add("libs/b", link_b.get_id(), "/")
-    urc.commit("Add links")
-    urc.push()
 
     urc.branch_create("feature-branch")
-    with urc.open_file("libs/a/feature-a.txt", "w+") as f:
-        f.writelines(["feature a\n"])
-    with urc.open_file("libs/b/feature-b.txt", "w+") as f:
-        f.writelines(["feature b\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch additions")
-    urc.push()
+    urc.write_commit_push(
+        "Feature branch additions",
+        {"libs/a/feature-a.txt": "feature a\n", "libs/b/feature-b.txt": "feature b\n"},
+    )
 
     urc.branch_switch("main")
     urc.branch_merge_start("feature-branch", message="Default merge")
@@ -944,31 +793,11 @@ def test_link_merge_all_preserves_tracked_branches(new_lore_repo):
 @pytest.mark.smoke
 def test_link_merge_abort_all_restores_link_pins(new_lore_repo):
     """After branch merge abort, each link's pin/branch matches the pre-merge snapshot."""
-    urc = make_repo(
+    urc, (link_a, link_b) = make_parent_with_links(
         new_lore_repo,
-        {
-            "main-file.txt": "main base\n",
-        },
+        {"libs/a": {"a.txt": "a base\n"}, "libs/b": {"b.txt": "b base\n"}},
+        {"main-file.txt": "main base\n"},
     )
-
-    link_a = make_repo(
-        new_lore_repo,
-        {
-            "a.txt": "a base\n",
-        },
-    )
-
-    link_b = make_repo(
-        new_lore_repo,
-        {
-            "b.txt": "b base\n",
-        },
-    )
-
-    urc.link_add("libs/a", link_a.get_id(), "/")
-    urc.link_add("libs/b", link_b.get_id(), "/")
-    urc.commit("Add links")
-    urc.push()
 
     # Snapshot before any feature branch activity
     pins_before = {
@@ -976,13 +805,10 @@ def test_link_merge_abort_all_restores_link_pins(new_lore_repo):
     }
 
     urc.branch_create("feature-branch")
-    with urc.open_file("libs/a/feature-a.txt", "w+") as f:
-        f.writelines(["feature a\n"])
-    with urc.open_file("libs/b/feature-b.txt", "w+") as f:
-        f.writelines(["feature b\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch additions")
-    urc.push()
+    urc.write_commit_push(
+        "Feature branch additions",
+        {"libs/a/feature-a.txt": "feature a\n", "libs/b/feature-b.txt": "feature b\n"},
+    )
 
     urc.branch_switch("main")
     urc.branch_merge_start("feature-branch", message="Default merge", no_commit=True)
@@ -1034,21 +860,9 @@ def test_link_merge_all_no_link_changes(new_lore_repo):
     # Capture link pin revision before any divergence — should stay unchanged
     before = link_pin(urc, link_repo.get_id())
 
-    # Feature branch: modify main repo only, don't touch the link
-    urc.branch_create("feature-branch")
-    with urc.open_file("feature-main.txt", "w+") as f:
-        f.writelines(["feature main\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch main-only addition")
-    urc.push()
-
-    # Main branch: modify main repo only too, don't touch the link
-    urc.branch_switch("main")
-    with urc.open_file("main-only.txt", "w+") as f:
-        f.writelines(["main only\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch main-only addition")
-    urc.push()
+    diverge(
+        urc, {"feature-main.txt": "feature main\n"}, {"main-only.txt": "main only\n"}
+    )
 
     # Default merge — linked repo has no divergence, should succeed cleanly
     urc.branch_merge_start("feature-branch", message="No-link-divergence merge")
@@ -1083,13 +897,13 @@ def test_link_merge_all_sequential(new_lore_repo):
 
     # Round 1: feature branch → main, both via default merge
     urc.branch_create("feature-branch")
-    with urc.open_file("round1-main.txt", "w+") as f:
-        f.writelines(["round1 main\n"])
-    with urc.open_file(f"{link_path}/round1-link.txt", "w+") as f:
-        f.writelines(["round1 link\n"])
-    urc.stage(scan=True)
-    urc.commit("Round 1 additions")
-    urc.push()
+    urc.write_commit_push(
+        "Round 1 additions",
+        {
+            "round1-main.txt": "round1 main\n",
+            f"{link_path}/round1-link.txt": "round1 link\n",
+        },
+    )
 
     urc.branch_switch("main")
     urc.branch_merge_start("feature-branch", message="Round 1 merge")
@@ -1104,13 +918,13 @@ def test_link_merge_all_sequential(new_lore_repo):
     urc.branch_merge_start("main", message="Pull main into feature")
     urc.push()
 
-    with urc.open_file("round2-main.txt", "w+") as f:
-        f.writelines(["round2 main\n"])
-    with urc.open_file(f"{link_path}/round2-link.txt", "w+") as f:
-        f.writelines(["round2 link\n"])
-    urc.stage(scan=True)
-    urc.commit("Round 2 additions")
-    urc.push()
+    urc.write_commit_push(
+        "Round 2 additions",
+        {
+            "round2-main.txt": "round2 main\n",
+            f"{link_path}/round2-link.txt": "round2 link\n",
+        },
+    )
 
     urc.branch_switch("main")
     urc.branch_merge_start("feature-branch", message="Round 2 merge")
@@ -1147,19 +961,11 @@ def test_link_merge_all_push_and_clone(new_lore_repo):
     )
 
     # Divergent content in the linked repo across branches
-    urc.branch_create("feature-branch")
-    with urc.open_file(f"{link_path}/feature-only.txt", "w+") as f:
-        f.writelines(["feature only\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature addition in linked repo")
-    urc.push()
-
-    urc.branch_switch("main")
-    with urc.open_file(f"{link_path}/main-only.txt", "w+") as f:
-        f.writelines(["main only\n"])
-    urc.stage(scan=True)
-    urc.commit("Main addition in linked repo")
-    urc.push()
+    diverge(
+        urc,
+        {f"{link_path}/feature-only.txt": "feature only\n"},
+        {f"{link_path}/main-only.txt": "main only\n"},
+    )
 
     urc.branch_merge_start("feature-branch", message="Default merge")
     urc.push()
@@ -1190,21 +996,14 @@ def test_link_merge_abort_ignore_links_no_conflicts(new_lore_repo):
     )
 
     # No conflicts: both branches add independent files in the linked repo
-    urc.branch_create("feature-branch")
-    with urc.open_file(f"{link_path}/feature-link.txt", "w+") as f:
-        f.writelines(["feature link\n"])
-    with urc.open_file("feature-main.txt", "w+") as f:
-        f.writelines(["feature main\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature additions")
-    urc.push()
-
-    urc.branch_switch("main")
-    with urc.open_file(f"{link_path}/main-link.txt", "w+") as f:
-        f.writelines(["main link\n"])
-    urc.stage(scan=True)
-    urc.commit("Main addition")
-    urc.push()
+    diverge(
+        urc,
+        {
+            f"{link_path}/feature-link.txt": "feature link\n",
+            "feature-main.txt": "feature main\n",
+        },
+        {f"{link_path}/main-link.txt": "main link\n"},
+    )
 
     # Start merge with --no-commit; no conflicts in main or link
     urc.branch_merge_start(
@@ -1247,33 +1046,17 @@ def test_link_merge_abort_ignore_links_with_link_conflicts(new_lore_repo):
     must not leave .mine/.theirs/.base sidecars or marker bytes orphaned in the
     link mount. The parent has no merge metadata after the abort+re-pin, so any
     leftover artifacts would be unattributable."""
-    link_path = "linked/repo"
-    urc, _link_repo = make_parent_with_link(
+    urc, _link_repo, link_path = setup_link_merge_conflict(
         new_lore_repo,
-        link_path,
-        {
-            "shared.txt": "link base\n",
-        },
-        {
-            "main-file.txt": "main base\n",
-        },
+        files=[
+            {
+                "path": "shared.txt",
+                "base": "link base\n",
+                "mine": "main content\n",
+                "theirs": "feature content\n",
+            }
+        ],
     )
-
-    # Feature branch: modify the shared file via mount
-    urc.branch_create("feature-branch")
-    with urc.open_file(f"{link_path}/shared.txt", "w+") as f:
-        f.writelines(["feature content\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature modifies shared.txt")
-    urc.push()
-
-    # Main branch: modify the same file differently via mount
-    urc.branch_switch("main")
-    with urc.open_file(f"{link_path}/shared.txt", "w+") as f:
-        f.writelines(["main content\n"])
-    urc.stage(scan=True)
-    urc.commit("Main modifies shared.txt")
-    urc.push()
 
     # Default merge — link conflicts, parent state set as merge in conflict
     urc.branch_merge_start(
@@ -1346,21 +1129,14 @@ def test_link_merge_start_ignore_links(new_lore_repo):
         },
     )
 
-    urc.branch_create("feature-branch")
-    with urc.open_file("feature-only.txt", "w+") as f:
-        f.writelines(["feature only main\n"])
-    with urc.open_file(f"{link_path}/feature-link.txt", "w+") as f:
-        f.writelines(["feature only in link\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch additions")
-    urc.push()
-
-    urc.branch_switch("main")
-    with urc.open_file("main-only.txt", "w+") as f:
-        f.writelines(["main only\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch additions")
-    urc.push()
+    diverge(
+        urc,
+        {
+            "feature-only.txt": "feature only main\n",
+            f"{link_path}/feature-link.txt": "feature only in link\n",
+        },
+        {"main-only.txt": "main only\n"},
+    )
 
     pin_before = link_pin(urc, link_repo.get_id())
 
@@ -1399,31 +1175,17 @@ def test_link_merge_start_ignore_links_link_conflict(new_lore_repo):
     file conflict, because the link is not consulted at all.
     """
 
-    link_path = "linked/repo"
-    urc, link_repo = make_parent_with_link(
+    urc, link_repo, link_path = setup_link_merge_conflict(
         new_lore_repo,
-        link_path,
-        {
-            "shared.txt": "base\n",
-        },
-        {
-            "main-file.txt": "main base\n",
-        },
+        files=[
+            {
+                "path": "shared.txt",
+                "base": "base\n",
+                "mine": "main\n",
+                "theirs": "feature\n",
+            }
+        ],
     )
-
-    urc.branch_create("feature-branch")
-    with urc.open_file(f"{link_path}/shared.txt", "w+") as f:
-        f.writelines(["feature\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature branch link change")
-    urc.push()
-
-    urc.branch_switch("main")
-    with urc.open_file(f"{link_path}/shared.txt", "w+") as f:
-        f.writelines(["main\n"])
-    urc.stage(scan=True)
-    urc.commit("Main branch link change")
-    urc.push()
 
     pin_before = link_pin(urc, link_repo.get_id())
 
@@ -1475,13 +1237,13 @@ def test_link_merge_into_ignore_links(new_lore_repo):
     main_pin_before = link_pin(urc, link_repo.get_id())
 
     urc.branch_create("feature-branch")
-    with urc.open_file("feature-only.txt", "w+") as f:
-        f.writelines(["feature only\n"])
-    with urc.open_file(f"{link_path}/feature-link.txt", "w+") as f:
-        f.writelines(["feature link\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature changes")
-    urc.push()
+    urc.write_commit_push(
+        "Feature changes",
+        {
+            "feature-only.txt": "feature only\n",
+            f"{link_path}/feature-link.txt": "feature link\n",
+        },
+    )
 
     # `merge into main --ignore-links` from feature-branch — folds
     # feature-branch's parent changes into main without touching the link.
@@ -1528,11 +1290,7 @@ def test_link_merge_start_ignore_links_link_mutex(new_lore_repo):
     )
 
     urc.branch_create("feature-branch")
-    with urc.open_file("f.txt", "w+") as f:
-        f.writelines(["f\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature change")
-    urc.push()
+    urc.write_commit_push("Feature change", {"f.txt": "f\n"})
 
     urc.branch_switch("main")
 
@@ -1551,57 +1309,27 @@ def test_link_merge_abort_all_then_resume_multiple_links(new_lore_repo):
     """Default abort with multiple links cleanly rolls everything back, and a
     subsequent re-attempted merge succeeds — exercises the abort-then-resume
     composition with N>1 links."""
-    urc = make_repo(
-        new_lore_repo,
-        {
-            "main-file.txt": "main base\n",
-        },
-    )
-
-    link_a = make_repo(
-        new_lore_repo,
-        {
-            "a-file.txt": "a base\n",
-        },
-    )
-
-    link_b = make_repo(
-        new_lore_repo,
-        {
-            "b-file.txt": "b base\n",
-        },
-    )
-
     path_a = "libs/a"
     path_b = "libs/b"
-    urc.link_add(path_a, link_a.get_id(), "/")
-    urc.link_add(path_b, link_b.get_id(), "/")
-    urc.commit("Add both links")
-    urc.push()
+    urc, _ = make_parent_with_links(
+        new_lore_repo,
+        {path_a: {"a-file.txt": "a base\n"}, path_b: {"b-file.txt": "b base\n"}},
+        {"main-file.txt": "main base\n"},
+    )
 
-    # Feature branch: add file in main, link A, and link B
-    urc.branch_create("feature-branch")
-    with urc.open_file("feature-main.txt", "w+") as f:
-        f.writelines(["feature main\n"])
-    with urc.open_file(f"{path_a}/feature-a.txt", "w+") as f:
-        f.writelines(["feature a\n"])
-    with urc.open_file(f"{path_b}/feature-b.txt", "w+") as f:
-        f.writelines(["feature b\n"])
-    urc.stage(scan=True)
-    urc.commit("Feature additions across all repos")
-    urc.push()
-
-    # Main branch: add different files in all three repos
-    urc.branch_switch("main")
-    with urc.open_file("main-only.txt", "w+") as f:
-        f.writelines(["main only\n"])
-    with urc.open_file(f"{path_a}/main-a.txt", "w+") as f:
-        f.writelines(["main a\n"])
-    with urc.open_file(f"{path_b}/main-b.txt", "w+") as f:
-        f.writelines(["main b\n"])
-    urc.stage(scan=True)
-    urc.commit("Main additions across all repos")
-    urc.push()
+    diverge(
+        urc,
+        {
+            "feature-main.txt": "feature main\n",
+            f"{path_a}/feature-a.txt": "feature a\n",
+            f"{path_b}/feature-b.txt": "feature b\n",
+        },
+        {
+            "main-only.txt": "main only\n",
+            f"{path_a}/main-a.txt": "main a\n",
+            f"{path_b}/main-b.txt": "main b\n",
+        },
+    )
 
     # Start merge with --no-commit so we can abort
     urc.branch_merge_start(
@@ -1843,20 +1571,17 @@ def test_link_merge_of_a_link_removed_on_one_branch_and_left_or_removed_on_the_o
 ):
     """A link one branch removed is removed by a merge with a branch that changed something
     else, or removed it too, and commits, leaving out a per-link message naming it."""
-    urc = make_repo(new_lore_repo, {"main-file.txt": "main base\n"})
-    link_repo = make_repo(new_lore_repo, {"linked.txt": "linked base\n"})
-    urc.link_add("libs/old", link_repo.get_id(), "/")
-    urc.commit("Add link")
-    urc.push()
+    urc, _link_repo = make_parent_with_link(
+        new_lore_repo,
+        "libs/old",
+        {"linked.txt": "linked base\n"},
+        {"main-file.txt": "main base\n"},
+    )
     urc.branch_create("feature-branch")
-    urc.link_remove("libs/old")
-    urc.commit("Feature removes the link")
-    urc.push()
+    remove_link(urc, "libs/old")
     urc.branch_switch("main")
     if other == "removed":
-        urc.link_remove("libs/old")
-        urc.commit("Main removes the link")
-        urc.push()
+        remove_link(urc, "libs/old")
     else:
         urc.write_commit_push("Main changes the parent", {"main-file.txt": "main\n"})
 
@@ -1866,7 +1591,7 @@ def test_link_merge_of_a_link_removed_on_one_branch_and_left_or_removed_on_the_o
         link_messages={"libs/old": "Merge the removed link"} if other == "unrelated" else None,
     )
 
-    assert parse_status_json(urc.status(json=True)) == [], "the merge should commit"
+    assert_nothing_staged(urc, "the merge should commit")
     assert registered_links(urc) == {}
     assert not urc.path_exists("libs/old")
 
@@ -1886,14 +1611,8 @@ def test_link_merge_abort_all_of_a_branch_removing_a_link(new_lore_repo, pinned,
 
     assert registered_links(urc) == {"libs/old": link_repo.get_id()}
     assert sorted(os.listdir(os.path.join(urc.path, "libs"))) == ["old"]
-    assert sorted(os.listdir(os.path.join(urc.path, "libs/old"))) == [
-        "linked.txt",
-        "main.txt",
-        "shared.txt",
-    ]
-    assert parse_status_json(urc.status(json=True)) == [], (
-        "the abort should leave nothing staged"
-    )
+    assert mount_listing(urc, "libs/old") == ["linked.txt", "main.txt", "shared.txt"]
+    assert_nothing_staged(urc, "the abort should leave nothing staged")
 
 
 @pytest.mark.smoke
@@ -1904,16 +1623,9 @@ def test_link_merge_all_resumed_after_the_merged_branch_removes_a_conflicted_lin
     link, conflicts at the mount, and taking the merged side carries the removal."""
     urc, _, link_path = setup_link_merge_conflict(new_lore_repo, link_path="libs/old")
     urc.branch_merge_start("feature-branch", message="Merge feature-branch")
-    conflicted = f"{link_path}/data.txt"
-    assert urc.unresolved_paths() == {conflicted}
+    remove_link(urc.clone(branch="feature-branch"), link_path)
 
-    remover = urc.clone(branch="feature-branch")
-    remover.link_remove(link_path)
-    remover.commit("Feature removes the link")
-    remover.push()
-
-    urc.write_files({conflicted: "resolved\n"})
-    urc.branch_merge_resolve(conflicted)
+    resolve_the_only_conflict(urc, f"{link_path}/data.txt")
     urc.branch_merge_start("feature-branch", message="Merge feature-branch")
     assert urc.unresolved_paths() == {link_path}
 
@@ -1922,9 +1634,7 @@ def test_link_merge_all_resumed_after_the_merged_branch_removes_a_conflicted_lin
 
     assert registered_links(urc) == {}
     assert not urc.path_exists(link_path)
-    assert parse_status_json(urc.status(json=True)) == [], (
-        "the merge should commit with nothing left staged"
-    )
+    assert_nothing_staged(urc, "the merge should commit with nothing left staged")
 
 
 @pytest.mark.smoke
@@ -1935,20 +1645,18 @@ def test_link_merge_all_of_a_branch_linking_another_repository_at_a_removed_link
     """A branch that removes a link this branch changed, and links another repository at its
     path, conflicts at the mount. Either side commits whole: the link with both branches'
     changes to its repository, or the other repository at the pin the merged branch gives it."""
-    urc = make_repo(new_lore_repo, {"main-file.txt": "main base\n"})
-    link_repo = make_repo(new_lore_repo, {"linked.txt": "linked base\n"})
+    urc, link_repo = make_parent_with_link(
+        new_lore_repo,
+        "libs/old",
+        {"linked.txt": "linked base\n"},
+        {"main-file.txt": "main base\n"},
+    )
     other_repo = make_repo(new_lore_repo, {"other.txt": "other\n"})
-    urc.link_add("libs/old", link_repo.get_id(), "/")
-    urc.commit("Add link")
-    urc.push()
 
     urc.branch_create("feature-branch")
     urc.write_commit_push("Feature changes the link", {"libs/old/feature.txt": "f\n"})
-    urc.link_remove("libs/old")
-    urc.link_add("libs/old", other_repo.get_id(), "/")
+    remount(urc, "libs/old", other_repo.get_id(), "/")
     other_pin = link_pin(urc, other_repo.get_id())
-    urc.commit("Feature links another repository at the path")
-    urc.push()
 
     urc.branch_switch("main")
     urc.write_commit_push("Main changes the link", {"libs/old/main.txt": "m\n"})
@@ -1987,13 +1695,8 @@ def test_link_merge_abort_of_a_merge_resumed_after_the_merged_branch_removes_a_l
     )
     urc.branch_merge_start("feature-branch", message="Merge feature-branch")
     conflicted = f"{link_path}/data.txt"
-    assert urc.unresolved_paths() == {conflicted}
-
-    remover.link_remove(link_path)
-    remover.commit("Feature removes the link")
-    remover.push()
-    urc.write_files({conflicted: "resolved\n"})
-    urc.branch_merge_resolve(conflicted)
+    remove_link(remover, link_path)
+    resolve_the_only_conflict(urc, conflicted)
     urc.branch_merge_start("feature-branch", message="Merge feature-branch")
     assert urc.unresolved_paths() == {link_path, "main-file.txt"}
 
@@ -2003,9 +1706,7 @@ def test_link_merge_abort_of_a_merge_resumed_after_the_merged_branch_removes_a_l
     assert read_text(urc, conflicted) == "mine\n", (
         "the abort should restore the link's pre-merge content"
     )
-    assert parse_status_json(urc.status(json=True)) == [], (
-        "the abort should leave nothing staged"
-    )
+    assert_nothing_staged(urc, "the abort should leave nothing staged")
 
 
 @pytest.mark.smoke
@@ -2068,7 +1769,7 @@ def test_link_merge_all_of_a_branch_moving_a_link(new_lore_repo, pinned, how):
 
     assert registered_links(urc) == {destination: link_repo.get_id()}
     for repo in [urc, urc.clone()]:
-        assert sorted(os.listdir(os.path.join(repo.path, destination))) == exposed
+        assert mount_listing(repo, destination) == exposed
 
 
 @pytest.mark.smoke
@@ -2089,13 +1790,8 @@ def test_link_merge_abort_of_a_branch_moving_a_link(new_lore_repo, pinned, how):
     root = os.listdir(urc.path)
     assert "libs" in root and "Libs" not in root and "vendor" not in root
     assert os.listdir(os.path.join(urc.path, "libs")) == ["old"]
-    assert sorted(os.listdir(os.path.join(urc.path, "libs/old"))) == [
-        "linked.txt",
-        "main.txt",
-    ]
-    assert parse_status_json(urc.status(json=True)) == [], (
-        "the abort should leave nothing staged"
-    )
+    assert mount_listing(urc, "libs/old") == ["linked.txt", "main.txt"]
+    assert_nothing_staged(urc, "the abort should leave nothing staged")
 
 
 @pytest.mark.smoke
@@ -2113,16 +1809,15 @@ def test_link_merge_all_merges_a_nested_link(new_lore_repo, link):
     urc, repo_b, repo_c, outer, nested = build_nested_link_repos_at(
         new_lore_repo, "vendor/b", "deps/c"
     )
-    urc.branch_create("feature")
-    urc.write_commit_push(
-        "Feature changes both links",
-        {f"{nested}/c-data/inner.txt": "feature\n", f"{outer}/b-root.txt": "feature\n"},
-    )
-    urc.branch_switch("main")
     main_changes = {f"{nested}/main.txt": "main\n", f"{outer}/main.txt": "main\n"}
     if link == "mine":
         main_changes[f"{outer}/b-root.txt"] = "main\n"
-    urc.write_commit_push("Main changes both links", main_changes)
+    diverge(
+        urc,
+        {f"{nested}/c-data/inner.txt": "feature\n", f"{outer}/b-root.txt": "feature\n"},
+        main_changes,
+        branch="feature",
+    )
 
     if link == "mine":
         urc.branch_merge_start("feature", message="Merge feature")
@@ -2155,7 +1850,7 @@ def test_link_merge_all_merges_a_nested_link(new_lore_repo, link):
         latest = urc.branch_info().local_latest
         urc.branch_merge_start("feature", message="Merge feature again", link=link)
         assert urc.branch_info().local_latest == latest
-        assert parse_status_json(urc.status(json=True)) == []
+        assert_nothing_staged(urc)
 
 
 @pytest.mark.smoke
@@ -2235,7 +1930,7 @@ def test_link_merge_all_abort_of_a_conflict_in_a_nested_link(new_lore_repo, link
     else:
         urc.branch_merge_abort()
     assert urc.branch_info().local_latest == merge.latest
-    assert parse_status_json(urc.status(json=True)) == []
+    assert_nothing_staged(urc)
     assert {repo: link_pin(urc, repo) for repo in merge.pins} == merge.pins
     assert_files_hold(urc, {conflicted: "main\n"})
 
@@ -2245,10 +1940,12 @@ def test_link_merge_link_nested_two_links_deep(new_lore_repo):
     """A merge of a link nested two links deep merges its repository, which the links above it
     pin, and commits, pushes and verifies."""
     urc, deepest = build_link_chain(new_lore_repo, 3)
-    urc.branch_create("feature")
-    urc.write_commit_push("Feature", {f"{deepest}/a.txt": "feature\n"})
-    urc.branch_switch("main")
-    urc.write_commit_push("Main", {f"{deepest}/b.txt": "main\n", "l1/b.txt": "main\n"})
+    diverge(
+        urc,
+        {f"{deepest}/a.txt": "feature\n"},
+        {f"{deepest}/b.txt": "main\n", "l1/b.txt": "main\n"},
+        branch="feature",
+    )
 
     urc.branch_merge_start("feature", message="Merge feature", link=deepest)
     urc.push()
@@ -2273,18 +1970,16 @@ def test_link_merge_link_nested_in_a_link_mounting_a_folder(new_lore_repo, finis
     nothing left staged."""
     repo_c = make_repo(new_lore_repo, {"c.txt": "base\n"})
     repo_b = make_repo(new_lore_repo, {"sub/b.txt": "b\n", "outside.txt": "outside\n"})
-    repo_b.link_add("sub/deps/c", repo_c.get_id(), "/")
-    repo_b.commit("Link C in the folder")
-    repo_b.push()
+    add_a_link(repo_b, repo_c, link_path="sub/deps/c")
     urc = make_repo(new_lore_repo, {"main-file.txt": "main base\n"})
-    urc.link_add("vendor/b", repo_b.get_id(), "/sub")
-    urc.commit("Link a folder of B")
-    urc.push()
+    add_a_link(urc, repo_b, "/sub", link_path="vendor/b")
     nested = "vendor/b/deps/c"
-    urc.branch_create("feature")
-    urc.write_commit_push("Feature", {f"{nested}/feature.txt": "feature\n"})
-    urc.branch_switch("main")
-    urc.write_commit_push("Main", {f"{nested}/main.txt": "main\n"})
+    diverge(
+        urc,
+        {f"{nested}/feature.txt": "feature\n"},
+        {f"{nested}/main.txt": "main\n"},
+        branch="feature",
+    )
     pins = {repo.get_id(): link_pin(urc, repo.get_id()) for repo in [repo_b, repo_c]}
 
     urc.branch_merge_start(
@@ -2295,8 +1990,8 @@ def test_link_merge_link_nested_in_a_link_mounting_a_folder(new_lore_repo, finis
     if finish == "abort":
         urc.branch_merge_abort(link=nested)
         assert {repo: link_pin(urc, repo) for repo in pins} == pins
-        assert sorted(os.listdir(os.path.join(urc.path, nested))) == ["c.txt", "main.txt"]
-        assert parse_status_json(urc.status(json=True)) == []
+        assert mount_listing(urc, nested) == ["c.txt", "main.txt"]
+        assert_nothing_staged(urc)
         return
     urc.push()
     for repo in [urc, urc.clone()]:
@@ -2340,10 +2035,12 @@ def test_link_merge_abort_of_two_link_merges_in_one_repository(new_lore_repo, ou
         urc.link_add(path, repo.get_id(), "/")
     urc.commit("Link two repositories")
     urc.push()
-    urc.branch_create("feature")
-    urc.write_commit_push("Feature", {f"{path}/feature.txt": "feature\n" for path in links})
-    urc.branch_switch("main")
-    urc.write_commit_push("Main", {f"{path}/main.txt": "main\n" for path in links})
+    diverge(
+        urc,
+        {f"{path}/feature.txt": "feature\n" for path in links},
+        {f"{path}/main.txt": "main\n" for path in links},
+        branch="feature",
+    )
     pins = {repo.get_id(): link_pin(urc, repo.get_id()) for repo in links.values()}
 
     for path in links:
@@ -2354,11 +2051,7 @@ def test_link_merge_abort_of_two_link_merges_in_one_repository(new_lore_repo, ou
         urc.branch_merge_abort(dry_run=True)
         assert {repo: link_pin(urc, repo) for repo in pins} == merged
         for path in links:
-            assert sorted(os.listdir(os.path.join(urc.path, path))) == [
-                "data.txt",
-                "feature.txt",
-                "main.txt",
-            ]
+            assert mount_listing(urc, path) == ["data.txt", "feature.txt", "main.txt"]
         return
     if abort == "link":
         for path in links:
@@ -2370,8 +2063,8 @@ def test_link_merge_abort_of_two_link_merges_in_one_repository(new_lore_repo, ou
 
     assert {repo: link_pin(urc, repo) for repo in pins} == pins
     for path in links:
-        assert sorted(os.listdir(os.path.join(urc.path, path))) == ["data.txt", "main.txt"]
-    assert parse_status_json(urc.status(json=True)) == []
+        assert mount_listing(urc, path) == ["data.txt", "main.txt"]
+    assert_nothing_staged(urc)
     with pytest.raises(NotInProgress):
         urc.branch_merge_abort()
 
@@ -2400,9 +2093,7 @@ def test_link_merge_abort_keeps_what_else_is_staged(new_lore_repo, staged, abort
     urc, prefix = repo_holding_links(new_lore_repo, outer)
     path = f"{prefix}libs/x"
     linked = make_repo(new_lore_repo, {"data.txt": "base\n"})
-    urc.link_add(path, linked.get_id(), "/")
-    urc.commit("Link a repository")
-    urc.push()
+    add_a_link(urc, linked, link_path=path)
     urc.branch_create("side")
     urc.write_commit_push("Side", {"side.txt": "side\n"})
     urc.branch_switch("main")
@@ -2456,12 +2147,10 @@ def test_link_merge_abort_keeps_what_else_is_staged(new_lore_repo, staged, abort
 def test_link_merge_on_a_merge_revision_commits_one_parent(new_lore_repo):
     """A merge of a link alone on a merge revision commits a revision whose one parent is that
     merge revision."""
-    urc = make_repo(new_lore_repo, {"main-file.txt": "main base\n"})
     path = "libs/x"
-    linked = make_repo(new_lore_repo, {"data.txt": "base\n"})
-    urc.link_add(path, linked.get_id(), "/")
-    urc.commit("Link a repository")
-    urc.push()
+    urc, _ = make_parent_with_link(
+        new_lore_repo, path, {"data.txt": "base\n"}, {"main-file.txt": "main base\n"}
+    )
     for branch in ["side", "feature"]:
         urc.branch_create(branch)
         urc.write_commit_push(branch, {f"{path}/{branch}.txt": f"{branch}\n"})
@@ -2486,19 +2175,21 @@ def test_link_merge_abort_of_a_nested_link_keeps_the_merge_of_the_link_holding_i
     """An abort of the merge of a link nested in a link merged in its own right, whose merge
     changes nothing beside the nested link, keeps the merge of the link holding it."""
     urc, _, repo_c, _, nested = build_nested_link_repos_at(new_lore_repo, "vendor/b", "deps/c")
-    urc.branch_create("feature")
-    urc.write_commit_push("Feature", {f"{nested}/feature.txt": "feature\n"})
-    urc.branch_switch("main")
-    urc.write_commit_push("Main", {f"{nested}/main.txt": "main\n"})
+    diverge(
+        urc,
+        {f"{nested}/feature.txt": "feature\n"},
+        {f"{nested}/main.txt": "main\n"},
+        branch="feature",
+    )
     pin = link_pin(urc, repo_c.get_id())
 
     urc.branch_merge_start("feature", message="Merge feature", link="vendor/b", no_commit=True)
     urc.branch_merge_abort(link=nested)
 
     assert link_pin(urc, repo_c.get_id()) == pin
-    assert sorted(os.listdir(os.path.join(urc.path, nested))) == ["c-data", "main.txt"]
+    assert mount_listing(urc, nested) == ["c-data", "main.txt"]
     urc.branch_merge_abort()
-    assert parse_status_json(urc.status(json=True)) == []
+    assert_nothing_staged(urc)
 
 
 @pytest.mark.smoke
@@ -2514,14 +2205,13 @@ def test_link_merge_commit_link_ends_the_merge_it_commits(new_lore_repo, outer, 
     commit made stay for the next commit to take."""
     urc, prefix = repo_holding_links(new_lore_repo, outer)
     path = f"{prefix}libs/x"
-    linked = make_repo(new_lore_repo, {"data.txt": "base\n"})
-    urc.link_add(path, linked.get_id(), "/")
-    urc.commit("Link a repository")
-    urc.push()
-    urc.branch_create("feature")
-    urc.write_commit_push("Feature", {f"{path}/feature.txt": "feature\n"})
-    urc.branch_switch("main")
-    urc.write_commit_push("Main", {f"{path}/main.txt": "main\n"})
+    add_a_link(urc, make_repo(new_lore_repo, {"data.txt": "base\n"}), link_path=path)
+    diverge(
+        urc,
+        {f"{path}/feature.txt": "feature\n"},
+        {f"{path}/main.txt": "main\n"},
+        branch="feature",
+    )
     links = [path, outer] if outer else [path]
     before = {link: link_pin_at(urc, link) for link in links}
 
@@ -2550,16 +2240,18 @@ def test_link_merge_commit_link_of_one_of_two_link_merges(new_lore_repo, abort):
     """`commit --link` of one of two links whose merges alone are in progress leaves the other's
     merge in progress. An abort of the other link's merge, or of the merge, rolls that link back
     and keeps the committed pin. A dry run of the commit leaves the link's merge to abort."""
-    urc = make_repo(new_lore_repo, {"main-file.txt": "main base\n"})
-    links = {f"libs/{name}": make_repo(new_lore_repo, {"data.txt": "base\n"}) for name in "xy"}
-    for path, repo in links.items():
-        urc.link_add(path, repo.get_id(), "/")
-    urc.commit("Link two repositories")
-    urc.push()
-    urc.branch_create("feature")
-    urc.write_commit_push("Feature", {f"{path}/feature.txt": "feature\n" for path in links})
-    urc.branch_switch("main")
-    urc.write_commit_push("Main", {f"{path}/main.txt": "main\n" for path in links})
+    links = ["libs/x", "libs/y"]
+    urc, _ = make_parent_with_links(
+        new_lore_repo,
+        {path: {"data.txt": "base\n"} for path in links},
+        {"main-file.txt": "main base\n"},
+    )
+    diverge(
+        urc,
+        {f"{path}/feature.txt": "feature\n" for path in links},
+        {f"{path}/main.txt": "main\n" for path in links},
+        branch="feature",
+    )
     before = {path: link_pin_at(urc, path) for path in links}
     for path in links:
         urc.branch_merge_start("feature", message="Merge feature", link=path, no_commit=True)
@@ -2590,19 +2282,20 @@ def test_link_merge_all_commit_link_during_the_main_repositorys_merge(new_lore_r
     holds a conflict, leaves that merge in progress. Its commit, with both parents, its abort but
     for the links and the abort of the link keep the pin the link's commit made. Its whole abort
     puts the pin of the current revision back."""
-    urc = make_repo(new_lore_repo, {"main-file.txt": "main base\n"})
     path = "libs/x"
-    urc.link_add(path, make_repo(new_lore_repo, {"data.txt": "base\n"}).get_id(), "/")
-    urc.commit("Link a repository")
-    urc.push()
-    urc.branch_create("feature")
-    urc.write_commit_push(
-        "Feature", {f"{path}/feature.txt": "feature\n", "main-file.txt": "feature\n"}
+    urc, _ = make_parent_with_link(
+        new_lore_repo, path, {"data.txt": "base\n"}, {"main-file.txt": "main base\n"}
     )
-    feature = urc.branch_info().local_latest
+    urc.branch_create("feature")
+    feature = push_revision(
+        urc,
+        "Feature",
+        {f"{path}/feature.txt": "feature\n", "main-file.txt": "feature\n"},
+    )
     urc.branch_switch("main")
-    urc.write_commit_push("Main", {f"{path}/main.txt": "main\n", "main-file.txt": "main\n"})
-    latest = urc.branch_info().local_latest
+    latest = push_revision(
+        urc, "Main", {f"{path}/main.txt": "main\n", "main-file.txt": "main\n"}
+    )
     before = link_pin_at(urc, path)
 
     urc.branch_merge_start("feature", message="Merge feature", check=False)
@@ -2665,8 +2358,7 @@ def test_link_merge_commit_link_refuses_a_conflict_in_the_link_holding_it(new_lo
     urc.push()
     pins = {}
     for content in ("two", "three"):
-        fixed.write_commit_push(content, {"f.txt": f"{content}\n"})
-        pins[content] = fixed.branch_info().local_latest
+        pins[content] = push_revision(fixed, content, {"f.txt": f"{content}\n"})
     for branch, pin in [("feature", "three"), ("main", "two")]:
         if branch == "feature":
             urc.branch_create(branch)
@@ -2690,10 +2382,12 @@ def test_link_merge_abort_of_a_link_two_links_deep_keeps_work_in_the_first(
     holds work staged beside the merge, restores the links below that repository to their pins
     and leaves them unstaged, keeping the work."""
     urc, deepest = build_link_chain(new_lore_repo, 3)
-    urc.branch_create("feature")
-    urc.write_commit_push("Feature", {f"{deepest}/feature.txt": "feature\n"})
-    urc.branch_switch("main")
-    urc.write_commit_push("Main", {f"{deepest}/main.txt": "main\n"})
+    diverge(
+        urc,
+        {f"{deepest}/feature.txt": "feature\n"},
+        {f"{deepest}/main.txt": "main\n"},
+        branch="feature",
+    )
     pins = {path: link_pin_at(urc, path) for path in ["l1/l2", deepest]}
     urc.write_files({"l1/a.txt": "staged\n"})
     urc.stage("l1/a.txt")
@@ -2704,11 +2398,7 @@ def test_link_merge_abort_of_a_link_two_links_deep_keeps_work_in_the_first(
     urc.branch_merge_abort(link=deepest)
 
     assert {path: link_pin_at(urc, path) for path in pins} == pins
-    assert sorted(os.listdir(os.path.join(urc.path, deepest))) == [
-        "a.txt",
-        "b.txt",
-        "main.txt",
-    ]
+    assert mount_listing(urc, deepest) == ["a.txt", "b.txt", "main.txt"]
     listed = {entry["path"] for entry in parse_status_json(urc.status(json=True))}
     assert "l1/a.txt" in listed
     assert not listed & set(pins)
@@ -2722,24 +2412,18 @@ def test_link_merge_all_failing_partway_on_a_merge_revision(new_lore_repo, finis
     """A merge of every link on a merge revision, which fails at a link once it merged one before
     it, resumes to a merge whose parents are that merge revision and the merged branch, or aborts
     back to it with nothing staged."""
-    urc = make_repo(new_lore_repo, {"main-file.txt": "main base\n"})
+    urc, _ = make_parent_with_links(
+        new_lore_repo,
+        {f"libs/{name}": {"data.txt": "base\n"} for name in ["first", "second"]},
+        {"main-file.txt": "main base\n"},
+    )
     nested = make_repo(new_lore_repo, {"sub/nested.txt": "nested\n"})
-    for name in ["first", "second"]:
-        urc.link_add(
-            f"libs/{name}",
-            make_repo(new_lore_repo, {"data.txt": "base\n"}).get_id(),
-            "/",
-        )
-    urc.commit("Link two repositories")
-    urc.push()
     for branch in ["side", "feature-branch"]:
         urc.branch_create(branch)
         urc.write_commit_push(branch, {f"libs/first/{branch}.txt": f"{branch}\n"})
         urc.branch_switch("main")
     urc.write_commit_push("Main", {"libs/first/main.txt": "main\n"})
-    urc.link_add("libs/second/whole", nested.get_id(), "/")
-    urc.commit("Main mounts a repository inside the second link")
-    urc.push()
+    add_a_link(urc, nested, link_path="libs/second/whole")
     urc.branch_merge_start("side", message="Merge side")
     merged = urc.branch_info().local_latest
     assert urc.revision_info(merged).merge
@@ -2750,12 +2434,8 @@ def test_link_merge_all_failing_partway_on_a_merge_revision(new_lore_repo, finis
     if finish == "abort":
         urc.branch_merge_abort()
         assert urc.branch_info().local_latest == merged
-        assert parse_status_json(urc.status(json=True)) == []
-        assert sorted(os.listdir(os.path.join(urc.path, "libs/first"))) == [
-            "data.txt",
-            "main.txt",
-            "side.txt",
-        ]
+        assert_nothing_staged(urc)
+        assert mount_listing(urc, "libs/first") == ["data.txt", "main.txt", "side.txt"]
         with pytest.raises(NotInProgress):
             urc.branch_merge_abort()
         return
@@ -2831,13 +2511,10 @@ def test_link_merge_all_pin_conflict_in_a_nested_link(
     urc, _ = make_parent_with_link(new_lore_repo, "outer", {"b.txt": "b\n"})
     fixed = make_repo(new_lore_repo, {"f.txt": "one\n"})
     nested = "outer/linked/fixed"
-    urc.link_add(nested, fixed.get_id(), "/", disable_branching=True)
-    urc.commit("Add a fixed link inside the link")
-    urc.push()
+    add_a_link(urc, fixed, link_path=nested, disable_branching=True)
     pins = {}
     for content in ("two", "three"):
-        fixed.write_commit_push(content, {"f.txt": f"{content}\n"})
-        pins[content] = fixed.branch_info().local_latest
+        pins[content] = push_revision(fixed, content, {"f.txt": f"{content}\n"})
     urc.branch_create("feature")
     urc.link_update(nested, pin=pins["three"])
     urc.write_commit_push(
@@ -2925,7 +2602,7 @@ def test_link_merge_abort_of_a_repository_two_links_reach(new_lore_repo):
     urc.branch_merge_abort()
 
     assert [link_pin_at(urc, mount) for mount in mounts] == pins
-    assert parse_status_json(urc.status(json=True)) == []
+    assert_nothing_staged(urc)
     assert_link_holds(urc, mounts[0], {"d.txt": "base\n", "main.txt": "main\n"})
     assert_link_holds(urc, mounts[1], {"d.txt": "base\n"})
 
@@ -2959,7 +2636,7 @@ def test_link_merge_all_refuses_a_repository_two_links_reach_unless_it_merges_al
     with pytest.raises(error):
         urc.branch_merge_start("feature", message="Merge feature")
 
-    assert parse_status_json(urc.status(json=True)) == []
+    assert_nothing_staged(urc)
     assert [
         repo.branch_info(b).remote_latest for repo in repos for b in ("main", "feature")
     ] == latests
@@ -3004,7 +2681,7 @@ def test_link_merge_all_refuses_a_link_the_merged_branch_adds_on_another_branch(
     with pytest.raises(ImproperArgumentsError):
         urc.branch_merge_start("feature", message="Merge feature")
 
-    assert parse_status_json(urc.status(json=True)) == []
+    assert_nothing_staged(urc)
     assert [d.branch_info(b).remote_latest for b in ("main", "feature")] == latests
 
 
@@ -3050,8 +2727,6 @@ def test_link_commit_of_one_link_to_a_repository_two_links_reach_commits_both(ne
     merged = d.revision_info()
     assert merged.merge.split()[0] == d_main
     assert [link_pin_at(urc, first), link_pin_at(urc, second)] == [merged.signature] * 2
-
-
 @pytest.mark.smoke
 @pytest.mark.parametrize(
     "conflicted, resolution",
@@ -3325,7 +3000,7 @@ def test_link_merge_link_through_a_repository_mounted_twice_is_refused(new_lore_
 
     with pytest.raises(NotSupportedError):
         urc.branch_merge_start("feature", message="Merge feature", link="n1/pn")
-    assert parse_status_json(urc.status(json=True)) == []
+    assert_nothing_staged(urc)
 
     urc.branch_merge_start("feature", message="Merge feature")
     urc.push()
@@ -3360,7 +3035,7 @@ def test_link_merge_all_refuses_a_conflicting_repository_another_holder_brings_i
     with pytest.raises(NotSupportedError):
         urc.branch_merge_start("feature", message="Merge feature")
 
-    assert parse_status_json(urc.status(json=True)) == []
+    assert_nothing_staged(urc)
     assert [
         repo.branch_info(b).remote_latest
         for repo in (d, holder)
@@ -3376,8 +3051,9 @@ def test_link_merge_all_pin_conflict_in_mapped_links_of_a_mapped_link(new_lore_r
     urc, n, pn = mapped_links_in_mapped_links(new_lore_repo, fixed=True)
     pins = {}
     for content in ("two", "three"):
-        pn.write_commit_push(content, {"x/pn.txt": f"{content}\n", "y/pn.txt": f"{content}\n"})
-        pins[content] = pn.branch_info().local_latest
+        pins[content] = push_revision(
+            pn, content, {"x/pn.txt": f"{content}\n", "y/pn.txt": f"{content}\n"}
+        )
     urc.branch_create("feature")
     update_link(urc, "n1/pn", pin=pins["three"])
     urc.branch_switch("main")

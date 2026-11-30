@@ -13,7 +13,8 @@ from link_helpers import (
     committed_link_pin,
     link_pin,
     make_parent_with_link,
-    make_repo,
+    push_revision,
+    update_link,
 )
 from test_utils import read_text, status_by_path
 
@@ -213,16 +214,14 @@ def test_link_commit_of_a_directory_replacing_a_file_marked_deleted(new_lore_rep
 def test_link_commit_of_a_staged_link_pins_its_staged_revision_past_dirty_markers(
     new_lore_repo, staged_link_change
 ):
-    parent_repo = make_repo(new_lore_repo, {DEFAULT_PARENT_FILE: "baseline\n"})
-    link_repo = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    parent_repo, link_repo = make_parent_with_link(
+        new_lore_repo, link_files={"a.txt": "a\n"}, commit=False
+    )
     linked_file = f"{DEFAULT_LINK_MOUNT}/a.txt"
-    parent_repo.link_add(DEFAULT_LINK_MOUNT, link_repo.get_id(), "/")
     if staged_link_change == "pin update":
         parent_repo.commit("Add link")
-        link_repo.write_commit_push("v2", {"b.txt": "b\n"})
-        parent_repo.link_update(
-            DEFAULT_LINK_MOUNT, pin=link_repo.branch_info().local_latest
-        )
+        pin = push_revision(link_repo, "v2", {"b.txt": "b\n"})
+        parent_repo.link_update(DEFAULT_LINK_MOUNT, pin=pin)
     staged_pin = link_repo.branch_info().local_latest
 
     parent_repo.write_files({linked_file: "edited through the mount\n"})
@@ -304,12 +303,8 @@ def test_link_switch_drops_the_dirty_marker_of_a_linked_file_it_restores(
     )
     linked_file = f"{DEFAULT_LINK_MOUNT}/a.txt"
     parent_repo.branch_create("feature")
-    link_repo.write_commit_push("v2", {"a.txt": "a2\n"})
-    parent_repo.link_update(
-        DEFAULT_LINK_MOUNT, pin=link_repo.branch_info().local_latest
-    )
-    parent_repo.commit("Pin v2")
-    parent_repo.push()
+    pin = push_revision(link_repo, "v2", {"a.txt": "a2\n"})
+    update_link(parent_repo, DEFAULT_LINK_MOUNT, pin=pin)
     parent_repo.branch_switch("main")
 
     parent_repo.remove_file(linked_file)

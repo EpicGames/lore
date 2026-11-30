@@ -29,8 +29,6 @@ from test_utils import (
     working_tree_files,
 )
 
-from lore import Lore
-
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
 )
@@ -40,48 +38,18 @@ pytestmark = pytest.mark.own_vfs(
 def test_link_staging(new_lore_repo):
     """Test comprehensive link staging scenarios including staging from within links,
     move operations within links, and cross-repository moves."""
-    repo: Lore = new_lore_repo()
-
-    # Setup Phase: Create Main Repository
-    main_initial_file = "main-initial.txt"
-    with repo.open_file(main_initial_file, "w+") as output_file:
-        output_file.writelines(["Initial main repository content\n"])
-
-    repo.stage(scan=True)
-    repo.commit("Initial main repository setup")
-    repo.push()
-
-    # Setup Phase: Create Link Repository
-    link_repo = new_lore_repo()
-
-    # Create initial file structure in link repository
-    link_root_file = "root-file.txt"
-    link_nested_file = "subdir/nested-file.txt"
-    link_another_file = "subdir/another-file.txt"
-    link_deep_file = "deep/path/deep-file.txt"
-
-    # Create root file
-    with link_repo.open_file(link_root_file, "w+") as output_file:
-        output_file.writelines(["Initial content of root file\n"])
-
-    # Create nested file in subdirectory
-    link_repo.make_dirs(os.path.dirname(link_nested_file))
-    with link_repo.open_file(link_nested_file, "w+") as output_file:
-        output_file.writelines(["Initial content of nested file\n"])
-
-    # Create another file in same subdirectory
-    with link_repo.open_file(link_another_file, "w+") as output_file:
-        output_file.writelines(["Initial content of another file\n"])
-
-    # Create deeply nested file
-    link_repo.make_dirs(os.path.dirname(link_deep_file))
-    with link_repo.open_file(link_deep_file, "w+") as output_file:
-        output_file.writelines(["Initial content of deep file\n"])
-
-    # Stage, commit, and push initial state
-    link_repo.stage(scan=True)
-    link_repo.commit("Initial link repository structure")
-    link_repo.push()
+    repo = make_repo(
+        new_lore_repo, {"main-initial.txt": "Initial main repository content\n"}
+    )
+    link_repo = make_repo(
+        new_lore_repo,
+        {
+            "root-file.txt": "Initial content of root file\n",
+            "subdir/nested-file.txt": "Initial content of nested file\n",
+            "subdir/another-file.txt": "Initial content of another file\n",
+            "deep/path/deep-file.txt": "Initial content of deep file\n",
+        },
+    )
 
     # Setup Phase: Add Link to Main Repository
     link_path = "link/here"
@@ -113,8 +81,7 @@ def test_link_staging(new_lore_repo):
     # Test Case 1: Stage Single File in Link Root
 
     # Modify file content
-    with repo.open_file(linked_root_file, "w+") as output_file:
-        output_file.writelines(["Modified content of root file\n"])
+    repo.write_files({linked_root_file: "Modified content of root file\n"})
 
     # Stage by path
     repo.stage(linked_root_file)
@@ -134,8 +101,7 @@ def test_link_staging(new_lore_repo):
     # Test Case 2: Stage Single File in Link Subdirectory
 
     # Modify file content in subdirectory
-    with repo.open_file(linked_nested_file, "w+") as output_file:
-        output_file.writelines(["Modified content of nested file\n"])
+    repo.write_files({linked_nested_file: "Modified content of nested file\n"})
 
     # Stage by path
     repo.stage(linked_nested_file)
@@ -156,16 +122,14 @@ def test_link_staging(new_lore_repo):
 
     # Test Case 3: Stage Multiple Files in Link by Individual Paths
 
-    # Modify multiple files
-    with repo.open_file(linked_another_file, "w+") as output_file:
-        output_file.writelines(["Modified content of another file\n"])
-
     linked_new_file = f"{link_path}/new-file.txt"
-    with repo.open_file(linked_new_file, "w+") as output_file:
-        output_file.writelines(["Content of new file\n"])
-
-    with repo.open_file(linked_deep_file, "w+") as output_file:
-        output_file.writelines(["Modified content of deep file\n"])
+    repo.write_files(
+        {
+            linked_another_file: "Modified content of another file\n",
+            linked_new_file: "Content of new file\n",
+            linked_deep_file: "Modified content of deep file\n",
+        }
+    )
 
     # Stage files individually and verify progressive changes
     repo.stage(linked_another_file)
@@ -195,13 +159,11 @@ def test_link_staging(new_lore_repo):
 
     # Perform mixed file operations
     # Modify existing file (root file was already modified in Test Case 1)
-    with repo.open_file(linked_root_file, "w+") as output_file:
-        output_file.writelines(["Second modification of root file\n"])
+    repo.write_files({linked_root_file: "Second modification of root file\n"})
 
     # Add new file
     linked_added_file = f"{link_path}/subdir/added-file.txt"
-    with repo.open_file(linked_added_file, "w+") as output_file:
-        output_file.writelines(["Content of added file\n"])
+    repo.write_files({linked_added_file: "Content of added file\n"})
 
     # Delete existing file (using the nested file)
     linked_deleted_file = linked_nested_file
@@ -336,15 +298,9 @@ def test_link_staging(new_lore_repo):
 
     # Test Case 9: Multiple Link Operations
 
-    # Create second link repository
-    second_link_repo = new_lore_repo()
-    second_link_file = "second-file.txt"
-    with second_link_repo.open_file(second_link_file, "w+") as output_file:
-        output_file.writelines(["Content from second link repository\n"])
-
-    second_link_repo.stage(scan=True)
-    second_link_repo.commit("Initial second link repository")
-    second_link_repo.push()
+    second_link_repo = make_repo(
+        new_lore_repo, {"second-file.txt": "Content from second link repository\n"}
+    )
 
     # Add second link at different path
     second_link_path = "other/link/path"
@@ -358,15 +314,13 @@ def test_link_staging(new_lore_repo):
 
     repo.commit("Add second link")
 
-    # Stage files in both links
-    # Modify file in first link
     first_link_test_file = f"{link_path}/root-file.txt"
-    with repo.open_file(first_link_test_file, "w+") as output_file:
-        output_file.writelines(["Final modification for first link\n"])
-
-    # Modify file in second link
-    with repo.open_file(second_linked_file, "w+") as output_file:
-        output_file.writelines(["Modified content from second link\n"])
+    repo.write_files(
+        {
+            first_link_test_file: "Final modification for first link\n",
+            second_linked_file: "Modified content from second link\n",
+        }
+    )
 
     # Stage files in both links
     repo.stage(first_link_test_file)
@@ -461,15 +415,12 @@ def test_link_unstage_of_an_added_link_dirtied_through_its_mount_leaves_nothing(
     that differs from the linked revision unless forced. `linked.txt` holds the edit, so the
     unstage is forced to delete it with its local change."""
     link_path = "vendor/lib"
-    parent_repo = make_repo(
+    parent_repo, _link_repo = make_parent_with_link(
         new_lore_repo,
-        {"vendor/kept.txt": "kept\n", DEFAULT_PARENT_FILE: "baseline\n"},
-        "Baseline",
+        link_path,
+        parent_files={"vendor/kept.txt": "kept\n", DEFAULT_PARENT_FILE: "baseline\n"},
+        commit=False,
     )
-    link_repo = make_repo(
-        new_lore_repo, {"linked.txt": "linked content\n"}, "Initial linked content"
-    )
-    parent_repo.link_add(link_path, link_repo.get_id(), "/")
     linked_file = f"{link_path}/linked.txt"
     parent_repo.write_files({linked_file: "edited through the mount\n"})
     parent_repo.dirty([linked_file])
@@ -494,29 +445,18 @@ def test_link_unstage(new_lore_repo):
         },
     )
 
-    # Create link repository with multiple files
-    link_repo = new_lore_repo()
-
-    # Create multiple files in different directories
     link_file1 = "file1.txt"
     link_file2 = "file2.txt"
     link_subdir_file = "subdir/file3.txt"
+    link_repo = make_repo(
+        new_lore_repo,
+        {
+            link_file1: "link file 1 content\n",
+            link_file2: "link file 2 content\n",
+            link_subdir_file: "link subdir file content\n",
+        },
+    )
 
-    with link_repo.open_file(link_file1, "w+") as output_file:
-        output_file.writelines(["link file 1 content\n"])
-
-    with link_repo.open_file(link_file2, "w+") as output_file:
-        output_file.writelines(["link file 2 content\n"])
-
-    link_repo.make_dirs("subdir")
-    with link_repo.open_file(link_subdir_file, "w+") as output_file:
-        output_file.writelines(["link subdir file content\n"])
-
-    link_repo.stage(scan=True)
-    link_repo.commit()
-    link_repo.push()
-
-    # Add link to main repository
     link_path = "linked"
     repo.link_add(link_path, link_repo.get_id(), "/")
 
@@ -532,20 +472,15 @@ def test_link_unstage(new_lore_repo):
     repo.commit()
     repo.push()
 
-    # Make changes to multiple files in linked repository
-    with repo.open_file(expected_file1, "w+") as output_file:
-        output_file.writelines(["MODIFIED file 1 content\n"])
-
-    with repo.open_file(expected_file2, "w+") as output_file:
-        output_file.writelines(["MODIFIED file 2 content\n"])
-
-    with repo.open_file(expected_subdir_file, "w+") as output_file:
-        output_file.writelines(["MODIFIED subdir file content\n"])
-
-    # Create a new file in linked repo
     new_link_file = f"{link_path}/new-file.txt"
-    with repo.open_file(new_link_file, "w+") as output_file:
-        output_file.writelines(["NEW file content\n"])
+    repo.write_files(
+        {
+            expected_file1: "MODIFIED file 1 content\n",
+            expected_file2: "MODIFIED file 2 content\n",
+            expected_subdir_file: "MODIFIED subdir file content\n",
+            new_link_file: "NEW file content\n",
+        }
+    )
 
     # Stage all changes
     output = repo.stage(scan=True)
@@ -695,28 +630,18 @@ def test_link_unstage_honours_a_rule_naming_the_mount(new_lore_repo):
     directory in the source repository. The rules are view rules, since an ignore
     rule does not keep staged content from being unstaged.
     """
-    repo: Lore = new_lore_repo()
-
     outside_file = "outside.txt"
-    with repo.open_file(outside_file, "w+") as output_file:
-        output_file.writelines(["outside original\n"])
-
-    repo.stage(scan=True)
-    repo.commit()
-    repo.push()
-
-    link_repo = make_repo(
+    link_path = "linked"
+    repo, _link_repo = make_parent_with_link(
         new_lore_repo,
+        link_path,
         {
             "sub/inside.txt": "inside original\n",
             "sub/nested/deep.txt": "deep original\n",
         },
+        {outside_file: "outside original\n"},
+        source_path="/sub",
     )
-
-    link_path = "linked"
-    repo.link_add(link_path, link_repo.get_id(), "/sub")
-    repo.commit()
-    repo.push()
 
     mounted_file = f"{link_path}/inside.txt"
     deep_file = f"{link_path}/nested/deep.txt"
@@ -724,12 +649,13 @@ def test_link_unstage_honours_a_rule_naming_the_mount(new_lore_repo):
     assert repo.file_exists(deep_file), f"{deep_file} should be materialized"
 
     def restage_everything():
-        with repo.open_file(mounted_file, "w+") as output_file:
-            output_file.writelines(["inside modified\n"])
-        with repo.open_file(deep_file, "w+") as output_file:
-            output_file.writelines(["deep modified\n"])
-        with repo.open_file(outside_file, "w+") as output_file:
-            output_file.writelines(["outside modified\n"])
+        repo.write_files(
+            {
+                mounted_file: "inside modified\n",
+                deep_file: "deep modified\n",
+                outside_file: "outside modified\n",
+            }
+        )
         repo.stage(scan=True)
 
     restage_everything()
@@ -921,11 +847,10 @@ def test_link_status_lists_staged_changes_below_an_ignored_mount(new_lore_repo):
         f.write("vendor/\n")
     parent.stage(parent.ignore_file())
     parent.commit("Ignore vendor/")
-    with parent.open_file("vendor/lib/linked.txt", "w+") as f:
-        f.write("edited\n")
+    parent.write_files({"vendor/lib/linked.txt": "edited\n"})
     parent.stage("vendor/lib/linked.txt", force=True)
 
-    entries = {e.get("path"): e for e in parse_status_json(parent.status(json=True))}
+    entries = status_by_path(parent)
     assert entries.get("vendor/lib/linked.txt", {}).get("flagStaged") is True, (
         f"status lists {entries}"
     )

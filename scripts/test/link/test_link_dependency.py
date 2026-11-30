@@ -9,9 +9,9 @@ from link_helpers import (
     dependency_listing,
     dependency_parent_files,
     make_parent_with_link,
+    update_link,
 )
 from test_utils import working_tree_files
-
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -74,9 +74,7 @@ def test_link_dependency_root_file_inside_a_link_is_skipped(new_lore_repo):
     clone = parent_repo.clone()
     linked_deleted = [path for index, path in enumerate(LINK_FILES) if index % 2]
     change_and_delete(link_repo, LINK_FILES, linked_deleted)
-    parent_repo.link_update(DEFAULT_LINK_MOUNT)
-    parent_repo.commit("Update the link")
-    parent_repo.push()
+    update_link(parent_repo, DEFAULT_LINK_MOUNT)
     change_and_delete(parent_repo, dependency_parent_files(), ["c.txt"])
     with pytest.raises(NotSupportedError):
         clone.sync(root_files=[DEFAULT_LINKED_FILE])

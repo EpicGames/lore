@@ -11,12 +11,19 @@ from link_helpers import (
     DEFAULT_LINK_MOUNT,
     DEFAULT_LINKED_FILE,
     DEFAULT_PARENT_FILE,
+    add_a_link,
     build_nested_link_repos_at,
+    diverge,
     make_parent_with_link,
+    make_parent_with_links,
     make_repo,
+    mount_listing,
+    parent_linking_the_first_of_two_pins,
     parse_revision_diff,
+    push_revision,
     remount,
     revision_delta,
+    update_link,
 )
 from lore_parsers import parse_commit_stats_json, parse_jsonl, parse_status_json
 from service_util import LORE_SERVICE_ENVIRONMENT, SERVICE_UNAVAILABLE
@@ -32,40 +39,22 @@ pytestmark = pytest.mark.own_vfs(
 @pytest.mark.smoke
 def test_link_unchanged_commit(new_lore_repo):
     """Test that links are not committed when their content hasn't changed."""
-    repo: Lore = new_lore_repo()
-
-    # Create source repository with initial files
     source_text_file = "source-file.txt"
-    source_subdir_file = "source/subdir/file.txt"
+    repo = make_repo(
+        new_lore_repo,
+        {
+            source_text_file: "initial source content\n",
+            "source/subdir/file.txt": "initial source subdir content\n",
+        },
+    )
+    link_repo = make_repo(
+        new_lore_repo,
+        {
+            "link-file1.txt": "initial link content 1\n",
+            "linkdir/link-file2.txt": "initial link content 2\n",
+        },
+    )
 
-    with repo.open_file(source_text_file, "w+") as output_file:
-        output_file.writelines(["initial source content\n"])
-
-    repo.make_dirs(os.path.dirname(source_subdir_file))
-    with repo.open_file(source_subdir_file, "w+") as output_file:
-        output_file.writelines(["initial source subdir content\n"])
-
-    repo.stage(scan=True)
-    repo.commit()
-    repo.push()
-
-    # Create link repository with initial files
-    link_repo = new_lore_repo()
-    link_file1 = "link-file1.txt"
-    link_subdir_file = "linkdir/link-file2.txt"
-
-    with link_repo.open_file(link_file1, "w+") as output_file:
-        output_file.writelines(["initial link content 1\n"])
-
-    link_repo.make_dirs(os.path.dirname(link_subdir_file))
-    with link_repo.open_file(link_subdir_file, "w+") as output_file:
-        output_file.writelines(["initial link content 2\n"])
-
-    link_repo.stage(scan=True)
-    link_repo.commit()
-    link_repo.push()
-
-    # Add the link to the source repository
     link_relative_path = "linked"
     repo.link_add(link_relative_path, link_repo.get_id(), "/")
 
@@ -80,13 +69,12 @@ def test_link_unchanged_commit(new_lore_repo):
     repo.commit()
     repo.push()
 
-    # Modify only source repository files (not linked content)
-    with repo.open_file(source_text_file, "w+") as output_file:
-        output_file.writelines(["modified source content\n"])
-
-    new_source_file = "new-source-file.txt"
-    with repo.open_file(new_source_file, "w+") as output_file:
-        output_file.writelines(["new source file content\n"])
+    repo.write_files(
+        {
+            source_text_file: "modified source content\n",
+            "new-source-file.txt": "new source file content\n",
+        }
+    )
 
     # Stage and commit changes to source repository only
     output = repo.stage(scan=True)
@@ -97,9 +85,7 @@ def test_link_unchanged_commit(new_lore_repo):
     assert "Commit succeeded" in output, "Commit should succeed"
     assert "Before committing link node" not in output, "Expected no link changes"
 
-    # Now modify link content and verify link content is committed
-    with repo.open_file(expected_link_file1, "w+") as output_file:
-        output_file.writelines(["modified link content\n"])
+    repo.write_files({expected_link_file1: "modified link content\n"})
 
     repo.stage(scan=True)
     commit_output = repo.commit("Modify link content", debug=True)
@@ -108,10 +94,7 @@ def test_link_unchanged_commit(new_lore_repo):
         "Link should have changed when content was modified"
     )
 
-    # More source-only changes
-    final_source_file = "final-source.txt"
-    with repo.open_file(final_source_file, "w+") as output_file:
-        output_file.writelines(["final source content\n"])
+    repo.write_files({"final-source.txt": "final source content\n"})
 
     repo.stage(scan=True)
     commit_output = repo.commit("Final source changes", debug=True)
@@ -127,26 +110,16 @@ def test_link_commit_records_no_time_a_later_write_could_share(new_lore_repo):
     after the commit at the same size and time, is reported by the next status: the commit
     recorded no time a later write could share. One committed with an older time has it
     recorded: saved again the same way, the status answers for it by that time."""
-    link_repo: Lore = new_lore_repo()
-    with link_repo.open_file("link-file.txt", "w+") as f:
-        f.write("initial link content\n")
-    with link_repo.open_file("older.txt", "w+") as f:
-        f.write("initial older content\n")
-    link_repo.stage(scan=True)
-    link_repo.commit("Initial link commit")
-    link_repo.push()
-
-    urc: Lore = new_lore_repo()
-    with urc.open_file("main-file.txt", "w+") as f:
-        f.write("initial main content\n")
-    urc.stage(scan=True)
-    urc.commit("Initial main commit")
-    urc.push()
-
     link_path = "linked"
-    urc.link_add(link_path, link_repo.get_id(), "/")
-    urc.commit("Add link")
-    urc.push()
+    urc, _ = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {
+            "link-file.txt": "initial link content\n",
+            "older.txt": "initial older content\n",
+        },
+        {"main-file.txt": "initial main content\n"},
+    )
 
     linked_file = os.path.join(link_path, "link-file.txt")
     host_file = os.path.join(urc.path, linked_file)
@@ -186,34 +159,20 @@ def test_link_commit_records_no_time_a_later_write_could_share(new_lore_repo):
 def test_link_commit_per_link_message(new_lore_repo):
     """Test that per-link commit messages, keyed by an unnormalized link path, are applied to
     linked repositories."""
-    # Create link repository with initial content
-    link_repo: Lore = new_lore_repo()
-    link_file = "link-file.txt"
-    with link_repo.open_file(link_file, "w+") as f:
-        f.write("initial link content\n")
-    link_repo.stage(scan=True)
-    link_repo.commit("Initial link commit")
-    link_repo.push()
-
-    # Create main repository and add link
-    urc: Lore = new_lore_repo()
-    main_file = "main-file.txt"
-    with urc.open_file(main_file, "w+") as f:
-        f.write("initial main content\n")
-    urc.stage(scan=True)
-    urc.commit("Initial main commit")
-    urc.push()
-
     link_path = "linked"
-    urc.link_add(link_path, link_repo.get_id(), "/")
-    urc.commit("Add link")
-    urc.push()
+    urc, link_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"link-file.txt": "initial link content\n"},
+        {"main-file.txt": "initial main content\n"},
+    )
 
-    # Modify files in both repos
-    with urc.open_file(main_file, "w+") as f:
-        f.write("updated main content\n")
-    with urc.open_file(os.path.join(link_path, link_file), "w+") as f:
-        f.write("updated link content\n")
+    urc.write_files(
+        {
+            "main-file.txt": "updated main content\n",
+            f"{link_path}/link-file.txt": "updated link content\n",
+        }
+    )
     urc.stage(scan=True)
 
     # Commit with per-link message
@@ -248,9 +207,7 @@ def test_link_commit_invalid_link_message_errors(new_lore_repo):
         },
     )
 
-    # Modify and stage
-    with urc.open_file("main-file.txt", "w+") as f:
-        f.write("updated content\n")
+    urc.write_files({"main-file.txt": "updated content\n"})
     urc.stage(scan=True)
 
     # Record revision before the failed commit attempt
@@ -284,41 +241,22 @@ def test_link_commit_invalid_link_message_errors(new_lore_repo):
 def test_link_commit_multiple_link_messages(new_lore_repo, link_messages):
     """Test that --link-message flags apply to their links, and that links without one
     get the main message as fallback."""
-    # Create two link repositories
-    link_repo_a = make_repo(
+    urc, (link_repo_a, link_repo_b) = make_parent_with_links(
         new_lore_repo,
         {
-            "file-a.txt": "link A content\n",
+            "link-a": {"file-a.txt": "link A content\n"},
+            "link-b": {"file-b.txt": "link B content\n"},
         },
+        {"main.txt": "main content\n"},
     )
 
-    link_repo_b = make_repo(
-        new_lore_repo,
+    urc.write_files(
         {
-            "file-b.txt": "link B content\n",
-        },
+            "main.txt": "updated main\n",
+            "link-a/file-a.txt": "updated A\n",
+            "link-b/file-b.txt": "updated B\n",
+        }
     )
-
-    # Create main repository and add both links
-    urc = make_repo(
-        new_lore_repo,
-        {
-            "main.txt": "main content\n",
-        },
-    )
-
-    urc.link_add("link-a", link_repo_a.get_id(), "/")
-    urc.link_add("link-b", link_repo_b.get_id(), "/")
-    urc.commit("Add links")
-    urc.push()
-
-    # Modify files in all three repos
-    with urc.open_file("main.txt", "w+") as f:
-        f.write("updated main\n")
-    with urc.open_file("link-a/file-a.txt", "w+") as f:
-        f.write("updated A\n")
-    with urc.open_file("link-b/file-b.txt", "w+") as f:
-        f.write("updated B\n")
     urc.stage(scan=True)
 
     urc.commit("Main update", link_messages=link_messages, non_interactive=True)
@@ -348,18 +286,7 @@ def test_link_commit_on_a_pin_that_is_a_merge_has_the_pin_as_its_only_parent(
         new_lore_repo, link_path, {"a.txt": "a\n", "b.txt": "b\n"}, {"p.txt": "p\n"}
     )
 
-    link_repo.branch_create("side")
-    with link_repo.open_file("b.txt", "w") as f:
-        f.write("side\n")
-    link_repo.stage("b.txt")
-    link_repo.commit("Side change")
-    link_repo.push()
-    link_repo.branch_switch("main")
-    with link_repo.open_file("a.txt", "w") as f:
-        f.write("main\n")
-    link_repo.stage("a.txt")
-    link_repo.commit("Main change")
-    link_repo.push()
+    diverge(link_repo, {"b.txt": "side\n"}, {"a.txt": "main\n"}, branch="side")
     link_repo.branch_merge("side", message="Merge side")
     link_repo.push()
     pin = link_repo.revision_info().signature
@@ -368,8 +295,7 @@ def test_link_commit_on_a_pin_that_is_a_merge_has_the_pin_as_its_only_parent(
     urc.commit("Repin the link", non_interactive=True)
     urc.push()
 
-    with urc.open_file(f"{link_path}/a.txt", "w") as f:
-        f.write("edited through the mount\n")
+    urc.write_files({f"{link_path}/a.txt": "edited through the mount\n"})
     urc.stage(f"{link_path}/a.txt")
     urc.commit("Edit through the link", non_interactive=True)
     urc.push()
@@ -396,11 +322,9 @@ def test_link_list_staged(new_lore_repo):
         },
     )
 
-    # Modify files in both repos and stage
-    with urc.open_file("main.txt", "w+") as f:
-        f.write("updated main\n")
-    with urc.open_file(os.path.join(link_path, "link-file.txt"), "w+") as f:
-        f.write("updated link\n")
+    urc.write_files(
+        {"main.txt": "updated main\n", f"{link_path}/link-file.txt": "updated link\n"}
+    )
     urc.stage(scan=True)
 
     # link list --staged should show the linked repo with file count
@@ -428,9 +352,7 @@ def test_link_list_staged_no_changes(new_lore_repo):
         },
     )
 
-    # Only modify main file, not link
-    with urc.open_file("main.txt", "w+") as f:
-        f.write("updated main only\n")
+    urc.write_files({"main.txt": "updated main only\n"})
     urc.stage(scan=True)
 
     # link list --staged should show no links
@@ -457,15 +379,11 @@ def test_link_list_staged_relays_when_the_service_is_in_use(
     lists the links to ask for their messages or to check a `--link-message`
     path, stopping at that listing rather than asking about no link or
     rejecting the path."""
-    link_repo: Lore = new_lore_repo()
-    link_repo.write_commit_push("Initial link", {"link-file.txt": "link content\n"})
-
-    urc: Lore = new_lore_repo()
-    urc.write_commit_push("Initial main", {"main.txt": "main content\n"})
+    link_repo = make_repo(new_lore_repo, {"link-file.txt": "link content\n"})
+    urc = make_repo(new_lore_repo, {"main.txt": "main content\n"})
     urc.link_add("linked", link_repo.get_id(), "/")
     urc.commit("Add link")
-    with urc.open_file(os.path.join("linked", "link-file.txt"), "w+") as f:
-        f.write("updated link\n")
+    urc.write_files({"linked/link-file.txt": "updated link\n"})
     urc.stage(scan=True)
 
     env = urc.sandboxed_env(
@@ -507,17 +425,17 @@ def test_link_list_staged_through_the_service(new_lore_repo, background_lore_ser
     service, which holds the repository, rather than by a client that would
     wait on the service's lock. An interactive commit lists them twice: to ask
     for a message per link, and to check each `--link-message` path."""
-    link_repo: Lore = new_lore_repo()
-    link_repo.write_commit_push("Initial link", {"link-file.txt": "link content\n"})
-
-    urc: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
-    urc.write_commit_push("Initial main", {"main.txt": "main content\n"})
+    link_repo = make_repo(new_lore_repo, {"link-file.txt": "link content\n"})
+    urc = make_repo(
+        new_lore_repo,
+        {"main.txt": "main content\n"},
+        environment_vars=LORE_SERVICE_ENVIRONMENT.copy(),
+    )
     link_path = "linked"
     urc.link_add(link_path, link_repo.get_id(), "/")
     urc.commit("Add link")
 
-    with urc.open_file(os.path.join(link_path, "link-file.txt"), "w+") as f:
-        f.write("updated link\n")
+    urc.write_files({f"{link_path}/link-file.txt": "updated link\n"})
     urc.stage(scan=True)
 
     output = urc.link_list(staged=True)
@@ -525,8 +443,7 @@ def test_link_list_staged_through_the_service(new_lore_repo, background_lore_ser
 
     urc.commit("Main message")
 
-    with urc.open_file(os.path.join(link_path, "link-file.txt"), "w+") as f:
-        f.write("updated link again\n")
+    urc.write_files({f"{link_path}/link-file.txt": "updated link again\n"})
     urc.stage(scan=True)
     urc.commit("Main message", link_messages={link_path: "Link message"})
     assert "No linked repositories with staged changes" in urc.link_list(staged=True)
@@ -546,8 +463,7 @@ def test_link_scoped_commit_reports_statistics(new_lore_repo):
     )
 
     linked_file = f"{link_path}/link-file.txt"
-    with repo.open_file(linked_file, "w+") as f:
-        f.writelines(["modified link content\n"])
+    repo.write_files({linked_file: "modified link content\n"})
     repo.stage(linked_file)
 
     stats = parse_commit_stats_json(
@@ -577,15 +493,11 @@ def test_link_scoped_commit_no_parent_change(new_lore_repo):
         {"parent-file.txt": "parent content\n"},
     )
 
-    # Stage a parent file change
-    with repo.open_file("parent-file.txt", "w+") as f:
-        f.writelines(["modified parent content\n"])
+    repo.write_files({"parent-file.txt": "modified parent content\n"})
     repo.stage("parent-file.txt")
 
-    # Also modify a file in the link
     linked_file = f"{link_path}/link-file.txt"
-    with repo.open_file(linked_file, "w+") as f:
-        f.writelines(["modified link content\n"])
+    repo.write_files({linked_file: "modified link content\n"})
     repo.stage(linked_file)
 
     # Commit only the link
@@ -612,9 +524,7 @@ def test_link_scoped_commit_not_a_link(new_lore_repo):
         },
     )
 
-    # Modify a file and stage it
-    with repo.open_file("regular-dir/file.txt", "w+") as f:
-        f.writelines(["modified\n"])
+    repo.write_files({"regular-dir/file.txt": "modified\n"})
     repo.stage(scan=True)
 
     # Try to commit with --link pointing to a regular directory
@@ -653,17 +563,14 @@ def test_link_scoped_commit_consecutive(new_lore_repo):
         {"parent-file.txt": "parent content\n"},
     )
 
-    # First file change inside the link
-    with repo.open_file(f"{link_path}/first.txt", "w+") as f:
-        f.writelines(["first file\n"])
+    repo.write_files({f"{link_path}/first.txt": "first file\n"})
     repo.stage(f"{link_path}/first.txt")
 
     output = repo.commit("First link commit", link=link_path)
     assert "Commit succeeded" in output
 
-    # Second file change inside the link — no parent revision in between
-    with repo.open_file(f"{link_path}/second.txt", "w+") as f:
-        f.writelines(["second file\n"])
+    # No parent revision in between
+    repo.write_files({f"{link_path}/second.txt": "second file\n"})
     repo.stage(f"{link_path}/second.txt")
 
     output = repo.commit("Second link commit", link=link_path)
@@ -699,9 +606,7 @@ def test_link_scoped_commit_push_propagates_to_link(new_lore_repo):
     # Snapshot parent's remote latest — should be unchanged after the link-scoped push
     parent_remote_before = repo.branch_info().remote_latest
 
-    # Make a change inside the link, stage and commit with --link only
-    with repo.open_file(f"{link_path}/link-file.txt", "w+") as f:
-        f.writelines(["updated link content\n"])
+    repo.write_files({f"{link_path}/link-file.txt": "updated link content\n"})
     repo.stage(f"{link_path}/link-file.txt")
 
     link_commit_message = "Link-only update via --link"
@@ -758,14 +663,13 @@ def test_link_scoped_commit_subdirectory_source_path_translation(new_lore_repo):
     receiving_repo.commit("Create FolderReceivingLink")
     receiving_repo.push()
 
-    receiving_repo.link_add(
-        "FolderReceivingLink",
-        source_repo.get_id(),
+    add_a_link(
+        receiving_repo,
+        source_repo,
         "FolderProvidingLink",
+        "FolderReceivingLink",
         pin=pinned_revision,
     )
-    receiving_repo.commit("Add link FolderReceivingLink -> FolderProvidingLink")
-    receiving_repo.push()
 
     # Sanity: linked file is mounted directly under the link path, not
     # nested inside FolderProvidingLink.
@@ -776,10 +680,8 @@ def test_link_scoped_commit_subdirectory_source_path_translation(new_lore_repo):
         "FolderReceivingLink/FolderProvidingLink/SharedFile.txt"
     ), "Source folder name must not appear nested inside the link path"
 
-    # Add a new file under the link path and stage it.
     new_file = "FolderReceivingLink/SharedFile2.txt"
-    with receiving_repo.open_file(new_file, "w+") as f:
-        f.writelines(["BBBB\n"])
+    receiving_repo.write_files({new_file: "BBBB\n"})
     receiving_repo.stage(new_file)
 
     # Link-scoped commit must succeed. The bug caused this to fail because
@@ -838,10 +740,9 @@ def test_link_commit_keeps_a_merged_move_moved_back_on_disk_at_its_source(
     )
     mount = "vendor/lib"
     repo.branch_create("feature")
-    repo.write_files({f"{mount}/k.txt": "k on feature\n"})
-    repo.stage(scan=True)
-    repo.commit("Edit k.txt on feature")
-    repo.push()
+    repo.write_commit_push(
+        "Edit k.txt on feature", {f"{mount}/k.txt": "k on feature\n"}
+    )
     link_repo.branch_switch("feature")
     link_repo.move("sub/a.txt", "sub/moved.txt")
     link_repo.stage_move("sub/a.txt", "sub/moved.txt")
@@ -850,9 +751,7 @@ def test_link_commit_keeps_a_merged_move_moved_back_on_disk_at_its_source(
     repo.branch_switch("main")
 
     repo.branch_merge_start("feature", link=mount, no_commit=True)
-    assert repo.file_exists(f"{mount}/moved.txt"), os.listdir(
-        os.path.join(repo.path, mount)
-    )
+    assert repo.file_exists(f"{mount}/moved.txt"), mount_listing(repo, mount)
     repo.move(f"{mount}/moved.txt", f"{mount}/a.txt")
     repo.commit("Merge the move, moved back")
     repo.push()
@@ -903,22 +802,13 @@ def test_commit_keeps_a_removed_directory_holding_a_link_and_the_link(
 def test_revision_info_delta_lists_the_files_a_pin_bump_changed(new_lore_repo):
     """A revision moving a link's pin lists, beside the mount, each file the pin move changed
     inside the link, as `revision diff` does."""
-    link_repo = make_repo(
-        new_lore_repo, {"a.txt": "v1\n", "sub/b.txt": "b1\n", "old.txt": "old\n"}
+    parent, _, before_bump, pin_v2 = parent_linking_the_first_of_two_pins(
+        new_lore_repo,
+        "libs/shared",
+        {"a.txt": "v1\n", "sub/b.txt": "b1\n", "old.txt": "old\n"},
+        {"a.txt": "v2\n", "sub/c.txt": "c1\n"},
+        deleted=("old.txt",),
     )
-    pin_v1 = link_repo.branch_info().local_latest
-    link_repo.write_files({"a.txt": "v2\n", "sub/c.txt": "c1\n"})
-    link_repo.remove_file("old.txt")
-    link_repo.stage(scan=True)
-    link_repo.commit("Modify a.txt, add sub/c.txt, delete old.txt")
-    link_repo.push()
-    pin_v2 = link_repo.branch_info().local_latest
-
-    parent = make_repo(new_lore_repo, {"README.txt": "baseline\n"})
-    parent.link_add("libs/shared", link_repo.get_id(), "/", pin=pin_v1)
-    parent.commit("Add link at v1")
-    parent.push()
-    before_bump = parent.branch_info().local_latest
     parent.link_update("libs/shared", pin=pin_v2)
     parent.write_files({"README.txt": "touched\n"})
     parent.stage("README.txt")
@@ -965,9 +855,10 @@ def test_revision_info_delta_lists_only_the_mount_when_the_mounted_part_is_uncha
         link_files={"mounted/a.txt": "a\n", "outside/b.txt": "b\n"},
         source_path="mounted",
     )
-    link_repo.write_commit_push("Change outside the mount", {"outside/b.txt": "b2\n"})
-    parent.link_update("vendor/lib", pin=link_repo.branch_info().local_latest)
-    parent.commit("Bump the link")
+    pin = push_revision(
+        link_repo, "Change outside the mount", {"outside/b.txt": "b2\n"}
+    )
+    update_link(parent, "vendor/lib", pin=pin)
 
     assert revision_delta(parent) == [
         ("vendor", "keep", False),
@@ -1019,15 +910,10 @@ def test_revision_info_delta_lists_a_move_inside_a_link_with_its_source(new_lore
     link_repo.stage_move("linked.txt", "moved.txt")
     link_repo.commit("Move linked.txt")
     link_repo.push()
-    parent.link_update("vendor/lib", pin=link_repo.branch_info().local_latest)
-    parent.commit("Bump the link")
+    update_link(parent, "vendor/lib", pin=link_repo.branch_info().local_latest)
 
-    deltas = parse_jsonl(
-        parent.revision_info(delta=True, json=True), "revisionInfoDelta"
-    )
-    assert sorted(
-        (delta["path"], delta["action"], delta["fromPath"]) for delta in deltas
-    ) == [
+    deltas = revision_delta(parent, fields=("action", "fromPath"))
+    assert deltas == [
         ("vendor", "keep", ""),
         ("vendor/lib", "keep", ""),
         ("vendor/lib/moved.txt", "move", "vendor/lib/linked.txt"),
@@ -1048,15 +934,10 @@ def test_revision_info_delta_lists_a_file_replaced_by_a_directory_inside_a_link(
     link_repo.stage(scan=True)
     link_repo.commit("Replace x with a directory")
     link_repo.push()
-    parent.link_update("vendor/lib", pin=link_repo.branch_info().local_latest)
-    parent.commit("Bump the link")
+    update_link(parent, "vendor/lib", pin=link_repo.branch_info().local_latest)
 
-    deltas = parse_jsonl(
-        parent.revision_info(delta=True, json=True), "revisionInfoDelta"
-    )
-    assert sorted(
-        (delta["path"], delta["action"], delta["flagFile"]) for delta in deltas
-    ) == [
+    deltas = revision_delta(parent, fields=("action", "flagFile"))
+    assert deltas == [
         ("vendor", "keep", False),
         ("vendor/lib", "keep", False),
         ("vendor/lib/x", "add", False),
@@ -1072,9 +953,8 @@ def test_revision_info_delta_lists_a_linked_file_the_view_leaves_out(new_lore_re
     parent, link_repo = make_parent_with_link(
         new_lore_repo, link_files={"sub/a.txt": "a\n", "b.txt": "b\n"}
     )
-    link_repo.write_commit_push("Change sub/a.txt", {"sub/a.txt": "a2\n"})
-    parent.link_update("vendor/lib", pin=link_repo.branch_info().local_latest)
-    parent.commit("Bump the link")
+    pin = push_revision(link_repo, "Change sub/a.txt", {"sub/a.txt": "a2\n"})
+    update_link(parent, "vendor/lib", pin=pin)
     with open(os.path.join(parent.dot_path(), "view"), "w") as view_file:
         view_file.write("/vendor/lib/sub/*\n")
 
@@ -1094,18 +974,10 @@ def test_revision_info_delta_lists_a_remounted_link_as_its_mount_alone(new_lore_
         link_files={"a/x.txt": "x\n", "b/y.txt": "y\n"},
         source_path="a",
     )
-    link_repo.write_commit_push(
-        "Change both subtrees", {"a/x.txt": "x2\n", "b/y.txt": "y2\n"}
+    pin = push_revision(
+        link_repo, "Change both subtrees", {"a/x.txt": "x2\n", "b/y.txt": "y2\n"}
     )
-    remount(
-        parent,
-        "vendor/lib",
-        link_repo.get_id(),
-        "b",
-        message=None,
-        pin=link_repo.branch_info().local_latest,
-    )
-    parent.commit("Remount the link onto b")
+    remount(parent, "vendor/lib", link_repo.get_id(), "b", pin=pin)
 
     assert revision_delta(parent) == [
         ("vendor", "keep", False),
@@ -1123,8 +995,7 @@ def test_revision_info_metadata_reads_a_linked_file_from_its_repository(new_lore
     link_repo.file_metadata_set("linked.txt", ["owner", "linked@example.com"])
     link_repo.commit("Change linked.txt with metadata")
     link_repo.push()
-    parent.link_update("vendor/lib", pin=link_repo.branch_info().local_latest)
-    parent.commit("Bump the link")
+    update_link(parent, "vendor/lib", pin=link_repo.branch_info().local_latest)
 
     metadata = parse_jsonl(parent.revision_info(metadata=True, json=True), "metadata")
     assert {"key": "owner", "value": "linked@example.com"} in [

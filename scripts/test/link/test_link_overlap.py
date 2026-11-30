@@ -25,8 +25,6 @@ from test_utils import (
     working_tree_files,
 )
 
-from lore import Lore
-
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
 )
@@ -60,9 +58,7 @@ def test_link_add_rejects_an_overlapping_source_path(
     parent, link_repo = parent_and_link_for_overlap(new_lore_repo)
     (first_mount, first_source), (second_mount, second_source) = first, second
 
-    parent.link_add(first_mount, link_repo.get_id(), first_source)
-    parent.commit(f"Add link at {first_mount}")
-    parent.push()
+    add_a_link(parent, link_repo, first_source, link_path=first_mount)
 
     with pytest.raises(OverlappingLinkError) as failure:
         parent.link_add(second_mount, link_repo.get_id(), second_source)
@@ -84,8 +80,7 @@ def test_link_add_allows_disjoint_source_paths_and_refuses_one_folder_twice(
     pin with the first however its source paths line up. A second mount of the same subtree is
     refused, as the working tree would hold its files twice."""
     parent, first_link = parent_and_link_for_overlap(new_lore_repo)
-    second_link: Lore = new_lore_repo()
-    second_link.write_commit_push("Initial second link", OVERLAP_LINK_FILES)
+    second_link = make_repo(new_lore_repo, OVERLAP_LINK_FILES)
 
     parent.link_add("vendor/test", first_link.get_id(), "sub/test")
     parent.link_add("vendor/other", first_link.get_id(), "sub/other")
@@ -167,15 +162,12 @@ def test_link_reset_rejects_restoring_an_overlapping_mount(
     """
     parent, link_repo = parent_and_link_for_overlap(new_lore_repo)
 
-    parent.link_add("vendor/whole", link_repo.get_id(), "sub")
-    parent.commit("Add link at vendor/whole")
-    parent.push()
+    add_a_link(parent, link_repo, "sub", link_path="vendor/whole")
 
     parent.link_remove("vendor/whole")
     expected = {"vendor/part": part}
     if replaced:
-        other_repo: Lore = new_lore_repo()
-        other_repo.write_commit_push("Initial other", {"other.txt": "other\n"})
+        other_repo = make_repo(new_lore_repo, {"other.txt": "other\n"})
         parent.link_add("vendor/whole", other_repo.get_id(), "/")
         expected["vendor/whole"] = "/"
     parent.link_add("vendor/part", link_repo.get_id(), part)
@@ -198,15 +190,11 @@ def test_link_merge_rejects_incoming_overlapping_mount(new_lore_repo):
     parent, link_repo = parent_and_link_for_overlap(new_lore_repo)
 
     parent.branch_create("mount-whole")
-    parent.link_add("vendor/whole", link_repo.get_id(), "sub")
-    parent.commit("Add link at vendor/whole")
-    parent.push()
+    add_a_link(parent, link_repo, "sub", link_path="vendor/whole")
 
     parent.branch_switch("main")
     parent.branch_create("mount-part")
-    parent.link_add("vendor/part", link_repo.get_id(), "sub/test")
-    parent.commit("Add link at vendor/part")
-    parent.push()
+    add_a_link(parent, link_repo, "sub/test", link_path="vendor/part")
 
     parent.branch_switch("mount-whole")
 
@@ -247,9 +235,7 @@ def test_link_branch_switch_realizes_each_mount_against_its_own_source(new_lore_
     parent, link_repo = parent_and_link_for_overlap(new_lore_repo)
 
     parent.branch_create("mount-whole")
-    parent.link_add("vendor/whole", link_repo.get_id(), "sub")
-    parent.commit("Add link at vendor/whole")
-    parent.push()
+    add_a_link(parent, link_repo, "sub", link_path="vendor/whole")
     assert working_tree_files(parent, "vendor") == _WHOLE_MOUNT_FILES, (
         "The mount of `sub` must expose that subtree in full"
     )
@@ -260,9 +246,7 @@ def test_link_branch_switch_realizes_each_mount_against_its_own_source(new_lore_
     )
 
     parent.branch_create("mount-part")
-    parent.link_add("vendor/part", link_repo.get_id(), "sub/test")
-    parent.commit("Add link at vendor/part")
-    parent.push()
+    add_a_link(parent, link_repo, "sub/test", link_path="vendor/part")
     assert working_tree_files(parent, "vendor") == _PART_MOUNT_FILES, (
         "The mount of `sub/test` must expose only that subtree"
     )
@@ -298,8 +282,12 @@ def parent_with_link_and_layer_repo(new_lore_repo):
 
     link_repo = make_repo(new_lore_repo, {"lib.txt": "lib content\n"}, "Initial link")
 
-    layer_repo: Lore = new_lore_repo(parent.name + "_layer")
-    layer_repo.write_commit_push("Initial layer", {"layer.txt": "layer content\n"})
+    layer_repo = make_repo(
+        new_lore_repo,
+        {"layer.txt": "layer content\n"},
+        "Initial layer",
+        name=parent.name + "_layer",
+    )
 
     add_a_link(parent, link_repo, link_path="vendor/lib")
     return parent, link_repo, layer_repo
@@ -311,12 +299,20 @@ def parent_with_layer_and_link_repo(new_lore_repo):
         new_lore_repo, {"parent.txt": "parent content\n"}, "Initial parent"
     )
 
-    layer_repo: Lore = new_lore_repo(parent.name + "_layer")
-    layer_repo.write_commit_push("Initial layer", {"layer.txt": "layer content\n"})
+    layer_repo = make_repo(
+        new_lore_repo,
+        {"layer.txt": "layer content\n"},
+        "Initial layer",
+        name=parent.name + "_layer",
+    )
     # A second repository, since a branch create in a parent with one layer
     # repository mounted twice refuses to create the branch in it twice.
-    maps_layer_repo: Lore = new_lore_repo(parent.name + "_maps_layer")
-    maps_layer_repo.write_commit_push("Initial maps layer", {"layer.txt": "maps\n"})
+    maps_layer_repo = make_repo(
+        new_lore_repo,
+        {"layer.txt": "maps\n"},
+        "Initial maps layer",
+        name=parent.name + "_maps_layer",
+    )
 
     link_repo = make_repo(new_lore_repo, {"lib.txt": "lib content\n"}, "Initial link")
 

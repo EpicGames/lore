@@ -4,10 +4,8 @@ import os
 
 import pytest
 from error_types import LocalModificationsError
-from link_helpers import DEFAULT_PARENT_FILE, make_parent_with_link
+from link_helpers import make_parent_with_link, mount_listing
 from test_utils import read_text
-
-from lore import Lore
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -162,15 +160,9 @@ def test_link_remove_of_staged_add_leaves_an_empty_mount_directory(new_lore_repo
     it rather than reporting a deletion of committed content.
     """
     link_path = "libs/shared"
-    parent_repo: Lore = new_lore_repo()
-    link_repo: Lore = new_lore_repo()
-
-    parent_repo.write_commit_push("Baseline", {DEFAULT_PARENT_FILE: "baseline\n"})
-    link_repo.write_commit_push(
-        "Initial linked content", {"deep/inner.txt": "linked content\n"}
+    parent_repo, _link_repo = make_parent_with_link(
+        new_lore_repo, link_path, {"deep/inner.txt": "linked content\n"}, commit=False
     )
-
-    parent_repo.link_add(link_path, link_repo.get_id(), "/")
     assert parent_repo.file_exists(f"{link_path}/deep/inner.txt"), (
         "Precondition: linked content is mounted"
     )
@@ -181,7 +173,9 @@ def test_link_remove_of_staged_add_leaves_an_empty_mount_directory(new_lore_repo
     assert os.path.isdir(mount), (
         "Removing a link staged for add must leave the mount path as a directory"
     )
-    assert os.listdir(mount) == [], "The mount directory left behind must be empty"
+    assert mount_listing(parent_repo, link_path) == [], (
+        "The mount directory left behind must be empty"
+    )
 
 
 @pytest.mark.smoke

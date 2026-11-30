@@ -10,9 +10,12 @@ from link_helpers import (
     MAPPED_BAZ,
     MAPPED_FOO,
     MAPPED_LINKED_FILES,
+    add_a_link,
     assert_link_holds,
     make_mapped_parent,
     make_repo,
+    push_revision,
+    update_link,
 )
 from test_utils import (
     pins_by_link_path,
@@ -34,12 +37,10 @@ def test_mapped_link_added_later_joins_the_pin_of_its_mounts(new_lore_repo):
     pin, refuses another, and `link list` shows the repository once with all three mounts."""
     parent, linked = make_mapped_parent(new_lore_repo)
     pinned = pins_by_link_path(parent)[MAPPED_FOO]
-    linked.write_commit_push("Linked advances", {"foo/f2.txt": "foo 2\n"})
+    advanced = push_revision(linked, "Linked advances", {"foo/f2.txt": "foo 2\n"})
 
     with pytest.raises(ImproperArgumentsError):
-        parent.link_add(
-            MAPPED_BAZ, linked.get_id(), "/baz", pin=linked.branch_info().local_latest
-        )
+        parent.link_add(MAPPED_BAZ, linked.get_id(), "/baz", pin=advanced)
     parent.link_add(MAPPED_BAZ, linked.get_id(), "/baz")
 
     assert pins_by_link_path(parent) == {
@@ -72,9 +73,7 @@ def test_mapped_link_commit_through_one_mount_moves_every_mount(new_lore_repo):
     commits at every mount; the pushed revision clones and verifies with every mount, and main
     keeps its pin."""
     parent, linked = make_mapped_parent(new_lore_repo)
-    parent.link_add(MAPPED_BAZ, linked.get_id(), "/baz")
-    parent.commit("Mount baz")
-    parent.push()
+    add_a_link(parent, linked, "/baz", link_path=MAPPED_BAZ)
     pinned = pins_by_link_path(parent)[MAPPED_FOO]
 
     parent.branch_create("feature")
@@ -115,10 +114,9 @@ def test_mapped_link_update_moves_and_unstage_restores_every_mount(new_lore_repo
     new revision."""
     parent, linked = make_mapped_parent(new_lore_repo)
     pinned = pins_by_link_path(parent)[MAPPED_FOO]
-    linked.write_commit_push(
-        "Linked advances", {"foo/f2.txt": "foo 2\n", "bar/b1.txt": "bar 2\n"}
+    newest = push_revision(
+        linked, "Linked advances", {"foo/f2.txt": "foo 2\n", "bar/b1.txt": "bar 2\n"}
     )
-    newest = linked.branch_info().local_latest
     advanced = {"f1.txt": "foo 1\n", "f2.txt": "foo 2\n"}
     parent.write_files({f"{MAPPED_BAR}/b1.txt": "edited through b\n"})
 
@@ -136,9 +134,7 @@ def test_mapped_link_update_moves_and_unstage_restores_every_mount(new_lore_repo
         assert pins_by_link_path(parent) == {MAPPED_FOO: pinned, MAPPED_BAR: pinned}
         assert_link_holds(parent, MAPPED_FOO, {"f1.txt": "foo 1\n"})
 
-    parent.link_update(MAPPED_BAR)
-    parent.commit("Update the linked repository")
-    parent.push()
+    update_link(parent, MAPPED_BAR)
     clone = parent.clone()
     assert pins_by_link_path(clone) == {MAPPED_FOO: newest, MAPPED_BAR: newest}
     assert_link_holds(clone, MAPPED_FOO, advanced)
@@ -186,9 +182,7 @@ def test_mapped_link_change_in_a_nested_link_moves_the_mount_holding_it(new_lore
     its pin until the commit moves both."""
     nested = make_repo(new_lore_repo, {"n1.txt": "nested 1\n"}, "Nested initial")
     linked = make_repo(new_lore_repo, MAPPED_LINKED_FILES, "Linked initial")
-    linked.link_add("bar/nested", nested.get_id(), "/")
-    linked.commit("Link the nested repository")
-    linked.push()
+    add_a_link(linked, nested, link_path="bar/nested")
     parent, _ = make_mapped_parent(new_lore_repo, linked)
     pinned = pins_by_link_path(parent)[MAPPED_FOO]
     parent.write_files({f"{MAPPED_BAR}/nested/n1.txt": "edited in the nested link\n"})

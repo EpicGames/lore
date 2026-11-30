@@ -22,7 +22,7 @@ from test_utils import (
     working_tree_files,
 )
 
-from thin_client import NODE_TYPE_LINK
+from thin_client import NODE_TYPE_LINK, revision_diff, wire_identity
 
 from lore import Lore
 
@@ -34,11 +34,25 @@ MAX_LINK_DEPTH = 8
 SHARED_FOLDER = {"shared/a.txt": "a original\n", "shared/b.txt": "b original\n"}
 
 
-def make_repo(new_lore_repo, files: dict, message: str = "Initial commit") -> Lore:
+def make_repo(
+    new_lore_repo, files: dict, message: str = "Initial commit", **new_repo_kwargs
+) -> Lore:
     """A new repository holding `files`, committed and pushed."""
-    repo: Lore = new_lore_repo()
+    repo: Lore = new_lore_repo(**new_repo_kwargs)
     repo.write_commit_push(message, files)
     return repo
+
+
+def push_revision(repo: Lore, message: str, files: dict) -> str:
+    """Commits `files` and pushes, and returns the revision committed."""
+    repo.write_commit_push(message, files)
+    return repo.branch_info().local_latest
+
+
+def assert_nothing_staged(repo: Lore, message: str = "nothing may be staged"):
+    """`repo` stages nothing, failing with `message` otherwise."""
+    staged = parse_status_json(repo.status(json=True))
+    assert staged == [], f"{message}, got {staged}"
 
 
 def make_repo_renumbering_folder(
@@ -52,11 +66,12 @@ def make_repo_renumbering_folder(
     repo = make_repo(new_lore_repo, {f"{folder}/a.txt": "one\n"})
     first_pin = repo.branch_info().local_latest
     delete_commit_push(repo, folder)
-    repo.write_commit_push(
+    second_pin = push_revision(
+        repo,
         f"Recreate {folder} after another",
         {"other/z.txt": "z\n", f"{folder}/a.txt": "two\n"},
     )
-    return repo, first_pin, repo.branch_info().local_latest
+    return repo, first_pin, second_pin
 
 
 def make_parent_with_link(
@@ -141,10 +156,11 @@ def diverge(
     main: dict,
     feature_message: str = "Feature changes",
     main_message: str = "Main changes",
+    branch: str = "feature-branch",
 ):
-    """Commits `feature` on a new `feature-branch` and `main` on main, pushing both, and leaves
-    main checked out."""
-    repo.branch_create("feature-branch")
+    """Commits `feature` on a new `branch` and `main` on main, pushing both, and leaves main
+    checked out."""
+    repo.branch_create(branch)
     repo.write_commit_push(feature_message, feature)
     repo.branch_switch("main")
     repo.write_commit_push(main_message, main)
@@ -260,6 +276,11 @@ def remote_branches_by_name(repo: Lore) -> dict[str, dict]:
     return {entry["name"]: entry for entry in remote_branch_entries(repo)}
 
 
+def remote_branch_ids(repo: Lore, name: str) -> list[str]:
+    """The ids of a repository's remote branches named `name`."""
+    return [e["id"] for e in remote_branch_entries(repo) if e["name"] == name]
+
+
 def layer_targets(repo: Lore) -> set[str]:
     """The target paths of the layers `layer list` shows."""
     return {
@@ -333,8 +354,7 @@ def assert_crr_clean(
     `expected_link_registry` maps a needle (repo id or link path) to whether
     it should appear in `link_list()` output.
     """
-    staged = parse_status_json(repo.status(json=True))
-    assert staged == [], f"Expected clean staged status, got {staged}"
+    assert_nothing_staged(repo, "Expected clean staged status")
     unstaged = unstaged_entries(repo)
     assert unstaged == [], f"Expected clean unstaged status, got {unstaged}"
     for path in expected_files_present:
@@ -476,7 +496,7 @@ def assert_holds_folder(repo: Lore, files: dict[str, str] = SHARED_FOLDER):
         assert read_text(repo, path) == content, (
             f"{path} must hold the folder's content"
         )
-    assert parse_status_json(repo.status(json=True)) == [], "nothing may be staged"
+    assert_nothing_staged(repo)
     assert unstaged_entries(repo) == [], "the file system must match the revision"
 
 
@@ -608,14 +628,16 @@ def changed_paths(diff_output: str) -> list[str]:
 
 
 def revision_delta(
-    repo: Lore, revision: str | None = None
-) -> list[tuple[str, str, bool]]:
-    """The `revision info --delta` entries of `revision` as sorted (path, action, flagModify)."""
+    repo: Lore,
+    revision: str | None = None,
+    fields: tuple[str, ...] = ("action", "flagModify"),
+) -> list[tuple]:
+    """The `revision info --delta` entries of `revision` as sorted (path, *fields)."""
     deltas = parse_jsonl(
         repo.revision_info(revision, delta=True, json=True), "revisionInfoDelta"
     )
     return sorted(
-        (delta["path"], delta["action"], delta["flagModify"]) for delta in deltas
+        (delta["path"], *(delta[field] for field in fields)) for delta in deltas
     )
 
 
@@ -1030,15 +1052,14 @@ def diverge_both_mounts(urc: Lore, conflicted: list[str]) -> list[str]:
     `feature` and on main, and `feature.txt` under the first mount on `feature`, leaving main
     checked out. Returns the conflicted paths."""
     first, _ = LINKS_TO_ONE_REPOSITORY["subtrees"]
-    urc.branch_create("feature")
-    urc.write_commit_push(
-        "Change d on feature",
+    diverge(
+        urc,
         {f"{first}/feature.txt": "feature\n"}
         | {f"{mount}/d.txt": "feature\n" for mount in conflicted},
-    )
-    urc.branch_switch("main")
-    urc.write_commit_push(
-        "Change d on main", {f"{mount}/d.txt": "main\n" for mount in conflicted}
+        {f"{mount}/d.txt": "main\n" for mount in conflicted},
+        "Change d on feature",
+        "Change d on main",
+        branch="feature",
     )
     return [f"{mount}/d.txt" for mount in conflicted]
 
@@ -1061,8 +1082,7 @@ def diverge_pins_of_both_mounts(new_lore_repo, second_on_main: bool = False) -> 
         add_a_link(urc, d, mount.rsplit("/", 1)[1], mount, disable_branching=True)
     pins = {}
     for content in ("two", "three"):
-        d.write_commit_push(content, {"a/d.txt": f"{content}\n"})
-        pins[content] = d.branch_info().local_latest
+        pins[content] = push_revision(d, content, {"a/d.txt": f"{content}\n"})
     urc.branch_create("feature")
     update_link(urc, first, pin=pins["three"])
     urc.branch_switch("main")
@@ -1311,6 +1331,13 @@ def change_and_delete(repo: Lore, files: dict[str, str], deleted: list[str]):
     repo.push()
 
 
+def changes_since(grpc_target: str, repo: Lore, before: bytes) -> list:
+    """The thin-client diff of `repo`'s latest revision against `before`, a signature as
+    `wire_identity` returns it."""
+    repository_id, after = wire_identity(repo)
+    return revision_diff(grpc_target, repository_id, before, after)
+
+
 def changes_at_mount(changes: list, link_path: str) -> list:
     """Every diff entry describing the link node at `link_path`."""
     return [
@@ -1318,6 +1345,31 @@ def changes_at_mount(changes: list, link_path: str) -> list:
         for change in changes
         if change.path == link_path and change.node_type == NODE_TYPE_LINK
     ]
+
+
+def parent_linking_the_first_of_two_pins(
+    new_lore_repo,
+    link_path: str,
+    link_files: dict,
+    changes: dict,
+    deleted: tuple[str, ...] = (),
+    source_path: str = "/",
+) -> tuple[Lore, Lore, str, str]:
+    """Returns (parent, link_repo, linked_at, second_pin): `link_repo` holds `link_files`, then
+    `changes` with `deleted` removed as `second_pin`, and the parent's revision `linked_at` links
+    its `source_path` at `link_path`, pinned at the first."""
+    link_repo = make_repo(new_lore_repo, link_files)
+    first_pin = link_repo.branch_info().local_latest
+    link_repo.write_files(changes)
+    for path in deleted:
+        link_repo.remove_file(path)
+    link_repo.stage(scan=True)
+    link_repo.commit("Second pin")
+    link_repo.push()
+    second_pin = link_repo.branch_info().local_latest
+    parent = make_repo(new_lore_repo, {DEFAULT_PARENT_FILE: "baseline\n"}, "Baseline")
+    add_a_link(parent, link_repo, source_path, link_path, pin=first_pin)
+    return parent, link_repo, parent.branch_info().local_latest, second_pin
 
 
 def make_parent_with_pin_move(new_lore_repo) -> tuple[Lore, Lore, str, str]:
@@ -1560,10 +1612,11 @@ def diverge_link_pins(new_lore_repo, link_path: str) -> tuple[Lore, Lore, str, s
     repo, source_repo, _pin_base = fixed_link_pinned_on_main(new_lore_repo, link_path)
     revision_two = source_repo.branch_info().local_latest
 
-    source_repo.write_commit_push(
-        "Third source revision", {"link-file.txt": "link source revision three\n"}
+    revision_three = push_revision(
+        source_repo,
+        "Third source revision",
+        {"link-file.txt": "link source revision three\n"},
     )
-    revision_three = source_repo.branch_info().local_latest
 
     repo.branch_create("feature-branch")
     update_link(repo, link_path, pin=revision_three)
@@ -1585,8 +1638,9 @@ def link_readded_fixed_on_feature(
     repo.commit("Add the link", non_interactive=True)
     repo.push()
 
-    source_repo.write_commit_push("Second source revision", {"link-file.txt": "two\n"})
-    revision_two = source_repo.branch_info().local_latest
+    revision_two = push_revision(
+        source_repo, "Second source revision", {"link-file.txt": "two\n"}
+    )
     repo.branch_create("feature-branch")
     repo.link_remove(link_path)
     repo.commit("Remove the link", non_interactive=True)
@@ -1665,9 +1719,7 @@ def assert_mount_conflict(
     assert parent.branch_info().local_latest == head_before, (
         "aborting the merge must leave the branch on its pre-merge revision"
     )
-    assert parse_status_json(parent.status(json=True)) == [], (
-        "aborting the merge must leave nothing staged"
-    )
+    assert_nothing_staged(parent, "aborting the merge must leave nothing staged")
 
 
 def mount_conflict(new_lore_repo, layout: str, into: str):
@@ -1819,8 +1871,8 @@ def link_removed_on_feature_and_changed_on_main(
     if change.startswith("edit_inside"):
         urc.write_commit_push("Main changes the link", {"libs/old/main.txt": "m\n"})
     elif change == "pin_update":
-        link_repo.write_commit_push("Second revision", {"linked.txt": "two\n"})
-        update_link(urc, "libs/old", pin=link_repo.branch_info().local_latest)
+        pin = push_revision(link_repo, "Second revision", {"linked.txt": "two\n"})
+        update_link(urc, "libs/old", pin=pin)
     elif change == "branch_change":
         link_repo.branch_create("other")
         link_repo.write_commit_push("On another branch", {"linked.txt": "other\n"})
