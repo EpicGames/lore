@@ -3,14 +3,22 @@
 import os
 
 import pytest
-from error_types import LOCAL_MODIFICATIONS, LocalChanges
+from error_types import (
+    INVALID_ARGUMENTS,
+    LOCAL_MODIFICATIONS,
+    ImproperArgumentsError,
+    LocalChanges,
+)
 from link_helpers import (
+    add_a_link,
     build_nested_link_repos_at,
     fail_unless_holds,
     link_pin,
     link_pin_at,
+    make_parent_with_link,
     make_repo,
     push_revision,
+    remote_branch_entries,
     remote_branch_names,
     scoped_link_commit,
 )
@@ -675,3 +683,108 @@ def test_nested_link_commit_of_two_files_named_in_a_new_directory(new_lore_repo)
     repo_c.sync()
     for name in ("a.txt", "b.txt"):
         assert os.path.isfile(os.path.join(repo_c.path, "new", name)), name
+
+
+def _refused_leaving_links_unchanged(repo, change):
+    staged = repo.link_list(staged=True)
+    with pytest.raises(ImproperArgumentsError) as refused:
+        change()
+    assert refused.value.returncode == INVALID_ARGUMENTS
+    assert repo.link_list(staged=True) == staged
+
+
+def _link_back(new_lore_repo, target, through):
+    """A repository whose latest revision links `target`, directly or through another one."""
+    holder = make_repo(new_lore_repo, {"held.txt": "held\n"})
+    add_a_link(holder, target, link_path="back", disable_branching=through == "fixed")
+    if through == "two_levels":
+        outer = make_repo(new_lore_repo, {"outer.txt": "outer\n"})
+        add_a_link(outer, holder, link_path="inner")
+        return outer
+    return holder
+
+
+@pytest.mark.smoke
+def test_link_add_refuses_a_link_inside_its_own_repository(new_lore_repo):
+    repo_a, repo_b = make_parent_with_link(
+        new_lore_repo, "libs/b", link_files={"b-data/data.txt": "data\n"}
+    )
+
+    _refused_leaving_links_unchanged(
+        repo_a, lambda: repo_a.link_add("own", repo_a.get_id(), "/")
+    )
+    _refused_leaving_links_unchanged(
+        repo_a,
+        lambda: repo_a.link_add("libs/b/inner", repo_b.get_id(), "/b-data"),
+    )
+    assert not repo_a.file_exists("own")
+    assert not repo_a.file_exists("libs/b/inner")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("through", "pin"),
+    [
+        ("following", None),
+        ("fixed", None),
+        ("two_levels", None),
+        ("following", "feature@latest"),
+    ],
+)
+def test_link_add_refuses_a_revision_linking_back(new_lore_repo, through, pin):
+    repo_a = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    repo_a.branch_create("feature")
+    repo_b = _link_back(new_lore_repo, repo_a, through)
+    branches = remote_branch_entries(repo_b)
+
+    _refused_leaving_links_unchanged(
+        repo_a, lambda: repo_a.link_add("libs/b", repo_b.get_id(), "/", pin=pin)
+    )
+    assert not repo_a.file_exists("libs/b")
+    assert remote_branch_entries(repo_b) == branches
+
+
+@pytest.mark.smoke
+def test_link_update_refuses_a_nested_revision_linking_back(new_lore_repo):
+    repo_a = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    unlinked = repo_a.branch_info().local_latest
+    repo_b = make_repo(new_lore_repo, {"b.txt": "b\n"})
+    repo_c = make_repo(new_lore_repo, {"c.txt": "c\n"})
+    add_a_link(repo_a, repo_b, link_path="libs/b")
+    add_a_link(repo_a, repo_c, link_path="libs/b/c")
+    pin = link_pin(repo_a, repo_c.get_id())
+    add_a_link(repo_c, repo_a, link_path="a", pin=unlinked)
+
+    _refused_leaving_links_unchanged(repo_a, lambda: repo_a.link_update("libs/b/c"))
+    assert link_pin(repo_a, repo_c.get_id()) == pin
+
+
+@pytest.mark.smoke
+def test_link_update_takes_a_revision_linking_elsewhere(new_lore_repo):
+    repo_a, repo_b = make_parent_with_link(new_lore_repo, "libs/b")
+    repo_c = make_repo(new_lore_repo, {"c.txt": "c\n"})
+    add_a_link(repo_b, repo_c, link_path="c")
+
+    repo_a.link_update("libs/b")
+
+    assert link_pin(repo_a, repo_b.get_id()) == repo_b.branch_info().local_latest
+    fail_unless_holds(repo_a, "libs/b/c/c.txt", "c\n")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("named_by", ["name", "other_case", "id"])
+def test_link_add_pins_the_branch_it_creates(new_lore_repo, named_by):
+    repo_a = make_repo(new_lore_repo, {"a.txt": "a\n"})
+    repo_a.branch_create("feature")
+    repo_b = make_repo(new_lore_repo, {"b.txt": "b\n"})
+    branch = {
+        "name": "feature",
+        "other_case": "FEATURE",
+        "id": repo_a.branch_info().id,
+    }[named_by]
+
+    repo_a.link_add("libs/b", repo_b.get_id(), "/", pin=f"{branch}@latest")
+
+    assert link_pin(repo_a, repo_b.get_id()) == repo_b.branch_info().local_latest
+    assert "feature" in remote_branch_names(repo_b)
+    fail_unless_holds(repo_a, "libs/b/b.txt", "b\n")

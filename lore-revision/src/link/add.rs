@@ -3,6 +3,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use lore_base::text::fold_eq;
 use lore_error_set::prelude::*;
 use lore_transport::Connection;
 use lore_transport::RepositoryData;
@@ -40,6 +41,7 @@ use crate::repository::clone::CloneStats;
 use crate::repository::clone::LoreRepositoryCloneBeginEventData;
 use crate::repository::clone::LoreRepositoryCloneCountData;
 use crate::repository::clone::LoreRepositoryCloneEndEventData;
+use crate::revision;
 use crate::stage;
 use crate::stage::KnownChild;
 use crate::stage::StageOptions;
@@ -84,12 +86,6 @@ pub async fn add(
     let repository_data = resolve_identifier(&repository, link_identifier).await?;
     let link = repository_data.id;
 
-    if link == repository.id {
-        return Err(LinkError::internal(
-            "Invalid link, a link cannot link to itself",
-        ));
-    }
-
     let (state_current, state_staged, current_branch) =
         State::deserialize_current_and_staged(repository.clone())
             .await
@@ -115,6 +111,8 @@ pub async fn add(
         current_branch,
     )
     .await?;
+    let holders = chain.holder_ids();
+    link::refuse_link_into_holder(&link, &holders, &link_path).await?;
 
     let inner_repository = chain.innermost.repository.clone();
     let inner_state = chain.innermost.state.clone();
@@ -151,19 +149,27 @@ pub async fn add(
         };
         (revision, branch, LinkBranch::Off)
     } else {
-        let (existing, pinned) = tokio::try_join!(
+        let (existing, pinned) = tokio::join!(
             async {
                 branch::remote_latest_if_present(link_remote.clone(), link.id, current_branch)
                     .await
                     .forward_with::<LinkError, _>(|| link::unreachable(link.id))
             },
-            resolve_pin(pin),
-        )?;
-        if let Some(latest) = existing {
-            let (revision, branch) = pinned.unwrap_or((latest, current_branch));
+            resolve_pin(pin.clone()),
+        );
+        if let Some(latest) = existing? {
+            let (revision, branch) = pinned?.unwrap_or((latest, current_branch));
             (revision, branch, LinkBranch::Reuse(latest))
         } else {
             let (parent_latest, parent) = default_branch_latest(&link, &link_remote).await?;
+            let pinned = match pinned {
+                Err(err) if err.is_revision_not_found() => Some(
+                    pin_on_created_branch(&repository, &link, current_branch, parent, pin)
+                        .await?
+                        .ok_or(err)?,
+                ),
+                pinned => pinned?,
+            };
             let follows_parent = pinned.is_none();
             let (revision, branch) = pinned.unwrap_or((parent_latest, parent));
             (
@@ -200,70 +206,138 @@ pub async fn add(
         .await
         .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
 
-    lore_debug!("Find link target node for {source_path}");
-    let found = link_state
-        .locate_node(link.clone(), source_path.as_str())
-        .await;
-    let not_found = || {
-        source_path_not_found(
-            &link,
-            link_label(),
-            &source_path,
-            link_revision,
-            base_branch,
-        )
-    };
-    let link_found = match found {
-        Ok(found) if found.is_valid_or_root() => found,
-        Ok(_) => return Err(not_found().await.into()),
-        Err(err) if err.is_node_not_found() => {
-            return Err(LinkError::FileNotFound(not_found().await.chain_err_from(
-                err,
-                "finding the source path in the linked repository",
-            )));
-        }
-        Err(err) => {
-            return Err(err).forward_with::<LinkError, _>(|| {
-                format!(
-                    "Failed to find {source_path} in linked repository {}",
-                    link.id
-                )
-            });
-        }
-    };
-
-    lore_debug!("Link target node is {:?}", link_found.identity());
-
-    // Target node must be in the given link repository, not a link itself
-    let Some(link_target) = link_found.own_node() else {
-        return Err(LinkError::internal(
-            "Link path is a link itself, link to the target repository directly",
-        ));
-    };
-
-    // Target node must be a directory
-    let link_node = link_state
-        .node(link.clone(), link_target)
-        .await
-        .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
-
-    if !link_node.is_directory() {
-        return Err(InvalidArguments {
-            reason: format!(
-                "source path {} is not a directory in linked repository {}",
-                link::display_path(source_path.as_str()),
-                link_label(),
-            ),
-        }
-        .into());
-    }
-
     let clone_path = link_path.clone();
 
-    // The stored path rather than the argument, which resolved case-insensitively.
-    let resolved_source_path = link::link_source_path(link.clone(), &link_state, link_target)
+    let validation = async {
+        lore_debug!("Find link target node for {source_path}");
+        let found = link_state
+            .locate_node(link.clone(), source_path.as_str())
+            .await;
+        let not_found = || {
+            source_path_not_found(
+                &link,
+                link_label(),
+                &source_path,
+                link_revision,
+                base_branch,
+            )
+        };
+        let link_found = match found {
+            Ok(found) if found.is_valid_or_root() => found,
+            Ok(_) => return Err(not_found().await.into()),
+            Err(err) if err.is_node_not_found() => {
+                return Err(LinkError::FileNotFound(not_found().await.chain_err_from(
+                    err,
+                    "finding the source path in the linked repository",
+                )));
+            }
+            Err(err) => {
+                return Err(err).forward_with::<LinkError, _>(|| {
+                    format!(
+                        "Failed to find {source_path} in linked repository {}",
+                        link.id
+                    )
+                });
+            }
+        };
+
+        lore_debug!("Link target node is {:?}", link_found.identity());
+
+        // Target node must be in the given link repository, not a link itself
+        let Some(link_target) = link_found.own_node() else {
+            return Err(LinkError::internal(
+                "Link path is a link itself, link to the target repository directly",
+            ));
+        };
+
+        // Target node must be a directory
+        let link_node = link_state
+            .node(link.clone(), link_target)
+            .await
+            .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
+
+        if !link_node.is_directory() {
+            return Err(InvalidArguments {
+                reason: format!(
+                    "source path {} is not a directory in linked repository {}",
+                    link::display_path(source_path.as_str()),
+                    link_label(),
+                ),
+            }
+            .into());
+        }
+
+        // The stored path rather than the argument, which resolved case-insensitively.
+        let resolved_source_path = link::link_source_path(link.clone(), &link_state, link_target)
+            .await
+            .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
+
+        link::check_source_path_overlap(
+            &inner_state,
+            inner_repository.clone(),
+            link.clone(),
+            resolved_source_path,
+            &clone_path,
+            Some(&chain.innermost.path),
+            crate::node::INVALID_NODE,
+            link::SameFolder::Refuse,
+        )
         .await
-        .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
+        .forward::<LinkError>("Failed checking link source paths")?;
+
+        if let Ok(node_id) = inner_state
+            .locate_node_below(
+                inner_repository.clone(),
+                chain.innermost.node,
+                remainder_path.as_str(),
+            )
+            .await
+            .and_then(FoundNode::into_own_node)
+            && let Ok(node) = inner_state.node(inner_repository.clone(), node_id).await
+            // Allow re-adding a link to a path that is staged for delete
+            && !node.is_staged_delete()
+        {
+            // Prevent linking into file or other link
+            if !node.is_directory() {
+                return Err(mount_refused("is already a link", &clone_path));
+            }
+
+            let mut children = StateNodeChildrenIterator::new(
+                inner_state.clone(),
+                inner_repository.clone(),
+                node_id,
+            )
+            .await
+            .forward::<LinkError>("Failed deserializing state node block")?;
+
+            // Prevent the directory having children
+            if let Ok(child) = children.next().await
+                && child.is_some()
+            {
+                return Err(mount_refused("already has children", &clone_path));
+            }
+        }
+        Ok(link_target)
+    };
+    // Another mount of a repository the innermost holder mounts already, at the same pin, closes no
+    // new cycle.
+    let cycle = async {
+        match mounted {
+            Some(_) => Ok(()),
+            None => {
+                Box::pin(link::refuse_link_cycle(
+                    &link,
+                    &link_state,
+                    &holders,
+                    &link_path,
+                ))
+                .await
+            }
+        }
+    };
+    let (link_target, cycle) = tokio::join!(validation, cycle);
+    let link_target = link_target?;
+    cycle?;
 
     let (link_flags, stored_branch) = if let Some(row) = mounted {
         (LinkFlags::from_bits_retain(row.flags()), row.branch())
@@ -272,49 +346,6 @@ pub async fn add(
         (LinkFlags::DisableAutoFollow, link_branch)
     } else {
         (LinkFlags::NoFlags, BranchId::default())
-    };
-
-    link::check_source_path_overlap(
-        &inner_state,
-        inner_repository.clone(),
-        link.clone(),
-        resolved_source_path,
-        &clone_path,
-        Some(&chain.innermost.path),
-        crate::node::INVALID_NODE,
-        link::SameFolder::Refuse,
-    )
-    .await
-    .forward::<LinkError>("Failed checking link source paths")?;
-
-    if let Ok(node_id) = inner_state
-        .locate_node_below(
-            inner_repository.clone(),
-            chain.innermost.node,
-            remainder_path.as_str(),
-        )
-        .await
-        .and_then(FoundNode::into_own_node)
-        && let Ok(node) = inner_state.node(inner_repository.clone(), node_id).await
-        // Allow re-adding a link to a path that is staged for delete
-        && !node.is_staged_delete()
-    {
-        // Prevent linking into file or other link
-        if !node.is_directory() {
-            return Err(mount_refused("is already a link", &clone_path));
-        }
-
-        let mut children =
-            StateNodeChildrenIterator::new(inner_state.clone(), inner_repository.clone(), node_id)
-                .await
-                .forward::<LinkError>("Failed deserializing state node block")?;
-
-        // Prevent the directory having children
-        if let Ok(child) = children.next().await
-            && child.is_some()
-        {
-            return Err(mount_refused("already has children", &clone_path));
-        }
     };
 
     // Intermediate directories leading to the link, relative to the innermost repo.
@@ -721,6 +752,45 @@ async fn mounted_pin(
         }
     }
     Ok((revision, row.resolve_branch(parent_branch)))
+}
+
+/// The revision `pin` names where it names `branch`, the branch of `repository` the add creates in
+/// `link` from `parent`: the revision it names on `parent`, whose history the created branch starts
+/// from. `None` where it names another branch.
+async fn pin_on_created_branch(
+    repository: &Arc<RepositoryContext>,
+    link: &Arc<RepositoryContext>,
+    branch: BranchId,
+    parent: BranchId,
+    pin: Option<String>,
+) -> Result<Option<(Hash, BranchId)>, LinkError> {
+    let Some((name, target)) = pin.as_deref().and_then(|pin| pin.split_once('@')) else {
+        return Ok(None);
+    };
+    // As `branch::resolve` reads a branch specifier: an ID, else a name in any case.
+    let names_branch = if let Ok(id) = BranchId::from_str(name) {
+        id == branch
+    } else {
+        let metadata = branch::metadata(repository.clone(), branch)
+            .await
+            .forward::<LinkError>("Failed getting branch metadata")?;
+        fold_eq(
+            branch::name(&metadata).forward::<LinkError>("Failed getting branch metadata")?,
+            name,
+        )
+    };
+    if !names_branch {
+        return Ok(None);
+    }
+    let (revision, _named) = revision::resolve_revision(
+        link.clone(),
+        format!("@{target}"),
+        Some(parent),
+        execution_context().globals().search_location(),
+    )
+    .await
+    .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
+    Ok(Some((revision, parent)))
 }
 
 async fn default_branch(link: &Arc<RepositoryContext>) -> Result<BranchId, LinkError> {

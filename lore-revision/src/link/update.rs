@@ -163,6 +163,19 @@ pub(crate) async fn update(
         return Ok(());
     }
 
+    let holders = chain.holder_ids();
+    link::refuse_link_into_holder(&link, &holders, &link_path).await?;
+    let link_state = State::deserialize(link.clone(), link_revision)
+        .await
+        .forward_with::<LinkError, _>(unreachable)?;
+    Box::pin(link::refuse_link_cycle(
+        &link,
+        &link_state,
+        &holders,
+        &link_path,
+    ))
+    .await?;
+
     let moved = link::repin_repository(
         &inner_state,
         inner_repository.clone(),
@@ -172,13 +185,6 @@ pub(crate) async fn update(
     )
     .await
     .forward::<LinkError>("Failed to update link")?;
-    if moved.is_empty() {
-        // Only the branch changes, so nothing below reads the pin; reading it here still refuses
-        // a repository the user can't reach.
-        State::deserialize(link.clone(), link_revision)
-            .await
-            .forward_with::<LinkError, _>(unreachable)?;
-    }
 
     let mut pins = Vec::with_capacity(moved.len());
     let mut mount_paths = Vec::with_capacity(rows.len());

@@ -1304,6 +1304,96 @@ async fn a_link_walk_stops_at_the_depth_limit() {
         .await;
 }
 
+/// Whether mounting `pin` of `link` below `holders` is refused as a link cycle.
+async fn closes_a_cycle(
+    root: &Arc<RepositoryContext>,
+    link: RepositoryId,
+    pin: Hash,
+    holders: &[RepositoryId],
+) -> bool {
+    let context = root.to_link_context(link).await;
+    let state = State::deserialize(context.clone(), pin)
+        .await
+        .expect("reading the pinned revision");
+    let mount = RelativePath::from_str("mount").expect("a valid path");
+    match refuse_link_cycle(&context, &state, holders, &mount).await {
+        Ok(()) => false,
+        Err(err) => {
+            assert!(err.is_invalid_arguments(), "{err:?}");
+            true
+        }
+    }
+}
+
+/// A revision linking any repository holding the mount, the outermost or the innermost, is
+/// refused, and one linking back only to itself is not.
+#[tokio::test]
+async fn a_link_cycle_is_refused_through_any_holder_of_the_mount() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let root = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let [outer, inner, linked, other] =
+                [1, 2, 3, 4].map(|byte| RepositoryId::from([byte; 16]));
+            let holders = [outer, inner];
+            let outer_pin = revision_linking(&root, outer, &[]).await;
+            let inner_pin = revision_linking(&root, inner, &[]).await;
+            let linking_outer = revision_linking(&root, linked, &[("o", outer, outer_pin)]).await;
+            let linking_inner = revision_linking(&root, linked, &[("i", inner, inner_pin)]).await;
+            let linked_unlinked = revision_linking(&root, linked, &[]).await;
+            let other_pin = revision_linking(&root, other, &[("l", linked, linked_unlinked)]).await;
+            let linking_a_cycle = revision_linking(&root, linked, &[("o", other, other_pin)]).await;
+
+            assert!(closes_a_cycle(&root, linked, linking_outer, &holders).await);
+            assert!(closes_a_cycle(&root, linked, linking_inner, &holders).await);
+            assert!(!closes_a_cycle(&root, linked, linking_a_cycle, &holders).await);
+        })
+        .await;
+}
+
+/// A holder linked `MAX_LINK_DEPTH` links below the mount is refused, and one a link deeper is not.
+#[tokio::test]
+async fn a_link_cycle_is_refused_up_to_the_depth_limit() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let root = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let holder = RepositoryId::from([99; 16]);
+            let holder_pin = revision_linking(&root, holder, &[]).await;
+            // The chain of revisions down to the one linking the holder, the deepest last.
+            let chain_to_holder = async |links: usize| {
+                let chain: Vec<RepositoryId> = (1..=links as u8)
+                    .map(|byte| RepositoryId::from([byte; 16]))
+                    .collect();
+                let mut next = (holder, holder_pin);
+                for &repository in chain.iter().rev() {
+                    next = (
+                        repository,
+                        revision_linking(&root, repository, &[("next", next.0, next.1)]).await,
+                    );
+                }
+                next
+            };
+            let limit = lore_revision::state::MAX_LINK_DEPTH;
+
+            let (link, pin) = chain_to_holder(limit).await;
+            assert!(closes_a_cycle(&root, link, pin, &[holder]).await);
+            let (link, pin) = chain_to_holder(limit + 1).await;
+            assert!(!closes_a_cycle(&root, link, pin, &[holder]).await);
+        })
+        .await;
+}
+
 /// A revision of `linked` holding a directory for each of `names`, added in that order.
 async fn revision_with_directories(linked: &Arc<RepositoryContext>, names: &[&str]) -> Hash {
     let state = State::new();

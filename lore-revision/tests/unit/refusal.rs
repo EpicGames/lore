@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Lookups and commands whose remote refuses the caller fail with the refusal.
 
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
@@ -54,6 +55,7 @@ use lore_revision::interface::LoreString;
 use lore_revision::layer;
 use lore_revision::layer::Layer;
 use lore_revision::link::LinkFlags;
+use lore_revision::link::refuse_link_cycle;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::node::BLOCK_NODE_COUNT;
@@ -64,6 +66,7 @@ use lore_revision::revision::ResolveSearchLocation;
 use lore_revision::revision::restore::RestoreOptions;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
+use lore_revision::util::path::RelativePath;
 use lore_transport::BranchListResponse;
 use lore_transport::BranchPushError;
 use lore_transport::BranchPushResponse;
@@ -1851,5 +1854,38 @@ async fn a_refused_read_of_a_revision_a_last_merged_reset_walks_fails_the_comman
         }
         assert!(differing.is_empty(), "{differing:#?}");
     }))
+    .await;
+}
+
+/// A link cycle check skips a linked repository that refuses the caller.
+#[tokio::test]
+async fn a_link_cycle_check_skips_a_repository_refusing_the_caller() {
+    with_execution(async {
+        let link = context_with_remote(
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            RemoteState::Failed(refusal()),
+        )
+        .await;
+        let state = State::new();
+        state
+            .link_add(
+                link.clone(),
+                linked_repository(),
+                BranchId::default(),
+                Hash::from([5; 32]),
+                1,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a link");
+        let mount = RelativePath::from_str("mount").expect("a path");
+
+        refuse_link_cycle(&link, &state, &[linked_repository()], &mount)
+            .await
+            .expect_err("a holder linked directly is refused");
+        refuse_link_cycle(&link, &state, &[], &mount)
+            .await
+            .expect("the refusing repository is skipped");
+    })
     .await;
 }

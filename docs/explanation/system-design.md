@@ -2656,6 +2656,11 @@ seamless tree, the view, and the link boundary all interact through the same
 path-resolution machinery. Writes through the link path (staging, committing) work the
 same way at any depth.
 
+`lore link add` and `lore link update` refuse a link that would form a cycle: one whose linked
+repository holds the mount or is above it, or whose pinned revision, followed through every link
+it holds up to the link depth limit, links one of those repositories. A linked repository the user
+can't read is skipped. A cycle a branch cascade or a merge brings in is not refused.
+
 #### 22.3 Pinning, auto-follow, and branch mirroring
 
 A link in a parent revision always encodes a *specific* revision hash of the linked

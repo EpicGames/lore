@@ -1199,6 +1199,141 @@ impl LinkWalk {
     }
 }
 
+/// Refuses mounting `link` at `mount` below `holders`, the repositories holding the mount, where
+/// it is one of them.
+pub(crate) async fn refuse_link_into_holder(
+    link: &Arc<RepositoryContext>,
+    holders: &[RepositoryId],
+    mount: &RelativePath,
+) -> Result<(), LinkError> {
+    if holders.contains(&link.id) {
+        return Err(link_cycle(mount, std::slice::from_ref(link)).await);
+    }
+    Ok(())
+}
+
+/// Refuses mounting `state`, a revision of `link`, at `mount` below `holders` where a revision
+/// reached from it through its links, followed or not, up to `MAX_LINK_DEPTH` deep, links one of
+/// them. A linked repository that refuses the caller is skipped, with what only it links.
+///
+/// Unlike [`collect_with_context`], it follows links that don't auto-follow and links back to the
+/// root of the walk, and reads no mount paths.
+#[lore_macro::test_pub]
+pub(crate) async fn refuse_link_cycle(
+    link: &Arc<RepositoryContext>,
+    state: &State,
+    holders: &[RepositoryId],
+    mount: &RelativePath,
+) -> Result<(), LinkError> {
+    // Each revision read, with the position of the one linking it, to name the loop.
+    let mut trail: Vec<(Arc<RepositoryContext>, Option<usize>)> = vec![(link.clone(), None)];
+    let mut read = HashSet::from([(link.id, state.revision())]);
+    let mut contexts = HashMap::from([(link.id, link.clone())]);
+    let mut level = vec![(
+        0,
+        state
+            .link_list(link.clone())
+            .await
+            .forward_with::<LinkError, _>(|| unreachable(link.id))?,
+    )];
+    for depth in 1..=state::MAX_LINK_DEPTH {
+        let mut reached = Vec::new();
+        let mut unconnected = HashMap::new();
+        for (holder, links) in level {
+            for row in links {
+                if holders.contains(&row.repository) {
+                    let mut cycle = vec![link.to_link_context(row.repository).await];
+                    let mut position = Some(holder);
+                    while let Some(at) = position {
+                        cycle.push(trail[at].0.clone());
+                        position = trail[at].1;
+                    }
+                    cycle.reverse();
+                    return Err(link_cycle(mount, &cycle).await);
+                }
+                if depth < state::MAX_LINK_DEPTH && read.insert((row.repository, row.signature)) {
+                    if !contexts.contains_key(&row.repository) {
+                        unconnected
+                            .entry(row.repository)
+                            .or_insert_with(|| trail[holder].0.clone());
+                    }
+                    reached.push((holder, row.repository, row.signature));
+                }
+            }
+        }
+        if reached.is_empty() {
+            break;
+        }
+        let connected = futures::stream::iter(unconnected)
+            .map(|(linked, holder)| async move { (linked, holder.to_link_context(linked).await) })
+            .buffered(MAX_CONCURRENT_LINK_TASKS)
+            .collect::<Vec<_>>()
+            .await;
+        contexts.extend(connected);
+
+        let reads = reached
+            .into_iter()
+            .map(|(holder, linked, pin)| {
+                let context = contexts[&linked].clone();
+                trail.push((context.clone(), Some(holder)));
+                let position = trail.len() - 1;
+                async move {
+                    let Some(state) = skip_denied(
+                        (linked, mount.as_str()),
+                        State::deserialize(context.clone(), pin),
+                    )
+                    .await
+                    .forward_with::<LinkError, _>(|| unreachable(linked))?
+                    else {
+                        return Ok((position, Vec::new()));
+                    };
+                    let links = state
+                        .link_list(context)
+                        .await
+                        .forward_with::<LinkError, _>(|| unreachable(linked))?;
+                    Ok::<_, LinkError>((position, links))
+                }
+            })
+            .collect();
+        level = Box::pin(try_join_links(reads)).await?;
+    }
+    Ok(())
+}
+
+/// The refusal of a link at `mount` closing `cycle`, the repositories from the one it links to the
+/// one it links into itself.
+async fn link_cycle(mount: &RelativePath, cycle: &[Arc<RepositoryContext>]) -> LinkError {
+    let labels = futures::future::join_all(cycle.iter().map(repository_label)).await;
+    let repeated = labels.last().map_or("", String::as_str);
+    let reason = if labels.len() > 1 {
+        format!(
+            "link at {mount} would link {repeated} into itself: {}",
+            labels.join(" -> ")
+        )
+    } else {
+        format!("link at {mount} would link {repeated} into itself")
+    };
+    InvalidArguments { reason }.into()
+}
+
+/// The name and ID of `repository`, or its ID where its name can't be read.
+async fn repository_label(repository: &Arc<RepositoryContext>) -> String {
+    let name = async {
+        let hash = crate::repository::metadata_hash(repository.clone())
+            .await
+            .ok()?;
+        crate::repository::metadata(repository.clone(), hash)
+            .await
+            .ok()
+            .map(|metadata| metadata.name)
+    }
+    .await;
+    match name {
+        Some(name) if !name.is_empty() => format!("{name} ({})", repository.id),
+        _ => repository.id.to_string(),
+    }
+}
+
 /// Resolves the link mounted at `path` for a cascade scoped to one link.
 ///
 /// Naming a link that opted out of following the parent's branches is refused
@@ -1991,6 +2126,11 @@ impl ResolvedLinkChain {
             .iter()
             .map(|level| (&level.repository, &level.state))
             .chain([(&self.innermost.repository, &self.innermost.state)])
+    }
+
+    /// The repositories of [`Self::holders`].
+    pub fn holder_ids(&self) -> Vec<RepositoryId> {
+        self.holders().map(|(holder, _)| holder.id).collect()
     }
 
     /// How a pin change staged in `innermost` realizes: in the working tree where `innermost` is
