@@ -86,7 +86,6 @@ use crate::fs::fuse::local_tree::LocalEntry;
 use crate::fs::fuse::local_tree::LocalKind;
 use crate::fs::fuse::local_tree::LocalTree;
 use crate::fs::fuse::notifications::NotificationQueue;
-use crate::fs::fuse::prefetch::PrefetchTracker;
 use crate::fs::fuse::read::FETCH_DEADLINE;
 use crate::fs::fuse::read::RecentMisses;
 use crate::fs::fuse::read::note_read;
@@ -108,6 +107,7 @@ use crate::fs::fuse::write::would_fetch;
 use crate::fs::hold;
 use crate::fs::hold::SwapHook;
 use crate::fs::linked::LinkedStates;
+use crate::fs::prefetch::PrefetchTasks;
 use crate::global::external_dir::WRITE_DIR;
 use crate::hash::hash_string;
 use crate::lore_warn;
@@ -254,7 +254,7 @@ pub struct FuseFilesystem {
     /// The deletion list of a writable provider, kept open for appending.
     deletions: Option<DeletionList>,
     /// Background warm-ups a clone started.
-    pub(super) prefetch: PrefetchTracker,
+    pub(super) prefetch: PrefetchTasks,
     /// Listing builds in flight by directory.
     listing_builds: DashMap<ListingKey, Arc<ListingBuild>>,
     /// The linked states the links this mount serves entered, which serve each link's content
@@ -1223,7 +1223,7 @@ impl FuseFilesystem {
             swap_plan: tokio::sync::Mutex::new(SwapPlan::default()),
             local,
             deletions,
-            prefetch: PrefetchTracker::default(),
+            prefetch: PrefetchTasks::default(),
             listing_builds: DashMap::new(),
             linked: LinkedStates::default(),
             listings_built: AtomicU64::new(0),

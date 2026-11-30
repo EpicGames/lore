@@ -14,6 +14,7 @@ pub mod linked;
 pub mod mount_manager;
 pub mod mount_manager_state;
 pub mod os;
+pub mod prefetch;
 pub mod realize;
 pub mod swfs;
 pub mod walk;
