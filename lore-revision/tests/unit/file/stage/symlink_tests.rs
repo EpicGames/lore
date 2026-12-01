@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+#![allow(clippy::disallowed_methods)]
 use std::path::Path;
 use std::sync::Arc;
 
