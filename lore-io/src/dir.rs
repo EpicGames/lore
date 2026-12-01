@@ -18,6 +18,8 @@ pub struct DirEntry {
     /// Whether the name is itself a link, which `metadata` describes the target of rather than.
     /// A caller that tracks what a name holds rather than what it points at reads this first.
     pub is_symlink: bool,
+    /// The link's target text where the name is a symbolic link and its target can be read.
+    pub link_target: Option<PathBuf>,
 }
 
 /// Entries one dispatch resolves.
@@ -150,10 +152,11 @@ fn read_search_chunk(
 
 /// Describes what a name refers to, following a link to its target.
 fn resolve(entry: std::fs::DirEntry) -> DirEntry {
+    let path = entry.path();
     let (metadata, is_symlink) = match entry.metadata() {
         // `DirEntry::metadata` does not follow links, so a link is stat'd again by path to
         // describe the target the name stands for.
-        Ok(metadata) if metadata.is_symlink() => (crate::psync::std_stat(&entry.path()).ok(), true),
+        Ok(metadata) if metadata.is_symlink() => (crate::psync::std_stat(&path).ok(), true),
         Ok(metadata) => (Some(Stat::from(&metadata)), false),
         Err(_) => (None, false),
     };
@@ -161,5 +164,6 @@ fn resolve(entry: std::fs::DirEntry) -> DirEntry {
         file_name: entry.file_name(),
         metadata,
         is_symlink,
+        link_target: is_symlink.then(|| std::fs::read_link(path).ok()).flatten(),
     }
 }
