@@ -447,7 +447,10 @@ async fn an_ordinary_clone_reports_symlinks_as_nodes() {
 
     assert_eq!(
         crate::helper::test_status_actions(reported),
-        vec![("a.txt".to_string(), LoreFileAction::Delete)]
+        vec![
+            ("a.txt".to_string(), LoreFileAction::Add),
+            ("link".to_string(), LoreFileAction::Add),
+        ]
     );
 }
 
@@ -513,7 +516,7 @@ async fn a_symlink_made_through_the_mount_is_no_change() {
 
 /// A tracked file a symlink replaced through a virtual clone is committed as a symlink.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tracked_file_a_symlink_replaced_reads_as_deleted() {
+async fn a_tracked_file_a_symlink_replaced_is_committed() {
     use lore_revision::interface::LoreFileAction;
 
     let instance = Instance::new(&[("a.txt", b"alpha"), ("b.txt", b"bee")]).await;
@@ -532,7 +535,7 @@ async fn a_tracked_file_a_symlink_replaced_reads_as_deleted() {
 
             assert_eq!(
                 crate::helper::test_status_actions(status_of(&instance, &fs).await),
-                vec![("a.txt".to_string(), LoreFileAction::Delete)]
+                vec![("a.txt".to_string(), LoreFileAction::Add)]
             );
             let at = lore_revision::util::path::RelativePath::new_from_initial_path("a.txt")
                 .expect("path");
@@ -545,23 +548,16 @@ async fn a_tracked_file_a_symlink_replaced_reads_as_deleted() {
                     )
                     .await
                 ),
-                vec![("a.txt".to_string(), LoreFileAction::Delete)],
+                vec![("a.txt".to_string(), LoreFileAction::Add)],
                 "a status of the path"
             );
             let revision = commit_through(&instance, &fs, false)
                 .await
-                .expect("commit the deletion");
-            assert!(
-                state_at(&instance, revision)
-                    .await
-                    .find_subnode(
-                        instance.fixture.repository.clone(),
-                        lore_revision::node::ROOT_NODE,
-                        hash_string("a.txt"),
-                    )
-                    .await
-                    .is_err(),
-                "the revision holds no a.txt"
+                .expect("commit the symlink");
+            assert_eq!(
+                revision_link_target(&instance, revision, "a.txt").await,
+                b"b.txt".to_vec(),
+                "the revision holds the symlink target"
             );
             assert_eq!(changed_paths(&instance, &fs).await, Vec::<String>::new());
             let mut target = [0u8; 16];
@@ -947,10 +943,9 @@ async fn a_stage_naming_a_path_below_a_symlink_fails_as_one_below_nothing() {
         .await;
 }
 
-/// `lore stage` naming a symlink reports the path ignored, as status reports a path holding
-/// nothing.
+/// `lore stage` naming a symlink does not report it ignored.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stage_skipping_a_symlink_reports_the_path_ignored() {
+async fn a_stage_naming_a_symlink_does_not_ignore_it() {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -1006,15 +1001,15 @@ async fn a_stage_skipping_a_symlink_reports_the_path_ignored() {
         .await;
     assert_eq!(
         ignored.load(Ordering::Relaxed),
-        1,
+        0,
         "PathIgnore events for dir/link"
     );
 }
 
-/// `lore stage` naming a tracked file a symlink replaced stages its deletion, as status reads it:
-/// the commit removes the file, and status is clean after.
+/// `lore stage` naming a tracked file a symlink replaced stages the symlink, and status is clean
+/// after the commit.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stage_naming_a_tracked_file_a_symlink_replaced_stages_its_deletion() {
+async fn a_stage_naming_a_tracked_file_a_symlink_replaced_stages_it() {
     let instance = Instance::new(&[("dir/a.txt", b"alpha"), ("dir/b.txt", b"bee")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
@@ -1026,11 +1021,11 @@ async fn a_stage_naming_a_tracked_file_a_symlink_replaced_stages_its_deletion() 
             assert!(staged.is_ok(), "the stage: {staged:?}");
             let revision = commit_staged(&instance, &fs)
                 .await
-                .expect("commit the deletion");
+                .expect("commit the symlink");
             assert_eq!(
-                revision_content(&instance, revision, "dir/a.txt").await,
-                None,
-                "the revision holds no dir/a.txt"
+                revision_link_target(&instance, revision, "dir/a.txt").await,
+                b"local.txt".to_vec(),
+                "the revision holds the symlink target"
             );
             assert_eq!(
                 revision_content(&instance, revision, "dir/local.txt").await,

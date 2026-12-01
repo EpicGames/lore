@@ -43,7 +43,6 @@ use crate::lore_warn;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
 use crate::node::NodeBlock;
-use crate::node::NodeExtFlags;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
@@ -1018,8 +1017,7 @@ async fn listed_changes(to: &NodeChangeState, flags: DiffFlags) -> Result<Option
 /// under the walk and the directory's chain changed since the walk listed it, so a listing that
 /// lacked the name may have missed a node moved during it. A find answers, and an error other than
 /// the node not being found counts as held, so a delete is never reported on a find that failed.
-/// A to directory the caller's find did not find holds nothing, and a symlink there is nothing
-/// held, as the listing skips one ([`versioned_on_a_working_tree`]).
+/// A to directory the caller's find did not find holds nothing.
 async fn held_after_listing(context: DiffContext<'_>, name_hash: u64) -> Result<bool, StateError> {
     if !context.flags.contains(DiffFlags::FilesystemTo) {
         return Ok(false);
@@ -1058,12 +1056,11 @@ async fn held_after_listing(context: DiffContext<'_>, name_hash: u64) -> Result<
     )
 }
 
-/// Whether a filesystem State's node is one a working tree versions: a symlink is not, as an
-/// ordinary clone's walk skips one (`crate::fs::os::file_list_item`), so a diff against such a
-/// State takes a symlink as nothing there.
+/// Whether a filesystem State's node is one a working tree versions. Symbolic links are included
+/// with files and directories.
 #[lore_macro::test_pub]
-pub(crate) fn versioned_on_a_working_tree(node: &Node) -> bool {
-    !node.ext_flags().contains(NodeExtFlags::Symlink)
+pub(crate) fn versioned_on_a_working_tree(_node: &Node) -> bool {
+    true
 }
 
 /// Whether a to child moved since the walk listed it, where the to side changes under the walk:
