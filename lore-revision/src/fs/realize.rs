@@ -3034,6 +3034,20 @@ pub(crate) fn realize_changes<'a>(
                 "A subtree change to realize without the subtrees expanding it, or with a staged state",
             ));
         }
+        if !dry_run {
+            let file_links = changes.iter().any(|change| {
+                change.to.mode & NodeFileMode::SYMBOLIC_LINK != 0
+                    && change.to.mode & NodeFileMode::SYMBOLIC_LINK_DIRECTORY == 0
+            });
+            let directory_links = changes.iter().any(|change| {
+                change.to.mode & NodeFileMode::SYMBOLIC_LINK_MASK
+                    == NodeFileMode::SYMBOLIC_LINK_MASK
+            });
+            operation
+                .preflight_symlinks(file_links, directory_links)
+                .await
+                .forward_any::<SyncError>("checking symbolic-link support before realization")?;
+        }
         let ticker = progress_ticker(stats.clone());
         let is_merge = merge_current.is_some();
 

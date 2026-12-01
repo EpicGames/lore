@@ -103,6 +103,14 @@ pub enum FileInfo {
         /// Modification time as Unix timestamp in milliseconds.
         mtime: u64,
     },
+    /// A symbolic link, carrying the kind of target observed when it was staged and the target
+    /// text's byte length.
+    Symlink {
+        target_is_dir: bool,
+        target_exists: bool,
+        size: u64,
+        mtime: u64,
+    },
 }
 
 impl FileInfo {
@@ -125,6 +133,14 @@ impl FileInfo {
     }
 
     pub fn from_node_and_mtime(node: &Node, mtime: u64) -> Self {
+        if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
+            return FileInfo::Symlink {
+                target_is_dir: node.mode & NodeFileMode::SYMBOLIC_LINK_DIRECTORY != 0,
+                target_exists: true,
+                size: node.size,
+                mtime,
+            };
+        }
         FileInfo::File {
             executable: Some(node.mode & NodeFileMode::Executable == NodeFileMode::Executable),
             size: node.size,
@@ -138,7 +154,7 @@ impl FileInfo {
     }
 
     pub fn is_file(&self) -> bool {
-        matches!(self, FileInfo::File { .. })
+        matches!(self, FileInfo::File { .. } | FileInfo::Symlink { .. })
     }
 
     pub fn is_dir(&self) -> bool {
@@ -148,7 +164,7 @@ impl FileInfo {
     /// The size of a file, and zero for anything else, which stores none.
     pub fn size(&self) -> u64 {
         match self {
-            FileInfo::File { size, .. } => *size,
+            FileInfo::File { size, .. } | FileInfo::Symlink { size, .. } => *size,
             _ => 0,
         }
     }
@@ -156,7 +172,7 @@ impl FileInfo {
     /// The modification time of a file, and zero for anything else, which stores none.
     pub fn mtime(&self) -> u64 {
         match self {
-            FileInfo::File { mtime, .. } => *mtime,
+            FileInfo::File { mtime, .. } | FileInfo::Symlink { mtime, .. } => *mtime,
             _ => 0,
         }
     }
@@ -174,7 +190,19 @@ impl FileInfo {
     /// [`crate::util::fs::mode_from_observed`] answers it for what was read off the
     /// metadata this describes.
     pub fn mode(&self, previous: u16) -> u16 {
-        crate::util::fs::mode_from_observed(self.is_file(), self.executable(), previous)
+        let mode = crate::util::fs::mode_from_observed(self.is_file(), self.executable(), previous);
+        match self {
+            FileInfo::Symlink { target_is_dir, .. } => {
+                (mode & !NodeFileMode::SYMBOLIC_LINK_MASK)
+                    | NodeFileMode::SYMBOLIC_LINK
+                    | if *target_is_dir {
+                        NodeFileMode::SYMBOLIC_LINK_DIRECTORY
+                    } else {
+                        0
+                    }
+            }
+            _ => mode & !NodeFileMode::SYMBOLIC_LINK_MASK,
+        }
     }
 
     /// Whether this carries a different mode from `previous`, which is a modification of the
@@ -1242,6 +1270,31 @@ impl InstanceOperationImpl {
             failed: AtomicBool::new(false),
             modified_times: Arc::default(),
             clock_floor: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    pub(crate) async fn preflight_symlinks(
+        &self,
+        file_links: bool,
+        directory_links: bool,
+    ) -> Result<(), FsError> {
+        if !file_links && !directory_links {
+            return Ok(());
+        }
+        match &self.dispatch {
+            StaticDispatchInstanceOperation::Os(operation) => {
+                operation
+                    .preflight_symlinks(file_links, directory_links)
+                    .await
+            }
+            StaticDispatchInstanceOperation::Swfs(_) => Err(NotSupported {
+                operation: "checking symbolic-link support in SWFS".to_string(),
+            }
+            .into()),
+            #[cfg(target_os = "linux")]
+            StaticDispatchInstanceOperation::Fuse(_) => Ok(()),
+            #[cfg(feature = "test-util")]
+            StaticDispatchInstanceOperation::Test(_) => Ok(()),
         }
     }
 
