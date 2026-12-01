@@ -11,6 +11,7 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::FragmentFlags;
 use lore_revision::fs::filesystem_provider::FileInfo;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
+use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::InstanceOperation;
 use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
 use lore_revision::fs::os::*;
@@ -930,6 +931,98 @@ async fn a_merge_of_a_directory_follows_no_link() {
             (held_before.file_type(), held_before.len()),
             (held_after.file_type(), held_after.len()),
             "{label}: the destination's entry stays"
+        );
+    }
+}
+
+/// A stage's rename to another spelling merging two directories, the destination holding entries
+/// of its own, either of which holds an entry whose name is not text, is refused for an invalid
+/// path naming the entry before it moves anything, and so is its dry run. A plain rename and its
+/// check, which a sync takes, merge the two as they merge any others, the name moving with them.
+#[tokio::test]
+async fn a_respelling_of_a_directory_holding_a_name_that_is_not_text_moves_nothing() {
+    for in_source in [true, false] {
+        let dir = temp_dir();
+        if case_insensitive(dir.path()) {
+            return;
+        }
+        let from = dir.path().join("dir");
+        let to = dir.path().join("Dir");
+        std::fs::create_dir_all(&from).expect("create source");
+        std::fs::create_dir_all(&to).expect("create destination");
+        let free: Vec<String> = (0..16).map(|index| format!("free{index}")).collect();
+        for name in &free {
+            std::fs::write(from.join(name), name).expect("write a free child");
+        }
+        std::fs::write(to.join("held"), b"held").expect("write a held child");
+        let holder = if in_source { &from } else { &to };
+        if std::fs::write(holder.join(name_that_is_not_text()), b"bytes").is_err() {
+            return;
+        }
+        let operation = os_operation(dir.path()).await;
+
+        let dry_run = crate::fs::filesystem_provider::test_execution_with(
+            lore_revision::interface::LoreGlobalArgs {
+                dry_run: 1,
+                ..Default::default()
+            },
+        );
+        let dry = LORE_CONTEXT.scope(dry_run, os_operation(dir.path())).await;
+        let names_the_entry = |refused: Result<(), FsError>| {
+            matches!(
+                refused,
+                Err(FsError::InvalidPath(invalid))
+                    if invalid.path == name_that_is_not_text().to_string_lossy()
+            )
+        };
+        assert!(
+            names_the_entry(
+                dry.rename_to_spelling(&relative("dir"), &relative("Dir"))
+                    .await
+            ),
+            "in source {in_source}: the dry run"
+        );
+        assert!(
+            names_the_entry(
+                operation
+                    .rename_to_spelling(&relative("dir"), &relative("Dir"))
+                    .await
+            ),
+            "in source {in_source}: the rename"
+        );
+        for name in &free {
+            assert!(
+                from.join(name).exists(),
+                "in source {in_source}: {name} stays"
+            );
+            assert!(
+                !to.join(name).exists(),
+                "in source {in_source}: {name} is not moved"
+            );
+        }
+
+        assert_eq!(
+            operation
+                .check_respelling(&relative("dir"), &relative("Dir"))
+                .await
+                .expect("the check of a plain rename passes"),
+            Vec::<RelativePath>::new(),
+            "in source {in_source}: the check"
+        );
+        operation
+            .rename(&relative("dir"), &relative("Dir"))
+            .await
+            .expect("a plain rename merges the two");
+        assert!(!from.exists(), "in source {in_source}: the source goes");
+        for name in &free {
+            assert!(
+                to.join(name).exists(),
+                "in source {in_source}: {name} moves"
+            );
+        }
+        assert!(
+            to.join(name_that_is_not_text()).exists(),
+            "in source {in_source}: the name that is not text is kept"
         );
     }
 }

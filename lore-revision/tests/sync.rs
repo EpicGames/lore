@@ -1545,6 +1545,97 @@ mod tests {
             .expect("Test task failed");
     }
 
+    /// Commits a revision holding `Docs/a.txt`, `Docs/b.txt` and `Docs/c.txt` and one renaming the
+    /// directory in case alone to `DOCS`, and syncs the instance back to the first. The working
+    /// tree then also holds, untracked, `DOCS/untracked.txt` and a file in `DOCS` whose name is not
+    /// text. A sync to the second revision, plain and forced, succeeds, leaves the revision's files
+    /// under `DOCS`, nothing under `Docs`, and both untracked files where they were. Only a
+    /// case-sensitive file system that takes such a name holds the layout.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_of_a_directory_case_rename_onto_a_name_that_is_not_text_keeps_it() {
+        for forced in [false, true] {
+            let (immutable_store, mutable_store, execution) =
+                test_store_create().await.expect("Failed to create stores");
+
+            #[allow(clippy::disallowed_methods)]
+            runtime()
+                .spawn(LORE_CONTEXT.scope(execution, async move {
+                    use std::os::unix::ffi::OsStrExt;
+                    let instance = Box::pin(test_repository_create(
+                        immutable_store,
+                        mutable_store,
+                        RepositoryId::from(uuid::Uuid::now_v7()),
+                    ))
+                    .await;
+                    if case_insensitive(&instance.path) {
+                        return;
+                    }
+                    let path = |relative: &str| instance.path.join(relative);
+                    fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+                    for name in ["a.txt", "b.txt", "c.txt"] {
+                        test_file_write(path(&format!("Docs/{name}")).as_path(), name.as_bytes());
+                    }
+                    let first = test_commit_tree(&instance, "First").await.revision();
+                    fs::rename(path("Docs"), path("DOCS")).expect("Failed to rename in case");
+                    let second = commit_case_renames(&instance, "Second").await;
+                    sync_to(&instance, first, false).await;
+
+                    fs::create_dir_all(path("DOCS")).expect("Failed to create the directory");
+                    test_file_write(path("DOCS/untracked.txt").as_path(), b"untracked");
+                    let untextual = path("DOCS").join(std::ffi::OsStr::from_bytes(b"bin\xff"));
+                    if fs::write(&untextual, b"bytes").is_err() {
+                        return;
+                    }
+
+                    let sync = sync::sync_boxed(
+                        instance.repository.clone(),
+                        &instance.write_token,
+                        SyncOptions {
+                            revision: Some(second.to_string()),
+                            ..Default::default()
+                        },
+                    );
+                    let synced = if forced {
+                        let execution =
+                            test_execution_with(lore_revision::interface::LoreGlobalArgs {
+                                force: 1,
+                                ..Default::default()
+                            });
+                        LORE_CONTEXT.scope(execution, sync).await
+                    } else {
+                        sync.await
+                    };
+
+                    let after = working_tree(instance.path.as_path());
+                    assert!(
+                        synced.is_ok(),
+                        "forced {forced}: the sync must succeed: {synced:?}, {after:?}"
+                    );
+                    let mut expected = std::collections::BTreeMap::new();
+                    expected.insert("DOCS".to_string(), None);
+                    for name in ["a.txt", "b.txt", "c.txt"] {
+                        expected.insert(format!("DOCS/{name}"), Some(name.as_bytes().to_vec()));
+                    }
+                    expected.insert(
+                        "DOCS/untracked.txt".to_string(),
+                        Some(b"untracked".to_vec()),
+                    );
+                    expected.insert(
+                        untextual
+                            .strip_prefix(&instance.path)
+                            .expect("below the instance")
+                            .to_string_lossy()
+                            .into_owned(),
+                        Some(b"bytes".to_vec()),
+                    );
+                    assert_eq!(after, expected, "forced {forced}");
+                }))
+                .await
+                .expect("Test task failed");
+        }
+    }
+
     /// A sync, not forced, of a directory's rename in case alone onto an untracked directory under
     /// the new spelling holding a file of other content at a path the revision puts a file at,
     /// fails and changes nothing ([`assert_a_case_rename_synced_onto_an_untracked_file`]).

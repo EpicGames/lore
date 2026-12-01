@@ -1683,24 +1683,30 @@ impl InstanceOperationImpl {
     }
 
     /// Renames `from` to `to`, another spelling of its name, as [`InstanceOperation::rename`]
-    /// does. A dry run moves nothing: over the OS file system it checks what the rename checks
-    /// and has the operation's later reads of `to` answer from where the content stays
+    /// does. Over the OS file system a merge of two directories fails before anything moves where
+    /// a directory both hold holds a name that is not text
+    /// ([`OsOperation::respell`](super::os::OsOperation::respell)). A dry run moves nothing: over
+    /// the OS file system it checks what the rename checks and has the operation's later reads of
+    /// `to` answer from where the content stays
     /// ([`OsOperation::respell_unmoved`](super::os::OsOperation::respell_unmoved)), so that it
-    /// fails where the rename fails and reads what the rename leaves. A dry run over another
-    /// provider answers as for a rename, checking nothing.
+    /// fails where the rename fails and reads what the rename leaves. Another provider renames as
+    /// for a rename, and its dry run checks nothing.
     ///
-    /// The dry run's check is boxed as the cold path it is.
+    /// Both are boxed as the cold paths they are: only a stage meeting a spelling the tree does not
+    /// carry takes them.
     pub async fn rename_to_spelling(
         &self,
         from: &RelativePath,
         to: &RelativePath,
     ) -> Result<(), FsError> {
-        if self.dry_run
-            && let StaticDispatchInstanceOperation::Os(this) = &self.dispatch
-        {
+        let StaticDispatchInstanceOperation::Os(this) = &self.dispatch else {
+            return self.rename(from, to).await;
+        };
+        if self.dry_run {
             return Box::pin(this.respell_unmoved(from, to)).await;
         }
-        self.rename(from, to).await
+        self.record_change();
+        Box::pin(this.respell(from, to)).await
     }
 
     /// Renames `from` to `to`, another spelling of its name, as [`InstanceOperation::rename`] does,

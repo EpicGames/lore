@@ -2981,6 +2981,52 @@ fn stage_delete_recurse(
     ))
 }
 
+/// Whether the working tree holds `found`, the tracked child that `name` folds to, under the
+/// child's own spelling in `parent`, as an entry of the other kind than `name` (a directory where
+/// `is_dir` is `false`). That entry stands for the child, so `name`, an entry the filter excludes,
+/// replaces nothing. `false` where `found` is `None` or is spelled as `name`, and where the
+/// directory cannot be listed. One listing of `parent` answers, matching the child's spelling and
+/// the kind the listing reads together, so no link is followed: a listing holds no entry for a
+/// symbolic link. On a file system that folds case, the listing holds `name`'s own spelling alone.
+///
+/// A cold path, boxed by its caller with the stage of the node it replaces: only an entry the
+/// filter excludes, folding to a node the tree holds, reaches it.
+async fn held_under_own_spelling(
+    operation: &InstanceOperationImpl,
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    parent: &RelativePath,
+    name: &str,
+    found: Option<NodeID>,
+    is_dir: bool,
+) -> Result<bool, StageError> {
+    let Some(node) = found else {
+        return Ok(false);
+    };
+    let held = state
+        .node_name_ref(repository.clone(), node)
+        .await
+        .forward::<StageError>("Failed to read the name of a node to stage")?;
+    if *held == *name {
+        return Ok(false);
+    }
+    let own = held.to_string();
+    drop(held);
+    let folded = hash::hash_string(&own);
+    let Ok(mut listing) = operation.read_directory(parent).await else {
+        return Ok(false);
+    };
+    while let Some(entry) = listing.next().await {
+        let Ok(entry) = entry else {
+            return Ok(false);
+        };
+        if entry.name_hash == folded && entry.name == own && entry.info.is_dir() != is_dir {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Stages the deletion of the node the tree holds at `path` where it is of the kind the working
 /// tree does not hold there, `replaced_directory` saying whether that kind is a directory. The
 /// filter leaves out what the working tree holds and keeps a node of the other kind, whose
@@ -3321,6 +3367,10 @@ fn stage_absent_delete_recurse(
 /// does for a path given in another spelling ([`unify_case`]). A file and a directory of one
 /// folded name fail the stage: neither can be merged into the other.
 ///
+/// Only the entries the stage takes take part in a group ([`merged_entries`]): an entry the
+/// ignore file or the view excludes is not the stage's to merge, and stays where it is listed.
+/// What an entry merged into another holds moves with it, excluded or not.
+///
 /// In `Error` mode (default `stage` without `--case`), no resolution is attempted so the
 /// downstream code can report the mismatch to the user.
 ///
@@ -3336,6 +3386,7 @@ async fn resolve_case_variant_collisions(
     state: Arc<State>,
     directory_node: NodeID,
     relative_path: &RelativePathBuf,
+    states: FilterStates,
     options: StageOptions,
 ) -> Result<(), StageError> {
     if matches!(options.case_change, StageCaseChange::Error) {
@@ -3345,7 +3396,7 @@ async fn resolve_case_variant_collisions(
     items.sort_by(|a, b| a.name_hash.cmp(&b.name_hash).then(a.name.cmp(&b.name)));
 
     // Scan for groups sharing a name_hash, collect resolution info
-    let mut removals: Vec<(usize, usize, Option<String>)> = Vec::new();
+    let mut removals: Vec<(Vec<usize>, Option<String>)> = Vec::new();
     let mut group_end = 0;
     while group_end < items.len() {
         let hash = items[group_end].name_hash;
@@ -3357,23 +3408,39 @@ async fn resolve_case_variant_collisions(
             continue;
         }
 
-        let group = &items[group_start..group_end];
+        let tracked = state
+            .find_live_subnode(repository.clone(), directory_node, hash)
+            .await
+            .ok()
+            .map(|(node, _)| node);
+        let mut members = Box::pin(merged_entries(
+            &repository,
+            &state,
+            tracked,
+            states,
+            relative_path,
+            &items[group_start..group_end],
+        ))
+        .await?;
+        if members.len() <= 1 {
+            continue;
+        }
+        for index in &mut members {
+            *index += group_start;
+        }
+        let group: Vec<&DirectoryEntry> = members.iter().map(|&index| &items[index]).collect();
         if group.iter().any(|e| e.info.is_dir()) != group.iter().all(|e| e.info.is_dir()) {
             let names: Vec<&str> = group.iter().map(|e| e.name.as_str()).collect();
             return Err(case_variants_refused(&names.join(", ")));
         }
 
-        let state_name = if let Ok(node_id) = state
-            .find_subnode(repository.clone(), directory_node, hash)
-            .await
-        {
-            state
+        let state_name = match tracked {
+            Some(node_id) => state
                 .node_name_ref(repository.clone(), node_id)
                 .await
                 .ok()
-                .map(|n| n.to_string())
-        } else {
-            None
+                .map(|n| n.to_string()),
+            None => None,
         };
 
         let winner = match (options.case_change, &state_name) {
@@ -3409,35 +3476,97 @@ async fn resolve_case_variant_collisions(
             }
         }
 
-        removals.push((group_start, group_end, winner));
+        removals.push((members, winner));
     }
 
     // Remove duplicate entries, keeping only winners (iterate in reverse to preserve indices)
-    for (group_start, group_end, winner) in removals.into_iter().rev() {
+    for (members, winner) in removals.into_iter().rev() {
         if let Some(ref winner_name) = winner {
             // Find an entry matching the winner name, or fall back to the first in the group
-            let winner_idx = (group_start..group_end)
+            let winner_idx = members
+                .iter()
+                .copied()
                 .find(|&idx| items[idx].name == *winner_name)
-                .unwrap_or(group_start);
+                .unwrap_or(members[0]);
             // If the surviving entry has a different name (e.g., Keep mode where the winner
             // is the state name but no filesystem entry matched), update it so the downstream
             // code sees the correct name and doesn't attempt a redundant rename.
             if items[winner_idx].name != *winner_name {
                 items[winner_idx].name.clone_from(winner_name);
             }
-            for idx in (group_start..group_end).rev() {
+            for &idx in members.iter().rev() {
                 if idx != winner_idx {
                     items.remove(idx);
                 }
             }
         } else {
-            for idx in (group_start..group_end - 1).rev() {
+            for &idx in members[..members.len() - 1].iter().rev() {
                 items.remove(idx);
             }
         }
     }
 
     Ok(())
+}
+
+/// The indexes in `group`, entries of the directory at `relative_path` with the filter verdict
+/// `states` that share one folded name, of those the stage takes, as [`stage_node_from_metadata`]
+/// decides: no name of a temporary file ([`TEMP_FILE_EXTENSION`]); not excluded by the ignore
+/// file unless the tree tracks the entry as that kind at `tracked`, the live node of the name,
+/// read where the ignore file asks, a node that cannot be read tracking nothing; nor by the view.
+/// Under `--force`, every entry but a temporary file's, as the forced walk takes them.
+///
+/// A cold path, boxed by its caller: only a directory listing two spellings of a name reaches it.
+async fn merged_entries(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    tracked: Option<NodeID>,
+    states: FilterStates,
+    relative_path: &RelativePathBuf,
+    group: &[DirectoryEntry],
+) -> Result<Vec<usize>, StageError> {
+    let force = execution_context().globals().force();
+    let filter = &repository.filter;
+    let mut members = Vec::with_capacity(group.len());
+    for (index, entry) in group.iter().enumerate() {
+        if entry.name.ends_with(TEMP_FILE_EXTENSION) {
+            continue;
+        }
+        if force {
+            members.push(index);
+            continue;
+        }
+        let path = relative_path.clone().push_and_freeze(&entry.name);
+        let is_dir = entry.info.is_dir();
+        let (states, reason, asks) =
+            filter.child_untracked_reason(states, &path, is_dir, FilterMode::TRACKED);
+        let excluded = match (reason, tracked) {
+            (None, _) => false,
+            (Some(_), Some(node)) if asks => match state
+                .node(repository.clone(), node)
+                .await
+                .map(|held| NodeFlags::from_bits_retain(held.flags))
+            {
+                Ok(flags) => {
+                    !state
+                        .tracks_as(repository, node, flags, is_dir)
+                        .await
+                        .forward::<StageError>(
+                            "Failed to read the revision the staged tree was built on",
+                        )?
+                        || filter
+                            .tracked_reason(states, &path, is_dir, FilterMode::TRACKED)
+                            .is_some()
+                }
+                Err(_) => true,
+            },
+            (Some(_), _) => true,
+        };
+        if !excluded {
+            members.push(index);
+        }
+    }
+    Ok(members)
 }
 
 /// Most entries whose name hashes [`DirectoryChildren::shared_by_entries`] sorts on the stack; it
@@ -3995,6 +4124,7 @@ pub(crate) async fn stage_directory(
         state.clone(),
         directory_node,
         &relative_path,
+        states,
         options,
     )
     .await?;
@@ -5043,18 +5173,34 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                 FilterMode::TRACKED,
             );
             if !replaced_excluded {
-                Box::pin(stage_replaced_node(
-                    repository,
-                    state,
-                    filter_path,
-                    known_child,
-                    base_node,
-                    !info.is_dir(),
-                    replaced_states,
-                    options.node_flags,
-                    stats,
-                    link_tracker,
-                ))
+                Box::pin(async {
+                    if held_under_own_spelling(
+                        operation,
+                        &repository,
+                        &state,
+                        &base_relative_path,
+                        &name,
+                        found_child.as_ref().ok().copied().flatten(),
+                        info.is_dir(),
+                    )
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                    stage_replaced_node(
+                        repository,
+                        state,
+                        filter_path,
+                        known_child,
+                        base_node,
+                        !info.is_dir(),
+                        replaced_states,
+                        options.node_flags,
+                        stats,
+                        link_tracker,
+                    )
+                    .await
+                })
                 .await?;
             }
         }

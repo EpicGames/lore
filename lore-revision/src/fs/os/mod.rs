@@ -232,13 +232,13 @@ impl OsOperation {
     /// from there ([`Self::absolute`]), so the dry run reads what the rename would have left.
     /// A file the rename would drop for holding what `to` holds stays, `to` answering for it.
     ///
-    /// Walks a directory held under both spellings child by child, as the rename does, a child
-    /// whose name is not text left out: no path of the tree reaches it. The children of `from`
-    /// include those an earlier answered move left there, each from the path that holds it, so a
-    /// path two answered moves reach in turn answers from where the file system holds it. Notes
-    /// cannot lead into one another: each names a path the file system holds, and a read follows a
-    /// single note. A cold path, boxed by its caller: only a dry run meeting a spelling the tree
-    /// does not carry takes it, and it allocates a path per child of such a directory.
+    /// Walks a directory held under both spellings child by child, as the rename does, failing
+    /// where either holds an entry a listing describes under a name that is not text
+    /// ([`listed_name`]). The children of `from` include those an earlier answered move left
+    /// there, read from where the file system holds them. Notes cannot lead into one another: each
+    /// names a path the file system holds, and a read follows a single note. A cold path, boxed by
+    /// its caller: only a dry run meeting a spelling the tree does not carry takes it, and it
+    /// allocates a path per child of such a directory.
     pub(crate) async fn respell_unmoved(
         &self,
         from: &RelativePath,
@@ -248,14 +248,16 @@ impl OsOperation {
         let held = self.unmoved.held_at(from).unwrap_or_else(|| from.clone());
         let mut pending = vec![(from.clone(), held, to.clone())];
         while let Some((from, held, to)) = pending.pop() {
-            let held_path = self.placed(&held)?;
-            match held_duplicate(&held_path, &self.absolute(&to)?, HeldFiles::Kept).await? {
+            let (held_path, to_path) = (self.placed(&held)?, self.absolute(&to)?);
+            match held_duplicate(&held_path, &to_path, HeldFiles::Kept).await? {
                 HeldDuplicate::Nothing => self.unmoved.note(to, held),
                 HeldDuplicate::Alike | HeldDuplicate::OneEntry | HeldDuplicate::Files => {}
                 HeldDuplicate::Directories => {
+                    refuse_names_not_text(&to_path).await?;
                     let mut listing = driver.read_dir(&held_path).await?;
                     while let Some(entry) = listing.next().await {
-                        if let Some(name) = entry?.file_name.to_str() {
+                        let entry = entry?;
+                        if let Some(name) = listed_name(&entry)? {
                             pending.push((from.join(name), held.join(name), to.join(name)));
                         }
                     }
@@ -264,6 +266,36 @@ impl OsOperation {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Renames `from` to `to`, another spelling of its name, as [`InstanceOperation::rename`] does
+    /// for a stage: where the system refuses the rename and the two are directories to merge, a
+    /// name that is not text in a directory both hold fails it before anything moves
+    /// ([`refuse_names_not_text_in_merge`]). It repeats the start of [`rename_unifying`] to place
+    /// that check between the refusal and the merge; [`InstanceOperation::rename`] checks no name.
+    ///
+    /// Only the directories both hold are checked. A directory below only one of them moves whole,
+    /// and a rename onto an empty directory, which the system takes without refusing it, moves all
+    /// of `from`: a name that is not text there fails the stage once the walk lists it, after the
+    /// move. The stage then stages nothing and no file is lost, but the directory may already be
+    /// respelled on disk. A dry run moves nothing ([`Self::respell_unmoved`]).
+    ///
+    /// A cold path, boxed by its caller: only a stage meeting a spelling the tree does not carry
+    /// takes it.
+    pub(crate) async fn respell(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<(), FsError> {
+        let (from, to) = (self.absolute(from)?, self.absolute(to)?);
+        if held_duplicate_dropped(&from, &to).await? {
+            return Ok(());
+        }
+        if let Err(refused) = lore_io::IoDriver::global().rename(&from, &to).await {
+            refuse_names_not_text_in_merge(&from, &to).await?;
+            unify_refused_rename(&from, &to, refused, HeldFiles::Kept).await?;
         }
         Ok(())
     }
@@ -770,22 +802,30 @@ pub fn file_list_item(
     let Ok(entry) = entry else {
         return Ok(None);
     };
-    if entry.is_symlink {
-        return Ok(None);
-    }
-    let Some(metadata) = entry.metadata else {
+    let Some(metadata) = listed_metadata(&entry) else {
         return Ok(None);
     };
-    if metadata.kind == lore_io::StatKind::Other {
-        return Ok(None);
-    }
+    let info = FileInfo::from_stat(metadata);
     let name = entry_name(entry.file_name)?;
     let name_hash = hash_string(name.as_str());
     Ok(Some(FileListItem {
-        info: FileInfo::from_stat(&metadata),
+        info,
         name,
         name_hash,
     }))
+}
+
+/// The metadata of `entry` where a listing describes it ([`file_list_item`]): `None` for a link,
+/// an entry whose metadata would not resolve, and one the file system holds as neither a file nor
+/// a directory.
+fn listed_metadata(entry: &lore_io::DirEntry) -> Option<&lore_io::Stat> {
+    if entry.is_symlink {
+        return None;
+    }
+    entry
+        .metadata
+        .as_ref()
+        .filter(|metadata| metadata.kind != lore_io::StatKind::Other)
 }
 
 /// A directory entry's name as text, taking the bytes the listing already owns rather than a
@@ -1106,6 +1146,70 @@ async fn check_merge(
         }
     }
     Ok(())
+}
+
+/// Fails where a directory both `from_path` and `to_path` hold, the two themselves or one below
+/// them that a merge of the two descends into, holds in either an entry a listing describes under
+/// a name that is not text ([`listed_name`]). Moves nothing. It descends into every directory
+/// both hold, one the ignore file or the view excludes too, which no filter reaches here.
+///
+/// It walks the directories both hold as [`check_merge`] does, which checks no name: a merge it
+/// passes moves such a name with the rest. A cold path: only a stage's rename to another spelling
+/// that the system refused takes it, and it allocates a path per child of the directories both
+/// hold.
+async fn refuse_names_not_text_in_merge(from_path: &Path, to_path: &Path) -> Result<(), FsError> {
+    let driver = lore_io::IoDriver::global();
+    let mut pending = vec![(from_path.to_path_buf(), to_path.to_path_buf())];
+    while let Some((from, to)) = pending.pop() {
+        if !matches!(
+            held_duplicate(&from, &to, HeldFiles::Kept).await,
+            Ok(HeldDuplicate::Directories)
+        ) {
+            continue;
+        }
+        refuse_names_not_text(&to).await?;
+        let mut listing = driver.read_dir(&from).await?;
+        while let Some(entry) = listing.next().await {
+            let entry = entry?;
+            if let Some(name) = listed_name(&entry)? {
+                pending.push((from.join(name), to.join(name)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fails where the directory at `path` holds an entry a listing describes under a name that is not
+/// text ([`listed_name`]).
+/// A cold path: only a stage's rename to another spelling ([`refuse_names_not_text_in_merge`])
+/// and a dry run's ([`OsOperation::respell_unmoved`]) call it.
+async fn refuse_names_not_text(path: &Path) -> Result<(), FsError> {
+    let mut listing = lore_io::IoDriver::global().read_dir(path).await?;
+    while let Some(entry) = listing.next().await {
+        listed_name(&entry?)?;
+    }
+    Ok(())
+}
+
+/// The name of `entry` as text. `None` where it is not text and a listing leaves the entry out
+/// ([`listed_metadata`]), as no stage takes it; [`name_not_text`] where it is not text otherwise.
+fn listed_name(entry: &lore_io::DirEntry) -> Result<Option<&str>, FsError> {
+    match entry.file_name.to_str() {
+        Some(name) => Ok(Some(name)),
+        None if listed_metadata(entry).is_none() => Ok(None),
+        None => Err(name_not_text(&entry.file_name)),
+    }
+}
+
+/// The error of a merge of two directories one of which holds an entry whose name, `name`, is not
+/// text: [`InvalidPath`] naming the entry by its name, lossily, as a listing names it
+/// ([`entry_name`]).
+#[cold]
+fn name_not_text(name: &std::ffi::OsStr) -> FsError {
+    InvalidPath {
+        path: name.to_string_lossy().into_owned(),
+    }
+    .into()
 }
 
 /// Settles a path moved to another spelling of its own name onto a destination holding a file, so
