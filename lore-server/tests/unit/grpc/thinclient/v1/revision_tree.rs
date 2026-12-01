@@ -148,7 +148,11 @@ async fn push_branch_with_revisions(
             false,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push")
@@ -226,7 +230,11 @@ async fn push_branch_with_subdir(repository: &Arc<RepositoryContext>) -> (Branch
         false,
         DEFAULT_HISTORY_STEP_SIZE,
         lore_server::grpc::server::RevisionListAcceleration::default(),
-        &mut PushReport::new(PushHandler::Legacy, Default::default()),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("push")
@@ -317,7 +325,11 @@ async fn push_branch_with_link(
         false,
         DEFAULT_HISTORY_STEP_SIZE,
         lore_server::grpc::server::RevisionListAcceleration::default(),
-        &mut PushReport::new(PushHandler::Legacy, Default::default()),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("push")
@@ -1381,7 +1393,11 @@ async fn distinct_links_to_same_repository_both_walked() {
             false,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push")

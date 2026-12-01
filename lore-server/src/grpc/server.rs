@@ -225,6 +225,9 @@ pub struct FeatureSettings {
     /// Milliseconds after it starts that a read of a repository's branch entries serves other v1
     /// `BranchList` calls of the process. A running read always serves them. Defaults to 1,000.
     pub branch_list_share_window_millis: Option<u64>,
+    /// Fragment lookups one branch push's verification keeps in flight at once. Each push has a
+    /// limit of its own. Defaults to 4,096.
+    pub branch_push_max_fragment_lookups_in_flight: Option<NonZeroUsize>,
 }
 
 impl FeatureSettings {
@@ -232,6 +235,12 @@ impl FeatureSettings {
     pub fn branch_list_concurrency(&self) -> NonZeroUsize {
         self.branch_list_concurrency
             .unwrap_or(crate::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_CONCURRENCY)
+    }
+
+    /// The configured `branch_push_max_fragment_lookups_in_flight`, or its default when unset.
+    pub fn branch_push_max_fragment_lookups_in_flight(&self) -> NonZeroUsize {
+        self.branch_push_max_fragment_lookups_in_flight
+            .unwrap_or(crate::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT)
     }
 
     /// The configured `branch_list_share_window_millis`, or its default when unset.
@@ -823,6 +832,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             history_step_size,
             acceleration,
             rpc_timeout,
+            self.0.feature.branch_push_max_fragment_lookups_in_flight(),
         ));
         let revision_v1_svc = LoreRevisionV1Service::new(
             self.0.immutable_store.clone(),
@@ -837,6 +847,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             rpc_timeout,
             self.0.feature.branch_list_concurrency(),
             self.0.branch_list_reads,
+            self.0.feature.branch_push_max_fragment_lookups_in_flight(),
         );
         let repository_svc = LoreRepositoryService::new(
             repository_registry.clone(),

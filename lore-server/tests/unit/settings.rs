@@ -2786,3 +2786,82 @@ fn a_branch_list_share_window_above_its_maximum_fails_validation() {
         );
     }
 }
+
+mod branch_push_max_fragment_lookups_in_flight {
+    use lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT;
+
+    use super::*;
+
+    /// Loads the server's settings with `feature_keys` in a `local.toml` beside the built-in
+    /// defaults, as a deployment's configuration directory supplies them, with no environment
+    /// variable that overrides the setting.
+    fn load_with_feature_keys(feature_keys: &str) -> Result<Settings, config::ConfigError> {
+        let config = lore_base::test_util::TempDir::new("lore-server-push-lookups-");
+        fs::write(
+            config.path().join("local.toml"),
+            format!("[feature]\n{feature_keys}\n"),
+        )
+        .expect("the local config is written");
+        temp_env::with_vars_unset(
+            [
+                "LORE__FEATURE__BRANCH_PUSH_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT",
+                "LORE_PLATFORM_REGION",
+            ],
+            || Settings::load(config.path().to_str(), None).map(|(settings, _)| settings),
+        )
+    }
+
+    fn limit(settings: &Settings) -> NonZeroUsize {
+        settings
+            .feature
+            .as_ref()
+            .expect("the built-in settings have a [feature] table")
+            .branch_push_max_fragment_lookups_in_flight()
+    }
+
+    #[test]
+    fn defaults_when_unset() {
+        let settings = load_with_feature_keys("").expect("the settings load");
+        assert_eq!(limit(&settings), DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT);
+    }
+
+    #[test]
+    fn takes_the_configured_value() {
+        let settings = load_with_feature_keys("branch_push_max_fragment_lookups_in_flight = 512")
+            .expect("the settings load");
+        assert_eq!(limit(&settings).get(), 512);
+    }
+
+    #[test]
+    fn refuses_zero() {
+        let Err(error) = load_with_feature_keys("branch_push_max_fragment_lookups_in_flight = 0")
+        else {
+            panic!("a limit of 0 must be refused");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("branch_push_max_fragment_lookups_in_flight")
+                && error.to_string().contains("nonzero"),
+            "the error names the setting and the zero: {error}"
+        );
+    }
+
+    #[test]
+    fn refuses_more_than_a_semaphore_holds() {
+        let keys = format!(
+            "branch_push_max_fragment_lookups_in_flight = {}",
+            tokio::sync::Semaphore::MAX_PERMITS + 1
+        );
+        let Err(error) = load_with_feature_keys(&keys) else {
+            panic!("a limit above the semaphore maximum must be refused");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("branch_push_max_fragment_lookups_in_flight")
+                && error.to_string().contains("must be at most"),
+            "the error names the setting and its maximum: {error}"
+        );
+    }
+}

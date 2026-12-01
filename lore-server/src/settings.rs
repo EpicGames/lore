@@ -352,12 +352,7 @@ fn validate_trace_config(settings: &Settings) -> Result<(), config::ConfigError>
     Ok(())
 }
 
-/// `branch_list_share_window_millis` must not exceed
-/// `MAX_BRANCH_LIST_SHARE_WINDOW`. A cached revision-list blob is a single
-/// `CachedRevisionListHeader` followed by `history_step_size` packed
-/// `CachedRevisionItem`s. The whole blob is written to the immutable store
-/// as one fragment, so it must fit strictly under `FRAGMENT_SIZE_THRESHOLD`
-/// — otherwise pushes would silently fail to materialize cache entries.
+/// Checks the bounds of the `[feature]` settings that their types cannot express.
 #[lore_macro::test_pub]
 fn validate_feature_config(settings: &Settings) -> Result<(), config::ConfigError> {
     let share_window = settings
@@ -371,6 +366,20 @@ fn validate_feature_config(settings: &Settings) -> Result<(), config::ConfigErro
             max_share_window.as_millis(),
         )));
     }
+    let lookups_in_flight = settings
+        .feature
+        .as_ref()
+        .and_then(|f| f.branch_push_max_fragment_lookups_in_flight);
+    // Each push's limit becomes a semaphore's permits, and a semaphore holds no more.
+    if lookups_in_flight.is_some_and(|limit| limit.get() > tokio::sync::Semaphore::MAX_PERMITS) {
+        return Err(config::ConfigError::Message(format!(
+            "feature.branch_push_max_fragment_lookups_in_flight must be at most {}",
+            tokio::sync::Semaphore::MAX_PERMITS,
+        )));
+    }
+    // A cached revision-list blob is one header followed by `history_step_size` packed items,
+    // written to the immutable store as one fragment. A blob that does not fit strictly under the
+    // fragment threshold is never stored, so pushes would silently stop filling the cache.
     let history_step_size = settings
         .feature
         .as_ref()

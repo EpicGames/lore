@@ -13400,7 +13400,10 @@ async fn collect_new_addresses(
         lore_spawn!(task, {
             async move {
                 let query = {
-                    let _request = tracker.track_lookup();
+                    // A cancelled call returns no list, so its lookups have nothing to answer.
+                    let Ok(_request) = tracker.track_lookup().await else {
+                        return None;
+                    };
                     repository
                         .immutable_store()
                         .get_metadata(repository.id, address)
@@ -13425,7 +13428,10 @@ async fn collect_new_addresses(
                 let mut addresses = vec![];
                 if fragmented
                     && let Ok((_fragment, buffer)) = {
-                        let _request = tracker.track_lookup();
+                        // A cancelled call returns no list, so its lookups have nothing to answer.
+                        let Ok(_request) = tracker.track_lookup().await else {
+                            return None;
+                        };
                         immutable::load_raw(
                             repository.clone(),
                             address,
@@ -13481,10 +13487,11 @@ async fn collect_new_addresses(
     Ok(new_addresses)
 }
 
-/// Whether the remote holds `address` as a list of fragments. `false` without a remote, or when
-/// the remote cannot answer. A remote that holds it has it recorded in the local store as the
-/// metadata read records it ([`lore_storage::read::fetch_metadata`]). The remote read counts as a
-/// fragment lookup of `tracker`.
+/// Whether the remote holds `address` as a list of fragments. `false` without a remote, when the
+/// remote cannot answer, or when the call is cancelled. A remote that holds it has it recorded in
+/// the local store as the metadata read records it ([`lore_storage::read::fetch_metadata`]). The
+/// remote read counts as a fragment lookup of `tracker`, and waits for its turn under the
+/// tracker's lookup limit.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[lore_macro::test_pub]
@@ -13498,7 +13505,10 @@ fn remote_lists_fragments<'a>(
         let Some(session) = immutable::resolve_session(repository) else {
             return false;
         };
-        let _request = tracker.track_lookup();
+        // A cancelled call's answer is never used, so it reads nothing from the remote.
+        let Ok(_request) = tracker.track_lookup().await else {
+            return false;
+        };
         lore_storage::read::fetch_metadata(
             repository.immutable_store_ref(),
             &repository.id,

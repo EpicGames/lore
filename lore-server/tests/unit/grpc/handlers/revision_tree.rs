@@ -97,7 +97,11 @@ async fn tree_on_file_returns_invalid_argument() {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 lore_server::grpc::server::RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(
+                    PushHandler::Legacy,
+                    Default::default(),
+                    branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                ),
             )
             .await
             .expect("Failed to push revision");
@@ -179,7 +183,11 @@ async fn tree_on_missing_path_returns_not_found() {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 lore_server::grpc::server::RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(
+                    PushHandler::Legacy,
+                    Default::default(),
+                    branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                ),
             )
             .await
             .expect("Failed to push revision");
@@ -278,7 +286,11 @@ async fn tree_emits_link_node_with_target_repository_context() {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 lore_server::grpc::server::RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(
+                    PushHandler::Legacy,
+                    Default::default(),
+                    branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                ),
             )
             .await
             .expect("Failed to push revision");
@@ -402,7 +414,11 @@ async fn link_tree_path(
         false,
         DEFAULT_HISTORY_STEP_SIZE,
         lore_server::grpc::server::RevisionListAcceleration::default(),
-        &mut PushReport::new(PushHandler::Legacy, Default::default()),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("Failed to push revision");

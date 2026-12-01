@@ -192,3 +192,10 @@ history_step_size = 100
 # it. A read's error, or the short listing of a list the store cuts short, is served like its
 # result. 0 shares only running reads. At most 60000.
 # branch_list_share_window_millis = 1000
+
+# Fragment lookups one branch push's verification keeps in flight at once. Each push has a limit of
+# its own, so concurrent pushes add up. A lookup that misses locally can hold a connection to each
+# durable store, so keep this well below the store's connection limits. A push that reaches the
+# limit verifies the same fragments, only more slowly. Must be at least 1, and at most
+# 2305843009213693951 on a 64-bit host.
+# branch_push_max_fragment_lookups_in_flight = 4096

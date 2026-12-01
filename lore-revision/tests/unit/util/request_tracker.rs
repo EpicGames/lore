@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -9,21 +10,127 @@ use lore_revision::util::request_tracker::StepState;
 use lore_revision::util::request_tracker::StoreRequestTracker;
 
 mod track_lookup {
+    use futures::FutureExt;
+    use lore_base::error::Cancelled;
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_revision::interface::ExecutionContext;
+    use lore_revision::interface::LoreGlobalArgs;
+    use lore_revision::runtime::Cancellation;
+
     use super::*;
 
     /// The peak is the most lookups held at once, and every tracked lookup is counted.
-    #[test]
-    fn the_peak_and_count_follow_the_lookups_held() {
+    #[tokio::test]
+    async fn the_peak_and_count_follow_the_lookups_held() {
         let tracker = StoreRequestTracker::default();
         {
-            let _a = tracker.track_lookup();
-            let _b = tracker.track_lookup();
-            let _c = tracker.track_lookup();
+            let _a = tracker
+                .track_lookup()
+                .await
+                .expect("the call is not cancelled");
+            let _b = tracker
+                .track_lookup()
+                .await
+                .expect("the call is not cancelled");
+            let _c = tracker
+                .track_lookup()
+                .await
+                .expect("the call is not cancelled");
         }
-        let _d = tracker.track_lookup();
+        let _d = tracker
+            .track_lookup()
+            .await
+            .expect("the call is not cancelled");
 
         assert_eq!(tracker.peak_lookups_in_flight(), 3);
         assert_eq!(tracker.lookups(), 4);
+    }
+
+    /// A lookup past the limit waits until one held is dropped, and the peak never passes the
+    /// limit.
+    #[tokio::test]
+    async fn a_lookup_past_the_limit_waits_for_one_to_finish() {
+        let tracker = StoreRequestTracker::with_lookup_limit(NonZeroUsize::new(2).unwrap());
+        let first = tracker
+            .track_lookup()
+            .await
+            .expect("the call is not cancelled");
+        let _second = tracker
+            .track_lookup()
+            .await
+            .expect("the call is not cancelled");
+
+        let mut third = Box::pin(tracker.track_lookup());
+        assert!(
+            third.as_mut().now_or_never().is_none(),
+            "the third lookup waits while two are held"
+        );
+
+        drop(first);
+        let _third = third.await.expect("the call is not cancelled");
+
+        assert_eq!(tracker.peak_lookups_in_flight(), 2);
+        assert_eq!(tracker.lookups(), 3);
+    }
+
+    /// A lookup still waiting for its turn when the call is cancelled fails once its turn comes,
+    /// without being counted.
+    #[tokio::test]
+    async fn a_lookup_waiting_when_the_call_is_cancelled_fails_uncounted() {
+        let token = Cancellation::new();
+        let tracker = StoreRequestTracker::with_lookup_limit(NonZeroUsize::new(1).unwrap());
+        LORE_CONTEXT
+            .scope(server_execution(&token), async {
+                let first = tracker
+                    .track_lookup()
+                    .await
+                    .expect("the call is not cancelled yet");
+                let mut second = Box::pin(tracker.track_lookup());
+                assert!(
+                    second.as_mut().now_or_never().is_none(),
+                    "the second lookup waits for the only permit"
+                );
+
+                token.cancel();
+                drop(first);
+                let Cancelled = second
+                    .await
+                    .err()
+                    .expect("the call was cancelled while the lookup waited");
+            })
+            .await;
+
+        assert_eq!(tracker.lookups(), 1);
+        assert_eq!(tracker.peak_lookups_in_flight(), 1);
+    }
+
+    fn server_execution(token: &Cancellation) -> Arc<ExecutionContext> {
+        Arc::new(
+            ExecutionContext::new_server(
+                LoreGlobalArgs::default(),
+                lore_revision::relay::EventDispatcher::no_dispatch(),
+                String::default(),
+            )
+            .with_cancellation(token.clone()),
+        )
+    }
+
+    /// A tracker without a limit starts every lookup at once, however many are held.
+    #[tokio::test]
+    async fn a_tracker_without_a_limit_never_waits() {
+        let tracker = StoreRequestTracker::default();
+        let mut held = Vec::new();
+        for _ in 0..10_000 {
+            held.push(
+                tracker
+                    .track_lookup()
+                    .now_or_never()
+                    .expect("a lookup without a limit starts at once")
+                    .expect("the call is not cancelled"),
+            );
+        }
+
+        assert_eq!(tracker.peak_lookups_in_flight(), 10_000);
     }
 }
 
@@ -31,10 +138,13 @@ mod track_metadata_read {
     use super::*;
 
     /// Metadata blob reads keep a peak and count of their own, apart from the fragment lookups.
-    #[test]
-    fn metadata_reads_are_counted_apart_from_lookups() {
+    #[tokio::test]
+    async fn metadata_reads_are_counted_apart_from_lookups() {
         let tracker = StoreRequestTracker::default();
-        let _lookup = tracker.track_lookup();
+        let _lookup = tracker
+            .track_lookup()
+            .await
+            .expect("the call is not cancelled");
         {
             let _a = tracker.track_metadata_read();
             let _b = tracker.track_metadata_read();

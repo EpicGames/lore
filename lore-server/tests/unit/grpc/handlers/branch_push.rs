@@ -466,7 +466,11 @@ async fn push_linear_revisions(
             false,
             DEFAULT_HISTORY_STEP_SIZE,
             RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push revision")
@@ -512,7 +516,11 @@ async fn push_jump_revision(
         false,
         DEFAULT_HISTORY_STEP_SIZE,
         RevisionListAcceleration::default(),
-        &mut PushReport::new(PushHandler::Legacy, Default::default()),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("push jump revision");
@@ -686,7 +694,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await;
 
@@ -740,7 +748,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -806,7 +814,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -873,7 +881,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -948,7 +956,7 @@ mod push {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
             )
             .await
             else {
@@ -1127,7 +1135,11 @@ mod push {
             let chain = push_linear_revisions(&repository, branch, Hash::default(), 1..=1).await;
             let state = serialize_revision(&repository, branch, chain[0], Hash::default(), 2).await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
                 None,
@@ -1252,7 +1264,11 @@ mod push {
                 .await
                 .expect("serialize state");
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
                 None,
@@ -1303,7 +1319,11 @@ mod push {
             )
             .await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
                 None,
@@ -1350,7 +1370,11 @@ mod push {
             true,
             DEFAULT_HISTORY_STEP_SIZE,
             RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push with a fast-forward merge")
@@ -1623,7 +1647,11 @@ mod push {
             )
             .await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository.clone(),
                 None,
@@ -1710,7 +1738,11 @@ mod push {
             let (repository, local) =
                 behind_an_empty_local_tier(immutable_store, mutable_store, id).await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository,
                 Some(&local),
@@ -1766,7 +1798,11 @@ mod push {
             let (repository, _local) =
                 behind_an_empty_local_tier(immutable_store, mutable_store, id).await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository,
                 None,
@@ -1822,7 +1858,11 @@ mod push {
             let (repository, local) =
                 behind_an_empty_local_tier(immutable_store, mutable_store, id).await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = push(
                 repository,
                 Some(&local),
@@ -1878,7 +1918,11 @@ mod cancelled_push {
             })
             .await;
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let result = LORE_CONTEXT
                 .scope(
                     cancelled,
@@ -1942,7 +1986,11 @@ mod cancelled_push {
             let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
             let resume = Arc::new(tokio::sync::Notify::new());
 
-            let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+            let mut report = PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            );
             let pushing = LORE_CONTEXT.scope(
                 request,
                 step_push(
@@ -2037,7 +2085,11 @@ mod summary {
 
     #[tokio::test(start_paused = true)]
     async fn a_phase_entered_again_accumulates_and_time_after_finishing_is_not_counted() {
-        let mut report = PushReport::new(PushHandler::V1, Default::default());
+        let mut report = PushReport::new(
+            PushHandler::V1,
+            Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        );
         tokio::time::advance(Duration::from_secs(1)).await;
         // A merge whose swap loses goes back to merging onto the new head.
         report.enter(PushPhase::FastForwardMerge);
@@ -2074,7 +2126,11 @@ mod summary {
     /// snapshot names the phase it was cut off in and counts that phase up to the drop.
     #[tokio::test(start_paused = true)]
     async fn an_unfinished_report_counts_its_running_phase_up_to_the_snapshot() {
-        let mut report = PushReport::new(PushHandler::Legacy, Default::default());
+        let mut report = PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        );
         tokio::time::advance(Duration::from_secs(1)).await;
         report.enter(PushPhase::Verify);
         tokio::time::advance(Duration::from_secs(7)).await;
@@ -2134,7 +2190,9 @@ mod collect_new_addresses {
                 parent.clone(),
                 merge.clone(),
                 true,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("collect against the first parent");
@@ -2143,7 +2201,9 @@ mod collect_new_addresses {
                 other.clone(),
                 merge.clone(),
                 true,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("collect against the second parent");
@@ -2158,7 +2218,9 @@ mod collect_new_addresses {
                 parent,
                 Some(other.clone()),
                 merge.clone(),
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("collect against both parents");
@@ -2238,7 +2300,9 @@ mod collect_new_addresses {
                 parent.clone(),
                 merge.clone(),
                 true,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             .expect("the first parent has to be walkable");
@@ -2248,7 +2312,9 @@ mod collect_new_addresses {
                 parent,
                 Some(other),
                 merge,
-                Arc::new(StoreRequestTracker::default()),
+                Arc::new(StoreRequestTracker::with_lookup_limit(
+                    std::num::NonZeroUsize::new(2).unwrap(),
+                )),
             )
             .await
             else {
@@ -2370,6 +2436,7 @@ mod push_protected_action {
                 &hook_dispatcher,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 &TestInstrumentProvider,
             )
             .await

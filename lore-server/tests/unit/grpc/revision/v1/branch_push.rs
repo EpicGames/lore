@@ -157,6 +157,7 @@ async fn push_advances_branch_latest() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -199,6 +200,7 @@ async fn push_zero_revision_returns_invalid_argument() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -243,6 +245,7 @@ async fn push_with_stale_parent_returns_failed_precondition() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -261,6 +264,7 @@ async fn push_with_stale_parent_returns_failed_precondition() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -305,6 +309,7 @@ async fn a_pre_push_hooks_failed_precondition_is_no_branch_advanced() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -352,6 +357,7 @@ async fn force_push_overrides_stale_parent() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -368,6 +374,7 @@ async fn force_push_overrides_stale_parent() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -421,6 +428,7 @@ async fn push_to_protected_branch_returns_permission_denied() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -469,6 +477,7 @@ async fn push_idempotent_on_current_latest() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -485,6 +494,7 @@ async fn push_idempotent_on_current_latest() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -520,6 +530,7 @@ async fn unknown_branch_returns_not_found() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -573,6 +584,7 @@ async fn push_to_protected_branch(
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -645,6 +657,7 @@ async fn service_account_claim_no_longer_bypasses_protection() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -689,6 +702,7 @@ async fn push_to_deleted_branch_fails_not_found_and_leaves_it_deleted() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -721,6 +735,7 @@ async fn push_to_deleted_branch_fails_not_found_and_leaves_it_deleted() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -769,6 +784,7 @@ async fn push_to_deleted_branch_fails_when_name_taken() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -793,6 +809,7 @@ async fn push_to_deleted_branch_fails_when_name_taken() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -851,6 +868,7 @@ async fn push_to_deleted_branch_whose_name_is_held(holder: NameHolder) -> (tonic
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -916,6 +934,7 @@ async fn push_to_deleted_branch_whose_name_is_held(holder: NameHolder) -> (tonic
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -1001,6 +1020,7 @@ async fn push_to_deleted_branch_over_a_stale_mapping_fails_not_found() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -1031,6 +1051,7 @@ async fn push_to_deleted_branch_over_a_stale_mapping_fails_not_found() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -1084,6 +1105,7 @@ async fn fast_forward_merge_succeeds_for_clean_diff() {
                 &hook_dispatcher,
                 DEFAULT_HISTORY_STEP_SIZE,
                 lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 &instrument_provider,
             )
             .await
@@ -1107,6 +1129,7 @@ async fn fast_forward_merge_succeeds_for_clean_diff() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -1190,6 +1213,7 @@ async fn pre_hook_sees_branch_name_and_service_account() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -1239,6 +1263,7 @@ async fn rejected_push_to_deleted_branch_does_not_reinstate_name() {
             &HookDispatcher::empty(),
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -1261,6 +1286,7 @@ async fn rejected_push_to_deleted_branch_does_not_reinstate_name() {
             &hook_dispatcher,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
             &instrument_provider,
         )
         .await
@@ -1389,6 +1415,7 @@ mod handler {
                     &hook_dispatcher,
                     DEFAULT_HISTORY_STEP_SIZE,
                     lore_server::grpc::server::RevisionListAcceleration::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                     &instrument_provider,
                 )
                 .await
@@ -1450,6 +1477,7 @@ mod handler {
                     &hook_dispatcher,
                     DEFAULT_HISTORY_STEP_SIZE,
                     lore_server::grpc::server::RevisionListAcceleration::default(),
+                    lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                     &instrument_provider,
                 )
             };
@@ -1507,6 +1535,7 @@ mod handler {
                 &hook_dispatcher,
                 DEFAULT_HISTORY_STEP_SIZE,
                 lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 &instrument_provider,
             )
             .await
@@ -1532,6 +1561,7 @@ mod handler {
                 &hook_dispatcher,
                 DEFAULT_HISTORY_STEP_SIZE,
                 lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
                 &instrument_provider,
             )
             .await

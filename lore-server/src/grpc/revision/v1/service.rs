@@ -85,6 +85,7 @@ pub struct LoreRevisionV1Service {
     rpc_timeout: Duration,
     branch_list_concurrency: NonZeroUsize,
     branch_list_reads: Arc<BranchListReads>,
+    max_fragment_lookups_in_flight: NonZeroUsize,
     instrument_provider: RevisionServiceInstrumentProvider,
     revision_list_instruments: RevisionListInstruments,
 }
@@ -104,6 +105,7 @@ impl LoreRevisionV1Service {
         rpc_timeout: Duration,
         branch_list_concurrency: NonZeroUsize,
         branch_list_reads: Arc<BranchListReads>,
+        max_fragment_lookups_in_flight: NonZeroUsize,
     ) -> Self {
         let instrument_provider = RevisionServiceInstrumentProvider;
         let seconds_in_one_day = 86400f64;
@@ -139,6 +141,7 @@ impl LoreRevisionV1Service {
             rpc_timeout,
             branch_list_concurrency,
             branch_list_reads,
+            max_fragment_lookups_in_flight,
             instrument_provider,
             revision_list_instruments,
         }
@@ -256,6 +259,7 @@ impl RevisionService for LoreRevisionV1Service {
                 &self.hook_dispatcher,
                 self.history_step_size,
                 self.acceleration,
+                self.max_fragment_lookups_in_flight,
                 &self.instrument_provider,
             ),
         )

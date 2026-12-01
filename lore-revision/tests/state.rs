@@ -435,7 +435,9 @@ mod tests {
                             state_from,
                             state_to,
                             true,
-                            Arc::new(StoreRequestTracker::default()),
+                            Arc::new(StoreRequestTracker::with_lookup_limit(
+                                std::num::NonZeroUsize::new(2).unwrap(),
+                            )),
                         ),
                     )
                     .await
@@ -508,7 +510,9 @@ mod tests {
                     state_from.clone(),
                     state_to.clone(),
                     true,
-                    Arc::new(StoreRequestTracker::default()),
+                    Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    )),
                 )
                 .await
                 .expect("Failed to collect fragments");
@@ -542,7 +546,9 @@ mod tests {
                     state_from.clone(),
                     state_to.clone(),
                     true,
-                    Arc::new(StoreRequestTracker::default()),
+                    Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    )),
                 )
                 .await
                 .expect("Failed to collect fragments");
@@ -568,7 +574,9 @@ mod tests {
                     state_from.clone(),
                     state_to.clone(),
                     true,
-                    Arc::new(StoreRequestTracker::default()),
+                    Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    )),
                 )
                 .await
                 .expect("Failed to collect fragments");
@@ -589,7 +597,9 @@ mod tests {
                     state_from.clone(),
                     state_to.clone(),
                     true,
-                    Arc::new(StoreRequestTracker::default()),
+                    Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    )),
                 )
                 .await
                 .expect("Failed to collect fragments");
@@ -651,7 +661,9 @@ mod tests {
                     state_from.clone(),
                     state_to.clone(),
                     true,
-                    Arc::new(StoreRequestTracker::default()),
+                    Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    )),
                 )
                 .await
                 .expect("Failed to collect fragments");
@@ -681,7 +693,9 @@ mod tests {
                     state_from.clone(),
                     state_to.clone(),
                     true,
-                    Arc::new(StoreRequestTracker::default()),
+                    Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    )),
                 )
                 .await
                 .expect("Failed to collect fragments");
@@ -805,7 +819,7 @@ mod tests {
                         state_from.clone(),
                         state_to.clone(),
                         true,
-                        Arc::new(StoreRequestTracker::default()),
+                        Arc::new(StoreRequestTracker::with_lookup_limit(std::num::NonZeroUsize::new(2).unwrap())),
                     )
                     .await
                     .expect("Failed to collect fragments");
@@ -873,7 +887,9 @@ mod tests {
                         .await
                         .expect("Failed to deserialize state");
 
-                    let tracker = Arc::new(StoreRequestTracker::default());
+                    let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    ));
                     let collected = std::time::Instant::now();
                     collect_new_fragments(
                         repository.clone(),
@@ -988,7 +1004,9 @@ mod tests {
                         .await
                         .expect("Failed to deserialize state");
 
-                    let tracker = Arc::new(StoreRequestTracker::default());
+                    let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(2).unwrap(),
+                    ));
                     collect_new_fragments(
                         repository.clone(),
                         state_from.clone(),
@@ -1035,7 +1053,9 @@ mod tests {
                             .await
                             .expect("Failed to obliterate the block list");
 
-                        let tracker = Arc::new(StoreRequestTracker::default());
+                        let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
+                            std::num::NonZeroUsize::new(2).unwrap(),
+                        ));
                         let err = collect_new_fragments(
                             seed.repository.clone(),
                             State::new(),

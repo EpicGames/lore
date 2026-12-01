@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lore_base::lore_spawn;
@@ -78,6 +79,7 @@ pub async fn handler(
     hook_dispatcher: &HookDispatcher,
     history_step_size: u64,
     acceleration: crate::grpc::server::RevisionListAcceleration,
+    max_fragment_lookups_in_flight: NonZeroUsize,
     instrument_provider: &impl InstrumentProvider,
 ) -> Result<Response<BranchPushResponse>, Status> {
     let user_id = get_user_id(request.extensions());
@@ -86,168 +88,170 @@ pub async fn handler(
     let repository_id = get_repository(request.metadata())?;
     let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
 
-    PushReport::new(PushHandler::V1, repository_id)
-        .run(execution, async move |report| {
-            let access = PushAccess::of(&authorizer, request.extensions(), repository_id).await?;
+    PushReport::new(
+        PushHandler::V1,
+        repository_id,
+        max_fragment_lookups_in_flight,
+    )
+    .run(execution, async move |report| {
+        let access = PushAccess::of(&authorizer, request.extensions(), repository_id).await?;
 
-            let client_ip: Option<String> = extract_client_ip(&request).map(|ip| ip.to_string());
-            let req = request.into_inner();
-            let branch_id = BranchId::from(req.id);
-            let revision = Hash::from(req.revision_signature);
-            let force = req.force;
-            let fast_forward_merge = req.fast_forward_merge;
-            report.set_target(branch_id, revision);
+        let client_ip: Option<String> = extract_client_ip(&request).map(|ip| ip.to_string());
+        let req = request.into_inner();
+        let branch_id = BranchId::from(req.id);
+        let revision = Hash::from(req.revision_signature);
+        let force = req.force;
+        let fast_forward_merge = req.fast_forward_merge;
+        report.set_target(branch_id, revision);
 
-            if revision.is_zero() {
-                info!("Invalid branch push request, revision_signature is zero");
-                return Err(Status::invalid_argument(
-                    "revision_signature must be non-zero",
-                ));
-            }
-
-            debug!(
-                {REVISION} = %revision,
-                ?access,
-                {BRANCH_ID} = %branch_id,
-                force,
-                fast_forward_merge,
-                "Handling branch push request",
-            );
-
-            // The fast-forward merge must build the same revision whoever pushes; narrowing its
-            // diff to the pusher's reads would change it.
-            let repository = Arc::new(RepositoryContext::new_server_context(
-                immutable_store,
-                mutable_store,
-                repository_id,
-                allow_all_repositories(),
+        if revision.is_zero() {
+            info!("Invalid branch push request, revision_signature is zero");
+            return Err(Status::invalid_argument(
+                "revision_signature must be non-zero",
             ));
-            let repository_id: RepositoryId = repository.id;
+        }
 
-            let (branch_metadata, loaded) =
-                load_branch_and_head(repository.clone(), branch_id, revision).await;
-            let branch_metadata = branch_metadata?;
+        debug!(
+            {REVISION} = %revision,
+            ?access,
+            {BRANCH_ID} = %branch_id,
+            force,
+            fast_forward_merge,
+            "Handling branch push request",
+        );
 
-            let mut ctx_builder = HookContext::builder()
-                .correlation_id(correlation_id.clone())
-                .hook_point(HookPoint::BranchPush)
-                .repository(repository_id)
-                .user(user_id.clone())
-                .branch(branch_id)
-                .revision(revision)
-                .metadata(
-                    METADATA_BRANCH_NAME,
-                    branch::name(&branch_metadata).unwrap_or_default(),
-                )
-                .metadata(METADATA_IS_SERVICE_ACCOUNT, is_service_account.to_string());
+        // The fast-forward merge must build the same revision whoever pushes; narrowing its
+        // diff to the pusher's reads would change it.
+        let repository = Arc::new(RepositoryContext::new_server_context(
+            immutable_store,
+            mutable_store,
+            repository_id,
+            allow_all_repositories(),
+        ));
+        let repository_id: RepositoryId = repository.id;
 
-            if let Some(ip) = client_ip {
-                ctx_builder = ctx_builder.metadata("client_ip", ip);
-            }
+        let (branch_metadata, loaded) =
+            load_branch_and_head(repository.clone(), branch_id, revision).await;
+        let branch_metadata = branch_metadata?;
 
-            let mut hook_ctx = ctx_builder.build();
+        let mut ctx_builder = HookContext::builder()
+            .correlation_id(correlation_id.clone())
+            .hook_point(HookPoint::BranchPush)
+            .repository(repository_id)
+            .user(user_id.clone())
+            .branch(branch_id)
+            .revision(revision)
+            .metadata(
+                METADATA_BRANCH_NAME,
+                branch::name(&branch_metadata).unwrap_or_default(),
+            )
+            .metadata(METADATA_IS_SERVICE_ACCOUNT, is_service_account.to_string());
 
-            hook_dispatcher
-                .dispatch_pre(HookPoint::BranchPush, &hook_ctx)
-                .await
-                .map_err(hook_error_to_status)?;
+        if let Some(ip) = client_ip {
+            ctx_builder = ctx_builder.metadata("client_ip", ip);
+        }
 
-            let (pushed, repository_metadata) = tokio::join!(
-                async {
-                    let pushed = push_loaded(
-                        repository.clone(),
-                        local_tier.as_ref(),
-                        branch_id,
-                        revision,
-                        access,
-                        force,
-                        fast_forward_merge,
-                        history_step_size,
-                        acceleration,
-                        branch_metadata,
-                        loaded,
-                        &mut *report,
-                    )
-                    .await;
-                    report.enter(PushPhase::Respond);
-                    pushed
-                },
-                load_response_repository_metadata(hook_dispatcher, repository.clone()),
-            );
-            let PushResult {
-                success,
-                fast_forward_merged,
-                revision: resulting_revision,
-                revision_number,
-                branch_name,
-            } = pushed?;
+        let mut hook_ctx = ctx_builder.build();
 
-            instrument_provider
-                .counter("num_branches_pushed")
-                .add(1, &[]);
+        hook_dispatcher
+            .dispatch_pre(HookPoint::BranchPush, &hook_ctx)
+            .await
+            .map_err(hook_error_to_status)?;
 
-            if !success {
-                let detail = if fast_forward_merge {
-                    format!("Fast-forward merge has conflicts; branch latest: {resulting_revision}")
-                } else {
-                    format!(
-                        "Branch push is not a fast-forward; branch latest: {resulting_revision}"
-                    )
-                };
-                debug!(
-                    {BRANCH_ID} = %branch_id,
-                    branch_latest = %resulting_revision,
+        let (pushed, repository_metadata) = tokio::join!(
+            async {
+                let pushed = push_loaded(
+                    repository.clone(),
+                    local_tier.as_ref(),
+                    branch_id,
+                    revision,
+                    access,
+                    force,
                     fast_forward_merge,
-                    "Branch push rejected",
-                );
-                return Err(branch_advanced_status(resulting_revision, detail));
-            }
+                    history_step_size,
+                    acceleration,
+                    branch_metadata,
+                    loaded,
+                    &mut *report,
+                )
+                .await;
+                report.enter(PushPhase::Respond);
+                pushed
+            },
+            load_response_repository_metadata(hook_dispatcher, repository.clone()),
+        );
+        let PushResult {
+            success,
+            fast_forward_merged,
+            revision: resulting_revision,
+            revision_number,
+            branch_name,
+        } = pushed?;
 
-            lore_spawn!({
-                let user_id = user_id.clone();
-                async move {
-                    notification
-                        .branch_pushed(
-                            repository_id,
-                            branch_id,
-                            &user_id,
-                            resulting_revision,
-                            revision_number,
-                        )
-                        .instrument(span!(Level::DEBUG, "publish_notification"))
-                        .await;
-                }
-                .in_current_span()
-            });
+        instrument_provider
+            .counter("num_branches_pushed")
+            .add(1, &[]);
 
-            hook_ctx.set_revision_number(revision_number);
-            hook_dispatcher.spawn_post(HookPoint::BranchPush, hook_ctx);
-
-            let message = dispatch_response_message(
-                hook_dispatcher,
-                &correlation_id,
-                &user_id,
-                repository_id,
-                branch_id,
-                &branch_name,
-                resulting_revision,
-                repository_metadata.as_ref(),
-            );
-
+        if !success {
+            let detail = if fast_forward_merge {
+                format!("Fast-forward merge has conflicts; branch latest: {resulting_revision}")
+            } else {
+                format!("Branch push is not a fast-forward; branch latest: {resulting_revision}")
+            };
             debug!(
                 {BRANCH_ID} = %branch_id,
-                {REVISION} = %resulting_revision,
-                revision_number,
-                fast_forward_merged,
-                "Branch push response",
+                branch_latest = %resulting_revision,
+                fast_forward_merge,
+                "Branch push rejected",
             );
+            return Err(branch_advanced_status(resulting_revision, detail));
+        }
 
-            Ok(Response::new(BranchPushResponse {
-                revision_signature: resulting_revision.into(),
-                revision_number,
-                fast_forward_merged,
-                message,
-            }))
-        })
-        .await
+        lore_spawn!({
+            let user_id = user_id.clone();
+            async move {
+                notification
+                    .branch_pushed(
+                        repository_id,
+                        branch_id,
+                        &user_id,
+                        resulting_revision,
+                        revision_number,
+                    )
+                    .instrument(span!(Level::DEBUG, "publish_notification"))
+                    .await;
+            }
+            .in_current_span()
+        });
+
+        hook_ctx.set_revision_number(revision_number);
+        hook_dispatcher.spawn_post(HookPoint::BranchPush, hook_ctx);
+
+        let message = dispatch_response_message(
+            hook_dispatcher,
+            &correlation_id,
+            &user_id,
+            repository_id,
+            branch_id,
+            &branch_name,
+            resulting_revision,
+            repository_metadata.as_ref(),
+        );
+
+        debug!(
+            {BRANCH_ID} = %branch_id,
+            {REVISION} = %resulting_revision,
+            revision_number,
+            fast_forward_merged,
+            "Branch push response",
+        );
+
+        Ok(Response::new(BranchPushResponse {
+            revision_signature: resulting_revision.into(),
+            revision_number,
+            fast_forward_merged,
+            message,
+        }))
+    })
+    .await
 }

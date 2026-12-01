@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
@@ -8,15 +9,24 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use lore_base::error::Cancelled;
+use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
+
+use crate::runtime::check_cancelled;
+
 /// Counts one operation's immutable store requests by kind and records the peak number of requests
 /// in flight for each kind, and times the steps of its fragment collections.
 ///
-/// One tracker is shared by every task of an operation, so its counts cover the whole task tree
-/// however wide it fans out. It only observes and never makes a request wait.
+/// One tracker is shared by every task of an operation, so its counts and its lookup limit cover
+/// the whole task tree however wide it fans out. Only a tracker made with a lookup limit makes a
+/// request wait.
 #[derive(Default)]
 pub struct StoreRequestTracker {
     /// The per-address fragment lookups.
     lookups: InFlightCounter,
+    /// The permits for fragment lookups in flight at once, `None` for no limit.
+    lookup_permits: Option<Semaphore>,
     /// The reads of metadata blobs referenced by changed file metadata blocks.
     metadata_reads: InFlightCounter,
     /// When the first fragment collection using this tracker started.
@@ -37,9 +47,36 @@ pub struct StoreRequestTracker {
 }
 
 impl StoreRequestTracker {
-    /// Counts a fragment lookup as in flight until the returned guard is dropped.
-    pub fn track_lookup(&self) -> StoreRequestGuard<'_> {
-        self.lookups.track()
+    /// A tracker that lets at most `limit` fragment lookups be in flight at once. `limit` must not
+    /// exceed [`Semaphore::MAX_PERMITS`].
+    pub fn with_lookup_limit(limit: NonZeroUsize) -> Self {
+        Self {
+            lookup_permits: Some(Semaphore::new(limit.get())),
+            ..Self::default()
+        }
+    }
+
+    /// Waits until the lookup limit allows one more fragment lookup, then counts it as in flight
+    /// until the returned guard is dropped. Fails without counting the lookup once the current
+    /// call is cancelled, which the wait can outlast.
+    ///
+    /// The guard must not be held across an await on work that may itself track a lookup with
+    /// this tracker, or the operation can wait on itself once the limit is reached.
+    pub async fn track_lookup(&self) -> Result<LookupGuard<'_>, Cancelled> {
+        let permit = match &self.lookup_permits {
+            Some(permits) => Some(
+                permits
+                    .acquire()
+                    .await
+                    .expect("the lookup semaphore is never closed"),
+            ),
+            None => None,
+        };
+        check_cancelled()?;
+        Ok(LookupGuard {
+            _request: self.lookups.track(),
+            _permit: permit,
+        })
     }
 
     /// The most fragment lookups that were in flight at once.
@@ -311,6 +348,13 @@ impl InFlightCounter {
     fn total(&self) -> u64 {
         self.total.load(Ordering::Relaxed)
     }
+}
+
+/// A fragment lookup counted as in flight by a [`StoreRequestTracker`], and holding its lookup
+/// permit, until dropped.
+pub struct LookupGuard<'a> {
+    _request: StoreRequestGuard<'a>,
+    _permit: Option<SemaphorePermit<'a>>,
 }
 
 /// A request counted as in flight by a [`StoreRequestTracker`] until dropped.

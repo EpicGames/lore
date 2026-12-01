@@ -83,7 +83,11 @@ pub async fn create_test_branch(
         false,
         branch::DEFAULT_HISTORY_STEP_SIZE,
         lore_server::grpc::server::RevisionListAcceleration::default(),
-        &mut branch_push::PushReport::new(branch_push::PushHandler::Legacy, Default::default()),
+        &mut branch_push::PushReport::new(
+            branch_push::PushHandler::Legacy,
+            Default::default(),
+            branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("Failed to push latest revision")

@@ -17,6 +17,7 @@ use lore_revision::state::StateData;
 use lore_revision::state::allow_all_repositories;
 use lore_server::cache::revision::*;
 use lore_server::grpc::get_write_token;
+use lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT;
 use lore_server::grpc::handlers::branch_push::PushHandler;
 use lore_server::grpc::handlers::branch_push::PushReport;
 use lore_server::grpc::server::RevisionListAcceleration;
@@ -832,7 +833,11 @@ mod resolve_revision_number {
                 false,
                 STEP_ONE_HUNDRED,
                 BOTH,
-                &mut PushReport::new(PushHandler::Legacy, Default::default()),
+                &mut PushReport::new(
+                    PushHandler::Legacy,
+                    Default::default(),
+                    DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                ),
             )
             .await
             .expect("push revision")
@@ -866,7 +871,11 @@ mod resolve_revision_number {
             false,
             STEP_ONE_HUNDRED,
             BOTH,
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push jump revision");
