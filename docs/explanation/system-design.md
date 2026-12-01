@@ -43,6 +43,9 @@ problems - as legible as a reader can make it without reading the source code.
 
 ### 1. Introduction
 
+This section sets out what Lore is, who the document is written for, and the recurring
+terminology the rest of the document depends on.
+
 #### 1.1 What Lore is
 
 Lore is a centralized version control system designed to scale along every axis - number of files,
@@ -62,8 +65,8 @@ and other small bookkeeping, lives in a separate, smaller key-value store. The v
 subsystem uses both: a repository is a Merkle tree of files and directories whose nodes and content
 live in the immutable store, while branch pointers and name lookups live in the mutable store.
 
-Files larger than a threshold are split into chunks, content-defined or fixed-size as the
-application chooses, so that a single edit inside a multi-gigabyte file re-uploads only the
+Files larger than a threshold are split into chunks, content-defined via FastCDC or fixed-size
+depending on file type, so that a single edit inside a multi-gigabyte file re-uploads only the
 changed chunks and any byte range can be read without materializing the whole file. Clients hold
 only the data they actively use; the rest is fetched lazily from the remote - a deployment of one or
 more server processes with optional cache and replica tiers - where strict per-repository access
@@ -101,17 +104,18 @@ it first becomes load-bearing.
 
 - **Repository.** A versioned tree of files and directories under a single access boundary. In the
   storage layer, one repository corresponds to one *partition*.
-- **Partition.** An opaque identifier that scopes content in the storage layer. Authorization binds
-  a session to a partition; content lookups are partition-scoped. Partitions are the access
-  boundary.
+- **Partition.** A 16-byte opaque identifier that partitions content in the storage layer.
+  Authorization binds a session to a partition; content lookups are partition-scoped. Partitions are
+  the access boundary.
 - **Remote / backend / deployment.** The collective remote environment for a repository - one or
   more Lore server processes, edge caches, read replicas, and storage tiers, operated as a unit. The
   terms *remote*, *backend*, *deployment*, and (when unqualified) *a server* are used
   interchangeably throughout this document. An individual server process is named explicitly when
   the distinction matters.
-- **Instance.** A local working directory of a repository, with an identity of its own. Multiple
-  instances of the same repository can coexist on a machine, sharing a single shared store while
-  keeping independent working trees, views, staged state, and current branches.
+- **Instance.** A local working directory of a repository, identified by a UUIDv7 stored in
+  `.lore/instance`. Multiple instances of the same repository can coexist on a machine, sharing
+  a single shared store while keeping independent working trees, views, staged state, and
+  current branches.
 - **Shared store.** A single on-disk immutable + mutable store referenced by one or more
   instances on a machine. Multiple instances over the same shared store share fragment storage
   and cached content but maintain independent per-instance state.
@@ -121,11 +125,12 @@ it first becomes load-bearing.
 - **Version control subsystem.** Revisions, branches, merging, staging, sync, push, diff, query -
   the version control layer built on top of the storage subsystem and exposed through its own public
   API.
-- **Hash.** The BLAKE3 hash of a content payload. Lore's address function throughout.
-- **Context.** An opaque tag carried alongside a content hash. Used for tracking identity (for
-  example, the file ID for moves, copies and obliteration scope). Context is *not* an access
-  boundary.
-- **Address.** The pair (hash, context), used to identify a fragment in the immutable store.
+- **Hash.** A 32-byte BLAKE3 hash of a content payload. Lore's address function throughout.
+- **Context.** A 16-byte opaque tag carried alongside a content hash. Used for tracking identity
+  (e.g. file ID for move/copy and obliteration scope). Context is *not* an access boundary, it is a
+  deduplication construct.
+- **Address.** The pair (hash, context), 48 bytes, used to identify a fragment in the immutable
+  store.
 - **Fragment.** A unit of content stored in the immutable store, addressed by hash. A fragment can
   hold a raw payload or a list of references to other fragments (recursive fragmentation).
 - **Fragment reference.** An entry in a fragment list, recording the hash of a child fragment and
@@ -142,15 +147,17 @@ it first becomes load-bearing.
   between two separate remotes.
 - **Node / node block.** Fixed-size record (a file or directory entry) and the fixed-size container
   that groups them. The serialization unit of the Merkle tree.
-- **View.** Inbound filter declaring the sparse subset of the repository materialized to disk.
+- **View** (`.lore/view`). Inbound filter declaring the sparse subset of the repository materialized
+  to disk.
 - **Ignore** (`.loreignore`). Outbound filter declaring paths excluded from staging and committing.
 - **Stage.** To mark a file's change for inclusion in the next revision. Staging records intent and
   does not produce fragments; committing does.
 - **Dirty.** A flag on a tree node indicating that the file at that path differs from the committed
   revision. Orthogonal to staging: a file can be dirty, staged, or both.
-- **Staged anchor.** A per-instance pointer to the state tree that records the instance's dirty and
-  staged changes against the committed revision. Neither the anchor nor the tree is ever sent to
-  the remote.
+- **Staged anchor.** A per-instance pointer in the local mutable store to the state tree that
+  records the instance's divergence from the committed revision. The state tree itself is
+  content-addressed in the immutable store and persists both dirty and staged flags; neither the
+  anchor nor the tree is ever transmitted to the remote.
 - **Link.** A reference from one repository to a specific subset and revision of another, mounted at
   a path. Each linked repository is its own partition with its own access control. Links are part of
   the committed revision: every instance on a revision sees the same links.
@@ -205,13 +212,16 @@ excellent.
 
 #### 2.3 Where existing systems fall short for these workloads
 
-*Git* has moved in the directions Lore cares about: partial clone combined with sparse checkout
-gives a lazy-fetch workspace, and the wire protocol is formally versioned. The remaining gaps matter
-for the workloads above. Multi-gigabyte files are still handled out of band through LFS rather than
-as first-class content. Sparse checkout below directory granularity exists only in a deprecated
-mode, and the sparse-and-partial combination fails offline whenever a command needs content it
-doesn't hold locally. Deduplication of binary content is bounded by pack delta heuristics, and
-multi-tenant hosting is left entirely to adjacent infrastructure.
+*Git* has moved in the directions Lore cares about. Partial clone (`--filter=blob:none`) combined
+with sparse checkout gives a real lazy-fetch workspace, and the wire protocol is formally versioned
+(`protocol.version=2`, with capability negotiation). The remaining gaps matter for the workloads
+above: multi-gigabyte files are still handled out of band via LFS rather than as first-class
+content; sparse checkout's sub-directory (file-pattern) granularity exists only in the deprecated
+non-cone mode, with cone mode pinned to directory boundaries; the sparse-and-partial combination is
+still flagged experimental and has sharp edges in offline use, since commands that reach for blobs
+outside the sparse specification attempt on-demand fetches and fail without a server; deduplication
+of binary content is bounded by pack delta heuristics; and multi-tenant hosting is left entirely to
+adjacent infrastructure.
 
 *Perforce* requires server round-trips for normal operations: opening a file for edit, listing
 changes, syncing. Offline work is possible but awkward, and reconciling out-of-band changes is a
@@ -246,7 +256,8 @@ something that already exists.
 
 ### 3. Goals and Non-Goals
 
-Lore commits to a specific set of properties and explicitly excludes others.
+Lore commits to a specific set of properties and explicitly excludes others. The remainder of this
+document is in service of these commitments; this section names them.
 
 #### 3.1 Design goals
 
@@ -309,13 +320,18 @@ use, modification, embedding, or independent reimplementation.
 the remote, not directly.
 
 **Adversarial-server threat model.** Clients hash-validate every fragment they receive, so content
-tampering is detectable end-to-end regardless of who served the bytes, unless the caller declares
-its server trusted. The trust clients place in the server is narrower - that it correctly reports
-the latest revision of a branch, the name-to-ID mappings, and the access decisions for the session -
-and that trust is bounded by the server's authentication and authorization model. Lore does not aim
-to defend against a server that is itself adversarial about its own pointers or permissions.
+tampering is detectable end-to-end regardless of who served the bytes; a command that declares its
+server trusted (`--trust-remote`) gives that up. The trust clients place in the server is
+narrower - that it correctly reports the latest revision of a branch, the name-to-ID mappings, and
+the access decisions for the session - and that trust is bounded by the server's authentication
+and authorization model. Lore does not aim to defend against a server that is itself adversarial
+about its own pointers or permissions.
 
 ### 4. Conceptual Model
+
+Before the architecture, the mental models the rest of the document leans on: how Lore splits into
+storage and version control subsystems, the two stores inside the storage subsystem, content
+addressing, the revision graph, the Merkle tree, and where mutability lives.
 
 #### 4.1 Two subsystems: storage and version control
 
@@ -382,7 +398,7 @@ A revision's tree of files and directories is itself a Merkle tree. Each file no
 from the file's content (directly, or via a fragment list when the file is large enough to be
 split). Each directory node's hash derives from its children's names and hashes. The root hash
 uniquely identifies the entire repository state - every byte of every file in the revision is
-reachable and verifiable from a single root hash.
+reachable and verifiable from a single 32-byte root hash.
 
 This is the structure that makes structural deduplication free. Two revisions that differ in one
 file share every node not on the path from the root to that file, and "share" here means the same
@@ -403,8 +419,11 @@ concerns. Everything else can be replicated, cached, and verified independently.
 
 ### 5. Architecture Overview
 
-The same library code runs on both sides of the network and in both client and server roles;
-what differs is which layers are exposed and where the wire boundary sits.
+§4 established the concepts; this section translates them into running software. The same library
+code runs on both sides of the network and in both client and server roles; what differs is which
+layers are exposed and where the wire boundary sits. This section walks the layered stack, the
+client/server boundary, and the composition primitives - links and layers - that let multiple
+repositories function as one.
 
 #### 5.1 The layered view
 
@@ -412,7 +431,7 @@ Lore has two parallel stacks - one on each side of the network - that share the 
 subsystems and communicate over the storage protocol. The server is not a layer beneath the client;
 it is a peer that implements the server end of the remote services for both subsystems.
 
-```text
+```
             Client side                             Server side
 +---------------------------------+   +---------------------------------+
 |  Tools (CLI, IDE)               |   |                                 |
@@ -430,8 +449,10 @@ it is a peer that implements the server end of the remote services for both subs
 ```
 
 The two subsystems - storage and version control - are the same on both sides. On the client side,
-the *public API* (§6) is Lore's primary external artifact; the CLI, IDE integrations, and any other
-application using Lore from outside are tools built on top of it.
+the *public API* is Lore's primary external artifact: the C header is the canonical interface, and
+language bindings (Rust, Python, JavaScript, etc.) are equivalent surfaces over the same operations
+- two sides of the same coin. The CLI, IDE integrations, and any other application using Lore from
+outside are tools built on top of that API.
 
 The server side is structurally similar but the public API is not in its path. *Server services* are
 internal to Lore - they terminate the network protocol, authenticate sessions, enforce policy, and
@@ -460,11 +481,12 @@ keyed blob storage.
 
 The mutable store holds the small set of pointers and names that cannot be content-addressed -
 latest pointers, name-to-ID mappings, repository catalog entries. Its API is intentionally narrow:
-`load`, `store`, `cas`, `list`. The store is small in volume but large in consequence: concurrent
-pushes to one branch serialize on it (§9.4). Backend implementations differ mostly in how they
-implement the `cas` (compare-and-swap) primitive (a conditional swap on a single key, a
-transactional row update, and others); the choice of backend is largely a question of how the
-deployment wants to handle consistency and failover at this point.
+`load`, `store`, `cas`, `list`. The store is small in volume but large in consequence: it is the
+only place in the architecture where two clients pushing to the same branch must serialize against
+each other. Backend implementations differ mostly in how they implement the `cas` (compare-and-swap)
+primitive (a conditional swap on a single key, transactional row update, etc.); the choice of
+backend is largely a question of how the deployment wants to handle consistency and failover at
+this point.
 
 #### 5.4 The version control subsystem
 
@@ -530,12 +552,13 @@ question of where a piece of composition belongs - in the revision (link) or on 
 
 ### 6. API-First Design
 
-The API is Lore's primary artifact.
+The API is Lore's primary artifact. This section unpacks what that commitment means in practice and
+the discipline it imposes.
 
 #### 6.1 The API is the primary artifact
 
 The C header is the canonical interface to Lore. It exposes both subsystems - storage and version
-control - through a flat C ABI. Language bindings (Rust, Python, JavaScript, and others) wrap the same
+control - through a flat C ABI. Language bindings (Rust, Python, JavaScript, etc) wrap the same
 operations, with the same semantics, in the idiom of each language. The C header and the bindings
 are two sides of the same coin: bindings do not extend the API, and the C header does not constrain
 the bindings beyond the operations they all share.
@@ -578,15 +601,21 @@ revision involved. An application opens a storage handle and operates on content
   content that must be fetched from or pushed to a peer storage service. The handle is the unit of
   access; nothing about revisions or working trees is required to obtain one.
 - *Content operations.* Through the handle, an application writes and reads content-addressed
-  fragments, copies a fragment from one partition to another, uploads local content to the remote,
-  and obliterates content. Content the local store knows the remote holds isn't uploaded again, and
-  a write can first ask the remote, so that it uploads only what the remote lacks.
+  fragments, copies a fragment from one partition to another, uploads not-yet-durable local
+  content to the remote, and obliterates content. A read that fetches a fragment from the remote
+  writes it to the local store as held by the remote: with its payload where the read caches it
+  or the fragment asks for that, and as an entry without its payload otherwise, so a later write
+  of the same content uploads nothing. A metadata query the remote answers writes the fragment
+  the same way, without its payload. A write to the remote can first ask whether the remote
+  already holds each fragment at its exact address, and send no payload for one it holds: a store
+  that knows nothing of content the remote has, such as one on a fresh machine, then uploads only
+  what the remote lacks, at the cost of a round trip per fragment.
 - *File ingest and extract.* The same handle reads a file directly into content-addressed
   fragments - chunking and hashing it through the storage subsystem's own machinery (§8) - and
   writes a stored payload straight back to a filesystem path, without the caller assembling bytes
-  in memory or implementing chunking itself. An interrupted write of large content to a path
-  resumes on a retry (§14.4). This is the bridge that lets storage back an asset or build pipeline
-  directly.
+  in memory or implementing chunking itself. A large write of content, or of a range of it, to a
+  path that is interrupted resumes on a retry of the same content and range (§14.4). This is the
+  bridge that lets storage back an asset or build pipeline directly.
 - *Metadata probe.* An application can fetch a fragment's metadata - its size, flags, and
   compression - without paying for the payload bytes, to decide whether content is present or
   worth fetching before committing to the transfer.
@@ -598,24 +627,34 @@ failed without serializing on a single result.
 Two properties make this standalone surface worth exposing.
 
 It is *multi-tenant-safe storage with full deduplication, by construction*. Every operation is
-scoped to a partition (§7.3), the access boundary, while identical content underneath occupies a
-single physical slot however many partitions reference it. Possessing a hash is never sufficient
-to reach content in a partition the session isn't entitled to (§17.5, §17.6). Storage cost is
-per-byte; access is per-partition.
+scoped to a partition (§7.3), and the partition is the access boundary: a session bound to one
+partition cannot read, write, copy into, or probe another, even when both hold identical bytes.
+Underneath that boundary the store deduplicates aggressively - identical content occupies a
+single physical slot regardless of how many partitions reference it - but deduplication never
+crosses the access boundary at the API: possessing a hash is never sufficient to reach content
+in a partition the session is not entitled to (§17.5, §17.6). Storage cost is per-byte; access
+is per-partition; the two are decoupled without compromising either.
 
-It is *completely independent of version control*. The storage API deals only in partitions,
-addresses, fragments, and bytes. An application that needs content-addressed, deduplicated,
-access-controlled blob storage - a build cache, an asset pipeline, a backup target, an artifact
-service - can use Lore purely as a storage system. The version control subsystem is one such
-consumer of the storage API, not a privileged layer with private access to it.
+It is *completely independent of version control*. The storage API knows nothing about revisions,
+trees, branches, staging, or merging - it deals only in partitions, addresses, fragments, and
+bytes. An application that needs content-addressed, deduplicated, access-controlled blob storage -
+a build cache, an asset pipeline, a backup target, a multi-tenant artifact service - can use Lore
+purely as a storage system and never touch the version control subsystem. The version control
+subsystem is then one such consumer of the storage API among many, not a privileged layer with
+private access to it.
 
 The revision tree and revision graph APIs (§6.2) work through the storage handle the storage API
 opens, so a pipeline goes from content to branches without a repository instance. The revision tree
-API loads one revision's tree, edits it in memory, and commits it; the revision graph API works on a
-repository's branches and revisions. All three surfaces share the handle's local stores and its
-remote, so a revision tree adds content by the address the storage API stored it under, and a commit
-of the tree moves the branch latest the revision graph API reads. A revision tree doesn't take
-content stored with its holes skipped (§8.5).
+API loads one revision's tree from a storage handle and a repository ID, edits it in memory, and
+commits it. The revision graph API works on a repository's branches and revisions from the same two
+values, with no handle of its own. All three surfaces use the handle's local stores, reach the
+remote through the handle's remote endpoint, and trust it as the handle does. So a revision tree
+adds content by the address the storage API stored it under. Committing it moves the branch's latest
+in the handle's local mutable store, where the revision graph API reads it. The revision tree API
+loads a revision the revision graph API resolves, by its hash. The handle counts the storage and
+revision graph calls in flight, and closing it waits for them before it flushes the stores. A
+revision tree holds the handle's stores past a close, until the tree itself is closed. A revision
+tree does not support content stored with its holes skipped (§8.5).
 
 #### 6.4 Specifications behind the API
 
@@ -632,8 +671,8 @@ independently of the canonical implementation. Lore publishes:
 
 These specifications are versioned. Every fragment carries its format version; every revision state
 carries its format version; every protocol header carries its protocol version. Compatibility
-between two implementations is a question of which versions each supports, managed at the spec
-level; there is no "build N matches build N" hidden contract.
+between two implementations is a question of which versions each supports, managed at the spec level
+- there is no "build N matches build N" hidden contract.
 
 #### 6.5 The discipline this imposes
 
@@ -680,64 +719,11 @@ older version has written. Data committed to a Lore repository today remains rea
 future Lore release - the format may grow with new fields, opcodes, or compression options, but old
 payloads stay intelligible to new code. Data written into Lore does not age out.
 
-#### 6.8 Cancellation
-
-A host that embeds Lore needs to stop a call it started, such as a sync the user abandons, and keep
-working in the same process. Every call, synchronous or asynchronous, takes a *cancel token* the
-same way: the caller passes the token with the call and cancels the token from any thread. One token
-can cover several calls, such as the calls of one job. A token stays canceled, so a call that starts
-with a canceled token completes at once as canceled, unless it's one of the calls below that ignore
-a cancel.
-
-**A cancel is a request.** The library never abandons a call midway. A canceled call stops at the
-next point the library has chosen as safe, lets the work in flight finish, and runs the steps that
-leave the instance consistent. How long a cancel takes depends on that work, not on the work left.
-It then ends as every call ends: its `COMPLETE` event reports it as canceled, and `END` follows as
-its last event. A call that finished first, or was past its last point to stop, reports its normal
-status. So *canceled* always means the operation didn't run to its end. Stopping this way keeps
-`COMPLETE` meaning for a canceled call what it means for any other: the call's own work has ended,
-and the caller can reuse the memory it lent the call. A call that sets up a notification
-subscription is the exception: notifications keep arriving after its `COMPLETE`, and its callback
-stays in use until `END`.
-
-**A cancel leaves what a crash leaves.** On disk and on the remote, a canceled call gives the
-guarantee Lore gives when a process dies partway through an operation (§16): the stores are intact,
-and the records Lore keeps for an instance are consistent. Records that belong together, such as
-those that publish a commit, are written in one indivisible step. A cancel waits for a step that has
-started. Within the process, the next call finds what a new process started at that point would
-find.
-
-A call that stops at a cancel has one of three outcomes. A read-only query or read has *no effect* a
-later call can observe. A call that changes the working tree, the instance or a store can stop
-*partway*: a canceled sync can leave a working tree that holds files of both revisions. A batch
-call, such as a storage call, is *partial and reported*: its per-item events report each item's
-outcome. Lore doesn't finish a canceled call for the caller, and doesn't undo it. A working tree
-can't be rolled back the way a database rolls back a transaction, and a crash or a failed call can
-already leave every state a cancel leaves.
-
-**The server never sees a cancel.** If a cancel comes before a call sends a request that changes the
-remote, the call stops without sending it. Once the request is sent, the call waits for the answer
-and records it, so a cancel never loses an answer that arrives. A call can stop between two such
-requests, except where they belong together and run as one indivisible step.
-
-**Some calls ignore a cancel.** A short, bounded call that would leave something worse if stopped
-partway runs to its end whatever its token says. The call that closes a handle is one. So a host can
-make its cleanup calls with the token of the job it canceled.
-
-**A relayed call is canceled through the service.** A call that the Lore *service process*, the
-long-running `lore` process that carries out calls for the other processes on a machine, runs for a
-client is canceled the same way. The client passes the cancel on to the service, which cancels the
-call there, and the call's remaining events travel back to the client as before. The client
-completes the call only when the service has.
-
-**Shutdown stops calls the same way.** `lore_shutdown` has the library refuse new calls from the
-moment it starts. It cancels every running call and ends every notification subscription, then waits
-a bounded time for all the calls to end. Where a call is still running at the bound, shutdown
-doesn't end the library and says so, and the caller can call it again.
-
 ### 7. Content-Addressed Immutable Storage
 
-The immutable store is the foundation that everything else in Lore is built on.
+The immutable store is the foundation that everything else in Lore is built on. This section
+explains how content addressing is implemented in detail: the address structure, the role of
+partitions and context, and the on-disk vs on-wire format split.
 
 #### 7.1 How content addressing works
 
@@ -757,11 +743,13 @@ serially is unacceptable). BLAKE3 satisfies all three: faster than SHA-256 on lo
 competitive with non-cryptographic hashes on short ones, and structured as a Merkle tree
 internally so that parallel hashing comes naturally.
 
-The 256-bit output makes collisions negligible at any plausible repository size.
+The 256-bit output is large enough that collision risk is negligible across any plausible
+repository size: a workload would need on the order of 2^128 fragments before the birthday bound
+becomes a concern, which is many orders of magnitude beyond any conceivable repository.
 
 #### 7.3 Partitions: access boundaries, not content addresses
 
-A *partition* is an opaque identifier that scopes content in the immutable store. From the
+A *partition* is a 16-byte opaque identifier that scopes content in the immutable store. From the
 API, the partition is the access boundary: a session bound to partition A cannot look up
 fragments registered to partition B, even if both partitions have fragments with the same hash.
 Authorization on a session is bound to a partition.
@@ -778,7 +766,7 @@ different things.
 
 #### 7.4 Context: identity that travels with bytes
 
-A *context* is an opaque tag carried alongside a content hash. Where the hash answers
+A *context* is a 16-byte opaque tag carried alongside a content hash. Where the hash answers
 "what bytes are these?", the context answers "what entity is this fragment part of?". Context is
 not an access boundary - that role belongs to the partition - and it does not change what is
 stored; the same payload bytes are still deduplicated under the same hash. Context is metadata
@@ -790,14 +778,15 @@ per-file ID assigned at file creation; that ID is the context for every fragment
 the file. Version-control bookkeeping uses the (hash, context) pair to track moves, copies, and
 obliteration scopes without breaking the underlying dedup.
 
-The context is generic: any tag chosen by the caller of the storage subsystem. The
+The context is generic: any 16-byte tag chosen by the caller of the storage subsystem. The
 version control subsystem uses it primarily for file identity, but the storage subsystem itself
 doesn't care what it means.
 
 #### 7.5 The address: hash plus context
 
-A complete *address* in the immutable store is the pair (hash, context). This is the unit by which
-fragments are stored, looked up, transferred, and obliterated.
+A complete *address* in the immutable store is the pair (hash, context) - 32 bytes for the
+BLAKE3 hash, 16 bytes for the context, 48 bytes total. This is the unit by which fragments are
+stored, looked up, transferred, and obliterated.
 
 Two fragments with the same address are the same fragment. Two fragments with the same hash but
 different contexts are distinct: they share a payload (deduplicated under the hood) but track
@@ -812,14 +801,14 @@ The on-disk format and the on-wire format are not the same shape, by design.
 On disk, fragments are stored in *packfiles* - large append-only files, each holding many
 fragments back-to-back, with an index from address to offset. Packfiles amortize per-file syscall
 and metadata costs across many fragments, which matters because a single revision can reference
-millions of small fragments.
+millions of small fragments. The index is mmappable and supports random lookup in constant time.
 
 On the wire, fragments travel individually. Each one carries a small header with its size, flags,
 and compression marker, followed by its payload. There is no notion of a packfile in the
 protocol.
 
 The split exists because the two contexts have different optimization goals. On disk, the goal
-is locality and amortized I/O: many fragments per file, indexed lookup, append-only writes.
+is locality and amortized I/O: many fragments per file, mmappable indexes, append-only writes.
 On the wire, the goal is independence, parallelism, and resumability. Independent fragments can
 be transferred in any order, in parallel across multiple connections; the server handles them out
 of order and returns responses as soon as each fragment is ready, without serializing on a
@@ -835,7 +824,9 @@ format is what the protocol specifies, and is what conformant implementations mu
 ### 8. Chunking and Fragmentation
 
 The immutable store stores fragments by hash, but a file can be much larger than a single
-fragment.
+fragment. This section explains how Lore splits large files into chunks, why two strategies are
+needed, how the resulting fragment lists themselves are kept manageable, and how compression
+fits in without disturbing the addressing model.
 
 #### 8.1 Why chunking
 
@@ -867,9 +858,11 @@ identical to the unmodified file except in the immediate neighborhood of the cha
 is trivial (no rolling hash, no scanning), and the address of any byte range is computable from
 the byte offset alone without reading the file.
 
-Each strategy is the right answer for some content and the wrong answer for others. Both keep
-chunks within the protocol's fragment-size threshold (§18.3); any payload that exceeds it is
-itself fragmented through the recursive scheme of §8.4.
+Each strategy is the right answer for some content and the wrong answer for others. In the
+canonical implementation, FastCDC targets a 64 KiB average chunk with a 32 KiB floor and a
+256 KiB ceiling; fixed-size chunking can be configured to any size up to that same 256 KiB
+ceiling. The ceiling is the protocol-level fragment-size threshold (§18.3) - any payload that
+exceeds it is itself fragmented through the recursive scheme of §8.4.
 
 #### 8.3 Tradeoffs and per-content-type policy
 
@@ -880,18 +873,30 @@ in place: all of these benefit from CDC. The cost is that chunk boundaries depen
 finding them requires scanning the bytes - chunking a fresh file is O(file size), and dedup
 requires re-running the chunker on bytes that may already exist somewhere in the store.
 
-CDC carries a subtler cost. Keeping an edit sparse means reusing the previous chunk boundaries
-where the content hasn't changed; run from scratch over a modified file, the rolling hash can place
-different boundaries in unchanged regions and defeat the dedup. Reusing prior boundaries costs
-canonicality: the address of a CDC-chunked file depends on its chunking history, so the same
-content can have several legitimate addresses, and different addresses don't imply different
-content.
+CDC carries a subtler cost. Truly sparse writes require *reusing the previous chunk boundaries*
+where the content has not changed; otherwise the rolling hash, run from scratch over a modified
+file, can match its magic pattern at different points than before, producing different boundaries
+in regions that did not actually change. The result is a cascade of new chunks across unchanged
+content, defeating the dedup CDC was supposed to deliver. Implementations therefore use a
+temporal-coherence strategy: when re-chunking, reuse the prior boundaries where the bytes are
+unchanged, falling back to fresh CDC only where the content has shifted.
+
+Reusing prior boundaries preserves dedup but costs canonicality. The address of a CDC-chunked
+file depends on its chunking history, not on the bytes alone: re-chunking the same file from
+scratch can produce a different top-level hash than incremental re-chunking that reused prior
+boundaries. The same content can therefore have multiple legitimate addresses. Formally, with
+CDC the property `address(A) != address(B) => content(A) != content(B)` ("different addresses
+imply different content") does not hold.
 
 Fixed-size chunking is the right answer when canonical addressing matters more than dedup
-robustness. Boundaries depend on offset alone, so at one chunk size the same content stored whole
-always has the same address (§8.5), and the address of the chunk at any offset can be computed
-from that chunk's bytes alone. The cost is that dedup holds only for aligned, identical
-regions: an insertion shifts every later boundary.
+robustness, or when the property above must hold. Boundaries are determined by offset alone, so
+the same content always produces the same chunks and therefore the same top-level hash,
+regardless of chunking history. The address is canonical - one piece of content has exactly one
+address - and `address(A) != address(B) => content(A) != content(B)` holds for content stored
+without its holes skipped (§8.5). A chunk at offset 12 GiB has a deterministic address that any
+party can compute by reading just that chunk's bytes. The cost is that dedup is preserved only
+for aligned, identical regions; an insertion at the beginning of a file shifts every subsequent
+boundary, and no chunk after the insertion deduplicates with the original.
 
 Lore offers both strategies; the choice for any given content is made by the application calling
 the storage subsystem, not by Lore itself. An application can map content types to strategies in
@@ -922,20 +927,26 @@ A *fragment reference* in a fragment list records two things: the hash of the re
 and the byte offset it represents in the reassembled content. The offset is what makes sparse
 reads possible.
 
-Fragment references in a list are kept strictly ordered by offset, so the list is indexable: the
-fragment covering any offset can be found without materializing the file. Reading a byte range
-fetches only the fragments that overlap the range - typically a small fraction of the file - and
-those fragments can be fetched in parallel and processed out of order, since each is independent of
-the others. Sparse reads scale with the requested range, not with the file size.
+Fragment references in a list are kept strictly ordered by offset, so the list is indexable: a
+binary search can find the fragment covering any given offset in O(log n) time without
+materializing the file (the current implementation is linear but can be improved to take
+advantage of this). Reading a byte range fetches only the fragments that overlap the range -
+typically a small fraction of the file - and those fragments can be fetched in parallel and
+processed out of order, since each is independent of the others. Sparse reads scale with the
+requested range, not with the file size.
 
-A reference can also be a *hole*: a range that holds no data and reads as zeros. A sparse file, such
-as a disk image, can be stored with its holes skipped, so each hole costs one reference however
-large it is. Fixed-size chunks wholly inside the data keep the addresses they have in the file
-stored whole, so that data still deduplicates against it. Holes come from what the file system
-reports, never from reading the content, so zeros written to a file are data like any other, unless
-the file system leaves them unallocated. A file stored with its holes skipped and a copy with zeros
-written over those holes therefore read the same but have different addresses. Writing the content
-back to a file leaves its holes as holes wherever the file system supports them.
+A reference can be a *hole*: it names no fragment, and stands for a range holding no data, which
+reads as zeros. A file the file system holds mostly as holes, such as a disk image, can be stored
+with its holes skipped: only the ranges the file system holds data for are read, chunked and stored,
+and each hole between them costs one reference, however large it is. Zeros written to the file are
+data, stored as any other content, so a file with a hole and the same file with zeros written over
+it are different content with different addresses, unless the file system itself leaves those
+written zeros unallocated: then they are a hole, as Lore never reads content to decide what is a
+hole. A fixed-size chunk wholly inside the data has the address it has without the holes skipped,
+so that data deduplicates against the same file stored whole. Writing the content to a file leaves
+its holes as holes wherever the file system supports them, a resumed write included (§14.4), and
+writes every range of data, zeros included. Readers of the storage API see zeros for a hole, but
+fragment delivery passes it on as a hole.
 
 #### 8.6 Compression as an orthogonal concern
 
@@ -954,7 +965,9 @@ content-addressed model.
 ### 9. The Mutable Store
 
 The immutable store handles everything that's content-addressable; the mutable store handles
-everything that isn't.
+everything that isn't. This section unpacks the latter: what lives there and why, how the local
+and remote stores diverge and reconverge, why branch identity is decoupled from branch name, and
+how a single compare-and-swap primitive (`cas`, §9.4) gives Lore its atomic state transitions.
 
 #### 9.1 What lives in the mutable store and why
 
@@ -963,20 +976,39 @@ current state of branch main", because the answer changes over time, and a hash 
 no longer a hash of anything. Talking about *current*, *latest*, or *named* requires a layer
 that maps stable identifiers to current values. That is what the mutable store is for.
 
-Branches, repositories and scopes (§9.3), except a repository's default scope, each keep the same
-two kinds of entry:
+The contents fall into a few categories.
 
-- *Per ID*: a *metadata pointer*, referring to a content-addressed metadata blob in the immutable
-  store, and for a branch its *latest pointer* (the most recent revision hash).
-- *Per name*: a *name-to-ID mapping* resolving a name, like `main`, to the opaque ID.
+For branches:
+
+- *Per branch ID*: a *latest pointer* (most recent revision hash) and a *metadata pointer*
+  (referring to a content-addressed metadata blob in the immutable store).
+- *Per branch name*: a *name-to-ID mapping* resolving each branch name (like `main`) to its
+  opaque branch ID.
+
+For repositories:
+
+- *Per repository ID*: a *metadata pointer* (referring to a content-addressed metadata blob in
+  the immutable store).
+- *Per repository name*: a *name-to-ID mapping* resolving repository names to their opaque IDs.
+
+For scopes, stored the way branches are:
+
+- *Per scope ID*: a *metadata pointer* (referring to a content-addressed metadata blob that holds
+  the scope's name, creator and creation time).
+- *Per scope name*: a *name-to-ID mapping* resolving each scope name to its opaque scope ID,
+  with the generation of the claim that wrote the mapping after the ID, so that a release of the
+  name takes only that claim.
+
+A repository's default scope has an ID derived from the repository's and no entries at all. Only
+the server writes scope entries, through the scope requests of the repository service: the
+generic mutable-store writes refuse both scope key types, as they refuse repository and branch
+metadata and branch latest pointers.
 
 The pattern across every entry is the same: a small key that names a piece of mutable state, a
 value that is either an inline pointer (a hash or an address) or another opaque identifier. The
 mutable store does not hold the metadata *bodies*; those are content-addressed and live in the
 immutable store. The mutable store holds only *which* immutable blob is currently in effect,
-plus the lookups needed to find blobs by name or ID. On the remote, branch latest pointers,
-metadata pointers and scope entries change only through the requests that check their rules,
-never through a generic write of the key.
+plus the lookups needed to find blobs by name or ID.
 
 Like the immutable store, the mutable store is partition-scoped. Every mutable key lives in
 exactly one partition; two keys with the same name in different partitions coexist as distinct
@@ -986,8 +1018,9 @@ entire storage subsystem, not just the content-addressed half.
 
 What's missing from this list is instructive. There is no enumerable list of revisions or
 fragments; revisions live in the immutable store and fragments are addressed by hash, not
-listed. All metadata about a revision is part of the revision's serialized state, which is itself
-immutable. The mutable store contains *only* what cannot be expressed by content addressing.
+listed. There is no per-revision metadata that varies over time; all metadata about a revision
+is part of the revision's serialized state, which is itself immutable. The mutable store
+contains *only* what cannot be expressed by content addressing.
 
 #### 9.2 Local and remote, both canonical
 
@@ -1016,33 +1049,34 @@ at sync points, not continuously.
 
 #### 9.3 Identity vs name
 
-A repository, a branch and a scope in Lore each have two identifiers: a stable opaque *ID* and a
-human-readable *name*. The name-to-ID mapping is itself a mutable-store entry; the per-ID entries
-(latest pointer, metadata pointer) hang off the ID, not the name.
+A repository and a branch in Lore each have two identifiers: a stable opaque *ID* (a UUIDv7)
+and a human-readable *name*. The name-to-ID mapping is itself a mutable-store entry; the
+per-ID entries (latest pointer, metadata pointer) hang off the ID, not the name.
 
 The decoupling matters. A branch ID never changes for the lifetime of the branch; it is what
-identifies the branch's history. A branch name is a label that can be archived (the mapping is
-removed; the metadata and latest pointer stay), restored (the mapping is put back), or reused (a
-new branch can take the name of an archived one without clobbering the archived branch's history).
-Tools that need to refer to a branch unambiguously refer to it by ID; tools that present the
-branch to a person use the name and let the mutable store resolve it.
+identifies the branch's history. A branch name is a label that can be archived (the
+name-to-ID mapping is removed and the metadata records the archive; the metadata and latest
+pointer stay), restored (the mapping is put back and the metadata records the
+restore), or reused (a new branch can take the name of an archived one without clobbering the
+archived branch's history). Tools that need to refer to a branch
+unambiguously refer to it by ID; tools that need to present the branch to a human user
+use the name and let the mutable store resolve it.
 
-A *scope*, a group of branches that share each file's lock, has the same lifecycle: archiving it
-removes its name's mapping and keeps its metadata, and restoring it puts a mapping back. A scope can
-also be renamed. Unlike a branch, a scope can be purged, which can't be undone: the scope is
-archived, and its metadata and the latest entries it holds for each file are removed; locks held in
-it stay. A purge is refused while a live branch is in the scope. Once a purge has marked the scope,
-the scope can't be restored, and a purge that stopped partway is finished by purging the scope
-again. Once purged, the scope's ID is free again. A repository's default scope is the exception:
-it's implicit, with an ID derived from the repository's and no entries in the mutable store, and it
-can't be renamed, archived or purged.
+A scope has the same two identifiers and the same lifecycle: archiving it removes its name's
+mapping and keeps its metadata, and restoring it puts a mapping back. A scope can also be
+renamed, which claims the new name's mapping and then releases the old one.
 
-Every branch belongs to one scope, which the server assigns when it creates the branch: the scope
-the request names, or else the scope of the branch's nearest ancestor the server holds, or the
-repository's default scope. Restoring an archived branch keeps its scope unless the restore names
-another. A scope a create or restore names must be live, and one that names none is refused where
-the scope it would keep or inherit has been purged. No other write changes a branch's scope. A
-branch created on an instance reaches the server on its next push, and the instance records the
+Every branch belongs to one scope, which the server assigns when it creates the branch. A create
+that names a scope must name a live scope of the repository. One that names none takes the scope
+of the branch's nearest ancestor the server holds, live or archived, and a branch with no such
+ancestor is in the default scope. Restoring an archived branch is a create too: it takes the scope
+it names, and keeps the branch's scope where it names none. No other write changes a branch's
+scope.
+
+A branch created or restored on an instance reaches the server on its next push, which names the
+scope the create named, or names none, so that the server has a new branch inherit its scope and a
+restored branch keep it. Until the server holds the branch, the instance shows the scope the
+create named, or the one the branch inherits as far as the instance knows, and it records the
 scope the server assigns.
 
 #### 9.4 Atomicity via compare-and-swap
@@ -1053,70 +1087,91 @@ this branch's latest revision to H_new, but only if it currently equals H_old": 
 precondition holds, the swap succeeds; if a concurrent writer got there first, it fails, and
 the caller must re-establish the precondition before retrying.
 
-The same primitive applies to every mutable entry, not just latest pointers. Updating a branch's
-metadata is the same shape: the writer constructs a new metadata blob, uploads it to the immutable
-store (where it gets a new hash), and issues a `cas` on the branch's metadata pointer to refer to
-the new blob's hash. Renaming a branch, advancing repository metadata, restoring an archived name,
-registering a repository in the catalog - all reduce to "write the new immutable blob (if any), then
-`cas` the relevant key in the mutable store." No `cas` spans two keys. A commit, which moves the
-branch latest and the instance's anchors, and a branch restore, which writes its metadata and its
-name's mapping, first record what they're about to publish, so the instance's next commit, or the
-branch's next restore or archive, finishes or settles one that stopped part way (§16.1). The
-protocol exposes `load` directly, and `store` and `cas` directly for keys with no rules of their
-own; the server swaps the others the same way once a request's rules pass (§9.1).
+The same primitive applies to every mutable entry, not just latest pointers. Updating a
+branch's metadata is the same shape: the writer constructs a new metadata blob, uploads it to
+the immutable store (where it gets a new hash), and issues a `cas` on the branch's
+metadata pointer to refer to the new blob's hash. Renaming a branch, advancing repository
+metadata, restoring an archived name, registering a repository in the catalog - all reduce to
+"write the new immutable blob (if any), then `cas` the relevant key in the mutable
+store." No `cas` spans two keys. A restore writes the branch's metadata and its name's mapping,
+so it first records in the metadata the name it claims. A restore that stops between the two
+writes leaves that record, and the next restore or archive of the branch settles it: it releases
+the name, and keeps a record of it until a later restore removes it. A scope's restore and rename
+claim a name the same way, and the next rename, archive or restore of the scope settles one that
+stopped.
+The protocol exposes the `load`, `store`, and `cas` operations directly; clients and
+servers coordinate every mutable-state change through the same contract.
 
 This is the only true serialization point in the architecture. Two clients reading do not
 contend; two clients writing fragments to the same partition do not contend. The contention is
 exclusively at the `cas` on a mutable key, and only when both writers target the
 same key.
 
-Atomicity follows from this single primitive: an operation writes its fragments first and
-publishes them with one `cas`, so readers see the branch at its prior latest until the swap
-succeeds (§14.3, §16).
+Atomicity follows from this single primitive. A higher-level operation (committing and pushing,
+for instance) writes all its fragments to the immutable store first, then issues a single `cas`
+to advance the latest pointer. A push interrupted before that put is not visible to readers -
+the fragments are in the immutable store but no pointer points at them yet, and the branch still
+appears at its prior latest revision. The advance is the only thing that promotes a set of
+fragments to "the current state of the branch", and it either happens fully or not at all.
 
 ### 10. Revisions and the Merkle Tree
 
-#### 10.1 The revision state
+This section gives the implementation behind the conceptual revision and tree model: the
+320-byte revision state, the fixed-size node layout that makes the tree cheap to traverse, the
+block sharing that makes structural dedup automatic, the chain integrity that makes history
+tamper-evident, and the graph operations (branch, merge, rebase, cherry-pick, squash) that
+produce new revisions from existing ones.
 
-A revision is a small, fixed-size blob in the immutable store. Despite the name *revision state*,
-it does not contain the tree, the metadata, or the file list directly; it contains hashes of those
-things:
+#### 10.1 Revision state as a 320-byte fragment
 
-- A format version, for self-identification.
-- The revision number, which increments by one along a branch's first-parent chain.
-- The hashes of the parent revision states - one for an ordinary revision, two for a merged
-  revision - and, for a merge across repositories, the second parent's repository ID.
-- The hashes of the serialized Merkle tree, of the revision's metadata (revision message, author,
-  timestamps, additional key-value metadata), and of its link list.
+A revision is a 320-byte blob in the immutable store. Despite the name *revision state*, it does
+not contain the tree, the metadata, or the file list directly; it contains hashes of those
+things. The fields are:
 
-The size matters. The state is small enough to be freely cached, fetched in one round trip, and
-validated without further fetches. The branch's *latest pointer* in the mutable store is the hash
-of this blob, the root of everything else. Loading a revision is one read; loading the tree, the
-metadata, or the links is on-demand from there.
+- A magic number and a format version for self-identification.
+- The revision number (an integer that increments by one along a branch's first-parent chain).
+- Hash signatures of the parent revision states - one for an ordinary revision, two for a merged
+  revision.
+- The hash of the serialized Merkle tree (the full file and directory structure).
+- The hash of the serialized metadata (revision message, author, timestamps, additional
+  key-value metadata).
+- The hash of the serialized link list (for repositories that mount linked repositories).
+- A repository ID for the second parent when merging across repositories.
+- A few reserved fields for forward compatibility.
+
+The size matters. 320 bytes is small enough to be freely cached, fetched in one round trip,
+and validated without further fetches. The branch's *latest pointer* in the mutable store is
+the hash of this 320-byte blob; that hash pinned to a 320-byte payload is the root of
+everything else. Loading a revision is one read and consumes insignificant memory; loading the
+tree, the metadata, or the links is on-demand from there.
 
 #### 10.2 Fixed-size node and node-block layout
 
 The Merkle tree is not stored as a recursive serialized structure. It is stored as a sequence
-of *node blocks*, each holding a fixed number of fixed-size *node* records, and small enough to be
-a single fragment.
+of *node blocks*, each holding a fixed number of fixed-size *node* records. A node is 96 bytes;
+a node block holds 512 nodes plus a 128-byte block header, totaling 49280 bytes - small enough
+to be a single fragment.
 
-A node carries the data needed to describe one file or one directory entry: flags, file mode, its
-place in the tree (parent, child and sibling indexes), a reference to its name, the file size, and
-the content address (hash plus context, where the context is the file ID for a file node).
+A node carries the data needed to describe one file or one directory entry: flags, file mode
+(the caller's bits, of which Lore reads the executable bit, and Lore's own flags: unmergeability,
+symbolic-link kind, and the target's directory kind, which only the revision holds), indexes into the tree (parent, child, sibling, all 32-bit), a name reference (offset and length
+into the block's name table, plus a 64-bit hash of the lower-cased name for fast lookup), the
+file size, and the content address (hash plus context, where context is the file ID for file
+nodes).
 
-Names are not stored inline in the node. Each block carries its own name table, and a node refers
-to its name there; a hash of the lower-cased name on the node answers the common case-insensitive
-lookup without reading the table at all. Keeping names out of the node lets node records stay
+Names are not stored inline in the node. Each block carries its own name-table fragment, and a
+node's name is found by following its `name_offset` and `name_length` into that fragment; the
+lower-case name hash on the node lets common lookups (case-insensitive name match) happen
+without dereferencing the table at all. Keeping names out of the node lets node records stay
 small and uniform regardless of file-name length.
 
 A directory's hash covers each child's name exactly as stored, so a rename that changes only case
-changes it, while lookups match children case-insensitively. A directory therefore holds at most one
-entry for each lower-cased name, and a push refuses a revision that holds two in the root or in a
-directory it adds or changes.
+changes it, while lookups match children by the name hash alone.
 
-Fixed-size everywhere is the design driver. A node block can be used straight from disk without
-parsing or copying, node-to-node navigation is an index lookup, and serialized size is identical
-to in-memory size.
+Fixed-size everywhere is the design driver. A node block can be mmapped from disk straight into
+memory and used without parsing or copying; node-to-node navigation is a 32-bit index lookup;
+serialized size is identical to in-memory size. Zero-copy deserialization is the goal, and
+every field width is set to make it work.
 
 #### 10.3 Block sharing across revisions
 
@@ -1136,8 +1191,8 @@ revisions wherever unchanged.
 
 #### 10.4 Chain integrity via parent hashes
 
-A revision's state hash is computed over the full revision state, including the parent state
-signatures. Modifying any byte of a parent revision changes the parent's hash; the child's
+A revision's state hash is computed over the full 320-byte revision state, including the parent
+state signatures. Modifying any byte of a parent revision changes the parent's hash; the child's
 recorded parent-signature still refers to the old hash, so the chain breaks visibly. Reaching
 back through the chain, every revision is cryptographically linked to its parent(s), and the
 entire history of a branch is verifiable from any current revision hash.
@@ -1156,7 +1211,7 @@ initialized to the branch-point revision. No new revisions are written by the br
 itself.
 
 A *merged revision* is a revision with two parents instead of one. Both parent state hashes are
-recorded in the merged revision's state; the merged revision's tree is the result of
+recorded in the merged revision's 320-byte state; the merged revision's tree is the result of
 combining the two parent trees, with conflicts resolved when committing (automatic for
 non-conflicting changes, manual otherwise). The graph remains a DAG because the merged revision
 is a fresh node, not an edit to an existing one.
@@ -1191,11 +1246,17 @@ change. Third, the branch's latest-pointer advance is atomic: a long-running reb
 its revisions in the immutable store first and flips the latest pointer in a single conditional
 put at the end.
 
+Not all of these operations are fully implemented in the canonical implementation today; the
+data model supports each of them, but some are still on the roadmap.
+
 ### 11. Metadata
 
 Metadata in Lore is a typed key-value store attached to entities in the system - files,
 revisions, branches, and repositories. It is the primary extension point for both built-in
-system data (revision messages, timestamps, branch categories) and application-defined data.
+system data (revision messages, timestamps, branch categories) and arbitrary
+application-defined data. This section explains where metadata lives, how immutable
+revision-attached metadata differs from mutable branch- and repository-attached metadata, the
+format, and how Lore divides the key space between built-in and application use.
 
 #### 11.1 Where metadata lives: immutable vs mutable attachment
 
@@ -1203,7 +1264,7 @@ Metadata is stored as a content-addressed blob in the immutable store. What diff
 is *how* the entity references the blob, and therefore whether the metadata is part of the
 committed revision history or is a mutable annotation outside of history.
 
-- *Revision metadata*. Referenced by hash from the revision state. Part of the
+- *Revision metadata*. Referenced by hash from the 320-byte revision state. Part of the
   committed revision: every instance on the revision sees the same metadata, and the metadata
   is hash-chained into the revision's state hash. It cannot be changed after committing;
   "revising" a revision's metadata would produce a different revision.
@@ -1223,23 +1284,32 @@ store) makes it annotation that can evolve over time.
 
 #### 11.2 Format and limits
 
-A metadata blob is a serialized, typed key-value array. Each item carries a key, a value, and a
-value type: *address*, *Boolean*, *context*, *hash*, *numeric*, *string*, or arbitrary *binary*.
-There is no string parsing, no escape characters, and no recursive structure, and a key appears at
-most once in a blob.
+A metadata blob is a serialized typed key-value array. The format is binary: a small header
+(magic and version), followed by a sequence of items. Each item carries a key length, a value
+length, a value type tag, and the key and value bytes. The value type is one of *address*,
+*boolean*, *context*, *hash*, *numeric*, *string*, or arbitrary *binary*. There is no string
+parsing, no escape characters, and no recursive structure - just typed fields concatenated.
+The server refuses repository and branch metadata, and the metadata of a revision a push offers,
+that holds a key more than once. A client refuses to upload a revision whose metadata holds a key
+more than once.
 
-The blob size is capped. Applications that need to attach larger artifacts - binary blobs, large
-structured documents - store the artifact as its own immutable fragment and reference it from a
-metadata key by hash or address. The metadata blob itself stays small, cheap to load, and fully
-resident in memory while in use.
+The blob size is capped at 1 MiB. Applications that need to attach larger artifacts - binary
+blobs, large structured documents - should store the artifact as its own immutable fragment
+and reference it from a metadata key by hash or address. The metadata blob itself stays small,
+cheap to load, and fully resident in memory while in use.
 
 #### 11.3 Built-in keys and application keys
 
 For each entity type, Lore reserves a set of *built-in* keys that the system itself reads or
-writes. Examples include `message`, `timestamp` and `committed-by` on a revision; `category`,
-`protect` and `scope` on a branch; and `name`, `description` and `default-branch` on a repository.
-Some built-in keys are read-only: the system sets them, and no metadata set or clear changes them.
-Others can be set or updated by users, but the key itself is reserved.
+writes. Examples include `message`, `timestamp`, `created-by`, `committed-by`,
+`change-request`, and `cherry-picked-from` on a revision; `category`, `creator`, `created`,
+`protect`, `scope`, and the `archived`, `restored`, `restoring` and `released` keys that archives
+and restores write on a branch; `name`, `description`, `default-branch`, `creator`, and `created`
+on a repository. Some built-in keys are read-only: the system assigns them, at creation or, for the
+keys archives and restores write, when it archives or restores the branch, and no metadata set
+or clear changes them. A branch can lack some of them, and no metadata set adds those: the keys
+archives and restores write, and `scope`. Others can be set or updated by users, but the key
+itself is reserved.
 
 The remaining key space is free for application use. Tools and integrations attach their own
 keys for purposes the system itself does not know about - code review IDs, build provenance,
@@ -1247,21 +1317,28 @@ signing attestations, deployment tags. Lore does not interpret application keys;
 them and returns them as-is.
 
 This makes metadata the natural extension surface for everything built on top of Lore. A code
-review system attaches review state to branches; a build system attaches provenance to files;
+review system attaches review state to revisions; a build system attaches provenance to files;
 an operations team tags branches and repositories. The semantic model is the same in every
 case: a typed key-value blob attached to the entity, read and written through the same API.
 
-For example, a code review service attaches `review-id` and `review-status` keys to a branch,
-and a CI service later attaches `build-status` and an `artifact-address` pointing at a fragment
-that holds the build output. Each key is typed, none
-interferes with the others, and Lore itself knows nothing of code review or CI. A dashboard reads
-the blob once and picks out the keys it understands.
+A concrete example threads several of these together. A revision is committed and the system
+records its built-in keys (`message`, `timestamp`, `committed-by`). A code review service then
+attaches its own application keys to the same revision - say, `review-id` (string) referring
+back to a review record, `review-status` (string) tracking approval state, and `signed-off-by`
+(string) listing approvers. A CI service later attaches `build-id` (string), `build-status`
+(string), and `artifact-address` (address) pointing at a fragment containing the build output.
+Each of these keys is on the same revision metadata blob; each is typed; none of them
+interferes with the others; and none of them required Lore itself to know that code review
+or CI exist. A tool wanting to render a per-revision dashboard reads the blob once, picks out
+the keys it understands, and ignores the rest.
 
 ### 12. Sparseness and Partial Working Copies
 
 Lore is built for repositories where the full tree is far too big to materialize in every
 instance. Sparse instances and lazy data fetching are not power-user features bolted on the
-side; they are the default operating mode of the system.
+side; they are the default operating mode of the system. This section explains how Lore
+filters what gets to disk, what gets staged, what gets fetched, and how the local cache makes
+the whole thing efficient.
 
 #### 12.1 Why sparse is the default
 
@@ -1279,25 +1356,26 @@ materialization machinery is built so that doing less work is the natural case.
 
 #### 12.2 View files: inbound filtering
 
-A *view file* is an inbound filter declaring which paths in the repository the
+A *view file* (`.lore/view`) is an inbound filter declaring which paths in the repository the
 user wants on disk. Paths outside the view are not materialized when a revision is synced,
 switched, or restored; they exist in the repository's tree, but no bytes for them are written
 to the working directory.
 
-The view is defined locally by the user. It is a file of glob rules the user writes and points an
-instance at, supplied at clone time or left out for the whole tree. Nothing in the repository
-declares it and no deployment policy imposes one, so two clients on the same revision can hold
-different views and materialize different subsets of the same tree. It is not part of the committed
-revision and is not carried over when cloning.
+The view is defined locally by the user. It is a file of glob rules the user writes and points
+an instance at, supplied at clone time (`lore clone --view`) or left out for the whole tree.
+Nothing in the repository declares it and no deployment policy imposes one, so two clients on
+the same revision can hold different views and materialize different subsets of the same tree.
+It is not part of the committed revision and is not carried over when cloning.
 
-A view is not fixed for the life of an instance either. The user can point an existing instance at a
-different view file at any later point, and the instance carries its working tree from the subset
-the old view materialized to the subset the new one does: paths entering the view are written from
-the store, paths leaving it are removed, and paths in both are left as they stand. This mints no
-revision and moves no branch; the revision the tree is materialized from has not moved, only which
-subset of it is on disk. Widening, narrowing, or re-shaping a view is therefore a local operation
-rather than a reason to re-clone. A change that would delete or overwrite a locally modified file is
-refused rather than carried out: the working tree is the only place that content exists.
+A view is not fixed for the life of an instance either. The user can point an existing
+instance at a different view file at any later point (`lore sync --view <file>`), and the
+instance carries its working tree from the subset the old view materialized to the subset the
+new one does: paths entering the view are written from the store, paths leaving it are
+removed, and paths in both are left as they stand. This mints no revision and moves no branch;
+the revision the tree is materialized from has not moved, only which subset of it is on disk.
+Widening, narrowing, or re-shaping a view is therefore a local operation rather than a reason
+to re-clone. A change that would delete or overwrite a locally modified file is refused rather
+than carried out: the working tree is the only place that content exists.
 
 Views shape what the local cache is asked to hold, what the remote is asked to send, and what
 filesystem-level tools (search, indexing, build systems) see. They are useful well beyond the
@@ -1314,8 +1392,10 @@ not staged, not committed, and not reported in status. Forced staging or merging
 such a path; status lists it and committing takes it. Build artifacts, editor temporary files,
 machine-local configuration: all typical inhabitants.
 
-An instance can add ignore rules of its own, in its Lore directory. They are never committed, so
-they suit what only one working tree produces, and they can only exclude.
+An instance can add rules of its own in `ignore`, in its Lore directory (`.lore/ignore` for a
+regular instance). They use the syntax of `.loreignore`, apply after its rules and wherever it
+applies, and are never committed, so they suit what only one working tree produces. They can only
+exclude: Lore skips a `!` re-inclusion there with a warning.
 
 An ignore file uses the same rule syntax as a view file; see
 [Write view filters and ignore files](../how-to/write-view-filters-and-ignore-files.md).
@@ -1323,8 +1403,8 @@ An ignore file uses the same rule syntax as a view file; see
 #### 12.4 FilterMode: which filter applies when
 
 Views and ignores answer different questions and apply at different times. Lore makes the
-distinction explicit: every operation that touches paths declares which of the two filters it
-consults.
+distinction explicit through *FilterMode*: every operation that touches paths declares which
+of the two filters to consult.
 
 The rule is simple: operations on *committed state* consult the view only; operations on
 *local state* consult both.
@@ -1338,9 +1418,14 @@ The rule is simple: operations on *committed state* consult the view only; opera
 - Operations on the working directory or staging area - staging, status, locking - filter through
   both. The view limits what the operation sees on disk; the ignore file then further excludes
   things the user has declared shouldn't be staged. The ignore file is asked only about paths the
-  tree does not hold yet: a path already staged or committed keeps flowing through staging, status
-  and locking like any other. A change staged outside the view, for example by a merge, is still
-  listed by status and committed like any other.
+  tree does not hold yet: a path already staged or committed, for example one staged past the
+  ignore file with `--force`, keeps flowing through staging, status and locking like any other,
+  its deletion included. A working-tree entry of another kind at its path is new content. A
+  change staged past the view, by forced staging or by merging, is listed by status and committed
+  like any other. Force-staging a file that merging staged there resolves the merge operation
+  with the working tree's file. Unstaging follows the view, below links too but not yet below a
+  layer mount, and force-unstaging takes back what force-staging staged there outside a merge
+  operation.
 
 This split is what keeps `.loreignore` from breaking earlier history: a newly-added ignore
 rule does not retroactively excise committed files, because committed-state operations consult
@@ -1371,8 +1456,17 @@ A client's local store doubles as a fragment cache. Fragments a read caches stay
 they are fetched, so subsequent reads of the same fragment do not contact the remote. The cache
 is the instance's footprint plus whatever was loaded along the way to producing it.
 
-The cache is sized by the user: past the budget, Lore evicts the least recently used content,
-and only content the remote also holds. A developer iterating on the same area of the repository
+A fragment written with local cache priority, or one that holds a revision state, asks every
+read that fetches it to keep its payload, whether or not the read caches. A read that doesn't
+keep a fetched fragment's payload still writes the fragment to the local store, as an entry
+without its payload, and so does a metadata query the remote answers. Whatever a read writes is
+marked as held by the remote, so a later write of the same content finds it there and uploads
+nothing, with no round trip to ask. Each is an entry in the local index, so the index grows with
+what the store has read, not only with what it keeps. An entry without its payload names
+content the store doesn't hold, so a read of it still fetches the payload.
+
+The cache is sized by the user: an LRU policy evicts the least-recently-used fragments when
+the configured budget is exceeded. A developer iterating on the same area of the repository
 keeps a small working set hot; switching to a different area pulls in the new working set and
 gradually evicts the old one. There is no system-imposed "right amount to cache" - the budget
 is set per workstation according to the disk space the user is willing to spend.
@@ -1385,7 +1479,9 @@ share the cached bytes; the instances are separate, but the underlying fragment 
 
 Lore treats every file as opaque bytes on the hot path. Text-aware behavior - line-oriented
 diff, line-ending normalization, encoding inference, syntax-aware merging - exists in tools
-that sit above the storage subsystem, not inside it.
+that sit above the storage subsystem, not inside it. This section explains what binary-first
+means concretely, how text features layer on top, what it implies for diff/merge/review
+tooling, and how file-level locking handles content that cannot be merged at all.
 
 #### 13.1 What "binary first" means concretely
 
@@ -1451,12 +1547,11 @@ behavior.
 
 #### 13.4 Locks for unmergeable content
 
-Some files cannot be merged in any meaningful sense. A binary world-state file in a game engine, an
-image authoring document, a serialized scene - any format where two parallel edits produce a result
-no automated process can reconcile, and where merging three ways by hand would mean opening the file
-in a tool and re-doing the work. For these files, optimistic concurrency (commit, discover the
-conflict, merge) is the wrong model. A file is unmergeable by its own decision, recorded with it in
-the revision, or else by the repository's list of unmergeable file extensions.
+Some files cannot be merged in any meaningful sense. A binary world-state file in a game
+engine, an image authoring document, a serialized scene - any format where two parallel edits
+produce a result no automated process can reconcile, and where merging three ways by hand
+would mean opening the file in a tool and re-doing the work. For these files, optimistic
+concurrency (commit, discover the conflict, merge) is the wrong model.
 
 Lore offers explicit file-level locking for this case. Three operations cover it:
 
@@ -1479,7 +1574,9 @@ cannot are locked when in use, and the rest of the repository carries on around 
 
 Lore is centralized in *role* but not in *availability requirements on every operation*. The
 remote is the source of truth for what is canonical; the client holds enough state locally to
-operate without contacting it for ordinary editing work.
+operate without contacting it for ordinary editing work. This section unpacks why centralized,
+what stays local, how the push protocol works, how transfers resume, and how the system
+reconciles when two clients have committed to the same branch.
 
 #### 14.1 Why centralized
 
@@ -1520,10 +1617,11 @@ work:
   without contacting the remote.
 - *A fragment cache.* Bytes for fragments that have been fetched at any point. Subsequent
   reads of those fragments do not hit the remote.
-
-An instance cloned for offline work holds everything staging and committing need. Any other
-instance fetches some of it the first time a command needs it, so committing soon after cloning
-can need the remote.
+- *File metadata blocks, after cloning for offline work.* An instance cloned with its files
+  written, given `--offline` or `--cache`, holds every file metadata block of its revision,
+  which staging and committing write to. Any other instance fetches a block the first time a
+  command needs it, so offline work right after cloning, such as committing, can need the
+  remote.
 
 What the client does *not* hold is the canonical answer to "what is the current latest of
 this branch on the remote." That answer can be queried at sync time; between syncs, the
@@ -1540,10 +1638,9 @@ parallel, out-of-order, resumable - and each successful upload makes the fragmen
 for any subsequent operation.
 
 *Phase 2: advance the latest pointer.* When all fragments are durable on the remote, the
-client asks the remote to advance the branch's latest pointer, and once the push validates
-(§16.3) the remote swaps it conditionally: "set this branch's latest to H_new, but only if it
-currently equals H_old." H_old is the latest pointer the client believed to be current when it
-started its push.
+client issues a conditional put on the branch's latest pointer: "set this branch's latest to
+H_new, but only if it currently equals H_old." H_old is the latest pointer the client believed
+to be current when it started its push.
 
 If the conditional put succeeds, the new revision becomes the latest of the branch on the
 remote and is visible to other clients. If it fails - because another client pushed first
@@ -1573,9 +1670,18 @@ fetches fragment by fragment; an interruption leaves the already-fetched fragmen
 local fragment cache, and the resume picks up where it stopped. The fragment cache and the
 upload protocol are mirror images in this respect.
 
-A storage API read of large content into a file resumes too: an interrupted read keeps what it
-wrote, and a retry of the same content and byte range to the same path checks what it finds there
-against the content's addresses and fetches only what it can't verify.
+A storage API read of content into a file resumes without the fragment cache. A large read that
+is interrupted keeps what it wrote, and a retry of the same content and range to the same path
+checks each fragment it finds there against its address and fetches only the fragments it cannot
+verify, every fragment of zeros among them, since a range no read wrote reads as zeros too. The
+check reads back what was written rather than trusting a record of it, since a crash can lose or
+tear writes to a file outside the store: on a slow disk a resume of a mostly written range can take
+longer than fetching it again over a fast link. Holes stay holes on a resume, as in a fresh read,
+and a retry that cannot trust the file, as where it finds data in a hole of the content, writes it
+afresh. Only a large read resumes: keeping a read resumable costs it a small, fixed amount of
+file-system work, a large share of a small read's time spent to save at most a fetch of that small
+range. Resuming reads to one path exclude each other, so that none writes into a file another is
+writing or moving into place; other reads neither exclude nor wait.
 
 #### 14.5 Conflict handling and merging
 
@@ -1598,15 +1704,18 @@ revision. Most pairs of parallel changes merge cleanly without user intervention
 touch the same content in incompatible ways surface as conflicts while merging, where the
 user resolves them before committing the merged revision.
 
-A push can opt in to a *server-side fast-forward merge*. When the branch has moved on the remote
-since the client's last sync, the server then creates the merged revision itself, with the remote
-latest and the incoming revision as its parents, and advances the latest pointer to it. This
-succeeds when the parallel changes don't touch the same content. If merging on the server encounters
-a conflict, the push fails and the user syncs and merges locally. A push of several revisions offers
-them one at a time, so where one can't be merged, the revisions before it are already published and
-the rest stay local for a sync to merge. Server-side fast-forward merge is an optimization for
-concurrent pushes that don't conflict; it is not a substitute for client-side reconciliation when
-there is a real conflict.
+A push can opt in to *server-side fast-forward merge*. With the option enabled, when the
+branch has moved on the remote between the client's last sync and the push, the server
+attempts to create the merged revision itself - `parent_self` set to the current remote
+latest, `parent_other` set to the incoming revision - and advances the latest pointer to
+that merged revision. This succeeds when the parallel changes don't touch the same content.
+If merging on the server encounters a conflict, the push fails with a signal back to the
+client that the user should sync and merge locally. A push of several revisions has the
+changes of each one from its own first parent merged onto the latest in turn, from the first
+revision that needs a merge on; one that conflicts fails the push, with the revisions before it
+pushed, and stays the local latest for a sync to merge. Server-side fast-forward merge is an
+optimization that lets a successful concurrent push complete with one offer per revision; it is
+not a substitute for client-side reconciliation when there is a real conflict.
 
 ### 15. State Detection and Staging
 
@@ -1653,7 +1762,7 @@ that the file at that path differs from the committed revision. The two flags sh
 single per-node action - modify, add, delete, move, or copy - so a node has one
 action regardless of whether that action is dirty, staged, or both.
 
-A staged action stands until it's unstaged: marking the node dirty again leaves it staged.
+A staged action stands until it's unstaged: marking the node dirty again sets the dirty flag beside it and leaves the action as staged.
 
 Dirty propagates to parent directories: any directory containing a dirty file is
 itself dirty. Marking a single file dirty walks up to the root and stops as soon as it
@@ -1664,9 +1773,9 @@ scan.
 
 Both dirty and staged state are persisted in the local *staged anchor* - a per-instance pointer in
 the mutable store to the state tree (content-addressed in the immutable store) that records the
-instance's divergence from the committed revision. Keeping both in one anchor lets dirty and
-staged live as flags on the same nodes rather than as independent data structures that have to
-be reconciled.
+instance's divergence from the committed revision. Reusing one anchor avoids a second
+serialization cycle on every status call and lets dirty and staged live as flags on the same nodes
+rather than as independent data structures that have to be reconciled.
 
 Dirty state is strictly local. It is never serialized into a revision, never
 transmitted to the remote, and never visible to other clients. It describes one
@@ -1675,26 +1784,41 @@ on the machine that recorded it.
 
 Deciding whether a given file has changed is made cheap. A file is compared against
 its tracked node by size first, then modification time, and only by content hash
-when the size matches but the recorded modification time differs. Modification times
-are recorded per instance, outside the tree, so the common case (size and time
-unchanged) is confirmed unmodified without ever reading the file's bytes. This is what
-keeps a full scan linear in file count rather than in total bytes: most files are
-dismissed on metadata alone.
+when the size matches but the recorded modification time differs. The per-file
+modification time is held in the instance's own Lore directory, in `.lore/records/`,
+keyed by path, rather than on the tree node - so the common case (size and mtime
+unchanged) is confirmed unmodified without ever reading the file's bytes. An SWFS
+instance keeps its times in the local mutable store, keyed by instance and path, any
+other instance whose stores are in memory keeps them in memory beside its stores until
+the process releases them, and an instance an older client created still reads a time from
+the mutable store when its own records hold none. This is what keeps a full scan linear
+in file count rather than in total bytes: most files are dismissed on metadata alone.
 
-A virtual instance on Linux, whose working tree a FUSE mount serves, holds that tree as a state
-tree. A scan there compares a file the mount serves from the store by its address, and reads only
-the files written through the mount.
+A FUSE instance holds the working tree as a state tree, so a scan diffs addresses and descends only
+where either side is dirty, and a file the mount serves from the store is compared by address. Its
+records hold the time the mount reports for each such file, recorded by the operation that serves
+it. A file written through the mount is held locally. A plain status compares it as an instance on
+disk compares a file, by size and recorded time, reading it only where those differ and recording
+its time once its content matches. A stage, and a status that updates dirty flags, read every such
+file, and the mount serves one that holds the revision's content from the store again, as it does a
+file a commit stores. A recorded time stands only for content read after no write could still carry
+that time, and only for the revision the mount serves, and a file returns to the store only while
+it still shows the time that was read, so no write racing a status, a stage or a commit is missed.
+It holds a link as the link's node, and serves the link read-only with the content of the revision
+it pins, read from the linked repository at the pin the staged state holds, or the current
+revision's where nothing is staged, as an SWFS instance serves it
+([ADR-00036](../developing/decisions/00036-swfs-serve-links-and-layers.md)). A link whose pin cannot
+be read is served empty. Nothing at or below a link is a change of its working tree, and nothing of
+a link is written through it: a command changing a link, as a merge bringing one or a link's update,
+removal or reset does, places the node or takes it away, and the mount serves the change at once,
+where an ordinary instance writes it. A link a command would place where local changes stand is
+refused unless forced.
 
 #### 15.3 Paths into the dirty set
 
 A file becomes marked dirty in one of three ways.
 
-The first is *notification*. A `file dirty` operation marks one or more paths as modified,
-classifying the action from the current filesystem state - modify if the file exists and is in
-the committed revision, add if it exists and is not, delete if it is missing but was in the
-revision. Move and copy variants record their actions without filesystem checks: the caller has
-already decided what happened. Marking a path costs a flag update on the staged anchor and a
-short walk up to the root.
+The first is *notification*. A `file dirty` operation marks one or more paths as modified, classifying the action from the current filesystem state - modify if the file exists and is in the committed revision, add if it exists and is not, delete if it is missing but was in the revision. Move and copy variants record their actions without filesystem checks: the caller has already decided what happened. A move onto a path another node holds marks that node deleted, or stages its deletion where it holds a staged change, as a staged move does. Marking a path costs a flag update on the staged anchor and a short walk up to the root, and a directory moved or replaced marks what it holds as well.
 
 The second is *scanning*. A status scan walks the working tree, compares each file
 against the committed revision, and updates the dirty set inline - marking modified
@@ -1709,9 +1833,9 @@ the recorded modification time differs, the content is rehashed and compared;
 structural actions (add, move, copy, delete) are modifications by definition. A file
 that proves unmodified has its dirty flag cleared and is removed from the report.
 Verification is bounded by the size of the dirty set, not the working tree, so it
-stays cheap even on a multi-million-file repository. A scan can also start from a
-clean slate, dropping the staged anchor first, which discards every dirty mark and staged
-change.
+stays cheap even on a multi-million-file repository. A *reset* modifier can be
+combined with a scan to discard the staged anchor first, rebuilding dirty state from
+a clean slate.
 
 The three paths feed the same store and cover different latency budgets. A scan can
 correct dirty state that drifted because a notifying integration missed an event; a
@@ -1743,11 +1867,15 @@ event loop in the core library, and no separate side channel to reconcile. All
 consumers - the status command, IDE plugins that surface modified files in their UI,
 build systems that decide whether to rebuild - read from the same staged anchor.
 
-This pattern is what makes large-repository workflows tractable. Status without an explicit
-scan costs time in the size of the dirty set, not of the working tree, and a watcher's stream of
-change events becomes flag updates on the staged anchor. The full scan becomes a recovery
-mechanism for when an integration has missed events, rather than the default cost of asking
-"what changed?".
+This pattern is what makes large-repository workflows tractable. Status without an
+explicit scan is constant-time in the size of the dirty set, not in the size of the
+working tree. A VFS provider presenting a sparse instance can keep the dirty set
+accurate without ever materializing a file just to hash it. A watcher delivering
+hundreds of change events per second produces only flag updates on the staged anchor.
+The full scan, which would otherwise dominate status latency on a multi-million-file
+tree, becomes a recovery mechanism for when an integration has missed events rather
+than the default cost of asking "what changed?". External integrations stay external;
+the core library stays small.
 
 #### 15.5 Staging as recorded intent
 
@@ -1762,9 +1890,7 @@ in the next revision." Second, it does *not* freeze the content. Between staging
 committing, the user can keep editing the file, and committing picks up whatever the
 file looks like at that moment - not whatever it looked like when it was staged.
 
-The commit takes what the working tree holds at staged paths, and deletes only what was staged: a
-staged path the working tree no longer holds is committed as deleted, and one staged as added is
-left out.
+The commit takes what the working tree holds at staged paths, and deletes only what was staged: a staged path the working tree no longer holds is committed as deleted, and one staged as added is left out.
 
 This matches how iteration actually works. A developer stages a file, keeps editing,
 runs tests, fixes, and commits. Committing captures the latest state of the staged
@@ -1779,10 +1905,6 @@ to dirty+staged (user has marked it for the next revision), to clean (committed)
 Unstaging a still-modified file leaves it in the dirty set; restoring it from the
 committed revision clears both.
 
-A reset never discards staged content, in the parent or in a link: it refuses, naming the staged
-path, until the path is unstaged or committed. Everything else under the paths it names goes back
-to the committed revision: unstaged edits, dirty markers, and dirty adds.
-
 #### 15.6 Dirty across operations
 
 Dirty state outlives most operations that touch the working tree. Sync to a new
@@ -1791,7 +1913,7 @@ Branch switches preserve them by default; a forced switch that explicitly drops 
 changes also drops dirty state. Merging, cherry-picking, and reverting preserve dirty
 via additive flag updates. The principle is that the dirty set represents user work
 that has not been committed; nothing short of an explicit reset or successfully
-committing should discard it, inside a link as in the parent.
+committing should discard it.
 
 Committing is the natural clearing point. A committed file is no longer dirty against
 the new committed revision, and its flags are cleared. Files that were dirty but not
@@ -1803,8 +1925,12 @@ re-parented and persisted so subsequent status calls see them under the new base
 Staging records intent; committing produces fragments. The split is deliberate.
 
 Hashing and chunking a multi-gigabyte file is expensive. If staging produced
-fragments, a file staged while it's still being edited would be fragmented and stored
-once per draft.
+fragments, every intermediate step of an iterative edit would re-fragment and
+re-store the file - the user would pay the cost of full content addressing every time
+they decided "yes, this file should be in the next revision," even though they hadn't
+yet decided what content to commit. Repeated staging of a file the user hasn't
+finished editing would be the normal case, and the content stored would be a sequence
+of working drafts, not the final state.
 
 By deferring fragmentation until committing, the cost is paid once per file each time
 it is committed, on the content the user actually decided to commit. Staging is a
@@ -1835,13 +1961,13 @@ single conditional put on the mutable store.
   prior state, with no observable intermediate. Examples: advancing a branch's latest
   pointer, obliterating a fragment.
 
-A push uploads many fragments (resumable partial), then issues a single conditional put on the
-latest pointer (atomic). Committing creates many fragments locally (resumable partial), then
-publishes the new revision as the branch's local latest. It first records that revision as the
-instance's *commit intent*, so the next commit finishes one cut short between moving the latest
-pointer and updating the instance's anchors. Where something was staged since, that commit refuses
-instead, and leaves both untouched rather than take the new work for the interrupted commit's own.
-The shape recurs.
+A push uploads many fragments (resumable partial), then issues a single conditional put on
+the latest pointer (atomic). Committing creates many fragments locally (resumable partial),
+then writes the new revision state and advances the local latest pointer (atomic). The
+shape recurs. A flush of the local mutable store is not atomic across keys, so a commit
+orders its local writes across several flushes and records the revision it publishes as a
+commit intent, which lets the next commit finish one killed part way
+([ADR-00038](../developing/decisions/00038-commit-intent-orders-anchor-writes.md)).
 
 #### 16.2 Why immutability makes this tractable
 
@@ -1854,7 +1980,8 @@ produces a fragment with the right hash or it does not; if interrupted, no inter
 state exists. Operations that need many fragment writes can issue them in any order;
 failed writes can be retried, and successful ones remain valid forever. The mutable
 surface that's left is small and structured, and every update goes through the same
-conditional-put primitive (§9.4).
+conditional-put primitive (§9.4) - the only place in the system that has to think about
+concurrent writers and atomic transitions.
 
 #### 16.3 Server-side validation and client trust
 
@@ -1868,8 +1995,8 @@ not advanced; the new revision is not visible to anyone.
 
 Clients depend on this. Hash validation of fetched fragments is end-to-end and free (the
 content address proves the bytes), but graph-level validation is what the server has
-already done. This is the trust boundary in §3.2: clients hash-validate content, unless the
-caller declares its server trusted, and trust the server to have validated graph structure. A
+already done. This is the trust boundary in §3.2: clients hash-validate content, unless a
+command declares its server trusted, and trust the server to have validated graph structure. A
 misbehaving server could in principle present a malformed graph; the defense is that the server
 rejects malformed pushes, so clients fetching from a correctly-operating server never see one.
 
@@ -1880,10 +2007,9 @@ Failures have well-defined user-visible shapes:
 - *Network interruption during push.* Some fragments are uploaded; the latest pointer has
   not advanced. A re-run resumes from where the interruption occurred. The branch on the
   remote is unchanged.
-- *Client crash while committing.* Local fragments may have been written. Where the crash came
-  before the local latest pointer moved, committing again re-creates the fragments (cheap, because
-  the immutable store deduplicates) and completes. Where it came after, the next commit finishes the
-  interrupted one from its commit intent, unless something was staged since (§16.1).
+- *Client crash while committing.* Local fragments may have been written; the local latest
+  pointer has not advanced. Committing again re-creates fragments (cheap, because the
+  immutable store deduplicates) and completes.
 - *Server crash during a conditional put.* The crash is either before the put (no change)
   or after (latest pointer advanced, revision visible). No intermediate state.
 - *Concurrent push collision.* The conditional put fails; the client reconciles by syncing
@@ -1891,15 +2017,22 @@ Failures have well-defined user-visible shapes:
 - *Validation failure on push.* The server rejects the push. Fragments uploaded in phase 1
   may be in the immutable store, but no branch latest pointer references them; the failed
   revision is unreachable, and the unreferenced fragments can be obliterated if desired.
+- *Client crash while a flush writes with `--fast-flush`.* The index file being written is
+  left partly written, and the next open drops every entry it held, including those of
+  revisions and branches not yet pushed.
 
-In each case, the operation either didn't happen or is finished by the next one, and nothing
-else changed. There is no in-between state to clean up.
+In each case but the last, the user-visible failure is "the operation did not happen, and
+nothing else changed." There is no in-between state to clean up.
 
 ### 17. Access Model, Data Isolation, and Multi-Tenancy
 
 Lore is designed so that multiple unrelated repositories can share a single backend
 deployment safely. The threat is mutually distrustful tenants on shared storage; the
-defense is a layered access model rooted in partitions.
+defense is a layered access model rooted in partitions. This section explains the threat,
+the partition boundary and how it's enforced, the authentication/authorization mechanics,
+the "knows the hash" attack and the ownership-proof protocol, server-side validation, and
+the side-channel discipline that keeps the protocol from leaking what the access model
+hides.
 
 #### 17.1 The threat model
 
@@ -1922,7 +2055,7 @@ side-channel attacks below the protocol level, and physical access to backend st
 
 #### 17.2 Partitions as the access boundary
 
-A partition is an opaque identifier; every fragment and every mutable-store key
+A partition is a 16-byte opaque identifier; every fragment and every mutable-store key
 lives in exactly one partition. Authorization on a session is bound to a partition, and
 content lookups are partition-scoped: a session bound to partition A cannot read or write
 any storage object in partition B, even if both happen to share content.
@@ -1939,7 +2072,9 @@ identity, a resource list, an expiry, and a signature. On session establishment,
 server verifies the signature, checks expiry, and resolves the resource list to determine
 which partitions and operations the session is authorized for.
 
-The same token works across both transports, and the server validates it the same way.
+The same token format works across transports. The protocol carries the JWT in
+transport-appropriate envelopes (a header in gRPC, an authorize payload in QUIC), and the
+server validates it the same way.
 
 #### 17.4 Authorization scope
 
@@ -1997,15 +2132,24 @@ partition the session does not already have.
 
 #### 17.7 Context as identity, not authorization
 
-A context (§7.4) tracks identity within a partition and is never an access boundary:
-authorization is only at the partition level.
+A context (§7.4) is a 16-byte tag carried alongside a content hash for tracking identity
+within a partition - file ID for move and copy, obliteration scope, similar
+version-control bookkeeping. Context is *not* an access boundary. Two fragments with
+identical hashes but different contexts are distinct entries that share storage; they do
+not constitute different access scopes. Authorization is exclusively at the partition
+level; context is metadata above it.
 
 #### 17.8 Server validation on push
 
-The server's validation of every push (§16.3) includes a partition-membership check on every
-fragment the new revision references: each address must be reachable from the session's
-partition. Linking, cherry-picking, or merging therefore cannot smuggle in a fragment from
-another partition.
+The server validates every push end-to-end before advancing the latest pointer (§16.3).
+For multi-tenancy in particular, validation includes a partition-membership check on every
+fragment referenced by the new revision: each address must be reachable from the session's
+partition. A push that would reference fragments in another partition fails validation,
+and the latest pointer is not advanced.
+
+This is how the access model survives revision-graph operations. Linking, cherry-picking,
+or merging cannot smuggle in a fragment from another partition; the server checks
+partition membership for the whole graph before accepting it.
 
 #### 17.9 Side-channel discipline
 
@@ -2014,10 +2158,16 @@ return shapes are designed to reveal exactly what is needed for legitimate opera
 no more.
 
 The fragment-existence query is scoped to one partition (the one the session is bound to)
-and answers one of four things: the fragment is in the partition with the supplied context;
-it is in the partition with another context, so the bytes are present though that (hash,
-context) pair is not (§7.5); it is not in the partition; or its state couldn't be determined
-for transient reasons.
+and returns one of four values:
+
+- `FoundInContext` - the fragment exists in the queried partition with the supplied
+  context. The normal "is it already cached / committed" answer.
+- `Found` - the fragment exists in the queried partition with a different context. Two
+  fragments with the same hash but different contexts are distinct entries (§7.5); this
+  signal tells the client the bytes are present in the partition even though the specific
+  (hash, context) pair is not.
+- `NotFound` - the fragment is not in the queried partition.
+- `Unknown` - state could not be determined for transient reasons.
 
 There is no cross-partition signal in the query: a session asking about a hash in
 partition A learns only what is in A. A client that wants to know whether to Put or Copy
@@ -2027,15 +2177,17 @@ Timing is part of the contract. Lookups return in roughly constant time regardle
 content exists, to avoid leaking existence through timing - the cold-storage path takes the
 same order of magnitude in execution time whether the content is found or not.
 
-Authorization is checked before existence: a query against a partition the session isn't
-authorized for fails as not authorized before any lookup, so the answer leaks nothing past that
-boundary.
+Error codes follow a strict precedence order: invalid command, then not authorized, then
+slow down, then failed, then not found. A query against a partition the session is not
+authorized for returns "not authorized" before any existence check happens, so error codes
+do not leak existence information past the authorization boundary.
 
 ### 18. The Storage Protocol
 
 Lore exposes the storage subsystem over the network through a single logical command set
-served on two transports, a binary QUIC protocol and a gRPC protocol, with the same
-operations and the same semantics on both.
+served on two transports: a binary QUIC protocol and a gRPC protocol. Both expose the same
+operations with the same semantics. This section explains the shape of the protocol, how
+pipelining and multiplexing work, and why the wire format differs from the on-disk format.
 
 #### 18.1 Two transports, one logical surface
 
@@ -2047,31 +2199,39 @@ The protocol's command set is small and the same on both transports:
   fragment across partitions.
 - *MutableLoad*, *MutableStore*, *MutableCas* - the `load`, `store`, and `cas` operations on
   the mutable store: read a key, write a key, compare-and-swap a key.
-- *GetResolved*, *PutResolved* - span both stores. *GetResolved* reads the immutable blob a
-  mutable key names in one round trip; *PutResolved* stores a fragment and publishes a key naming
-  it in one round trip, publishing the key only once the content behind it is stored.
+- *GetResolved*, *PutResolved* - span both stores, using the `Resolve` key type. *GetResolved*
+  resolves a mutable key and returns the immutable blob it names, so a key lookup and the read
+  it feeds share one round trip instead of two. *PutResolved* is its write side: it stores a
+  fragment and publishes a key naming it in one round trip. The mapping is published only once
+  the content behind it is stored, which is what distinguishes it from writing the same key type
+  with *MutableStore* directly.
 
-QUIC and gRPC carry these commands with the same arguments and return the same answers. The QUIC
-transport is binary and low-overhead, designed for high-throughput fragment transfer. The gRPC
-transport is HTTP/2 with protobuf-encoded messages, useful where QUIC is not available or where
-existing HTTP-based infrastructure (load balancers, proxies, observability) is the path of least
-resistance.
+QUIC and gRPC carry these commands with the same arguments and return the same answers.
+The QUIC transport (ALPN `lore-storage/0.4`) is binary and low-overhead, designed for
+high-throughput fragment transfer. The gRPC transport is HTTP/2 with protobuf-encoded
+messages, useful where QUIC is not available or where existing HTTP-based infrastructure
+(load balancers, proxies, observability) is the path of least resistance.
 
 A server can serve both transports simultaneously; clients pick whichever fits their
 deployment. No operation is reachable on one transport but not the other.
 
 #### 18.2 Pipelining and multiplexed sessions
 
-A QUIC connection carries several bidirectional streams, with some reserved for control
-commands so they aren't queued behind fragment traffic. On each stream the client may
-pipeline commands: send the next command before reading the previous one's reply. Replies may
-arrive out of order and on different streams than the originating request; each carries an
-identifier that matches it to its request.
+A QUIC connection carries up to eight bidirectional streams; two are reserved as priority
+for control commands, the rest carry fragment traffic. On each stream the client may
+pipeline commands: send command N+1 before reading command N's reply. Replies may arrive
+out of order and on different streams than the originating request. A 12-byte command
+header carries the opcode, payload size or error status, a client-allocated `command_id`,
+and a `session_id`; the `command_id` correlates each reply back to its request.
 
-Within a connection a client opens *sessions*. A session binds a repository (partition) and a
-user identity, and many sessions can share one connection. The Authorize command creates and
-ends sessions, and every other storage command names the session it runs in. A session lives
-as long as its connection, so a client that reconnects opens its sessions again.
+Within a connection a client opens *sessions*. A session binds a repository (partition), a
+correlation ID, and a user identity to a server-assigned `u32` session ID. Many concurrent
+sessions per connection are supported, allocated monotonically and not reused within a
+connection. The Authorize command creates and ends sessions; every subsequent storage
+command carries the session ID in its header. A session lives as long as its connection:
+when the client reconnects, it starts each session again on the new connection before the
+next command under it, so a session ID is only ever sent on the connection that assigned
+it.
 
 The combination - several streams, pipelined commands per stream, many sessions per
 connection - lets a single connection saturate available bandwidth without head-of-line
@@ -2083,7 +2243,8 @@ of data can share one connection without one starving the other.
 On the wire, fragments travel individually, one per command. Each fragment is the payload
 of a single Get response or Put request, with no batched envelope above and no notion of a
 packfile in the protocol. The maximum payload size for a single command matches the
-fragment-size threshold, so each fragment fits in one command-and-response round.
+fragment-size threshold (256 KiB), so each fragment fits in one command-and-response
+round.
 
 Bundling at the protocol layer would defeat per-fragment parallelism (clients fetch
 concurrently across streams), per-fragment dedup queries (the client asks "do you have
@@ -2096,7 +2257,9 @@ separate concern; the protocol layer translates between them.
 Most operations in Lore are append-only - revisions are immutable, branches archive
 without rewriting history, fragments stay in the store once written. Some scenarios,
 though, demand actual byte-level removal: legal holds, leaked secrets, regulatory
-deletion.
+deletion. This section explains why removal is hard in a content-addressed system, how
+Lore handles it (fragment-level obliteration scoped by file ID), and what obliteration
+cannot do.
 
 #### 19.1 Why removal matters
 
@@ -2144,9 +2307,10 @@ Obliteration removes the requested fragment and, when its payload is a fragment 
 recursively removes the fragments it names. Revision snapshots keep their recorded addresses;
 obliteration does not rewrite history.
 
-An obliterated entry matches no query or read. Readers receive an ordinary not-found
-result, not a distinct obliteration status, so a reader cannot infer from it why the content
-is missing.
+The store uses `PayloadObliterating` and `PayloadObliterated` internally while removing
+content. An obliterated entry does not match `query`, `get_metadata`, or `get`. Readers
+receive an ordinary not-found result, not a distinct public obliteration status. A reader
+cannot infer from that error alone why the content is missing.
 
 #### 19.4 File ID as the obliteration scope
 
@@ -2161,29 +2325,52 @@ latest revision. Revision age alone does not establish whether latest content is
 
 #### 19.5 Two-phase obliteration
 
-Obliteration is a two-phase operation. Phase one marks the fragment as being obliterated and
-schedules its payload for deletion. Phase two deletes the payload and marks the fragment
-obliterated; readers then see a not-found result.
+Obliteration is a two-phase operation, reflected in the two flags. Phase one transitions
+the fragment from present to `PayloadObliterating`: the metadata is updated to record
+that obliteration is in progress, and the payload is scheduled for deletion. Phase two
+transitions it to `PayloadObliterated`: the payload is gone, the metadata records it,
+and readers see a not-found result.
 
 The two-phase structure is what makes obliteration crash-safe. A crash between the two
-phases leaves the fragment marked as being obliterated, and recovery completes the
-obliteration. There is no state where the metadata claims the bytes are present but the
+phases leaves the fragment in `PayloadObliterating`; on recovery, the obliteration is
+completed. There is no state where the metadata claims the bytes are present but the
 bytes are gone, or where the bytes are gone but no metadata records the obliteration.
 
 #### 19.6 Implications for revision integrity
 
-Removing file content leaves revision metadata and history intact. Cloning and syncing still
-write every file they can when one can't be materialized, report the files they couldn't, and
-end with a failure status, because the working tree doesn't match the revision. They don't
-recreate removed content, rewrite history, or stop tracking the missing files. Missing access to
-the repository, or missing structural metadata, still stops the operation.
+Removing file content leaves revision metadata and history intact. Cloning and syncing attempt the
+remaining available files when an individual file cannot be materialised. They report failed
+attempts and return a nonzero status because the working tree does not fully match the revision.
+This restores the continuation behavior established by UCS-14675; it does not recreate removed
+content, rewrite history, or exclude missing files from tracking. Cloning with `--bare` can still
+retrieve the retained revision metadata. Missing repository access or required structural metadata
+remains a hard failure and can prevent discovery of the files themselves.
 
-Before it deletes anything, obliterating file content checks which active branches' latest revisions
-depend on the content, including content shared between older and current versions of a file, and
-warns about each affected branch. The warning is advisory: the content can still be deleted, and
-cloning or syncing an affected branch can fail afterward. The check is bounded and best-effort: it
-covers the repository's active branches, not archived ones or other repositories that link into it,
-and it reports when it cannot establish the impact. Direct storage calls don't run it.
+Before `lore file obliterate` deletes locally or remotely, it checks the content dependencies
+of active branches' latest snapshots and warns about affected branches. The check includes
+children recursively deleted with the requested fragment, including children shared by older
+and current file versions. Both the address and path forms use this check; staging a path's
+deletion does not change the published latest revision.
+
+The warning is advisory: administrators can still delete the content, and cloning or syncing the
+affected content can still fail afterward. Inspection reads snapshot metadata and fragment lists
+without walking revision history or downloading ordinary file payloads. It ignores the instance's
+sparse view and follows versioned links at their recorded revisions.
+
+The check has time and work limits and reports when it cannot complete. Remote enumeration
+stops when it encounters more than 10,000 branches, before collecting the rest of the listing. It covers the target
+repository's active branches, not archived branches or every other repository that links into
+it. Offline checks cannot establish remote impact. Branch listing deliberately omits unreadable
+branch metadata and reports a zero latest revision when that pointer cannot be read. The server
+reads a listing eventually consistently, so a branch created or archived about a second before
+the listing can be missing from it or still in it, and a latest revision can be out of date. With
+`include_deleted`, a live branch whose name entry the read missed is listed as deleted. The
+remote inspection warns that impact for omitted branches is unknown, and reports unknown impact
+for branches with a zero latest revision because it cannot distinguish an empty branch from a
+read failure. Concurrent pushes can change latest pointers after inspection; absence of a known
+impact warning is not a guarantee of cloneability. Zero-context structural targets report
+unknown impact instead of being classified as unreferenced. Direct storage/admin RPC callers
+do not run this revision-layer check.
 
 #### 19.7 What obliteration cannot do
 
@@ -2209,26 +2396,31 @@ around the entire pipeline.
 
 ### 20. Replaceable Backends
 
-Lore's storage subsystem is defined by two interfaces, one for each store, and any combination of
-implementations that satisfies them is a valid deployment. Lore ships local-file and AWS
-implementations; third parties are free to add their own.
+Lore's storage subsystem is defined by two trait interfaces - `ImmutableStore` and
+`MutableStore` - and any combination of implementations that satisfies them is a valid
+deployment. The reference implementations cover local-file and AWS scenarios; third
+parties are free to add their own. This section explains the implementations Lore ships
+today and what the interface boundary requires.
 
 #### 20.1 Immutable store backends
 
-The immutable store interface exposes a small set of operations: write a fragment, read a
+The `ImmutableStore` trait exposes a small set of operations: write a fragment, read a
 fragment by address, query whether a fragment exists in a partition, obliterate, and copy
 a fragment between partitions inside the same store. Any backend that satisfies these
 with the right semantics is a valid immutable store.
 
 Lore ships with:
 
-- *Local file store.* Backs clients, the deployment's edge cache tier, and any server layer that
-  wants a fast local store. Fragments live in packfiles with indexes (§7.6), designed for
-  high-throughput sequential writes and constant-time random reads. The same implementation that
-  runs in a developer's local cache runs in the edge tier of a deployment.
+- *Local file store.* Backs clients, the deployment's edge cache tier, and any server
+  layer that wants a fast local store. Fragments live in packfiles - large append-only
+  files holding many fragments back-to-back, with mmappable indexes (§7.6) - bucketed
+  and fanned out across the filesystem. Designed for high-throughput sequential writes
+  and constant-time random reads. The same implementation that runs in a developer's
+  local cache runs in the edge tier of a deployment.
 - *AWS S3 store.* For server deployments that want object-storage durability. Each
-  fragment maps to an S3 object addressed by hash.
-- *Replication.* Composes an immutable store with one or more peer replicas
+  fragment maps to an S3 object addressed by hash; the store handles batching, retry,
+  and consistency on top of S3.
+- *Replica wrappers (`ReplicatedStore`).* Compose an immutable store with one or more peer replicas
   reached over the network, replicating both reads and writes. Reads at one peer pull warm
   fragments from neighboring peers when the local copy misses; writes at one peer
   propagate to the others, so a fragment just put on peer A is immediately available at
@@ -2237,50 +2429,58 @@ Lore ships with:
   written content from the durable tier.
 
 Deployments can mix these. A local fragment cache backed by a network replica backed by
-a durable S3 store, all stacked behind one immutable store interface, is a typical
+a durable S3 store, all stacked behind one `ImmutableStore` interface, is a typical
 production layout.
 
 #### 20.2 Mutable store backends
 
-The mutable store interface exposes a narrow API: `load`, `store`, `cas`, `list`, each
+The `MutableStore` trait exposes a narrow API: `load`, `store`, `cas`, `list`, each
 taking a typed key. The `cas` (compare-and-swap) operation is what gives Lore atomic
-state transitions (§9.4); every backend must implement it correctly. An absent key reads as
-zero: a `cas` from zero creates a key, and a `cas` or `store` to zero removes it.
+state transitions (§9.4); every backend must implement it correctly. A key holds zero
+when it's absent: a `cas` from zero creates the key, and a `cas` or `store` to zero
+removes it and leaves no entry behind. Each backend marks the key type in the key it
+keeps, in a place of its own, and `stored_typed_key` returns a key in the form that
+backend's `list` reports it.
 
 Lore ships with:
 
-- *Local file store.* A file-backed key-value store, the default for clients and small
-  servers.
-- *AWS DynamoDB store.* DynamoDB's conditional writes map onto the `cas` primitive.
-  Suitable for multi-region server deployments where DynamoDB's consistency guarantees
-  are the right fit for the serialization point (§9.4).
+- *Local file store.* File-backed key-value store with a bucketed layout, using
+  filesystem locking for the `cas` primitive. The default for clients and
+  small servers.
+- *AWS DynamoDB store.* DynamoDB's conditional writes map onto the `cas` primitive: a
+  conditional put or delete, or a strongly consistent read for a swap whose new value is the one
+  it expects. Suitable for multi-region server deployments where the
+  mutable store is the only true serialization point and DynamoDB's consistency
+  guarantees are the right fit.
 
 #### 20.3 The interface boundary
 
 What the core library guarantees:
 
 - The address structure (hash + context), the fragment metadata format, the
-  obliteration states, and the serialized form of mutable-store keys.
-- The semantics of every interface operation: what counts as success, what each error
+  obliteration flags, and the serialized form of mutable-store keys.
+- The semantics of every trait operation: what counts as success, what each error
   category means, what guarantees the caller can rely on.
 - The conditional-put precondition and the atomicity expected of it.
 
 What backends must implement:
 
-- The interface operations with the documented semantics.
+- The trait operations with the documented semantics.
 - Crash safety and durability guarantees appropriate to the deployment.
 - Partition scoping in storage: the access boundary is enforced a layer above the
   backend (§17), but the backend must keep partitions isolated in its on-storage
   layout, so that a leak through one layer does not silently leak through another.
 
 A third-party backend - a different blob store, a different KV system - is a question of
-implementing the two interfaces. The rest of Lore does not change.
+implementing the two traits. The rest of Lore does not change.
 
 ### 21. Backend Scalability
 
 A Lore deployment scales horizontally on the read path, replicates aggressively at the
 edge, and concentrates the consistency-sensitive work into the mutable store's
-conditional-put primitive.
+conditional-put primitive. This section walks the scaling axes, why most of the workload
+parallelizes trivially, where the bottleneck is, how tiering and replication absorb
+load, and how the deployment signals back-pressure when it cannot.
 
 #### 21.1 Scaling axes
 
@@ -2322,9 +2522,10 @@ contend.
 
 #### 21.3 The mutable store as the consistency hot spot
 
-Where reads and fragment writes parallelize, mutable-store operations cannot: when two
-clients push to the same branch, the mutable store's conditional put (§9.4) decides which
-one wins. That decision is per-key, not per-deployment - two pushes to different
+Where reads and fragment writes parallelize, mutable-store operations cannot. The
+conditional-put primitive (§9.4) is the only true serialization point in the
+architecture: when two clients both push to the same branch, the mutable store decides
+which one wins. That decision is per-key, not per-deployment - two pushes to different
 branches do not contend; two pushes to different repositories contend even less.
 
 Per-branch contention is the natural granularity. A repository with many branches
@@ -2343,11 +2544,13 @@ ultimately funnel through whichever backend implements the conditional put (§20
 Production deployments tier storage to balance latency against cost.
 
 - *Edge servers* run near clients, holding a high-throughput local cache (§20.1) of the
-  fragments those clients have recently asked for. Most reads land here without ever
-  touching upstream.
-- *Primary servers* hold the canonical state of the deployment - the mutable store and recent
-  immutable content - co-located with the durable storage. Edge servers delegate misses upstream to
-  a primary in their region, so cross-region latency is paid once per request rather than compounded
+  fragments those clients have recently asked for. Most reads land here; in a typical
+  deployment the edge tier serves 90% or more of fragment traffic without ever touching
+  upstream.
+- *Primary servers* hold the canonical state of the deployment - the mutable store and
+  recent immutable content - co-located with the durable storage. Edge servers
+  delegate misses upstream to a primary in their region (the `ReplicatedStore`
+  pattern), so cross-region latency is paid once per request rather than compounded
   across many sequential operations.
 - *Cold storage* is for fragments that are unlikely to be read soon. The S3 backend
   (§20.1) is one cold tier; deployments can offload older content to it and rehydrate
@@ -2392,8 +2595,12 @@ down; it does not return wrong answers.
 
 ### 22. Sub-Repository Links
 
-§5.6 introduced links: a link is part of the committed revision, and each linked repository
-is its own partition with its own access control.
+§5.6 introduced links architecturally: a link is a tree node with a flag and a target
+address; each linked repository is its own partition with its own access control; the
+link is intrinsic to the committed revision and travels with it. This section unpacks
+the parts that do not fit in the architectural overview: how Lore's links differ from
+the submodule patterns of other systems, how traversal works at the path level, and the
+operations that involve a single link in isolation.
 
 #### 22.1 The submodule problem
 
@@ -2453,14 +2660,10 @@ seamless tree, the view, and the link boundary all interact through the same
 path-resolution machinery. Writes through the link path (staging, committing) work the
 same way at any depth.
 
-A change below a link belongs to the linked repository: a diff that crosses a link reports both
-of its sides in the linked tree, and an operation that applies a diff to a repository stages only
-the changes that belong to it. A path looked up through a link names a node of the linked tree,
-never one of the repository searched.
-
-Adding or updating a link refuses one that would form a cycle: a link whose linked repository,
-followed through the links its pinned revision holds, reaches the repository the link is mounted in
-or one above it. A cycle a merge or a branch create brings in isn't refused.
+`lore link add` and `lore link update` refuse a link that would form a cycle: one whose linked
+repository holds the mount or is above it, or whose pinned revision, followed through every link
+it holds up to the link depth limit, links one of those repositories. A linked repository the user
+can't read is skipped. A cycle a branch cascade or a merge brings in is not refused.
 
 #### 22.3 Pinning, auto-follow, and branch mirroring
 
@@ -2481,55 +2684,103 @@ the parent, not whether the pin moves on its own. Two modes:
   gives multi-repo workflows their branch-and-merge symmetry: a parent branch named
   `feature-x` automatically gets a `feature-x` in each linked repository, with the same
   metadata.
-- *Auto-follow disabled.* The link does not grow new branches when the parent does, and is not
-  eligible for cross-link merge operations. This is the right choice for vendored third-party
-  content - the parent's branch operations should not pollute the linked repository's branch space.
+- *Auto-follow disabled* (`DisableAutoFollow` flag). The link does not grow new
+  branches when the parent does, and is not eligible for cross-link merge operations.
+  This is the right choice for vendored third-party content - the parent's branch
+  operations should not pollute the linked repository's branch space.
 
 Either way, the parent revision pins a specific revision of the linked content.
 Updating the link to a different revision is an explicit `link update` operation that
 produces a new parent revision; the previous parent revision still pins the previous
-linked revision. The pinned revision must be one of the linked repository's.
+linked revision.
 
 A parent may link one repository at several paths, each mount exposing another folder of
-it. The mounts share one pin, branch and flags, and move together.
+it. The mounts share one pin, branch and flags ([ADR-00043](../developing/decisions/00043-one-pin-per-linked-repository.md)):
+`link add` of a repository the parent already links takes the pin of its other mounts, and
+`link update` and a commit through any one mount move every mount together, as unstaging
+an update does in the top-level repository. A stage, an unstage or a dirty walk through several
+mounts works on one state of the repository per parent, and pins it at each mount holding a
+change and each mount already on its uncommitted revision; the others keep the committed pin
+until the commit moves them. A commit that fails before it stores the parent's latest moves
+each linked branch it moved back, so a push publishes only revisions a parent pins.
 
-A branch create also reaches nested links, up to a link depth limit, so the repositories they link
-get the branch too. Each such repository gets one branch, starting at the newest of the pins that
-reach it; where those pins have diverged, branch creation is refused. A link that named another
-branch moves onto the new one, with a revision on the new branch that repins it. A branch creation
-that fails in one linked repository deletes the branches it already created. A linked repository
-that refuses the caller doesn't get the branch; the first commit through that link creates it there.
+A branch create also reaches nested links, so the repositories those link to get the
+branch too, up to the link depth limit of 8. It follows three rules:
 
-Merging the parent carries its link changes. A link's row - its pin, the branch it follows, its
-flags and the folder it mounts - merges three ways against the common ancestor. A row one branch
-changed lands whole. A row both changed is a conflict the user settles to one side, unless both
-links follow their parent's branch and only moved the pin along the linked repository's history;
-then the merge merges the linked repository too, and every link to it pins the result. Nested links
-merge by the same rules. A link one branch removes and the other changes, or a link against a folder
-or a file, is a conflict at the mount. A cherry-pick, revert or restore of the parent stages nothing
-below a mount, and a server-side fast-forward merge that would change a linked repository is
-declined.
+- *One branch per repository.* If several links reach the same repository at different
+  pins, the branch starts at the newest pin. That needs the pins to lie on one line of
+  history. If they diverged there is no newest pin, so the create is refused, even in a
+  dry run, and the user is asked to pin them on one line first.
+- *Links move to the new branch.* A link that tracks its parent's branch already follows
+  the new one and is left as it is. A link that names another branch is changed to track
+  the new one. Lore records that change as a revision on the new branch, with the message
+  `Repin links onto branch <name>`. The link into that repository then pins that
+  revision, so every repository above it gets a repin revision too.
+- *Rolled back on failure.* If the create fails in any linked repository, Lore deletes the
+  branches it already created there. A branch it fails to delete stays, with a warning.
 
-Where one branch replaced a folder with an auto-following link and the other only changed
-files in that folder, the merge carries those changes into the linked repository instead of
-conflicting at the mount, wherever it can place them unambiguously; otherwise the folder stays
-a conflict at its mount.
+Merging the parent carries its link changes as the parent's diff records them. A link the
+merged branch removes is removed, and its repository is not merged, unless this branch changed
+it: outside a linked repository, a link one branch removes and the other changes conflicts at
+the mount, as does a link against a folder, a file or a link to another repository. `theirs`
+takes the merged branch's side whole, landing a link as a merge brings one in; `mine` keeps
+this branch's. The repository of an
+auto-following link the merged branch adds is merged into the linked branch the link lands
+on, and the link pins the result: the pin it was given names a revision of the merged
+branch's counterpart, which the target's need not hold. A link with an explicit branch keeps
+the pin it was given. A link the merged branch moves is merged where it moves to. The merge of a
+linked repository treats the links that repository holds by the same rules, so a merge reaches
+nested links up to the link depth limit of 8, and the link holding them pins the result. A link
+back to a repository the merge is already inside is left out. A repository several links reach
+is merged once, and every one of them pins the result. That needs the links to pin it at one
+revision on one branch, and, where links held by different repositories reach it, its merge to be
+free of conflicts; otherwise the merge is refused before it writes anything. Each conflict is
+marked at every mount exposing it, and a resolve through any mount settles the state every mount
+pinning the merge shares, and repins them all. A link the merged branch adds to such a repository
+lands at its merge. A commit commits a staged linked revision once for all the links pinning it, which
+therefore take one per-link message, reading the working tree under every mount of it the
+repository holding them has. Before it writes anything, it refuses two staged revisions of one
+repository on one branch, and changes made in the working tree under links to one repository that
+different repositories hold. A repository mounts each folder of a linked repository once, so the
+working tree holds each linked file at one path.
+
+A link's row, its pin, the branch it follows, its flags and the folder it mounts, is merged
+three ways against the common ancestor. A row only the merged branch changed lands whole. A
+row both branches changed is a conflict the merge holds open: the user settles it to either
+side's whole row with `branch merge resolve mine|theirs`, or to this branch's row with a plain
+`branch merge resolve`, and the commit is refused until then. Where both sides follow their own
+parent's branch, only the pin differs: it is left to the link's own merge, and otherwise stays.
+A row's branch is read under its own parent's branch, so a row following its parent names the
+same branch on either side. A row of a nested link is held open and settled the same way, in the
+merge of the link holding it. Which side was chosen is bookkeeping for the merge in progress and
+never reaches a committed revision.
 
 #### 22.4 Link-scoped committing and single-link merging
 
 By default, committing and merging in Lore cascade through the parent and any linked
 repositories that have changes. Two operations are scoped to a single link:
 
-- *Link-scoped committing.* Committing through one link commits staged changes in one
-  linked repository only, advancing its pin in the parent's staged state without
-  touching the parent's other links or content. The parent itself is not
+- *Link-scoped committing.* `commit --link <path>` commits staged changes in one
+  linked repository only, under every mount of it, advancing the pin of every mount in
+  the parent's staged state without touching the parent's other links or content. The parent itself is not
   committed; the new pin shows up in the parent's next revision. This is useful when
   resolving conflicts in one linked repository, or when making incremental progress
   on a link before committing at the parent level.
-- *Single-link merging.* Merging through one link merges its mounted repository and the links nested
-  in it, leaving the parent and its other links untouched. Conflicts are resolved at the link's
-  mount path; the link's pin updates to the resulting merged revision when the merge operation
-  completes. Aborting it rolls the link back.
+- *Single-link merging.* `branch merge start <branch> --link <path>` runs a merge
+  operation through one link's mounted repository and the links nested in it, leaving
+  the parent and its other links untouched. Conflicts are resolved at the link's mount
+  path; the link's pin in the repository holding it updates to the resulting merged
+  revision when the merge operation completes. For a link nested in other links, each
+  repository on the way pins the next one's staged state, and changes nothing else.
+  `branch merge abort --link <path>` rolls the link back, the links nested in it whose
+  merges it holds first, and each repository on the way that holds nothing else of the
+  merge goes back to its pin from before it. One that holds work of its own keeps it, and
+  the links above it stay staged. `commit --link` of a link commits it and each repository on
+  the way to it whole, the merges they hold included, and an abort of the link after it leaves the pin the
+  commit made. A merge of links alone ends with its last link, aborted or committed, and
+  leaves the parent's own staged changes in place. The other mounts of the link's repository
+  in the repository holding it take the same merge, abort and commit. A link reached through a
+  repository mounted several times is refused, and the merge of every link handles it.
 
 Both operations exist because the cascading default isn't always what the user wants.
 Working on a single linked repository at a time, with the parent quiet, matches the
@@ -2537,20 +2788,23 @@ realistic workflow of a developer focused on one component.
 
 #### 22.5 Access control
 
-Each linked repository is its own partition with its own access control (§5.6). Pin updates,
-auto-follow, and link-scoped operations all run subject to the access policy of the *linked*
-partition: the user must have the permissions in the link's own partition, not just in the
-parent.
-
-When a linked repository refuses the user, a merge settles only the links to it that need no
-read of that repository, such as a link only the merged branch changed. A merge that would need
-to read it is refused before it stages anything. See
-[ADR-00062](../developing/decisions/00062-a-merge-without-access-to-a-linked-repository-refuses-what-it-cannot-settle.md).
+Each linked repository is its own partition with its own access control; the link
+boundary is the access-policy boundary. A user with access to the parent but not to
+the linked repository sees the link node but cannot descend into it. The full
+architectural story is in §5.6; the operational point in this section is that pin
+updates, auto-follow, and link-scoped operations all run subject to the access policy
+of the *linked* partition - the user must have appropriate permissions in the link's
+own partition, not just in the parent.
 
 ### 23. Layers
 
-§5.7 introduced layers as the local counterpart to links: an overlay of one repository's
-content onto another at a path, applied locally rather than stored in the parent's revision.
+§5.7 introduced layers as the local counterpart to links: an overlay of one
+repository's content onto another at a path, applied locally rather than stored in the
+parent's revision. This section unpacks the parts §5.7 didn't reach: what overlay
+problems layers solve, how the local configuration stores subset-and-path information
+the same way a link encodes it in a tree node, how layers decide which revision of the
+source repository to materialize, and how staging, committing, and per-layer revision
+messages work when several layers move together.
 
 #### 23.1 The overlay problem
 
@@ -2618,18 +2872,20 @@ matching branches in each layer without manual reconfiguration.
 
 Layers participate in staging and commit operations alongside the parent. By default,
 `stage` and `commit` cascade through the parent and any layers that have changes in
-the staged paths. Three operations treat each layer on its own:
+the staged paths. Three operations narrow the scope to a single layer:
 
-- *Per-layer staging.* Staging a parent path that overlaps a layer populates that layer's own staged
-  state. Each layer has its own working tree, view, and conflict resolution; the same path can be
-  staged in either the parent or a layer depending on which side the change actually belongs to.
-- *Layer-scoped committing.* Committing one layer commits its staged changes independently,
-  advancing that layer's current revision in the local layer configuration without touching the
-  parent or any other layers. The parent itself is not committed; committing the parent next picks
-  up the layer's new revision from its staged context.
+- *Per-layer staging.* `stage .` against a parent path that overlaps a layer
+  populates that layer's own staged state. Each layer has its own working tree, view,
+  and conflict resolution; the same path can be staged in either the parent or a
+  layer depending on which side the change actually belongs to.
+- *Layer-scoped committing.* `commit --layer <path>` commits staged changes in one layer
+  independently, advancing that layer's current revision in the local layer configuration without
+  touching the parent or any other layers. The parent itself is not committed; committing the
+  parent next picks up the layer's new revision from its staged context.
 - *Per-layer revision messages.* When committing across multiple layers, each layer can carry its
-  own revision message. Committing once at the parent level produces a parent revision and one
-  revision per affected layer, each with its own message.
+  own revision message - either via an interactive prompt or the
+  `--layer-message <path> <message>` form. Committing once at the parent level produces a parent
+  revision and one revision per affected layer, each with its own message.
 
 The mode reflects the realistic workflow: layers are usually long-lived overlays that
 evolve at their own pace, and the system supports working on one at a time without
@@ -2666,9 +2922,9 @@ shared store, which means they share fragment storage and benefit from each othe
 Pulling a fragment for one instance makes it instantly available to another. Storage cost is
 paid once per fragment, regardless of how many instances are using it.
 
-An *instance* is a working directory with its own state. Each instance has a unique identity,
-recorded in its Lore directory. The instance ID is what distinguishes one instance's state from
-another when several instances share a store.
+An *instance* is a working directory with its own state. Each instance has a unique identity:
+a UUIDv7 stored in `.lore/instance` at the working directory's root. The instance ID is what
+distinguishes one instance's state from another when several instances share a store.
 
 Per-instance state lives in the local mutable store under instance-keyed entries:
 
@@ -2677,8 +2933,8 @@ Per-instance state lives in the local mutable store under instance-keyed entries
 - The instance's *current branch* - which branch this working directory is operating on.
 - The instance's *staged anchor* - a pointer to the state tree recording the instance's dirty
   and staged divergence from the committed revision.
-- The instance's *commit intent* - the revision a commit is publishing, kept until the commit's
-  anchors are written.
+- The instance's *commit intent* - the revision a commit is publishing, set until the
+  commit's anchors are on disk.
 - The instance's *metadata blob* - the path on disk, creation time, and other information for
   diagnostics and stale-instance detection.
 
@@ -2697,6 +2953,11 @@ all instances over it are peers. Removing any one instance's working directory l
 others intact and unaffected. There is no "main instance" to maintain. New instances can be
 added or removed at any time, and removing the last instance over a shared store does not
 remove the store itself - the store persists as long as something is configured to use it.
+
+This matters because the main / linked split forces an ordering on operations: the main has
+to exist first, the auxiliary instances are derived from it, and tearing down the main is
+disruptive. Lore's symmetric model lets a workflow create and destroy instances freely,
+without bookkeeping about which one is "the" repository.
 
 #### 24.3 Use cases
 
@@ -2718,8 +2979,11 @@ shared store is a substrate, not a hierarchy.
 
 ### 25. Comparison with Prior Art
 
-§2 framed Lore against Git, Perforce, and Mercurial/Sapling by what they do well and where
-they fall short of Lore's target workloads; here they are compared head to head.
+§2 framed Lore against Git, Perforce, and Mercurial/Sapling from the angle of what
+they do well and where they fall short of Lore's target workloads. Now that the rest
+of the document has described Lore in detail, this section gives the head-to-head
+version: where Lore shares concepts with each system, where it diverges, and a
+closing synthesis of what Lore is willing to do differently.
 
 #### 25.1 Lore vs. Git
 
@@ -2746,34 +3010,49 @@ proof as background.
   files are LFS-bolted-on. Lore chunks files into fragments (§8), addressed
   individually, with cross-file dedup at the fragment level. A multi-gigabyte binary
   edited by one byte re-uploads only the changed chunks.
-- *Object wrapping vs raw bytes.* Git hashes each object with a Git-specific header
-  prepended, so a blob's hash isn't the hash of the file's content. Lore hashes the raw
-  payload alone and keeps size, flags, and compression outside the hashed content, so any
-  tool that hashes a fragment's bytes with BLAKE3 derives its hash.
+- *Object wrapping vs raw bytes.* Git's object hash is computed over the bytes
+  prefixed with a Git-specific header (`blob <size>\0`, `tree <size>\0`, etc.), so the
+  SHA-1 of a Git blob is not the SHA-1 of the file's raw content - it depends on
+  Git's wrapping. Lore's fragment hash is computed over the raw payload bytes alone;
+  metadata (size, flags, compression) lives in a separate fragment header that is not
+  part of the hashed content. Anyone with the raw bytes of a file can derive its Lore
+  address without knowing Lore-specific framing; an external tool that hashes the
+  file with `b3sum` and a Lore client looking up the same file arrive at the same
+  address.
 - *Refs vs mutable store.* Git keeps branch heads in a `refs/` directory under a
   loose convention. Lore keeps branch latest pointers in a typed mutable store with
   conditional-put atomicity (§9). Two clients pushing the same branch in Lore have a
   precise serialization point.
 - *API-first vs CLI-first ecosystem.* Git was built CLI-first; integrations either
-  parse CLI output (which is unstable across versions) or depend on libgit2, a
-  separate re-implementation of Git's core that lags Git's own feature development.
+  parse CLI output (which is unstable across versions) or depend on libgit2 - a
+  separate project that re-implements Git's core as a permissively-licensed C
+  library, because Git itself is GPL-2.0 and was not designed to be linked. libgit2
+  is widely used (GitHub, GitLab, Azure DevOps) but lags Git's own feature
+  development, since the two are different codebases evolving on different schedules.
   Lore is API-first (§6): the C library and language bindings are the primary
   artifact, the CLI is a thin layer over the same API, and there is no parallel
   library project to keep in sync with the canonical implementation.
-- *Server model.* A Git server is a wire-protocol endpoint over a generic transport,
-  and structured commands, sessions, and authorization scoping live in whatever
-  platform sits in front of it. Lore's server is a dedicated server process speaking
-  typed protocols (§18) with structured commands, server-managed sessions, and
-  scoped authorization built in. Multi-tenancy, validation, and policy enforcement are
-  inside the server, not bolted on by an outer platform.
+- *Server model.* A Git server is a wire-protocol endpoint over a generic transport -
+  git-daemon, SSH, or HTTPS - and the server-side typically runs the same git
+  executable as the client, with the hosting platform wrapping it. The protocol
+  itself carries packed objects and reference updates over a stream; structured
+  commands, sessions, and authorization scoping live in whatever platform sits in
+  front of it. Lore's server is a dedicated server process speaking typed binary
+  protocols (QUIC and gRPC, §18) with structured commands, server-managed sessions,
+  and JWT-scoped authorization built into the protocol. Multi-tenancy, validation,
+  and policy enforcement are inside the server, not bolted on by an outer platform.
 - *Multi-tenancy.* Git itself has no multi-tenant security model; tenancy is enforced
   by adjacent infrastructure. Lore's partition-based access boundary (§17) is part
   of the system.
 - *Access control granularity.* Git has no native per-path or per-branch access
-  control; those policies live in hooks and in hosting platforms wrapped around the wire
-  protocol. Lore has per-repository access control at the storage layer - each repository
-  is one partition (§17) - and per-directory access control through links (§5.6), checked
-  by the server on every operation.
+  control. A naked Git server enforces nothing past "you can reach this repository
+  or you cannot"; per-branch and per-path policies live in hooks and in wrapping
+  platforms (GitHub teams, GitLab protected branches, Gitea permissions) that
+  enforce them around the wire protocol. Lore has per-repository access control at
+  the storage layer - each repository is one partition (§17) - and per-directory
+  access control via link composition (§5.6): any directory needing its own access
+  policy is elevated to a separate repository linked back into the parent. The ACL
+  is checked by the server itself on every operation.
 
 #### 25.2 Lore vs. Perforce
 
@@ -2807,9 +3086,14 @@ Perforce's role seriously and rebuilds the substrate underneath.
 - *MD5 vs BLAKE3.* Perforce uses MD5 for integrity. Lore uses BLAKE3, a modern
   cryptographic hash (§7.2). The difference matters for integrity guarantees in
   adversarial settings.
-- *Closed vs open.* Perforce's server, wire protocol and storage formats are
-  proprietary. Lore is MIT-licensed end to end, and every data format and wire protocol
-  is publicly specified and versioned (§3.1, §6.4).
+- *Closed system vs open source and open spec.* Perforce is closed end to end:
+  the server is closed-source, the wire protocol is proprietary, the on-disk
+  storage formats are proprietary, and there is no third-party server
+  implementation. Lore is MIT-licensed end to end (§3.1) - client, server,
+  language bindings, storage backends - and every data format and wire protocol
+  is publicly specified and versioned (§6.4). Anyone can read, implement, or
+  audit the formats; anyone can build a server, a client, or a tool against the
+  spec without permission.
 - *Reconciliation vs filesystem-as-truth.* Perforce requires `p4 reconcile` to make
   out-of-band file changes visible. Lore reads the filesystem directly (§15.1). A
   developer can use any tool to edit files, and Lore picks up the changes the moment
@@ -2874,8 +3158,10 @@ them at once.
 
 ### 26. Open Problems and Future Work
 
-Several extensions are intended but not yet implemented. The data model can already
-accommodate each; the API surface, tooling, or supporting protocol work has not landed.
+The design described so far is the system as it stands. Several extensions are intended but not
+yet implemented; this section names them, explains the problem each solves, and sketches the
+shape of the proposed mechanism. Each is an open problem in the sense that the data model can
+already accommodate it but the API surface, tooling, or supporting protocol work has not landed.
 
 #### 26.1 Forking via copy-on-read
 
@@ -2973,9 +3259,11 @@ adding servers and replicas, all of which speak for the same logical backend. Th
 native partitioning of the backend itself by content - every server in the fleet can answer
 about every fragment.
 
-Hash-based sharding would route reads and writes to a specific server or cluster by the
-fragment hash. Hashes spread uniformly, so fragments spread evenly across shards, independent of
-how each server lays them out on disk.
+Hash-based sharding would route reads and writes to a specific server or cluster based on the
+*tail* bytes of the fragment hash. Within each server, local on-disk distribution continues to
+use the *front* bytes of the hash (the existing bucketed fan-out, §20.1). The two axes are
+orthogonal and stack cleanly: front-of-hash gives uniform on-disk fan-out within a server;
+tail-of-hash gives uniform fan-out across servers within a deployment.
 
 Two properties follow. First, the same hash always routes to the same shard, so deduplication
 is preserved across the deployment without coordination between shards - the fragment lives
@@ -2993,8 +3281,10 @@ mutable store is a separate question.
 
 ### 27. References
 
-The references below are the prior work and adjacent systems that informed Lore's design,
-as further reading.
+This document is self-contained; nothing in the body depends on any external citation
+to be understood. The references below are the substantive prior work and adjacent
+systems that informed Lore's design - useful as further reading, not as required
+context.
 
 #### 27.1 Algorithms and primitives
 
@@ -3010,6 +3300,9 @@ as further reading.
   called a Merkle tree.
 - **Zstandard.** Yann Collet. RFC 8478, "Zstandard Compression and the
   application/zstd Media Type." <https://datatracker.ietf.org/doc/html/rfc8478>
+- **UUID Version 7.** Kyzer R. Davis, Brad G. Peabody, and Paul J. Leach. RFC 9562,
+  "Universally Unique IDentifiers (UUIDs)," section on version 7.
+  <https://datatracker.ietf.org/doc/html/rfc9562>
 
 #### 27.2 Transports and protocols
 
