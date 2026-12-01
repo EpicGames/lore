@@ -91,29 +91,6 @@ mod cancellation {
         }
     }
 
-    mod is_parent_cancelled {
-        use super::*;
-
-        #[test]
-        fn tells_a_cancelled_parent_from_a_child_cancelled_alone() {
-            let parent = Cancellation::new();
-            let child = parent.child();
-            child.cancel();
-            assert!(!child.is_parent_cancelled());
-
-            let grandchild = parent.child().child();
-            parent.cancel();
-            assert!(grandchild.is_parent_cancelled());
-        }
-
-        #[test]
-        fn a_root_has_no_parent_to_be_cancelled() {
-            let root = Cancellation::new();
-            root.cancel();
-            assert!(!root.is_parent_cancelled());
-        }
-    }
-
     mod cancel_on_drop {
         use super::*;
 

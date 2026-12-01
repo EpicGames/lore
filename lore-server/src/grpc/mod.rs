@@ -102,10 +102,14 @@ use crate::util::core_hop::request_cancellation;
 use crate::util::core_hop::request_is_cancelled;
 use crate::util::get_user_id_from_token_ref;
 
-/// Matches the Infrastructure alerting rule regex
-/// for what counts as an internal status code error
+/// The status codes the server logs as a server fault.
+///
+/// `CANCELLED` is not one: a client that leaves or times out causes it.
 pub fn is_code_considered_server_error(code: &Code) -> bool {
-    matches!(code, Code::Internal | Code::Unavailable | Code::Cancelled)
+    matches!(
+        code,
+        Code::Internal | Code::Unavailable | Code::DeadlineExceeded
+    )
 }
 
 pub(crate) fn simple_map_message_handle_error(error: MessageHandleError) -> Status {
@@ -811,14 +815,15 @@ pub fn no_repository_access_status() -> Status {
 /// worded apart from a handler timeout so that which of the two elapsed stays
 /// legible in logs and metrics.
 pub fn authorization_timeout_status() -> Status {
-    Status::cancelled("Authorization timeout exceeded")
+    Status::deadline_exceeded("Authorization timeout exceeded")
 }
 
 /// Runs a request handler with a deadline.
 ///
 /// At the deadline the handler is cancelled, not dropped: it runs on to its next cancellation
 /// check, so a write it has started is never cut off part way. A handler that still fails as
-/// cancelled reports the timeout, and one that completes regardless keeps its result.
+/// cancelled reports the timeout as `DEADLINE_EXCEEDED`, unless its request was cancelled before
+/// the deadline, and one that completes regardless keeps its result.
 pub fn timeout_grpc<T, F>(duration: Duration, fut: F) -> TimeoutGrpc<F>
 where
     F: Future<Output = Result<T, Status>>,
@@ -861,19 +866,17 @@ where
             poll_with_request_cancellation(deadline.clone(), || handler.poll(cx))
         {
             return Poll::Ready(match result {
-                // A client that left after the deadline keeps its own status. Any other
-                // CANCELLED returned after the deadline is reported as the timeout.
-                Err(status)
-                    if *this.elapsed
-                        && status.code() == Code::Cancelled
-                        && !deadline.is_parent_cancelled() =>
-                {
-                    Err(Status::cancelled("Request handler timeout exceeded"))
-                }
+                // The deadline fired first, so the timeout is reported even if the client has
+                // also gone: nobody receives the status then, but metrics and logs record it.
+                Err(status) if *this.elapsed && status.code() == Code::Cancelled => Err(
+                    Status::deadline_exceeded("Request handler timeout exceeded"),
+                ),
                 result => result,
             });
         }
-        if !*this.elapsed && this.sleep.poll(cx).is_ready() {
+        // A request its client has already left has no deadline left to miss, so the client's
+        // own status stands. Only this future cancels `deadline` alone.
+        if !*this.elapsed && !deadline.is_cancelled() && this.sleep.poll(cx).is_ready() {
             warn!(
                 timeout_ms = this.duration.as_millis(),
                 "Request handler timeout exceeded, cancelling"

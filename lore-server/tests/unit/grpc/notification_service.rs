@@ -121,7 +121,7 @@ async fn a_stalled_authorizer_times_out_the_subscribe_check() {
         Ok(_) => panic!("a stalled authorization check must not admit a subscriber"),
     };
 
-    assert_eq!(status.code(), Code::Cancelled);
+    assert_eq!(status.code(), Code::DeadlineExceeded);
     assert_eq!(status.message(), authorization_timeout_status().message());
 }
 

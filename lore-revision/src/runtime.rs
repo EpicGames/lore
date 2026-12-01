@@ -146,15 +146,6 @@ impl Cancellation {
         self.0.is_cancelled()
     }
 
-    /// Whether a cancellation this was made a child of has been cancelled, as opposed to this
-    /// one alone.
-    pub fn is_parent_cancelled(&self) -> bool {
-        self.0
-            .parent
-            .as_deref()
-            .is_some_and(CancellationNode::is_cancelled)
-    }
-
     /// Resolves once this is cancelled.
     pub fn cancelled(&self) -> WaitForCancellationFutureOwned {
         self.0.token().clone().cancelled_owned()

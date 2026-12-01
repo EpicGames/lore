@@ -578,7 +578,7 @@ mod timeout_grpc_tests {
         let status = timeout_grpc(Duration::from_millis(10), until_cancelled())
             .await
             .expect_err("the handler stops once cancelled");
-        assert_eq!(status.code(), Code::Cancelled);
+        assert_eq!(status.code(), Code::DeadlineExceeded);
         assert_eq!(status.message(), "Request handler timeout exceeded");
     }
 
@@ -595,7 +595,7 @@ mod timeout_grpc_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_request_cancelled_after_the_deadline_keeps_its_own_status() {
+    async fn a_request_cancelled_after_the_deadline_reports_the_timeout() {
         let request = Cancellation::new();
         let cancel_late = request.clone();
         let handler = async move {
@@ -607,8 +607,25 @@ mod timeout_grpc_tests {
             with_request_cancellation(request, timeout_grpc(Duration::from_millis(10), handler))
                 .await
                 .expect_err("the handler fails as cancelled");
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        assert_eq!(status.message(), "Request handler timeout exceeded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_cancelled_before_the_deadline_keeps_its_own_status() {
+        let request = Cancellation::new();
+        let cancel_early = request.clone();
+        let handler = async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            cancel_early.cancel();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            Err::<i32, _>(Status::cancelled("client left"))
+        };
+        let status =
+            with_request_cancellation(request, timeout_grpc(Duration::from_millis(10), handler))
+                .await
+                .expect_err("the handler fails as cancelled");
         assert_eq!(status.code(), Code::Cancelled);
-        assert_eq!(status.message(), "client left");
     }
 
     #[tokio::test(start_paused = true)]
@@ -786,6 +803,20 @@ mod filter_slow_down_tests {
             Err(RepositoryMetadataError::from(SlowDown));
         let status = result.filter_slow_down().unwrap_err();
         assert_eq!(status.code(), Code::ResourceExhausted);
+    }
+}
+
+mod is_code_considered_server_error {
+    use super::*;
+
+    #[test]
+    fn a_server_timeout_is_a_server_error() {
+        assert!(is_code_considered_server_error(&Code::DeadlineExceeded));
+    }
+
+    #[test]
+    fn a_client_cancel_is_not_a_server_error() {
+        assert!(!is_code_considered_server_error(&Code::Cancelled));
     }
 }
 
