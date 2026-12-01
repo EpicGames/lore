@@ -1106,7 +1106,8 @@ The Merkle tree is not stored as a recursive serialized structure. It is stored 
 of *node blocks*, each holding a fixed number of fixed-size *node* records, and small enough to be
 a single fragment.
 
-A node carries the data needed to describe one file or one directory entry: flags, file mode, its
+A node carries the data needed to describe one file or one directory entry: flags, file mode
+(including the symbolic-link bit), its
 place in the tree (parent, child and sibling indexes), a reference to its name, the file size, and
 the content address (hash plus context, where the context is the file ID for a file node).
 
