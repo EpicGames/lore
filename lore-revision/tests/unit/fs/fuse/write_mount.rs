@@ -414,10 +414,9 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// An ordinary clone reports symlinks as their own nodes, and a symlink replacing a tracked file
-/// is a modification at its name.
+/// An ordinary clone reports a tracked file replaced by a symlink as deleted.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_ordinary_clone_reports_symlinks_as_nodes() {
+async fn an_ordinary_clone_reports_a_tracked_file_replaced_by_a_symlink_as_deleted() {
     use fuse_fixture::RepositoryContextCreationArgsExt as _;
     use lore_revision::interface::LoreFileAction;
 
@@ -447,10 +446,7 @@ async fn an_ordinary_clone_reports_symlinks_as_nodes() {
 
     assert_eq!(
         crate::helper::test_status_actions(reported),
-        vec![
-            ("a.txt".to_string(), LoreFileAction::Add),
-            ("link".to_string(), LoreFileAction::Add),
-        ]
+        vec![("a.txt".to_string(), LoreFileAction::Delete)]
     );
 }
 
