@@ -102,6 +102,8 @@ impl SwfsFile {
                 file_index: 0,
                 mod_flags: flags.unwrap_or(0),
                 next: std::ptr::null_mut(),
+                // SWFS ignores it in the entries a client hands in.
+                source_path: std::ptr::null_mut(),
             },
         })
     }

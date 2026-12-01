@@ -111,8 +111,9 @@ impl SwfsInterface {
         error: impl lore_error_set::FfiError + std::fmt::Display + lore_error_set::HasTrace,
     ) {
         let message = LoreErrorDetail::from_error(&error).message_with_trace();
-        // Logged as well as kept for the service's status, as `handle_swfs_error` does: a
-        // `read_file` that fails here is served as zeros.
+        // Logged as well as kept for the service's status, as `handle_swfs_error` does: SWFS fails
+        // the application's read for a `read_file` that fails here, with an I/O error that
+        // doesn't say why.
         crate::lore_error!("SWFS callback failed: {message}");
         ServiceStateImpl::global().push_log(LoreLogLevel::Error, message);
     }
@@ -167,8 +168,9 @@ enum Thaw {
 /// in `kept`, with its files, for the next command to finish.
 ///
 /// A `swfsFreeze` or `swfsThaw` that returns `false` leaves `swfsIsFrozen` as it was, then and
-/// afterwards, so the next command finds the mount still frozen. The SWFS team guarantees this,
-/// though `swfs.h` describes a call whose wait ended as queued work that is still done.
+/// afterwards, so the next command finds the mount still frozen: SWFS withdraws the work its wait
+/// didn't see taken (`swfs.h`). A thaw SWFS has begun can't be withdrawn, and is waited for past
+/// [`THAW_WAIT_MS`], to its end.
 #[lore_macro::test_pub]
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 fn thaw_or_keep(
@@ -959,8 +961,9 @@ mod swfs_impl {
                 error_message.to_string_lossy()
             );
             // Logged as well as kept for the service's status: the status is only read when asked
-            // for, and SWFS serves a read it could not complete as zeros, so this may be the only
-            // trace of a file served wrong.
+            // for, and SWFS fails a read it could not complete with an I/O error that doesn't say
+            // why (`SWFSResult_VirtualFileReadFailed` in `swfs.h`), so this may be the only trace
+            // of the cause.
             crate::lore_error!("{message}");
             if error_code == swfs_api::SWFSResult_Enum_SWFSResult_ThawPathConflict {
                 THAW_CONFLICTS.fetch_add(1, Ordering::AcqRel);
