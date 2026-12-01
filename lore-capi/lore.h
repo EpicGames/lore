@@ -69,6 +69,13 @@
 
 #define LORE_INTERFACE_VERSION "0.15.1-nightly"
 
+// The bit of a node's mode reserved for a symbolic link flag.
+// The node names a symbolic link.
+#define NodeFileMode_SYMBOLIC_LINK 8192
+
+// The symbolic link's target was a directory when staged.
+#define NodeFileMode_SYMBOLIC_LINK_DIRECTORY 4096
+
 // The kind of value held by a metadata entry.
 //
 // This is both the tag a caller passes across the API and the tag written into

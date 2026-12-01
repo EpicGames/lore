@@ -1449,6 +1449,10 @@ pub enum StateFormat {
     /// Holds link merge state in a layout earlier builds would misread, so they refuse it.
     /// Written only while a merge is in progress, so committed revisions stay readable.
     LinkMergeState = 3,
+    /// Carries symbolic links, which earlier clients would check out as regular files.
+    SymbolicLinks = 4,
+    /// Carries both symbolic links and transient link merge state.
+    LinkMergeStateWithSymbolicLinks = 5,
 }
 
 #[repr(C)]
@@ -1501,9 +1505,9 @@ impl StateData {
     #[lore_macro::test_pub]
     fn format_to_write(&self) -> u32 {
         if self.hash_link_merge.is_zero() {
-            StateFormat::LowerCaseHash as u32
+            StateFormat::SymbolicLinks as u32
         } else {
-            StateFormat::LinkMergeState as u32
+            StateFormat::LinkMergeStateWithSymbolicLinks as u32
         }
     }
 }
@@ -2484,8 +2488,12 @@ impl State {
 
         if !data.has_state_magic() {
             Err(StateError::internal("Corrupt header"))
-        } else if data.format == 0 || data.format > StateFormat::LinkMergeState as u32 {
-            if data.format > StateFormat::LinkMergeState as u32 && data.format < 0xFFF {
+        } else if data.format == 0
+            || data.format > StateFormat::LinkMergeStateWithSymbolicLinks as u32
+        {
+            if data.format > StateFormat::LinkMergeStateWithSymbolicLinks as u32
+                && data.format < 0xFFF
+            {
                 Err(StateError::internal(format!(
                     "Upgrade format: {}",
                     data.format
