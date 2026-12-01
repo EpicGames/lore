@@ -32,6 +32,7 @@ async fn described(mut listing: DirectoryListing) -> BTreeMap<String, (bool, u64
         let held = match entry.info {
             FileInfo::Directory => (true, 0),
             FileInfo::File { size, .. } => (false, size),
+            FileInfo::Symlink { size, .. } => (false, size),
             FileInfo::NotExist => panic!("a listing holds no entry for what is not there"),
         };
         assert_eq!(
