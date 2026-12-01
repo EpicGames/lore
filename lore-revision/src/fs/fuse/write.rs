@@ -3471,7 +3471,7 @@ impl FuseFilesystem {
             &lore_storage::ContentSource::virtual_immutable(address, size),
         )
         .await
-        .map_err(|_| Errno::EIO)?;
+        .map_err(|_error| Errno::EIO)?;
         let read = target.len().min(out.len());
         out[..read].copy_from_slice(&target[..read]);
         Ok(read)
