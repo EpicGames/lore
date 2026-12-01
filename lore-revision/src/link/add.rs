@@ -621,6 +621,16 @@ async fn check_link_mount(
                         }
                         .into());
                     }
+                    FileInfo::Symlink { .. } => {
+                        return Err(InvalidArguments {
+                            reason: format!(
+                                "mount path {} is below a symbolic link {}",
+                                link::display_path(clone_path.as_str()),
+                                link::display_path(ancestor.as_str()),
+                            ),
+                        }
+                        .into());
+                    }
                 }
             }
             Ok(LinkMount {
@@ -647,7 +657,9 @@ async fn check_link_mount(
                 parent_exists: true,
             })
         }
-        FileInfo::File { .. } => Err(mount_refused("is a file", clone_path)),
+        FileInfo::File { .. } | FileInfo::Symlink { .. } => {
+            Err(mount_refused("is a file", clone_path))
+        }
     }
 }
 
