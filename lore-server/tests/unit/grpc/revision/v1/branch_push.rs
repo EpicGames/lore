@@ -123,6 +123,34 @@ fn make_request(
     request
 }
 
+/// Like `build_state_revision`, with metadata naming `branch` as the branch the revision is on.
+async fn build_branch_revision(
+    repository_context: &Arc<RepositoryContext>,
+    parent_self: Hash,
+    parent_other: Hash,
+    revision_number: u64,
+    branch: BranchId,
+) -> Hash {
+    let mut metadata = lore_revision::metadata::Metadata::new();
+    metadata
+        .set_branch(branch)
+        .expect("Failed to set the branch");
+    let metadata_hash = metadata
+        .serialize(repository_context.clone())
+        .await
+        .expect("Failed to serialize metadata");
+    let write_token = get_write_token();
+    let state = state::State::new();
+    state.set_parent_self(parent_self);
+    state.set_parent_other(parent_other);
+    state.set_revision_number(revision_number);
+    state.set_metadata_hash(metadata_hash);
+    state
+        .serialize(repository_context.clone(), &write_token)
+        .await
+        .expect("Failed to serialize state")
+}
+
 #[tokio::test]
 async fn push_advances_branch_latest() {
     let repository = random::<RepositoryId>();
@@ -1207,6 +1235,779 @@ async fn fast_forward_merge_succeeds_for_clean_diff() {
         // not the supplied divergent revision.
         assert_ne!(inner.revision_signature, bytes::Bytes::from(divergent));
         assert!(!inner.revision_signature.is_empty());
+    }))
+    .await;
+}
+
+/// A revision two revisions ahead of an unmoved latest is stored as it is: its own parent is not
+/// the latest, but the latest is where the two histories meet.
+#[tokio::test]
+async fn fast_forward_merge_stores_a_descendant_of_the_latest_directly() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(2)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let hook_dispatcher = HookDispatcher::empty();
+
+        let r1 = build_revision(&repository_context, Hash::default(), 1).await;
+        handler(
+            make_request(repository, main, r1, false, false),
+            allow_all(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect("seed push should succeed");
+
+        // Two commits on top of r1, neither pushed to main
+        let r2 = build_revision(&repository_context, r1, 2).await;
+        let r3 = build_revision(&repository_context, r2, 3).await;
+
+        let response = handler(
+            make_request(repository, main, r3, false, true),
+            allow_all(),
+            immutable_store.clone(),
+            None,
+            mutable_store.clone(),
+            notification_sender.clone(),
+            &hook_dispatcher,
+            DEFAULT_HISTORY_STEP_SIZE,
+            lore_server::grpc::server::RevisionListAcceleration::default(),
+            lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            &instrument_provider,
+        )
+        .await
+        .expect("pushing a descendant of the latest should succeed");
+        let inner = response.into_inner();
+        assert!(!inner.fast_forward_merged, "a fast-forward builds no merge");
+        assert_eq!(inner.revision_signature, bytes::Bytes::from(r3));
+        assert_eq!(
+            branch::load_latest(repository_context.clone(), main)
+                .await
+                .expect("the branch tip must read back"),
+            r3,
+            "main must move to the pushed revision"
+        );
+    }))
+    .await;
+}
+
+/// A revision several revisions ahead of an unmoved latest, stored as it is, seals each history
+/// step it crosses at the highest revision of the line at or below that step, or leaves it unsealed.
+#[tokio::test]
+async fn a_fast_forward_of_several_revisions_seals_no_step_at_a_lower_revision() {
+    const STEP: u64 = 1;
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(2)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let hook_dispatcher = HookDispatcher::empty();
+
+        let r1 = build_revision(&repository_context, Hash::default(), 1).await;
+        let r2 = build_revision(&repository_context, r1, 2).await;
+        let r3 = build_revision(&repository_context, r2, 3).await;
+        let r4 = build_revision(&repository_context, r3, 4).await;
+        for (revision, fast_forward_merge) in [(r1, false), (r4, true)] {
+            handler(
+                make_request(repository, main, revision, false, fast_forward_merge),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                STEP,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+            .expect("the push should succeed");
+        }
+
+        for (boundary, highest) in [(1, r1), (2, r2), (3, r3)] {
+            let (key, key_type) = branch::revision_step_key(
+                lore_revision::repository::SALT_LORE,
+                repository,
+                main,
+                boundary,
+                STEP,
+            );
+            let sealed = mutable_store
+                .clone()
+                .load(repository, key, key_type)
+                .await
+                .ok()
+                .filter(|revision| !revision.is_zero());
+            assert!(
+                sealed.is_none() || sealed == Some(highest),
+                "step {boundary} is sealed at {sealed:?}, not at the highest revision below it, {highest}"
+            );
+        }
+    }))
+    .await;
+}
+
+/// A cancelled fast-forward merge push answers CANCELLED, not INTERNAL, from following the pushed
+/// revision's history to the latest, and leaves the latest where it was.
+#[tokio::test]
+async fn a_cancelled_fast_forward_merge_push_answers_cancelled() {
+    use lore_revision::runtime::Cancellation;
+    use lore_server::util::core_hop::with_request_cancellation;
+
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(2)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let hook_dispatcher = HookDispatcher::empty();
+
+        let r1 = build_revision(&repository_context, Hash::default(), 1).await;
+        let r2 = build_revision(&repository_context, r1, 2).await;
+        for revision in [r1, r2] {
+            handler(
+                make_request(repository, main, revision, false, false),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+            .expect("seed push should succeed");
+        }
+        // Numbered above the latest, so that the push follows its line of first parents, which
+        // misses the latest.
+        let divergent = build_state_revision(&repository_context, r1, r1, 3).await;
+
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        let status = with_request_cancellation(
+            cancellation,
+            handler(
+                make_request(repository, main, divergent, false, true),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            ),
+        )
+        .await
+        .expect_err("a cancelled push stops before it stores");
+        assert_eq!(status.code(), tonic::Code::Cancelled, "{status:?}");
+        assert_eq!(
+            branch::load_latest(repository_context.clone(), main)
+                .await
+                .expect("the branch tip must read back"),
+            r2,
+            "the latest must stay where it was"
+        );
+    }))
+    .await;
+}
+
+/// A revision of a branch whose recorded branch point is the latest, but whose history doesn't
+/// hold it, as after a force push of the branch onto an older revision, is merged onto the latest
+/// rather than stored over it.
+#[tokio::test]
+async fn a_fast_forward_merge_push_keeps_a_latest_the_pushed_history_lacks() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(4)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let hook_dispatcher = HookDispatcher::empty();
+        let push = async |revision, fast_forward_merge| {
+            handler(
+                make_request(repository, main, revision, false, fast_forward_merge),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+        };
+
+        let r1 = build_revision(&repository_context, Hash::default(), 1).await;
+        let r2 = build_revision(&repository_context, r1, 2).await;
+        // A merge, so that the push resolves its base by the search through merges.
+        let side = build_revision(&repository_context, r1, 2).await;
+        let r3 = build_state_revision(&repository_context, r2, side, 3).await;
+        for revision in [r1, r2, r3] {
+            push(revision, false)
+                .await
+                .expect("seed push should succeed");
+        }
+        let feature = create_child_branch(&repository_context, "feature", main, r3).await;
+        let rewound =
+            build_branch_revision(&repository_context, r1, Hash::default(), 2, feature).await;
+
+        let response = push(rewound, true)
+            .await
+            .expect("the push should succeed")
+            .into_inner();
+        assert!(response.fast_forward_merged);
+        let latest = branch::load_latest(repository_context.clone(), main)
+            .await
+            .expect("the branch tip must read back");
+        let merged = state::State::deserialize(repository_context.clone(), latest)
+            .await
+            .expect("the latest must read back");
+        assert_eq!(
+            (merged.parent_self(), merged.parent_other()),
+            (r3, rewound),
+            "the merge keeps the latest as its first parent"
+        );
+    }))
+    .await;
+}
+
+/// A merge on a branch whose other parent is the latest, as after syncing the latest into the
+/// branch, is merged onto the latest: the latest is in its history, though not on its first-parent
+/// line.
+#[tokio::test]
+async fn a_fast_forward_merge_push_of_a_merge_of_the_latest_is_merged() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(3)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let hook_dispatcher = HookDispatcher::empty();
+        let push = async |revision, fast_forward_merge| {
+            handler(
+                make_request(repository, main, revision, false, fast_forward_merge),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+        };
+
+        let r1 = build_revision(&repository_context, Hash::default(), 1).await;
+        let r2 = build_revision(&repository_context, r1, 2).await;
+        for revision in [r1, r2] {
+            push(revision, false)
+                .await
+                .expect("seed push should succeed");
+        }
+        let feature = create_child_branch(&repository_context, "feature", main, r1).await;
+        let work =
+            build_branch_revision(&repository_context, r1, Hash::default(), 2, feature).await;
+        let synced = build_branch_revision(&repository_context, work, r2, 3, feature).await;
+
+        let response = push(synced, true)
+            .await
+            .expect("the push should succeed")
+            .into_inner();
+        assert!(response.fast_forward_merged);
+        let latest = branch::load_latest(repository_context.clone(), main)
+            .await
+            .expect("the branch tip must read back");
+        let merged = state::State::deserialize(repository_context.clone(), latest)
+            .await
+            .expect("the latest must read back");
+        assert_eq!(
+            (merged.parent_self(), merged.parent_other()),
+            (r2, synced),
+            "the merge keeps the latest as its first parent"
+        );
+    }))
+    .await;
+}
+
+/// A revision on a branch that synced the latest in and then moved on is merged onto the latest:
+/// the latest is in its history through the merge below it, though not on its first-parent line.
+#[tokio::test]
+async fn a_fast_forward_merge_push_of_work_after_a_merge_of_the_latest_is_merged() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(3)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let hook_dispatcher = HookDispatcher::empty();
+        let push = async |revision, fast_forward_merge| {
+            handler(
+                make_request(repository, main, revision, false, fast_forward_merge),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+        };
+
+        let r1 = build_revision(&repository_context, Hash::default(), 1).await;
+        let r2 = build_revision(&repository_context, r1, 2).await;
+        for revision in [r1, r2] {
+            push(revision, false)
+                .await
+                .expect("seed push should succeed");
+        }
+        let feature = create_child_branch(&repository_context, "feature", main, r1).await;
+        let work =
+            build_branch_revision(&repository_context, r1, Hash::default(), 2, feature).await;
+        let synced = build_branch_revision(&repository_context, work, r2, 3, feature).await;
+        let after =
+            build_branch_revision(&repository_context, synced, Hash::default(), 4, feature).await;
+
+        let response = push(after, true)
+            .await
+            .expect("the push should succeed")
+            .into_inner();
+        assert!(response.fast_forward_merged);
+        let latest = branch::load_latest(repository_context.clone(), main)
+            .await
+            .expect("the branch tip must read back");
+        let merged = state::State::deserialize(repository_context.clone(), latest)
+            .await
+            .expect("the latest must read back");
+        assert_eq!(
+            (merged.parent_self(), merged.parent_other()),
+            (r2, after),
+            "the merge keeps the latest as its first parent"
+        );
+    }))
+    .await;
+}
+
+/// A revision further ahead of the latest than the first-parent line is followed is merged onto
+/// the latest, which the walk through merges reaches, rather than declined.
+#[tokio::test]
+async fn a_fast_forward_merge_push_beyond_the_followed_history_line_is_merged() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(3)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let hook_dispatcher = HookDispatcher::empty();
+        let push = async |revision, fast_forward_merge| {
+            handler(
+                make_request(repository, main, revision, false, fast_forward_merge),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+        };
+
+        let r1 = build_revision(&repository_context, Hash::default(), 1).await;
+        let r2 = build_revision(&repository_context, r1, 2).await;
+        for revision in [r1, r2] {
+            push(revision, false)
+                .await
+                .expect("seed push should succeed");
+        }
+        let feature = create_child_branch(&repository_context, "feature", main, r2).await;
+        let mut tip = r2;
+        // Twice the limit, as the line is read in batches and the limit checked between them.
+        for number in 3..(3 + 2 * lore_revision::branch::MAX_DIVERGENT_HISTORY_LENGTH as u64) {
+            tip = build_branch_revision(&repository_context, tip, Hash::default(), number, feature)
+                .await;
+        }
+
+        let response = push(tip, true)
+            .await
+            .expect("the push should succeed")
+            .into_inner();
+        assert!(response.fast_forward_merged);
+        let latest = branch::load_latest(repository_context.clone(), main)
+            .await
+            .expect("the branch tip must read back");
+        let merged = state::State::deserialize(repository_context.clone(), latest)
+            .await
+            .expect("the latest must read back");
+        assert_eq!(
+            (merged.parent_self(), merged.parent_other()),
+            (r2, tip),
+            "the merge keeps the latest as its first parent"
+        );
+    }))
+    .await;
+}
+
+/// A fast-forward merge push of a revision that shares no history with the latest is declined,
+/// for the client to sync and merge locally, and the latest stays where it was.
+#[tokio::test]
+async fn a_fast_forward_merge_push_of_unrelated_history_is_declined() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(2)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let hook_dispatcher = HookDispatcher::empty();
+        let push = async |revision, fast_forward_merge| {
+            handler(
+                make_request(repository, main, revision, false, fast_forward_merge),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+        };
+
+        let r1 = build_revision(&repository_context, Hash::default(), 1).await;
+        let r2 = build_revision(&repository_context, r1, 2).await;
+        for revision in [r1, r2] {
+            push(revision, false)
+                .await
+                .expect("seed push should succeed");
+        }
+        let root = build_branch_revision(
+            &repository_context,
+            Hash::default(),
+            Hash::default(),
+            1,
+            main,
+        )
+        .await;
+        let unrelated =
+            build_branch_revision(&repository_context, root, Hash::default(), 2, main).await;
+
+        let err = push(unrelated, true)
+            .await
+            .expect_err("a push sharing no history is refused");
+        assert!(
+            branch_push_error(err.clone()).is_branch_advanced(),
+            "the client must read the refusal as BranchAdvanced: {err:?}"
+        );
+        assert_eq!(
+            branch::load_latest(repository_context.clone(), main)
+                .await
+                .expect("the branch tip must read back"),
+            r2
+        );
+    }))
+    .await;
+}
+
+/// A fast-forward merge push onto a branch with a branch point, of a revision that shares no
+/// history with its latest, is declined rather than merged from the branch point, which the
+/// revision's history lacks, and the latest stays where it was.
+#[tokio::test]
+async fn a_fast_forward_merge_push_of_unrelated_history_onto_a_branch_is_declined() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(3)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let hook_dispatcher = HookDispatcher::empty();
+        let push = async |branch, revision, fast_forward_merge| {
+            handler(
+                make_request(repository, branch, revision, false, fast_forward_merge),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+        };
+
+        let r1 = build_revision(&repository_context, Hash::default(), 1).await;
+        let r2 = build_revision(&repository_context, r1, 2).await;
+        for revision in [r1, r2] {
+            push(main, revision, false)
+                .await
+                .expect("seed push should succeed");
+        }
+        let feature = create_child_branch(&repository_context, "feature", main, r2).await;
+        let work =
+            build_branch_revision(&repository_context, r2, Hash::default(), 3, feature).await;
+        push(feature, work, false)
+            .await
+            .expect("seed push should succeed");
+        let unrelated = build_branch_revision(
+            &repository_context,
+            Hash::default(),
+            Hash::default(),
+            1,
+            feature,
+        )
+        .await;
+
+        let err = push(feature, unrelated, true)
+            .await
+            .expect_err("a push sharing no history is refused");
+        assert!(
+            branch_push_error(err.clone()).is_branch_advanced(),
+            "the client must read the refusal as BranchAdvanced: {err:?}"
+        );
+        assert_eq!(
+            branch::load_latest(repository_context.clone(), feature)
+                .await
+                .expect("the branch tip must read back"),
+            work
+        );
+    }))
+    .await;
+}
+
+/// A fast-forward merge push of a revision that names a branch the server doesn't hold, onto a
+/// latest that is a merge, is merged from the base revision found on the pushed-to branch, as a
+/// revision that names no branch is.
+#[tokio::test]
+async fn a_fast_forward_merge_push_naming_an_unknown_branch_merges_on_the_pushed_to_branch() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    let mut notification_sender = MockNotificationSender::new();
+    notification_sender
+        .expect_branch_pushed()
+        .times(4)
+        .returning(|_, _, _, _, _| ());
+    let notification_sender = Arc::new(notification_sender);
+    let instrument_provider = TestInstrumentProvider {};
+
+    Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_root_branch(&repository_context, "main").await;
+        let hook_dispatcher = HookDispatcher::empty();
+        let push = async |revision, fast_forward_merge| {
+            handler(
+                make_request(repository, main, revision, false, fast_forward_merge),
+                allow_all(),
+                immutable_store.clone(),
+                None,
+                mutable_store.clone(),
+                notification_sender.clone(),
+                &hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                lore_server::grpc::server::RevisionListAcceleration::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &instrument_provider,
+            )
+            .await
+        };
+
+        let r1 = build_revision(&repository_context, Hash::default(), 1).await;
+        let r2 = build_revision(&repository_context, r1, 2).await;
+        // A merge, so that the push resolves its base by the search through merges.
+        let side = build_revision(&repository_context, r1, 2).await;
+        let r3 = build_state_revision(&repository_context, r2, side, 3).await;
+        for revision in [r1, r2, r3] {
+            push(revision, false)
+                .await
+                .expect("seed push should succeed");
+        }
+        let unknown = BranchId::from(uuid::Uuid::now_v7());
+        let stray =
+            build_branch_revision(&repository_context, r1, Hash::default(), 2, unknown).await;
+
+        let response = push(stray, true)
+            .await
+            .expect("a push naming an unknown branch is merged")
+            .into_inner();
+        assert!(response.fast_forward_merged);
+        let latest = branch::load_latest(repository_context.clone(), main)
+            .await
+            .expect("the branch tip must read back");
+        let merged = state::State::deserialize(repository_context.clone(), latest)
+            .await
+            .expect("the latest must read back");
+        assert_eq!(
+            (merged.parent_self(), merged.parent_other()),
+            (r3, stray),
+            "the merge keeps the latest as its first parent"
+        );
     }))
     .await;
 }

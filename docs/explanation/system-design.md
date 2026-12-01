@@ -1710,7 +1710,11 @@ attempts to create the merged revision itself - `parent_self` set to the current
 latest, `parent_other` set to the incoming revision - and advances the latest pointer to
 that merged revision. This succeeds when the parallel changes don't touch the same content.
 If merging on the server encounters a conflict, the push fails with a signal back to the
-client that the user should sync and merge locally. A push of several revisions has the
+client that the user should sync and merge locally. The merge is made from the base revision of
+the two, so a pushed revision several revisions ahead, or ending in a merge, keeps every change
+since. Where the latest is on its line of first parents, it is stored as it is. With no base, the
+push is refused, unless it is of a first revision to a branch without a branch point, which is
+merged from the empty tree. A push of several revisions has the
 changes of each one from its own first parent merged onto the latest in turn, from the first
 revision that needs a merge on; one that conflicts fails the push, with the revisions before it
 pushed, and stays the local latest for a sync to merge. Server-side fast-forward merge is an
