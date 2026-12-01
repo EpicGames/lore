@@ -447,6 +447,24 @@ impl IoDriver {
         }
     }
 
+    /// Reads the target text of the symbolic link at `path` without following it.
+    pub async fn read_link(&self, path: impl Into<PathBuf>) -> std::io::Result<PathBuf> {
+        PsyncDriver.read_link(path.into()).await
+    }
+
+    /// Creates a symbolic link at `path` with target text `target`, recording whether it targets
+    /// a directory. Windows uses a junction for directory targets.
+    pub async fn create_symlink(
+        &self,
+        target: impl Into<PathBuf>,
+        path: impl Into<PathBuf>,
+        target_is_dir: bool,
+    ) -> std::io::Result<()> {
+        PsyncDriver
+            .create_symlink(target.into(), path.into(), target_is_dir)
+            .await
+    }
+
     /// Whether the filesystem holds `path` spelled exactly the way it is given.
     ///
     /// A case-insensitive filesystem keeps one spelling of a name and answers a

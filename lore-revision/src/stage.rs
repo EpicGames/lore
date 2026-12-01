@@ -696,6 +696,17 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
 
         let force = execution_context().globals().force();
         if let Some(info) = staged_info {
+            if matches!(
+                info,
+                FileInfo::Symlink {
+                    target_exists: false,
+                    ..
+                }
+            ) {
+                return Err(StageError::internal(format!(
+                    "Cannot stage symbolic link {full_relative_path}: its target does not exist"
+                )));
+            }
             // The tree is searched only for a path the filter would drop, since a path the tree
             // tracks as the kind the working tree holds is past the ignore slot.
             let excluded = !force
