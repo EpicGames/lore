@@ -1110,7 +1110,7 @@ async fn an_instance_operation_dropped_after_a_change_still_invalidates_it() {
         let sub = ino_at(&w.fs, "dir/sub").await.expect("dir/sub");
         let sub_node = match w.fs.inodes().get(sub).expect("sub's inode").kind {
             InodeKind::Dir { node, .. } => node,
-            InodeKind::File { .. } | InodeKind::Symlink => panic!("dir/sub is a directory"),
+            InodeKind::File { .. } | InodeKind::Symlink { .. } => panic!("dir/sub is a directory"),
         };
         let (entered, entered_now) = mpsc::channel();
         let sink = Arc::new(HeldSink {
