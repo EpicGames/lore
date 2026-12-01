@@ -39,9 +39,8 @@ use super::filesystem_provider::FilesystemDiffContext;
 use super::filesystem_provider::FilesystemProvider;
 use super::filesystem_provider::FsError;
 use super::filesystem_provider::InstanceCloneError;
-use super::filesystem_provider::InstanceReadOperation;
-use super::filesystem_provider::InstanceWriteOperation;
-use super::filesystem_provider::InstanceWriteOperationImpl;
+use super::filesystem_provider::InstanceOperation;
+use super::filesystem_provider::InstanceOperationImpl;
 use super::filesystem_provider::ListedEntry;
 use super::filesystem_provider::StaticDispatchDirectoryListing;
 use super::filesystem_provider::StaticDispatchInstanceOperation;
@@ -49,10 +48,10 @@ use crate::fs::walk::CloneStats;
 use crate::hash::hash_string;
 use crate::immutable;
 use crate::lore_debug;
+use crate::lore_warn;
 use crate::node::Node;
 use crate::node::NodeFileMode;
 use crate::repository::RepositoryContext;
-use crate::repository::WrittenTime;
 use crate::state::ChangeStream;
 use crate::state::FilesystemDiffStats;
 use crate::state::NodeComparison;
@@ -84,8 +83,8 @@ impl OsFilesystem {
 
 #[lore_macro::async_trait_impl]
 impl FilesystemProvider for OsFilesystem {
-    async fn begin_operation(&self) -> Result<Arc<InstanceWriteOperationImpl>, FsError> {
-        Ok(Arc::new(InstanceWriteOperationImpl::new(
+    async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
+        Ok(Arc::new(InstanceOperationImpl::new(
             StaticDispatchInstanceOperation::Os(OsFilesystem::begin_operation(self)),
             self.holds_state(),
         )))
@@ -182,6 +181,51 @@ impl UnmovedPaths {
 }
 
 impl OsOperation {
+    #[lore_macro::test_pub]
+    pub(crate) async fn preflight_symlinks(
+        &self,
+        file_links: bool,
+        directory_links: bool,
+    ) -> Result<(), FsError> {
+        let driver = lore_io::IoDriver::global();
+        for target_is_dir in [false, true] {
+            if !(target_is_dir && directory_links || !target_is_dir && file_links) {
+                continue;
+            }
+            let suffix = uuid::Uuid::now_v7();
+            let target = self
+                .filesystem_root
+                .join(format!(".lore-symlink-probe-{suffix}-target"));
+            let link = self
+                .filesystem_root
+                .join(format!(".lore-symlink-probe-{suffix}-link"));
+            if target_is_dir {
+                driver.create_dir_all(target.clone()).await?;
+            }
+            if let Err(error) = driver
+                .create_symlink(target.clone(), link.clone(), target_is_dir)
+                .await
+            {
+                if target_is_dir {
+                    let _ = driver.remove_dir(target).await;
+                }
+                return Err(error.into());
+            }
+            #[cfg(windows)]
+            if target_is_dir {
+                driver.remove_dir(link).await?;
+            } else {
+                driver.remove_file(link).await?;
+            }
+            #[cfg(not(windows))]
+            driver.remove_file(link).await?;
+            if target_is_dir {
+                driver.remove_dir(target).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Where `path` is on disk, under the root the operation was opened on -- the top-level
     /// repository every link and layer in it shares. In a dry run that answered for a move to
     /// `path` or above it without making it, where the file system holds what the move would
@@ -226,20 +270,20 @@ impl OsOperation {
         Ok(entries)
     }
 
-    /// Checks a dry-run rename from `from` to `to`, another spelling of its name, without moving
-    /// anything. It makes the same checks as [`InstanceWriteOperation::rename`]. Both fail if the
-    /// rename would replace a file with different content. For each path the rename would fill, it
-    /// notes the path that still holds the content. Every later read through the operation uses
-    /// [`Self::absolute`] to read what the rename would have left. A file the rename would remove
-    /// because its content matches `to` stays in place. Reads for that file use `to`.
+    /// Checks what [`InstanceOperation::rename`] of `from` to `to`, another spelling of its name,
+    /// checks, and moves nothing, for a dry run: a file the move would replace with other content
+    /// fails it as it fails the rename. Each path the move would have filled is noted with the
+    /// path that still holds its content, and every later read through the operation answers
+    /// from there ([`Self::absolute`]), so the dry run reads what the rename would have left.
+    /// A file the rename would drop for holding what `to` holds stays, `to` answering for it.
     ///
-    /// Like the rename, it walks directories present under both spellings child by child. It fails
-    /// if either listing contains an entry whose name is not text ([`listed_name`]). The children
-    /// of `from` include those placed there by an earlier simulated move. It reads them from their
-    /// locations on disk. Notes cannot form chains: each names a path on disk, and a read follows
-    /// a single note. The caller boxes this cold path. Only a dry run that encounters a spelling
-    /// absent from the tree uses it. It allocates a path per child of a directory present under
-    /// both spellings.
+    /// Walks a directory held under both spellings child by child, as the rename does, failing
+    /// where either holds an entry a listing describes under a name that is not text
+    /// ([`listed_name`]). The children of `from` include those an earlier answered move left
+    /// there, read from where the file system holds them. Notes cannot lead into one another: each
+    /// names a path the file system holds, and a read follows a single note. A cold path, boxed by
+    /// its caller: only a dry run meeting a spelling the tree does not carry takes it, and it
+    /// allocates a path per child of such a directory.
     pub(crate) async fn respell_unmoved(
         &self,
         from: &RelativePath,
@@ -271,20 +315,20 @@ impl OsOperation {
         Ok(())
     }
 
-    /// Renames `from` to `to`, another spelling of its name, as [`InstanceWriteOperation::rename`]
-    /// does for a stage. If the system refuses the rename and the two are directories to merge,
-    /// [`refuse_names_not_text_in_merge`] rejects a non-text name in a directory common to both
-    /// before anything moves. This repeats the start of [`rename_unifying`] to check names after
-    /// the refusal and before the merge. [`InstanceWriteOperation::rename`] checks no names.
+    /// Renames `from` to `to`, another spelling of its name, as [`InstanceOperation::rename`] does
+    /// for a stage: where the system refuses the rename and the two are directories to merge, a
+    /// name that is not text in a directory both hold fails it before anything moves
+    /// ([`refuse_names_not_text_in_merge`]). It repeats the start of [`rename_unifying`] to place
+    /// that check between the refusal and the merge; [`InstanceOperation::rename`] checks no name.
     ///
-    /// The check covers only directories common to both sides. A directory on only one side moves
-    /// whole. The system accepts a rename onto an empty directory and moves all of `from`. In
-    /// either case, the stage fails when the walk lists a non-text name after the move. The stage
-    /// then stages nothing and no file is lost, but the directory may already have its new spelling
-    /// on disk. A dry run moves nothing ([`Self::respell_unmoved`]).
+    /// Only the directories both hold are checked. A directory below only one of them moves whole,
+    /// and a rename onto an empty directory, which the system takes without refusing it, moves all
+    /// of `from`: a name that is not text there fails the stage once the walk lists it, after the
+    /// move. The stage then stages nothing and no file is lost, but the directory may already be
+    /// respelled on disk. A dry run moves nothing ([`Self::respell_unmoved`]).
     ///
-    /// The caller boxes this cold path. Only a stage that encounters a spelling absent from the
-    /// tree takes it.
+    /// A cold path, boxed by its caller: only a stage meeting a spelling the tree does not carry
+    /// takes it.
     pub(crate) async fn respell(
         &self,
         from: &RelativePath,
@@ -301,10 +345,10 @@ impl OsOperation {
         Ok(())
     }
 
-    /// Renames `from` to `to` like [`InstanceWriteOperation::rename`], but a file moved onto a file
-    /// of different content replaces it ([`HeldFiles::Replaced`]). This applies at `to` itself and
-    /// to children when merging two directories. Like the rename, it rejects conflicts
-    /// between a file and a directory.
+    /// Renames `from` to `to` as [`InstanceOperation::rename`] does, but a file moved onto a file
+    /// of other content replaces it, at `to` itself and among the children a merge of two
+    /// directories meets ([`HeldFiles::Replaced`]). A file against a directory is refused as the
+    /// rename refuses it.
     pub(crate) async fn rename_replacing(
         &self,
         from: &RelativePath,
@@ -315,11 +359,11 @@ impl OsOperation {
         Ok(())
     }
 
-    /// Runs the checks that [`InstanceWriteOperation::rename`] of `from` to `to`, another spelling
-    /// of its name, makes before moving anything. It moves nothing ([`check_merge`]). It returns
-    /// the paths below `to` where the rename would find files with different content. It returns
-    /// [`FsError::LocalModifications`] if the rename would find an entry of a different kind or a
-    /// file whose path is not text.
+    /// Checks what [`InstanceOperation::rename`] of `from` to `to`, another spelling of its name,
+    /// checks before it moves anything, and moves nothing ([`check_merge`]): answers the paths below
+    /// `to` of the files of other content the rename would meet, and
+    /// [`FsError::LocalModifications`] where it would meet an entry of another kind, or a file at a
+    /// path that is not text.
     pub(crate) async fn check_respelling(
         &self,
         from: &RelativePath,
@@ -342,8 +386,8 @@ impl OsOperation {
             .collect()
     }
 
-    /// Deletes a directory and its contents like [`InstanceWriteOperation::remove_recursive`],
-    /// but keeps each nested repository and the directories leading to it.
+    /// Deletes a directory and its contents as [`InstanceOperation::remove_recursive`] does, but
+    /// keeps each nested repository in it, with the directories leading to one.
     pub(crate) async fn remove_recursive_keeping_repositories(
         &self,
         path: &RelativePath,
@@ -353,10 +397,361 @@ impl OsOperation {
     }
 }
 
+#[lore_macro::test_pub]
+fn normalized_link_target(root: &Path, link: &Path) -> std::io::Result<(String, bool)> {
+    let root = std::fs::canonicalize(root)?;
+    let raw = std::fs::read_link(link)?;
+    let parent = std::fs::canonicalize(link.parent().unwrap_or(&root))?;
+    if !parent.starts_with(&root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic link is outside repository",
+        ));
+    }
+    let root = owning_repository_root(&root, &parent)?;
+    let absolute = raw.is_absolute();
+    let components = if absolute {
+        raw.strip_prefix(&root)
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symbolic link leaves repository",
+                )
+            })?
+            .components()
+            .collect::<Vec<_>>()
+    } else {
+        raw.components().collect::<Vec<_>>()
+    };
+    let mut resolved = if absolute {
+        root.clone()
+    } else {
+        parent.clone()
+    };
+    let mut spelling = Vec::<String>::new();
+    for component in components {
+        match component {
+            std::path::Component::Normal(component) => {
+                let component = component.to_str().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid link target")
+                })?;
+                if component.eq_ignore_ascii_case(".lore") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link targets the repository metadata directory",
+                    ));
+                }
+                let folded = component.to_lowercase();
+                let candidates = std::fs::read_dir(&resolved)?
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| name.to_lowercase() == folded)
+                    .collect::<Vec<_>>();
+                let actual = candidates
+                    .iter()
+                    .find(|name| name.as_str() == component)
+                    .cloned()
+                    .or_else(|| (candidates.len() == 1).then(|| candidates[0].clone()))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            if candidates.is_empty() {
+                                std::io::ErrorKind::NotFound
+                            } else {
+                                std::io::ErrorKind::InvalidInput
+                            },
+                            "link target is missing or ambiguous",
+                        )
+                    })?;
+                resolved.push(&actual);
+                resolved = std::fs::canonicalize(&resolved)?;
+                if !resolved.starts_with(&root) || is_nested_repository_root(&root, &resolved) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link target resolves outside repository",
+                    ));
+                }
+                if resolved.strip_prefix(&root).ok().is_some_and(|path| {
+                    path.components().any(|component| {
+                        component
+                            .as_os_str()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(".lore")
+                    })
+                }) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link resolves into repository metadata",
+                    ));
+                }
+                spelling.push(actual);
+            }
+            std::path::Component::ParentDir => {
+                if !resolved.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        "symbolic link target traverses a file",
+                    ));
+                }
+                if resolved == root {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link leaves repository",
+                    ));
+                }
+                resolved.pop();
+                spelling.push("..".to_owned());
+            }
+            std::path::Component::CurDir | std::path::Component::RootDir => {}
+            std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symbolic link leaves repository",
+                ));
+            }
+        }
+    }
+    let target_parts = if absolute {
+        let parent_parts: Vec<String> = parent
+            .strip_prefix(&root)
+            .unwrap_or_else(|_| Path::new(""))
+            .components()
+            .filter_map(|component| component.as_os_str().to_str().map(str::to_owned))
+            .collect();
+        let resolved_parts: Vec<String> = resolved
+            .strip_prefix(&root)
+            .unwrap_or_else(|_| Path::new(""))
+            .components()
+            .filter_map(|component| component.as_os_str().to_str().map(str::to_owned))
+            .collect();
+        let common = parent_parts
+            .iter()
+            .zip(&resolved_parts)
+            .take_while(|(left, right)| left.eq_ignore_ascii_case(right))
+            .count();
+        let mut relative = vec!["..".to_owned(); parent_parts.len() - common];
+        relative.extend(resolved_parts[common..].iter().cloned());
+        relative
+    } else {
+        spelling
+    };
+    let target_text = if target_parts.is_empty() {
+        ".".to_owned()
+    } else {
+        target_parts.join("/")
+    };
+    Ok((target_text, resolved.is_dir()))
+}
+
+#[lore_macro::test_pub]
+pub(crate) fn validate_stored_link_target(
+    root: &Path,
+    link_parent: &Path,
+    target: &str,
+) -> std::io::Result<()> {
+    let relative_parent = link_parent.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic link is outside repository",
+        )
+    })?;
+    let root = std::fs::canonicalize(root)?;
+    let link_parent = resolve_link_path(&root, &root.join(relative_parent))?;
+    let root = owning_repository_root(&root, &link_parent)?;
+    let target = Path::new(target);
+    if target.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic link target is absolute",
+        ));
+    }
+    let components = target.components().collect::<Vec<_>>();
+    let mut resolved = link_parent;
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            std::path::Component::Normal(component) => {
+                let component = component.to_str().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid link target")
+                })?;
+                if component.eq_ignore_ascii_case(".lore") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link targets the repository metadata directory",
+                    ));
+                }
+                let folded = component.to_lowercase();
+                let candidates = std::fs::read_dir(&resolved).and_then(|entries| {
+                    Ok(entries
+                        .filter_map(Result::ok)
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .filter(|name| name.to_lowercase() == folded)
+                        .collect::<Vec<_>>())
+                });
+                let candidates = match candidates {
+                    Ok(candidates) => candidates,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => return Err(error),
+                };
+                let actual = candidates
+                    .iter()
+                    .find(|name| name.as_str() == component)
+                    .cloned()
+                    .or_else(|| (candidates.len() == 1).then(|| candidates[0].clone()));
+                let Some(actual) = actual else {
+                    if candidates.is_empty()
+                        && components[index + 1..]
+                            .iter()
+                            .all(|component| matches!(component, std::path::Component::CurDir))
+                    {
+                        return Ok(());
+                    }
+                    return Err(std::io::Error::new(
+                        if candidates.is_empty() {
+                            std::io::ErrorKind::NotFound
+                        } else {
+                            std::io::ErrorKind::InvalidInput
+                        },
+                        "symbolic link target is missing or ambiguous",
+                    ));
+                };
+                resolved.push(actual);
+                resolved = std::fs::canonicalize(resolved)?;
+                if !resolved.starts_with(&root)
+                    || is_nested_repository_root(&root, &resolved)
+                    || resolved.strip_prefix(&root).ok().is_some_and(|path| {
+                        path.components().any(|component| {
+                            component
+                                .as_os_str()
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(".lore")
+                        })
+                    })
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link target resolves outside repository",
+                    ));
+                }
+            }
+            std::path::Component::ParentDir => {
+                if resolved == root {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link leaves repository",
+                    ));
+                }
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symbolic link target is absolute",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn owning_repository_root(root: &Path, directory: &Path) -> std::io::Result<PathBuf> {
+    let relative = directory.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic link is outside repository",
+        )
+    })?;
+    let mut owner = root.to_path_buf();
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        if current.join(".lore").is_dir() {
+            owner.clone_from(&current);
+        }
+    }
+    Ok(owner)
+}
+
+fn is_nested_repository_root(owner: &Path, path: &Path) -> bool {
+    path != owner && path.starts_with(owner) && path.join(".lore").is_dir()
+}
+
+fn resolve_link_path(root: &Path, path: &Path) -> std::io::Result<PathBuf> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic link is outside repository",
+        )
+    })?;
+    let mut resolved = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(component) => {
+                let component_text = component.to_str().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid link path")
+                })?;
+                if component_text.eq_ignore_ascii_case(".lore") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link is inside repository metadata",
+                    ));
+                }
+                let folded = component_text.to_lowercase();
+                let candidates = std::fs::read_dir(&resolved)?
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .filter(|name| name.to_lowercase() == folded)
+                    .collect::<Vec<_>>();
+                let actual = candidates
+                    .iter()
+                    .find(|name| name.as_str() == component_text)
+                    .cloned()
+                    .or_else(|| (candidates.len() == 1).then(|| candidates[0].clone()))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            if candidates.is_empty() {
+                                std::io::ErrorKind::NotFound
+                            } else {
+                                std::io::ErrorKind::InvalidInput
+                            },
+                            "symbolic link parent is missing or ambiguous",
+                        )
+                    })?;
+                resolved.push(actual);
+                resolved = std::fs::canonicalize(resolved)?;
+                if !resolved.starts_with(root) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link parent resolves outside repository",
+                    ));
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if resolved == root {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link parent leaves repository",
+                    ));
+                }
+                resolved.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symbolic link parent is absolute",
+                ));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// A directory read from the OS file system, one chunk of entries and their metadata per
 /// dispatch to the io driver.
 pub struct OsDirectoryListing {
     entries: lore_io::DirStream,
+    root: Arc<Path>,
+    directory: PathBuf,
     /// The children a dry run answered for moving here without moving them
     /// ([`UnmovedPaths::children_of`]), listed after the directory's own.
     unmoved: Vec<DirectoryEntry>,
@@ -380,14 +775,45 @@ impl OsDirectoryListing {
     pub(crate) async fn next_with_untracked(&mut self) -> Option<Result<ListedEntry, FsError>> {
         while let Some(entry) = self.entries.next().await {
             if let Ok(found) = &entry
-                && (found.is_symlink
-                    || found
-                        .metadata
-                        .as_ref()
-                        .is_some_and(|metadata| metadata.kind == StatKind::Other))
+                && (found
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.kind == StatKind::Other))
             {
                 if let Ok(name) = entry_name(found.file_name.clone()) {
                     return Some(Ok(ListedEntry::Untracked(name)));
+                }
+                continue;
+            }
+            let link_target = if let Ok(found) = &entry
+                && found.is_symlink
+            {
+                let link_path = self.directory.join(&found.file_name);
+                let root = self.root.clone();
+                let normalized = lore_base::lore_spawn_blocking!(move || {
+                    normalized_link_target(&root, &link_path)
+                })
+                .await
+                .internal("resolving a listed symbolic link");
+                Some(match normalized {
+                    Ok(normalized) => normalized,
+                    Err(error) => return Some(Err(error.into())),
+                })
+            } else {
+                None
+            };
+            if let Some(Err(error)) = &link_target
+                && error.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                if let Ok(found) = &entry {
+                    lore_warn!(
+                        "Skipping symbolic link '{}': {}",
+                        self.directory.join(&found.file_name).display(),
+                        error
+                    );
+                    if let Ok(name) = entry_name(found.file_name.clone()) {
+                        return Some(Ok(ListedEntry::Untracked(name)));
+                    }
                 }
                 continue;
             }
@@ -395,9 +821,18 @@ impl OsDirectoryListing {
                 .forward_any::<FsError>("A directory entry names what is not text")
             {
                 Ok(Some(item)) => {
+                    let mut info = item.info;
+                    if let Some(Ok((target, target_is_dir))) = link_target {
+                        info = FileInfo::Symlink {
+                            target_is_dir,
+                            target_exists: true,
+                            size: target.len() as u64,
+                            mtime: info.mtime(),
+                        };
+                    }
                     return Some(Ok(ListedEntry::Tracked(DirectoryEntry {
                         name: item.name,
-                        info: item.info,
+                        info,
                         name_hash: item.name_hash,
                     })));
                 }
@@ -412,7 +847,7 @@ impl OsDirectoryListing {
 }
 
 /// All operations delegate to the regular OS file system.
-impl InstanceReadOperation for OsOperation {
+impl InstanceOperation for OsOperation {
     fn changes_from_filesystem_to_state(
         &self,
         diff: FilesystemDiffContext,
@@ -427,6 +862,38 @@ impl InstanceReadOperation for OsOperation {
     /// non-existent path.
     async fn file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
         let path = self.absolute(path)?;
+        if let Ok(link) = lore_io::IoDriver::global().symlink_stat(path.clone()).await
+            && (link.reparse_point || link.kind == StatKind::Other)
+        {
+            match lore_io::IoDriver::global().read_link(path.clone()).await {
+                Ok(raw_target) => {
+                    let root = self.filesystem_root.clone();
+                    let link_path = path.clone();
+                    let normalized = lore_base::lore_spawn_blocking!(move || {
+                        normalized_link_target(&root, &link_path)
+                    })
+                    .await
+                    .internal("resolving a symbolic link target")?;
+                    let (target, target_is_dir, target_exists) = match normalized {
+                        Ok((target, target_is_dir)) => (target, target_is_dir, true),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                            raw_target.to_string_lossy().into_owned(),
+                            link.kind == StatKind::Directory,
+                            false,
+                        ),
+                        Err(error) => return Err(error.into()),
+                    };
+                    return Ok(FileInfo::Symlink {
+                        target_is_dir,
+                        target_exists,
+                        size: target.len() as u64,
+                        mtime: 0,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         match lore_io::IoDriver::global().stat(path).await {
             Ok(stat) => Ok(FileInfo::from_stat(&stat)),
             Err(e)
@@ -516,8 +983,9 @@ impl InstanceReadOperation for OsOperation {
     /// have left in the directory are listed with its own, read on the cold path
     /// [`Self::unmoved_children`] is boxed as.
     async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
+        let directory = self.absolute(path)?;
         let entries = lore_io::IoDriver::global()
-            .read_dir(self.absolute(path)?)
+            .read_dir(directory.clone())
             .await
             .map_err(|error| listing_failure(error, path))?;
         let unmoved = if self.unmoved.any.load(Ordering::Acquire) {
@@ -526,7 +994,12 @@ impl InstanceReadOperation for OsOperation {
             Vec::new()
         };
         Ok(DirectoryListing::new(StaticDispatchDirectoryListing::Os(
-            Box::new(OsDirectoryListing { entries, unmoved }),
+            Box::new(OsDirectoryListing {
+                entries,
+                root: self.filesystem_root.clone(),
+                directory,
+                unmoved,
+            }),
         )))
     }
 
@@ -534,9 +1007,40 @@ impl InstanceReadOperation for OsOperation {
         &self,
         path: &RelativePath,
     ) -> Result<lore_storage::ContentSource<'static>, FsError> {
-        Ok(lore_storage::ContentSource::owned_file(
-            self.absolute(path)?,
-        ))
+        let absolute = self.absolute(path)?;
+        if let Ok(link) = lore_io::IoDriver::global()
+            .symlink_stat(absolute.clone())
+            .await
+            && (link.reparse_point || link.kind == StatKind::Other)
+        {
+            match lore_io::IoDriver::global()
+                .read_link(absolute.clone())
+                .await
+            {
+                Ok(raw_target) => {
+                    let root = self.filesystem_root.clone();
+                    let link_path = absolute.clone();
+                    let normalized = lore_base::lore_spawn_blocking!(move || {
+                        normalized_link_target(&root, &link_path)
+                    })
+                    .await
+                    .internal("resolving a symbolic link target")?;
+                    let target = match normalized {
+                        Ok((target, _)) => target,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            raw_target.to_string_lossy().into_owned()
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    return Ok(lore_storage::ContentSource::memory(Bytes::copy_from_slice(
+                        target.as_bytes(),
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(lore_storage::ContentSource::owned_file(absolute))
     }
 
     /// Measures the file the operation's root holds at `path` against the stored object's own
@@ -558,7 +1062,7 @@ impl InstanceReadOperation for OsOperation {
         previous_size: u64,
         established: &lore_storage::ContentHashes,
     ) -> Result<NodeComparison, FsError> {
-        let source = lore_storage::ContentSource::owned_file(self.absolute(path)?);
+        let source = self.content_source(path).await?;
         let matched = crate::immutable::file_matches(
             repository,
             previous,
@@ -572,20 +1076,6 @@ impl InstanceReadOperation for OsOperation {
         Ok(crate::state::node_comparison(matched))
     }
 
-    /// Answers from the file system's own identity of the file each path names, following symbolic
-    /// links, as [`lore_io::IoDriver::names_one_entry`] does.
-    async fn names_one_entry(
-        &self,
-        from: &RelativePath,
-        to: &RelativePath,
-    ) -> Result<Option<bool>, FsError> {
-        Ok(lore_io::IoDriver::global()
-            .names_one_entry(self.absolute(from)?, self.absolute(to)?)
-            .await?)
-    }
-}
-
-impl InstanceWriteOperation for OsOperation {
     async fn make_executable(&self, path: &RelativePath, executable: bool) -> Result<(), FsError> {
         util::fs::set_executable(self.absolute(path)?, None, executable).await?;
         Ok(())
@@ -619,6 +1109,18 @@ impl InstanceWriteOperation for OsOperation {
         Ok(())
     }
 
+    /// Read from the file system's own identity of the file each path names, symbolic links
+    /// followed, as [`lore_io::IoDriver::names_one_entry`] reads it.
+    async fn names_one_entry(
+        &self,
+        from: &RelativePath,
+        to: &RelativePath,
+    ) -> Result<Option<bool>, FsError> {
+        Ok(lore_io::IoDriver::global()
+            .names_one_entry(self.absolute(from)?, self.absolute(to)?)
+            .await?)
+    }
+
     async fn remove(&self, path: &RelativePath) -> Result<(), FsError> {
         let path = self.absolute(path)?;
         util::fs::unlink(path).await?;
@@ -646,18 +1148,10 @@ impl InstanceWriteOperation for OsOperation {
         }
     }
 
-    /// Takes the mode for the executable bit from what the write answered, or from a stat by
-    /// path where the write answered nothing.
-    ///
-    /// Answers the [`FileInfo`] the write answered for a file of one fragment on Windows, where
-    /// the volume of the working tree's root keeps the time the write answers ([`WrittenTime`])
-    /// and nothing changes the file's mode after the write. Every other file is stat'd by path
-    /// once closed: one written from a fragment list, whose write answers nothing; one in a
-    /// working tree whose volume is not measured, where the time read on the open handle may not
-    /// be the time the file keeps; and one on Unix, whose volumes are not measured, and where
-    /// setting the executable bit changes the mode the write answered. A `ReFS` volume that
-    /// refuses the time set on the handle answers the time read there, which can be a tick
-    /// early, and the next scan hashes the file once.
+    /// Takes the mode for the executable bit from the metadata the write captured, or from a
+    /// stat by path where the write captured none, and stats the file by path for the
+    /// [`FileInfo`] it answers: the write takes its metadata on the open handle, and a
+    /// filesystem that settles the stamp at close gives the file a later time.
     ///
     /// The directory above the file is created where the write finds it missing, so a file
     /// written into a directory that is there costs no call on that directory.
@@ -667,18 +1161,70 @@ impl InstanceWriteOperation for OsOperation {
         node: &Node,
         path: &RelativePath,
     ) -> Result<FileInfo, FsError> {
+        let relative_path = path.clone();
         let path = self.absolute(path)?;
-        let keeps_written_time =
-            cfg!(target_family = "windows") && repository.written_time() != WrittenTime::Unmeasured;
+        if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
+            let target = immutable::read(
+                repository.clone(),
+                node.address,
+                None,
+                immutable::read_options_from_repository(&repository),
+            )
+            .await
+            .forward_any::<FsError>("reading symbolic link target")?;
+            let target = std::str::from_utf8(&target).map_err(|error| {
+                FsError::internal_with_context(error, "decoding symbolic link target")
+            })?;
+            let validation_root = self.filesystem_root.to_path_buf();
+            let validation_parent = path.parent().unwrap_or(&self.filesystem_root).to_path_buf();
+            let validation_target = target.to_owned();
+            let validation = lore_base::lore_spawn_blocking!(move || {
+                validate_stored_link_target(
+                    &validation_root,
+                    &validation_parent,
+                    &validation_target,
+                )
+            })
+            .await
+            .internal("validating symbolic link target")?;
+            if let Err(error) = validation {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    lore_warn!("Skipping symbolic link '{}': {}", path.display(), error);
+                    return Ok(FileInfo::NotExist);
+                }
+                return Err(error.into());
+            }
+            let target_path = PathBuf::from(target);
+            let target_is_dir = node.mode & NodeFileMode::SYMBOLIC_LINK_DIRECTORY != 0;
+            let driver = lore_io::IoDriver::global();
+            if let Some(parent) = path.parent() {
+                driver.create_dir_all(parent.to_path_buf()).await?;
+            }
+            if let Ok(existing) = driver.symlink_stat(path.clone()).await {
+                if existing.kind == StatKind::Directory {
+                    driver.remove_dir(path.clone()).await?;
+                } else {
+                    driver.remove_file(path.clone()).await?;
+                }
+            }
+            #[cfg(target_family = "windows")]
+            let target_path = if target_is_dir {
+                let parent = path.parent().unwrap_or(&self.filesystem_root);
+                absolute_lexical(&parent.join(&target_path))?
+            } else {
+                target_path
+            };
+            driver
+                .create_symlink(target_path, path.clone(), target_is_dir)
+                .await?;
+            return self.file_info(&relative_path).await;
+        }
         {
             let options = immutable::read_options_from_repository(&repository).creating_parent();
             let (_, written) =
                 write_addressed_content(repository, node.address, &path, options).await?;
             let executable = node.mode & NodeFileMode::Executable == NodeFileMode::Executable;
             util::fs::metadata_set_executable(&path, written.as_ref(), executable).await;
-            if keeps_written_time && let Some(stat) = written {
-                return Ok(FileInfo::from_stat(&stat));
-            }
         }
         Ok(FileInfo::from_stat(
             &lore_io::IoDriver::global().stat(path).await?,
@@ -695,7 +1241,7 @@ impl InstanceWriteOperation for OsOperation {
         let options = immutable::read_options_from_repository(&repository);
         let (fragment, metadata) =
             write_addressed_content(repository, address, &path, options).await?;
-        Ok((fragment, metadata.as_ref().map(FileInfo::from_stat)))
+        Ok((fragment, metadata.as_ref().map(FileInfo::from_metadata)))
     }
 
     async fn copy_file(
@@ -713,6 +1259,22 @@ impl InstanceWriteOperation for OsOperation {
     }
 }
 
+#[cfg(target_family = "windows")]
+fn absolute_lexical(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            component => normalized.push(component.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
 /// Represents a single filesystem item.
 /// Used for directory children enumeration and single file metadata.
 pub struct FileListItem {
@@ -727,7 +1289,11 @@ pub struct FileListItem {
 /// The entries of a directory a walk takes one at a time: read from the file system, or held by an
 /// operation that answers for the directory itself.
 pub enum EntryListing {
-    Os(Box<lore_io::DirStream>),
+    Os {
+        entries: Box<lore_io::DirStream>,
+        root: PathBuf,
+        directory: PathBuf,
+    },
     Items(std::vec::IntoIter<FileListItem>),
 }
 
@@ -736,7 +1302,14 @@ impl EntryListing {
     /// directory is exhausted. See [`file_list_item`].
     pub async fn next(&mut self) -> Option<Result<Option<FileListItem>, PathError>> {
         match self {
-            EntryListing::Os(entries) => entries.next().await.map(file_list_item),
+            EntryListing::Os {
+                entries,
+                root,
+                directory,
+            } => {
+                let entry = entries.next().await?;
+                Some(file_list_item_in_root(entry, root, directory).await)
+            }
             EntryListing::Items(items) => items.next().map(|item| Ok(Some(item))),
         }
     }
@@ -748,14 +1321,63 @@ impl EntryListing {
         mut passes_over: impl FnMut(&std::io::Result<lore_io::DirEntry>) -> bool,
     ) -> Option<Result<Option<FileListItem>, PathError>> {
         match self {
-            EntryListing::Os(entries) => loop {
+            EntryListing::Os {
+                entries,
+                root,
+                directory,
+            } => loop {
                 let entry = entries.next().await?;
                 if !passes_over(&entry) {
-                    return Some(file_list_item(entry));
+                    return Some(file_list_item_in_root(entry, root, directory).await);
                 }
             },
             EntryListing::Items(items) => items.next().map(|item| Ok(Some(item))),
         }
+    }
+}
+
+async fn file_list_item_in_root(
+    entry: std::io::Result<lore_io::DirEntry>,
+    root: &Path,
+    directory: &Path,
+) -> Result<Option<FileListItem>, PathError> {
+    let Ok(found) = &entry else {
+        return file_list_item(entry);
+    };
+    if !found.is_symlink {
+        return file_list_item(entry);
+    }
+    let path = directory.join(&found.file_name);
+    let root = root.to_path_buf();
+    let link_path = path.clone();
+    let normalized =
+        lore_base::lore_spawn_blocking!(move || { normalized_link_target(&root, &link_path) })
+            .await
+            .map_err(|_| InvalidPath {
+                path: directory.display().to_string(),
+            })?;
+    match normalized {
+        Ok((target, target_is_dir)) => {
+            let mut item = file_list_item(entry)?;
+            if let Some(item) = &mut item {
+                item.info = FileInfo::Symlink {
+                    target_is_dir,
+                    target_exists: true,
+                    size: target.len() as u64,
+                    mtime: item.info.mtime(),
+                };
+            }
+            Ok(item)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => file_list_item(entry),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            lore_warn!("Skipping symbolic link '{}': {}", path.display(), error);
+            Ok(None)
+        }
+        Err(error) => Err(InvalidPath {
+            path: format!("{} ({error})", path.display()),
+        }
+        .into()),
     }
 }
 
@@ -768,15 +1390,17 @@ pub enum PathListingResult {
     /// filename, not the full path). [`file_list_item`] turns one into a [`FileListItem`].
     Directory { listing: EntryListing },
 
-    /// The path was a regular file.
+    /// The path was a file or symbolic link.
     ///
     /// The `item.name` is the filename component of the path that was queried.
     /// For example, querying `/foo/bar/file.txt` yields `item.name = "file.txt"`.
     File { item: FileListItem },
 
+    /// The path names a symbolic link whose target escapes the repository.
+    Skipped,
+
     /// The path did not exist, was not accessible, or was a special file type (device, socket)
-    /// that we don't handle. A link is stat'd through to what it points at, so one naming a file
-    /// or a directory answers as that rather than as a kind we hold nothing for.
+    /// that the repository does not track.
     NotFound,
 
     /// The path was a directory that could not be listed, so what it holds is unknown.
@@ -802,12 +1426,10 @@ impl PathListingResult {
 
 /// Describes one listing entry.
 ///
-/// `Ok(None)` is an entry the walk carries nothing for: a name it could not read, or one whose
-/// metadata would not resolve — a broken link, or a name unlinked while the walk was running —
-/// and one the repository does not track, which is a link and anything the file system holds as
-/// neither a file nor a directory. A link is answered for by what it is rather than by what it
-/// points at, so one naming a file is skipped as the link it is. A caller enumerating what is
-/// present skips all of those; one unreadable name says nothing about the rest of the directory.
+/// `Ok(None)` is an entry the repository does not track, such as a special file, or one whose
+/// metadata could not be read. A symbolic link is reported by its own name and target text,
+/// including one whose target is missing. One unreadable name says nothing about the rest of the
+/// directory.
 ///
 /// An error is a name that is not text. Nothing can be done with such a name that is not a
 /// guess: it hashes to a node the tree does not hold, and staging it would record a name no
@@ -818,6 +1440,30 @@ pub fn file_list_item(
     let Ok(entry) = entry else {
         return Ok(None);
     };
+    if entry.is_symlink {
+        let name = entry_name(entry.file_name)?;
+        let name_hash = hash_string(name.as_str());
+        let target = entry
+            .link_target
+            .as_ref()
+            .map(|target| target.as_os_str().to_string_lossy());
+        return Ok(Some(FileListItem {
+            info: FileInfo::Symlink {
+                target_is_dir: entry
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.kind == lore_io::StatKind::Directory),
+                target_exists: entry.link_target.is_some() && entry.metadata.is_some(),
+                size: target.map_or(0, |target| target.len() as u64),
+                mtime: entry
+                    .metadata
+                    .as_ref()
+                    .map_or(0, |metadata| util::fs::modified_millis(metadata.modified)),
+            },
+            name,
+            name_hash,
+        }));
+    }
     let Some(metadata) = listed_metadata(&entry) else {
         return Ok(None);
     };
@@ -874,10 +1520,94 @@ pub fn entry_name(name: std::ffi::OsString) -> Result<String, PathError> {
 /// with a directory almost every time — the walk recurses into those and compares files in place.
 pub async fn list_path(path: PathBuf) -> Result<PathListingResult, PathError> {
     let driver = lore_io::IoDriver::global();
+    let root = if let Ok(link) = driver.symlink_stat(path.clone()).await
+        && (link.reparse_point || link.kind == lore_io::StatKind::Other)
+    {
+        path.parent().unwrap_or(&path).to_path_buf()
+    } else if driver
+        .stat(path.clone())
+        .await
+        .is_ok_and(|stat| stat.kind == lore_io::StatKind::Directory)
+    {
+        path.clone()
+    } else {
+        path.parent().unwrap_or(&path).to_path_buf()
+    };
+    list_path_in_root(path, root).await
+}
+
+pub(crate) async fn list_path_in_root(
+    path: PathBuf,
+    root: PathBuf,
+) -> Result<PathListingResult, PathError> {
+    let driver = lore_io::IoDriver::global();
+
+    if let Ok(link) = driver.symlink_stat(path.clone()).await
+        && (link.reparse_point || link.kind == lore_io::StatKind::Other)
+    {
+        match driver.read_link(path.clone()).await {
+            Ok(raw_target) => {
+                let link_path = path.clone();
+                let normalized = lore_base::lore_spawn_blocking!(move || {
+                    normalized_link_target(&root, &link_path)
+                })
+                .await
+                .map_err(|_| InvalidPath {
+                    path: path.display().to_string(),
+                })?;
+                let (target, target_is_dir, target_exists) = match normalized {
+                    Ok((target, target_is_dir)) => (target, target_is_dir, true),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                        raw_target.to_string_lossy().into_owned(),
+                        link.kind == lore_io::StatKind::Directory,
+                        false,
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        lore_warn!("Skipping symbolic link '{}': {}", path.display(), error);
+                        return Ok(PathListingResult::Skipped);
+                    }
+                    Err(error) => {
+                        return Err(InvalidPath {
+                            path: format!("{} ({error})", path.display()),
+                        }
+                        .into());
+                    }
+                };
+                let file_name = match path.file_name() {
+                    Some(name) => entry_name(name.to_os_string())?,
+                    None => String::new(),
+                };
+                let name_hash = hash_string(&file_name);
+                return Ok(PathListingResult::File {
+                    item: FileListItem {
+                        name: file_name,
+                        info: FileInfo::Symlink {
+                            target_is_dir,
+                            target_exists,
+                            size: target.len() as u64,
+                            mtime: 0,
+                        },
+                        name_hash,
+                    },
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+            Err(error) => {
+                return Err(InvalidPath {
+                    path: format!("{} ({error})", path.display()),
+                }
+                .into());
+            }
+        }
+    }
 
     if let Ok(listing) = driver.read_dir(path.as_path()).await {
         return Ok(PathListingResult::Directory {
-            listing: EntryListing::Os(Box::new(listing)),
+            listing: EntryListing::Os {
+                entries: Box::new(listing),
+                root,
+                directory: path,
+            },
         });
     }
 
@@ -921,7 +1651,7 @@ fn write_addressed_content(
     address: Address,
     path: &Path,
     options: lore_storage::ReadOptions,
-) -> impl Future<Output = Result<(Fragment, Option<lore_io::Stat>), FsError>> {
+) -> impl Future<Output = Result<(Fragment, Option<std::fs::Metadata>), FsError>> {
     immutable::read_into_file(repository, address, path, None, options)
         .map(|written| written.forward_any::<FsError>("Failed to read file"))
 }
@@ -940,13 +1670,13 @@ async fn copy_and_unlink(from_path: &Path, to_path: &Path) -> std::io::Result<()
     Ok(())
 }
 
-/// The OS implementation of [`InstanceWriteOperation::rename`] tries to rename the entry at
-/// `from_path` to `to_path`. If the rename fails, it uses [`unify_refused_rename`]. On Windows,
-/// renaming a directory onto a file succeeds: the system replaces the file with the directory.
+/// The OS arm of [`InstanceOperation::rename`]: moves what the file system holds at `from_path` to
+/// `to_path`, by rename where one lands and by [`unify_refused_rename`] where none does. On
+/// Windows a directory renamed onto a file lands: the system's rename replaces the file with the
+/// directory.
 ///
-/// It boxes only the future for a refused rename because unification recurses through that
-/// future. A successful rename boxes no future. This is not an `async fn`, which would hold a
-/// second copy of its arguments.
+/// Only a refused rename is boxed, the unification recursing through it, so a rename that lands
+/// boxes no future. Not an `async fn`, which would hold a second copy of its arguments.
 #[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn rename_unifying<'a>(
@@ -1461,14 +2191,14 @@ fn listing_failure(error: std::io::Error, path: &RelativePath) -> FsError {
     }
 }
 
-/// The paths [`InstanceReadOperation::directories_held`] reads on one blocking task.
+/// The paths [`InstanceOperation::directories_held`] reads on one blocking task.
 const DIRECTORIES_PER_TASK: usize = 256;
 
-/// The blocking tasks [`InstanceReadOperation::directories_held`] runs side by side, so a cold cache
+/// The blocking tasks [`InstanceOperation::directories_held`] runs side by side, so a cold cache
 /// waits on several reads at once.
 const DIRECTORY_TASKS_AT_ONCE: usize = 4;
 
-/// Whether `root` holds a directory at each of `paths`, as [`InstanceReadOperation::directories_held`]
+/// Whether `root` holds a directory at each of `paths`, as [`InstanceOperation::directories_held`]
 /// answers, read with one path buffer: a path a stat is refused permission for holds one, a path
 /// holding nothing or through a file none.
 fn directories_held_below(root: &Path, paths: &[RelativePath]) -> Result<Vec<bool>, FsError> {
