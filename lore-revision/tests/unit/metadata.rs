@@ -186,16 +186,18 @@ fn walk_passes_over_an_entry_it_cannot_type() {
     );
 }
 
-/// `walk_tags` hands over every entry with the tag it's stored under, so a
-/// caller can count the entries `walk` passes over.
+/// `entries` yields every entry with the tag it's stored under, so a caller
+/// can count the entries `walk` passes over.
 #[test]
-fn walk_tags_hands_over_unknown_tags_that_walk_passes_over() {
+fn entries_yield_unknown_tags_that_walk_passes_over() {
     let entries = [("first", "one"), ("second", "two"), ("third", "three")];
     let mut metadata = metadata_of(&entries);
     plant_unknown_tag(&mut metadata, &entries, 1);
 
-    let mut walked: Vec<(Vec<u8>, Vec<u8>, u32)> = Vec::new();
-    metadata.walk_tags(|key, value, tag| walked.push((key.to_vec(), value.to_vec(), tag)));
+    let walked: Vec<(Vec<u8>, Vec<u8>, u32)> = metadata
+        .entries()
+        .map(|(key, value, tag)| (key.to_vec(), value.to_vec(), tag))
+        .collect();
 
     let string = MetadataType::String as u32;
     assert_eq!(

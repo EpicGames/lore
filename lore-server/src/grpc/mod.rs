@@ -12,6 +12,7 @@ pub mod handlers;
 pub mod lock_service;
 pub mod notification_service;
 pub mod repository;
+pub mod repository_metadata;
 pub mod repository_service;
 pub mod revision;
 pub mod revision_service;
@@ -629,27 +630,47 @@ pub async fn may_administer_repository(
     )
 }
 
-/// The creator recorded in `repository`'s metadata. Reads only, so it does
-/// not repair the name mapping and may run before the caller is authorized.
+/// The metadata of `repository`, refused with `not_found` where the repository or its metadata
+/// doesn't exist. Reads only, so it does not repair the name mapping and may run before the
+/// caller is authorized.
+pub async fn read_repository_metadata(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+) -> Result<lore_revision::metadata::Metadata, Status> {
+    let not_found = || Status::not_found("Repository does not exist");
+    let internal = |err: &dyn std::fmt::Display| {
+        Status::internal(format!("Failed to read repository metadata: {err}"))
+    };
+    let hash = lore_revision::repository::metadata_hash(repository.clone())
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            if err.is_not_found() || err.is_repository_not_found() || err.is_address_not_found() {
+                not_found()
+            } else {
+                internal(err)
+            }
+        })?;
+    lore_revision::metadata::Metadata::deserialize(repository, hash)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            if err.is_not_found() || err.is_address_not_found() {
+                not_found()
+            } else {
+                internal(err)
+            }
+        })
+}
+
+/// The creator recorded in `repository`'s metadata, read as [`read_repository_metadata`] reads.
 pub async fn repository_creator(
     repository: Arc<lore_revision::repository::RepositoryContext>,
 ) -> Result<String, Status> {
-    let to_status = |err: &lore_revision::repository::RepositoryError| {
-        if err.is_not_found() || err.is_repository_not_found() || err.is_address_not_found() {
-            Status::not_found("Repository does not exist")
-        } else {
-            Status::internal(format!("Failed to read repository metadata: {err}"))
-        }
-    };
-    let metadata_hash = lore_revision::repository::metadata_hash(repository.clone())
-        .await
-        .filter_slow_down()?
-        .warn_map_err(to_status)?;
-    let metadata = lore_revision::repository::metadata(repository, metadata_hash)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(to_status)?;
-    Ok(metadata.creator)
+    let metadata = read_repository_metadata(repository).await?;
+    metadata
+        .get_string(lore_revision::repository::CREATOR)
+        .map(str::to_string)
+        .warn_map_err(|err| Status::internal(format!("Failed to read repository metadata: {err}")))
 }
 
 /// Refuses with `permission_denied` unless the caller may administer

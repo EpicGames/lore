@@ -357,41 +357,69 @@ pub(crate) const CHAIN_CHANGE_ATTEMPTS: u32 = 256;
 /// 2^16 of them pass between its two reads.
 pub const REATTACH_CHANGES: u32 = 1 << 16;
 
-/// Per-thread counts of reads of a State's runtime lock, while enabled, so a test can show a
-/// path takes none. Built only for tests: a build without `test-util`, or a bench build
-/// (`bench`), counts nothing and pays nothing.
+/// Per-thread counts of the reads [`CountedRead`](read_counting::CountedRead) names, while a
+/// [`Counting`](read_counting::Counting) guard of the kind lives, so a test can show what a path
+/// reads. Built only for tests: a build without `test-util`, or a bench build (`bench`), counts
+/// nothing and pays nothing.
 #[cfg(feature = "test-util")]
-pub mod lock_counting {
+pub mod read_counting {
     use std::cell::Cell;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    static COUNTING: AtomicBool = AtomicBool::new(false);
+    /// A kind of read a count counts.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CountedRead {
+        /// A read of a State's runtime lock.
+        RuntimeLock,
+        /// A read of a node's name from its block's name table, by
+        /// [`State::node_name_ref`](super::State::node_name_ref).
+        Name,
+    }
+
+    /// The number of [`CountedRead`] kinds, and the length of the tables they index.
+    const KINDS: usize = CountedRead::Name as usize + 1;
+
+    /// The [`Counting`] guards alive per kind.
+    static COUNTING: [AtomicUsize; KINDS] = [const { AtomicUsize::new(0) }; KINDS];
 
     thread_local! {
-        static THREAD: Cell<u64> = const { Cell::new(0) };
+        static THREAD: [Cell<u64>; KINDS] = const { [const { Cell::new(0) }; KINDS] };
     }
 
-    /// Enables or disables counting process-wide. Disabled by default.
-    pub fn set_runtime_read_counting(enabled: bool) {
-        COUNTING.store(enabled, Ordering::Relaxed);
+    /// Counts the reads of its kind process-wide while any guard of the kind lives, so tests
+    /// that count at once don't end each other's counting. Each test reads its own thread's
+    /// count.
+    #[must_use = "counting ends when the guard is dropped"]
+    pub struct Counting(CountedRead);
+
+    impl Drop for Counting {
+        fn drop(&mut self) {
+            COUNTING[self.0 as usize].fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
-    /// Runtime reads counted on the calling thread.
-    pub fn thread_runtime_read_count() -> u64 {
-        THREAD.with(Cell::get)
+    /// Counts the reads of the kind `read` until the guard is dropped.
+    pub fn count(read: CountedRead) -> Counting {
+        COUNTING[read as usize].fetch_add(1, Ordering::Relaxed);
+        Counting(read)
     }
 
+    /// The reads of the kind `read` counted on the calling thread.
+    pub fn thread_count(read: CountedRead) -> u64 {
+        THREAD.with(|counts| counts[read as usize].get())
+    }
+
+    /// Counts one read of the kind `read` on the calling thread, while a guard of the kind lives.
     #[cfg(not(feature = "bench"))]
     #[inline]
-    pub(crate) fn enabled() -> bool {
-        COUNTING.load(Ordering::Relaxed)
-    }
-
-    #[cfg(not(feature = "bench"))]
-    #[inline]
-    pub(crate) fn record() {
-        THREAD.with(|count| count.set(count.get() + 1));
+    pub(crate) fn record(read: CountedRead) {
+        if COUNTING[read as usize].load(Ordering::Relaxed) > 0 {
+            THREAD.with(|counts| {
+                let count = &counts[read as usize];
+                count.set(count.get() + 1);
+            });
+        }
     }
 }
 
@@ -2155,8 +2183,7 @@ impl State {
         guard
     }
 
-    /// The runtime lock's read guard, counted under `test-util` while `lock_counting` is
-    /// enabled.
+    /// The runtime lock's read guard, counted as `read_counting` describes in a test build.
     #[inline]
     fn runtime_read(&self) -> parking_lot::RwLockReadGuard<'_, StateRuntime> {
         #[cfg(feature = "state-hooks")]
@@ -2165,9 +2192,7 @@ impl State {
             false,
         );
         #[cfg(all(feature = "test-util", not(feature = "bench")))]
-        if lock_counting::enabled() {
-            lock_counting::record();
-        }
+        read_counting::record(read_counting::CountedRead::RuntimeLock);
         self.runtime.read()
     }
 
@@ -5430,6 +5455,12 @@ impl State {
             .forward::<StateError>("Node name")
     }
 
+    /// The name of `node`, read from its block's name table, loading the name table first if the
+    /// block hasn't loaded it. Counted as `read_counting` describes in a test build.
+    ///
+    /// The returned `NodeNameLock` holds a read lock on the node's block for its lifetime.
+    /// Callers must drop it before calling `write()` on that block, or the write lock
+    /// acquisition will deadlock.
     pub async fn node_name_ref(
         &self,
         repository: Arc<RepositoryContext>,
@@ -5443,6 +5474,8 @@ impl State {
             .forward::<StateError>("Node name")?;
         #[cfg(feature = "state-hooks")]
         block.hook_named(node, &name);
+        #[cfg(all(feature = "test-util", not(feature = "bench")))]
+        read_counting::record(read_counting::CountedRead::Name);
         Ok(name)
     }
 

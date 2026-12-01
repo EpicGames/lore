@@ -876,6 +876,21 @@ pub async fn test_store_create() -> Result<
         .await
 }
 
+/// Stores `metadata` as the metadata of `repository`, in place of what it holds, without the
+/// checks a metadata write handler makes.
+pub async fn store_repository_metadata(
+    repository: &Arc<lore_revision::repository::RepositoryContext>,
+    metadata: &lore_revision::metadata::Metadata,
+) {
+    let hash = metadata
+        .serialize(repository.clone())
+        .await
+        .expect("the metadata stores");
+    lore_revision::repository::metadata_store_hash(repository.clone(), hash)
+        .await
+        .expect("the metadata pointer stores");
+}
+
 /// A [`lore_storage::MutableStore`] in which another writer stores `racing` under the key of the
 /// first repository name mapping a caller writes, just before that write, as a write that races
 /// the caller's would. Every operation delegates to the wrapped store.

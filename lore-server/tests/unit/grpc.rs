@@ -11,6 +11,7 @@ mod lock_service;
 mod notification_service;
 mod push_protected;
 mod repository;
+mod repository_metadata;
 mod revision;
 mod server;
 mod storage;
@@ -963,4 +964,37 @@ mod run_detached {
             .expect("the task runs to its end");
         checked.expect("the task does not see its request's cancellation");
     }
+}
+
+/// The creator is read from its own key of the stored metadata, whichever other keys the metadata
+/// lacks.
+#[tokio::test]
+async fn repository_creator_reads_the_creator_key_alone() {
+    let (immutable_store, mutable_store, execution) =
+        crate::store::test_support::test_store_create()
+            .await
+            .expect("Failed to create stores");
+    lore_base::runtime::LORE_CONTEXT
+        .scope(execution, async {
+            let repository = Arc::new(
+                lore_revision::repository::RepositoryContext::new_server_context(
+                    immutable_store,
+                    mutable_store,
+                    rand::random::<RepositoryId>(),
+                    allow_all_repositories(),
+                ),
+            );
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata
+                .set_string(lore_revision::repository::CREATOR, "alice")
+                .expect("the creator sets");
+            crate::store::test_support::store_repository_metadata(&repository, &metadata).await;
+            assert_eq!(
+                repository_creator(repository)
+                    .await
+                    .expect("the creator reads"),
+                "alice"
+            );
+        })
+        .await;
 }

@@ -341,15 +341,15 @@ pub fn emit_branch_metadata(
     key: Option<&str>,
 ) -> u64 {
     let (mut records, mut skipped) = (0, 0);
-    metadata.walk_tags(|stored_key, value, tag| {
+    for (stored_key, value, tag) in metadata.entries() {
         if key.is_some_and(|key| key.as_bytes() != stored_key) {
-            return;
+            continue;
         }
         let Some(entry) = MetadataType::try_from(tag).ok().and_then(|value_type| {
             LoreMetadataEventData::from_stored(stored_key, value, value_type)
         }) else {
             skipped += 1;
-            return;
+            continue;
         };
         LoreEvent::RevisionGraphBranchMetadata(LoreRevisionGraphBranchMetadataEventData {
             id,
@@ -360,7 +360,7 @@ pub fn emit_branch_metadata(
         })
         .send();
         records += 1;
-    });
+    }
     if skipped > 0 {
         lore_warn!(
             "Left out {skipped} {location} metadata entries of branch {branch} whose key isn't \

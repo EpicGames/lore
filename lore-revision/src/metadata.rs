@@ -1273,52 +1273,52 @@ impl Metadata {
     /// readable, and a kind that cannot be named here is not one a caller could
     /// have acted on. A caller that must know a specific key was unreadable
     /// asks for it by name through [`Self::get_typed`], which refuses it, and
-    /// one that must count such entries walks them with [`Self::walk_tags`].
+    /// one that must count such entries reads them with [`Self::entries`].
     pub fn walk<F>(&self, mut work: F)
     where
         F: FnMut(&[u8], &[u8], MetadataType),
     {
-        self.walk_tags(|key, value, tag| {
+        for (key, value, tag) in self.entries() {
             if let Ok(value_type) = MetadataType::try_from(tag) {
                 work(key, value, value_type);
             }
-        });
+        }
     }
 
-    /// Visit every entry in stored order, with the type tag it is stored under,
+    /// Every entry in stored order as its key, its value and the type tag it is stored under,
     /// whether or not [`MetadataType`] defines it.
     ///
     /// Cannot fail: a buffer read from the store was checked on the way in and
     /// one built here is written entry by entry, so there is nothing left for
-    /// the walk itself to reject.
-    pub fn walk_tags(&self, mut work: impl FnMut(&[u8], &[u8], u32)) {
-        let header_size = std::mem::size_of::<u32>() * 2;
-        let item_size = std::mem::size_of::<u32>() * 3;
-
-        let mut offset = header_size;
-        while offset + item_size <= self.buffer.len() {
-            let buffer = self.buffer.as_ref();
-            let raw_pointer = unsafe { buffer.as_ptr().add(offset).cast::<MetadataItem>() };
-            let item: MetadataItem = unsafe { raw_pointer.read_unaligned() };
-
-            let key_length = item.key_length as usize;
-            let value_length = item.value_length as usize;
-            offset += item_size;
-
-            if offset + key_length + value_length > buffer.len() {
-                break;
+    /// the walk itself to reject. An entry whose lengths reach past the buffer ends it.
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8], u32)> {
+        let buffer = self.buffer.as_ref();
+        let mut offset = Self::HEADER_SIZE;
+        std::iter::from_fn(move || {
+            if offset + Self::ITEM_SIZE > buffer.len() {
+                return None;
             }
-
-            let key_data = unsafe { buffer.as_ptr().add(offset) };
-            let key_slice = unsafe { std::slice::from_raw_parts(key_data, key_length) };
-            offset += key_length;
-
-            let value_data = unsafe { buffer.as_ptr().add(offset) };
-            let value_slice = unsafe { std::slice::from_raw_parts(value_data, value_length) };
-            offset += value_length;
-
-            work(key_slice, value_slice, item.value_type);
-        }
+            // SAFETY: the entry header fits, as just checked.
+            let item: MetadataItem = unsafe {
+                buffer
+                    .as_ptr()
+                    .add(offset)
+                    .cast::<MetadataItem>()
+                    .read_unaligned()
+            };
+            let key_at = offset + Self::ITEM_SIZE;
+            let value_at = key_at + item.key_length as usize;
+            let end = value_at + item.value_length as usize;
+            if end > buffer.len() {
+                return None;
+            }
+            offset = end;
+            Some((
+                &buffer[key_at..value_at],
+                &buffer[value_at..end],
+                item.value_type,
+            ))
+        })
     }
 
     /// The addresses the address values name, in stored order. An address with a zero hash names

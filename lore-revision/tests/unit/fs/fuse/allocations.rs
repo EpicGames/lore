@@ -99,20 +99,14 @@ async fn lookup_allocations_and_runtime_reads(
     dir: u64,
     name: &str,
 ) -> (u64, u64) {
-    use lore_revision::state::lock_counting;
-    struct StopRuntimeReadCounting;
-    impl Drop for StopRuntimeReadCounting {
-        fn drop(&mut self) {
-            lock_counting::set_runtime_read_counting(false);
-        }
-    }
-    lock_counting::set_runtime_read_counting(true);
-    let _stop = StopRuntimeReadCounting;
-    let reads = lock_counting::thread_runtime_read_count();
+    use lore_revision::state::read_counting;
+    use lore_revision::state::read_counting::CountedRead;
+    let _counting = read_counting::count(CountedRead::RuntimeLock);
+    let reads = read_counting::thread_count(CountedRead::RuntimeLock);
     let allocations = lookup_allocations(fs, dir, name).await;
     (
         allocations,
-        lock_counting::thread_runtime_read_count() - reads,
+        read_counting::thread_count(CountedRead::RuntimeLock) - reads,
     )
 }
 

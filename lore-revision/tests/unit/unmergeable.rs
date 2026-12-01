@@ -11,7 +11,8 @@ use lore_revision::metadata::repository;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::State;
-use lore_revision::state::lock_counting;
+use lore_revision::state::read_counting;
+use lore_revision::state::read_counting::CountedRead;
 use lore_revision::unmergeable::Unmergeability;
 use lore_revision::unmergeable::UnmergeableExtensions;
 use lore_revision::unmergeable::UnmergeableSource;
@@ -326,21 +327,20 @@ async fn decision_cost(
     struct StopCounting;
     impl Drop for StopCounting {
         fn drop(&mut self) {
-            lock_counting::set_runtime_read_counting(false);
             lore_base::allocator::set_allocation_counting(false);
         }
     }
     let _stop = StopCounting;
-    lock_counting::set_runtime_read_counting(true);
+    let _counting = read_counting::count(CountedRead::RuntimeLock);
     lore_base::allocator::set_allocation_counting(true);
-    let reads = lock_counting::thread_runtime_read_count();
+    let reads = read_counting::thread_count(CountedRead::RuntimeLock);
     let allocations = lore_base::allocator::thread_allocation_count();
     decide(state, repository, node, record, list)
         .await
         .expect("the decision reads");
     (
         lore_base::allocator::thread_allocation_count() - allocations,
-        lock_counting::thread_runtime_read_count() - reads,
+        read_counting::thread_count(CountedRead::RuntimeLock) - reads,
     )
 }
 
