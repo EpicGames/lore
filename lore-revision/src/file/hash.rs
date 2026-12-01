@@ -100,7 +100,7 @@ pub async fn hash(
 /// content to hash.
 fn hashed_file_size(file_info: FileInfo) -> Result<u64, HashError> {
     match file_info {
-        FileInfo::File { size, .. } => Ok(size),
+        FileInfo::File { size, .. } | FileInfo::Symlink { size, .. } => Ok(size),
         FileInfo::NotExist | FileInfo::Directory => Err(InvalidArguments {
             reason: "path is not a file".into(),
         }

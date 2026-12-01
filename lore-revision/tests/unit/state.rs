@@ -4812,21 +4812,21 @@ fn link_merge_state_written_by_an_earlier_build_reads_as_rollback_rows() {
     );
 }
 
-/// Builds before link merge state was written refuse any format above `LowerCaseHash`, so a
-/// staged state holding it has to be written above that, and a committed one must not be.
+/// A state holding symbolic links is written in a format earlier clients refuse, including while a
+/// link merge is in progress.
 #[test]
-fn only_a_state_holding_link_merge_state_is_written_in_a_format_earlier_builds_refuse() {
+fn link_merge_state_uses_a_format_that_also_refuses_older_symbolic_link_clients() {
     use lore_revision::state::StateData;
     use lore_revision::state::StateFormat;
 
     let committed = StateData::default();
     assert_eq!(
         committed.format_to_write(),
-        StateFormat::LowerCaseHash as u32
+        StateFormat::SymbolicLinks as u32
     );
 
     let staged = StateData::default().with_link_merge_hash(Hash::from([1u8; 32]));
-    assert_eq!(staged.format_to_write(), StateFormat::LinkMergeState as u32);
+    assert_eq!(staged.format_to_write(), 5);
 }
 
 /// Writing no link merge rows clears the link merge state, so the state holds no merge rather than

@@ -245,6 +245,9 @@ async fn named_root(
     absolute_path: std::path::PathBuf,
 ) -> Result<NamedRoot, StateError> {
     let listing = list_walk_path(ctx, absolute_path).await?;
+    if matches!(&listing, crate::fs::os::PathListingResult::Skipped) {
+        return Ok(NamedRoot::Excluded);
+    }
     let filter = &ctx.from.repository.filter;
     let path = &ctx.filesystem_path;
     let held = async || {
@@ -272,6 +275,7 @@ async fn named_root(
                 NamedRoot::Missing(states)
             });
         }
+        crate::fs::os::PathListingResult::Skipped => return Ok(NamedRoot::Excluded),
     };
     let (states, excluded) = filter.child_excludes_tree(ctx.states, path, listed, ctx.filter_mode);
     if !excluded {
@@ -315,7 +319,13 @@ async fn list_walk_path(
     if ctx.operation.lists_through_operation() {
         return list_through_operation(&ctx.operation, &ctx.filesystem_path).await;
     }
-    crate::fs::os::list_path(absolute_path)
+    let root = ctx
+        .from
+        .repository
+        .path()
+        .unwrap_or(&absolute_path)
+        .to_path_buf();
+    crate::fs::os::list_path_in_root(absolute_path, root)
         .await
         .forward::<StateError>("Failed to list the path")
 }
@@ -360,7 +370,7 @@ async fn list_through_operation(
                 listing: EntryListing::Items(items.into_iter()),
             })
         }
-        FileInfo::File { .. } => {
+        FileInfo::File { .. } | FileInfo::Symlink { .. } => {
             let name = path.name().to_string();
             Ok(PathListingResult::File {
                 item: FileListItem {
@@ -512,6 +522,7 @@ async fn diff_filesystem_subtree_impl(
             )
             .await
         }
+        crate::fs::os::PathListingResult::Skipped => Ok(FilesystemDiffStats::default()),
         crate::fs::os::PathListingResult::Unlistable => {
             let path = ctx.filesystem_path.clone();
             let stats = diff_filesystem_missing(
