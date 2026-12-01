@@ -116,8 +116,9 @@ impl InodeKind {
     /// The State this is read from, as [`Self::Dir`]'s `source` numbers it; 0 for a symlink.
     pub fn source(&self) -> u32 {
         match self {
-            Self::Dir { source, .. } | Self::File { source, .. } => *source,
-            Self::Symlink { source, .. } => *source,
+            Self::Dir { source, .. } | Self::File { source, .. } | Self::Symlink { source, .. } => {
+                *source
+            }
         }
     }
 
