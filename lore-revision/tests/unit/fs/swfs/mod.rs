@@ -23,6 +23,7 @@ mod operation_lock;
 mod operation_reads;
 mod panic_guard;
 mod paths;
+mod read_files;
 mod realize;
 mod renamed_at_risk;
 mod served_tree;

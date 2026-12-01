@@ -9,6 +9,10 @@ use std::sync::atomic::Ordering;
 pub struct CallbackCounters {
     read_file: AtomicU64,
     directory_evaluations: AtomicU64,
+    /// The batches of reads SWFS has asked for (`read_files`), each of whose reads counts in
+    /// `read_file` as well. SWFS asks for a batch where it fetches files ahead of their first
+    /// read, which is between operations, so the count is of the mount's whole life.
+    read_batches: AtomicU64,
 }
 
 /// The counts at one moment, to measure later counts against.
@@ -28,6 +32,15 @@ pub struct CallbackDelta {
 impl CallbackCounters {
     pub fn record_read_file(&self) {
         self.read_file.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_read_batch(&self) {
+        self.read_batches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The batches of reads SWFS has asked for since the mount.
+    pub fn read_batches(&self) -> u64 {
+        self.read_batches.load(Ordering::Relaxed)
     }
 
     pub fn record_directory_evaluation(&self) {

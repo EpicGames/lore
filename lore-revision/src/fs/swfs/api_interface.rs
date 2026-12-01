@@ -3,6 +3,9 @@
 //! The `SwfsInterface` type will always have the same interface, but on other targets it will
 //! return a `SwfsInterfaceError`.
 //! The `swfs_api` module will always contain the C API's types even if the library isn't linked.
+/// Answers to the reads SWFS asks for: compiled where SWFS is, and for the tests of it.
+#[cfg(any(all(windows, target_arch = "x86_64"), feature = "test-util"))]
+mod reads;
 pub mod swfs_api;
 
 use std::ffi::c_int;
@@ -13,6 +16,8 @@ use dashmap::DashSet;
 use lore_base::error::NotSupported;
 use lore_base::log::LoreLogLevel;
 use lore_error_set::error_set;
+#[cfg(feature = "test-util")]
+pub use reads::answer_each;
 use swfs_api::SWFSHandle;
 
 use crate::event::LoreErrorDetail;
@@ -289,6 +294,7 @@ mod swfs_impl {
     use crate::fs::swfs::api_interface::swfs_api::SWFSFile;
     use crate::fs::swfs::api_interface::swfs_api::SWFSHandle;
     use crate::fs::swfs::api_interface::swfs_api::SWFSInit;
+    use crate::fs::swfs::api_interface::swfs_api::SWFSReadRequest;
     use crate::fs::swfs::api_interface::swfs_api::SWFSResult_Enum;
     use crate::fs::swfs::api_interface::swfs_api::swfs_u16;
     use crate::fs::swfs::api_interface::swfs_api::swfs_u32;
@@ -668,6 +674,10 @@ mod swfs_impl {
             )
         }
 
+        /// Threads SWFS makes its `read_file`, `read_files` and `fill_dir_begin` callbacks on, and
+        /// directories whose files it fetches at once. 64 is the most SWFS takes of either.
+        const SWFS_CALLBACK_THREADS: c_int = 64;
+
         pub fn mount(resources: MountResources) -> Result<Arc<Self>, SwfsInterfaceError> {
             let mut init = SWFSInit {
                 name: resources.name_nul_terminated.as_ptr(),
@@ -686,6 +696,21 @@ mod swfs_impl {
                 // SWFS takes anything below 1 as 1, writing synchronously; 2 was its default before
                 // it said so.
                 num_write_threads: 2,
+                // For a remote that is slow to answer (`swfs.h`). Callbacks run on threads of
+                // their own, so one that waits on the remote holds up neither SWFS's work thread
+                // nor its data writes. SWFS asks for a directory's small files when the first of
+                // them is read (`prefetch_mode`), with those of the directories beside it once a
+                // second directory is read from (`prefetch_spread`).
+                //
+                // `dir_readahead` stays off. With it SWFS asks for listings nobody opened, and the
+                // mount's record of the listings SWFS holds, which says what a thaw describes, no
+                // longer matched what SWFS kept: a sync that shrank a file nobody had listed left
+                // the file at its old size (`test_swfs_sync_shrinks_a_file_never_listed`).
+                num_callback_threads: Self::SWFS_CALLBACK_THREADS,
+                read_files: Some(swfs_c_read_files),
+                prefetch_mode: 1,
+                prefetch_max_jobs: Self::SWFS_CALLBACK_THREADS,
+                prefetch_spread: 1,
                 ..unsafe { std::mem::zeroed::<SWFSInit>() }
             };
 
@@ -810,32 +835,27 @@ mod swfs_impl {
             read_offset: swfs_u64,
             num_bytes_to_read: swfs_u64,
         ) -> swfs_u64 {
-            self.resources.callbacks().record_read_file();
-            let file = unsafe { &mut *file };
-            let file_name = unsafe { CStr::from_ptr(file.path).to_string_lossy() };
-            let out_buffer = unsafe {
-                &mut *slice_from_raw_parts_mut(out_buffer.cast::<u8>(), num_bytes_to_read as usize)
-            };
-            let read_result = self
-                .resources
+            self.resources
                 .run_in_runtime_with_context(async move |token| {
-                    self.resources
-                        .read_file(
-                            token,
-                            SwfsPath(&file_name),
-                            read_offset as usize..(read_offset + num_bytes_to_read) as usize,
-                            out_buffer,
-                        )
+                    self.answer_read(token, file, out_buffer, read_offset, num_bytes_to_read)
                         .await
+                })
+        }
+
+        /// Answers the batch of `num_requests` reads at `requests` ([`Self::answer_reads`]).
+        fn read_files(&self, requests: *mut SWFSReadRequest, num_requests: swfs_u32) {
+            let requests =
+                unsafe { &mut *slice_from_raw_parts_mut(requests, num_requests as usize) };
+            // Logged outside the mount's context, whose events go to the command that mounted it:
+            // from here the line goes to the log file alone.
+            lore_debug!(
+                "SWFS read_files: {num_requests} reads of {}",
+                self.resources.mount_path_nul_terminated.to_string_lossy()
+            );
+            self.resources
+                .run_in_runtime_with_context(async move |token| {
+                    self.answer_reads(token, requests).await;
                 });
-            let Some((read_count, file_info)) = Self::handle_lore_result(read_result) else {
-                return 0;
-            };
-            file.finfo.time_create = file_info.mtime();
-            file.finfo.time_write = file_info.mtime();
-            file.finfo.size = file_info.size();
-            file.finfo.attrs = 0;
-            read_count as swfs_u64
         }
 
         fn fill_dir_begin(&self, path: *const c_char) {
@@ -1102,6 +1122,7 @@ mod swfs_impl {
 
     handle_redirect!(swfs_c_read_file, read_file, (file: *mut SWFSFile, out_buffer: *mut c_void, read_offset: swfs_u64, num_bytes_to_read: swfs_u64) -> swfs_u64);
 
+    handle_redirect!(swfs_c_read_files, read_files, (requests: *mut SWFSReadRequest, num_requests: swfs_u32));
     handle_redirect!(swfs_c_fill_dir_begin, fill_dir_begin, (path: *const c_char));
     handle_redirect!(swfs_c_notify_write, notify_write, (file: *mut SWFSFile));
     handle_redirect!(swfs_c_notify_create, notify_create, (file: *mut SWFSFile));

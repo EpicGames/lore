@@ -45,11 +45,14 @@ pub struct SwfsMountManager {
 }
 
 impl SwfsMountManager {
-    /// The most SWFS instances a service mounts. The SWFS driver attaches about eight mounts, and
-    /// the library parks the process that asks for one more, so the client hangs or loses its
-    /// connection with no way back. The driver's limit is machine-wide, which this count of the
+    /// The most SWFS instances a service mounts. Fewer than the 256 mounts the SWFS driver
+    /// attaches, on purpose: each mount keeps threads and memory of its own in the service
+    /// whether or not it is in use (64 callback threads among them), so the limit guards the
+    /// service and the machine until it can be configured. Past the driver's own limit the
+    /// library parks the process that asks for one more, so the client hangs or loses its
+    /// connection with no way back; that limit is machine-wide, which this count of the
     /// service's own mounts does not see.
-    pub(crate) const MOUNT_LIMIT: usize = 8;
+    pub(crate) const MOUNT_LIMIT: usize = 64;
 
     pub(crate) fn new() -> Self {
         Self {
@@ -125,7 +128,7 @@ impl SwfsMountManager {
         Err(NotSupported {
             operation: format!(
                 "mounting another SWFS instance: this service already mounts {mounted}, the most \
-                 SWFS supports at once"
+                 a Lore service mounts at once"
             ),
         })
     }
@@ -230,6 +233,7 @@ impl SwfsMountManager {
     }
 
     /// The interface of the mount at `mount_path`, if any.
+    #[lore_macro::test_pub]
     pub(crate) fn interface_at(&self, mount_path: &MountPath) -> Option<Arc<SwfsInterface>> {
         self.mounts
             .get(mount_path)

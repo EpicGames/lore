@@ -161,7 +161,7 @@ def test_swfs_instance_is_refused_inside_another_repository(
 
 
 # The most SWFS instances a service mounts, `MountManager::MOUNT_LIMIT`.
-SWFS_MOUNT_LIMIT = 8
+SWFS_MOUNT_LIMIT = 64
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
@@ -170,8 +170,8 @@ SWFS_MOUNT_LIMIT = 8
 def test_swfs_refuses_an_instance_past_the_mount_limit(
     new_lore_repo, background_lore_service, global_dir_name
 ):
-    """SWFS attaches about eight mounts and parks the process that asks for one more, so the
-    service refuses another SWFS instance, cloned or created, once it mounts that many, before
+    """Each SWFS mount keeps threads and memory of its own in the service, so the service
+    refuses another SWFS instance, cloned or created, once it mounts its limit of them, before
     any of the instance is made."""
     # A plain repository, named so even under --all-swfs, so that only the clones count.
     source = new_lore_repo(
