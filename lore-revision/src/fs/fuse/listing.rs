@@ -32,6 +32,7 @@ use crate::node::Newest;
 use crate::node::Node;
 use crate::node::NodeBlock;
 use crate::node::NodeExtFlags;
+use crate::node::NodeFileMode;
 use crate::node::NodeID;
 use crate::node::PatchKind;
 use crate::repository::RepositoryContext;
@@ -727,9 +728,11 @@ fn pack_entry(
     }
     if is_local(node) {
         flags |= entry_flags::LOCAL;
-        if node.ext_flags().contains(NodeExtFlags::Symlink) {
-            flags |= entry_flags::SYMLINK;
-        }
+    }
+    if node.mode & NodeFileMode::SYMBOLIC_LINK != 0
+        || (is_local(node) && node.ext_flags().contains(NodeExtFlags::Symlink))
+    {
+        flags |= entry_flags::SYMLINK;
     }
     ListingEntry {
         name_hash: node.name_hash,

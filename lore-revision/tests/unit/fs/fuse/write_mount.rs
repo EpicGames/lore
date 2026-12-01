@@ -414,11 +414,10 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// An ordinary clone versions no symlink: its status walk skips one (`file_list_item`), so a new
-/// symlink is no change, and a tracked file a symlink replaced reads as deleted. A virtual clone
-/// matches this (the tests below).
+/// An ordinary clone reports symlinks as their own nodes, and a symlink replacing a tracked file
+/// is a modification at its name.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_ordinary_clone_sees_no_symlink_and_a_file_a_symlink_replaced_as_deleted() {
+async fn an_ordinary_clone_reports_symlinks_as_nodes() {
     use fuse_fixture::RepositoryContextCreationArgsExt as _;
     use lore_revision::interface::LoreFileAction;
 
@@ -452,9 +451,7 @@ async fn an_ordinary_clone_sees_no_symlink_and_a_file_a_symlink_replaced_as_dele
     );
 }
 
-/// A symlink made through a virtual clone is no change, as on an ordinary clone: status lists only
-/// the file it names, a status of the symlink's own path lists nothing, and the commit takes the
-/// file alone. The symlink stays local, served from `write/`.
+/// A symlink made through a virtual clone is reported and committed with its target text.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_symlink_made_through_the_mount_is_no_change() {
     let instance = Instance::new(&[("dir/a.txt", b"alpha")]).await;
@@ -472,7 +469,7 @@ async fn a_symlink_made_through_the_mount_is_no_change() {
 
             assert_eq!(
                 changed_paths(&instance, &fs).await,
-                vec!["dir/local.txt".to_string()]
+                vec!["dir/link".to_string(), "dir/local.txt".to_string()]
             );
             let at = lore_revision::util::path::RelativePath::new_from_initial_path("dir/link")
                 .expect("path");
@@ -485,7 +482,10 @@ async fn a_symlink_made_through_the_mount_is_no_change() {
                     )
                     .await
                 ),
-                Vec::new(),
+                vec![(
+                    "dir/link".to_string(),
+                    lore_revision::interface::LoreFileAction::Add
+                )],
                 "a status of the symlink's path"
             );
             let revision = commit_through(&instance, &fs, false)
@@ -496,9 +496,9 @@ async fn a_symlink_made_through_the_mount_is_no_change() {
                 Some(b"local".to_vec())
             );
             assert_eq!(
-                revision_content(&instance, revision, "dir/link").await,
-                None,
-                "the revision holds no symlink"
+                revision_link_target(&instance, revision, "dir/link").await,
+                b"local.txt".to_vec(),
+                "the revision holds the symlink target"
             );
             assert_eq!(changed_paths(&instance, &fs).await, Vec::<String>::new());
             let mut target = [0u8; 16];
@@ -511,9 +511,7 @@ async fn a_symlink_made_through_the_mount_is_no_change() {
         .await;
 }
 
-/// A tracked file a symlink replaced through a virtual clone reads as deleted, as on an ordinary
-/// clone: a commit removes it from the revision, status is clean after, and the symlink stays
-/// local.
+/// A tracked file a symlink replaced through a virtual clone is committed as a symlink.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tracked_file_a_symlink_replaced_reads_as_deleted() {
     use lore_revision::interface::LoreFileAction;
@@ -576,9 +574,7 @@ async fn a_tracked_file_a_symlink_replaced_reads_as_deleted() {
         .await;
 }
 
-/// `lore dirty` of a directory through the mount marks no symlink in it, as on an ordinary clone,
-/// whose listing skips one: the listing the instance operation reads leaves it out, whatever the
-/// symlink names.
+/// `lore dirty` of a directory through the mount marks the symlink node itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dirty_mark_of_a_directory_through_the_mount_skips_a_symlink() {
     use lore_revision::interface::LoreArray;
@@ -611,15 +607,14 @@ async fn a_dirty_mark_of_a_directory_through_the_mount_skips_a_symlink() {
                 "the walk marked the directory's file: {marked:?}"
             );
             assert!(
-                !marked.contains_key("dir/link"),
+                marked.contains_key("dir/link"),
                 "the walk marked the symlink: {marked:?}"
             );
         })
         .await;
 }
 
-/// A symlink in a directory made through the mount is no change, as on an ordinary clone: status
-/// lists the directory and its file, the commit takes both, and status is clean after.
+/// A symlink in a directory made through the mount is included in status and the commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_symlink_in_a_directory_made_through_the_mount_is_no_change() {
     use lore_revision::interface::LoreFileAction;
@@ -642,7 +637,8 @@ async fn a_symlink_in_a_directory_made_through_the_mount_is_no_change() {
                 crate::helper::test_status_actions(status_of(&instance, &fs).await),
                 vec![
                     ("made".to_string(), LoreFileAction::Add),
-                    ("made/f.txt".to_string(), LoreFileAction::Add)
+                    ("made/f.txt".to_string(), LoreFileAction::Add),
+                    ("made/link".to_string(), LoreFileAction::Add)
                 ]
             );
             let revision = commit_through(&instance, &fs, false)
@@ -653,9 +649,9 @@ async fn a_symlink_in_a_directory_made_through_the_mount_is_no_change() {
                 Some(b"eff".to_vec())
             );
             assert_eq!(
-                revision_content(&instance, revision, "made/link").await,
-                None,
-                "the revision holds no symlink"
+                revision_link_target(&instance, revision, "made/link").await,
+                b"f.txt".to_vec(),
+                "the revision holds the symlink target"
             );
             assert_eq!(changed_paths(&instance, &fs).await, Vec::<String>::new());
         })
@@ -704,9 +700,8 @@ async fn a_symlink_below_a_directory_made_through_the_mount_is_no_change() {
                 Some(b"gee".to_vec())
             );
             assert_eq!(
-                revision_content(&instance, revision, "made/sub/link").await,
-                None,
-                "the revision holds no symlink"
+                revision_link_target(&instance, revision, "made/sub/link").await,
+                b"g.txt".to_vec(),
             );
             assert_eq!(changed_paths(&instance, &fs).await, Vec::<String>::new());
         })
@@ -751,20 +746,17 @@ async fn a_symlink_in_a_directory_replacing_a_tracked_file_is_no_change() {
                 Some(b"eff".to_vec())
             );
             assert_eq!(
-                revision_content(&instance, revision, "x/link").await,
-                None,
-                "the revision holds no symlink"
+                revision_link_target(&instance, revision, "x/link").await,
+                b"f.txt".to_vec(),
             );
             assert_eq!(changed_paths(&instance, &fs).await, Vec::<String>::new());
         })
         .await;
 }
 
-/// `lore stage` naming a symlink through the mount skips it, as a path the filter excludes is
-/// skipped: it stages nothing, the commit has nothing to commit, and status lists only the file
-/// the symlink names.
+/// `lore stage` naming a symlink through the mount stages its target text as a symbolic link.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stage_naming_a_symlink_through_the_mount_stages_nothing() {
+async fn a_stage_naming_a_symlink_through_the_mount_stages_it() {
     let instance = Instance::new(&[("dir/a.txt", b"alpha")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
@@ -778,22 +770,78 @@ async fn a_stage_naming_a_symlink_through_the_mount_stages_nothing() {
             let staged = stage_paths_through(&instance, &fs, &["dir/link"]).await;
             assert!(staged.is_ok(), "the stage: {staged:?}");
             let committed = commit_staged(&instance, &fs).await;
-            assert!(
-                committed
-                    .as_ref()
-                    .is_err_and(|error| error.contains("Nothing staged")),
-                "the commit: {committed:?}"
+            let revision = committed.expect("commit the symlink");
+            let node = committed_node(&instance, revision, "dir/link").await;
+            assert_ne!(
+                node.mode & lore_revision::node::NodeFileMode::SYMBOLIC_LINK,
+                0,
+                "the revision node is a symbolic link"
             );
             assert_eq!(
-                changed_paths(&instance, &fs).await,
-                vec!["dir/local.txt".to_string()]
+                revision_link_target(&instance, revision, "dir/link").await,
+                b"local.txt".to_vec()
+            );
+            assert_eq!(changed_paths(&instance, &fs).await, vec!["dir/local.txt"]);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn staging_a_link_through_an_escaping_link_fails() {
+    let instance = Instance::new(&[("seed", b"seed")]).await;
+    let outside = TempDir::new("lore-fuse-outside-link-target-");
+    std::fs::write(outside.path().join("target"), b"outside").expect("write outside target");
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = provider(&instance).await;
+            fs.symlink(
+                &request(),
+                ROOT_INO,
+                b"escape",
+                outside.path().join("target").as_os_str().as_encoded_bytes(),
+            )
+            .await
+            .expect("escaping link");
+            fs.symlink(&request(), ROOT_INO, b"alias", b"escape")
+                .await
+                .expect("link through escaping link");
+
+            let staged = stage_paths_through(&instance, &fs, &["alias"]).await;
+
+            assert!(staged.is_err(), "staging an escaping target: {staged:?}");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn staging_a_link_with_an_overlong_local_link_chain_fails() {
+    let instance = Instance::new(&[("seed", b"seed")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = provider(&instance).await;
+            for index in (0..=40).rev() {
+                let name = format!("link{index}");
+                let target = if index == 40 {
+                    "seed".to_owned()
+                } else {
+                    format!("link{}", index + 1)
+                };
+                fs.symlink(&request(), ROOT_INO, name.as_bytes(), target.as_bytes())
+                    .await
+                    .expect("chain link");
+            }
+
+            let staged = stage_paths_through(&instance, &fs, &["link0"]).await;
+
+            assert!(
+                staged.is_err(),
+                "staging an overlong link chain: {staged:?}"
             );
         })
         .await;
 }
 
-/// `lore stage dir/link dir/local.txt` through the mount stages the file and skips the symlink:
-/// the commit stores the file alone, and status is clean after.
+/// `lore stage dir/link dir/local.txt` through the mount stages both entries.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stage_naming_a_symlink_and_a_file_stages_the_file() {
     let instance = Instance::new(&[("dir/a.txt", b"alpha")]).await;
@@ -816,18 +864,17 @@ async fn a_stage_naming_a_symlink_and_a_file_stages_the_file() {
                 Some(b"local".to_vec())
             );
             assert_eq!(
-                revision_content(&instance, revision, "dir/link").await,
-                None,
-                "the revision holds no symlink"
+                revision_link_target(&instance, revision, "dir/link").await,
+                b"local.txt".to_vec(),
+                "the revision holds the symlink target"
             );
             assert_eq!(changed_paths(&instance, &fs).await, Vec::<String>::new());
         })
         .await;
 }
 
-/// `lore stage` of every name in a directory, as a shell glob expands it, stages the files and
-/// skips each symlink, whatever it names: the commit stores the edit and the new file, and status
-/// is clean after.
+/// `lore stage` of every name in a directory, as a shell glob expands it, stages files and
+/// symlinks together.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stage_of_a_glob_mixing_symlinks_and_files_stages_the_files() {
     let instance = Instance::new(&[("dir/a.txt", b"alpha")]).await;
@@ -843,16 +890,9 @@ async fn a_stage_of_a_glob_mixing_symlinks_and_files_stages_the_files() {
             fs.symlink(&request(), dir, b"link", b"local.txt")
                 .await
                 .expect("symlink");
-            fs.symlink(&request(), dir, b"zlink", b"missing.txt")
-                .await
-                .expect("dangling symlink");
-
-            let staged = stage_paths_through(
-                &instance,
-                &fs,
-                &["dir/a.txt", "dir/link", "dir/local.txt", "dir/zlink"],
-            )
-            .await;
+            let staged =
+                stage_paths_through(&instance, &fs, &["dir/a.txt", "dir/link", "dir/local.txt"])
+                    .await;
             assert!(staged.is_ok(), "the stage: {staged:?}");
             let revision = commit_staged(&instance, &fs)
                 .await
@@ -865,13 +905,10 @@ async fn a_stage_of_a_glob_mixing_symlinks_and_files_stages_the_files() {
                 revision_content(&instance, revision, "dir/local.txt").await,
                 Some(b"local".to_vec())
             );
-            for link in ["dir/link", "dir/zlink"] {
-                assert_eq!(
-                    revision_content(&instance, revision, link).await,
-                    None,
-                    "the revision holds no {link}"
-                );
-            }
+            assert_eq!(
+                revision_link_target(&instance, revision, "dir/link").await,
+                b"local.txt".to_vec()
+            );
             assert_eq!(changed_paths(&instance, &fs).await, Vec::<String>::new());
         })
         .await;
@@ -1007,7 +1044,7 @@ async fn a_stage_naming_a_tracked_file_a_symlink_replaced_stages_its_deletion() 
 /// The operation a command reads the working tree through answers a symlink as nothing there, as
 /// its listing leaves one out, rather than following it to the file it names.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_mount_operation_answers_a_symlink_as_nothing_there() {
+async fn the_mount_operation_answers_and_serves_a_symlink() {
     use lore_revision::fs::filesystem_provider::FileInfo;
     use lore_revision::fs::filesystem_provider::InstanceOperation as _;
 
@@ -1025,7 +1062,12 @@ async fn the_mount_operation_answers_a_symlink_as_nothing_there() {
 
             assert_eq!(
                 operation.file_info(&link).await.expect("info"),
-                FileInfo::NotExist
+                FileInfo::Symlink {
+                    target_is_dir: false,
+                    target_exists: true,
+                    size: 9,
+                    mtime: 0,
+                }
             );
             assert_eq!(
                 operation
@@ -1034,10 +1076,12 @@ async fn the_mount_operation_answers_a_symlink_as_nothing_there() {
                     .expect("untracked info"),
                 FileInfo::NotExist
             );
-            assert!(
-                operation.content_source(&link).await.is_err(),
-                "the symlink's content"
-            );
+            match operation.content_source(&link).await.expect("link target") {
+                lore_storage::ContentSource::Virtual(
+                    lore_storage::content::VirtualContent::Memory(target),
+                ) => assert_eq!(target, b"local.txt".as_slice()),
+                _ => panic!("expected in-memory link target"),
+            }
         })
         .await;
 }
@@ -6116,7 +6160,7 @@ async fn a_tracked_inode_adopting_a_local_node_keeps_its_content_until_a_write_r
             let keep = lookup(&fs, ROOT_INO, "keep.txt").await.expect("keep.txt");
             let tracked = match fs.inodes().get(keep).expect("keep.txt's inode").kind {
                 InodeKind::File { address, size, .. } => (address, size),
-                InodeKind::Dir { .. } | InodeKind::Symlink => panic!("keep.txt is a file"),
+                InodeKind::Dir { .. } | InodeKind::Symlink { .. } => panic!("keep.txt is a file"),
             };
             let (planted, ()) = fs.inodes().insert_child(
                 NewChild {
@@ -10974,6 +11018,24 @@ async fn revision_content(instance: &Instance, revision: Hash, path: &str) -> Op
         ino = lookup(&fs, ino, name).await.ok()?;
     }
     Some(read(&fs, ino, 1 << 16).await)
+}
+
+/// The target held by a symbolic link at `path` in `revision`.
+async fn revision_link_target(instance: &Instance, revision: Hash, path: &str) -> Vec<u8> {
+    let fs = FuseFilesystem::new(
+        instance.fixture.repository.clone(),
+        state_at(instance, revision).await,
+        AttrContext::for_mounting_user(MAX_READ, BASE_TIME),
+    )
+    .await
+    .expect("read-only provider");
+    let mut ino = ROOT_INO;
+    for name in path.split('/') {
+        ino = lookup(&fs, ino, name)
+            .await
+            .unwrap_or_else(|error| panic!("committed link lookup at {name}: {error:?}"));
+    }
+    link_target(&fs, ino).await
 }
 
 /// The record the provider's State holds at `path`.
