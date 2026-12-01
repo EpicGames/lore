@@ -58,9 +58,9 @@ use crate::uring::UringDriver;
 ///
 /// [`IoDriver::read_file_bytes`] and [`IoDriver::write_file_bytes`] exist to keep a scan over
 /// many small files at one dispatch each. Both hold a pool thread for the whole transfer and hold
-/// the whole file resident, so reaching for them with a large file would occupy one of at most
-/// `min(2 × cores, 16)` threads for its duration. A caller with a large file wants [`open`] plus
-/// [`read_exact_at`] or [`write_all_at`], which read and write a bounded length at a time.
+/// the whole file resident, so reaching for them with a large file would occupy one of the pool's
+/// threads for its duration. A caller with a large file wants [`open`] plus [`read_exact_at`] or
+/// [`write_all_at`], which read and write a bounded length at a time.
 ///
 /// [`open`]: IoDriver::open
 /// [`read_exact_at`]: crate::IoFile::read_exact_at

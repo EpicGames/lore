@@ -192,6 +192,7 @@ fn runtime_with_settings_returns_valid_handle() {
         thread_keep_alive_seconds: 5,
         worker_threads: Some(2),
         net_threads: None,
+        io_threads: None,
     };
     let handle = runtime_with_settings(Some(settings));
     handle.block_on(async {

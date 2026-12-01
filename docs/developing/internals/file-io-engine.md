@@ -103,7 +103,7 @@ Two driver operations complete a whole file in a single backend dispatch, matchi
 
 Their callers are the shapes they were built for: `write_file_bytes` writes an unfragmented fragment's content in the materialization path, and `read_file_bytes` reads a fan-out level marker, a file that is one 16-byte header.
 
-Both are bounded by `WHOLE_FILE_LIMIT`, 8 MiB, and fail with `InvalidInput` above it. Each holds the thread running it, a pool thread unless the caller runs its own jobs, and the whole file resident for its duration, so a large file would occupy one of at most `min(2 × cores, 16)` threads for the transfer; such a caller wants `open` with `read_exact_at` or `write_all_at`. The write's size check runs before the open, so a rejected call cannot have truncated an existing file.
+Both are bounded by `WHOLE_FILE_LIMIT`, 8 MiB, and fail with `InvalidInput` above it. Each holds the thread running it, a pool thread unless the caller runs its own jobs, and the whole file resident for its duration, so a large file would occupy one of the pool's threads for the transfer; such a caller wants `open` with `read_exact_at` or `write_all_at`. The write's size check runs before the open, so a rejected call cannot have truncated an existing file.
 
 ## Syscall pool
 
@@ -111,13 +111,13 @@ Both are bounded by `WHOLE_FILE_LIMIT`, 8 MiB, and fail with `InvalidInput` abov
 
 | Property | Value |
 | --- | --- |
-| Maximum threads | `min(2 × cores, 16)`, from `available_parallelism` (2 when unavailable) |
+| Maximum threads | `min(2 × cores, 16)`, from `available_parallelism` (2 when unavailable), unless configured |
 | Spawn policy | On demand: a submission spawns a thread only when no thread is idle and the cap is not reached |
 | Idle policy | A thread exits after 10 seconds without work |
 | Thread names | `lore-io-<n>` |
 | Queue | Unbounded `VecDeque`, drained FIFO |
 
-Pooled rather than inline execution is deliberate: a syscall against cold media or a network filesystem blocks for milliseconds or indefinitely, and running it inline on an async worker would allow a small number of such operations to stall the runtime. The cap is an eighth of the tokio blocking pool's 128-thread ceiling, and the pool is dedicated, so file I/O does not compete with unrelated blocking work for threads.
+Pooled rather than inline execution is deliberate: a syscall against cold media or a network filesystem blocks for milliseconds or indefinitely, and running it inline on an async worker would allow a small number of such operations to stall the runtime. By default the cap is an eighth of the tokio blocking pool's 128-thread ceiling, and the pool is dedicated, so file I/O does not compete with unrelated blocking work for threads.
 
 One kind of thread runs its jobs itself: a thread that isn't an async worker and blocks until the operations it starts finish, such as the thread SWFS calls a mount's callbacks on, which polls the callback's future in `block_on`. Handing its job to a pool thread costs two thread hand-offs and frees nothing, since the thread only waits. Such a thread wraps its work in `run_file_operations_on_this_thread`, and `submit` then runs each job it submits before returning, on every pool. Jobs submitted by other threads go to the pool, including those of tasks the wrapped work spawns, which run on runtime workers. [ADR-00041](../decisions/00041-thread-that-blocks-for-file-operations-runs-them.md) records the decision.
 
@@ -131,7 +131,7 @@ A pool thread runs the idle hooks set by `set_idle_hooks` around its waits for w
 
 `take_pool_queue_high_water()`, `take_pool_threads_high_water()` and `take_pool_max_queue_wait()` each return a peak since their previous call. An instantaneous snapshot can miss a burst much shorter than the interval between samples. A high-water mark that only ever rises won't record the burst unless it sets a new peak. Each of these peaks holds until it is read, so each has a single reader. The depth and thread peaks restart from the current level, and the wait peak from zero. The maximum wait includes the job at the head of the queue, so a pool whose threads are all blocked reports how long its oldest job has waited even though nothing has started. `lore-server` reads all three peaks and the totals from metric callbacks that run once per collection. Collections run at the metrics reader's `sample_interval_millis` interval. The metrics are published under `lore.io.pool`.
 
-The pool size is fixed at first use. `LORE_IO_POOL_THREADS` overrides the formula, rejecting zero and anything above 128 — the ceiling of the pool this engine replaces, so the override cannot size the engine above it — and reporting an unusable value before falling back to the formula. The override is for measurement and rollback; sizing for a deployment belongs to the `ThreadCounts` apportionment in `lore-base/src/runtime.rs`, which the engine joins when the blocking pool shrinks to its residual. Under a thread limit, the blocking pool and a fixed net pool keep their requests, and the syscall pool splits the rest evenly with the core workers, and with a server's net pool of one thread per processor, each up to its request: at a limit of 16 a command with one storage connection runs the pool at 5 threads, and at 44 on a large host at its full 16.
+The pool size is fixed at first use. A process may name the size in place of the formula through `TokioSettings::io_threads`, which is lore-server's `[tokio] io_threads`; the core runtime passes it to `set_default_max_threads` as it is built, and a size above 128 asks for 128. `LORE_IO_POOL_THREADS` overrides either, rejecting zero and anything above 128 — the ceiling of the pool this engine replaces, so the override cannot size the engine above it — and reporting an unusable value before falling back to the configured size or the formula. The override is for measurement and rollback; sizing for a deployment belongs to the `ThreadCounts` apportionment in `lore-base/src/runtime.rs`, which the engine joins when the blocking pool shrinks to its residual. Under a thread limit, the blocking pool and a fixed net pool keep their requests, and the syscall pool splits the rest evenly with the core workers, and with a server's net pool of one thread per processor, each up to its request: at a limit of 16 a command with one storage connection runs the pool at 5 threads, and at 44 on a large host at its full default of 16.
 
 Three findings shape the formula:
 

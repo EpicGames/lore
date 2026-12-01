@@ -15,7 +15,7 @@
 //! Backends are selected once and dispatched statically:
 //!
 //! - `psync` — positional syscalls executed on a dedicated bounded syscall
-//!   pool (`min(2 × cores, 16)` threads, idle-reaped). The portable
+//!   pool (by default `min(2 × cores, 16)` threads, idle-reaped). The portable
 //!   baseline backend and the semantic reference for all others.
 //! - `uring` (Linux 5.6+) — data-plane operations submitted to sharded
 //!   `io_uring` instances; synchronously-completing operations resolve on
@@ -113,6 +113,7 @@ pub use pool::PoolStats;
 pub use pool::lend_threads;
 pub use pool::requested_max_threads;
 pub use pool::run_file_operations_on_this_thread;
+pub use pool::set_default_max_threads;
 pub use pool::set_idle_hooks;
 pub use pool::set_max_threads;
 pub use psync::create_dir_all_private;

@@ -766,7 +766,7 @@ pub struct ThreadCounts {
     /// bounds what it is granted.
     pub net: usize,
     /// The lore-io syscall pool, which every file operation dispatches through.
-    /// `LORE_IO_POOL_THREADS` raises its ideal.
+    /// `LORE_IO_POOL_THREADS` and the `io_threads` setting set its ideal.
     pub io: usize,
 }
 
@@ -812,8 +812,8 @@ const CORE_BLOCKING_THREADS: usize = 2;
 const NET_BLOCKING_THREADS: usize = 1;
 
 /// Lore's unconstrained per-pool counts, used when no thread limit is set. `io`
-/// is the syscall pool's own request, which `lore-io` derives from the core count
-/// and `LORE_IO_POOL_THREADS`.
+/// is the syscall pool's own request, which `lore-io` derives from the core count,
+/// the process default and `LORE_IO_POOL_THREADS`.
 #[lore_macro::test_pub]
 fn default_thread_counts(cores: usize, io: usize) -> ThreadCounts {
     ThreadCounts {
@@ -1042,8 +1042,8 @@ fn budget_thread_counts() -> ThreadCounts {
 /// `LORE_NET_THREADS` and [`set_net_threads_default`] set the net pool's ideal,
 /// with worker at the core count; otherwise the connections [`set_net_connections`]
 /// sets size both, as [`threads_for_connections`] divides them, and a process that
-/// sets none keeps the defaults. `LORE_IO_POOL_THREADS` raises the
-/// syscall pool's ideal, and blocking is a small fixed count. Whatever the ideals,
+/// sets none keeps the defaults. `LORE_IO_POOL_THREADS` and the `io_threads` setting set
+/// the syscall pool's ideal, and blocking is a small fixed count. Whatever the ideals,
 /// a thread limit is a ceiling on their total rather than a starting point to
 /// negotiate from: the blocking pool and a fixed net pool keep their requests, and
 /// the core workers, the syscall pool and a net pool of one per processor split the
@@ -1093,6 +1093,10 @@ pub struct TokioSettings {
     /// threads together, or one per processor in a [`serving_runtime`].
     #[serde(default)]
     pub net_threads: Option<usize>,
+    /// Syscall pool threads; `None` keeps the pool's own default. `LORE_IO_POOL_THREADS` takes
+    /// precedence, and the pool runs at least [`MIN_THREADS_PER_POOL`] and at most 128.
+    #[serde(default)]
+    pub io_threads: Option<usize>,
 }
 
 impl Default for TokioSettings {
@@ -1102,6 +1106,7 @@ impl Default for TokioSettings {
             thread_keep_alive_seconds: default_thread_keep_alive(),
             worker_threads: None,
             net_threads: None,
+            io_threads: None,
         }
     }
 }
@@ -1122,6 +1127,7 @@ impl TokioSettings {
             thread_keep_alive_seconds: default_thread_keep_alive(),
             worker_threads: Some(MIN_THREADS_PER_POOL),
             net_threads: None,
+            io_threads: None,
         }
     }
 }
@@ -1309,6 +1315,9 @@ fn build_core_runtime(
     let settings = settings.unwrap_or_default();
     if let Some(net_threads) = settings.net_threads.filter(|&count| count > 0) {
         let _ = set_net_threads_default(net_threads);
+    }
+    if let Some(io_threads) = settings.io_threads.filter(|&count| count > 0) {
+        let _ = lore_io::set_default_max_threads(io_threads);
     }
     settle_net_connections();
     let counts = core_thread_counts(&settings);

@@ -20,10 +20,10 @@ use parking_lot::MutexGuard;
 
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
-/// Largest pool the override will hand out. A thread is only spawned when there is queued work
-/// and no idle thread, so an absurd value costs nothing until a burst arrives — and then costs
-/// that many threads at once. The ceiling is the tokio blocking pool's, so the knob cannot size
-/// the engine above the pool it replaces.
+/// Largest pool the override or a process default will hand out. A thread is only spawned when
+/// there is queued work and no idle thread, so an absurd value costs nothing until a burst
+/// arrives — and then costs that many threads at once. The ceiling is the tokio blocking pool's,
+/// so neither can size the engine above the pool it replaces.
 #[lore_macro::test_pub]
 const MAX_POOL_THREADS: usize = 128;
 
@@ -74,12 +74,32 @@ fn max_threads_from_value(value: &str) -> std::io::Result<usize> {
     Ok(count)
 }
 
-/// The pool size this crate asks for on its own: [`default_max_threads`] unless
-/// [`POOL_THREADS_VAR`] names a usable count.
+/// The pool size the process asks for in place of [`default_max_threads`].
+static PROCESS_DEFAULT_MAX_THREADS: OnceLock<usize> = OnceLock::new();
+
+/// Sets the pool size this process asks for in place of [`default_max_threads`], clamped to
+/// between 1 and [`MAX_POOL_THREADS`]. [`POOL_THREADS_VAR`] and [`set_max_threads`] take
+/// precedence. Must run before the pool is sized; returns false if a default was already set.
+pub fn set_default_max_threads(count: usize) -> bool {
+    PROCESS_DEFAULT_MAX_THREADS
+        .set(count.clamp(1, MAX_POOL_THREADS))
+        .is_ok()
+}
+
+/// The pool size the process asks for when [`POOL_THREADS_VAR`] names no usable count.
+fn process_default_max_threads() -> usize {
+    PROCESS_DEFAULT_MAX_THREADS
+        .get()
+        .copied()
+        .unwrap_or_else(default_max_threads)
+}
+
+/// The pool size this crate asks for on its own: the process default ([`set_default_max_threads`],
+/// else [`default_max_threads`]) unless [`POOL_THREADS_VAR`] names a usable count.
 ///
 /// The variable is for measurement and rollback — sweeping the cap against a real workload is how
 /// the formula gets checked, and BENCHMARKS.md reports that no single value wins every phase — so
-/// an unusable one reports itself and yields to the formula rather than failing a host
+/// an unusable one reports itself and yields to the process default rather than failing a host
 /// application's first file read. It is a request rather than a final size: sizing the engine for
 /// production stays with the `ThreadCounts` apportionment in `lore-base`, which reads this and
 /// hands back the pool's share of the budget through [`set_max_threads`].
@@ -87,9 +107,9 @@ pub fn requested_max_threads() -> usize {
     match std::env::var(POOL_THREADS_VAR) {
         Ok(value) => max_threads_from_value(&value).unwrap_or_else(|error| {
             eprintln!("lore-io: {error}; using the default pool size instead");
-            default_max_threads()
+            process_default_max_threads()
         }),
-        Err(_) => default_max_threads(),
+        Err(_) => process_default_max_threads(),
     }
 }
 
