@@ -19,11 +19,14 @@ Maintainers have merge authority and are trusted contributors with a sustained t
 | Peter Lockhart | [@peter-lockhart-pub](https://github.com/peter-lockhart-pub) | Project-wide |
 | Valentin Ritzi | [@ayyyee](https://github.com/ayyyee) | Project-wide |
 | Alex Carberry | [@ajcarberry](https://github.com/ajcarberry) | Docs & project artifacts |
-| Kris Bulman | [@UCS-Kris](https://github.com/UCS-Kris) | Desktop client |
+| Kris Bulman | [@UCS-Kris](https://github.com/UCS-Kris) | Desktop client, VS Code extension |
 | Luca Del Bianco | | Desktop client |
 | Duncan Grist | [@duncangrist](https://github.com/duncangrist) | GitHub Actions / CI |
-| Hannes Muurinen | [@hmuurine](https://github.com/hmuurine) | Client SDKs |
+| Hannes Muurinen | [@hmuurine](https://github.com/hmuurine) | Project-wide, Client SDKs, VS Code extension |
 | Federico Lopez | [@fhmlopez](https://github.com/fhmlopez) | Client SDKs |
+| Mikko Repolainen | [@mikkorepolainen](https://github.com/mikkorepolainen) | VS Code extension |
+| Scott Stevenson | [@ScottEpic](https://github.com/ScottEpic) | VS Code extension |
+| Abdul Qavi | [@qaavi](https://github.com/qaavi) | VS Code extension |
 
 ## Steering Group
 
