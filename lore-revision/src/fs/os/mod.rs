@@ -413,7 +413,7 @@ fn normalized_link_target(root: &Path, link: &Path) -> std::io::Result<(String, 
     let absolute = raw.is_absolute();
     let components = if absolute {
         raw.strip_prefix(&root)
-            .map_err(|_| {
+            .map_err(|_error| {
                 std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "symbolic link leaves repository",
@@ -549,7 +549,7 @@ pub(crate) fn validate_stored_link_target(
     link_parent: &Path,
     target: &str,
 ) -> std::io::Result<()> {
-    let relative_parent = link_parent.strip_prefix(root).map_err(|_| {
+    let relative_parent = link_parent.strip_prefix(root).map_err(|_error| {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "symbolic link is outside repository",
@@ -580,12 +580,12 @@ pub(crate) fn validate_stored_link_target(
                     ));
                 }
                 let folded = component.to_lowercase();
-                let candidates = std::fs::read_dir(&resolved).and_then(|entries| {
-                    Ok(entries
+                let candidates = std::fs::read_dir(&resolved).map(|entries| {
+                    entries
                         .filter_map(Result::ok)
                         .filter_map(|entry| entry.file_name().into_string().ok())
                         .filter(|name| name.to_lowercase() == folded)
-                        .collect::<Vec<_>>())
+                        .collect::<Vec<_>>()
                 });
                 let candidates = match candidates {
                     Ok(candidates) => candidates,
@@ -655,7 +655,7 @@ pub(crate) fn validate_stored_link_target(
 }
 
 fn owning_repository_root(root: &Path, directory: &Path) -> std::io::Result<PathBuf> {
-    let relative = directory.strip_prefix(root).map_err(|_| {
+    let relative = directory.strip_prefix(root).map_err(|_error| {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "symbolic link is outside repository",
@@ -677,7 +677,7 @@ fn is_nested_repository_root(owner: &Path, path: &Path) -> bool {
 }
 
 fn resolve_link_path(root: &Path, path: &Path) -> std::io::Result<PathBuf> {
-    let relative = path.strip_prefix(root).map_err(|_| {
+    let relative = path.strip_prefix(root).map_err(|_error| {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "symbolic link is outside repository",
@@ -1354,7 +1354,7 @@ async fn file_list_item_in_root(
     let normalized =
         lore_base::lore_spawn_blocking!(move || { normalized_link_target(&root, &link_path) })
             .await
-            .map_err(|_| InvalidPath {
+            .map_err(|_error| InvalidPath {
                 path: directory.display().to_string(),
             })?;
     match normalized {
@@ -1553,7 +1553,7 @@ pub(crate) async fn list_path_in_root(
                     normalized_link_target(&root, &link_path)
                 })
                 .await
-                .map_err(|_| InvalidPath {
+                .map_err(|_error| InvalidPath {
                     path: path.display().to_string(),
                 })?;
                 let (target, target_is_dir, target_exists) = match normalized {
