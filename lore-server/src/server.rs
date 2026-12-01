@@ -1445,6 +1445,7 @@ async fn create_local_store(
             target_capacity_percentage: settings.target_capacity_percentage.unwrap_or(default_settings.target_capacity_percentage),
             target_size_percentage: settings.target_size_percentage.unwrap_or(default_settings.target_size_percentage),
             compaction_parallel_groups: settings.compaction_parallel_groups.unwrap_or(default_settings.compaction_parallel_groups),
+            max_parallel_background_flushes: std::num::NonZeroUsize::new(settings.max_parallel_background_flushes.unwrap_or(crate::settings::DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES)),
             verify_write: false,
             atime: true,
             initial_fan_out_level: lore_storage::local::fan_out::FAN_OUT_LEVEL_MAX, /* Server mode, full 256-bucket layout from the start */
@@ -1495,6 +1496,7 @@ async fn configure_local_mutable_store(
             fan_out_threshold: lore_storage::local::fan_out::FAN_OUT_THRESHOLD_DEFAULT,
             authoritative: true, /* Server local store is the source of truth, not a cache */
             reuse_state_across_holds: true, /* Server mode, claimed for its life once configured: keeps what it loaded before the claim */
+            max_parallel_background_flushes: std::num::NonZeroUsize::new(settings.max_parallel_background_flushes.unwrap_or(crate::settings::DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES)),
         },
         immutable_store,
     )

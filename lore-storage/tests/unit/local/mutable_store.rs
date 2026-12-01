@@ -3321,3 +3321,100 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
         }
     }
 }
+
+mod flush_delayed {
+    use super::*;
+
+    /// Whether any bucket of the group is flagged for its delayed flush.
+    fn flagged(store: &LocalMutableStore, group_index: usize) -> bool {
+        store.group[group_index]
+            .dirty
+            .iter()
+            .any(|flag| flag.load(atomic::Ordering::Relaxed))
+    }
+
+    /// Stores a key in groups 0 and 1 of a store with `max_parallel_background_flushes` set to
+    /// `cap`, then runs group 0's delayed flush with its flush lock held, so that it is admitted and
+    /// cannot finish, and starts group 1's. Returns the store, the held lock and the two flushes.
+    async fn second_flush_behind_a_stuck_first(
+        dir: &lore_base::test_util::TempDir,
+        cap: Option<std::num::NonZeroUsize>,
+    ) -> (
+        Arc<LocalMutableStore>,
+        tokio::sync::OwnedMutexGuard<()>,
+        [tokio::task::JoinHandle<()>; 2],
+    ) {
+        let store = Arc::new(
+            LocalMutableStore::new(
+                Some(dir.path()),
+                MutableStoreSettings {
+                    flush_delay_seconds: 3600,
+                    max_parallel_background_flushes: cap,
+                    ..client_settings()
+                },
+                make_in_memory_immutable().await,
+            )
+            .await
+            .expect("store opens"),
+        );
+        store_keys(&store, Partition::default(), 2).await;
+        assert!(
+            flagged(&store, 0) && flagged(&store, 1),
+            "both groups await a flush"
+        );
+        let stuck = store.group[0].flush_lock.clone().lock_owned().await;
+
+        let first = lore_base::lore_spawn!(LocalMutableStore::flush_delayed(
+            Arc::downgrade(&store),
+            0,
+            0
+        ));
+        // The first flush runs until it waits on the held lock, admitted by then.
+        tokio::task::yield_now().await;
+        let second = lore_base::lore_spawn!(LocalMutableStore::flush_delayed(
+            Arc::downgrade(&store),
+            1,
+            0
+        ));
+        (store, stuck, [first, second])
+    }
+
+    /// **A store capped at one delayed group flush in flight starts the next group's flush only
+    /// once the running one ends.**
+    #[tokio::test]
+    async fn a_cap_of_one_holds_the_next_group_until_the_running_flush_ends() {
+        let dir = lore_base::test_util::TempDir::new("ms_flush_cap_one_");
+        let (store, stuck, [first, second]) =
+            second_flush_behind_a_stuck_first(&dir, std::num::NonZeroUsize::new(1)).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(flagged(&store, 1), "group 1 waits behind group 0");
+
+        drop(stuck);
+        first.await.expect("group 0's flush runs to its end");
+        second.await.expect("group 1's flush runs to its end");
+        assert!(!flagged(&store, 0), "group 0 is written");
+        assert!(
+            !flagged(&store, 1),
+            "group 1 is written once group 0's flush ends"
+        );
+    }
+
+    /// **A store with no cap runs every due group's delayed flush at once**, so one held up does
+    /// not hold up another.
+    #[tokio::test]
+    async fn no_cap_lets_the_next_group_flush_past_a_running_one() {
+        let dir = lore_base::test_util::TempDir::new("ms_flush_no_cap_");
+        let (store, stuck, [first, second]) = second_flush_behind_a_stuck_first(&dir, None).await;
+
+        second.await.expect("group 1's flush runs to its end");
+        assert!(
+            !flagged(&store, 1),
+            "group 1 is written while group 0's flush is held"
+        );
+        assert!(flagged(&store, 0), "group 0's flush is still held");
+
+        drop(stuck);
+        first.await.expect("group 0's flush runs to its end");
+    }
+}

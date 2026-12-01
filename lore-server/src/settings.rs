@@ -1059,6 +1059,10 @@ pub struct ImmutableStoreSettings {
     pub replicated: Option<ReplicatedStoreSettings>,
 }
 
+/// The server's cap on a local store's delayed group flushes in flight, which keeps an operation
+/// that touches every group from having all their index writes queue on the I/O pool at once.
+pub const DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES: usize = 16;
+
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct LocalImmutableStoreSettings {
@@ -1075,12 +1079,18 @@ pub struct LocalImmutableStoreSettings {
     pub target_capacity_percentage: Option<usize>,
     pub target_size_percentage: Option<usize>,
     pub compaction_parallel_groups: Option<usize>,
+    /// Most delayed group flushes of the store's index in flight at once, or `0` for no cap.
+    /// Unset, the server caps them at [`DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES`].
+    pub max_parallel_background_flushes: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct LocalMutableStoreSettings {
     pub flush_delay_seconds: u16,
+    /// Most delayed group flushes of the store's index in flight at once, or `0` for no cap.
+    /// Unset, the server caps them at [`DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES`].
+    pub max_parallel_background_flushes: Option<usize>,
     /// Filesystem location for the local store. When empty (the default), the
     /// server derives `<system temp dir>/lore-server` at startup so a stand
     /// alone server binary with no external config can run as-is.

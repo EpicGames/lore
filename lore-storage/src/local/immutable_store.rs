@@ -708,6 +708,7 @@ pub struct LocalImmutableStore {
     compaction_reclaimed: AtomicU64,
     deserialize_all: Semaphore,
     deserialized_all: AtomicBool,
+    background_flushes: crate::local::background_flush::BackgroundFlushes,
     settings: ImmutableStoreSettings,
     instruments: StoreInstruments,
     /// Per-store running totals collected as data is loaded from disk; drive the
@@ -781,6 +782,11 @@ pub struct ImmutableStoreSettings {
     pub target_size_percentage: usize,
     /// Number of groups done in parallel during compaction (1-256)
     pub compaction_parallel_groups: usize,
+    /// Most delayed group flushes in flight at once, or `None` for no cap. It limits only how
+    /// many groups write at once: delayed flushes run either way. A group past the cap waits for
+    /// its turn after its delay, in the order the groups became due. Explicit flushes are not
+    /// capped. The default is `None`.
+    pub max_parallel_background_flushes: Option<std::num::NonZeroUsize>,
     /// Verify writes by read back and rehash data
     pub verify_write: bool,
     /// Record the last access time of an entry on reads. Eviction and compaction rank by that
@@ -810,6 +816,7 @@ impl Default for ImmutableStoreSettings {
             target_capacity_percentage: 70,
             target_size_percentage: 70,
             compaction_parallel_groups: 8,
+            max_parallel_background_flushes: None,
             verify_write: false,
             atime: true,
             initial_fan_out_level: 1,
@@ -1667,8 +1674,10 @@ impl ImmutableStoreGroup {
     }
 
     /// Writes out the group's flagged buckets after `delay`, unless a [`BackgroundFlushHold`]
-    /// holds them back then. Before writing each bucket, rolls forward a fan-out commit the group
-    /// left pending and commits a level marker the group has yet to write.
+    /// holds them back then. Once the delay is up, a sweep with something to write waits for room
+    /// under [`ImmutableStoreSettings::max_parallel_background_flushes`]. Before writing each
+    /// bucket, rolls forward a fan-out commit the group left pending and commits a level marker
+    /// the group has yet to write.
     ///
     /// On a store that defers its eviction writes, a group with changes is written in full when it
     /// may still need to fan out or its fan-out awaits commit. Writing the whole group can change
@@ -1694,6 +1703,25 @@ impl ImmutableStoreGroup {
         }
         #[cfg(feature = "test-util")]
         let _task = crate::test_util::store_task(crate::test_util::StoreTask::DelayedFlush);
+        let Some(store) = weak_ref.upgrade().filter(|store| store.path.is_some()) else {
+            return;
+        };
+        // A sweep that is to write nothing takes no turn under the cap, and isn't counted as a
+        // flush. Changes made after this look are still written by the sweep, without a turn.
+        let flushes = (!store.background_flush_held()
+            && !matches!(
+                store.group[group_index].pending_flush(),
+                PendingFlush::Nothing
+            ))
+        .then(|| store.background_flushes.clone());
+        // Waits without a strong reference, so that a store dropped meanwhile isn't kept alive by
+        // the flushes queued behind the cap. The group's `scheduled` flag stays set while this
+        // waits, so a change made meanwhile is written by this sweep rather than queueing another.
+        drop(store);
+        let _flush = match &flushes {
+            Some(flushes) => Some(flushes.begin(group_index).await),
+            None => None,
+        };
         if let Some(store) = weak_ref.upgrade()
             && let Some(path) = store.path.as_ref()
         {
@@ -2394,6 +2422,10 @@ impl LocalImmutableStore {
             _ => ImmutableStoreInfo::default(),
         };
         let group = Self::build_groups(immutable_path.as_deref(), &settings, &gc_counters, survey);
+        let background_flushes = crate::local::background_flush::BackgroundFlushes::new(
+            settings.max_parallel_background_flushes,
+            &crate::local::background_flush::IMMUTABLE,
+        );
         let store = LocalImmutableStore {
             info: RwLock::new(info),
             path: immutable_path.clone(),
@@ -2407,6 +2439,7 @@ impl LocalImmutableStore {
             compaction_reclaimed: AtomicU64::new(0),
             deserialize_all: Semaphore::new(1),
             deserialized_all: AtomicBool::new(false),
+            background_flushes,
             instruments: StoreInstruments::default(),
             gc_counters,
             #[cfg(feature = "failure_generator")]

@@ -251,6 +251,7 @@ impl Config {
             fan_out_threshold: self.fan_out_threshold,
             authoritative: self.server,
             reuse_state_across_holds: reuse,
+            max_parallel_background_flushes: None,
         }
     }
 

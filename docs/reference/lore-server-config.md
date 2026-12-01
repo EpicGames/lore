@@ -620,12 +620,13 @@ Each mode reads its settings from a matching sub-table. The `local` mode uses `[
 
 ### Local store mode
 
-`[immutable_store.local]` and `[mutable_store.local]` configure the on-disk local stores. The mutable store accepts only `path` and `flush_delay_seconds`; the immutable store accepts the full set below.
+`[immutable_store.local]` and `[mutable_store.local]` configure the on-disk local stores. The mutable store accepts only `path`, `flush_delay_seconds` and `max_parallel_background_flushes`; the immutable store accepts the full set below.
 
 | Field | Default | Applies to | Description |
 | --- | --- | --- | --- |
 | `path` | derived `<temp>/lore-server` | both | Filesystem location for the store. When empty, the server derives a path under the system temporary directory at startup (ephemeral — see [Zero-config defaults](#zero-config-defaults)). |
 | `flush_delay_seconds` | `10` | both | Seconds between background flushes to disk. In the immutable store, index writes pending after a capacity eviction pass are also spread across this interval, group by group, except in maintenance mode, where they are written as the pass ends. If the server stops before a group's writes reach disk, the entries evicted from that group are back when it restarts. |
+| `max_parallel_background_flushes` | `16` | both | Most background flushes of the store's index groups written at once. A group past the limit waits its turn once its flush delay is up, in the order the groups became due, so that a push or read touching every group does not queue all their index writes at once. `0` sets no limit. No value turns background flushes off. Flushes the server waits for, such as at shutdown, are not limited. A group waiting its turn keeps its changes unwritten past `flush_delay_seconds`, and a server that stops meanwhile loses them as it would within the delay. |
 | `max_capacity` | none | immutable | Maximum number of entries before eviction. |
 | `max_size` | none | immutable | Maximum total store size in bytes before background compaction reclaims space. Compaction rewrites a group's packfiles only once at least 10% of their bytes are no longer referenced. |
 | `eviction_delay` | none | immutable | Interval in milliseconds between eviction passes. Defaults to 10 s when unset. |

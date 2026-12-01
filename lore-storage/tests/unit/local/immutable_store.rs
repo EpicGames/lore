@@ -10297,7 +10297,7 @@ mod evict {
     }
 
     /// Polls until the bucket's file holds no entry, failing after `within`.
-    async fn wait_until_written(
+    pub(super) async fn wait_until_written(
         store: &LocalImmutableStore,
         (group_index, bucket_index): (usize, usize),
         within: Duration,
@@ -10624,7 +10624,88 @@ mod flush_delayed {
     use super::evict::entries_on_disk;
     use super::evict::store_with_written;
     use super::evict::two_groups;
+    use super::evict::wait_until_written;
     use super::*;
+
+    /// Evicts both groups' fragments from a deferring store with `max_parallel_background_flushes`
+    /// set to `cap`, then runs the first group's delayed flush with that group's flush lock held,
+    /// so that it is admitted and cannot finish, and starts the second group's. Returns the store,
+    /// the second group's bucket, the held lock and the two flushes.
+    async fn second_flush_behind_a_stuck_first(
+        dir: &lore_base::test_util::TempDir,
+        cap: Option<std::num::NonZeroUsize>,
+    ) -> (
+        Arc<LocalImmutableStore>,
+        (usize, usize),
+        tokio::sync::OwnedMutexGuard<()>,
+        [tokio::task::JoinHandle<()>; 2],
+    ) {
+        let settings = ImmutableStoreSettings {
+            max_parallel_background_flushes: cap,
+            ..background_settings(true)
+        };
+        let (store, written) = store_with_written(dir, settings, &two_groups()).await;
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 2);
+        let [(first_group, _), second] = written[..] else {
+            panic!("two groups were written");
+        };
+        let stuck = store.group[first_group]
+            .flush_lock
+            .clone()
+            .lock_owned()
+            .await;
+
+        let first = lore_base::lore_spawn!(ImmutableStoreGroup::flush_delayed(
+            Arc::downgrade(&store),
+            first_group,
+            Duration::ZERO
+        ));
+        // The first flush runs until it waits on the held lock, admitted by then.
+        tokio::task::yield_now().await;
+        let second_flush = lore_base::lore_spawn!(ImmutableStoreGroup::flush_delayed(
+            Arc::downgrade(&store),
+            second.0,
+            Duration::ZERO
+        ));
+        (store, second, stuck, [first, second_flush])
+    }
+
+    /// **A store capped at one delayed group flush in flight starts the next group's flush only
+    /// once the running one ends.**
+    #[tokio::test]
+    async fn a_cap_of_one_holds_the_next_group_until_the_running_flush_ends() {
+        let dir = lore_base::test_util::TempDir::new("is_flush_cap_one_");
+        let (store, second, stuck, flushes) =
+            second_flush_behind_a_stuck_first(&dir, std::num::NonZeroUsize::new(1)).await;
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            entries_on_disk(&store, second.0, second.1).await,
+            1,
+            "the second group waits behind the first"
+        );
+
+        drop(stuck);
+        wait_until_written(&store, second, Duration::from_secs(10)).await;
+        for flush in flushes {
+            flush.await.expect("the delayed flush runs to its end");
+        }
+    }
+
+    /// **A store with no cap runs every due group's delayed flush at once**, so one held up does
+    /// not hold up another.
+    #[tokio::test]
+    async fn no_cap_lets_the_next_group_flush_past_a_running_one() {
+        let dir = lore_base::test_util::TempDir::new("is_flush_no_cap_");
+        let (store, second, stuck, flushes) = second_flush_behind_a_stuck_first(&dir, None).await;
+
+        wait_until_written(&store, second, Duration::from_secs(10)).await;
+
+        drop(stuck);
+        for flush in flushes {
+            flush.await.expect("the delayed flush runs to its end");
+        }
+    }
 
     /// **When a store defers eviction writes, the delayed flush completes a fan-out waiting for its
     /// commit** by writing the whole group, then releases the store.
