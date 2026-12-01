@@ -41,6 +41,7 @@ use crate::fs::fuse::view::filter_states_to_u8;
 use crate::fs::fuse::view::same_view;
 use crate::fs::hold;
 use crate::fs::hold::HoldHost;
+use crate::fs::hold::LocalContent;
 use crate::fs::hold::is_file;
 use crate::hash::hash_string;
 use crate::lore_trace;
@@ -924,7 +925,9 @@ impl HoldHost for Host<'_> {
             .await
             .forward_any::<FsError>("overwriting a local file")
     }
+}
 
+impl LocalContent for Host<'_> {
     async fn holds_content(
         &self,
         path: &RelativePath,

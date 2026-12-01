@@ -130,6 +130,10 @@ async fn mount_holds(path: &Path) -> bool {
 /// `directory_time`. Returns each path named other than as a directory, which takes the source's
 /// state and comes off SWFS's list of what it holds modified, and each directory holding a
 /// written path or leading to one, once, the root as the empty path.
+///
+/// The root, the empty path, is named only where `written_paths` holds it: SWFS then lists it
+/// again, and each directory below it when something first opens it, so a tree SWFS has listed
+/// nothing of is described by that one entry.
 pub async fn written_files(
     files: &mut Vec<SwfsFile>,
     served: &ServedTree,
@@ -145,6 +149,10 @@ pub async fn written_files(
     let mut alone = Vec::new();
     let mut written = Vec::new();
     for path in written_paths.iter() {
+        // The root is named on its own below.
+        if path.0.is_empty() {
+            continue;
+        }
         // What a commit removed is named alone. It is spelled as SWFS lists it, which may be
         // how a directory above it was spelled before the user renamed it, and an entry naming
         // that directory would give it the spelling back. One the user deleted whole is the
@@ -171,6 +179,15 @@ pub async fn written_files(
     // The root holds the paths at the top.
     if !paths.is_empty() {
         directories.push(String::new());
+    }
+
+    if written_paths.contains(&RelativePathKey(RelativePath::new())) {
+        let root = SwfsPath::c_string_from_relative_path(&RelativePath::new())
+            .forward::<SwfsWorkError>("Parsing path")?;
+        let mut file = SwfsFile::new(root, &FileInfo::Directory, None)
+            .forward::<SwfsWorkError>("Creating SWFS file struct")?;
+        file.set_times(directory_time);
+        files.push(file);
     }
 
     // In sorted order each path is resolved from the directory it shares with the one before it

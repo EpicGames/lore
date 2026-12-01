@@ -93,7 +93,9 @@ use crate::util::path::sorted_holds_below;
 /// Carries the working tree from `state_current` to `state_target`. A provider that holds its
 /// state in a `State` is handed `state_target` alone and carries itself there
 /// ([`InstanceOperationImpl::hold_state`]), then reads the held ignore file into the store
-/// (`InstanceOperationImpl::warm_held_ignore_file`).
+/// (`InstanceOperationImpl::warm_held_ignore_file`). The revisions of a layer an SWFS mount
+/// serves from the layer's own repository are realized as on any other provider
+/// ([`InstanceOperationImpl::holds_revisions_of`]).
 ///
 /// Each context answers for the state beside it: one for a revision change, and two for a view
 /// change, where the tree holds what the current view materialized and is left holding what the
@@ -152,7 +154,7 @@ pub async fn realize_state(
     }
     */
 
-    if operation.holds_state() {
+    if operation.holds_revisions_of(&repository_target) {
         let hold = {
             let context = execution_context();
             let globals = context.globals();

@@ -477,9 +477,6 @@ pub trait FilesystemProvider: Send + Sync + 'static {
     /// ([`InstanceOperationImpl::holds_state`]), so a provider handing out another provider's
     /// operations answers as that provider does.
     ///
-    /// Such a provider serves a link from the link's node, so nothing of a link is written through
-    /// its operations: not the link's directory, its content, a move of it or its removal.
-    ///
     /// # Implementation notes
     ///
     /// - **FUSE**: true. Every change reaches the tree through the provider, which diffs the
@@ -1129,7 +1126,9 @@ pub trait InstanceOperation: Send + Sync {
     ///
     /// # Implementation notes
     ///
-    /// - **`OsFilesystem`**, **`SWFS`**: nothing, the default.
+    /// - **`OsFilesystem`**: nothing, the default.
+    /// - **SWFS**: notes the path, which the thaw names once the commit is known to have
+    ///   succeeded, so SWFS drops the change it holds there.
     /// - **FUSE**: keeps it with what it recorded of the file as it served it, which `committed`
     ///   serves the file from without resolving its path again.
     fn stored(&self, _path: &RelativePath, _address: Address, _size: u64, _mode: u16, _mtime: u64) {
@@ -1148,7 +1147,9 @@ pub trait InstanceOperation: Send + Sync {
     ///
     /// # Implementation notes
     ///
-    /// - **`OsFilesystem`**, **`SWFS`**: nothing, the default.
+    /// - **`OsFilesystem`**: nothing, the default.
+    /// - **SWFS**: nothing, the default. The mount serves the revision the instance stores when
+    ///   the operation thaws.
     /// - **FUSE**: each file the commit read and nothing wrote since is served from `committed`
     ///   rather than from `write/`, which it leaves.
     fn committed(
@@ -1426,6 +1427,19 @@ impl InstanceOperationImpl {
     /// ([`FilesystemProvider::holds_state`]).
     pub fn holds_state(&self) -> bool {
         self.holds_state
+    }
+
+    /// Whether the operation is handed the revisions of `repository` to hold
+    /// ([`Self::hold_state`]): every repository realized through an operation of a provider that
+    /// holds its state, except, on SWFS, a layer's, which the mount serves from the layer's own
+    /// repository and which is realized through the operation's writes
+    /// (`SwfsOperation::holds_revisions_of`).
+    pub fn holds_revisions_of(&self, repository: &RepositoryContext) -> bool {
+        self.holds_state
+            && match &self.dispatch {
+                StaticDispatchInstanceOperation::Swfs(this) => this.holds_revisions_of(repository),
+                _ => true,
+            }
     }
 
     /// Serves `link`, a link node of the instance's own tree, at `path`, in place of what stands
@@ -1812,13 +1826,26 @@ impl InstanceOperationImpl {
     /// stands at, its local changes refused, kept, overwritten or reset as `options` asks
     /// ([`crate::fs::hold`]). Outside a dry run the hold counts as a change. An operation that
     /// holds no `State` refuses, changing nothing.
-    #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
+    ///
+    /// # Implementation notes
+    ///
+    /// - **FUSE**: carries the State it serves to `target` in place.
+    /// - **SWFS**: notes the changes to `target` for the thaw that ends the operation to describe,
+    ///   as the mount serves the revision the instance stores then.
     pub async fn hold_state(
         &self,
         repository: Arc<RepositoryContext>,
         target: Arc<State>,
         options: HoldOptions,
     ) -> Result<(), FsError> {
+        if let StaticDispatchInstanceOperation::Swfs(this) = &self.dispatch
+            && self.holds_state
+        {
+            if !options.dry_run {
+                self.record_change();
+            }
+            return this.hold_state(repository, target, options).await;
+        }
         #[cfg(target_os = "linux")]
         if let StaticDispatchInstanceOperation::Fuse(this) = &self.dispatch
             && self.holds_state
@@ -1854,7 +1881,8 @@ impl InstanceOperationImpl {
     /// where the provider holds its state in a `State` ([`FilesystemProvider::holds_state`]), so a
     /// command run offline finds it. A failure is left for the next command to report. Other
     /// providers read the ignore file from the working tree, and nothing is read here, nor in a dry
-    /// run.
+    /// run. An SWFS mount reads the ignore file of the revision it serves each time it loads one,
+    /// which the thaw ending the operation does.
     #[lore_macro::test_pub]
     #[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
     pub(crate) async fn warm_held_ignore_file(&self) {
@@ -2312,8 +2340,12 @@ impl InstanceOperation for InstanceOperationImpl {
             StaticDispatchInstanceOperation::Os(this) => {
                 this.stored(path, address, size, mode, mtime);
             }
+            // A dry run's thaw must name nothing the commit stored: the file is still the
+            // user's change.
             StaticDispatchInstanceOperation::Swfs(this) => {
-                this.stored(path, address, size, mode, mtime);
+                if !self.dry_run {
+                    this.stored(path, address, size, mode, mtime);
+                }
             }
             #[cfg(target_os = "linux")]
             StaticDispatchInstanceOperation::Fuse(this) => {

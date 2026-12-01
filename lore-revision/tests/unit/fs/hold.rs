@@ -16,14 +16,13 @@ use lore_revision::filter::FilterMode;
 use lore_revision::fs::filesystem_provider::FsError;
 use lore_revision::fs::filesystem_provider::HoldOptions;
 use lore_revision::fs::hold;
-use lore_revision::fs::hold::HoldHost;
+use lore_revision::fs::hold::LocalContent;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
 use lore_revision::node::NodeExtFlags;
 use lore_revision::node::NodeFlags;
-use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository::RepositoryContext;
@@ -192,25 +191,7 @@ async fn add_locally(repository: &Arc<RepositoryContext>, held: &State, name: &s
 #[derive(Default)]
 struct Contents(BTreeMap<String, Address>);
 
-impl HoldHost for Contents {
-    fn remove_tree(&self, path: &RelativePath) {
-        unreachable!("a check removes no tree, here {path}");
-    }
-
-    fn remove_file(&self, path: &RelativePath) {
-        unreachable!("a check removes no file, here {path}");
-    }
-
-    async fn overwrite_local(
-        &self,
-        path: &RelativePath,
-        _node: NodeID,
-        _place: (NodeID, u64),
-        _wanted: &Node,
-    ) -> Result<bool, FsError> {
-        unreachable!("a check overwrites no file, here {path}");
-    }
-
+impl LocalContent for Contents {
     async fn holds_content(
         &self,
         path: &RelativePath,

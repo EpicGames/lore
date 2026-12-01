@@ -8,7 +8,9 @@
 //! [`check`] refuses a change that would replace a local one, [`apply`] carries the held State to
 //! the target in place, keeping local changes, and [`report`] reports what the hold changes as a
 //! sync reports what it realizes. What the provider keeps beside the held State, the content of
-//! its local files, [`apply`] changes through [`HoldHost`].
+//! its local files, [`check`] compares through [`LocalContent`] and [`apply`] changes through
+//! [`HoldHost`]. A provider that describes a hold's changes to its mount, as SWFS does, takes
+//! [`changes`], [`check`] and [`report`] and applies nothing to a State.
 //!
 //! [`FilesystemProvider::holds_state`]: crate::fs::filesystem_provider::FilesystemProvider::holds_state
 //! [`InstanceOperationImpl::hold_state`]: crate::fs::filesystem_provider::InstanceOperationImpl::hold_state
@@ -661,7 +663,7 @@ pub type Matching = BTreeMap<String, (Address, u64)>;
 /// the change replaces and with what it brings, and one holding either loses nothing: it is
 /// answered in what matches. The held State marks the ancestors of each local change dirty, as
 /// `State::node_mark` does.
-pub async fn check<H: HoldHost>(
+pub async fn check<H: LocalContent>(
     (host, paths): (&H, &mut Resolver<'_>),
     changes: &[NodeChange],
     options: HoldOptions,
@@ -700,7 +702,7 @@ pub async fn check<H: HoldHost>(
 /// of a tracked file holding what the change removes or brings there is none, and goes to
 /// `matching`, as does one below a directory the change removes holding what the revision holds
 /// at its path.
-async fn replaces_local<'c, H: HoldHost>(
+async fn replaces_local<'c, H: LocalContent>(
     (host, paths): (&H, &mut Resolver<'_>),
     change: &'c NodeChange,
     matching: &mut Matching,
@@ -752,7 +754,7 @@ async fn replaces_local<'c, H: HoldHost>(
 /// Whether `record`, the held State's at `path`, is a local edit of a tracked file whose content
 /// is the content one of `sides` holds there, a file; noted in `matching` where it is. A file added
 /// locally or a link is never compared: an apply that loses nothing keeps both.
-async fn holds_side<H: HoldHost>(
+async fn holds_side<H: LocalContent>(
     host: &H,
     path: &RelativePath,
     record: &Node,
@@ -795,7 +797,7 @@ async fn holds_side<H: HoldHost>(
 /// tracked file holding what the revision holds at its path, `from` being the directory's side
 /// there: removing it loses nothing, as a forced hold removes it, and it goes to `matching`. A
 /// file renamed only in case is one. Only dirty directories are read.
-async fn removal_loses<H: HoldHost>(
+async fn removal_loses<H: LocalContent>(
     (host, paths): (&H, &mut Resolver<'_>),
     (node, record, path): (NodeID, &Node, &RelativePath),
     from: &state::NodeMapping,
@@ -998,9 +1000,23 @@ fn is_local(node: &Node) -> bool {
         || (node.is_dirty() && !node.is_dirty_delete())
 }
 
+/// The content of a provider's local files, which [`check`] compares with what a change replaces
+/// or brings. Paths are spelled as the held State spells them.
+pub trait LocalContent: Sync {
+    /// Whether the local file at `path` holds the content `address`, of `size` bytes, addresses.
+    /// `established` carries what earlier comparisons of the same file settled.
+    fn holds_content(
+        &self,
+        path: &RelativePath,
+        address: Address,
+        size: u64,
+        established: &lore_storage::ContentHashes,
+    ) -> impl Future<Output = Result<bool, FsError>> + Send;
+}
+
 /// What a provider keeps beside the `State` it holds, which [`apply`] changes as it changes the
 /// State. Paths are spelled as the State spells them.
-pub trait HoldHost: Sync {
+pub trait HoldHost: LocalContent {
     /// Removes what the provider keeps below the directory at `path`, which an apply detached
     /// holding nothing local.
     fn remove_tree(&self, path: &RelativePath);
@@ -1017,16 +1033,6 @@ pub trait HoldHost: Sync {
         node: NodeID,
         place: (NodeID, u64),
         wanted: &Node,
-    ) -> impl Future<Output = Result<bool, FsError>> + Send;
-
-    /// Whether the local file at `path` holds the content `address`, of `size` bytes, addresses.
-    /// `established` carries what earlier comparisons of the same file settled.
-    fn holds_content(
-        &self,
-        path: &RelativePath,
-        address: Address,
-        size: u64,
-        established: &lore_storage::ContentHashes,
     ) -> impl Future<Output = Result<bool, FsError>> + Send;
 }
 
