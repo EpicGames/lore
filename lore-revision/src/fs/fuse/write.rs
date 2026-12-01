@@ -2016,7 +2016,12 @@ impl FuseFilesystem {
                 local: true,
                 source: 0,
             },
-            LocalKind::Symlink => InodeKind::Symlink,
+            LocalKind::Symlink => InodeKind::Symlink {
+                address: Address::default(),
+                size: target.len() as u64,
+                local: true,
+                source: 0,
+            },
             LocalKind::Dir => {
                 let parent_path = self.path_of(parent)?.0;
                 let (state, _excluded) = self.view_filter(
@@ -2257,7 +2262,7 @@ impl FuseFilesystem {
             InodeKind::File { source, .. } if source != 0 => return Err(Errno::EROFS.into()),
             InodeKind::File { size, .. } => Some(truncate_to.map_or(size, |len| len.min(size))),
             InodeKind::Dir { .. } => return Err(Errno::EISDIR.into()),
-            InodeKind::Symlink => return Err(Errno::EINVAL.into()),
+            InodeKind::Symlink { .. } => return Err(Errno::EINVAL.into()),
         };
         let Some(kept) = kept else {
             drop(local.take_staged(ino));
@@ -2322,7 +2327,9 @@ impl FuseFilesystem {
                     executable,
                     ..
                 } => (address, size, executable, entry.parent, entry.name.clone()),
-                InodeKind::Dir { .. } | InodeKind::Symlink => return Err(Errno::EISDIR.into()),
+                InodeKind::Dir { .. } | InodeKind::Symlink { .. } => {
+                    return Err(Errno::EISDIR.into());
+                }
             }
         };
         let name = std::str::from_utf8(&name).map_err(|_invalid| Errno::EIO)?;
@@ -2544,7 +2551,7 @@ impl FuseFilesystem {
         let target = match self.inodes().get(ino).ok_or(Errno::ENOENT)?.kind {
             InodeKind::File { local, .. } => SetattrTarget::File { local },
             InodeKind::Dir { local, .. } => SetattrTarget::Dir { local },
-            InodeKind::Symlink => SetattrTarget::Symlink,
+            InodeKind::Symlink { .. } => SetattrTarget::Symlink,
         };
         let is_file = match target {
             SetattrTarget::Dir { local: false } => return Ok(self.setattr_tracked_dir(ino, attr)?),
@@ -3436,18 +3443,38 @@ impl FuseFilesystem {
         .await
     }
 
-    /// READLINK of a local symlink.
-    pub(crate) fn readlink_node(&self, ino: u64, out: &mut [u8]) -> Result<usize, Errno> {
-        let local = self.local_files().ok_or(Errno::EINVAL)?;
-        if !matches!(
-            self.inodes().get(ino).ok_or(Errno::ENOENT)?.kind,
-            InodeKind::Symlink
-        ) {
-            return Err(Errno::EINVAL);
+    /// READLINK of a local or store-served symbolic link.
+    pub(crate) async fn readlink_node(&self, ino: u64, out: &mut [u8]) -> Result<usize, Errno> {
+        let (address, size, local, source) = match self.inodes().get(ino).ok_or(Errno::ENOENT)?.kind
+        {
+            InodeKind::Symlink {
+                address,
+                size,
+                local,
+                source,
+            } => (address, size, local, source),
+            _ => return Err(Errno::EINVAL),
+        };
+        if local {
+            let local = self.local_files().ok_or(Errno::EINVAL)?;
+            let mut path = HostPath::new();
+            self.host_path(ino, None, &mut path)?;
+            return local.readlink(&path, out);
         }
-        let mut path = HostPath::new();
-        self.host_path(ino, None, &mut path)?;
-        local.readlink(&path, out)
+        let served = self.served();
+        let repository = self
+            .state_of(&served, source)
+            .map(|(_, repository)| repository.clone())
+            .ok_or(Errno::ENOENT)?;
+        let target = crate::immutable::read_source(
+            &repository,
+            &lore_storage::ContentSource::virtual_immutable(address, size),
+        )
+        .await
+        .map_err(|_| Errno::EIO)?;
+        let read = target.len().min(out.len());
+        out[..read].copy_from_slice(&target[..read]);
+        Ok(read)
     }
 
     /// STATFS: `tree`, the State's figures, plus the size of `write/`'s file system, and its
@@ -4058,7 +4085,6 @@ impl FuseFilesystem {
         if record.is_discarded()
             || (record.parent, record.name_hash) != served.place
             || !record.is_file()
-            || record.ext_flags().contains(NodeExtFlags::Symlink)
         {
             return Ok(Flip::Kept);
         }
@@ -4152,10 +4178,20 @@ impl FuseFilesystem {
             };
             (entry.parent, entry.name.clone())
         };
-        let file = self
-            .descriptor(ino)
-            .map_err(|errno| flip_failed(path, errno))?;
-        let held = file_stat(&file).map_err(|errno| flip_failed(path, errno))?;
+        let symlink = self
+            .inodes()
+            .get(ino)
+            .is_some_and(|entry| matches!(entry.kind, InodeKind::Symlink { local: true, .. }));
+        let held = if symlink {
+            local
+                .stat(&host)
+                .map_err(|errno| flip_failed(path, errno))?
+        } else {
+            let file = self
+                .descriptor(ino)
+                .map_err(|errno| flip_failed(path, errno))?;
+            file_stat(&file).map_err(|errno| flip_failed(path, errno))?
+        };
         let flipped = {
             let Some(mut entry) = self.inodes().get_mut(ino) else {
                 return Ok(false);
@@ -4167,7 +4203,8 @@ impl FuseFilesystem {
                 && entry.incarnation == incarnation
                 && entry.parent == parent
                 && entry.name == name
-                && entry.kind.is_local_file()
+                && (entry.kind.is_local_file()
+                    || matches!(entry.kind, InodeKind::Symlink { local: true, .. }))
                 && entry.write_generation.load(Ordering::Acquire) == generation
                 && generation.is_multiple_of(2)
                 && local.stat(&host).is_ok_and(|at_path| {
@@ -4307,7 +4344,8 @@ impl FuseFilesystem {
         let Some(mut entry) = held.and_then(|ino| self.inodes().get_mut(ino)) else {
             return unreached() && change();
         };
-        let changed = entry.kind.is_local_file()
+        let changed = (entry.kind.is_local_file()
+            || matches!(entry.kind, InodeKind::Symlink { local: true, .. }))
             && entry.node == served.node
             && entry.write_generation.load(Ordering::Acquire) == 0
             && unreached()
@@ -5459,12 +5497,21 @@ fn open_failed(action: &str, path: &Path, error: &std::io::Error) -> FuseProvide
 
 /// The kind of a store-served inode of the file a commit stored as `stored`.
 fn committed_kind(stored: &StoredContent) -> InodeKind {
-    InodeKind::File {
-        address: stored.address,
-        size: stored.size,
-        executable: stored.mode & NodeFileMode::Executable == NodeFileMode::Executable,
-        local: false,
-        source: 0,
+    if stored.mode & NodeFileMode::SYMBOLIC_LINK == NodeFileMode::SYMBOLIC_LINK {
+        InodeKind::Symlink {
+            address: stored.address,
+            size: stored.size,
+            local: false,
+            source: 0,
+        }
+    } else {
+        InodeKind::File {
+            address: stored.address,
+            size: stored.size,
+            executable: stored.mode & NodeFileMode::Executable == NodeFileMode::Executable,
+            local: false,
+            source: 0,
+        }
     }
 }
 
@@ -5472,8 +5519,10 @@ fn committed_kind(stored: &StoredContent) -> InodeKind {
 /// `stored`, clean; false, changing nothing, for a node of another kind or a symbolic link.
 fn take_committed(held: &mut NodeContent<'_>, stored: &StoredContent, local: bool) -> bool {
     let ext = held.ext_flags();
+    let symlink = ext.contains(NodeExtFlags::Symlink);
+    let stored_symlink = stored.mode & NodeFileMode::SYMBOLIC_LINK == NodeFileMode::SYMBOLIC_LINK;
     if !held.is_file()
-        || ext.contains(NodeExtFlags::Symlink)
+        || symlink != stored_symlink
         || ext.contains(NodeExtFlags::LocalContent) != local
     {
         return false;
