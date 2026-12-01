@@ -1153,8 +1153,8 @@ a node block holds 512 nodes plus a 128-byte block header, totaling 49280 bytes 
 to be a single fragment.
 
 A node carries the data needed to describe one file or one directory entry: flags, file mode
-(the caller's bits, of which Lore reads the executable bit, and Lore's own flags, the file's
-unmergeability decision among them, which only the revision holds), indexes into the tree (parent, child, sibling, all 32-bit), a name reference (offset and length
+(the caller's bits, of which Lore reads the executable bit, and Lore's own flags: unmergeability,
+symbolic-link kind, and the target's directory kind, which only the revision holds), indexes into the tree (parent, child, sibling, all 32-bit), a name reference (offset and length
 into the block's name table, plus a 64-bit hash of the lower-cased name for fast lookup), the
 file size, and the content address (hash plus context, where context is the file ID for file
 nodes).
