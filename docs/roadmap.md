@@ -9,13 +9,10 @@ The thread running through every theme is the path to a **1.0 stable release**. 
 | Theme | Timeline | Status |
 | --- | --- | --- |
 | [**Lore OSS and UEFN compatibility**](#lore-oss-and-uefn-compatibility) | 2026 | In progress |
-| [**VS Code plugin**](#vs-code-plugin) | 2026 | In progress |
 | [**Scalable file locking**](#scalable-file-locking) | 2026 | In progress |
 | [**Virtual file system (VFS)**](#virtual-file-system) | 2026 | In progress |
 | [**Links and layers**](#links-and-layers) | 2026 | In progress |
-| [**Desktop client**](#desktop-client) | 2027 | In progress |
-| [**Unreal Editor plugin**](#unreal-editor-plugin) | 2027 | In progress |
-| [**Web client**](#web-client) | 2027 | Committed |
+| [**Lore Web**](#lore-web) | 2027 | Committed |
 | [**Edge instances and advanced server topologies**](#edge-instances-and-advanced-server-topologies) | 2027 | Exploring |
 | [**Forks and isolated partitions**](#forks-and-isolated-partitions) | Later | Exploring |
 
@@ -30,19 +27,13 @@ The thread running through every theme is the path to a **1.0 stable release**. 
 
 ## 2026 — foundations
 
-The near-term focus is putting the foundations that team-wide, large-scale deployments depend on in place: locking that scales, workflows that stay fast on the largest repositories, finishing the multi-repository composition the data model already supports, and bringing Lore into the editor developers already work in.
+The near-term focus is putting the foundations that team-wide, large-scale deployments depend on in place: locking that scales, workflows that stay fast on the largest repositories, and finishing the multi-repository composition the data model already supports.
 
 ### Lore OSS and UEFN compatibility
 
 **Timeline:** 2026 · **Status:** In progress
 
 **Converge the OSS and UEFN implementations of Lore so open-source clients, libraries, and SDKs can talk to UEFN's hosted Lore implementation directly.** Lore is the built-in version control system for UEFN (Unreal Editor for Fortnite), but today's open-source tooling can't talk to it: Lore uses the open-source Zstandard compression format, but UEFN projects use Oodle, which isn't compatible. We're actively moving UEFN onto Zstandard to eliminate the gap between the two.
-
-### VS Code plugin
-
-**Timeline:** 2026 · **Status:** In progress
-
-**Bring a graphical Lore interface into Visual Studio Code, where everyday operations are a click away.** Everything in Lore is reachable through the CLI and API today; this plugin surfaces those operations visually, in an editor many developers already use — making version control discoverable instead of something you have to memorize. We intend to release both the plugin and its source code as a complementary repository as part of the overall Lore project.
 
 ### Scalable file locking
 
@@ -64,25 +55,13 @@ The near-term focus is putting the foundations that team-wide, large-scale deplo
 
 ## 2027 — scale and collaboration
 
-With the foundations in place, the focus shifts to scale and collaboration: graphical clients — desktop, web, and a plugin inside the Unreal Editor — that give teams a shared way to work, and optimizing replication so even the most spread-out teams keep working against a fast, nearby server.
+With the foundations in place, the focus shifts to scale and collaboration: Lore Web, a browser-based client that gives teams a shared way to work, and optimizing replication so even the most spread-out teams keep working against a fast, nearby server.
 
-### Desktop client
-
-**Timeline:** 2027 · **Status:** In progress
-
-**Open-source the desktop client so the community can build on its full graphical experience, not just download it.** An early desktop client already exists as a binary download, but it isn't open source yet — it depends on some proprietary components, including Epic's internal design system. We're working to make all of it available in the open so that the client can ship as source alongside the rest of Lore. Lore is an open project, so it is important that the desktop client — which will be one of the main ways many people will interact with Lore — is also fully open so that the community is free to review, extend, and shape it.
-
-### Unreal Editor plugin
-
-**Timeline:** 2027 · **Status:** In progress
-
-**Surface a visual version-control workflow inside the Unreal Editor, the interface you already work in.** A Lore plugin brings everyday Lore operations directly into the tool artists and developers use to build with Unreal Engine, so versioning your work is a native part of the editor rather than a separate command-line step — and artists who never touch a terminal can manage it themselves. It builds on the Lore plugin that already ships with UEFN, and rather than living as a separate Lore project, it will be included in the native Unreal Engine codebase and delivered as part of the engine itself.
-
-### Web client and code review tools
+### Lore Web
 
 **Timeline:** 2027 · **Status:** Committed
 
-**Open-source the web client so teams get a shared, browser-based home for code review and repository management.** Provide a home where changes get reviewed and discussed before they land, and where teams manage their repositories day to day — all in the browser. Unlike a desktop binary, a web client is a little more complex to package in a form that any team can readily stand up and self-host. We're working through exactly that, so the web client can ship as source alongside the rest of Lore. Similar to the desktop client, it's important that the web client is also fully open, so the community is free to review, extend, and shape it.
+**Open-source Lore Web, a browser-based home for code review and repository management.** Lore Web includes review tools where teams open change requests, discuss changes, and approve them before they land, alongside managing their repositories day to day — all in the browser. Unlike a desktop binary, a web client is a little more complex to package in a form that any team can readily stand up and self-host. We're working through exactly that, so Lore Web can ship as source alongside the rest of Lore. As with Lore Desktop, it's important that Lore Web is also fully open, so the community is free to review, extend, and shape it.
 
 ### Edge instances and advanced server topologies
 
