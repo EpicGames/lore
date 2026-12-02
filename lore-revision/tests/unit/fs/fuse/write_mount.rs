@@ -500,6 +500,34 @@ async fn a_symlink_made_through_the_mount_is_no_change() {
                 "the revision holds the symlink target"
             );
             assert_eq!(changed_paths(&instance, &fs).await, Vec::<String>::new());
+            let committed = FuseFilesystem::new(
+                instance.fixture.repository.clone(),
+                state_at(&instance, revision).await,
+                AttrContext::for_mounting_user(MAX_READ, BASE_TIME),
+            )
+            .await
+            .expect("read-only provider for the committed revision");
+            let committed_dir = lookup(&committed, ROOT_INO, "dir")
+                .await
+                .expect("committed directory");
+            let fh = committed
+                .opendir(&request(), committed_dir)
+                .expect("opendir")
+                .fh;
+            let mut page = vec![0u8; 64 * 1024];
+            let mut writer = lore_fuse::codec::dirent::DirentWriter::new(&mut page);
+            committed
+                .readdir(&request(), committed_dir, fh, 0, &mut writer)
+                .await
+                .expect("readdir lists the committed symlink");
+            let used = writer.finish();
+            committed.releasedir(committed_dir, fh);
+            assert!(
+                dirents(&page[..used])
+                    .iter()
+                    .any(|(name, _)| name == "link"),
+                "the committed symlink is in the directory listing"
+            );
             let mut target = [0u8; 16];
             let len = fs
                 .readlink(&request(), link, &mut target)

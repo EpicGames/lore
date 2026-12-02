@@ -2394,26 +2394,35 @@ impl FuseDirectoryListing {
                 continue;
             };
             if entry.flags & entry_flags::SYMLINK != 0 {
-                let path = self.path.join(name);
-                let operation = FuseOperation::new(self.filesystem.clone());
-                let found = match operation.entry_at(&path).await {
-                    Ok(Some(found)) => found,
-                    Ok(None) => continue,
-                    Err(error) => return Some(Err(error)),
-                };
-                let (target, target_is_dir, target_exists) =
-                    match operation.local_symlink_target(&path, &found).await {
-                        Ok(target) => target,
+                let info = if entry.flags & entry_flags::LOCAL != 0 {
+                    let path = self.path.join(name);
+                    let operation = FuseOperation::new(self.filesystem.clone());
+                    let found = match operation.entry_at(&path).await {
+                        Ok(Some(found)) => found,
+                        Ok(None) => continue,
                         Err(error) => return Some(Err(error)),
                     };
-                return Some(Ok(ListedEntry::Tracked(DirectoryEntry {
-                    name: name.to_string(),
-                    info: FileInfo::Symlink {
+                    let (target, target_is_dir, target_exists) =
+                        match operation.local_symlink_target(&path, &found).await {
+                            Ok(target) => target,
+                            Err(error) => return Some(Err(error)),
+                        };
+                    FileInfo::Symlink {
                         target_is_dir,
                         target_exists,
                         size: target.len() as u64,
                         mtime: 0,
-                    },
+                    }
+                } else {
+                    let mtime = self
+                        .mtimes
+                        .as_ref()
+                        .map_or(self.base_time, |mtimes| mtimes[index]);
+                    file_info_of(&entry, mtime)
+                };
+                return Some(Ok(ListedEntry::Tracked(DirectoryEntry {
+                    name: name.to_string(),
+                    info,
                     name_hash: entry.name_hash,
                 })));
             }
