@@ -442,26 +442,9 @@ fn normalized_link_target(root: &Path, link: &Path) -> std::io::Result<(String, 
                         "symbolic link targets the repository metadata directory",
                     ));
                 }
-                let folded = component.to_lowercase();
-                let candidates = std::fs::read_dir(&resolved)?
-                    .filter_map(Result::ok)
-                    .filter_map(|entry| entry.file_name().into_string().ok())
-                    .filter(|name| name.to_lowercase() == folded)
-                    .collect::<Vec<_>>();
-                let actual = candidates
-                    .iter()
-                    .find(|name| name.as_str() == component)
-                    .cloned()
-                    .or_else(|| (candidates.len() == 1).then(|| candidates[0].clone()))
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            if candidates.is_empty() {
-                                std::io::ErrorKind::NotFound
-                            } else {
-                                std::io::ErrorKind::InvalidInput
-                            },
-                            "link target is missing or ambiguous",
-                        )
+                let actual =
+                    resolve_directory_component(&resolved, component)?.ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "link target is missing")
                     })?;
                 resolved.push(&actual);
                 resolved = std::fs::canonicalize(&resolved)?;
@@ -543,6 +526,43 @@ fn normalized_link_target(root: &Path, link: &Path) -> std::io::Result<(String, 
     Ok((target_text, resolved.is_dir()))
 }
 
+/// Resolves an exact directory entry without enumerating its siblings, falling back to the
+/// repository's case-insensitive path semantics only when the exact spelling is absent.
+fn resolve_directory_component(
+    directory: &Path,
+    component: &str,
+) -> std::io::Result<Option<String>> {
+    match std::fs::symlink_metadata(directory.join(component)) {
+        Ok(_) => return Ok(Some(component.to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let folded = component.to_lowercase();
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut actual = None;
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name.to_lowercase() == folded {
+            if actual.is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "directory entry is ambiguous",
+                ));
+            }
+            actual = Some(name);
+        }
+    }
+    Ok(actual)
+}
+
 #[lore_macro::test_pub]
 pub(crate) fn validate_stored_link_target(
     root: &Path,
@@ -579,40 +599,10 @@ pub(crate) fn validate_stored_link_target(
                         "symbolic link targets the repository metadata directory",
                     ));
                 }
-                let folded = component.to_lowercase();
-                let candidates = std::fs::read_dir(&resolved).map(|entries| {
-                    entries
-                        .filter_map(Result::ok)
-                        .filter_map(|entry| entry.file_name().into_string().ok())
-                        .filter(|name| name.to_lowercase() == folded)
-                        .collect::<Vec<_>>()
-                });
-                let candidates = match candidates {
-                    Ok(candidates) => candidates,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                    Err(error) => return Err(error),
-                };
-                let actual = candidates
-                    .iter()
-                    .find(|name| name.as_str() == component)
-                    .cloned()
-                    .or_else(|| (candidates.len() == 1).then(|| candidates[0].clone()));
+                let actual = resolve_directory_component(&resolved, component)?;
                 let Some(actual) = actual else {
-                    if candidates.is_empty()
-                        && components[index + 1..]
-                            .iter()
-                            .all(|component| matches!(component, std::path::Component::CurDir))
-                    {
-                        return Ok(());
-                    }
-                    return Err(std::io::Error::new(
-                        if candidates.is_empty() {
-                            std::io::ErrorKind::NotFound
-                        } else {
-                            std::io::ErrorKind::InvalidInput
-                        },
-                        "symbolic link target is missing or ambiguous",
-                    ));
+                    validate_missing_target_tail(&root, &mut resolved, &components[index + 1..])?;
+                    return Ok(());
                 };
                 resolved.push(actual);
                 resolved = std::fs::canonicalize(resolved)?;
@@ -632,6 +622,43 @@ pub(crate) fn validate_stored_link_target(
                         "symbolic link target resolves outside repository",
                     ));
                 }
+            }
+            std::path::Component::ParentDir => {
+                if resolved == root {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link leaves repository",
+                    ));
+                }
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symbolic link target is absolute",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_missing_target_tail(
+    root: &Path,
+    resolved: &mut PathBuf,
+    components: &[std::path::Component<'_>],
+) -> std::io::Result<()> {
+    for component in components {
+        match component {
+            std::path::Component::Normal(component) => {
+                if component.to_string_lossy().eq_ignore_ascii_case(".lore") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link targets the repository metadata directory",
+                    ));
+                }
+                resolved.push(component);
             }
             std::path::Component::ParentDir => {
                 if resolved == root {
@@ -696,25 +723,11 @@ fn resolve_link_path(root: &Path, path: &Path) -> std::io::Result<PathBuf> {
                         "symbolic link is inside repository metadata",
                     ));
                 }
-                let folded = component_text.to_lowercase();
-                let candidates = std::fs::read_dir(&resolved)?
-                    .filter_map(Result::ok)
-                    .filter_map(|entry| entry.file_name().into_string().ok())
-                    .filter(|name| name.to_lowercase() == folded)
-                    .collect::<Vec<_>>();
-                let actual = candidates
-                    .iter()
-                    .find(|name| name.as_str() == component_text)
-                    .cloned()
-                    .or_else(|| (candidates.len() == 1).then(|| candidates[0].clone()))
-                    .ok_or_else(|| {
+                let actual =
+                    resolve_directory_component(&resolved, component_text)?.ok_or_else(|| {
                         std::io::Error::new(
-                            if candidates.is_empty() {
-                                std::io::ErrorKind::NotFound
-                            } else {
-                                std::io::ErrorKind::InvalidInput
-                            },
-                            "symbolic link parent is missing or ambiguous",
+                            std::io::ErrorKind::NotFound,
+                            "symbolic link parent is missing",
                         )
                     })?;
                 resolved.push(actual);
@@ -882,6 +895,9 @@ impl InstanceOperation for OsOperation {
                             link.kind == StatKind::Directory,
                             false,
                         ),
+                        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                            (raw_target.to_string_lossy().into_owned(), false, false)
+                        }
                         Err(error) => return Err(error.into()),
                     };
                     return Ok(FileInfo::Symlink {

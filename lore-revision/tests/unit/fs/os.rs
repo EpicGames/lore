@@ -155,6 +155,29 @@ async fn a_listing_yields_links_by_their_own_names() {
 
 #[cfg(target_family = "unix")]
 #[tokio::test]
+async fn file_info_of_a_link_outside_the_repository_does_not_follow_it() {
+    let root = temp_dir();
+    let outside = temp_dir();
+    std::fs::create_dir(outside.path().join("target")).expect("create external target");
+    std::os::unix::fs::symlink(outside.path().join("target"), root.path().join("link"))
+        .expect("link outside the repository");
+
+    let operation = os_operation(root.path()).await;
+
+    assert!(matches!(
+        operation
+            .file_info(&relative("link"))
+            .await
+            .expect("link info"),
+        FileInfo::Symlink {
+            target_exists: false,
+            ..
+        }
+    ));
+}
+
+#[cfg(target_family = "unix")]
+#[tokio::test]
 async fn preflight_checks_file_and_directory_symbolic_links_without_leaving_entries() {
     let dir = temp_dir();
     OsFilesystem::new(dir.path())
@@ -187,6 +210,20 @@ fn stored_link_targets_must_stay_inside_the_repository() {
 
     assert!(validate_stored_link_target(root, &root.join("nested"), "../target").is_ok());
     assert!(validate_stored_link_target(root, &root.join("nested"), "missing").is_ok());
+    assert!(validate_stored_link_target(root, &root.join("nested"), "missing/child").is_ok());
+    assert!(validate_stored_link_target(root, root, "TARGET").is_ok());
+    assert_eq!(
+        validate_stored_link_target(root, &root.join("nested"), "missing/../../outside")
+            .expect_err("a dangling link cannot escape the repository")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        validate_stored_link_target(root, &root.join("nested"), "missing/.lore/child")
+            .expect_err("a dangling link cannot enter repository metadata")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
     assert!(validate_stored_link_target(root, &child_repository.join("dir"), "../target").is_ok());
     assert_eq!(
         validate_stored_link_target(root, root, "vendor/target")
@@ -218,6 +255,22 @@ fn stored_link_targets_must_stay_inside_the_repository() {
             .kind(),
         std::io::ErrorKind::PermissionDenied
     );
+
+    std::fs::write(root.join("Target"), b"case variant").expect("write case variant");
+    let matching_names = std::fs::read_dir(root)
+        .expect("read repository root")
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.eq_ignore_ascii_case("target"))
+        .count();
+    if matching_names > 1 {
+        assert_eq!(
+            validate_stored_link_target(root, root, "TARGET")
+                .expect_err("case-variant targets are ambiguous")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
 }
 
 #[cfg(target_family = "unix")]
