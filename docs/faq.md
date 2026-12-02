@@ -70,9 +70,11 @@ Even in 0.x, data written into Lore is designed to remain readable by every futu
 
 We know that version control is a domain where trust is earned over time, and we’re not expecting studios to replace their existing tools overnight with what we have today. The goal right now is for developers and technical leaders to explore Lore, prototype workflows on top of it, and help shape where it goes next.
 
-## Does Lore have a desktop client?
+## Can I customize and extend Lore Desktop?
 
-Yes. Taking advantage of Lore’s extensibility, we’ve built an early desktop client, which is available now as a binary download on our [releases page](https://github.com/EpicGames/lore/releases). It isn’t open source yet — it currently depends on some proprietary components, including Epic’s internal design system — but we’re committed to open-sourcing it in the future. In the meantime, everything you can do through the desktop client and more is fully accessible via the CLI and API.
+Yes. Lore Desktop is fully open source and permissively licensed. You can modify the app directly, or extend it with plugins—including custom pages, panels, and workflows—built with the same SDK and Lore Plugin CLI our own features use. You can scaffold, build, and install a plugin in minutes.
+
+As well as open sourcing Lore Desktop itself, we’re open sourcing the Epic Design System (EDS)—the design system and component library Epic uses internally to build many of our applications, including Lore’s client apps. It covers React components, design tokens, icons, and fonts, so you can match the look and feel of the Epic ecosystem within your customizations and extensions. You can access the EDS repository on the [Epic Games GitHub](https://github.com/EpicGames/Epic-Design-System).
 
 *Please note:* Lore-backed UEFN projects can't yet be opened with Lore Desktop. Lore uses open source Zstandard compression, but UEFN projects previously used Oodle and aren't compatible. Support for UEFN projects will be available in an upcoming release once they have been migrated to use Zstandard.
 
@@ -86,11 +88,11 @@ All contributions are welcome via GitHub. Lore uses DCO (Developer Certificate o
 
 ## Will Lore always be fully open source?
 
-Yes. Our principle is that contributors must have equal access to Lore’s features as Epic’s own engineers. Any core Lore functionality that exists in Lore will be available in the open — no hidden, restricted, or paywalled features. We’re also committed to open-sourcing more of the tools we’re building on top of Lore down the line, including a desktop and web client.
+Yes. Our principle is that contributors must have equal access to Lore’s features as Epic’s own engineers. Any core Lore functionality that exists in Lore will be available in the open — no hidden, restricted, or paywalled features. We’ve already open-sourced the desktop client and a VS Code plugin for Lore, and we’re committed to open-sourcing more of the tools we’re building on top of Lore down the line, including a web client.
 
 ## What’s on the roadmap?
 
-Planned additions include expanded large-repository workflows (VFS, Windows Service), OAuth integration, scalable locking, edge instances and advanced server topologies, client and server-side hooks, a VS Code plugin, and an open source desktop and web client. The [roadmap](roadmap.md) lays out these big-rock themes by time horizon, with the reasoning behind each one.
+Planned additions include expanded large-repository workflows (VFS, Windows Service), OAuth integration, scalable locking, edge instances and advanced server topologies, client and server-side hooks, and an open source web client. The [roadmap](roadmap.md) lays out these big-rock themes by time horizon, with the reasoning behind each one.
 
 ## Who maintains Lore?
 
