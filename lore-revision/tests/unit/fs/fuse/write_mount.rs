@@ -1453,8 +1453,7 @@ async fn a_cherry_pick_adds_a_file_where_a_symlink_stands() {
             create_with(&fs, ROOT_INO, "local.txt", b"local").await;
             fs.symlink(&request(), ROOT_INO, b"new.txt", b"local.txt")
                 .await
-                .expect("symlink")
-                .ino;
+                .expect("symlink");
             cherry_pick_through(&instance, &fs, picked)
                 .await
                 .expect("the cherry-pick stages the incoming file");
