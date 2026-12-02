@@ -176,7 +176,6 @@ pub(crate) async fn cherry_pick(
 
     let target_revision = state_current.revision();
 
-    // Get target revision number for begin event
     let source_state = State::deserialize(repository.clone(), revision)
         .await
         .forward::<MergeError>("deserializing source state")?;
@@ -184,7 +183,9 @@ pub(crate) async fn cherry_pick(
     let source_revision = source_state.revision();
     let base_revision = source_state.parent_self();
 
-    lore_info!("Starting cherry-pick of revision {target_revision}");
+    lore_info!(
+        "Starting cherry-pick of revision {source_revision} onto revision {target_revision}"
+    );
     event::LoreEvent::CherryPickStartBegin(LoreCherryPickStartBeginEventData {
         branch: current_branch,
         revision: source_revision,
