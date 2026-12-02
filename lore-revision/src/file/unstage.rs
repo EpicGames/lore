@@ -1293,6 +1293,7 @@ async fn unstage_node(
         // After clearing Staged, re-check filesystem: clear Dirty if file matches current
         // revision. If still differs, preserve Dirty.
         if node.is_dirty()
+            && !node.is_dirty_move()
             && node.is_file()
             && let Ok(info) = operation.file_info(&node_path).await
             && info.is_file()
