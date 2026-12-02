@@ -588,23 +588,6 @@ mod swfs_impl {
             written_paths: &DashSet<RelativePathKey>,
             removals: &ThawRemovals,
         ) -> Result<DescribedThaw, SwfsWorkError> {
-            let file_time: u64;
-            #[cfg(target_os = "windows")]
-            {
-                let mut windows_file_time = windows_sys::Win32::Foundation::FILETIME::default();
-                unsafe {
-                    windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime(
-                        std::ptr::from_mut(&mut windows_file_time),
-                    );
-                }
-                file_time = ((windows_file_time.dwHighDateTime as u64) << 32)
-                    + windows_file_time.dwLowDateTime as u64;
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                file_time = 0;
-            }
-
             self.resources.modified().begin_thaw();
             self.resources.update_state(token).await?;
             let served = self.resources.served_tree();
@@ -659,7 +642,6 @@ mod swfs_impl {
                     removals,
                     &self.resources.take_removed_below_mounts(),
                     written_paths,
-                    file_time,
                 )
                 .await?;
                 named = described;

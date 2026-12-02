@@ -8,7 +8,6 @@ use lore_error_set::WrapInternal;
 
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::swfs::across_threads::sorted_across_threads;
-use crate::fs::swfs::api_interface::swfs_api::swfs_u64;
 use crate::fs::swfs::file::SwfsFile;
 use crate::fs::swfs::mount_io::MountIo;
 use crate::fs::swfs::mount_resources::SwfsWorkError;
@@ -126,8 +125,9 @@ async fn mount_holds(path: &Path) -> bool {
 /// there, as the source then holds nothing there either: the entry takes SWFS's deletion off its
 /// list, which otherwise pairs with a later rename of the file as where it came from. One
 /// `served` serves something at is not named, as the commit did not take in its removal. A link
-/// or layer is described as the directory it mounts. Directory entries are stamped with
-/// `directory_time`. Returns each path named other than as a directory, which takes the source's
+/// or layer is described as the directory it mounts. No entry carries a time: SWFS takes a
+/// file's from the listing of its directory (`MountResources::keep_times`). Returns each path
+/// named other than as a directory, which takes the source's
 /// state and comes off SWFS's list of what it holds modified, and each directory holding a
 /// written path or leading to one, once, the root as the empty path.
 ///
@@ -141,7 +141,6 @@ pub async fn written_files(
     removals: &ThawRemovals,
     removed_below_mounts: &DashSet<RelativePathKey>,
     written_paths: &DashSet<RelativePathKey>,
-    directory_time: swfs_u64,
 ) -> Result<(Vec<RelativePath>, Vec<String>), SwfsWorkError> {
     let mut named = Vec::new();
     // Sorted, so a directory always precedes what it holds, which SWFS needs to see in that
@@ -184,10 +183,10 @@ pub async fn written_files(
     if written_paths.contains(&RelativePathKey(RelativePath::new())) {
         let root = SwfsPath::c_string_from_relative_path(&RelativePath::new())
             .forward::<SwfsWorkError>("Parsing path")?;
-        let mut file = SwfsFile::new(root, &FileInfo::Directory, None)
-            .forward::<SwfsWorkError>("Creating SWFS file struct")?;
-        file.set_times(directory_time);
-        files.push(file);
+        files.push(
+            SwfsFile::new(root, &FileInfo::Directory, None)
+                .forward::<SwfsWorkError>("Creating SWFS file struct")?,
+        );
     }
 
     // In sorted order each path is resolved from the directory it shares with the one before it
@@ -226,14 +225,13 @@ pub async fn written_files(
         {
             continue;
         }
-        let mut file = SwfsFile::new(file_name, &info, None)
-            .forward::<SwfsWorkError>("Creating SWFS file struct")?;
-        if info.is_dir() {
-            file.set_times(directory_time);
-        } else {
+        if !info.is_dir() {
             named.push(relative);
         }
-        files.push(file);
+        files.push(
+            SwfsFile::new(file_name, &info, None)
+                .forward::<SwfsWorkError>("Creating SWFS file struct")?,
+        );
     }
 
     Ok((named, directories))

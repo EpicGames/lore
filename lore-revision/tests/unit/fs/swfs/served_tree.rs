@@ -527,7 +527,6 @@ async fn the_directories_leading_to_what_a_commit_removed_are_not_named() {
             &removals,
             &DashSet::new(),
             &written,
-            0,
         )
         .await
         .expect("describing the written paths");
@@ -580,7 +579,6 @@ async fn a_written_path_below_a_link_is_described_from_the_linked_state() {
             &ThawRemovals::default(),
             &DashSet::new(),
             &written,
-            0,
         )
         .await
         .expect("describing the written paths");
@@ -626,7 +624,6 @@ async fn with_nothing_written_no_directory_holds_a_written_path() {
             &ThawRemovals::default(),
             &DashSet::new(),
             &DashSet::new(),
-            0,
         )
         .await
         .expect("describing the written paths");
@@ -669,7 +666,6 @@ async fn a_removed_path_the_mount_holds_nothing_at_or_swfs_holds_deleted_is_not_
             &removals,
             &DashSet::new(),
             &written,
-            0,
         )
         .await
         .expect("describing the written paths");
@@ -710,7 +706,6 @@ async fn a_path_a_commit_removed_is_described_where_the_revision_holds_nothing_t
             &removals,
             &DashSet::new(),
             &written,
-            0,
         )
         .await
         .expect("describing the written paths");

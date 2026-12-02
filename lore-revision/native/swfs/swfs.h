@@ -98,6 +98,17 @@ NODE_MOD_FLAG_XM_LIST
 
 static const swfs_u32 SWFSNodeModFlag_DontFreeze = SWFSNodeModFlag_ChangedWhileFrozen;	//the same bit, reused for the client's answer in swfsFreeze()'s callback: the list never reports ChangedWhileFrozen itself
 
+//swfsGetFrozenFileList() only: the file or directory changed since the freeze before this one was taken - written, by
+//any means (a mapped view's writes included, which move no time and call no notify_write once the file is modified),
+//resized, renamed, made, or its times or attributes set.  Without it, the entry's bytes, size and name are what that
+//earlier freeze's entry for the path had, so what a client worked out from them then (a hash) still holds.  Set on
+//everything the first freeze of a mount's first run lists; kept across a remount.  What changed while the earlier
+//freeze was held counts as since it: that freeze's snapshot did not have it.  A change the earlier freeze did not hold
+//(SWFSNodeModFlag_DontFreeze, or a file the freeze had no entry for) stays marked for the next freeze that does hold
+//it: no list ever had those bytes.  No other list carries the bit.  swfsThaw() ignores it, so an entry of the frozen
+//list can be handed to it as it is.  Not bit 19: that is SWFSThawFlag_SourceOnly, which a thaw reads in the same field
+static const swfs_u32 SWFSNodeModFlag_ChangedSincePreviousFreeze = 1u << 20;
+
 //swfsThaw() only: what an entry says the source holds at its path, in SWFSFile::mod_flags.  The lists swfs hands out
 //never carry these bits, so an entry copied from one has none, and an entry with none is taken as it always was: where
 //its path holds nothing and no reported deletion, it is made, as the file or directory its finfo describes - an empty
@@ -134,6 +145,13 @@ static const swfs_u32 SWFSNodeModFlag_DontFreeze = SWFSNodeModFlag_ChangedWhileF
 static const swfs_u32 SWFSThawFlag_NotInSource	= 1u << 16;
 static const swfs_u32 SWFSThawFlag_InSource		= 1u << 17;
 static const swfs_u32 SWFSThawFlag_WithOrigin		= 1u << 18;
+//SWFSThawFlag_SourceOnly: the entry says one thing only - with this thaw the source at the path changes, or loses the
+//path.  Nothing in the tree is touched for it: what is at the path keeps its state and its place on the modified list,
+//nothing is made or removed, finfo and the other flags are ignored.  It is for a path the client changes in the source
+//and has no other reason to name - where the user has made something of their own there, or moved away what was
+//there - so that a file still read from the source at that path is given its bytes first (MOVED FILES AND THE THAW,
+//at swfsThaw()).  Counted in SWFSThawResult::num_source_only
+static const swfs_u32 SWFSThawFlag_SourceOnly		= 1u << 19;
 
 #define SWFS_LOG_FLAG_XM_LIST							\
 			SWFS_LOG_FLAG_XM(EventWrite,    0)			\
@@ -167,7 +185,26 @@ typedef struct {
 	swfs_u64		size;
 	swfs_u64		attrs;
 } SWFSFInfo;
+//SOURCE FILE TIMES.  A client that keeps no times for its files gives 0 for time_write (and time_create) in
+//swfsFillDirAddFiles() and swfsThaw(), and swfs gives the file one, so that a tool comparing times - an incremental
+//build - sees a source file as newer than what was made from its earlier bytes:
+// - a file a thaw names itself takes the time that thaw began.  The applications are held from before then, so
+//   everything they wrote before the thaw is older
+// - a file covered only by a directory the thaw names keeps the time it has, unless its size changed.  So a client
+//   that changes a file's bytes names the file, not only a directory above it
+// - a file or directory that first appears - in a listing, or made by a thaw - takes the time the last thaw began, or
+//   the time the store was made before any: nothing in the source can have changed later than that
+//The time is kept with the file from then on (across a remount too) and a later listing that says 0 does not move it.
+//A time the client does give is the file's, as it always was.  For a file that is there already that is the time of
+//its entry in fill_dir_begin's listing, which the thaw lists again: the finfo of a swfsThaw() entry is used only for
+//what the thaw makes.  So a file of the user's that a thaw commits takes that thaw's time too, unless the listing gives
+//it one, and what was built from it is built once more.  The create time, given as 0, is the one the file has, or the
+//write time for a new one.
+//Not covered: an application that read a file before a thaw and writes its output after it has an output newer than
+//bytes it never saw.
 
+//ABI change: num_source_only and num_hydrated were added at the end of SWFSThawResult (40 -> 48 bytes), which
+//swfsGetThawResult() writes whole: a client that calls it must be rebuilt against this header.
 //ABI change: source_path was added at the end of SWFSFile, so sizeof(SWFSFile) grew by 8 bytes.  Clients must be rebuilt
 //against this header.  swfs cannot tell which size a client was built with: an old client misreads every list (the
 //entries are packed SWFSFiles), and swfs reads 8 bytes past each SWFSFile such a client hands in (swfsThaw(),
@@ -438,6 +475,11 @@ typedef struct {
 	swfs_u32					num_skipped_nothing_there;			//SWFSThawFlag_NotInSource, of a path that holds nothing and has no reported deletion
 	//taken
 	swfs_u32					num_restored;						//SWFSThawFlag_InSource, of a path the freeze reported deleted: the deletion undone, the path made again
+	//skipped: nothing in the tree was to be done for it
+	swfs_u32					num_source_only;					//SWFSThawFlag_SourceOnly
+	//not entries: the moved files given bytes of their own before the thaw, because an entry names the path they were
+	//read from (MOVED FILES AND THE THAW, at swfsThaw())
+	swfs_u32					num_hydrated;
 } SWFSThawResult;
 
 //To use: call 2x. Once with start_buff == NULL to ask for a buffer of num_bytes, and once with
@@ -480,6 +522,25 @@ SWFS_API_FN	bool		swfsFreeze				(SWFSHandle swfs_handle, SWFSDataCBFn *cb_fn, vo
 //("dir/file.txt" is "\dir\file.txt"), and its names without regard to case.  An entry's mod_flags may carry
 //SWFSThawFlag_* (above); swfsGetThawResult() says what became of the entries
 //An entry's source_path is ignored.
+//MOVED FILES AND THE THAW.  A source file the user moved or renamed before it had bytes of its own is still read from
+//the source at the path it had (SWFSFile::source_path), and so is a file below a directory the user moved.  A thaw
+//whose entry names that path - any entry: one that commits a new file made there, a deletion, SWFSThawFlag_InSource,
+//or SWFSThawFlag_SourceOnly where the client has nothing else to say of the path - says the source there is no longer
+//the moved file's.  So before the thaw is queued, with the applications already held, each such file is read whole
+//through read_file and keeps the bytes as its own, as its first write would have.
+//THE CLIENT'S PART: read_file and read_files answer from the source as the client last described it to swfs - by
+//the mount's listings and the last thaw that returned true - until swfsThaw() has returned true, and from what that
+//thaw described from then on.  Not from a state the client holds ready for a thaw that has not returned: the copies
+//above are read before the thaw is taken, and a thaw that returns false leaves the mount on the state it had.
+//fill_dir_begin answers from the state the thaw describes once swfsThaw() is called: the thaw relists from it.
+//Its source_path is NULL from then on.  Not a file whose move this thaw commits (an entry names the file, or the moved
+//directory it is below, where it is now) and not one that is named itself: those take the source's state.  A
+//directory entry stands for no file in it here: a file's own source path has to be named.
+//The copies are made on swfs's work thread and are waited for whatever wait_ms is, outside its time.  If one cannot
+//be read (SWFSResult_VirtualFileReadFailed), swfsThaw() returns false and the thaw does not happen: that file is as it
+//was, the ones copied before it stay copied, and the client goes on answering from the state it last described.
+//Called on swfs's work thread (from a callback) while a moved file is still read from the source, swfsThaw() returns
+//false: the copies cannot be waited for there.  swfsGetThawResult() counts the files copied (num_hydrated)
 SWFS_API_FN	bool		swfsThaw				(SWFSHandle swfs_handle, const SWFSFile *files, int wait_ms);	//wait_ms: as swfsFreeze()'s
 //What the last swfsThaw() that returned true made of its entries, into *out_result.  Complete once that thaw is over
 //(swfsIsFrozen() false, or swfsThaw() back from a wait): until then the entries the thaw has yet to make count as

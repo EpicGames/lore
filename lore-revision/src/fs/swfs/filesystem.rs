@@ -394,6 +394,10 @@ pub struct SwfsOperation {
     /// from holds that content, so SWFS and the record drop a file the user changed back
     /// ([`Self::name_unchanged_files`]).
     unchanged: DashMap<RelativePathKey, (Address, u64)>,
+    /// The create and write times SWFS froze for each file the thaw names so that SWFS drops a
+    /// change the revision now holds, a file a commit stored or one found unchanged: the user
+    /// wrote it, so it keeps the time of that write ([`MountResources::keep_times`]).
+    kept_times: DashMap<RelativePathKey, (u64, u64)>,
     /// The directories this operation removed from the mount itself, which the thaw does not name: an
     /// entry naming one reads to SWFS as something that exists.
     removed_on_mount: DashSet<RelativePathKey>,
@@ -862,6 +866,7 @@ impl SwfsOperation {
             committed_removed: Default::default(),
             committed_removed_trees: Default::default(),
             unchanged: Default::default(),
+            kept_times: Default::default(),
             removed_on_mount: Default::default(),
             recreated_mounts: Default::default(),
             relists_root: AtomicBool::new(false),
@@ -1958,10 +1963,18 @@ impl SwfsOperation {
                     .internal("Asking the modified-file record")?
                     == Coverage::Changed
             {
+                self.keep_frozen_times(&path);
                 self.touched_nodes.insert(RelativePathKey(path));
             }
         }
         Ok(())
+    }
+
+    /// Notes the times SWFS froze for the file at `path`, for the thaw to keep.
+    fn keep_frozen_times(&self, path: &RelativePath) {
+        if let Some(times) = self.view.frozen_times(path) {
+            self.kept_times.insert(RelativePathKey(path.clone()), times);
+        }
     }
 
     /// Describes each changed mount path in place of the paths below it that SWFS holds no change
@@ -2780,6 +2793,7 @@ impl SwfsOperation {
                 }
             }
             for path in committed {
+                self.keep_frozen_times(&path);
                 self.record_written(&path);
             }
         }
@@ -2799,6 +2813,10 @@ impl SwfsOperation {
             self.touched_nodes
                 .insert(RelativePathKey(RelativePath::new()));
         }
+        // Given to the listings before the thaw asks for them, in place of the last thaw's
+        // whatever this one names.
+        self.mount.resources().keep_times(&self.kept_times);
+        self.kept_times.clear();
         let token = SwfsExecutionToken {};
         let Some(operation) = operation else {
             self.mount.resources().modified().end_thaw(None).await;

@@ -181,6 +181,15 @@ impl SwfsView {
 
     /// What SWFS froze at `path`, which can be a file the record holds nothing of, such as an
     /// ignored one.
+    /// The create and write times SWFS froze the file at `path` with, in SWFS's units, and
+    /// `None` for a directory or a path it froze nothing at.
+    pub fn frozen_times(&self, path: &RelativePath) -> Option<(u64, u64)> {
+        self.snapshot
+            .get(path)
+            .filter(|frozen| !frozen.is_directory)
+            .map(|frozen| (frozen.time_create, frozen.time_write))
+    }
+
     pub fn frozen_info(&self, path: &RelativePath) -> Option<FileInfo> {
         self.snapshot.get(path).map(FrozenFile::file_info)
     }

@@ -26,16 +26,31 @@ fn swfs_file_sizing() {
     }
 }
 
+/// SWFS gives a time to what a client gives none, so no entry carries the time Lore recorded
+/// for its file.
 #[test]
-fn set_times_stamps_a_directory_entry() {
-    // A directory carries no time of its own, so the entry starts at zero
-    // and there is nothing to tell a stamped time apart from the default.
-    let mut file = SwfsFile::new(CString::new("dir").unwrap(), &FileInfo::Directory, None).unwrap();
-    assert_eq!(file.file().finfo.time_create, 0);
-    assert_eq!(file.file().finfo.time_write, 0);
+fn an_entry_carries_no_time() {
+    let recorded = FileInfo::File {
+        executable: None,
+        size: 7,
+        mtime: 1_700_000_000_000,
+    };
+    for info in [recorded, FileInfo::Directory] {
+        let file = SwfsFile::new(CString::new("entry").unwrap(), &info, None).unwrap();
+        assert_eq!(file.file().finfo.time_create, 0);
+        assert_eq!(file.file().finfo.time_write, 0);
+        assert_eq!(file.file().finfo.size, info.size());
+    }
+}
 
-    file.set_times(133_000_000_000_000_000);
+/// A listing gives a file the times SWFS itself reported for it, which the entry then carries
+/// as they are.
+#[test]
+fn set_times_gives_an_entry_the_times_it_is_to_keep() {
+    let mut file = SwfsFile::new(CString::new("f").unwrap(), &FileInfo::NotExist, None).unwrap();
 
-    assert_eq!(file.file().finfo.time_create, 133_000_000_000_000_000);
-    assert_eq!(file.file().finfo.time_write, 133_000_000_000_000_000);
+    file.set_times(133_000_000_000_000_001, 134_000_000_000_000_002);
+
+    assert_eq!(file.file().finfo.time_create, 133_000_000_000_000_001);
+    assert_eq!(file.file().finfo.time_write, 134_000_000_000_000_002);
 }

@@ -53,10 +53,6 @@ use lore_storage::fragment_flags::FragmentFlags;
 /// on a thread of its own, within milliseconds.
 const BATCH_WAIT: Duration = Duration::from_secs(30);
 
-/// The create and write time the directory is described to SWFS with, a Windows file time in
-/// 2026.
-const DIRECTORY_TIME: u64 = 134_100_000_000_000_000;
-
 /// The files of the one directory the revision holds: enough that SWFS fetches them ahead.
 const FILES: usize = 24;
 
@@ -211,13 +207,12 @@ async fn the_first_read_in_a_directory_has_swfs_ask_for_its_other_files_as_a_bat
                 .await
                 .expect("freeze");
             drop(operation);
-            let mut root = SwfsFile::new(
+            let root = SwfsFile::new(
                 CString::new(r"\").expect("a path"),
                 &FileInfo::Directory,
                 None,
             )
             .expect("the root's entry");
-            root.set_times(DIRECTORY_TIME);
             mount.keep_failed_thaw(SwfsFileArray::new(vec![root]));
             mount
                 .wait_for_ready()

@@ -97,8 +97,9 @@ impl SwfsInterface {
             }
         };
         let file = unsafe { &mut *file };
-        file.finfo.time_create = file_info.mtime();
-        file.finfo.time_write = file_info.mtime();
+        // No time is given, as in every entry Lore hands SWFS, so SWFS keeps the one it gave.
+        file.finfo.time_create = 0;
+        file.finfo.time_write = 0;
         file.finfo.size = file_info.size();
         file.finfo.attrs = 0;
         read_count as swfs_u64

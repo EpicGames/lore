@@ -2901,3 +2901,61 @@ def test_a_move_by_rename_mounts_an_swfs_instance_again_from_the_new_root(
         _repositories_match_files(original_repo, swfs_repo, file_contents)
     finally:
         stop_lore_service(original_repo.lore_executable_path, global_dir_name)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_files_and_directories_show_a_recent_time(
+    new_lore_repo, background_lore_service
+):
+    """Every file and directory of an SWFS instance shows a time no earlier than the clone,
+    and a file the user wrote keeps the time of that write once it is committed. Lore gives
+    SWFS no time of its own for an entry, so SWFS gives each the time of the thaw that names
+    it, and for a file a commit stored Lore gives back the time SWFS reported for it."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push(
+        "first", {"f.txt": "first", "nested/f.txt": "first"}
+    )
+    original_repo.shared_store_create(original_repo.remote)
+    # A file time is coarser than the clock on some file systems.
+    before = time.time() - 2
+
+    swfs_repo = original_repo.clone(vfs="swfs", use_shared_store=True)
+    written = ("f.txt", "nested/added.txt")
+    swfs_repo.write_files({"f.txt": b"edited\n", "nested/added.txt": b"added\n"})
+
+    def times(name):
+        stat = os.stat(os.path.join(swfs_repo.path, name))
+        return stat.st_mtime_ns, stat.st_ctime_ns
+
+    as_written = {name: times(name) for name in written}
+    time.sleep(2)
+    swfs_repo.stage(".", scan=True)
+    swfs_repo.commit("local commit")
+
+    for name in ("f.txt", "nested", "nested/f.txt", "nested/added.txt"):
+        write_time, create_time = times(name)
+        assert write_time >= before * 1e9, f"{name} shows a write time of {write_time}"
+        assert create_time >= before * 1e9, f"{name} shows a create time of {create_time}"
+    assert {name: times(name) for name in written} == as_written
+
+    # A later commit that names neither file lists their directories again, with no time.
+    swfs_repo.write_files({"other.txt": b"other\n", "nested/other.txt": b"other\n"})
+    swfs_repo.stage(".", scan=True)
+    swfs_repo.commit("another commit")
+    assert {name: times(name) for name in written} == as_written
+
+    # A file the user changed back to what the revision holds is named too, once a scan finds
+    # it unchanged, and keeps the time of the user's last write.
+    swfs_repo.write_files({"nested/f.txt": b"changed"})
+    swfs_repo.write_files({"nested/f.txt": b"first"})
+    changed_back = times("nested/f.txt")
+    time.sleep(2)
+    swfs_repo.status(scan=True)
+    assert times("nested/f.txt") == changed_back
+
+    # A sync that replaces the committed file gives it the time of the sync.
+    time.sleep(2)
+    swfs_repo.sync("main@1", force=True)
+    assert times("f.txt")[0] > as_written["f.txt"][0]

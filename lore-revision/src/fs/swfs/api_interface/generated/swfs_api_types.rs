@@ -50,9 +50,11 @@ pub const SWFSNodeModFlag_BlockReserve: swfs_u32 = 8192;
 pub const SWFSNodeModFlag_BlockAlloc: swfs_u32 = 16384;
 pub const SWFSNodeModFlag_ChangedWhileFrozen: swfs_u32 = 32768;
 pub const SWFSNodeModFlag_DontFreeze: swfs_u32 = 32768;
+pub const SWFSNodeModFlag_ChangedSincePreviousFreeze: swfs_u32 = 1048576;
 pub const SWFSThawFlag_NotInSource: swfs_u32 = 65536;
 pub const SWFSThawFlag_InSource: swfs_u32 = 131072;
 pub const SWFSThawFlag_WithOrigin: swfs_u32 = 262144;
+pub const SWFSThawFlag_SourceOnly: swfs_u32 = 524288;
 pub const SWFSLogFlag_EventWrite: swfs_u32 = 1;
 pub const SWFSLogFlag_EventRead: swfs_u32 = 2;
 pub const SWFSLogFlag_ModifyNode: swfs_u32 = 4;
@@ -494,10 +496,12 @@ pub struct SWFSThawResult {
     pub num_skipped_changed_while_frozen: swfs_u32,
     pub num_skipped_nothing_there: swfs_u32,
     pub num_restored: swfs_u32,
+    pub num_source_only: swfs_u32,
+    pub num_hydrated: swfs_u32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of SWFSThawResult"][::std::mem::size_of::<SWFSThawResult>() - 40usize];
+    ["Size of SWFSThawResult"][::std::mem::size_of::<SWFSThawResult>() - 48usize];
     ["Alignment of SWFSThawResult"][::std::mem::align_of::<SWFSThawResult>() - 4usize];
     ["Offset of field: SWFSThawResult::num_entries"]
         [::std::mem::offset_of!(SWFSThawResult, num_entries) - 0usize];
@@ -519,6 +523,10 @@ const _: () = {
         [::std::mem::offset_of!(SWFSThawResult, num_skipped_nothing_there) - 32usize];
     ["Offset of field: SWFSThawResult::num_restored"]
         [::std::mem::offset_of!(SWFSThawResult, num_restored) - 36usize];
+    ["Offset of field: SWFSThawResult::num_source_only"]
+        [::std::mem::offset_of!(SWFSThawResult, num_source_only) - 40usize];
+    ["Offset of field: SWFSThawResult::num_hydrated"]
+        [::std::mem::offset_of!(SWFSThawResult, num_hydrated) - 44usize];
 };
 pub type SWFSDataCBFn = ::std::option::Option<
     unsafe extern "C" fn(
