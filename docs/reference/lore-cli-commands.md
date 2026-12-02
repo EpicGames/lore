@@ -432,7 +432,7 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 
 * `--layer <repository>` — Layer to add
 * `--layer-metadata <key>` — Metadata key to link layer revisions with
-* `--prefetch <file>` — Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+* `--prefetch <file>` — Access recording whose paths a virtual instance warms in the background (one path per line, directories ending with `/`)
 * `--use-shared-store` — Use the shared store rather than create a local immutable store. A VFS always does
 * `--shared-store-path <SHARED_STORE_PATH>` — Use this path rather than the system default as the shared store location
 * `--no-tracking` — Clone without local repository tracking (memory-only stores)
@@ -2327,7 +2327,7 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 
 * `--layer <repository>` — Layer to add
 * `--layer-metadata <key>` — Metadata key to link layer revisions with
-* `--prefetch <file>` — Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+* `--prefetch <file>` — Access recording whose paths a virtual instance warms in the background (one path per line, directories ending with `/`)
 * `--use-shared-store` — Use the shared store rather than create a local immutable store. A VFS always does
 * `--shared-store-path <SHARED_STORE_PATH>` — Use this path rather than the system default as the shared store location
 * `--no-tracking` — Clone without local repository tracking (memory-only stores)

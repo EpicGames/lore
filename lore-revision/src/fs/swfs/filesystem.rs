@@ -86,6 +86,7 @@ use crate::node::Node;
 use crate::node::NodeFlags;
 use crate::repository::DOT_LOREIGNORE;
 use crate::repository::RepositoryContext;
+use crate::repository::prefetch::PrefetchPlan;
 use crate::state::ChangeStream;
 use crate::state::FilesystemDiffStats;
 use crate::state::NodeComparison;
@@ -402,6 +403,9 @@ pub struct SwfsOperation {
     /// Whether the thaw names the root, so SWFS lists it again: the operation was handed a revision
     /// while the mount served none ([`Self::hold_state`]).
     relists_root: AtomicBool,
+    /// The background warm-up to start once the thaw has the mount serving the revision the
+    /// operation leaves ([`Self::start_prefetch`]).
+    prefetch: parking_lot::Mutex<Option<PrefetchPlan>>,
     /// What the operation reads and writes on the mount itself, each syscall with a permit from
     /// `mount_io` (ADR-00035).
     os: OsOperation,
@@ -861,6 +865,7 @@ impl SwfsOperation {
             removed_on_mount: Default::default(),
             recreated_mounts: Default::default(),
             relists_root: AtomicBool::new(false),
+            prefetch: parking_lot::Mutex::new(None),
             os,
             mount_io,
         }
@@ -2673,6 +2678,23 @@ impl SwfsOperation {
         described
     }
 
+    /// Warms what `plan` names in the background once the operation has ended and the mount
+    /// serves the revision it leaves, which the thaw loads. An operation that fails starts nothing.
+    pub(crate) fn start_prefetch(&self, plan: PrefetchPlan) {
+        *self.prefetch.lock() = Some(plan);
+    }
+
+    /// Starts the warm-up the operation was handed, if any, where the mount has come to serve
+    /// what it leaves, `serving`, and drops it otherwise. Apart from [`Self::finalize`], so that
+    /// its future holds no plan.
+    fn end_prefetch(&self, serving: bool) {
+        if let Some(plan) = self.prefetch.lock().take()
+            && serving
+        {
+            self.mount.start_prefetch(plan);
+        }
+    }
+
     /// Realizes what the revision does not hold of the operation's results, then thaws the frozen
     /// filesystem, clearing the write cache where the operation wrote.
     ///
@@ -2806,6 +2828,7 @@ impl SwfsOperation {
         let removed_subtrees = std::mem::take(&mut *self.removed_subtrees.lock());
         let recreated_mounts = std::mem::take(&mut *self.recreated_mounts.lock());
         realized?;
+        self.end_prefetch(succeeded && result.is_ok());
         if result.is_ok() {
             // What the thaw could not remove below a removed mount, as the directories the mount made
             // itself, a removed link's mount path recreated earlier, goes with the mount, unless it

@@ -1496,12 +1496,19 @@ impl InstanceOperationImpl {
     }
 
     /// Starts warming what `plan` names into the local store in the background, for a provider
-    /// that answers reads from a `State` snapshot; returns at once. Other providers hold every
-    /// file already and ignore it.
+    /// that holds its state; returns at once. Other providers hold every file already and ignore
+    /// it.
+    ///
+    /// # Implementation notes
+    ///
+    /// - **FUSE**: starts at the call, as the mount serves the held revision already.
+    /// - **SWFS**: starts once the operation has ended, as the thaw is what has the mount serve
+    ///   the revision, and not at all where the operation fails.
     pub fn start_prefetch(&self, plan: crate::repository::prefetch::PrefetchPlan) {
         match &self.dispatch {
             #[cfg(target_os = "linux")]
             StaticDispatchInstanceOperation::Fuse(this) => this.filesystem().start_prefetch(plan),
+            StaticDispatchInstanceOperation::Swfs(this) => this.start_prefetch(plan),
             _ => drop(plan),
         }
     }

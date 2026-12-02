@@ -13,6 +13,7 @@ pub mod mount_resources;
 pub mod operation_lock;
 pub mod panic_guard;
 pub mod paths;
+pub mod prefetch;
 pub mod record_diff;
 pub mod renamed_at_risk;
 pub mod served_tree;

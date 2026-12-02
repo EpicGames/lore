@@ -49,7 +49,7 @@ const MIB: f64 = (1u64 << 20) as f64;
 
 /// The warm-ups running on one provider, their tasks by start, and a wake-up for when the last
 /// one ends.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct PrefetchTasks {
     running: AtomicU32,
     finished: Notify,
@@ -104,8 +104,11 @@ pub trait PrefetchServed: Send + Sync + 'static {
 pub enum Resolved {
     /// A directory the mount serves.
     Directory,
-    /// A file, with its content address.
+    /// A file, with its content address, for the task to fetch through the served repository.
     File(Address),
+    /// A file whose content the provider fetched itself, as one another repository serves, with
+    /// the payload bytes it fetched.
+    Fetched(u64),
     /// Absent from the revision, excluded by the view, or of the other kind.
     Skipped,
     /// A read failed.
@@ -271,6 +274,10 @@ async fn warm_recording<H: PrefetchHost>(
                 Resolved::File(address) => {
                     warmed.files += 1;
                     resolved.push_back(address);
+                }
+                Resolved::Fetched(bytes) => {
+                    warmed.files += 1;
+                    warmed.content_bytes += bytes;
                 }
                 Resolved::Skipped => warmed.skipped += 1,
                 Resolved::Failed => warmed.failed += 1,

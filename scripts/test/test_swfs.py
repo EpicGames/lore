@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import time
 import typing
 
 import pytest
@@ -236,6 +237,45 @@ def test_swfs_clone_defers_file_content_until_it_is_read(
 
     # The store holds the content of the files only once they were read.
     assert read_size - cloned_size > 1024 * 5
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_clone_prefetches_the_files_a_recording_names(
+    new_lore_repo, background_lore_service, scratch_dir
+):
+    """A clone given an access recording fetches the content of the files it names in the
+    background, with nothing reading them, and of no other file. A status meanwhile, which loads
+    the same revision again, does not stop it."""
+    original_repo: Lore = new_lore_repo(
+        environment_vars=LORE_SERVICE_ENVIRONMENT.copy()
+    )
+    size = 64 * 1024
+    warm = {f"warm/f{i}.bin": os.urandom(size) for i in range(8)}
+    cold = {f"cold/f{i}.bin": os.urandom(size) for i in range(8)}
+    original_repo.write_commit_push("test message", {**warm, **cold})
+
+    shared_store_path = str(scratch_dir("prefetch_scratch"))
+    original_repo.shared_store_create(original_repo.remote, shared_store_path)
+    shared_store_path = per_url_store_path(shared_store_path, original_repo.remote)
+    recording = scratch_dir("prefetch_recording", create=True) / "recording.txt"
+    recording.write_text("warm/\n" + "".join(f"{name}\n" for name in warm))
+
+    swfs_repo = original_repo.clone(
+        vfs="swfs", use_shared_store=True, prefetch=str(recording)
+    )
+
+    warmed = 0
+    deadline = time.monotonic() + 60
+    while warmed < len(warm) * size and time.monotonic() < deadline:
+        time.sleep(0.5)
+        # A status has the mount flush what it fetched.
+        swfs_repo.status()
+        warmed = _get_stores_size(shared_store_path)
+    assert warmed >= len(warm) * size, f"the store holds {warmed} bytes"
+    assert warmed < (len(warm) + len(cold)) * size, f"the store holds {warmed} bytes"
+    _repositories_match_files(original_repo, swfs_repo, [*warm, *cold])
 
 
 def _repositories_match_files(

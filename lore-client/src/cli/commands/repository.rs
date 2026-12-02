@@ -213,7 +213,7 @@ pub struct RepositoryCloneArgs {
     #[clap(long, value_name = "key")]
     layer_metadata: Option<String>,
 
-    /// Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+    /// Access recording whose paths a virtual instance warms in the background (one path per line, directories ending with `/`)
     #[clap(long, value_name = "file")]
     prefetch: Option<String>,
 

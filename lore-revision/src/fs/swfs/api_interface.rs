@@ -21,6 +21,7 @@ pub use reads::answer_each;
 use swfs_api::SWFSHandle;
 
 use crate::event::LoreErrorDetail;
+use crate::fs::prefetch::PrefetchTasks;
 use crate::fs::swfs::file::SwfsFileArray;
 use crate::fs::swfs::frozen_files::FrozenFile;
 use crate::fs::swfs::handle_gate::HandleGate;
@@ -66,6 +67,9 @@ pub struct SwfsInterface {
     failed_thaw: parking_lot::Mutex<Option<SwfsFileArray>>,
     #[allow(unused)]
     resources: MountResources,
+    /// The background warm-ups running on the mount, which closing it cancels. Here and not in
+    /// the resources, which the futures that mount an instance hold by value.
+    prefetch: PrefetchTasks,
 }
 
 /// The SWFS handle, for one use of it. [`SwfsInterface::close`] waits for the guard to be
@@ -104,6 +108,11 @@ impl SwfsInterface {
         self.operation_lock.acquire().await
     }
 
+    /// The background warm-ups running on the mount.
+    pub fn prefetch_tasks(&self) -> &PrefetchTasks {
+        &self.prefetch
+    }
+
     /// The handle as a key for finding this interface from an SWFS callback. It is never passed
     /// to SWFS, so it stays valid after the mount closes, to remove the entry it keys.
     pub fn lookup_key(&self) -> WrappedHandle {
@@ -135,6 +144,7 @@ impl SwfsInterface {
             handle: WrappedHandle::new(std::ptr::null_mut()),
             gate,
             resources,
+            prefetch: PrefetchTasks::default(),
             operation_lock: OperationLock::default(),
             failed_thaw: parking_lot::Mutex::new(None),
         })
@@ -263,6 +273,7 @@ impl SwfsInterface {
 
     /// Close the mount. Does nothing if it is already closed.
     pub fn close(&self) {
+        self.prefetch.stop();
         self.gate.close(|| {});
     }
 
@@ -735,6 +746,7 @@ mod swfs_impl {
                 operation_lock: OperationLock::default(),
                 failed_thaw: parking_lot::Mutex::new(None),
                 resources,
+                prefetch: PrefetchTasks::default(),
             });
             Ok(this)
         }
@@ -812,6 +824,8 @@ mod swfs_impl {
         /// end, however long they take, and every caller returns only after it is closed. Must
         /// not be called while holding a [`SwfsHandleGuard`].
         pub fn close(&self) {
+            // A warm-up fetches for a mount that is going away, and holds the interface.
+            self.prefetch.stop();
             self.gate.close(|| {
                 // Paired with the lines around `swfsInit` in `mount`.
                 let handle = self.handle.handle();
