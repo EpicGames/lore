@@ -42,6 +42,8 @@ use crate::lore_warn;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
 use crate::node::NodeBlock;
+use crate::node::NodeExtFlags;
+use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
@@ -872,12 +874,15 @@ fn diff_subtree_node_walk(
             while to_index < to_nodes.children.len()
                 && to_nodes.children[to_index].name < from_named_node.name
             {
-                add_change_for_solo_to_node(context, from, to_index).await?;
+                add_change_for_solo_to_node(context, from, to_index, false).await?;
                 to_index += 1;
             }
 
             for _ in 0..same_node_offset(to_nodes, to_index, from_named_node) {
-                add_change_for_solo_to_node(context, from, to_index).await?;
+                let to_named = &to_nodes.children[to_index];
+                let held_as_kind = flags.contains(DiffFlags::FilesystemTo)
+                    && from_named_node.flags().node_type() == to_named.flags().node_type();
+                add_change_for_solo_to_node(context, from, to_index, held_as_kind).await?;
                 to_index += 1;
             }
             let paired = to_nodes
@@ -952,7 +957,7 @@ fn diff_subtree_node_walk(
         }
 
         for to_index in to_index..to_nodes.children.len() {
-            add_change_for_solo_to_node(context, from, to_index).await?;
+            add_change_for_solo_to_node(context, from, to_index, false).await?;
         }
 
         Ok(())
@@ -1049,7 +1054,7 @@ async fn held_after_listing(context: DiffContext<'_>, name_hash: u64) -> Result<
     };
     Ok(
         match to_nodes.state.node(to_nodes.repository.clone(), node).await {
-            Ok(held) => versioned_on_a_working_tree(&held),
+            Ok(held) => !held.is_dirty_delete() && versioned_on_a_working_tree(&held),
             Err(error) => !error.is_node_not_found(),
         },
     )
@@ -1206,6 +1211,7 @@ async fn add_change_for_solo_to_node(
     context: DiffContext<'_>,
     from: &NodeChangeState,
     to_index: usize,
+    held_as_kind: bool,
 ) -> Result<(), StateError> {
     let DiffContext {
         changes,
@@ -1233,9 +1239,17 @@ async fn add_change_for_solo_to_node(
         to_side_mode(
             filter_mode.at_staged(to_named_node.flags().contains(NodeFlags::Staged)),
             context.flags,
-            false,
+            held_as_kind,
         ),
-        |flags| to_tracks(to_nodes, to_named_node.node, flags, context.flags, false),
+        |flags| {
+            to_tracks(
+                to_nodes,
+                to_named_node.node,
+                flags,
+                context.flags,
+                held_as_kind,
+            )
+        },
     )
     .await?
     else {
@@ -1588,7 +1602,11 @@ async fn add_change_for_paired_nodes(
     let from_mode = from_node.mode;
     let to_mode = to_node.mode;
     let mode_equal = from_mode == to_mode;
-    let is_modify = !hash_equal || !mode_equal || !mount_equal;
+    let from_is_symlink = from_mode & NodeFileMode::SYMBOLIC_LINK != 0
+        || from_node.ext_flags().contains(NodeExtFlags::Symlink);
+    let to_is_symlink = to_mode & NodeFileMode::SYMBOLIC_LINK != 0
+        || to_node.ext_flags().contains(NodeExtFlags::Symlink);
+    let is_modify = !hash_equal || !mode_equal || !mount_equal || from_is_symlink != to_is_symlink;
     // What the walk measured of the content, which the action states nothing about: a node can be
     // moved and modified at once, or moved with the content it had.
     let measured = if is_modify {

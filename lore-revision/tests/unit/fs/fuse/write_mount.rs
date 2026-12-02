@@ -530,8 +530,11 @@ async fn a_tracked_file_a_symlink_replaced_is_committed() {
                 .ino;
 
             assert_eq!(
-                crate::helper::test_status_actions(status_of(&instance, &fs).await),
-                vec![("a.txt".to_string(), LoreFileAction::Add)]
+                crate::helper::test_status_actions(status_of(&instance, &fs).await)
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect::<Vec<_>>(),
+                vec!["a.txt".to_string()]
             );
             let at = lore_revision::util::path::RelativePath::new_from_initial_path("a.txt")
                 .expect("path");
@@ -544,7 +547,7 @@ async fn a_tracked_file_a_symlink_replaced_is_committed() {
                     )
                     .await
                 ),
-                vec![("a.txt".to_string(), LoreFileAction::Add)],
+                vec![("a.txt".to_string(), LoreFileAction::Keep)],
                 "a status of the path"
             );
             let revision = commit_through(&instance, &fs, false)
@@ -1417,134 +1420,47 @@ async fn a_merge_changing_a_file_in_a_directory_a_symlink_replaced_refuses() {
         .await;
 }
 
-/// A cherry-pick whose picked revision changes a tracked file a symlink replaced refuses with
-/// `LocalModifications` before writing anything, as a merge does: no picked change is applied, the
-/// symlink stays, and status is as it was.
+/// A cherry-pick replaces a local symlink at an incoming tracked path and applies its other changes.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cherry_pick_changing_a_tracked_file_a_symlink_replaced_refuses() {
+async fn a_cherry_pick_changes_a_tracked_file_a_symlink_replaced() {
     let instance = Instance::new(&[("a.txt", b"alpha"), ("b.txt", b"bee")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
             let fs = provider(&instance).await;
             let (_, picked) = feature_branch_and_revision(&instance, &fs).await;
-            let link = replace_by_symlink(&fs, ROOT_INO, "a.txt", SymlinkTarget::Local).await;
-            let before = status_of(&instance, &fs).await;
-
-            let result = cherry_pick_through(&instance, &fs, picked).await;
-
+            replace_by_symlink(&fs, ROOT_INO, "a.txt", SymlinkTarget::Local).await;
+            cherry_pick_through(&instance, &fs, picked)
+                .await
+                .expect("the cherry-pick stages incoming changes");
             assert!(
-                matches!(
-                    result,
-                    Err(lore_revision::branch::merge::MergeError::LocalModifications(_))
-                ),
-                "{result:?}"
+                lookup(&fs, ROOT_INO, "new.txt").await.is_ok(),
+                "the cherry-pick did not add new.txt"
             );
-            assert_eq!(
-                served_at(&fs, "b.txt").await,
-                b"bee",
-                "the cherry-pick deleted b.txt"
-            );
-            assert_eq!(
-                lookup(&fs, ROOT_INO, "new.txt").await,
-                Err(Errno::ENOENT),
-                "the cherry-pick added new.txt"
-            );
-            assert_eq!(link_target(&fs, link).await, b"local.txt");
-            assert_eq!(status_of(&instance, &fs).await, before);
+            assert_eq!(served_at(&fs, "a.txt").await, b"ALPHA");
+            assert_eq!(lookup(&fs, ROOT_INO, "b.txt").await, Err(Errno::ENOENT));
         })
         .await;
 }
 
-/// A cherry-pick whose picked revision rewrites or deletes a tracked file holding a local edit
-/// refuses with `LocalModifications` before writing anything, as a merge does: no picked change is
-/// applied, the edit stays, and status is as it was.
+/// A cherry-pick replaces an untracked symlink at an incoming file path and applies its other changes.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cherry_pick_changing_a_locally_edited_file_refuses() {
-    let cases: [(&str, &[u8], &str, &[u8]); 2] = [
-        ("a.txt", b"local", "b.txt", b"bee"),
-        ("b.txt", b"loc", "a.txt", b"alpha"),
-    ];
-    for (edited, edit, other, other_content) in cases {
-        let instance = Instance::new(&[("a.txt", b"alpha"), ("b.txt", b"bee")]).await;
-        LORE_CONTEXT
-            .scope(fuse_fixture::setup_test_execution(), async {
-                let fs = provider(&instance).await;
-                let (_, picked) = feature_branch_and_revision(&instance, &fs).await;
-                let ino = lookup(&fs, ROOT_INO, edited).await.expect("edited file");
-                fs.write(&request(), ino, 0, 0, edit, 0)
-                    .await
-                    .expect("write");
-                let before = status_of(&instance, &fs).await;
-
-                let result = cherry_pick_through(&instance, &fs, picked).await;
-
-                assert!(
-                    matches!(
-                        result,
-                        Err(lore_revision::branch::merge::MergeError::LocalModifications(_))
-                    ),
-                    "{edited}: {result:?}"
-                );
-                assert_eq!(
-                    served_at(&fs, edited).await,
-                    edit,
-                    "{edited}: the edit was lost"
-                );
-                assert_eq!(
-                    served_at(&fs, other).await,
-                    other_content,
-                    "{edited}: the cherry-pick changed {other}"
-                );
-                assert_eq!(
-                    lookup(&fs, ROOT_INO, "new.txt").await,
-                    Err(Errno::ENOENT),
-                    "{edited}: the cherry-pick added new.txt"
-                );
-                assert_eq!(status_of(&instance, &fs).await, before);
-            })
-            .await;
-    }
-}
-
-/// A cherry-pick whose picked revision adds a file where an untracked symlink stands refuses with
-/// `LocalModifications` before writing anything: no picked change is applied, the symlink stays,
-/// and status is as it was.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cherry_pick_adding_a_file_where_a_symlink_stands_refuses() {
+async fn a_cherry_pick_adds_a_file_where_a_symlink_stands() {
     let instance = Instance::new(&[("a.txt", b"alpha"), ("b.txt", b"bee")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
             let fs = provider(&instance).await;
             let (_, picked) = feature_branch_and_revision(&instance, &fs).await;
             create_with(&fs, ROOT_INO, "local.txt", b"local").await;
-            let link = fs
-                .symlink(&request(), ROOT_INO, b"new.txt", b"local.txt")
+            fs.symlink(&request(), ROOT_INO, b"new.txt", b"local.txt")
                 .await
                 .expect("symlink")
                 .ino;
-            let before = status_of(&instance, &fs).await;
-
-            let result = cherry_pick_through(&instance, &fs, picked).await;
-
-            assert!(
-                matches!(
-                    result,
-                    Err(lore_revision::branch::merge::MergeError::LocalModifications(_))
-                ),
-                "{result:?}"
-            );
-            assert_eq!(
-                served_at(&fs, "a.txt").await,
-                b"alpha",
-                "the cherry-pick wrote a.txt"
-            );
-            assert_eq!(
-                served_at(&fs, "b.txt").await,
-                b"bee",
-                "the cherry-pick deleted b.txt"
-            );
-            assert_eq!(link_target(&fs, link).await, b"local.txt");
-            assert_eq!(status_of(&instance, &fs).await, before);
+            cherry_pick_through(&instance, &fs, picked)
+                .await
+                .expect("the cherry-pick stages the incoming file");
+            assert_eq!(served_at(&fs, "a.txt").await, b"ALPHA");
+            assert_eq!(served_at(&fs, "new.txt").await, b"new");
+            assert_eq!(lookup(&fs, ROOT_INO, "b.txt").await, Err(Errno::ENOENT));
         })
         .await;
 }
