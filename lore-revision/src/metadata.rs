@@ -115,11 +115,11 @@ pub const MERGED_BY: &str = "merged-by";
 pub const BRANCH: &str = "branch";
 /// Associated P4 changelist ([`MetadataType::String`])
 pub const P4_CHANGELIST: &str = "p4-changelist";
-/// Originating restored revision ([`MetadataType::String`])
+/// Originating restored revision ([`MetadataType::Hash`])
 pub const RESTORED_FROM: &str = "restored-from";
-/// Originating cherry-picked revision ([`MetadataType::String`])
+/// Originating cherry-picked revision ([`MetadataType::Hash`])
 pub const CHERRY_PICKED_FROM: &str = "cherry-picked-from";
-/// Originating reverted revision ([`MetadataType::String`])
+/// Originating reverted revision ([`MetadataType::Hash`])
 pub const REVERTED_FROM: &str = "reverted-from";
 /// Change request ID of the revision ([`MetadataType::String`])
 pub const CHANGE_REQUEST: &str = "change-request";

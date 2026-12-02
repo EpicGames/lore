@@ -290,7 +290,10 @@ pub(crate) async fn revert_restart(
         .await
         .forward::<MergeError>("loading staged revision metadata")?;
 
-    let state_revert = State::deserialize(repository.clone(), state_staged_metadata.reverted_from)
+    let reverted_from = state_staged_metadata.reverted_from.ok_or_else(|| {
+        MergeError::internal("The revert in progress has no valid reverted-from revision")
+    })?;
+    let state_revert = State::deserialize(repository.clone(), reverted_from)
         .await
         .forward::<MergeError>("deserializing reverted-from state")?;
 

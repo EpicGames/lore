@@ -376,10 +376,35 @@ mod tests {
     #[test]
     fn from_metadata_with_truncated_utf8_value() {
         use lore_revision::metadata::Metadata;
+        use lore_revision::metadata::MetadataType;
         use lore_revision::revision::RevisionMetadata;
 
         let mut metadata = Metadata::new();
-        // Truncated UTF-8: \xe4\xb8 is a 3-byte sequence missing the final byte
+        // Truncated UTF-8: \xe4\xb8 is a 3-byte sequence missing the final byte,
+        // stored under the type that says it is text.
+        metadata
+            .set_typed("message", b"\xe4\xb8", MetadataType::String)
+            .expect("set message");
+        metadata
+            .set_typed("created-by", b"\xe4\xb8", MetadataType::String)
+            .expect("set created-by");
+
+        let rev = RevisionMetadata::from_metadata(metadata);
+
+        // message falls back to "<binary>" for invalid UTF-8
+        assert_eq!(rev.message, "<binary>");
+        // created_by falls back to None for invalid UTF-8
+        assert!(rev.created_by.is_none());
+    }
+
+    /// The same bytes under the type that says they are not text are not read at
+    /// all: an entry is read for what it says it is, and binary is not a message.
+    #[test]
+    fn from_metadata_ignores_a_text_key_stored_as_binary() {
+        use lore_revision::metadata::Metadata;
+        use lore_revision::revision::RevisionMetadata;
+
+        let mut metadata = Metadata::new();
         metadata
             .set_binary("message", b"\xe4\xb8")
             .expect("set_binary message");
@@ -389,9 +414,31 @@ mod tests {
 
         let rev = RevisionMetadata::from_metadata(metadata);
 
-        // message falls back to "<binary>" for invalid UTF-8
-        assert_eq!(rev.message, "<binary>");
-        // created_by falls back to None for invalid UTF-8
+        assert_eq!(rev.message, "");
         assert!(rev.created_by.is_none());
+    }
+
+    #[test]
+    fn from_metadata_reads_every_origin_revision() {
+        use lore_base::types::Hash;
+        use lore_revision::metadata;
+        use lore_revision::metadata::Metadata;
+        use lore_revision::revision::RevisionMetadata;
+
+        let cherry_picked = Hash::from([1; 32]);
+        let reverted = Hash::from([2; 32]);
+
+        let mut metadata = Metadata::new();
+        metadata
+            .set_hash(metadata::CHERRY_PICKED_FROM, cherry_picked)
+            .expect("set cherry-picked-from");
+        metadata
+            .set_hash(metadata::REVERTED_FROM, reverted)
+            .expect("set reverted-from");
+
+        let rev = RevisionMetadata::from_metadata(metadata);
+
+        assert_eq!(rev.cherry_picked_from, Some(cherry_picked));
+        assert_eq!(rev.reverted_from, Some(reverted));
     }
 }

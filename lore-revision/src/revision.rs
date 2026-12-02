@@ -93,65 +93,91 @@ pub struct RevisionMetadata {
     pub merged_by: Option<String>,
     /// Perforce changelist association
     pub p4_changelist: Option<String>,
-    /// Revision this was cherry-picked from
-    pub cherry_picked_from: Hash,
-    /// Revision this was reverted from
-    pub reverted_from: Hash,
+    /// Revision this was cherry-picked from, `None` when the key is absent or is not a hash
+    pub cherry_picked_from: Option<Hash>,
+    /// Revision this was reverted from, `None` when the key is absent or is not a hash
+    pub reverted_from: Option<Hash>,
     /// Change Request ID
     pub change_request: Option<String>,
 }
 
 impl RevisionMetadata {
+    /// Read the reserved keys a revision's metadata holds.
+    ///
+    /// Each key is read for the type its writer stored it under, taken from the
+    /// entry's own tag. Picking a field by the width of the value instead would
+    /// make two keys of one width indistinguishable, so eight bytes of text
+    /// would report as a timestamp and thirty-two as an origin revision. A key
+    /// carrying another type is left at its default, the same as one the
+    /// revision does not hold: the value is not the thing the field names.
     pub fn from_metadata(metadata: Metadata) -> Self {
         let mut revision_metadata = RevisionMetadata::default();
-        metadata.walk(|key, value, _value_type| {
-            let key = std::str::from_utf8(key).unwrap_or("<binary>");
+        metadata.walk(|key, value, value_type| {
+            let Ok(key) = std::str::from_utf8(key) else {
+                return;
+            };
+            let text = || match value_type {
+                metadata::MetadataType::String => Metadata::to_string(value).ok(),
+                _ => None,
+            };
+            // The zero hash names no revision, so an origin holding it is absent.
+            let hash = || match value_type {
+                metadata::MetadataType::Hash => {
+                    Metadata::to_hash(value).ok().filter(|hash| !hash.is_zero())
+                }
+                _ => None,
+            };
+            let number = || match value_type {
+                metadata::MetadataType::Numeric => Metadata::to_u64(value).ok(),
+                _ => None,
+            };
+
             match key {
                 metadata::MESSAGE => {
-                    revision_metadata.message =
-                        std::str::from_utf8(value).unwrap_or("<binary>").to_string();
+                    // A message is text by contract, so one whose bytes are not
+                    // valid UTF-8 is reported as unreadable rather than dropped:
+                    // a revision with no message and one whose message cannot be
+                    // decoded are different things.
+                    if value_type == metadata::MetadataType::String {
+                        revision_metadata.message =
+                            std::str::from_utf8(value).unwrap_or("<binary>").to_string();
+                    }
                 }
-                metadata::TIMESTAMP if value.len() == std::mem::size_of::<u64>() => {
-                    revision_metadata.timestamp = u64::from_le_bytes(value.try_into().unwrap());
+                metadata::TIMESTAMP => {
+                    if let Some(value) = number() {
+                        revision_metadata.timestamp = value;
+                    }
                 }
-                metadata::BRANCH if value.len() == std::mem::size_of::<Context>() => {
-                    revision_metadata.branch = value.into();
+                metadata::BRANCH => {
+                    if value_type == metadata::MetadataType::Context
+                        && let Ok(value) = Metadata::to_context(value)
+                    {
+                        revision_metadata.branch = value;
+                    }
                 }
                 metadata::CREATED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.created_by = Some(value.to_string());
-                    }
+                    revision_metadata.created_by = text().map(str::to_string);
                 }
                 metadata::COMMITTED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.committed_by = Some(value.to_string());
-                    }
+                    revision_metadata.committed_by = text().map(str::to_string);
                 }
                 metadata::REVIEWED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.reviewed_by = Some(value.to_string());
-                    }
+                    revision_metadata.reviewed_by = text().map(str::to_string);
                 }
                 metadata::MERGED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.merged_by = Some(value.to_string());
-                    }
+                    revision_metadata.merged_by = text().map(str::to_string);
                 }
                 metadata::P4_CHANGELIST => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.p4_changelist = Some(value.to_string());
-                    }
+                    revision_metadata.p4_changelist = text().map(str::to_string);
                 }
-                metadata::CHERRY_PICKED_FROM if value.len() == std::mem::size_of::<Hash>() => {
-                    revision_metadata.cherry_picked_from = value.into();
+                metadata::CHERRY_PICKED_FROM => {
+                    revision_metadata.cherry_picked_from = hash();
                 }
-                metadata::REVERTED_FROM if value.len() == std::mem::size_of::<Hash>() => {
-                    revision_metadata.reverted_from = value.into();
+                metadata::REVERTED_FROM => {
+                    revision_metadata.reverted_from = hash();
                 }
                 metadata::CHANGE_REQUEST => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.change_request = Some(value.to_string());
-                    }
+                    revision_metadata.change_request = text().map(str::to_string);
                 }
                 _ => {}
             }

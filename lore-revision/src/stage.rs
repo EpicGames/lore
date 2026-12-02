@@ -5688,13 +5688,16 @@ pub(crate) async fn merge_parent_revision(
     Ok(match merge_parent {
         MergeParent::Mine => state.parents()[0],
         MergeParent::Theirs => state.parents()[1],
-        MergeParent::CherryPick => {
-            state
-                .revision_metadata(repository.clone())
-                .await
-                .forward::<StageError>("Failed to deserialize revision state")?
-                .cherry_picked_from
-        }
+        MergeParent::CherryPick => state
+            .revision_metadata(repository.clone())
+            .await
+            .forward::<StageError>("Failed to deserialize revision state")?
+            .cherry_picked_from
+            .ok_or_else(|| {
+                StageError::internal(
+                    "The cherry-pick in progress has no valid cherry-picked-from revision",
+                )
+            })?,
         MergeParent::Revert => {
             // For revert "theirs", we want the content that the revert would produce,
             // which is the PARENT of the reverted revision (i.e., the state before the change)
@@ -5702,7 +5705,12 @@ pub(crate) async fn merge_parent_revision(
                 .revision_metadata(repository.clone())
                 .await
                 .forward::<StageError>("Failed to deserialize revision state")?
-                .reverted_from;
+                .reverted_from
+                .ok_or_else(|| {
+                    StageError::internal(
+                        "The revert in progress has no valid reverted-from revision",
+                    )
+                })?;
             let reverted_state = State::deserialize(repository.clone(), reverted_from)
                 .await
                 .forward::<StageError>("Failed to deserialize revision state")?;

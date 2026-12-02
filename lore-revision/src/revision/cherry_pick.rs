@@ -316,10 +316,12 @@ pub(crate) async fn cherry_pick_restart(
         .await
         .forward::<MergeError>("loading staged revision metadata")?;
 
-    let state_merge =
-        State::deserialize(repository.clone(), state_staged_metadata.cherry_picked_from)
-            .await
-            .forward::<MergeError>("deserializing cherry-picked-from state")?;
+    let cherry_picked_from = state_staged_metadata.cherry_picked_from.ok_or_else(|| {
+        MergeError::internal("The cherry-pick in progress has no valid cherry-picked-from revision")
+    })?;
+    let state_merge = State::deserialize(repository.clone(), cherry_picked_from)
+        .await
+        .forward::<MergeError>("deserializing cherry-picked-from state")?;
 
     let include_same = true;
     let diff = revision::diff3_collect(

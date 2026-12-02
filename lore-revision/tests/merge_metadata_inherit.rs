@@ -467,4 +467,187 @@ mod tests {
             .await
             .expect("test task panicked");
     }
+
+    /// Origin values a restart must refuse: one of a hash's width under
+    /// another type, a `Hash` entry too short to be one, and the zero hash.
+    const UNREADABLE_ORIGINS: [(&[u8], MetadataType); 3] = [
+        (b"cccccccccccccccccccccccccccccccc", MetadataType::String),
+        (b"short", MetadataType::Hash),
+        (&[0; 32], MetadataType::Hash),
+    ];
+
+    /// The file the restart scenarios change and restart.
+    const RESTARTED_FILE: &str = "feature.txt";
+
+    impl Fixture {
+        /// Leave a cherry-pick of a feature revision in progress on main.
+        async fn cherry_pick_in_progress(&self) {
+            self.write_file("base.txt", b"base\n");
+            let base_revision = self.stage_and_commit("base").await;
+
+            self.create_branch("feature").await;
+            self.write_file(RESTARTED_FILE, b"feature\n");
+            let feature_revision = self.stage_and_commit("feature work").await;
+
+            self.switch_to(self.main_branch_id, base_revision).await;
+            self.delete_file(RESTARTED_FILE);
+
+            lore_revision::revision::cherry_pick::cherry_pick_boxed(
+                self.repository.clone(),
+                &self.write_token,
+                feature_revision,
+                lore_revision::revision::cherry_pick::CherryPickOptions {
+                    message: String::new(),
+                    no_commit: true,
+                    inherit_metadata: MetadataInherit::default(),
+                },
+            )
+            .await
+            .expect("cherry_pick failed");
+        }
+
+        /// Leave a revert of the revision that added [`RESTARTED_FILE`] in progress.
+        async fn revert_in_progress(&self) {
+            self.write_file("base.txt", b"base\n");
+            self.stage_and_commit("base").await;
+            self.write_file(RESTARTED_FILE, b"feature\n");
+            let reverted_revision = self.stage_and_commit("feature work").await;
+
+            lore_revision::revision::revert::revert_boxed(
+                self.repository.clone(),
+                &self.write_token,
+                reverted_revision,
+                lore_revision::revision::revert::RevertOptions {
+                    message: String::new(),
+                    no_commit: true,
+                },
+            )
+            .await
+            .expect("revert failed");
+        }
+
+        /// Replace `key` on the staged state, as `lore revision metadata set` does.
+        async fn overwrite_staged_key(&self, key: &str, value: &[u8], format: MetadataType) {
+            metadata::set::set_revision_boxed(
+                self.repository.clone(),
+                &self.write_token,
+                &[key.as_bytes()],
+                &[value],
+                &[format],
+            )
+            .await
+            .expect("Failed to set revision metadata");
+        }
+
+        fn restarted_paths(&self) -> LoreArray<LoreString> {
+            LoreArray::from_vec(vec![LoreString::from(&self.repo_path.join(RESTARTED_FILE))])
+        }
+
+        async fn cherry_pick_restart(&self) -> Result<(), branch::merge::MergeError> {
+            lore_revision::revision::cherry_pick::cherry_pick_restart_boxed(
+                self.repository.clone(),
+                &self.write_token,
+                self.restarted_paths(),
+            )
+            .await
+        }
+
+        async fn revert_restart(&self) -> Result<(), branch::merge::MergeError> {
+            lore_revision::revision::revert::revert_restart_boxed(
+                self.repository.clone(),
+                &self.write_token,
+                self.restarted_paths(),
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cherry_pick_restart_reads_the_origin_the_cherry_pick_wrote() {
+        let execution = offline_execution().await;
+
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let fixture = Fixture::new().await;
+                fixture.cherry_pick_in_progress().await;
+
+                fixture
+                    .cherry_pick_restart()
+                    .await
+                    .expect("restart with the origin the cherry-pick wrote");
+            }))
+            .await
+            .expect("test task panicked");
+    }
+
+    /// Without a readable origin there is nothing to restart from, so the
+    /// restart fails rather than restarting against an empty revision.
+    #[tokio::test]
+    async fn a_cherry_pick_restart_refuses_an_unreadable_origin() {
+        let execution = offline_execution().await;
+
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                for (value, format) in UNREADABLE_ORIGINS {
+                    let fixture = Fixture::new().await;
+                    fixture.cherry_pick_in_progress().await;
+                    fixture
+                        .overwrite_staged_key(metadata::CHERRY_PICKED_FROM, value, format)
+                        .await;
+
+                    let result = fixture.cherry_pick_restart().await;
+
+                    assert!(
+                        result.as_ref().is_err_and(|err| err.is_internal()),
+                        "restart with {format:?} origin {value:?} must fail, got {result:?}"
+                    );
+                }
+            }))
+            .await
+            .expect("test task panicked");
+    }
+
+    #[tokio::test]
+    async fn a_revert_restart_reads_the_origin_the_revert_wrote() {
+        let execution = offline_execution().await;
+
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let fixture = Fixture::new().await;
+                fixture.revert_in_progress().await;
+
+                fixture
+                    .revert_restart()
+                    .await
+                    .expect("restart with the origin the revert wrote");
+            }))
+            .await
+            .expect("test task panicked");
+    }
+
+    /// As [`a_cherry_pick_restart_refuses_an_unreadable_origin`], for revert.
+    #[tokio::test]
+    async fn a_revert_restart_refuses_an_unreadable_origin() {
+        let execution = offline_execution().await;
+
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                for (value, format) in UNREADABLE_ORIGINS {
+                    let fixture = Fixture::new().await;
+                    fixture.revert_in_progress().await;
+                    fixture
+                        .overwrite_staged_key(metadata::REVERTED_FROM, value, format)
+                        .await;
+
+                    let result = fixture.revert_restart().await;
+
+                    assert!(
+                        result.as_ref().is_err_and(|err| err.is_internal()),
+                        "restart with {format:?} origin {value:?} must fail, got {result:?}"
+                    );
+                }
+            }))
+            .await
+            .expect("test task panicked");
+    }
 }
