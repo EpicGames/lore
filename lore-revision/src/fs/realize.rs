@@ -82,8 +82,11 @@ use crate::state::NameChange;
 use crate::state::NodeComparison;
 use crate::state::NodeMapping;
 use crate::state::State;
+use crate::state::StateChildrenNodes;
 use crate::state::StateNodeChildrenWithNameIterator;
 use crate::state::os_diff::ListedSpellings;
+use crate::state::os_diff::child_spelled_as;
+use crate::state::os_diff::sorted_children;
 use crate::state::os_diff::types_agree;
 use crate::util;
 use crate::util::path::RelativePath;
@@ -898,6 +901,7 @@ async fn moved_file_holds_local_work(
 }
 
 /// The tree a link's mount shows, with the context and state holding it.
+#[lore_macro::test_pub]
 pub(crate) type MountedTree = (NodeID, crate::link::LinkedState);
 
 /// The tree the link node `node` mounts, opened in the revision it pins from `repository`, the
@@ -1380,7 +1384,7 @@ enum MountEntry {
 /// A directory a [`MountWalk`] is listing, with the node the link's tree holds there.
 struct MountFrame {
     directory: RelativePath,
-    listing: crate::fs::filesystem_provider::DirectoryListing,
+    listing: MountListing,
     node: NodeID,
     tree: crate::link::LinkedState,
     states: FilterStates,
@@ -1388,6 +1392,48 @@ struct MountFrame {
     held: bool,
     /// Whether no entry yielded below the directory is kept.
     emptied: bool,
+    /// The node's children ([`sorted_children`]), read once an entry's name repeats.
+    children: Option<StateChildrenNodes>,
+}
+
+/// The entries of a directory a [`MountWalk`] lists, read whole before any is weighed, so that
+/// another spelling of an entry's name is known as it is.
+struct MountListing {
+    entries: std::vec::IntoIter<Result<ListedEntry, FsError>>,
+    /// The folded names more than one file or directory of the listing holds, sorted.
+    repeated: Vec<u64>,
+}
+
+impl MountListing {
+    async fn read(
+        operation: &InstanceOperationImpl,
+        directory: &RelativePath,
+    ) -> Result<Self, FsError> {
+        let mut listing = operation.read_directory(directory).await?;
+        let mut entries = Vec::new();
+        let mut folds = Vec::new();
+        while let Some(entry) = listing.next_with_untracked().await {
+            if let Ok(ListedEntry::Tracked(entry)) = &entry {
+                folds.push(entry.name_hash);
+            }
+            entries.push(entry);
+        }
+        folds.sort_unstable();
+        let repeated = folds
+            .windows(2)
+            .filter(|pair| pair[0] == pair[1])
+            .map(|pair| pair[0])
+            .collect();
+        Ok(Self {
+            entries: entries.into_iter(),
+            repeated,
+        })
+    }
+
+    /// Whether another entry of the listing folds to `folded`.
+    fn repeats(&self, folded: u64) -> bool {
+        self.repeated.binary_search(&folded).is_ok()
+    }
 }
 
 /// A walk of the working tree under a link's mount against the tree the link mounts there, which
@@ -1397,8 +1443,9 @@ struct MountFrame {
 /// as is a symbolic link or a special file, a nested repository, and an entry the view excludes,
 /// that cannot be read, or that the change set leaves there. A copy a conflicted merge left beside
 /// a file the link holds as a merge conflict goes with that file ([`is_conflict_artifact`]). A
-/// directory the link tracks is walked. Each entry is weighed as its directory's listing yields
-/// it, so the walk holds one listing per level of the directories it walks.
+/// directory the link tracks is walked. An entry beside another spelling of its name stands for
+/// the node spelled as it, or for none. The walk holds one listing per level of the directories it
+/// walks.
 struct MountWalk<'a> {
     operation: &'a InstanceOperationImpl,
     filter: &'a Filter,
@@ -1449,7 +1496,7 @@ impl<'a> MountWalk<'a> {
             return Ok(walk);
         }
         let (node, tree) = shown;
-        match operation.read_directory(mount).await {
+        match MountListing::read(operation, mount).await {
             Ok(listing) => walk.frames.push(MountFrame {
                 directory: mount.clone(),
                 listing,
@@ -1458,6 +1505,7 @@ impl<'a> MountWalk<'a> {
                 states: filter.mount_states(mount),
                 held: false,
                 emptied: true,
+                children: None,
             }),
             Err(_) => walk.kept_mount = kept(true, KeptKind::Unreadable),
         }
@@ -1471,7 +1519,7 @@ impl<'a> MountWalk<'a> {
         }
         loop {
             let frame = self.frames.last_mut()?;
-            let Some(listed) = frame.listing.next_with_untracked().await else {
+            let Some(listed) = frame.listing.entries.next() else {
                 let frame = self.frames.pop()?;
                 if frame.emptied && !frame.held {
                     return Some(Ok(MountEntry::Left(frame.directory)));
@@ -1534,10 +1582,8 @@ impl<'a> MountWalk<'a> {
         if states.excluded(FilterMode::View) {
             return kept(path, KeptKind::ViewExcluded);
         }
-        let child = match state
-            .find_subnode(repository.clone(), parent, hash::hash_string(name.as_str()))
-            .await
-        {
+        let folded = hash::hash_string(name.as_str());
+        let child = match state.find_subnode(repository.clone(), parent, folded).await {
             Ok(child) => child,
             Err(err) if err.is_node_not_found() => {
                 if !is_directory && is_conflict_artifact(&frame.tree, parent, name.as_str()).await {
@@ -1549,6 +1595,18 @@ impl<'a> MountWalk<'a> {
                 return Err(err)
                     .forward::<SyncError>("Failed looking up an entry in a link's tree");
             }
+        };
+        let child = if frame.listing.repeats(folded) {
+            match self
+                .spelled_child(folded, name.as_str())
+                .await
+                .forward::<SyncError>("Failed reading the names of the nodes a link tracks")?
+            {
+                Some(child) => child,
+                None => return kept(path, KeptKind::untracked(states)),
+            }
+        } else {
+            child
         };
         let node = state
             .node(repository.clone(), child)
@@ -1571,7 +1629,7 @@ impl<'a> MountWalk<'a> {
         } else {
             (child, (repository, state))
         };
-        let Ok(listing) = self.operation.read_directory(&path).await else {
+        let Ok(listing) = MountListing::read(self.operation, &path).await else {
             return kept(path, KeptKind::Unreadable);
         };
         self.frames.push(MountFrame {
@@ -1582,8 +1640,29 @@ impl<'a> MountWalk<'a> {
             states,
             held,
             emptied: true,
+            children: None,
         });
         Ok(None)
+    }
+
+    /// The child of the directory being listed that is spelled as the entry `name`, which folds
+    /// to `folded`.
+    async fn spelled_child(
+        &mut self,
+        folded: u64,
+        name: &str,
+    ) -> Result<Option<NodeID>, state::StateError> {
+        let Some(frame) = self.frames.last_mut() else {
+            return Ok(None);
+        };
+        if frame.children.is_none() {
+            let (repository, state) = &frame.tree;
+            frame.children = Some(sorted_children(state, repository, frame.node).await?);
+        }
+        let Some(children) = &frame.children else {
+            return Ok(None);
+        };
+        child_spelled_as(children, folded, name).await
     }
 }
 
@@ -1617,6 +1696,7 @@ async fn is_nested_repository(root: Option<&Path>, path: &RelativePath) -> bool 
 }
 
 /// What removing a link's mount left in place, counted by why.
+#[lore_macro::test_pub]
 #[derive(Default)]
 pub(crate) struct KeptEntries {
     untracked: usize,
@@ -1671,6 +1751,7 @@ impl KeptEntries {
 /// ([`InstanceOperationImpl::place_link`]).
 ///
 /// `root` is the working tree's, to tell a nested repository by.
+#[lore_macro::test_pub]
 pub(crate) async fn remove_link_mount(
     operation: &InstanceOperationImpl,
     filter: &Filter,

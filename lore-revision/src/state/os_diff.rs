@@ -2948,23 +2948,61 @@ async fn child_standing_for(
     entries: &[(FileListItem, FilterStates)],
     at: usize,
 ) -> Result<Option<NodeID>, StateError> {
-    for child in children {
-        if spelled_as(nodes, child.node, entries[at].0.name.as_str()).await? {
-            return Ok(Some(child.node));
-        }
+    if let Some(child) = first_spelled_as(nodes, children, entries[at].0.name.as_str()).await? {
+        return Ok(Some(child));
     }
     Ok((entries.len() == 1).then_some(children[0].node))
 }
 
-/// Whether the state spells the name of `node_id` as `name`.
-async fn spelled_as(
+/// The first of `children` that `nodes` spells as `name`.
+async fn first_spelled_as(
     nodes: &StateChildrenNodes,
+    children: &[StateNamedNode],
+    name: &str,
+) -> Result<Option<NodeID>, StateError> {
+    for child in children {
+        if spelled_as(&nodes.state, &nodes.repository, child.node, name).await? {
+            return Ok(Some(child.node));
+        }
+    }
+    Ok(None)
+}
+
+/// The children of `parent` in `state`, sorted by folded name for [`child_spelled_as`].
+pub(crate) async fn sorted_children(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    parent: NodeID,
+) -> Result<StateChildrenNodes, StateError> {
+    let mut nodes = state
+        .collect_children_unsorted(repository.clone(), parent, false, false)
+        .await?;
+    named_node_sort(&mut nodes.children);
+    Ok(nodes)
+}
+
+/// The child of `nodes`, sorted by folded name, that is spelled as `name`, which folds to
+/// `folded`.
+pub(crate) async fn child_spelled_as(
+    nodes: &StateChildrenNodes,
+    folded: u64,
+    name: &str,
+) -> Result<Option<NodeID>, StateError> {
+    let children = nodes.children.as_slice();
+    let start = children.partition_point(|child| child.name < folded);
+    let end = start + children[start..].partition_point(|child| child.name == folded);
+    first_spelled_as(nodes, &children[start..end], name).await
+}
+
+/// Whether `state` spells the name of `node_id` as `name`.
+async fn spelled_as(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
     node_id: NodeID,
     name: &str,
 ) -> Result<bool, StateError> {
-    Ok(nodes
-        .state
-        .node_name_ref_or_skip(nodes.repository.clone(), node_id)
+    Ok(state
+        .node_name_ref_or_skip(repository.clone(), node_id)
         .await?
         .is_some_and(|held| *held == *name))
 }

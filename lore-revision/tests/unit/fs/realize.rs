@@ -2146,6 +2146,102 @@ fn below_mount<'a>(files: &[(&'a str, &'a [u8])]) -> Vec<(&'a str, &'a [u8])> {
         .collect()
 }
 
+/// The delete of a link keeps an entry spelled in another case beside the spelling the link
+/// tracks, which the link does not track, with what it holds.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_deleted_link_keeps_another_spelling_beside_a_tracked_entry() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let tracked: [(&str, &[u8]); 2] = [
+            ("Plugin/Source/Docs/a.txt", b"linked"),
+            ("Plugin/Source/Readme.txt", b"linked"),
+        ];
+        let mine: [(&str, &[u8]); 2] = [
+            ("Plugin/Source/docs/a.txt", b"mine"),
+            ("Plugin/Source/readme.txt", b"mine"),
+        ];
+        write_working_files(&repository, &tracked).await;
+        write_working_files(&repository, &mine).await;
+        let (current, delete) =
+            linked_plugin_tree(&repository, SOURCE, &below_mount(&tracked)).await;
+
+        Box::pin(realize_verified(&repository, &current, vec![delete], false))
+            .await
+            .expect("the link delete realizes");
+
+        let mut left = files_below(dir.path().join(SOURCE));
+        left.sort();
+        assert_eq!(left, ["docs/a.txt", "readme.txt"]);
+        for (path, content) in mine {
+            assert_eq!(working_file(&repository, path).await, content);
+        }
+    }))
+    .await;
+}
+
+/// A file node named `name` holding what [`a_removed_link_mount_takes_each_spelling_its_tree_tracks`]
+/// writes.
+fn linked_file(name: &str) -> Node {
+    let mut node = file_node(b"linked");
+    node.name_hash = hash::hash_string(name);
+    node
+}
+
+/// Removing a link's mount takes each spelling of a name the link's tree tracks twice, which a
+/// tree published before such pairs were refused holds.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_removed_link_mount_takes_each_spelling_its_tree_tracks() {
+    Box::pin(with_execution(async {
+        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+        let repository = working_tree_repository(dir.path()).await;
+        let tracked = ["Docs/a.txt", "docs/a.txt", "Readme.txt", "readme.txt"];
+        let files: Vec<(String, &[u8])> = tracked
+            .iter()
+            .map(|path| (format!("{SOURCE}/{path}"), b"linked".as_slice()))
+            .collect();
+        let files: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(path, content)| (path.as_str(), *content))
+            .collect();
+        write_working_files(&repository, &files).await;
+        let linked_id: RepositoryId = lore_base::types::Context::from(uuid::Uuid::now_v7()).into();
+        let linked = repository.to_link_context(linked_id).await;
+        let tree = State::new();
+        for spelling in ["Docs", "docs"] {
+            let parent = in_memory::add(
+                &tree,
+                linked.clone(),
+                ROOT_NODE,
+                directory(spelling),
+                spelling,
+            )
+            .await;
+            in_memory::add(&tree, linked.clone(), parent, linked_file("a.txt"), "a.txt").await;
+        }
+        for name in ["Readme.txt", "readme.txt"] {
+            in_memory::add(&tree, linked.clone(), ROOT_NODE, linked_file(name), name).await;
+        }
+
+        let operation = repository.file_system().begin_operation().await.unwrap();
+        Box::pin(remove_link_mount(
+            &operation,
+            &repository.filter,
+            repository.path(),
+            &relative(SOURCE),
+            Some((ROOT_NODE, (linked, tree))),
+            &[],
+        ))
+        .await
+        .expect("the mount is removed");
+
+        assert!(!working_path_exists(&repository, SOURCE).await);
+    }))
+    .await;
+}
+
 /// The files below `root`, as paths relative to it.
 fn files_below(root: std::path::PathBuf) -> Vec<String> {
     let mut files = Vec::new();
