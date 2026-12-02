@@ -216,8 +216,8 @@ async fn repinned_without_writing() -> (SwfsOperation, TempDir) {
         .expect("storing the current branch");
     let mount_root = mount.path().join("mount");
     std::fs::create_dir_all(&mount_root).expect("making the mount directory");
-    // What an SWFS mount holds as the operation begins: the old pin's file, which the operation
-    // rewrites to keep it as the user's own.
+    // What the mount's directory holds as the operation begins, which a write through the mount
+    // would replace.
     std::fs::create_dir_all(mount_root.join("lib")).expect("making the link directory");
     std::fs::write(mount_root.join("lib/lib.txt"), b"stale").expect("writing the mounted file");
     let mount_path = MountPath::new(&mount_root).expect("a mount path");
@@ -236,20 +236,22 @@ async fn repinned_without_writing() -> (SwfsOperation, TempDir) {
 }
 
 #[tokio::test]
-async fn a_repin_that_writes_nothing_below_the_link_keeps_what_the_mount_showed() {
+async fn a_repin_that_writes_nothing_below_the_link_serves_the_new_pin() {
     in_context(async {
         let (operation, mount) = repinned_without_writing().await;
 
         operation.realize_for_test().await.expect("realizing");
 
+        // A link is served at the pin the instance stores, and no command writes its files: the
+        // old pin's content is not written back, and what only the new pin holds is served.
         assert_eq!(
             std::fs::read(mount.path().join("mount/lib/lib.txt")).ok(),
-            Some(b"pinned".to_vec()),
-            "the file the new pin changed did not keep the old pin's content"
+            Some(b"stale".to_vec()),
+            "the old pin's content was written through the mount"
         );
         assert!(
-            operation.hides_for_test(&node("lib/added.txt")),
-            "the file only the new pin holds is served"
+            !operation.hides_for_test(&node("lib/added.txt")),
+            "the file only the new pin holds is not served"
         );
     })
     .await;

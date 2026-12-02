@@ -11001,6 +11001,26 @@ async fn mapping_at(side: &NodeMapping, path: &RelativePath) -> NodeMapping {
         .into_mapping(path.clone())
 }
 
+/// Whether both trees `diff` compares hold a directory at `path`, through any link on the way.
+pub(crate) async fn both_hold_directory(
+    diff: &FilesystemDiffContext,
+    path: &RelativePath,
+) -> Result<bool, StateError> {
+    for side in [&diff.from, &diff.current] {
+        let held = mapping_at(side, path).await;
+        if !held.node.is_valid_or_root_node_id()
+            || !held
+                .state
+                .node(held.repository.clone(), held.node)
+                .await?
+                .is_directory()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Hands one diff to `operation`, which answers with the walk behind a stream.
 fn diff_with(
     operation: &Arc<InstanceOperationImpl>,

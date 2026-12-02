@@ -19,6 +19,7 @@ use lore_revision::fs::swfs::filesystem::SwfsOperation;
 use lore_revision::fs::swfs::frozen_files::FrozenSnapshot;
 use lore_revision::fs::swfs::mount_resources::MountResources;
 use lore_revision::fs::swfs::paths::MountPath;
+use lore_revision::instance::store_current_anchor;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::State;
@@ -106,6 +107,12 @@ impl Fixture {
         }
         let target = test_commit_tree(&instance, "second").await;
         let repository = instance.repository.clone();
+        // The instance stores the revision its mount serves until a command moves it.
+        if let Serving::Before = serving {
+            store_current_anchor(&repository, first.revision())
+                .await
+                .expect("storing the current anchor");
+        }
         let served = match serving {
             Serving::Nothing => None,
             Serving::Before => Some(first.revision()),
@@ -147,6 +154,26 @@ impl Fixture {
             _instance: instance,
             _mount: mount,
         }
+    }
+
+    /// The files the mount's directory holds, by path from it.
+    fn mounted(&self) -> Vec<String> {
+        let root = self._mount.path().join("mount");
+        let mut found = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).expect("listing the mount") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let relative = path.strip_prefix(&root).expect("below the mount");
+                    found.push(relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        found.sort();
+        found
     }
 
     async fn hold(&self, options: HoldOptions) -> Result<(), FsError> {
@@ -278,6 +305,58 @@ async fn a_hold_refuses_to_replace_a_file_the_user_added() {
         let refused = fixture.hold(HoldOptions::default()).await;
 
         assert!(refused.is_err_and(|error| error.is_local_modifications()));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_hold_refuses_to_replace_a_file_the_record_does_not_hold() {
+    in_context(async {
+        // SWFS froze it, and the record leaves it out, as it leaves out an ignored file.
+        let fixture =
+            Fixture::serving_with(Serving::Before, &[("added.txt", b"mine".as_slice())]).await;
+
+        let refused = fixture.hold(HoldOptions::default()).await;
+
+        assert!(refused.is_err_and(|error| error.is_local_modifications()));
+        assert!(fixture.operation.described_for_test().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_hold_refuses_to_place_a_directory_over_a_file_the_record_does_not_hold() {
+    in_context(async {
+        let fixture = Fixture::serving_with(Serving::Before, &[("new", b"mine".as_slice())]).await;
+
+        let refused = fixture.hold(HoldOptions::default()).await;
+
+        assert!(refused.is_err_and(|error| error.is_local_modifications()));
+        assert!(fixture.operation.described_for_test().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_hold_keeping_local_changes_leaves_a_file_the_record_does_not_hold() {
+    in_context(async {
+        let fixture =
+            Fixture::serving_with(Serving::Before, &[("added.txt", b"mine".as_slice())]).await;
+
+        fixture
+            .hold(HoldOptions {
+                keep_local: true,
+                ..Default::default()
+            })
+            .await
+            .expect("the hold");
+
+        let kept: Vec<&str> = CHANGED
+            .iter()
+            .copied()
+            .filter(|path| *path != "added.txt")
+            .collect();
+        assert_eq!(fixture.operation.described_for_test(), kept);
     })
     .await;
 }
@@ -428,6 +507,69 @@ async fn an_operation_holds_the_revisions_of_its_own_repository_alone() {
 
         assert!(fixture.operation.holds_revisions_of(&fixture.repository));
         assert!(!fixture.operation.holds_revisions_of(&other.repository));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_instance_left_at_its_revision_after_a_hold_describes_and_writes_nothing() {
+    in_context(async {
+        // The instance still stores the first revision, as where a sync fails after the hold.
+        let fixture = Fixture::serving(Serving::Before).await;
+        fixture
+            .hold(HoldOptions::default())
+            .await
+            .expect("the hold");
+
+        fixture
+            .operation
+            .realize_for_test()
+            .await
+            .expect("realizing");
+
+        assert!(fixture.operation.described_for_test().is_empty());
+        assert!(fixture.mounted().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_operation_after_a_hold_writes_nothing_through_the_mount() {
+    in_context(async {
+        let fixture = Fixture::serving(Serving::Before).await;
+        fixture
+            .hold(HoldOptions::default())
+            .await
+            .expect("the hold");
+
+        // Fails at the thaw, which a mount that was never frozen cannot take, after realizing.
+        let _ = fixture.operation.finalize(true, false).await;
+
+        assert!(fixture.mounted().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_instance_moved_to_the_target_describes_what_the_hold_noted() {
+    in_context(async {
+        let fixture = Fixture::serving(Serving::Before).await;
+        fixture
+            .hold(HoldOptions::default())
+            .await
+            .expect("the hold");
+        store_current_anchor(&fixture.repository, fixture.target.revision())
+            .await
+            .expect("storing the target as current");
+
+        fixture
+            .operation
+            .realize_for_test()
+            .await
+            .expect("realizing");
+
+        assert_eq!(fixture.operation.described_for_test(), CHANGED);
+        assert!(fixture.mounted().is_empty());
     })
     .await;
 }

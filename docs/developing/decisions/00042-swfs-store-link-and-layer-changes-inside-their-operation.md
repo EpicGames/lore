@@ -1,6 +1,6 @@
 ---
-status: accepted
-date: 2026-11-13
+status: superseded by [ADR-00048](00048-swfs-takes-revisions-through-the-state-hand-over.md)
+date: 2026-12-01
 ---
 
 # ADR-00042: Store a link or layer change inside the operation that makes it

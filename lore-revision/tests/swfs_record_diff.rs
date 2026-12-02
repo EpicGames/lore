@@ -27,7 +27,6 @@ mod tests {
     use lore_revision::fs::swfs::modified_tree::ModifiedTree;
     use lore_revision::fs::swfs::record_diff::answers;
     use lore_revision::fs::swfs::record_diff::changes_from_record;
-    use lore_revision::fs::swfs::record_diff::with_ancestors;
     use lore_revision::interface::LoreArray;
     use lore_revision::interface::LoreString;
     use lore_revision::lore::RepositoryId;
@@ -42,10 +41,23 @@ mod tests {
 
     include!("helper.rs");
 
-    /// The paths a diff from `record` walks: those it lists, and the directories leading to them,
-    /// which name a created directory the list leaves out.
+    /// The paths `record` lists and every directory leading to them, which name a created
+    /// directory the list leaves out.
     async fn candidates_of(record: &ModifiedTree) -> Vec<RelativePath> {
-        with_ancestors(record.paths().await.expect("listing modified paths"))
+        let mut paths = record.paths().await.expect("listing modified paths");
+        let mut named: std::collections::HashSet<String> =
+            paths.iter().map(|path| path.as_str().to_owned()).collect();
+        let mut ancestors = Vec::new();
+        for path in &paths {
+            let mut parent = path.parent_path();
+            while !parent.is_empty() && named.insert(parent.as_str().to_owned()) {
+                let next = parent.parent_path();
+                ancestors.push(parent);
+                parent = next;
+            }
+        }
+        paths.extend(ancestors);
+        paths
     }
 
     fn reported(changes: &mut [NodeChange]) -> Vec<(String, String)> {
@@ -185,6 +197,13 @@ mod tests {
     /// An edit of each kind: a modification, a deletion, an add beside tracked files, and an add
     /// of a new directory holding a file. Returns what SWFS would have reported for them.
     async fn edit_tree(fixture: &TestRepository) -> ModifiedTree {
+        let record = ModifiedTree::new(fixture.repository.clone());
+        edit_tree_on(fixture, &record).await;
+        record
+    }
+
+    /// The edits of [`edit_tree`], reported to `record`.
+    async fn edit_tree_on(fixture: &TestRepository, record: &ModifiedTree) {
         let path = &fixture.path;
         test_file_write(path.join("dir0").join("file0.txt").as_path(), b"edited");
         std::fs::remove_file(path.join("dir1").join("file1.txt")).expect("Remove file failed");
@@ -195,7 +214,6 @@ mod tests {
             b"new",
         );
 
-        let record = ModifiedTree::new(fixture.repository.clone());
         record
             .record(Change::Written("dir0/file0.txt".into()))
             .await;
@@ -223,7 +241,6 @@ mod tests {
                 directory: false,
             })
             .await;
-        record
     }
 
     #[tokio::test]
@@ -532,7 +549,7 @@ mod tests {
     /// The record covers the whole tree as the filter that skips ignored paths sees it, so a diff
     /// of anything else is left to the walk.
     #[tokio::test]
-    async fn the_record_answers_only_a_whole_tree_diff_that_skips_ignored_paths() {
+    async fn the_record_answers_only_a_diff_of_the_instances_tree_that_skips_ignored_paths() {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
@@ -560,7 +577,7 @@ mod tests {
 
                 let mut below = whole();
                 below.filesystem_path = RelativePath::new_from_initial_path("dir0").unwrap();
-                assert!(!answers(&below), "a diff of one directory");
+                assert!(answers(&below), "a diff of one directory");
 
                 let mut viewed = whole();
                 viewed.filter_mode = FilterMode::View;
@@ -587,6 +604,190 @@ mod tests {
                     .finalize()
                     .await
                     .expect("Failed to finish operation");
+            })
+            .await;
+    }
+
+    /// The diff of the directory `path` names against the committed state, answered from `record`.
+    async fn read_recorded_changes_below(
+        repository: &Arc<RepositoryContext>,
+        record: &Arc<ModifiedTree>,
+        path: &str,
+    ) -> (Vec<NodeChange>, FilesystemDiffStats) {
+        let (current, staged) = test_anchor_states(repository).await;
+        let operation = FilesystemProvider::begin_operation(repository.file_system().as_ref())
+            .await
+            .expect("Failed to start filesystem operation");
+        let path = RelativePath::new_from_initial_path(path).unwrap();
+        let mapping = async |state: &Arc<State>| NodeMapping {
+            node: state
+                .locate_node(repository.clone(), path.as_str())
+                .await
+                .expect("Failed to find the directory")
+                .own_node()
+                .expect("the directory's node"),
+            repository: repository.clone(),
+            state: state.clone(),
+            path: path.clone(),
+        };
+        let mut context =
+            whole_tree_context(&operation, repository, staged.clone(), current.clone());
+        context.from = mapping(&staged).await;
+        context.current = mapping(&current).await;
+        context.filesystem_path = path.clone();
+        let mut stream = changes_from_record(record.clone(), context);
+        let mut changes = Vec::new();
+        while let Some(change) = stream.next().await {
+            changes.push(change);
+        }
+        let stats = stream
+            .finish()
+            .await
+            .expect("Failed to diff from the record");
+        operation
+            .finalize()
+            .await
+            .expect("Failed to finish filesystem operation");
+        (changes, stats)
+    }
+
+    /// A diff of one directory reads nothing where the record holds no change at, below or above
+    /// it, and reads the directory where the record holds one.
+    #[tokio::test]
+    async fn a_diff_of_one_directory_reads_it_only_where_the_record_holds_a_change_there() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let fixture =
+                    test_repository_create(immutable_store, mutable_store, repository_id).await;
+                commit_tree(&fixture).await;
+                let record = record_at_current_revision(&fixture.repository).await;
+                record.set_trusted(true);
+                test_file_write(
+                    fixture.path.join("dir2").join("file3.txt").as_path(),
+                    b"edited later",
+                );
+                record
+                    .record(Change::Written("dir2/file3.txt".into()))
+                    .await;
+
+                let (unchanged, unchanged_stats) =
+                    read_recorded_changes_below(&fixture.repository, &record, "dir4").await;
+                assert!(unchanged.is_empty());
+                assert_eq!(files_examined(&unchanged_stats), 0);
+
+                let (mut changed, changed_stats) =
+                    read_recorded_changes_below(&fixture.repository, &record, "dir2").await;
+                let changed = reported(&mut changed);
+                assert_eq!(changed.len(), 1, "{changed:?}");
+                assert!(changed[0].1.ends_with("dir2/file3.txt"), "{changed:?}");
+                assert!(files_examined(&changed_stats) > 0);
+            })
+            .await;
+    }
+
+    /// **A change costs a read of its own path, not of the directories leading to it.** A file
+    /// edited in a directory the revision holds is compared alone, by a diff of the whole tree and
+    /// by one of a directory above it, whatever else those directories hold.
+    #[tokio::test]
+    async fn a_change_below_directories_the_revision_holds_reads_its_own_path_alone() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let fixture =
+                    test_repository_create(immutable_store, mutable_store, repository_id).await;
+                commit_tree(&fixture).await;
+                let record = record_at_current_revision(&fixture.repository).await;
+                record.set_trusted(true);
+                test_file_write(
+                    fixture.path.join("dir2").join("file3.txt").as_path(),
+                    b"edited later",
+                );
+                record
+                    .record(Change::Written("dir2/file3.txt".into()))
+                    .await;
+
+                let (mut whole, whole_stats) =
+                    read_recorded_changes(&fixture.repository, &record).await;
+                let whole = reported(&mut whole);
+                assert_eq!(whole.len(), 1, "{whole:?}");
+                assert_eq!(files_examined(&whole_stats), 1, "a diff of the whole tree");
+
+                let (mut below, below_stats) =
+                    read_recorded_changes_below(&fixture.repository, &record, "dir2").await;
+                assert_eq!(reported(&mut below), whole);
+                assert_eq!(files_examined(&below_stats), 1, "a diff of the directory");
+            })
+            .await;
+    }
+
+    /// **A diff answered from the record reports what the walk reports**, for a change of each
+    /// kind, over the whole tree and over each directory of it.
+    #[tokio::test]
+    async fn a_recorded_change_of_each_kind_reports_what_the_walk_reports() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let fixture =
+                    test_repository_create(immutable_store, mutable_store, repository_id).await;
+                commit_tree(&fixture).await;
+                let record = record_at_current_revision(&fixture.repository).await;
+                record.set_trusted(true);
+                edit_tree_on(&fixture, &record).await;
+                std::fs::remove_dir_all(fixture.path.join("dir4")).expect("Remove directory");
+                record
+                    .record(Change::Deleted {
+                        path: "dir4".into(),
+                        directory: true,
+                    })
+                    .await;
+                std::fs::rename(
+                    fixture.path.join("dir5").join("file0.txt"),
+                    fixture.path.join("dir5").join("moved.txt"),
+                )
+                .expect("Rename file");
+                record
+                    .record(Change::Moved {
+                        from: "dir5/file0.txt".into(),
+                        to: "dir5/moved.txt".into(),
+                        directory: false,
+                    })
+                    .await;
+
+                let (mut walked, walked_stats) = read_changes(&fixture.repository, None).await;
+                let walked = reported(&mut walked);
+                let (mut recorded, recorded_stats) =
+                    read_recorded_changes(&fixture.repository, &record).await;
+                assert!(walked.len() >= 7, "{walked:?}");
+                assert_eq!(reported(&mut recorded), walked);
+                assert!(
+                    files_examined(&recorded_stats) < files_examined(&walked_stats),
+                    "the recorded diff examined {} files, the walk {}",
+                    files_examined(&recorded_stats),
+                    files_examined(&walked_stats),
+                );
+
+                for directory in ["dir0", "dir1", "dir2", "dir3", "dir4", "dir5"] {
+                    let (mut below, _) =
+                        read_recorded_changes_below(&fixture.repository, &record, directory).await;
+                    let expected: Vec<_> = walked
+                        .iter()
+                        .filter(|(_, path)| {
+                            path == directory || path.starts_with(&format!("{directory}/"))
+                        })
+                        .cloned()
+                        .collect();
+                    assert_eq!(reported(&mut below), expected, "below {directory}");
+                }
             })
             .await;
     }

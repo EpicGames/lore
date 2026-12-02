@@ -1,6 +1,6 @@
 ---
-status: accepted
-date: 2026-11-13
+status: superseded by [ADR-00048](00048-swfs-takes-revisions-through-the-state-hand-over.md)
+date: 2026-12-01
 ---
 
 # ADR-00034: Serve an SWFS instance's view, and keep what an operation leaves unwritten across a revision change

@@ -6427,8 +6427,7 @@ pub(crate) fn merged_past_the_view(
 }
 
 /// Commits one file node, recording the modified time it read the file at and telling the
-/// operation what it stored ([`InstanceOperation::stored`]) and that the revision now holds what
-/// the working tree holds at the path ([`InstanceOperationImpl::committed_path`]). A file whose
+/// operation what it stored ([`InstanceOperation::stored`]). A file whose
 /// content is taken from the staged node ([`takes_staged_content`]) records and tells nothing. A
 /// file the working tree no longer holds at its spelling, a directory standing there or nothing,
 /// is answered as gone ([`gone_file`]), for [`commit_gone`], which refuses one held under another
@@ -6542,7 +6541,6 @@ fn commit_file(
                 };
             let mode = info.mode(node.mode);
             operation.stored(&relative_path, address, size_content, mode, info.mtime());
-            operation.committed_path(&relative_path);
 
             (address, size_content, mode, Some(info.mtime()))
         };

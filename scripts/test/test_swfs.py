@@ -6,6 +6,8 @@ import typing
 import pytest
 from error_types import (
     ImproperArgumentsError,
+    LocalChanges,
+    LocalModificationsError,
     LoreException,
     NotSupportedError,
     RepositoryAlreadyExistsError,
@@ -106,9 +108,12 @@ def _get_stores_size(stores_path: str) -> int:
 
     total_data_size = 0
     for root, dirs, files in os.walk(local_index_path):
-        total_data_size += sum(
-            os.path.getsize(os.path.join(root, name)) for name in files
-        )
+        for name in files:
+            # A mounted instance's store replaces its files while the service runs.
+            try:
+                total_data_size += os.path.getsize(os.path.join(root, name))
+            except FileNotFoundError:
+                pass
 
     assert os.path.isdir(local_mutable_path), (
         f"A local mutable store should have been created at {local_mutable_path}"
@@ -207,32 +212,30 @@ def test_swfs_refuses_an_instance_past_the_mount_limit(
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
 @pytest.mark.swfs
 @pytest.mark.smoke
-def test_caches_file_contents(new_lore_repo, background_lore_service, scratch_dir):
-    # Create a repo to clone
+def test_swfs_clone_defers_file_content_until_it_is_read(
+    new_lore_repo, background_lore_service, scratch_dir
+):
+    """A clone downloads no file content. The mount fetches a file's content when something
+    first reads it, and keeps it in the store."""
     original_repo: Lore = new_lore_repo(
         environment_vars=LORE_SERVICE_ENVIRONMENT.copy()
     )
-    original_repo.write_commit_push(
-        "test message",
-        {f"f{i}.txt": os.urandom(1024) for i in range(30)},
-    )
+    file_contents = {f"f{i}.txt": os.urandom(1024) for i in range(30)}
+    original_repo.write_commit_push("test message", file_contents)
 
-    # Create the shared store for the SWFS repo
-    shared_store_path = str(scratch_dir("caches_file_contents_scratch"))
+    shared_store_path = str(scratch_dir("defers_file_content_scratch"))
     original_repo.shared_store_create(original_repo.remote, shared_store_path)
     shared_store_path = per_url_store_path(shared_store_path, original_repo.remote)
 
-    # Create both SWFS and non-SWFS cloned repos and ensure the shared store is larger than the non-SWFS repo's store.
-    # This validates that it correctly cached file contents locally.
     swfs_repo = original_repo.clone(vfs="swfs", use_shared_store=True)
-    # Named, so a run that mounts every repository through SWFS still compares against one it
-    # does not.
-    regular_repo = original_repo.clone(vfs="none")
+    cloned_size = _get_stores_size(shared_store_path)
 
-    swfs_size = _get_stores_size(shared_store_path)
-    regular_size = _get_stores_size(os.path.join(regular_repo.path, ".lore"))
+    _repositories_match_files(original_repo, swfs_repo, list(file_contents))
+    swfs_repo.status()
+    read_size = _get_stores_size(shared_store_path)
 
-    assert swfs_size - regular_size > 1024 * 5
+    # The store holds the content of the files only once they were read.
+    assert read_size - cloned_size > 1024 * 5
 
 
 def _repositories_match_files(
@@ -613,6 +616,203 @@ def test_swfs_sync_force_clears_local_writes(new_lore_repo, background_lore_serv
     for file_name in unchanged_contents:
         with swfs_repo.open_file(file_name) as unchanged_file:
             assert unchanged_file.read() == local_contents[file_name]
+
+
+def _swfs_clone_behind_with_local_edits(new_lore_repo):
+    """An SWFS instance one revision behind its remote, where the user edited `changed.txt`, which
+    the next revision changes, and `unchanged.txt`, which it leaves alone. Returns the instance."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push(
+        "first",
+        {
+            "changed.txt": "first changed",
+            "other.txt": "first other",
+            "unchanged.txt": "unchanged",
+        },
+    )
+    original_repo.write_commit_push(
+        "second", {"changed.txt": "second changed", "other.txt": "second other"}
+    )
+    swfs_repo = _swfs_clone(original_repo)
+    swfs_repo.sync("main@1", force=True)
+    swfs_repo.write_files(
+        {"changed.txt": "local changed", "unchanged.txt": "local unchanged"}
+    )
+    return swfs_repo
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_sync_refuses_to_replace_a_local_edit(
+    new_lore_repo, background_lore_service
+):
+    """A sync that would replace a file the user edited is refused and changes nothing."""
+    swfs_repo = _swfs_clone_behind_with_local_edits(new_lore_repo)
+
+    with pytest.raises(LocalModificationsError):
+        swfs_repo.sync("main@latest")
+
+    files = swfs_repo.read_files()
+    assert files["changed.txt"] == "local changed"
+    assert files["other.txt"] == "first other"
+    assert files["unchanged.txt"] == "local unchanged"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_sync_forwarding_changes_keeps_a_local_edit(
+    new_lore_repo, background_lore_service
+):
+    """A sync forwarding local changes brings what the revision changes elsewhere and leaves
+    the files the user edited as the user has them."""
+    swfs_repo = _swfs_clone_behind_with_local_edits(new_lore_repo)
+
+    swfs_repo.sync("main@latest", forward_changes=True)
+
+    files = swfs_repo.read_files()
+    assert files["changed.txt"] == "local changed"
+    assert files["other.txt"] == "second other"
+    assert files["unchanged.txt"] == "local unchanged"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_sync_resetting_local_changes_replaces_every_local_edit(
+    new_lore_repo, background_lore_service
+):
+    """A sync resetting local changes gives each file the user edited what the revision holds,
+    whether or not the revision changes it."""
+    swfs_repo = _swfs_clone_behind_with_local_edits(new_lore_repo)
+
+    swfs_repo.sync("main@latest", reset=True)
+
+    files = swfs_repo.read_files()
+    assert files["changed.txt"] == "second changed"
+    assert files["other.txt"] == "second other"
+    assert files["unchanged.txt"] == "unchanged"
+
+
+def _swfs_clone_behind_a_removed_directory(new_lore_repo):
+    """An SWFS instance and a plain one, each one revision behind a remote whose next revision
+    removes the directory `gone` with the files it holds. Returns the plain and the SWFS one."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push(
+        "first",
+        {"gone/a.txt": "a one\n", "gone/b.txt": "b one\n", "kept.txt": "kept\n"},
+    )
+    _remove_commit_push(original_repo, "second", ["gone/a.txt", "gone/b.txt"])
+    plain_repo = original_repo.clone(vfs="none")
+    plain_repo.sync("main@1", force=True)
+    swfs_repo = _swfs_clone(original_repo)
+    swfs_repo.sync("main@1", force=True)
+    return plain_repo, swfs_repo
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_sync_removing_a_directory_keeps_a_file_the_user_added_in_it(
+    new_lore_repo, background_lore_service
+):
+    """A sync that removes a directory removes the files the revision held in it and leaves a
+    file the user added there, as it does on a plain instance."""
+    plain_repo, swfs_repo = _swfs_clone_behind_a_removed_directory(new_lore_repo)
+    for repo in (plain_repo, swfs_repo):
+        repo.write_files({"gone/notes.txt": "the user's notes\n"})
+
+    plain_repo.sync("main@latest")
+    swfs_repo.sync("main@latest")
+
+    assert plain_repo.read_files().get("gone/notes.txt") == "the user's notes\n"
+    assert swfs_repo.read_files() == plain_repo.read_files()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_sync_forwarding_changes_keeps_an_edit_in_a_removed_directory(
+    new_lore_repo, background_lore_service
+):
+    """A sync forwarding local changes that removes a directory leaves the file the user edited
+    in it, as it does on a plain instance."""
+    plain_repo, swfs_repo = _swfs_clone_behind_a_removed_directory(new_lore_repo)
+    for repo in (plain_repo, swfs_repo):
+        repo.write_files({"gone/a.txt": "the user's edit\n"})
+
+    plain_repo.sync("main@latest", forward_changes=True)
+    swfs_repo.sync("main@latest", forward_changes=True)
+
+    assert plain_repo.read_files().get("gone/a.txt") == "the user's edit\n"
+    assert swfs_repo.read_files() == plain_repo.read_files()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_sync_never_replaces_an_ignored_file_the_user_holds(
+    new_lore_repo, background_lore_service
+):
+    """A file the ignore rules leave out, which the user holds where the next revision adds a
+    tracked file, is never replaced unasked: the sync is refused, as it is on a plain instance."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push(
+        "first", {".loreignore": "*.log\n", "kept.txt": "kept\n"}
+    )
+    plain_repo = original_repo.clone(vfs="none")
+    swfs_repo = _swfs_clone(original_repo)
+    original_repo.write_commit_push("second", {"other.txt": "other\n"})
+    original_repo.write_files({"build.log": "tracked log\n"})
+    original_repo.stage("build.log", force=True)
+    original_repo.commit(message="track the log")
+    original_repo.push()
+    for repo in (plain_repo, swfs_repo):
+        repo.write_files({"build.log": "the user's log\n"})
+
+    for repo in (plain_repo, swfs_repo):
+        with pytest.raises(LocalChanges):
+            repo.sync("main@latest")
+
+    assert plain_repo.read_files()["build.log"] == "the user's log\n"
+    assert swfs_repo.read_files()["build.log"] == plain_repo.read_files()["build.log"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_a_sync_widening_the_view_writes_nothing_through_the_mount(
+    new_lore_repo, background_lore_service, scratch_dir
+):
+    """A sync that widens the view brings in the files the view left out by describing them to
+    the thaw. Nothing is written through the mount, where SWFS would hold it as the user's
+    change: the next operation finds no file frozen."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    files = {
+        "kept.txt": "kept\n",
+        "docs/guide.txt": "guide\n",
+        "docs/deep/notes.txt": "notes\n",
+    }
+    original_repo.write_commit_push("first", files)
+    views = scratch_dir("widening_view_scratch")
+    os.makedirs(views, exist_ok=True)
+    narrow = os.path.join(views, "narrow.txt")
+    with open(narrow, "w") as view_file:
+        view_file.write("docs/**\n")
+    wide = os.path.join(views, "wide.txt")
+    with open(wide, "w") as view_file:
+        view_file.write("nothing-here/**\n")
+    original_repo.shared_store_create(original_repo.remote)
+    swfs_repo = original_repo.clone(vfs="swfs", use_shared_store=True, view=narrow)
+    assert swfs_repo.read_files() == {"kept.txt": "kept\n"}
+
+    swfs_repo.sync(view=wide)
+
+    after = swfs_repo.status(scan=True, level="debug")
+    assert _frozen_files(after) == [0], after
+    assert swfs_repo.read_files() == files
+    assert unstaged_entries(swfs_repo) == []
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
@@ -1056,6 +1256,140 @@ def test_swfs_hashing_an_unmodified_file_reads_it_from_the_store_not_the_mount(
     reads, _ = _callbacks(hashed)
     assert reads == 0, f"SWFS fetched content {reads} times: {hashed}"
     assert _hash_of(hashed) == _hash_of(original_repo.file_hash("f1.txt"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_a_status_reports_an_edit_without_a_scan(
+    new_lore_repo, background_lore_service
+):
+    """A status of an SWFS instance always scans, as one of any provider that holds its state
+    does: what SWFS holds changed is all it compares, so the scan costs no walk."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push(
+        "first", {f"f{i}.txt": f"contents of file {i}" for i in range(4)}
+    )
+    swfs_repo = _swfs_clone(original_repo)
+
+    swfs_repo.write_files({"f0.txt": "edited"})
+    reported = swfs_repo.status(level="debug")
+
+    assert "M f0.txt" in reported, reported
+    reads, _ = _callbacks(reported)
+    assert reads == 0, f"the status made SWFS fetch {reads} files: {reported}"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_a_stage_of_a_directory_takes_an_edit_no_scan_found(
+    new_lore_repo, background_lore_service
+):
+    """A stage of a directory marks what the provider's diff finds below it before it resolves
+    its targets, so it takes an edit no earlier scan marked."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    files = {"busy/c.txt": "c one\n", "quiet/a.txt": "a\n"}
+    original_repo.write_commit_push("first", files)
+    swfs_repo = _swfs_clone(original_repo)
+
+    swfs_repo.write_files({"busy/c.txt": "c two\n"})
+    swfs_repo.stage("busy")
+    swfs_repo.commit(message="edit below a directory")
+
+    assert unstaged_entries(swfs_repo) == []
+    assert swfs_repo.read_files() == {**files, "busy/c.txt": "c two\n"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_a_status_of_one_directory_reports_what_changed_below_it_and_fetches_nothing(
+    new_lore_repo, background_lore_service
+):
+    """A status of one directory is answered from what SWFS holds changed: where nothing at,
+    below or above the directory changed it reports nothing, and where a file below it changed
+    it reports that file. Neither makes SWFS call back for a directory or a file."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push(
+        "first",
+        {
+            "busy/c.txt": "c one\n",
+            "busy/d.txt": "d\n",
+            "quiet/a.txt": "a\n",
+            "quiet/deep/b.txt": "b\n",
+        },
+    )
+    swfs_repo = _swfs_clone(original_repo)
+    swfs_repo.write_files({"busy/c.txt": "c two\n"})
+
+    quiet = swfs_repo.status("quiet", level="debug")
+    busy = swfs_repo.status("busy", level="debug")
+
+    reads, evaluations = _callbacks(quiet)
+    assert (reads, evaluations) == (0, 0), quiet
+    assert "a.txt" not in quiet and "b.txt" not in quiet, quiet
+    assert "c.txt" in busy, busy
+    assert "d.txt" not in busy, busy
+    reads, _ = _callbacks(busy)
+    assert reads == 0, f"the status made SWFS fetch {reads} files: {busy}"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_a_stage_of_one_directory_with_a_scan_reads_what_a_status_of_it_reads(
+    new_lore_repo, background_lore_service
+):
+    """A stage of one directory with a scan finds its changes as a status of the directory does,
+    from what SWFS holds changed: where nothing at, below or above the directory changed it reads
+    no entry of it, and where a file below it changed it stages that file."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    files = {f"quiet/d{d}/f{f}.txt": f"{d} {f}\n" for d in range(4) for f in range(10)}
+    files |= {"busy/c.txt": "c one\n", "busy/d.txt": "d\n"}
+    original_repo.write_commit_push("first", files)
+    swfs_repo = _swfs_clone(original_repo)
+    swfs_repo.write_files({"busy/c.txt": "c two\n", "busy/new.txt": "new\n"})
+
+    status_reads, _ = _answered(swfs_repo.status("quiet", scan=True, level="debug"))
+    quiet = swfs_repo.stage("quiet", scan=True, level="debug")
+    quiet_reads, _ = _answered(quiet)
+    assert quiet_reads <= status_reads, quiet
+    assert _callbacks(quiet) == (0, 0), quiet
+
+    busy = swfs_repo.stage("busy", scan=True, level="debug")
+    reads, _ = _callbacks(busy)
+    assert reads == 0, f"the stage made SWFS fetch {reads} files: {busy}"
+    swfs_repo.commit(message="edit and add below a directory")
+
+    assert unstaged_entries(swfs_repo) == []
+    changes = swfs_repo.revision_diff("main@1", target="main@2")
+    assert "M busy/c.txt" in changes and "A busy/new.txt" in changes, changes
+    assert "quiet" not in changes and "d.txt" not in changes, changes
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_a_status_reads_the_changed_paths_and_not_the_directories_above_them(
+    new_lore_repo, background_lore_service
+):
+    """A status finds an edit and an add deep in a tree from what SWFS holds changed, reading
+    those paths and not what else the directories above them hold: over the whole tree, and over
+    a directory above the changes."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    files = {f"top/d{d}/f{f}.txt": f"{d} {f}\n" for d in range(4) for f in range(10)}
+    original_repo.write_commit_push("first", files)
+    swfs_repo = _swfs_clone(original_repo)
+    swfs_repo.write_files({"top/d1/f1.txt": "edited\n", "top/d2/new/added.txt": "added\n"})
+
+    for paths in [(), ("top",)]:
+        for scan in [False, True]:
+            status = swfs_repo.status(*paths, scan=scan, level="debug")
+            assert "M top/d1/f1.txt" in status and "A top/d2/new/added.txt" in status, status
+            reads, _ = _answered(status)
+            assert reads < 10, f"status {paths} read {reads} entries of a tree of 40 files: {status}"
+            assert _callbacks(status) == (0, 0), status
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
@@ -1601,26 +1935,29 @@ def test_swfs_a_file_changed_in_an_earlier_operation_is_still_read_from_the_snap
 
 
 def _swfs_instance_with_a_committed_link(new_lore_repo):
-    """An SWFS instance with a link at `lib`, committed, to a repository holding `linked.txt` and
-    `other.txt`; returns the instance and the linked repository."""
+    """An SWFS instance whose revision holds a link at `lib` to a repository holding `linked.txt`
+    and `other.txt`; returns the instance and the linked repository."""
     original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
     linked_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
     original_repo.write_commit_push("parent", {"README.txt": "parent\n"})
     linked_repo.write_commit_push(
         "one", {"linked.txt": "linked one\n", "other.txt": "other one\n"}
     )
+    original_repo.link_add("lib", linked_repo.get_id(), "/")
+    original_repo.commit(message="add the link")
+    original_repo.push()
     swfs_repo = _swfs_clone(original_repo)
-    swfs_repo.link_add("lib", linked_repo.get_id(), "/")
-    swfs_repo.commit(message="add the link")
     return swfs_repo, linked_repo
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
 @pytest.mark.swfs
 @pytest.mark.smoke
-def test_swfs_sync_moves_a_layer(new_lore_repo, background_lore_service):
-    """A sync that moves a layer syncs it within the sync's own operation: SWFS refuses a
-    freeze while frozen, so a layer sync opening an operation of its own failed to freeze."""
+def test_swfs_a_sync_carrying_a_layer_is_refused(
+    new_lore_repo, background_lore_service
+):
+    """A sync of an instance that holds a layer is refused, as on any provider that holds its
+    state, and leaves the layer and the instance's own files as they were."""
     original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
     layer_repo = new_lore_repo(
         original_repo.name + "_layer",
@@ -1635,10 +1972,12 @@ def test_swfs_sync_moves_a_layer(new_lore_repo, background_lore_service):
         assert layer_file.read() == "layer one"
 
     layer_repo.write_commit_push("layer two", {"lay/layer.txt": "layer two"})
-    swfs_repo.sync(force=True)
+    with pytest.raises(ImproperArgumentsError) as refused:
+        swfs_repo.sync(force=True)
 
+    assert "Unable to sync layers" in str(refused.value)
     with swfs_repo.open_file("lay/layer.txt") as layer_file:
-        assert layer_file.read() == "layer two"
+        assert layer_file.read() == "layer one"
     with swfs_repo.open_file("main.txt") as main_file:
         assert main_file.read() == "main contents"
 
@@ -1646,10 +1985,32 @@ def test_swfs_sync_moves_a_layer(new_lore_repo, background_lore_service):
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
 @pytest.mark.swfs
 @pytest.mark.smoke
-def test_swfs_link_add_under_a_new_directory(new_lore_repo, background_lore_service):
-    """A link added under a directory the instance does not hold is served through the mount
-    from the linked repository: listed and read there, with nothing below it a local change,
-    either to Lore or in SWFS's own write cache (REQ-F-3)."""
+def test_swfs_link_add_is_refused(new_lore_repo, background_lore_service):
+    """`link add` is refused on an SWFS instance, as on any provider that holds its state, and
+    leaves the working tree as it was."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    linked_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push("parent", {"README.txt": "parent\n"})
+    linked_repo.write_commit_push("linked", {"linked.txt": "linked content\n"})
+    swfs_repo = _swfs_clone(original_repo)
+
+    with pytest.raises(ImproperArgumentsError) as refused:
+        swfs_repo.link_add("lib", linked_repo.get_id(), "/")
+
+    assert "Unable to add a link" in str(refused.value)
+    assert sorted(os.listdir(swfs_repo.path)) == ["README.txt"]
+    assert unstaged_entries(swfs_repo) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_a_link_under_a_new_directory_is_served(
+    new_lore_repo, background_lore_service
+):
+    """A link the revision holds under a directory of its own is served through the mount from
+    the linked repository: listed and read there, with nothing below it a local change, either
+    to Lore or in SWFS's own write cache (REQ-F-3)."""
     original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
     linked_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
     original_repo.write_commit_push("parent", {"README.txt": "parent\n"})
@@ -1657,8 +2018,10 @@ def test_swfs_link_add_under_a_new_directory(new_lore_repo, background_lore_serv
         "linked", {"linked.txt": "linked content\n", "sub/deep.txt": "deep\n"}
     )
 
+    original_repo.link_add("vendor/lib", linked_repo.get_id(), "/")
+    original_repo.commit(message="add the link")
+    original_repo.push()
     swfs_repo = _swfs_clone(original_repo)
-    swfs_repo.link_add("vendor/lib", linked_repo.get_id(), "/")
 
     mount = os.path.join(swfs_repo.path, "vendor", "lib")
     assert sorted(os.listdir(mount)) == ["linked.txt", "sub"]
@@ -1721,9 +2084,10 @@ def test_swfs_link_update_and_its_unstage_serve_each_pin(
     linked_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
     original_repo.write_commit_push("parent", {"README.txt": "parent\n"})
     linked_repo.write_commit_push("one", {"linked.txt": "pin one\n"})
+    original_repo.link_add("vendor/lib", linked_repo.get_id(), "/")
+    original_repo.commit(message="add the link")
+    original_repo.push()
     swfs_repo = _swfs_clone(original_repo)
-    swfs_repo.link_add("vendor/lib", linked_repo.get_id(), "/")
-    swfs_repo.commit(message="add the link")
     linked_repo.write_commit_push("two", {"linked.txt": "pin two\n"})
 
     def linked_content():
@@ -1751,9 +2115,10 @@ def test_swfs_link_remove_takes_the_link_off_the_mount(
     linked_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
     original_repo.write_commit_push("parent", {"README.txt": "parent\n"})
     linked_repo.write_commit_push("linked", {"linked.txt": "linked content\n"})
+    original_repo.link_add("lib", linked_repo.get_id(), "/")
+    original_repo.commit(message="add the link")
+    original_repo.push()
     swfs_repo = _swfs_clone(original_repo)
-    swfs_repo.link_add("lib", linked_repo.get_id(), "/")
-    swfs_repo.commit(message="add the link")
 
     swfs_repo.link_remove("lib")
 
@@ -1838,9 +2203,10 @@ def test_swfs_a_repin_over_many_files_describes_only_the_link_path(
     linked_repo.write_commit_push(
         "one", {f"d/f{i}.txt": f"one {i}\n" for i in range(many)}
     )
+    original_repo.link_add("lib", linked_repo.get_id(), "/")
+    original_repo.commit(message="add the link")
+    original_repo.push()
     swfs_repo = _swfs_clone(original_repo)
-    swfs_repo.link_add("lib", linked_repo.get_id(), "/")
-    swfs_repo.commit(message="add the link")
     linked_repo.write_commit_push(
         "two", {f"d/f{i}.txt": f"two {i}\n" for i in range(many)}
     )
@@ -1856,18 +2222,26 @@ def test_swfs_a_repin_over_many_files_describes_only_the_link_path(
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
 @pytest.mark.swfs
 @pytest.mark.smoke
-def test_swfs_forced_link_remove_leaves_none_of_the_users_files(
-    new_lore_repo, background_lore_service
+@pytest.mark.parametrize("force", [False, True])
+def test_swfs_link_remove_keeps_the_users_files_below_the_link(
+    new_lore_repo, background_lore_service, force
 ):
-    """`link remove --force` over a user edit and a user file leaves nothing at the link's path,
-    as a plain working tree's removal does (REQ-F-6)."""
-    swfs_repo, _linked_repo = _swfs_instance_with_a_committed_link(new_lore_repo)
+    """`link remove`, forced or not, takes the link off the mount and keeps what the user holds
+    below it: the link is served from its node, so removing it writes and removes no file, and
+    SWFS keeps the user's edit and the user's own file."""
+    swfs_repo, _ = _swfs_instance_with_a_committed_link(new_lore_repo)
     swfs_repo.write_files({"lib/linked.txt": "edited\n", "lib/user.txt": "mine\n"})
 
-    swfs_repo.link_remove("lib", force=True)
+    swfs_repo.link_remove("lib", force=force)
 
-    assert not os.path.exists(os.path.join(swfs_repo.path, "lib"))
-    assert sorted(os.listdir(swfs_repo.path)) == ["README.txt"]
+    assert sorted(os.listdir(os.path.join(swfs_repo.path, "lib"))) == [
+        "linked.txt",
+        "user.txt",
+    ]
+    with swfs_repo.open_file("lib/linked.txt") as linked_file:
+        assert linked_file.read() == "edited\n"
+    with swfs_repo.open_file("lib/user.txt") as user_file:
+        assert user_file.read() == "mine\n"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
@@ -1915,9 +2289,10 @@ def test_swfs_a_scan_with_a_link_is_answered_from_the_record(
     linked_repo.write_commit_push(
         "linked", {f"d{i}/f{i}.txt": f"linked {i}\n" for i in range(many)}
     )
+    original_repo.link_add("lib", linked_repo.get_id(), "/")
+    original_repo.commit(message="add the link")
+    original_repo.push()
     swfs_repo = _swfs_clone(original_repo)
-    swfs_repo.link_add("lib", linked_repo.get_id(), "/")
-    swfs_repo.commit(message="add the link")
 
     swfs_repo.write_files({"README.txt": "edited\n"})
     scanned = swfs_repo.status(scan=True, level="debug")
@@ -1953,9 +2328,10 @@ def test_swfs_a_restarted_service_serves_the_links_and_layers_it_did(
     original_repo.write_commit_push("parent", {"README.txt": "parent\n"})
     linked_repo.write_commit_push("linked", {"linked.txt": "linked content\n"})
     layer_repo.write_commit_push("layer", {"lay/layer.txt": "layer content\n"})
+    original_repo.link_add("lib", linked_repo.get_id(), "/")
+    original_repo.commit(message="add the link")
+    original_repo.push()
     swfs_repo = _swfs_clone(original_repo)
-    swfs_repo.link_add("lib", linked_repo.get_id(), "/")
-    swfs_repo.commit(message="add the link")
     swfs_repo.layer_add("lay", layer_repo, "lay/")
 
     lore_service_runner.terminate()
@@ -2310,13 +2686,15 @@ def test_swfs_a_dependency_sync_is_refused_and_leaves_the_working_tree_as_it_was
     new_lore_repo, background_lore_service
 ):
     """A sync restricted to a dependency set leaves what lies outside the set as the working tree
-    held it, which an SWFS mount, serving the new revision whole, does not support: the sync is
+    held it, which an SWFS mount, holding the new revision whole, does not support: the sync is
     refused, where a plain instance's goes through."""
     plain, swfs = _dependency_synced(new_lore_repo)
     before = swfs.read_files()
 
     plain.sync(root_files=["src/main.rs"])
-    with pytest.raises(ImproperArgumentsError, match="not supported on an SWFS-backed instance"):
+    with pytest.raises(
+        ImproperArgumentsError, match="Unable to restrict a sync to a dependency set"
+    ):
         swfs.sync(root_files=["src/main.rs"])
 
     assert plain.read_files()["src/main.rs"] == "main v2\n"
@@ -2362,11 +2740,10 @@ def test_swfs_a_merge_writing_many_conflicted_files_to_the_mount_completes(
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
 @pytest.mark.swfs
 @pytest.mark.smoke
-def test_swfs_a_dependency_clone_holds_what_a_plain_one_does(
-    new_lore_repo, background_lore_service
-):
-    """A clone restricted to a dependency set writes the set alone, and a plain instance's disk
-    holds nothing else. SWFS serves the revision whole, so the clone records the rest as absent."""
+def test_swfs_a_dependency_clone_is_refused(new_lore_repo, background_lore_service):
+    """A clone restricted to a dependency set writes the set alone, which an SWFS mount, holding
+    the revision whole, does not support: the clone is refused, where a plain instance's goes
+    through."""
     source = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
     source.write_commit_push(
         "first",
@@ -2376,10 +2753,13 @@ def test_swfs_a_dependency_clone_holds_what_a_plain_one_does(
     source.write_commit_push("dependencies", {".deps_marker": "deps\n"})
     plain = source.clone(root_files=["src/main.rs"])
     source.shared_store_create(source.remote)
-    swfs = source.clone(vfs="swfs", use_shared_store=True, root_files=["src/main.rs"])
+    with pytest.raises(
+        ImproperArgumentsError,
+        match="Unable to restrict cloning to a dependency set",
+    ):
+        source.clone(vfs="swfs", use_shared_store=True, root_files=["src/main.rs"])
 
     assert "src/util.rs" not in plain.read_files()
-    assert swfs.read_files() == plain.read_files()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")

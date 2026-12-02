@@ -2198,7 +2198,6 @@ async fn discover_dependencies(
     file_tx: mpsc::Sender<CloneWorkItem>,
 ) -> Result<(), CloneError> {
     // Dependency discovery mode, which leaves what lies outside the set absent.
-    ctx.operation.leaves_changes_unwritten();
     let options = ctx.options.clone();
     let roots =
         dependency::resolve::resolve_root_nodes(&ctx.repository, &ctx.state, &options.root_files)

@@ -14550,12 +14550,17 @@ async fn dirty_copy_through(instance: &Instance, fs: &Arc<FuseFilesystem>, from:
 }
 
 /// A staged copy removed through the mount leaves the staged State as an ordinary instance leaves
-/// it. A copy `lore stage --scan` stages, as modified, stays staged past a status, as `lore file
-/// dirty` leaves it; one the provider's own stage stages as added leaves at the next mark, as a
-/// reverted add does. Either leaves at the next stage, and the commit has nothing to commit.
+/// it. A copy a forced stage stages, by its walk, as modified, stays staged past a status, as `lore
+/// file dirty` leaves it; one a stage stages through the provider's diff, as added, with `--scan`
+/// as without, leaves at the next mark, as a reverted add does. Either leaves at the next stage,
+/// and the commit has nothing to commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_staged_copy_removed_through_the_mount_leaves_the_staged_state_as_an_ordinary_instance() {
-    each_variant(AfterRemoval::with_flag(), |(scan, after)| async move {
+    // Each stage of the copy as (`--scan`, forced).
+    let stages = [(false, false), (true, false), (false, true)]
+        .into_iter()
+        .flat_map(|stage| AfterRemoval::ALL.map(|after| (stage, after)));
+    each_variant(stages, |((scan, forced), after)| async move {
         let instance = Instance::new(&[("d.txt", b"d"), ("other.txt", b"o")]).await;
         LORE_CONTEXT
             .scope(fuse_fixture::setup_test_execution(), async {
@@ -14566,7 +14571,10 @@ async fn a_staged_copy_removed_through_the_mount_leaves_the_staged_state_as_an_o
                     &instance,
                     &fs,
                     vec![instance.fixture.path.join("c.txt")],
-                    Default::default(),
+                    lore_revision::interface::LoreGlobalArgs {
+                        force: forced.into(),
+                        ..Default::default()
+                    },
                     lore_revision::stage::StageOptions {
                         scan,
                         ..Default::default()
@@ -14574,12 +14582,12 @@ async fn a_staged_copy_removed_through_the_mount_leaves_the_staged_state_as_an_o
                 )
                 .await
                 .expect("stage the copy");
-                let case = format!("{after:?}, scan {scan}");
+                let case = format!("{after:?}, scan {scan}, forced {forced}");
                 let staged = staged_node(&instance, "c.txt")
                     .await
                     .expect("the staged copy");
                 assert!(
-                    staged.is_staged() && staged.is_staged_add() != scan,
+                    staged.is_staged() && staged.is_staged_add() != forced,
                     "{case}: {staged:?}"
                 );
                 fs.unlink(&request(), ROOT_INO, b"c.txt")
@@ -14590,7 +14598,7 @@ async fn a_staged_copy_removed_through_the_mount_leaves_the_staged_state_as_an_o
                 assert_eq!(lookup(&fs, ROOT_INO, "c.txt").await, Err(Errno::ENOENT));
                 let keeps = match after {
                     AfterRemoval::Nothing | AfterRemoval::Remount => true,
-                    AfterRemoval::Status => scan,
+                    AfterRemoval::Status => forced,
                     AfterRemoval::Stage => false,
                 };
                 assert_eq!(

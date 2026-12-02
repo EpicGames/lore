@@ -1008,17 +1008,24 @@ async fn mark_through_provider_diff(
 ///   the fast path and relies on prior notifications or `status --scan`
 ///   calls to keep dirty flags accurate. Over a provider that holds its state
 ///   in a `State`, whose diff is exact, the stage first marks them through
-///   that diff, so nothing prior is needed. When [`StageOptions::scan`] is
-///   `true`, or the stage is forced, the directory is walked recursively on the
-///   filesystem, every contained file is reconciled, and the dirty flags are
-///   disregarded.
+///   that diff, so nothing prior is needed, and [`StageOptions::scan`] adds
+///   nothing to it. Over any other provider when [`StageOptions::scan`] is
+///   `true`, and over every provider when the stage is forced, the directory is
+///   walked recursively on the filesystem, every contained file is reconciled,
+///   and the dirty flags are disregarded.
 pub async fn stage(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     paths: LoreArray<LoreString>,
     mut options: StageOptions,
 ) -> Result<Hash, StageError> {
-    options.scan |= execution_context().globals().force();
+    let forced = execution_context().globals().force();
+    // A provider that holds its state finds every change below a path through its diff, so a
+    // scan asked for resolves as a stage without one does, from what the diff marks, and walks
+    // no directory the diff found unchanged. A forced stage still walks: it takes what the
+    // filters leave out of the diff, and restages what is unchanged. Over such a provider `scan`
+    // is therefore set for a forced stage alone, which is how the stage below tells the two apart.
+    options.scan = forced || (options.scan && !repository.file_system().holds_state());
     let (state_current, state_staged, _branch) =
         State::deserialize_current_and_staged(repository.clone())
             .await
