@@ -794,7 +794,6 @@ async fn check_merge(
             merge.resumed.as_ref(),
             changes,
             conflicts,
-            MergeType::BranchMerge,
         )
         .await?;
         // Applying checks again where it writes; clearing what this check found lets that check
@@ -5117,7 +5116,6 @@ async fn verify_diff_against_filesystem(
     resumed: Option<&Arc<State>>,
     changes: &mut [NodeChange],
     conflicts: &mut [(NodeChange, NodeChange)],
-    merge_type: MergeType,
 ) -> Result<(), MergeError> {
     let conflicts = conflicts.iter_mut().map(|(_, change_to)| change_to);
     if current.path.is_empty() {
@@ -5128,7 +5126,6 @@ async fn verify_diff_against_filesystem(
             resumed,
             changes.iter_mut().collect(),
             conflicts.collect(),
-            merge_type,
         )
         .await;
     }
@@ -5156,7 +5153,6 @@ async fn verify_diff_against_filesystem(
             .iter_mut()
             .map(|(_, mounted)| mounted)
             .collect(),
-        merge_type,
     )
     .await?;
     for (change, mounted) in mounted_changes.into_iter().chain(mounted_conflicts) {
@@ -5204,7 +5200,6 @@ async fn verify_spelled_diff(
     resumed: Option<&Arc<State>>,
     changes: Vec<&mut NodeChange>,
     conflicts: Vec<&mut NodeChange>,
-    merge_type: MergeType,
 ) -> Result<(), MergeError> {
     let deletes_a_directory_or_link = changes.iter().chain(&conflicts).any(|change| {
         change.action == FileAction::Delete
@@ -5246,14 +5241,8 @@ async fn verify_spelled_diff(
     let incoming = Arc::new(crate::fs::realize::IncomingChanges::new(Arc::new(
         answering,
     )));
-    verify_changes_against_filesystem(
-        operation, repository, current, changes, &incoming, merge_type,
-    )
-    .await?;
-    verify_changes_against_filesystem(
-        operation, repository, current, conflicts, &incoming, merge_type,
-    )
-    .await?;
+    verify_changes_against_filesystem(operation, repository, current, changes, &incoming).await?;
+    verify_changes_against_filesystem(operation, repository, current, conflicts, &incoming).await?;
     let resumed = resumed.map(|state| NodeMapping::root(current.repository.clone(), state.clone()));
     crate::fs::realize::verify_merge_mounts(
         operation,
@@ -5282,7 +5271,6 @@ fn verify_changes_against_filesystem<'a>(
     current: &'a NodeMapping,
     mut changes: Vec<&'a mut NodeChange>,
     incoming: &'a Arc<crate::fs::realize::IncomingChanges>,
-    merge_type: MergeType,
 ) -> impl Future<Output = Result<(), MergeError>> + 'a {
     fn collect(
         joined: Result<Result<(usize, change::Flags), MergeError>, tokio::task::JoinError>,
@@ -5312,7 +5300,7 @@ fn verify_changes_against_filesystem<'a>(
                 let incoming = incoming.clone();
                 async move {
                     let mut change = change;
-                    let no_forward_changes = matches!(merge_type, MergeType::CherryPick);
+                    let forward_changes = false;
                     let realizes_every_change = true;
                     let no_force_hash_check = false;
                     crate::fs::realize::verify_filesystem(
@@ -5320,7 +5308,7 @@ fn verify_changes_against_filesystem<'a>(
                         repository,
                         operation,
                         current,
-                        no_forward_changes,
+                        forward_changes,
                         realizes_every_change,
                         no_force_hash_check,
                         stats,
@@ -5662,7 +5650,6 @@ async fn apply_prepared_diff(
                 resumed.as_ref(),
                 &mut changes,
                 &mut conflicts,
-                merge_type,
             )
             .await?;
         }

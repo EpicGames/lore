@@ -1032,6 +1032,32 @@ async fn a_move_of_a_locally_edited_file_is_refused_where_every_change_is_realiz
     .await;
 }
 
+/// A caller that realizes every change it verifies cannot keep an edit of a file the change
+/// rewrites or deletes, so the change is refused even where keeping local changes is asked for.
+#[tokio::test]
+async fn an_edit_of_a_changed_file_is_refused_where_every_change_is_realized() {
+    Box::pin(with_execution(async {
+        let realized = pseudo_random_bytes(20 * 1024, 0);
+        let edited = pseudo_random_bytes(20 * 1024, 1);
+        let incoming = pseudo_random_bytes(20 * 1024, 2);
+        for action in [FileAction::Keep, FileAction::Delete] {
+            let change = Relocation {
+                action,
+                to: MOVE.from,
+                forward_changes: true,
+                realizes_every_change: true,
+                ..MOVE
+            };
+            let verified = verify_relocation(change, Some(&edited), &realized, &incoming).await;
+            assert!(
+                is_local_modifications(&verified),
+                "an edit the {action:?} changes must refuse it, got {verified:?}"
+            );
+        }
+    }))
+    .await;
+}
+
 /// A file below a directory a move renamed is carried from the path it stood at, so an edit
 /// there is local work the change is refused for.
 #[tokio::test]

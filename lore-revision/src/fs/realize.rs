@@ -2622,11 +2622,13 @@ pub enum Verdict {
 ///
 /// A caller that realizes every change it verified, which a merge does to build the staged state
 /// out of them, takes the change as this leaves it and disregards the answer, and says so in
-/// `realizes_every_change`. One that realizes only what the working tree still needs, which a
-/// sync does, acts on the answer. This changes no executable bit: [`verify_filesystem_for_changes`]
-/// carries the bits it answers [`Verdict::CarryMode`] for once every change has passed, where its
-/// caller asks for it ([`SyncVerifyArgs::carries_modes`]), and a caller realizing every change
-/// carries them in the realize.
+/// `realizes_every_change`, and is verified as if `forward_changes` were not set. One that
+/// realizes only what the working tree still needs, which a sync does, acts on the answer, and
+/// keeps the local work the change meets where `forward_changes` is set. This changes no
+/// executable bit: [`verify_filesystem_for_changes`] carries the bits it answers
+/// [`Verdict::CarryMode`] for once every change has passed, where its caller asks for it
+/// ([`SyncVerifyArgs::carries_modes`]), and a caller realizing every change carries them in the
+/// realize.
 ///
 /// A file found to hold the incoming content has its time recorded where it is older than the
 /// operation's clock floor ([`InstanceOperationImpl::clock_floor`]), which a comparison reads
@@ -2650,6 +2652,7 @@ pub async fn verify_filesystem(
     incoming: &IncomingChanges,
 ) -> Result<Verdict, SyncError> {
     lore_trace!("Verify path: {change:?}");
+    let keeps_local_work = forward_changes && !realizes_every_change;
     if let Some(source) = change.relocated_from()
         && change.from.flags.contains(NodeFlags::File)
         && Box::pin(moved_file_holds_local_work(
@@ -2663,7 +2666,7 @@ pub async fn verify_filesystem(
         ))
         .await?
     {
-        if forward_changes && !realizes_every_change {
+        if keeps_local_work {
             lore_info!("Keeping the locally modified file a move carries away: {source}");
             return Ok(Verdict::Drop);
         }
@@ -2677,7 +2680,7 @@ pub async fn verify_filesystem(
         && change.from.flags.is_directory()
         && Box::pin(respelling_meets_local_work(&operation, change)).await?
     {
-        if forward_changes && !realizes_every_change {
+        if keeps_local_work {
             lore_info!(
                 "Keeping the local work the rename of {} to {} would replace",
                 change.from.mapping.path,
@@ -2718,7 +2721,7 @@ pub async fn verify_filesystem(
             .await?
         {
             // A caller realizing every change would write over it whatever this answers.
-            if forward_changes && !realizes_every_change {
+            if keeps_local_work {
                 lore_info!("Keeping the symbolic link at {}", change.path());
                 return Ok(Verdict::Drop);
             }
@@ -2743,7 +2746,7 @@ pub async fn verify_filesystem(
                 Ok(Verdict::Realize)
             }
             _ => {
-                if forward_changes {
+                if keeps_local_work {
                     lore_info!(
                         "Keeping modified file as locally deleted: {}",
                         change.path()
@@ -2823,7 +2826,7 @@ pub async fn verify_filesystem(
         // earlied out and verified the change.
         if !should_be_file || is_delete {
             if is_delete {
-                if forward_changes {
+                if keeps_local_work {
                     lore_info!(
                         "Keeping deleted file as locally modified: {}",
                         change.path()
@@ -2841,7 +2844,7 @@ pub async fn verify_filesystem(
             // If this is a change from file to directory, there will have been a previous change
             // which deletes the existing file node which will have verified the filesystem
             // state already - just allow the new directory to be created
-            if forward_changes {
+            if keeps_local_work {
                 lore_info!(
                     "Keeping created directory as a locally modified file: {}",
                     change.path()
@@ -2878,7 +2881,7 @@ pub async fn verify_filesystem(
 
         match comparison {
             NodeComparison::Differs => {
-                if forward_changes {
+                if keeps_local_work {
                     lore_info!(
                         "Keeping modified file as locally modified: {}",
                         change.path()
@@ -2949,7 +2952,7 @@ pub async fn verify_filesystem(
         // dealt with manually (we should not delete them and risk data loss!)
         // TODO(mjansson): Add early out path to compare to just get a boolean indicator
         //                 if there are changes or not - we don't want the actual changes
-        if forward_changes {
+        if keeps_local_work {
             lore_info!(
                 "Keeping modified/deleted file as a local directory: {}",
                 change.path()

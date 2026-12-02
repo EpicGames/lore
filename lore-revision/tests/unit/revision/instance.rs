@@ -453,6 +453,18 @@ pub(super) fn exclude(instance: &mut Instance, directory: &str) {
 /// Cherry-picks `revision` onto the current branch and commits it with `message`, answering the
 /// revision committed.
 pub(super) async fn cherry_pick(instance: &Instance, revision: Hash, message: &str) -> Hash {
+    try_cherry_pick(instance, revision, message)
+        .await
+        .expect("Failed to cherry-pick")
+}
+
+/// Cherry-picks `revision` onto the current branch and commits it with `message`, answering what
+/// the cherry-pick answers.
+pub(super) async fn try_cherry_pick(
+    instance: &Instance,
+    revision: Hash,
+    message: &str,
+) -> Result<Hash, MergeError> {
     lore_revision::revision::cherry_pick::cherry_pick_boxed(
         instance.repository.clone(),
         &instance.write_token,
@@ -464,5 +476,4 @@ pub(super) async fn cherry_pick(instance: &Instance, revision: Hash, message: &s
         },
     )
     .await
-    .expect("Failed to cherry-pick")
 }

@@ -1420,6 +1420,57 @@ async fn a_cherry_pick_changing_a_tracked_file_a_symlink_replaced_refuses() {
         .await;
 }
 
+/// A cherry-pick whose picked revision rewrites or deletes a tracked file holding a local edit
+/// refuses with `LocalModifications` before writing anything, as a merge does: no picked change is
+/// applied, the edit stays, and status is as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cherry_pick_changing_a_locally_edited_file_refuses() {
+    let cases: [(&str, &[u8], &str, &[u8]); 2] = [
+        ("a.txt", b"local", "b.txt", b"bee"),
+        ("b.txt", b"loc", "a.txt", b"alpha"),
+    ];
+    for (edited, edit, other, other_content) in cases {
+        let instance = Instance::new(&[("a.txt", b"alpha"), ("b.txt", b"bee")]).await;
+        LORE_CONTEXT
+            .scope(fuse_fixture::setup_test_execution(), async {
+                let fs = provider(&instance).await;
+                let (_, picked) = feature_branch_and_revision(&instance, &fs).await;
+                let ino = lookup(&fs, ROOT_INO, edited).await.expect("edited file");
+                fs.write(&request(), ino, 0, 0, edit, 0)
+                    .await
+                    .expect("write");
+                let before = status_of(&instance, &fs).await;
+
+                let result = cherry_pick_through(&instance, &fs, picked).await;
+
+                assert!(
+                    matches!(
+                        result,
+                        Err(lore_revision::branch::merge::MergeError::LocalModifications(_))
+                    ),
+                    "{edited}: {result:?}"
+                );
+                assert_eq!(
+                    served_at(&fs, edited).await,
+                    edit,
+                    "{edited}: the edit was lost"
+                );
+                assert_eq!(
+                    served_at(&fs, other).await,
+                    other_content,
+                    "{edited}: the cherry-pick changed {other}"
+                );
+                assert_eq!(
+                    lookup(&fs, ROOT_INO, "new.txt").await,
+                    Err(Errno::ENOENT),
+                    "{edited}: the cherry-pick added new.txt"
+                );
+                assert_eq!(status_of(&instance, &fs).await, before);
+            })
+            .await;
+    }
+}
+
 /// A cherry-pick whose picked revision adds a file where an untracked symlink stands refuses with
 /// `LocalModifications` before writing anything: no picked change is applied, the symlink stays,
 /// and status is as it was.

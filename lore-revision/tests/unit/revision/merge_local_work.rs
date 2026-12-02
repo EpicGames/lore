@@ -1,18 +1,21 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 
-//! `lore branch merge` of a directory delete against local work in the directory.
+//! `lore branch merge` and `lore revision cherry-pick` against local work in the working tree.
 
 use std::sync::Arc;
 
+use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::repository::load_filter;
 
 use super::instance::Edit;
+use super::instance::Instance;
 use super::instance::commit_edits;
 use super::instance::create_branch;
 use super::instance::run;
 use super::instance::switch_to;
+use super::instance::try_cherry_pick;
 use super::instance::try_merge_branch;
 use super::instance::working_tree;
 use super::instance::write;
@@ -60,4 +63,90 @@ async fn a_merged_directory_delete_is_refused_over_an_edited_tracked_file() {
         )
         .await;
     }
+}
+
+/// Commits on a branch `feature` a rewrite of `Top.txt`, a new `Dir/new.txt` and a delete of
+/// `Dir/debug.log`, and switches back to the main branch, answering the revision.
+async fn feature_revision(instance: &Instance) -> Hash {
+    create_branch(instance, "feature").await;
+    let picked = commit_edits(
+        instance,
+        &[
+            Edit::Write("Top.txt", "picked"),
+            Edit::Write("Dir/new.txt", "new"),
+            Edit::Delete("Dir/debug.log"),
+        ],
+        "Feature",
+    )
+    .await;
+    switch_to(instance, branch::DEFAULT_DEFAULT_NAME).await;
+    picked
+}
+
+/// A cherry-pick of a revision rewriting or deleting a file that holds a local edit is refused
+/// with `LocalModifications` before writing anything, as a merge is: the edit stays, and no other
+/// change of the picked revision is applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cherry_pick_is_refused_over_an_edited_file_it_changes() {
+    for (edited, other) in [("Top.txt", "Dir/debug.log"), ("Dir/debug.log", "Top.txt")] {
+        run(
+            "a_cherry_pick_is_refused_over_an_edited_file_it_changes",
+            &TREE,
+            move |instance| async move {
+                let picked = feature_revision(&instance).await;
+                write(&instance, edited, "edited locally");
+
+                let refused = try_cherry_pick(&instance, picked, "Pick")
+                    .await
+                    .expect_err("A cherry-pick does not write over local work");
+
+                assert!(refused.is_local_modifications(), "{edited}: {refused}");
+                let tree = working_tree(&instance.path);
+                assert_eq!(
+                    tree.get(edited),
+                    Some(&b"edited locally".to_vec()),
+                    "{edited}: the edit stays in place"
+                );
+                assert_eq!(
+                    tree.get(other),
+                    Some(&other.as_bytes().to_vec()),
+                    "{edited}: the pick changed {other}"
+                );
+                assert_eq!(
+                    tree.get("Dir/new.txt"),
+                    None,
+                    "{edited}: the pick added Dir/new.txt"
+                );
+            },
+        )
+        .await;
+    }
+}
+
+/// A cherry-pick keeps a local edit of a file the picked revision does not change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cherry_pick_keeps_an_edit_of_a_file_it_does_not_change() {
+    run(
+        "a_cherry_pick_keeps_an_edit_of_a_file_it_does_not_change",
+        &TREE,
+        |instance| async move {
+            let picked = feature_revision(&instance).await;
+            write(&instance, "Dir/keep.txt", "edited locally");
+
+            try_cherry_pick(&instance, picked, "Pick")
+                .await
+                .expect("The cherry-pick applies");
+
+            let tree = working_tree(&instance.path);
+            assert_eq!(tree.get("Top.txt"), Some(&b"picked".to_vec()));
+            assert_eq!(tree.get("Dir/new.txt"), Some(&b"new".to_vec()));
+            assert_eq!(tree.get("Dir/debug.log"), None);
+            assert_eq!(
+                tree.get("Dir/keep.txt"),
+                Some(&b"edited locally".to_vec()),
+                "the edit stays in place"
+            );
+        },
+    )
+    .await;
 }
