@@ -600,15 +600,18 @@ struct Located {
 }
 
 impl FuseOperation {
-    /// What the file at `path` holds, measured from `node`, the record a diff walk read of it:
-    /// a local-content node's host file under `write/`, read through a symbolic link as a path
-    /// named on its own is, and a tracked node's record. Nothing is resolved through a listing.
+    /// What the file at `path` holds, measured from `node`, the record a diff walk read of it: a
+    /// local file's host file under `write/`, a local symlink's entry, or a tracked node's record.
+    /// Nothing is resolved through a listing.
     pub(crate) async fn measure(
         &self,
         path: &RelativePath,
         node: &Node,
     ) -> Result<FileInfo, FsError> {
         if node.ext_flags().contains(NodeExtFlags::LocalContent) {
+            if node.ext_flags().contains(NodeExtFlags::Symlink) {
+                return self.info_at(path, false).await;
+            }
             let Some(host) = self.filesystem.host_file_path(path) else {
                 return Ok(FileInfo::NotExist);
             };
