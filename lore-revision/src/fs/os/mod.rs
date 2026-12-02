@@ -789,6 +789,12 @@ impl OsDirectoryListing {
     pub(crate) async fn next_with_untracked(&mut self) -> Option<Result<ListedEntry, FsError>> {
         while let Some(entry) = self.entries.next().await {
             if let Ok(found) = &entry
+                && found.is_symlink
+                && found.file_name.to_str().is_none()
+            {
+                continue;
+            }
+            if let Ok(found) = &entry
                 && (found
                     .metadata
                     .as_ref()
