@@ -20,6 +20,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Set language to en-US
         winres.set_language(0x0409);
 
+        // The icon of the Lore desktop application, at the sizes Windows shows an executable's
+        // icon in.
+        println!("cargo:rerun-if-changed=assets/lore.ico");
+        winres.set_icon("assets/lore.ico");
+
         winres.compile().unwrap();
     }
 
