@@ -64,7 +64,9 @@ const LOCAL_UNLINK_ALLOCATION_BUDGET: u64 = 6;
 /// kinds at once, so it pays a local file's set-aside and a tracked file's deletion record, 8,
 /// and 1 more where pinning its descriptor grows the descriptor cache.
 const COPIED_UP_UNLINK_ALLOCATION_BUDGET: u64 = 9;
-/// Allocations one RENAME may make, onto a free name or over a tracked file, measured.
+/// Allocations one RENAME may make, measured: the node block's name table growing to take the
+/// new name, and 1 more: onto a free name, the child index's room for it; over a tracked file,
+/// the target's copy-up gate.
 const RENAME_ALLOCATION_BUDGET: u64 = 2;
 
 const FILE_LEN: usize = 4096;

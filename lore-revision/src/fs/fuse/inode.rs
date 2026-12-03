@@ -543,9 +543,15 @@ impl InodeTable {
             entry.parent = parent;
             entry.name_hash = name_hash;
             entry.name = Name::from_slice(name.as_bytes());
-            // Inner lock of the `by_ino` -> `children` order.
-            #[allow(clippy::disallowed_methods)]
-            let mut inos = self.children.entry((parent, name_hash)).or_default();
+            let key = (parent, name_hash);
+            // The index entry of the name `replacing` holds, found through a plain lookup: the
+            // entry API reserves room first, and grows a full shard even for a key it then finds.
+            let mut inos = match replacing.and_then(|_| self.children.get_mut(&key)) {
+                Some(inos) => inos,
+                // Inner lock of the `by_ino` -> `children` order.
+                #[allow(clippy::disallowed_methods)]
+                None => self.children.entry(key).or_default(),
+            };
             if let Some(replaced) = replacing {
                 inos.retain(|candidate| *candidate != replaced);
             }
