@@ -18,13 +18,13 @@ use tokio::sync::watch;
 #[lore_macro::test_pub]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
-    /// Issued the read itself.
+    /// Issued the request itself.
     Leader,
-    /// Took the result of a read another caller already had in flight.
+    /// Took the result of a request another caller already had in flight.
     Follower,
 }
 
-/// A key that reads are shared under.
+/// A key that requests are shared under.
 #[lore_macro::test_pub]
 pub(crate) trait FlightKey: Eq + Clone {
     /// The key's hash in the flight map: a word of its content hash, which is uniform already,
@@ -102,11 +102,11 @@ fn next_id() -> u64 {
     })
 }
 
-/// Collapses concurrent reads of one key onto a single request.
+/// Collapses concurrent requests for one key onto a single request.
 ///
-/// A read is shared only with callers that arrive while it is in flight. Every write to a key must
-/// go through [`SingleFlight::write`], so that a caller arriving after the write reads afresh rather
-/// than joining a read that began before it.
+/// A request is shared only with callers that arrive while it is in flight. Where the request is a
+/// read, every write to its key must go through [`SingleFlight::write`], so that a caller arriving
+/// after the write reads afresh rather than joining a read that began before it.
 #[lore_macro::test_pub]
 pub(crate) struct SingleFlight<K, V> {
     flights: DashMap<MapKey<K>, Flight<V>, BuildHasherDefault<WordHasher>>,
@@ -209,14 +209,14 @@ impl<K: FlightKey, V> SingleFlight<K, V> {
 }
 
 impl<K: FlightKey, V: Clone> SingleFlight<K, V> {
-    /// Runs `read` for `key`, unless a read of `key` is already in flight, in which case this
-    /// takes that read's result instead.
+    /// Runs `request` for `key`, unless a request for `key` is already in flight, in which case
+    /// this takes that request's result instead.
     ///
     /// A follower whose flight ends without a result joins again, without bound: each pass waits
     /// on a flight rather than spinning and holds one receiver at a time, and the key is free once
     /// the flight ends, so one of the callers joining again becomes the leader.
     #[lore_macro::test_pub]
-    pub(crate) async fn run<F, Fut>(&self, key: K, read: F) -> (V, Role)
+    pub(crate) async fn run<F, Fut>(&self, key: K, request: F) -> (V, Role)
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = V>,
@@ -232,7 +232,7 @@ impl<K: FlightKey, V: Clone> SingleFlight<K, V> {
                 }
             }
         };
-        let value = read().await;
+        let value = request().await;
         lead.complete(&value);
         (value, Role::Leader)
     }

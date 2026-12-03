@@ -2752,6 +2752,8 @@ async fn stored(fake: &Fake) -> (Arc<AwsImmutableStore>, Partition, Address, Fra
 }
 
 mod shared_put {
+    use std::task::Poll;
+
     use lore_aws::store::single_flight::Role;
     use tokio::sync::oneshot;
 
@@ -2783,6 +2785,173 @@ mod shared_put {
         assert_eq!(in_flight.await.1, Role::Leader);
         put.await.expect("put should succeed");
         assert_eq!(fake.state_reads(), state_reads);
+    }
+
+    /// A put of a hash whose upload is already in flight on this store takes that upload's
+    /// result rather than uploading the payload again, and writes its own association.
+    #[tokio::test]
+    async fn takes_the_upload_already_in_flight() {
+        let fake = Fake::default();
+        let store = store(&fake).await;
+        let partition: Partition = random();
+        let address = Address {
+            hash: random(),
+            context: random(),
+        };
+        let (fragment, payload) = representation(FragmentFlags::PayloadCompressedZstd, 64, 256);
+
+        let (release, released) = oneshot::channel();
+        let mut in_flight = Box::pin(
+            store
+                .uploads()
+                .run(address.hash, || async { released.await.expect("released") }),
+        );
+        assert!(poll_once(in_flight.as_mut()).await.is_pending());
+
+        let mut put = store
+            .clone()
+            .put(partition, address, fragment, Some(payload), false);
+        assert!(poll_once(put.as_mut()).await.is_pending());
+
+        release
+            .send(Ok(()))
+            .expect("the upload in flight is waiting");
+        assert_eq!(in_flight.await.1, Role::Leader);
+        put.await.expect("put should succeed");
+        assert_eq!(fake.object(address.hash), None);
+        assert!(fake.has_association(partition, address));
+    }
+
+    /// A put that revives a tombstone uploads on its own rather than sharing an upload in flight,
+    /// which may have begun before the obliteration deleted its object.
+    #[tokio::test]
+    async fn a_tombstone_revive_uploads_on_its_own() {
+        let fake = Fake::default();
+        let store = store(&fake).await;
+        let partition: Partition = random();
+        let address = Address {
+            hash: random(),
+            context: random(),
+        };
+        let (fragment, payload) = representation(FragmentFlags::PayloadCompressedZstd, 64, 256);
+        fake.set_state(address.hash, FragmentState::Obliterated);
+
+        let (_release, released) = oneshot::channel();
+        let mut in_flight = Box::pin(
+            store
+                .uploads()
+                .run(address.hash, || async { released.await.expect("released") }),
+        );
+        assert!(poll_once(in_flight.as_mut()).await.is_pending());
+
+        let mut put = store
+            .clone()
+            .put(partition, address, fragment, Some(payload.clone()), false);
+        let Poll::Ready(put) = poll_once(put.as_mut()).await else {
+            panic!("the revive joined the upload in flight");
+        };
+        put.expect("put should succeed");
+        assert_eq!(fake.object(address.hash).unwrap().0, payload.as_ref());
+        assert_eq!(fake.state_of(address.hash), Some(FragmentState::Stored));
+        assert!(fake.has_association(partition, address));
+    }
+
+    /// A forced write never reads the state, so it uploads on its own rather than share an upload
+    /// that may predate an obliteration.
+    #[tokio::test]
+    async fn a_forced_write_uploads_on_its_own() {
+        let fake = Fake::default();
+        let store = store_with(&fake, true, false).await;
+        let partition: Partition = random();
+        let address = Address {
+            hash: random(),
+            context: random(),
+        };
+        let (fragment, payload) = representation(FragmentFlags::PayloadCompressedZstd, 64, 256);
+        fake.set_state(address.hash, FragmentState::Obliterated);
+
+        let (_release, released) = oneshot::channel();
+        let mut in_flight = Box::pin(
+            store
+                .uploads()
+                .run(address.hash, || async { released.await.expect("released") }),
+        );
+        assert!(poll_once(in_flight.as_mut()).await.is_pending());
+
+        let mut put = store
+            .clone()
+            .put(partition, address, fragment, Some(payload.clone()), false);
+        let Poll::Ready(put) = poll_once(put.as_mut()).await else {
+            panic!("the forced write joined the upload in flight");
+        };
+        put.expect("put should succeed");
+        assert_eq!(fake.object(address.hash).unwrap().0, payload.as_ref());
+        assert!(fake.has_association(partition, address));
+    }
+
+    /// A put whose shared upload is dropped before it completes uploads its own payload.
+    #[tokio::test]
+    async fn uploads_itself_when_the_shared_upload_is_dropped() {
+        let fake = Fake::default();
+        let store = store(&fake).await;
+        let partition: Partition = random();
+        let address = Address {
+            hash: random(),
+            context: random(),
+        };
+        let (fragment, payload) = representation(FragmentFlags::PayloadCompressedZstd, 64, 256);
+
+        let (_release, released) = oneshot::channel();
+        let mut in_flight = Box::pin(
+            store
+                .uploads()
+                .run(address.hash, || async { released.await.expect("released") }),
+        );
+        assert!(poll_once(in_flight.as_mut()).await.is_pending());
+
+        let mut put = store
+            .clone()
+            .put(partition, address, fragment, Some(payload.clone()), false);
+        assert!(poll_once(put.as_mut()).await.is_pending());
+
+        drop(in_flight);
+        put.await.expect("put should succeed");
+        assert_eq!(fake.object(address.hash).unwrap().0, payload.as_ref());
+        assert!(fake.has_association(partition, address));
+    }
+
+    /// A put that shares an upload the service shed returns the back-off, and associates nothing.
+    #[tokio::test]
+    async fn returns_the_back_off_of_the_upload_it_shared() {
+        let fake = Fake::default();
+        let store = store(&fake).await;
+        let partition: Partition = random();
+        let address = Address {
+            hash: random(),
+            context: random(),
+        };
+        let (fragment, payload) = representation(FragmentFlags::PayloadCompressedZstd, 64, 256);
+
+        let (release, released) = oneshot::channel();
+        let mut in_flight = Box::pin(
+            store
+                .uploads()
+                .run(address.hash, || async { released.await.expect("released") }),
+        );
+        assert!(poll_once(in_flight.as_mut()).await.is_pending());
+
+        let mut put = store
+            .clone()
+            .put(partition, address, fragment, Some(payload), false);
+        assert!(poll_once(put.as_mut()).await.is_pending());
+
+        release
+            .send(Err(StoreError::from(lore_storage::SlowDown)))
+            .expect("the upload in flight is waiting");
+        let _ = in_flight.await;
+        let error = put.await.expect_err("the shared upload was shed");
+        assert!(error.is_slow_down(), "expected a retryable back-off");
+        assert!(!fake.has_association(partition, address));
     }
 }
 

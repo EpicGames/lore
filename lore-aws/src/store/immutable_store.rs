@@ -473,6 +473,15 @@ const METRICS_ASSOCIATION_WITHOUT_STATE_METRIC_NAME: &str = "association_without
 /// Bare, for the reason on [`METRICS_MISSING_PAYLOAD_METRIC_NAME`].
 const METRICS_SHARED_READS_METRIC_NAME: &str = "shared_reads";
 
+/// Counts shared writes by `role`, with `context` naming the operation that requested them. A
+/// `leader` performs the write, whether or not another caller joins it; a `follower` uses the
+/// result of a write already in progress for the same key. A put's shared write is the upload of
+/// new content with the publish of its state: tombstone revives and forced writes upload on their
+/// own and are not counted.
+///
+/// Bare, for the reason on [`METRICS_MISSING_PAYLOAD_METRIC_NAME`].
+const METRICS_SHARED_WRITES_METRIC_NAME: &str = "shared_writes";
+
 /// Lower bound on the obliteration drain, regardless of how the `DynamoDB` timeout is configured.
 const MIN_OBLITERATION_DRAIN_MILLIS: u64 = 100;
 
@@ -554,7 +563,7 @@ impl SharedReads {
     }
 }
 
-/// Reads by the [`Role`] their caller played.
+/// Requests by the [`Role`] their caller played.
 struct RoleCounts {
     leader: AtomicU64,
     follower: AtomicU64,
@@ -584,6 +593,50 @@ impl RoleCounts {
 /// observation replaces a series' value rather than adding to it.
 static SHARED_READS: [SharedReads; 4] = [const { SharedReads::new() }; 4];
 
+/// Every store's shared put writes, process-wide for the reason given on [`SHARED_READS`].
+static SHARED_PUT_WRITES: RoleCounts = RoleCounts::new();
+
+/// Registers an observable counter named `name` that reports each count in `series` under its
+/// labels, leaving out a series whose count is still zero.
+fn report_counts(
+    provider: &AwsImmutableStoreInstrumentProvider,
+    name: &'static str,
+    series: Vec<(&'static AtomicU64, LabelArray)>,
+) {
+    provider
+        .meter()
+        .u64_observable_counter(provider.scope_name(name))
+        .with_callback(move |observer| {
+            for (count, labels) in &series {
+                let count = count.load(Ordering::Relaxed);
+                if count > 0 {
+                    observer.observe(count, labels);
+                }
+            }
+        })
+        .build();
+}
+
+/// Registers the `shared_writes` counter to report [`SHARED_PUT_WRITES`], once per process. A series
+/// is reported from its first write on.
+fn report_shared_writes(provider: &AwsImmutableStoreInstrumentProvider) {
+    static REPORTED: Once = Once::new();
+    REPORTED.call_once(|| {
+        let series: Vec<(&'static AtomicU64, LabelArray)> = [
+            ("leader", &SHARED_PUT_WRITES.leader),
+            ("follower", &SHARED_PUT_WRITES.follower),
+        ]
+        .into_iter()
+        .map(|(role, count)| {
+            let mut labels = provider.get_labels_for_operation_context("put");
+            labels.push(KeyValue::new("role", role));
+            (count, labels)
+        })
+        .collect();
+        report_counts(provider, METRICS_SHARED_WRITES_METRIC_NAME, series);
+    });
+}
+
 /// Registers the `shared_reads` counter to report [`SHARED_READS`], once per process. A series is
 /// reported from its first read on, as a counter instrument's is.
 fn report_shared_reads(provider: &AwsImmutableStoreInstrumentProvider) {
@@ -601,18 +654,7 @@ fn report_shared_reads(provider: &AwsImmutableStoreInstrumentProvider) {
                 }
             }
         }
-        provider
-            .meter()
-            .u64_observable_counter(provider.scope_name(METRICS_SHARED_READS_METRIC_NAME))
-            .with_callback(move |observer| {
-                for (count, labels) in &series {
-                    let count = count.load(Ordering::Relaxed);
-                    if count > 0 {
-                        observer.observe(count, labels);
-                    }
-                }
-            })
-            .build();
+        report_counts(provider, METRICS_SHARED_READS_METRIC_NAME, series);
     });
 }
 
@@ -652,6 +694,11 @@ pub struct AwsImmutableStore {
     association_without_state_counter: Counter<u64>,
     association_reads: SingleFlight<(Partition, Address), Result<bool, StoreError>>,
     state_reads: SingleFlight<Hash, Result<Option<FragmentState>, StoreError>>,
+    /// Uploads of a payload with the publish of its state, shared by puts of the same hash whose
+    /// probe found no state row and that arrive while one is in flight. Every put of a hash carries the same
+    /// content, in one of its valid representations, so one upload serves them all: each takes its
+    /// result, a failure included, and still writes its own association.
+    uploads: SingleFlight<Hash, Result<(), StoreError>>,
 }
 
 impl AwsImmutableStore {
@@ -670,6 +717,7 @@ impl AwsImmutableStore {
         let association_without_state_counter =
             provider.counter(METRICS_ASSOCIATION_WITHOUT_STATE_METRIC_NAME);
         report_shared_reads(&provider);
+        report_shared_writes(&provider);
         Self {
             s3,
             dynamodb,
@@ -701,6 +749,7 @@ impl AwsImmutableStore {
             association_without_state_counter,
             association_reads: SingleFlight::default(),
             state_reads: SingleFlight::default(),
+            uploads: SingleFlight::default(),
         }
     }
 
@@ -2087,10 +2136,20 @@ impl ImmutableStoreTrait for AwsImmutableStore {
                     Err(StoreError::internal("Payload buffer required"))
                 }
 
-                _ => match payload {
+                (state, _) => match payload {
                     Some(payload) => {
-                        self.write_payload_and_state(address.hash, fragment, payload)
-                            .await?;
+                        let upload =
+                            || self.write_payload_and_state(address.hash, fragment, payload);
+                        // A tombstone revive uploads on its own: an upload in flight for the hash
+                        // may have begun before the obliteration deleted its object. A forced write
+                        // never read the state, so it cannot tell a tombstone from new content.
+                        if state.is_none() && !self.force_write {
+                            let (uploaded, role) = self.uploads.run(address.hash, upload).await;
+                            SHARED_PUT_WRITES.add(role);
+                            uploaded?;
+                        } else {
+                            upload().await?;
+                        }
                         self.associate_fragment(partition, address).await?;
                         Ok(())
                     }
@@ -2298,6 +2357,10 @@ pub mod test_util {
             &self,
         ) -> &SingleFlight<Hash, Result<Option<FragmentState>, StoreError>> {
             &self.state_reads
+        }
+
+        pub fn uploads(&self) -> &SingleFlight<Hash, Result<(), StoreError>> {
+            &self.uploads
         }
     }
 }
