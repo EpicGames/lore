@@ -63,6 +63,7 @@ pub enum RepositoryRenameError {
     NoRemote,
     NotSupported,
     Oversized,
+    AlreadyExists,
     InvalidArguments,
     RepositoryRenameIncomplete,
 }
@@ -79,6 +80,7 @@ impl From<ProtocolError> for RepositoryRenameError {
 ///
 /// `UNIMPLEMENTED` is a remote that cannot rename repositories: a server without the RPC, or one
 /// whose registry has no rename. `INVALID_ARGUMENT` is a name the server or its registry refuses.
+/// `ALREADY_EXISTS` is a name held by another repository or disallowed by the registry.
 ///
 /// `ABORTED`, `INTERNAL`, `CANCELLED` and `DEADLINE_EXCEEDED` are `RepositoryRenameIncomplete`,
 /// as *Order of a rename* and *Failure after the registry accepted* in the repository rename LEP
@@ -112,6 +114,9 @@ pub(crate) fn repository_rename_error(
         tonic::Code::InvalidArgument => RepositoryRenameError::from(InvalidArguments {
             reason: status.message().to_string(),
         }),
+        tonic::Code::AlreadyExists => {
+            with_remote_reason(RepositoryRenameError::from(AlreadyExists), &status)
+        }
         tonic::Code::Aborted
         | tonic::Code::Internal
         | tonic::Code::Cancelled

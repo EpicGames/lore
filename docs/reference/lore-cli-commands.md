@@ -30,6 +30,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore repository create`↴](#lore-repository-create)
 * [`lore repository clone`↴](#lore-repository-clone)
 * [`lore repository delete`↴](#lore-repository-delete)
+* [`lore repository rename`↴](#lore-repository-rename)
 * [`lore repository verify`↴](#lore-repository-verify)
 * [`lore repository verify state`↴](#lore-repository-verify-state)
 * [`lore repository verify fragment`↴](#lore-repository-verify-fragment)
@@ -288,6 +289,7 @@ Repository commands
 * `create` — Create a repository in the given directory
 * `clone` — Clone a remote repository into the given path
 * `delete` — Delete a repository
+* `rename` — Rename a repository
 * `verify` — Verify repository state consistency
 * `dump` — Dump repository state information
 * `gc` — Run a full garbage collection pass on the local repository store
@@ -457,6 +459,31 @@ Delete a repository
 ###### **Arguments:**
 
 * `<url>` — URL of repository, or a bare name or ID resolved against this repository's remote
+
+## `lore repository rename`
+
+Rename a repository
+
+The repository keeps its ID, so instances, links and layers that refer to it keep working without a new clone. The old
+name is free once the rename completes: a clone or lookup by the old name finds no repository, and another repository
+can take it unless the remote's registry keeps it. Renaming takes the permission that deleting the repository takes:
+`owner` or `admin`, or `write` for the repository's creator.
+
+A rename the remote may have stopped after its checks passed fails as incomplete, with exit code 54, naming the
+repository by a URL that carries its ID. Running the same rename again on that URL is safe and completes it; if another
+repository has taken the new name meanwhile, rename the repository back to its old name. A rename that fails as
+disconnected can also be incomplete. A rename to the name the repository already holds succeeds.
+
+**Usage:** `lore repository rename --name <new-name> [url]`
+
+###### **Arguments:**
+
+* `<url>` — URL of repository, or a bare name or ID resolved against the current instance's remote. Defaults to the
+  repository of the current instance
+
+###### **Options:**
+
+* `--name <new-name>` — The new name of the repository
 
 ## `lore repository verify`
 

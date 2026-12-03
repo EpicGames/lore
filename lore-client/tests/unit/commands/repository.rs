@@ -8,6 +8,8 @@ use lore::repository::LoreVfsType;
 use lore_client::cli::LoreCli;
 use lore_client::cli::LoreCommands;
 use lore_client::commands::repository::RepositoryCloneArgs;
+use lore_client::commands::repository::RepositoryCommands;
+use lore_client::commands::repository::RepositoryRenameArgs;
 use lore_client::commands::repository::VfsType;
 use lore_client::commands::repository::shared_store_mode;
 
@@ -43,6 +45,64 @@ fn clone_parses_the_store_limits() {
         assert!(
             LoreCli::try_parse_from(["lore", "clone", "lores://host/repo", flag, "0"]).is_err(),
             "{flag} 0 is refused"
+        );
+    }
+}
+
+fn rename_args_of(args: &[&str]) -> RepositoryRenameArgs {
+    match crate::client_main::command_of(args) {
+        LoreCommands::Repository(repository) => match repository.command {
+            RepositoryCommands::Rename(rename) => rename,
+            _ => panic!("{} is a rename", args.join(" ")),
+        },
+        _ => panic!("{} is a repository command", args.join(" ")),
+    }
+}
+
+#[test]
+fn rename_parses_the_name_and_an_optional_url() {
+    let with_url = rename_args_of(&[
+        "lore",
+        "repository",
+        "rename",
+        "lores://host/old",
+        "--name",
+        "new",
+    ]);
+    assert_eq!(with_url.name, "new");
+    assert_eq!(with_url.url.as_deref(), Some("lores://host/old"));
+
+    let name_first = rename_args_of(&["lore", "repository", "rename", "--name", "new", "old"]);
+    assert_eq!(name_first.name, "new");
+    assert_eq!(name_first.url.as_deref(), Some("old"));
+
+    let without_url = rename_args_of(&["lore", "repository", "rename", "--name", "new"]);
+    assert_eq!(without_url.name, "new");
+    assert_eq!(without_url.url, None);
+}
+
+/// An empty URL is refused rather than read as no URL, which would rename the current instance's
+/// repository.
+#[test]
+fn rename_refuses_an_empty_url() {
+    let refused = LoreCli::try_parse_from(["lore", "repository", "rename", "--name", "new", ""])
+        .err()
+        .expect("an empty URL is refused");
+    assert_eq!(refused.kind(), clap::error::ErrorKind::InvalidValue);
+}
+
+#[test]
+fn rename_requires_a_name() {
+    for args in [
+        &["lore", "repository", "rename"][..],
+        &["lore", "repository", "rename", "lores://host/old"][..],
+    ] {
+        let refused = LoreCli::try_parse_from(args)
+            .err()
+            .unwrap_or_else(|| panic!("{} is refused", args.join(" ")));
+        assert_eq!(
+            refused.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
         );
     }
 }

@@ -22,6 +22,7 @@ pub enum RenameError {
     InvalidPath,
     NoRemote,
     NotFound,
+    AlreadyExists,
     Disconnected,
     SlowDown,
     NotAuthorized,

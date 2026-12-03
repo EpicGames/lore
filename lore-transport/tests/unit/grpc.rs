@@ -406,11 +406,15 @@ fn a_rename_stopped_after_its_checks_is_incomplete() {
 fn a_refused_rename_maps_as_any_call() {
     let missing = rename_error(Status::not_found("no such repository"));
     let denied = rename_error(Status::permission_denied("not an administrator"));
+    let held = rename_error(Status::already_exists("name held by another repository"));
     let unavailable = rename_error(Status::unavailable("restarting"));
 
     assert!(
-        missing.is_not_found() && denied.is_not_authorized() && unavailable.is_disconnected(),
-        "{missing:?}; {denied:?}; {unavailable:?}"
+        missing.is_not_found()
+            && denied.is_not_authorized()
+            && held.is_already_exists()
+            && unavailable.is_disconnected(),
+        "{missing:?}; {denied:?}; {held:?}; {unavailable:?}"
     );
 }
 

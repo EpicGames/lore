@@ -625,6 +625,17 @@ class Lore:
             **kwargs,
         )
 
+    def repository_rename(
+        self, name: str, url: str | None = None, **kwargs: Unpack[GlobalOptions]
+    ):
+        """Rename a repository to `name`. `url` is a full URL, or a bare name or
+        ID; without it, the rename addresses this instance's repository."""
+        return self.run(
+            ["repository", "rename", "--name", name]
+            + ([url] if url is not None else []),
+            **kwargs,
+        )
+
     def repository_verify(
         self,
         path: str | None = None,

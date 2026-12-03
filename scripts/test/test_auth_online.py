@@ -33,7 +33,12 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
-from error_types import LoreException, NotAuthenticatedError
+from error_types import (
+    NOT_AUTHORIZED,
+    NOT_SUPPORTED,
+    LoreException,
+    NotAuthenticatedError,
+)
 from grpc_probe import REVISION_INFO, STORAGE_QUERY, call, repository_metadata
 from protobuf_wire import (
     encode_bytes_field,
@@ -1257,6 +1262,38 @@ def test_cli_admin_grant_releases_anothers_lock(auth_env, make_actor):
 
 
 @pytest.mark.smoke
+def test_cli_repository_rename_is_refused_to_a_member_without_admin(
+    auth_env, make_actor
+):
+    """`lore repository rename` takes the permission a delete takes: a member
+    with `read` and `write` who did not create the repository is refused, and
+    the repository keeps its name."""
+    owner = provision_owner(auth_env, make_actor, "user1", USER1)
+    member = provision_member(
+        auth_env, make_actor, owner, "member-rename", ("read", "write")
+    )
+
+    with pytest.raises(LoreException) as refused:
+        member.repo.repository_rename(f"{owner.repo.name}-renamed")
+
+    assert refused.value.returncode == NOT_AUTHORIZED, refused.value
+    # `admin` passes the check the member failed and reaches the registry,
+    # which cannot rename here, so the refusal above is the rename's
+    # permission check and not the connection's.
+    admin = provision_member(
+        auth_env, make_actor, owner, "member-rename-admin", ("read", "write", "admin")
+    )
+    with pytest.raises(LoreException) as past_the_check:
+        admin.repo.repository_rename(f"{owner.repo.name}-renamed")
+    assert past_the_check.value.returncode == NOT_SUPPORTED, past_the_check.value
+    [data] = parse_jsonl(
+        owner.repo.repository_info(owner.repo.remote_path, json=True),
+        "repositoryData",
+    )
+    assert data["name"] == owner.repo.name
+
+
+@pytest.mark.smoke
 def test_cli_push_and_sync_follow_the_grant(auth_env, make_actor):
     """Push and sync — the revision and storage paths a user actually
     exercises — succeed for a granted member and are refused by the server
@@ -1352,7 +1389,7 @@ def test_cli_notification_subscribe_follows_the_grant(auth_env, make_actor):
             identity_token=unscoped,
             access_token=unscoped,
         )
-    assert refused.value.returncode == 17, refused.value
+    assert refused.value.returncode == NOT_AUTHORIZED, refused.value
 
 
 # ---------------------------------------------------------------------------

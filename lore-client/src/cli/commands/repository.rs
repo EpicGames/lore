@@ -34,6 +34,7 @@ use lore::interface::LoreRepositoryVerifyStateArgs;
 use lore::interface::LoreSharedStoreMode;
 use lore::interface::LoreString;
 use lore::repository::LoreRepositoryDeleteArgs;
+use lore::repository::LoreRepositoryRenameArgs;
 use lore::repository::LoreVfsType;
 use parking_lot::Mutex;
 
@@ -261,6 +262,18 @@ pub struct RepositoryDeleteArgs {
     url: String,
 }
 
+#[lore_macro::test_pub]
+#[derive(Args)]
+pub struct RepositoryRenameArgs {
+    /// The new name of the repository
+    #[clap(long, value_name = "new-name")]
+    name: String,
+
+    /// URL of repository, or a bare name or ID resolved against the current instance's remote. Defaults to the repository of the current instance
+    #[clap(value_name = "url", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    url: Option<String>,
+}
+
 #[derive(Args)]
 pub struct RepositoryInfoArgs {
     /// URL of repository
@@ -393,6 +406,22 @@ pub enum RepositoryCommands {
 
     /// Delete a repository
     Delete(RepositoryDeleteArgs),
+
+    /// Rename a repository
+    ///
+    /// The repository keeps its ID, so instances, links and layers that refer to it keep working
+    /// without a new clone. The old name is free once the rename completes: a clone or lookup by
+    /// the old name finds no repository, and another repository can take it unless the remote's
+    /// registry keeps it. Renaming takes the permission that deleting the repository takes:
+    /// `owner` or `admin`, or `write` for the repository's creator.
+    ///
+    /// A rename the remote may have stopped after its checks passed fails as incomplete, with
+    /// exit code 54, naming the repository by a URL that carries its ID. Running the same rename
+    /// again on that URL is safe and completes it; if another repository has taken the new name
+    /// meanwhile, rename the repository back to its old name.
+    /// A rename that fails as disconnected can also be incomplete. A rename to the name the
+    /// repository already holds succeeds.
+    Rename(RepositoryRenameArgs),
 
     /// Verify repository state consistency
     Verify(RepositoryVerifyArgs),
@@ -1069,6 +1098,40 @@ pub fn handle_repository_delete(globals: LoreGlobalArgs, args: &RepositoryDelete
                         anstyle::Reset
                     );
                 }
+            }
+            LoreEvent::Maintenance(data) => {
+                util::handle_maintenance_event(data);
+            }
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+
+    return run_command(globals, args.into(), callback) as u8;
+}
+
+pub fn handle_repository_rename(globals: LoreGlobalArgs, args: &RepositoryRenameArgs) -> u8 {
+    let name = args.name.clone();
+    let args = LoreRepositoryRenameArgs {
+        repository_url: LoreString::from(&args.url),
+        name: LoreString::from_str(&name),
+    };
+
+    let dry_run = globals.dry_run();
+
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::Complete(data) if data.status == 0 => {
+                println!(
+                    "{}Repository {} {name}{}",
+                    CommonStyles::SUCCESS,
+                    if dry_run {
+                        "would be renamed to"
+                    } else {
+                        "renamed to"
+                    },
+                    anstyle::Reset
+                );
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -1792,6 +1855,7 @@ pub fn handle_repository_commands(cmd: &RepositoryCommands, globals: LoreGlobalA
         RepositoryCommands::List(args) => handle_repository_list(globals, args),
         RepositoryCommands::Create(args) => handle_repository_create(globals, args),
         RepositoryCommands::Delete(args) => handle_repository_delete(globals, args),
+        RepositoryCommands::Rename(args) => handle_repository_rename(globals, args),
         RepositoryCommands::Clone(args) => handle_repository_clone(globals, args),
         RepositoryCommands::Verify(args) => handle_repository_verify(globals, args),
         RepositoryCommands::Dump(args) => handle_repository_dump(

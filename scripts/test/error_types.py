@@ -88,8 +88,20 @@ NO_REMOTE = 111
 #: The exit status of a command run with `--no-block` that found the instance in use.
 WOULD_BLOCK = 55
 
+#: The exit status of a command refused because the target name or resource already exists.
+ALREADY_EXISTS = 59
+
 #: The exit status of a command that names a resource the remote doesn't hold.
 NOT_FOUND = 79
+
+#: The exit status of a command that names a repository the remote doesn't hold.
+REPOSITORY_NOT_FOUND = 89
+
+#: The exit status of an operation the remote or the environment doesn't support.
+NOT_SUPPORTED = 9
+
+#: The exit status of a command the remote refuses for the caller's permissions.
+NOT_AUTHORIZED = 17
 
 #: The exit status of an internal error, `Internal`: -1 as a `u8`.
 INTERNAL = 255
