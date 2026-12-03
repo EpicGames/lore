@@ -292,7 +292,9 @@ async fn a_merge_does_not_graft_over_a_target_matching_a_stale_base_directory() 
                 while let Some(item) = rx.recv().await {
                     match item.expect("A diff item") {
                         DiffItem::Change(change) => changes.push(change),
-                        DiffItem::Conflict(pair) => panic!("A conflict: {pair:?}"),
+                        DiffItem::Conflict(pair) | DiffItem::Resolved(pair) => {
+                            panic!("A conflict: {pair:?}")
+                        }
                     }
                 }
                 changes

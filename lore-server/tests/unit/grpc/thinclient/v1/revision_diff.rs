@@ -75,7 +75,7 @@ fn make_request(
 
 /// Push a revision on `branch_id` with `files` as direct File nodes
 /// under root. Each file's `bytes` is written into the immutable
-/// store and its CAS address attached to the node; revisions sharing
+/// store and its CAS address and size attached to the node; revisions sharing
 /// the same bytes share the same address (so the diff layer sees an
 /// unchanged file as Keep, not Modify).
 async fn push_revision(
@@ -151,6 +151,7 @@ async fn push_linked_revision(
             flags: NodeFlags::File.bits(),
             name_hash: hash_string(name),
             address,
+            size: bytes.len() as u64,
             ..Default::default()
         };
         state
@@ -617,6 +618,96 @@ async fn three_way_diff_populates_base_and_emits_conflict() {
                 .any(|item| matches!(item.payload, Some(Payload::Conflict(_)))),
             "expected at least one conflict",
         );
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn three_way_autoresolve_streams_a_cleanly_merging_conflict_as_an_automerged_change() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_branch(&repository_context, "main", vec![]).await;
+        let main_rev = push_revision(
+            &repository_context,
+            main,
+            Hash::default(),
+            1,
+            &[("merged.txt", b"one\ntwo\nthree\nfour\nfive\n".as_slice())],
+        )
+        .await;
+        let mut tips = Vec::new();
+        for (name, content) in [
+            ("branch_a", b"ONE\ntwo\nthree\nfour\nfive\n".as_slice()),
+            ("branch_b", b"one\ntwo\nthree\nfour\nFIVE\n".as_slice()),
+        ] {
+            let branch = create_branch(
+                &repository_context,
+                name,
+                vec![BranchPoint {
+                    branch: main,
+                    revision: main_rev,
+                }],
+            )
+            .await;
+            tips.push(
+                push_revision(
+                    &repository_context,
+                    branch,
+                    main_rev,
+                    1,
+                    &[("merged.txt", content)],
+                )
+                .await,
+            );
+        }
+
+        let response = handler(
+            make_request(
+                repository,
+                QueryFrom::SignatureFrom(tips[0].into()),
+                QueryTo::SignatureTo(tips[1].into()),
+                true,
+            ),
+            immutable_store,
+            mutable_store,
+            allow_all(),
+            RevisionDiffConfig::default(),
+            DEFAULT_HISTORY_STEP_SIZE,
+            RevisionListAcceleration::default(),
+        )
+        .await
+        .expect("handler ok");
+
+        let items: Vec<_> = collect(response)
+            .await
+            .into_iter()
+            .map(|r| r.expect("stream item"))
+            .collect();
+        assert!(
+            items
+                .iter()
+                .all(|item| !matches!(item.payload, Some(Payload::Conflict(_)))),
+            "expected the conflict to be resolved: {items:?}",
+        );
+        let changes: Vec<_> = items
+            .iter()
+            .filter_map(|item| match &item.payload {
+                Some(Payload::Change(change)) => Some(change),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].path, "merged.txt");
+        assert!(changes[0].automerged, "{:?}", changes[0]);
     }))
     .await;
 }

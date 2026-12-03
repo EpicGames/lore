@@ -105,6 +105,12 @@ bitflags! {
         // `DiffFlags::NotesLinkNodes` beside the changes it reports below the link, for a caller
         // that replaces the link node whole. No change carrying it is reported.
         const LinkNode = 0b10000000000000;
+        // The `from` side's node is in the target revision of the three-way diff that reported
+        // the change, rather than in its base.
+        const FromTarget = 0b100000000000000;
+        // The `to` side's node is in the target revision of the three-way diff that reported the
+        // change, rather than in its source.
+        const ToTarget = 0b1000000000000000;
     }
 }
 bitflagsops!(Flags, u16);

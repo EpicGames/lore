@@ -274,3 +274,16 @@ def shared_stores_listed_outside_the_service(
     output = listed.stdout + listed.stderr
     assert listed.returncode == 0, output
     return parse_shared_store_list(listed.stdout), output
+
+
+def without_lines(output: str, listed: str) -> list[str]:
+    """The lines of `output` without the lines of `listed`, which `output` holds in order."""
+    remaining = listed.splitlines()
+    kept = []
+    for line in output.splitlines():
+        if remaining and line == remaining[0]:
+            remaining.pop(0)
+        else:
+            kept.append(line)
+    assert not remaining, f"{remaining} missing from:\n{output}"
+    return kept

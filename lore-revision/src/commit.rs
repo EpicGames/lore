@@ -6505,8 +6505,8 @@ fn commit_file(
                 return gone_file(node_id, relative_path, missing);
             };
             #[cfg(feature = "test-util")]
-            crate::test_util::commit_step(repository.id, || {
-                crate::test_util::CommitStep::FileFound(relative_path.clone())
+            crate::test_util::read_step(repository.id, || {
+                crate::test_util::ReadStep::CommitFileFound(relative_path.clone())
             })
             .await;
 

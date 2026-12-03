@@ -5170,7 +5170,7 @@ pub async fn list_revisions(
 
 /// Streaming 3-way branch diff over `revision::diff3`. When
 /// `auto_resolve` is set, each `DiffItem::Conflict` is re-emitted as
-/// `DiffItem::Change` if the per-conflict text-merge succeeds —
+/// `DiffItem::Resolved` if the per-conflict text-merge succeeds —
 /// processed inline rather than buffered, so memory stays bounded at
 /// one conflict's worth of file realisation regardless of total
 /// conflict count. `link_settlement` says what settles two links both
@@ -5360,7 +5360,9 @@ async fn relay_revision_diff3(
 }
 
 /// Per-`DiffItem` step of `branch::diff3`'s auto-resolve drain. Kept
-/// sequential, so that the stream holds one conflict's sides at a time.
+/// sequential, so that the stream holds one conflict's sides at a time. A
+/// conflict it resolves is sent as `DiffItem::Resolved`, holding the source
+/// side's change and the change it resolves to.
 ///
 /// The text merge is boxed. Only a conflict with auto-resolve on reaches it,
 /// and inline it would make the step as large as the merge for every item.
@@ -5376,10 +5378,13 @@ fn emit_diff_item_with_auto_resolve(
 ) -> impl Future<Output = Result<(), BranchError>> + '_ {
     async move {
         if auto_resolve
-            && let DiffItem::Conflict(pair) = &item
+            && let DiffItem::Conflict(pair) = &mut item
             && let Some(resolved) = Box::pin(try_auto_resolve_conflict(&pair.0, &pair.1)).await?
         {
-            item = DiffItem::Change(resolved);
+            pair.1 = resolved;
+            if let DiffItem::Conflict(pair) = item {
+                item = DiffItem::Resolved(pair);
+            }
         }
         let permit = tx
             .reserve()
@@ -5628,7 +5633,7 @@ pub async fn diff3_collect(
 /// adoption and gives the unmodified walk. `link_settlement` says what
 /// settles two links both sides put at one path.
 #[allow(clippy::too_many_arguments)]
-pub async fn diff3_collect_with_graft(
+pub fn diff3_collect_with_graft(
     repository: Arc<RepositoryContext>,
     source_branch: BranchId,
     source_revision: Hash,
@@ -5639,7 +5644,41 @@ pub async fn diff3_collect_with_graft(
     auto_resolve: bool,
     graft_view: Option<Arc<crate::filter::Filter>>,
     link_settlement: revision::LinkSettlement,
-) -> Result<DiffResult, BranchError> {
+) -> impl Future<Output = Result<DiffResult, BranchError>> {
+    futures::FutureExt::map(
+        diff3_collect_into(
+            repository,
+            source_branch,
+            source_revision,
+            target_branch,
+            target_revision,
+            path,
+            include_same,
+            auto_resolve,
+            graft_view,
+            link_settlement,
+            revision::Dropped,
+        ),
+        |collected| collected.map(|(diff, _)| diff),
+    )
+}
+
+/// `diff3_collect_with_graft`, also answering `resolved_sources`, extended with the source side's
+/// change of each conflict the auto-resolve resolves, in the order of the changes they resolve to.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn diff3_collect_into<S: Extend<NodeChange>>(
+    repository: Arc<RepositoryContext>,
+    source_branch: BranchId,
+    source_revision: Hash,
+    target_branch: BranchId,
+    target_revision: Hash,
+    path: Option<RelativePath>,
+    include_same: bool,
+    auto_resolve: bool,
+    graft_view: Option<Arc<crate::filter::Filter>>,
+    link_settlement: revision::LinkSettlement,
+    mut resolved_sources: S,
+) -> Result<(DiffResult, S), BranchError> {
     let (summary, items) = crate::util::collect_stream::collect_stream_with_summary(|tx| {
         diff3(
             repository,
@@ -5656,7 +5695,8 @@ pub async fn diff3_collect_with_graft(
         )
     })
     .await?;
-    Ok(revision::diff_result_from_summary_and_items(summary, items))
+    let diff = revision::diff_result_from_summary_and_items(summary, items, &mut resolved_sources);
+    Ok((diff, resolved_sources))
 }
 
 /// Where two branches meet according to their branch stacks.

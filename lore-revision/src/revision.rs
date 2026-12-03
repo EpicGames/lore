@@ -201,8 +201,12 @@ pub struct DiffResult {
 }
 
 /// One item emitted on the sender by a streaming 3-way diff: a single per-path
-/// `Change`, or a `Conflict` pair (source-side change, target-side change).
-/// Mirrors the `oneof payload` shape of `lore.thin_client.v1.RevisionDiffResponse`.
+/// `Change`, a `Conflict` pair (source-side change, target-side change), or
+/// `Resolved`: a conflict the branch diff's auto-resolve resolved, as the
+/// source-side change and the change it resolves to, in the conflict's box.
+/// `Change` and `Conflict` mirror the `oneof payload` shape of
+/// `lore.thin_client.v1.RevisionDiffResponse`, which sends `Resolved` as the
+/// `change` it resolves to.
 ///
 /// `Conflict` boxes its pair so that `Change` (the hot path) does not pay
 /// the inline-pair padding cost on every send. `Change` itself stays
@@ -213,6 +217,7 @@ pub struct DiffResult {
 pub enum DiffItem {
     Change(NodeChange),
     Conflict(Box<(NodeChange, NodeChange)>),
+    Resolved(Box<(NodeChange, NodeChange)>),
 }
 
 /// Per-conflict history-walk result, returned by tasks spawned in the
@@ -669,6 +674,7 @@ pub async fn diff3_with_source_cap(
             // actually from the target state to the source current
             // latest state.
             change.from = target_conflict.to.clone();
+            change.flags |= change::Flags::FromTarget;
             joined_changes.push(change);
         } else {
             lore_debug!(
@@ -1019,10 +1025,9 @@ async fn replacement_conflict(
     let base = mount_node_change_state(repository, state_base, path).await;
     let source = mount_node_change_state(repository, state_source, path).await;
     let target = mount_node_change_state(repository, state_target, path).await;
-    (
-        mount_conflict_change(base.clone(), source),
-        mount_conflict_change(base, target),
-    )
+    let mut target = mount_conflict_change(base.clone(), target);
+    target.flags |= change::Flags::ToTarget;
+    (mount_conflict_change(base, source), target)
 }
 
 /// The node `state` holds at `path`, which is the link node itself where the path ends at a mount
@@ -1156,7 +1161,8 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
                 }
                 // The walk lists the moved path too where the source changed it, and joins it
                 // there.
-                (FileAction::Delete, Some(moved)) => {
+                (FileAction::Delete, Some(mut moved)) => {
+                    moved.flags |= change::Flags::ToTarget;
                     joined.target_moves.push(moved);
                     continue;
                 }
@@ -1371,21 +1377,35 @@ fn holds_node(target: &NodeChange, source: &NodeChange) -> bool {
         && target.to.address.context == source.from.address.context
 }
 
-/// The target node `target` names, standing at `path` and read through `side`'s repository.
+/// One of the two sides of a change.
+#[derive(Clone, Copy)]
+enum ChangeSide {
+    From,
+    To,
+}
+
+/// Puts the `side` side of `change` onto the target node `target` names, standing at `path` and
+/// read through that side's repository, and marks the side as one in the target revision.
 fn on_target(
-    side: &change::NodeChangeState,
+    change: &mut NodeChange,
+    side: ChangeSide,
     target: &change::NodeChangeState,
     path: &RelativePath,
-) -> change::NodeChangeState {
-    change::NodeChangeState {
+) {
+    let (state, in_target) = match side {
+        ChangeSide::From => (&mut change.from, change::Flags::FromTarget),
+        ChangeSide::To => (&mut change.to, change::Flags::ToTarget),
+    };
+    *state = change::NodeChangeState {
         mapping: state::NodeMapping {
-            repository: side.mapping.repository.clone(),
+            repository: state.mapping.repository.clone(),
             state: target.mapping.state.clone(),
             path: path.clone(),
             node: target.mapping.node,
         },
         ..target.clone()
-    }
+    };
+    change.flags |= in_target;
 }
 
 /// Puts `change`, the source's change of a node the target changed too, onto the target's node:
@@ -1399,9 +1419,9 @@ fn onto_target_node(
     takes_content: bool,
     mode: Option<u16>,
 ) {
-    change.from = on_target(&change.from, &target.to, target.path());
+    on_target(change, ChangeSide::From, &target.to, target.path());
     if takes_content {
-        change.to = on_target(&change.to, &target.to, at);
+        on_target(change, ChangeSide::To, &target.to, at);
     } else {
         change.to.mapping.path = at.clone();
     }
@@ -1420,14 +1440,16 @@ enum Settled {
     Conflict,
 }
 
-/// Records `source` and `target` as a pair of changes that conflict.
+/// Records `source` and `target` as a pair of changes that conflict, each keeping which revision
+/// each of its sides is in.
 fn push_conflict(
     conflicts: &mut Vec<(NodeChange, NodeChange)>,
     mut source: NodeChange,
     mut target: NodeChange,
 ) {
-    source.flags = change::Flags::Conflict;
-    target.flags = change::Flags::Conflict;
+    let sides = change::Flags::FromTarget | change::Flags::ToTarget;
+    source.flags = (source.flags & sides) | change::Flags::Conflict;
+    target.flags = (target.flags & sides) | change::Flags::Conflict;
     conflicts.push((source, target));
 }
 
@@ -1940,15 +1962,17 @@ impl Joined {
     /// by path. The same move on both sides conflicts only where both edit the file, and is kept
     /// in [`Self::renamed_alike`] where it renames a directory only in case. Where the links' rows
     /// settle them, two links to one repository put where no link stood give way to the
-    /// target's. Any other pair settles as [`settle_at_path`] settles it.
+    /// target's. Any other pair settles as [`settle_at_path`] settles it. Marks `target_change`
+    /// as a change on the target's revision.
     #[lore_macro::test_pub]
     async fn join(
         &mut self,
         source_changes: &[NodeChange],
-        target_change: NodeChange,
+        mut target_change: NodeChange,
         at: Result<usize, usize>,
         include_same: bool,
     ) -> Result<(), StateError> {
+        target_change.flags |= change::Flags::ToTarget;
         let Ok(index) = at else {
             if target_change.relocated_from().is_some() {
                 self.target_moves.push(target_change);
@@ -2368,7 +2392,7 @@ impl<'a> MovePairing<'a> {
                 followed.push((other, index, target.path().clone()));
             } else if source.action == FileAction::Delete {
                 let mut source = source.clone();
-                source.from = on_target(&source.from, &target.to, target.path());
+                on_target(&mut source, ChangeSide::From, &target.to, target.path());
                 source.to.mapping.path = target.path().clone();
                 push_conflict(self.conflicts, source, target.clone());
                 let below = indices_below(self.sources, self.sources[other].path().as_str());
@@ -2445,8 +2469,9 @@ impl<'a> MovePairing<'a> {
             if let Some(other) = indices_below(self.targets, source.path().as_str())
                 .find(|&other| self.target_gone[other])
             {
-                self.sources[index].from.mapping.state =
-                    self.targets[other].to.mapping.state.clone();
+                let source = &mut self.sources[index];
+                source.from.mapping.state = self.targets[other].to.mapping.state.clone();
+                source.flags |= change::Flags::FromTarget;
             }
         }
     }
@@ -2564,15 +2589,30 @@ pub async fn diff3_collect(
         diff3(repository, base, source, target, path, include_same, tx)
     })
     .await?;
-    Ok(diff_result_from_summary_and_items(summary, items))
+    Ok(diff_result_from_summary_and_items(
+        summary,
+        items,
+        &mut Dropped,
+    ))
 }
 
-/// Re-assemble a `DiffResult` from a drained streaming `diff3` output.
-/// Used by both `revision::diff3_collect` and `branch::diff3_collect`
-/// after `collect_stream_with_summary` returns.
+/// Keeps none of the changes it is extended with: what a collected 3-way diff keeps of the source
+/// side of each conflict its auto-resolve resolved, for a caller that reads none of them.
+pub(crate) struct Dropped;
+
+impl Extend<NodeChange> for Dropped {
+    fn extend<T: IntoIterator<Item = NodeChange>>(&mut self, _changes: T) {}
+}
+
+/// Re-assemble a `DiffResult` from a drained streaming `diff3` output, each
+/// auto-resolved conflict as the change it resolves to, its source-side change
+/// added to `resolved_sources` in the order of the changes. Used by both
+/// `revision::diff3_collect` and `branch::diff3_collect` after
+/// `collect_stream_with_summary` returns.
 pub(crate) fn diff_result_from_summary_and_items(
     summary: Diff3Summary,
     items: Vec<DiffItem>,
+    resolved_sources: &mut impl Extend<NodeChange>,
 ) -> DiffResult {
     let mut diff = DiffResult {
         base: summary.base,
@@ -2585,6 +2625,11 @@ pub(crate) fn diff_result_from_summary_and_items(
         match item {
             DiffItem::Change(c) => diff.changes.push(c),
             DiffItem::Conflict(pair) => diff.conflicts.push(*pair),
+            DiffItem::Resolved(pair) => {
+                let (source, resolved) = *pair;
+                resolved_sources.extend(Some(source));
+                diff.changes.push(resolved);
+            }
         }
     }
     diff

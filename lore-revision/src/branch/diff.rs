@@ -7,6 +7,7 @@ use lore_error_set::prelude::*;
 
 use crate::branch;
 use crate::branch::BranchError;
+use crate::change;
 use crate::change::NodeChange;
 use crate::errors::absent_unless_refused;
 use crate::file;
@@ -16,6 +17,7 @@ use crate::file::diff::DiffSide;
 use crate::lore::BranchId;
 use crate::lore::execution_context;
 use crate::repository::RepositoryContext;
+use crate::revision;
 use crate::revision::DiffResult;
 use crate::state;
 use crate::state::State;
@@ -63,20 +65,25 @@ const SIDE_NAMES: Diff3SideNames = Diff3SideNames {
 /// against the base of the diff.
 ///
 /// The patch reads the target branch's latest as its source and the source branch's latest as
-/// its target, as a three-way file diff from the one to the other does.
+/// its target, as a three-way file diff from the one to the other does. A change the diff's
+/// auto-resolve resolved a conflict to gets the patch of the merge of the conflict, read with the
+/// source branch's change of it, which `resolved_sources` holds sorted by path.
 struct Diff3Patch {
     repository: Arc<RepositoryContext>,
     state_source: Arc<State>,
     state_target: Arc<State>,
     state_base: Arc<State>,
+    resolved_sources: Vec<NodeChange>,
     options: DiffOptions,
 }
 
 impl Diff3Patch {
-    /// The patches of `diff`, reading its revisions from `repository`.
+    /// The patches of `diff`, reading its revisions from `repository`. `resolved_sources` holds
+    /// the source branch's change of each conflict the diff's auto-resolve resolved.
     async fn new(
         repository: Arc<RepositoryContext>,
         diff: &DiffResult,
+        mut resolved_sources: Vec<NodeChange>,
         options: DiffOptions,
     ) -> Result<Self, BranchError> {
         let state_source = State::deserialize(repository.clone(), diff.target)
@@ -88,33 +95,61 @@ impl Diff3Patch {
         let state_base = State::deserialize(repository.clone(), diff.base)
             .await
             .forward::<BranchError>("reading the base state")?;
+        change::sort_by_path(&mut resolved_sources);
         Ok(Diff3Patch {
             repository,
             state_source,
             state_target,
             state_base,
+            resolved_sources,
             options,
         })
+    }
+
+    /// The source branch's change of the conflict the auto-resolve resolved to `change`, where it
+    /// resolved one to it, found by the path of `change`: the two changes of a conflict the
+    /// auto-resolve resolves stand at one path, as `merge::text_conflict` requires.
+    fn resolved_source(&self, change: &NodeChange) -> Option<&NodeChange> {
+        if !change.flags.is_conflict_automerged() {
+            return None;
+        }
+        self.resolved_sources
+            .binary_search_by(|source| source.path().as_str().cmp(change.path().as_str()))
+            .ok()
+            .map(|index| &self.resolved_sources[index])
     }
 }
 
 impl FollowDiffItem for Diff3Patch {
-    fn follow_change(
-        &self,
-        change: &NodeChange,
-    ) -> impl Future<Output = Result<(), BranchError>> + Send {
-        futures::FutureExt::map(
-            file::diff::emit_diff3_changes(
-                self.repository.clone(),
-                &self.state_source,
-                DiffSide::Revision(&self.state_target),
-                &self.state_base,
-                std::slice::from_ref(change),
-                &[],
-                self.options,
-            ),
-            |diffed| diffed.forward::<BranchError>("diffing the changed file's content"),
-        )
+    async fn follow_change(&self, change: &NodeChange) -> Result<(), BranchError> {
+        let target = DiffSide::Revision(&self.state_target);
+        match self.resolved_source(change) {
+            Some(source) => {
+                file::diff::emit_diff3_resolved(
+                    self.repository.clone(),
+                    &self.state_source,
+                    target,
+                    &self.state_base,
+                    source,
+                    change,
+                    self.options,
+                )
+                .await
+            }
+            None => {
+                file::diff::emit_diff3_changes(
+                    self.repository.clone(),
+                    &self.state_source,
+                    target,
+                    &self.state_base,
+                    std::slice::from_ref(change),
+                    &[],
+                    self.options,
+                )
+                .await
+            }
+        }
+        .forward::<BranchError>("diffing the changed file's content")
     }
 
     fn follow_conflict(
@@ -152,7 +187,8 @@ pub fn diff(
         target,
         path,
         auto_resolve,
-        async |_diff: &DiffResult| Ok(NoPatch),
+        revision::Dropped,
+        async |_diff: &DiffResult, _resolved_sources| Ok(NoPatch),
     )
 }
 
@@ -173,18 +209,24 @@ pub fn diff_with_patches(
         target,
         path,
         auto_resolve,
-        async move |diff: &DiffResult| Diff3Patch::new(patch_repository, diff, options).await,
+        Vec::new(),
+        async move |diff: &DiffResult, resolved_sources| {
+            Diff3Patch::new(patch_repository, diff, resolved_sources, options).await
+        },
     )
 }
 
-/// [`diff`], where `prepare` makes from the diff's result what follows each item's event.
-async fn diff_following<F: FollowDiffItem>(
+/// [`diff`], where `prepare` makes what follows each item's event from the diff's result and from
+/// `resolved_sources`, to which the source branch's change of each conflict the auto-resolve
+/// resolves is added.
+async fn diff_following<F: FollowDiffItem, S: Extend<NodeChange>>(
     repository: Arc<RepositoryContext>,
     source: String,
     target: String,
     path: String,
     auto_resolve: bool,
-    prepare: impl AsyncFnOnce(&DiffResult) -> Result<F, BranchError>,
+    resolved_sources: S,
+    prepare: impl AsyncFnOnce(&DiffResult, S) -> Result<F, BranchError>,
 ) -> Result<(), BranchError> {
     let source_branch = if source.is_empty() {
         let (_revision, branch) =
@@ -315,7 +357,7 @@ async fn diff_following<F: FollowDiffItem>(
     let target_name = target_metadata
         .map_or_default(|metadata| branch::name(&metadata).unwrap_or_default().to_string());
 
-    let diff = branch::diff3_collect(
+    let (diff, resolved_sources) = branch::diff3_collect_into(
         repository,
         source_branch.id,
         source_latest,
@@ -324,11 +366,15 @@ async fn diff_following<F: FollowDiffItem>(
         path,
         false, /* Do not include identical changes */
         auto_resolve,
+        None,
+        revision::LinkSettlement::Tree,
+        resolved_sources,
     )
     .await?;
 
     send_diff_events(
         diff,
+        resolved_sources,
         source_branch.id,
         source_name,
         target_branch.id,
@@ -339,21 +385,22 @@ async fn diff_following<F: FollowDiffItem>(
 }
 
 /// Sends the events of `diff`, each item's event followed by what the strategy `prepare` makes
-/// from the diff sends for it.
+/// from the diff and `resolved_sources` sends for it.
 ///
 /// A phase of its own, so that what it holds across its two awaits is not reserved in every
 /// state of the diff. Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
-fn send_diff_events<F: FollowDiffItem>(
+fn send_diff_events<F: FollowDiffItem, S>(
     diff: DiffResult,
+    resolved_sources: S,
     source_branch: BranchId,
     source_name: String,
     target_branch: BranchId,
     target_name: String,
-    prepare: impl AsyncFnOnce(&DiffResult) -> Result<F, BranchError>,
+    prepare: impl AsyncFnOnce(&DiffResult, S) -> Result<F, BranchError>,
 ) -> impl Future<Output = Result<(), BranchError>> {
     async move {
-        let follow = prepare(&diff).await?;
+        let follow = prepare(&diff, resolved_sources).await?;
         branch::dispatch_diff_events(
             &diff,
             source_branch,

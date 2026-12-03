@@ -23,6 +23,6 @@ type: breaking
 - `lore-revision`: Fixed merges treating some text files holding four-byte characters, such as emoji, as binary.
   Diffs, and merges of small files, treat a file ending in one or two bytes that start no character as binary, as
   they treat other content that is not UTF-8.
-- `lore-revision`: Fixed `lore file diff` reporting a file whose lookup in a revision failed, for example offline or on
+- `lore-revision`: Fixed `lore file diff` reporting a file whose read in a revision failed, for example offline or on
   a cancel, as missing, which made `--diff3` compare the file against an empty side. The diff now fails with the
-  lookup's error.
+  read's error.

@@ -3,6 +3,9 @@
 
 import pytest
 from link_helpers import (
+    DEFAULT_LINK_MOUNT,
+    DEFAULT_LINKED_FILE,
+    DEFAULT_PARENT_FILE,
     add_a_link,
     changed_paths,
     changes_at_mount,
@@ -14,7 +17,7 @@ from link_helpers import (
     remove_link,
     update_link,
 )
-from test_utils import status_by_path, unstaged_actions
+from test_utils import status_by_path, unstaged_actions, without_lines
 from thin_client import (
     ACTION_ADD,
     ACTION_DELETE,
@@ -671,3 +674,33 @@ def test_thin_client_three_way_diff_partitions_pin_moved_over_unchanged_content(
         f"The moved pin names revisions of {link_repo.get_id()}, so the stream "
         f"must announce it, got {partitions}"
     )
+
+
+@pytest.mark.smoke
+def test_branch_diff_file_diff_patches_a_linked_file_the_source_branch_repins(
+    new_lore_repo,
+):
+    """A branch that repins a link to a revision editing a linked file gets that file's patch from
+    `lore branch diff --file-diff`, read from the linked repository: the patch `lore file diff
+    --diff3` prints from the target branch's latest to the source branch's."""
+    parent, link_repo = make_parent_with_link(
+        new_lore_repo, link_files={"linked.txt": "before\n"}
+    )
+    link_repo.write_commit_push("Edit the linked file", {"linked.txt": "after\n"})
+    pin = link_repo.branch_info().local_latest
+
+    parent.branch_create("feature-branch")
+    update_link(parent, DEFAULT_LINK_MOUNT, pin=pin)
+    feature = parent.revision_info().signature
+    parent.branch_switch("main")
+    parent.write_commit_push("Main changes", {DEFAULT_PARENT_FILE: "main\n"})
+    main = parent.revision_info().signature
+
+    listed = parent.branch_diff("main", source="feature-branch")
+    patched = parent.branch_diff("main", source="feature-branch", file_diff=True)
+    patches = parent.file_diff(
+        DEFAULT_LINKED_FILE, source=main, target=feature, diff3=True
+    )
+
+    assert "-before" in patches and "+after" in patches, patches
+    assert without_lines(patched, listed) == patches.splitlines(), patched

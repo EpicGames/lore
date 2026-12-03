@@ -169,6 +169,7 @@ async fn diff(
     for item in items {
         match item {
             DiffItem::Change(change) => changes.push(describe(&change)),
+            DiffItem::Resolved(pair) => panic!("A resolved conflict: {pair:?}"),
             DiffItem::Conflict(pair) => {
                 let (source, target) = *pair;
                 conflicts.push(format!("{} | {}", describe(&source), describe(&target)));
@@ -225,7 +226,7 @@ async fn the_same_repository_linked_on_both_sides_where_no_link_stood_leaves_the
 
 /// The conflict a 3-way diff reports for the mount `shared`.
 const MOUNT_CONFLICT: &str =
-    "Keep Flags(Merge | Conflict) shared | Keep Flags(Merge | Conflict) shared";
+    "Keep Flags(Merge | Conflict) shared | Keep Flags(Merge | Conflict | ToTarget) shared";
 
 /// Where the tree settles two links, as for a push, a cherry-pick or a revert, links to one
 /// repository at two pins conflict at the mount where they replaced a folder, and at the link
@@ -243,7 +244,7 @@ async fn the_same_repository_linked_at_two_pins_conflicts_where_the_tree_settles
                 (
                     vec![],
                     vec![
-                        "Add Flags(Merge | Conflict) shared | Add Flags(Merge | Conflict) shared"
+                        "Add Flags(Merge | Conflict) shared | Add Flags(Merge | Conflict | ToTarget) shared"
                             .to_string()
                     ]
                 ),
@@ -262,7 +263,7 @@ async fn a_folder_replaced_otherwise_on_each_side_conflicts_at_the_mount() {
         .scope(setup_test_execution(), async {
             type Sides = fn(RepositoryId, RepositoryId, Hash, Hash) -> (Side, Side);
             let moved_out =
-                "Delete Flags(Merge | Conflict) a.txt | Move Flags(Merge | Conflict) a.txt";
+                "Delete Flags(Merge | Conflict | FromTarget) a.txt | Move Flags(Merge | Conflict | ToTarget) a.txt";
             // Each case with the conflicts besides the mount's, as given and swapped.
             let cases: [(&str, Sides, [&[&str]; 2]); 3] = [
                 (

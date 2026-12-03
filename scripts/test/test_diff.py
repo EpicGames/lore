@@ -10,6 +10,7 @@ from error_types import LoreException
 from lore import Lore
 from lore_parsers import parse_jsonl
 from lore_parsers import parse_status_json
+from test_utils import without_lines
 
 logger = logging.getLogger(__name__)
 
@@ -2098,19 +2099,6 @@ def test_branch_diff_lists_a_file_the_branch_added_again(new_lore_repo):
     assert "Top.txt" not in output, output
 
 
-def _without_lines(output: str, listed: str) -> list[str]:
-    """The lines of `output` without the lines of `listed`, which `output` holds in order."""
-    remaining = listed.splitlines()
-    kept = []
-    for line in output.splitlines():
-        if remaining and line == remaining[0]:
-            remaining.pop(0)
-        else:
-            kept.append(line)
-    assert not remaining, f"{remaining} missing from:\n{output}"
-    return kept
-
-
 @pytest.mark.smoke
 def test_revision_diff_file_diff_prints_the_file_diff_patches(new_lore_repo):
     """`lore revision diff --file-diff` prints, besides each listed file, the patch
@@ -2146,7 +2134,7 @@ def test_revision_diff_file_diff_prints_the_file_diff_patches(new_lore_repo):
             base, target=target, file_diff=True, offline=True, **options
         )
         patches = repo.file_diff(source=base, target=target, offline=True, **options)
-        assert _without_lines(patched, listed) == patches.splitlines(), patched
+        assert without_lines(patched, listed) == patches.splitlines(), patched
         outputs.append(patched)
     assert len(set(outputs)) == len(outputs), outputs
 
@@ -2205,7 +2193,7 @@ def test_branch_diff_file_diff_prints_the_file_diff3_patches(new_lore_repo):
             **options,
         )
         assert "+Line 05 (feature)" in patches, patches
-        assert _without_lines(patched, listed) == patches.splitlines(), patched
+        assert without_lines(patched, listed) == patches.splitlines(), patched
         outputs.append(patched)
     assert len(set(outputs)) == len(outputs), outputs
 

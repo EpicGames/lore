@@ -13,6 +13,7 @@ use lore_proto::lore::thin_client::v1::RevisionDiffResponse;
 use lore_proto::lore::thin_client::v1::revision_diff_response::Payload;
 use lore_revision::branch;
 use lore_revision::branch::BranchError;
+use lore_revision::change::NodeChange;
 use lore_revision::diff::diff_revision_paths;
 use lore_revision::link;
 use lore_revision::lore::BranchId;
@@ -578,13 +579,16 @@ async fn run_three_way(
         })?;
         let payload = match item {
             DiffItem::Change(change) => {
-                let Ok(index) = partitions
-                    .resolve_or_announce(change.content_repository_id(), tx)
-                    .await
-                else {
+                let Some(payload) = change_payload(&mut partitions, &change, tx).await else {
                     return Ok(());
                 };
-                Payload::Change(node_change_to_diff_change(&change, index).await)
+                payload
+            }
+            DiffItem::Resolved(pair) => {
+                let Some(payload) = change_payload(&mut partitions, &pair.1, tx).await else {
+                    return Ok(());
+                };
+                payload
             }
             DiffItem::Conflict(pair) => {
                 let Ok(index_from) = partitions
@@ -783,6 +787,22 @@ async fn send_payload(
         return SendOutcome::ReceiverDropped;
     }
     SendOutcome::Sent
+}
+
+/// The payload of `change`, its partition announced on `tx` first where it is new, or `None`
+/// where the receiver is gone.
+async fn change_payload(
+    partitions: &mut PartitionTable,
+    change: &NodeChange,
+    tx: &mpsc::Sender<Result<RevisionDiffResponse, Status>>,
+) -> Option<Payload> {
+    let index = partitions
+        .resolve_or_announce(change.content_repository_id(), tx)
+        .await
+        .ok()?;
+    Some(Payload::Change(
+        node_change_to_diff_change(change, index).await,
+    ))
 }
 
 impl PartitionTable {

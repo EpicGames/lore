@@ -7533,7 +7533,7 @@ mod tests {
             stage_paths(&case.repository, &root, &["."], true, true).await;
             let copy = merge_copies(&case.path);
             let (reached, mut steps) = tokio::sync::mpsc::unbounded_channel();
-            let _held = lore_revision::test_util::hold_commit_reads(case.repository.id, reached);
+            let _held = lore_revision::test_util::hold_reads(case.repository.id, reached);
             let repository = case.repository.clone();
             let mut commit = lore_base::lore_spawn!(async move {
                 commit::commit_boxed(
@@ -7550,7 +7550,8 @@ mod tests {
                     committed = &mut commit => break committed.expect("The commit task failed"),
                     step = steps.recv() => step,
                 };
-                let Some((lore_revision::test_util::CommitStep::FileFound(path), answer)) = step
+                let Some((lore_revision::test_util::ReadStep::CommitFileFound(path), answer)) =
+                    step
                 else {
                     continue;
                 };

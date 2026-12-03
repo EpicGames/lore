@@ -597,69 +597,70 @@ pub(crate) async fn looking_up_identity() {
     stop_where_held(&IDENTITY_LOOKUP_HOLD, ()).await;
 }
 
-/// A point of a commit where a commit of a repository held by [`hold_commit_reads`] stops.
+/// A point of a read of a repository's files where a read held by [`hold_reads`] stops.
 #[derive(Clone, Debug)]
-pub enum CommitStep {
-    /// The commit has found the file at this path in the working tree and not yet read it.
-    FileFound(crate::util::path::RelativePath),
+pub enum ReadStep {
+    /// A commit has found the file at this path in the working tree and not yet read it.
+    CommitFileFound(crate::util::path::RelativePath),
+    /// A patch has not yet read the side of its file that stands at this path.
+    PatchSide(crate::util::path::RelativePath),
 }
 
-/// Where a commit held by [`hold_commit_reads`] reports each step it reaches, with the sender a
-/// test answers on to let it go on. A dropped sender lets it go on.
-pub type CommitStepped =
-    tokio::sync::mpsc::UnboundedSender<(CommitStep, tokio::sync::oneshot::Sender<()>)>;
+/// Where a read held by [`hold_reads`] reports each step it reaches, with the sender a test answers
+/// on to let it go on. A dropped sender lets it go on.
+pub type ReadStepped =
+    tokio::sync::mpsc::UnboundedSender<(ReadStep, tokio::sync::oneshot::Sender<()>)>;
 
-/// The holds of commits tests make, each with its key, the repository it holds and where it
-/// reports.
-static COMMIT_HOLDS: std::sync::Mutex<Vec<(usize, RepositoryId, CommitStepped)>> =
+/// The holds of reads tests make, each with its key, the repository it holds and where it reports.
+static READ_HOLDS: std::sync::Mutex<Vec<(usize, RepositoryId, ReadStepped)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// How many holds [`COMMIT_HOLDS`] holds, read before the lock is taken.
-static COMMIT_HOLDS_LIVE: AtomicUsize = AtomicUsize::new(0);
+/// How many holds [`READ_HOLDS`] holds, read before the lock is taken.
+static READ_HOLDS_LIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// The key of the next hold [`hold_commit_reads`] makes.
-static COMMIT_HOLD_KEYS: AtomicUsize = AtomicUsize::new(0);
+/// The key of the next hold [`hold_reads`] makes.
+static READ_HOLD_KEYS: AtomicUsize = AtomicUsize::new(0);
 
-/// Stops each commit of `repository` at every [`CommitStep`] it reaches, in any of its tasks, while
-/// the guard it answers lives: the step is sent on `reached` with a sender, on which the test
-/// answers to let the commit go on. Keyed by the repository, so tests with repositories of their
-/// own don't see each other's. Where several holds name one repository, the first one made gets
-/// the steps.
+/// Stops each read of the files of `repository` at every [`ReadStep`] it reaches, in any of its
+/// tasks, while the guard it answers lives: the step is sent on `reached` with a sender, on which
+/// the test answers to let the read go on. Keyed by the repository, so tests with repositories of
+/// their own don't see each other's. Where several holds name one repository, the first one made
+/// gets the steps.
 #[must_use]
-pub fn hold_commit_reads(repository: RepositoryId, reached: CommitStepped) -> CommitHeld {
-    let key = COMMIT_HOLD_KEYS.fetch_add(1, Ordering::Relaxed);
-    COMMIT_HOLDS
+pub fn hold_reads(repository: RepositoryId, reached: ReadStepped) -> ReadsHeld {
+    let key = READ_HOLD_KEYS.fetch_add(1, Ordering::Relaxed);
+    READ_HOLDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((key, repository, reached));
-    COMMIT_HOLDS_LIVE.fetch_add(1, Ordering::AcqRel);
-    CommitHeld(key)
+    READ_HOLDS_LIVE.fetch_add(1, Ordering::AcqRel);
+    ReadsHeld(key)
 }
 
-/// Ends a [`hold_commit_reads`] when dropped.
-pub struct CommitHeld(usize);
+/// Ends a [`hold_reads`] when dropped.
+pub struct ReadsHeld(usize);
 
-impl Drop for CommitHeld {
+impl Drop for ReadsHeld {
     fn drop(&mut self) {
-        let mut holds = COMMIT_HOLDS
+        let mut holds = READ_HOLDS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let held = holds.len();
         holds.retain(|(key, _, _)| *key != self.0);
         if holds.len() != held {
-            COMMIT_HOLDS_LIVE.fetch_sub(1, Ordering::AcqRel);
+            READ_HOLDS_LIVE.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
 
-/// Stops this task at the step `step` builds, of a commit of `repository`, where a test holds its
-/// commits with [`hold_commit_reads`], until the test answers. The step is built only for a held
+/// Stops this task at the step `step` builds, of a read of the files of `repository`, where a test
+/// holds its reads with [`hold_reads`], until the test answers. The step is built only for a held
 /// repository.
-pub(crate) async fn commit_step(repository: RepositoryId, step: impl FnOnce() -> CommitStep) {
-    if COMMIT_HOLDS_LIVE.load(Ordering::Acquire) == 0 {
+pub(crate) async fn read_step(repository: RepositoryId, step: impl FnOnce() -> ReadStep) {
+    if READ_HOLDS_LIVE.load(Ordering::Acquire) == 0 {
         return;
     }
-    let reached = COMMIT_HOLDS
+    let reached = READ_HOLDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
