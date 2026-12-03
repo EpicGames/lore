@@ -1099,12 +1099,13 @@ async fn deletes_marked(
     deletes
 }
 
-/// Under one view, a walk reports no add or delete of a directory whose emptiness the revision
-/// changes, placing directories or not: the view keeps a directory or excludes it whatever it
-/// holds, as under `*.bat`, which keeps `a/b`, and under `/*/` and `!/*/**/*.txt`, which
-/// excludes it.
+/// Under one view, a walk placing directories adds a directory the revision empties where the
+/// view keeps it and nothing it held was placed, as under `*.bat`, which keeps `a/b`, and deletes
+/// it where the revision fills it with nothing placed. It reports nothing where the view excludes
+/// the directory, as under `/*/` and `!/*/**/*.txt`, nor where what it held was placed, as with
+/// no view. A walk not placing directories reports no such change.
 #[tokio::test]
-async fn a_walk_under_one_view_reports_no_directory_whose_emptiness_changes() {
+async fn a_walk_placing_directories_reports_where_emptiness_changes_a_directory_s_creation() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
     LORE_CONTEXT
         .scope(execution, async move {
@@ -1112,23 +1113,32 @@ async fn a_walk_under_one_view_reports_no_directory_whose_emptiness_changes() {
             let emptied = (&["top.txt"][..], &["a/b"][..]);
             let kept_below = (&["a/b/sub/x.txt", "top.txt"][..], &[][..]);
             let cases = [
-                (&["*.bat"][..], held, emptied),
-                (&["*.bat"][..], emptied, held),
-                (&["/*/", "!/*/**/*.txt"][..], held, emptied),
-                (&["/*/", "!/*/**/*.txt"][..], emptied, held),
-                (&["/*/", "!/*/**/*.txt"][..], emptied, kept_below),
-                (&[][..], held, emptied),
+                (&["*.bat"][..], held, emptied, Some("A")),
+                (&["*.bat"][..], emptied, held, Some("D")),
+                (&["/*/", "!/*/**/*.txt"][..], held, emptied, None),
+                (&["/*/", "!/*/**/*.txt"][..], emptied, held, None),
+                (&["/*/", "!/*/**/*.txt"][..], emptied, kept_below, None),
+                (&[][..], held, emptied, None),
             ];
-            for (index, (rules, from, to)) in cases.into_iter().enumerate() {
+            for (index, (rules, from, to, placed)) in cases.into_iter().enumerate() {
                 let repository = repository_under_view(&immutable, &mutable, rules);
                 let from = committed_tree(&repository, from.0, from.1).await;
                 let to = committed_tree(&repository, to.0, to.1).await;
-                for flags in [DiffFlags::PlacesDirectories, DiffFlags::empty()] {
-                    let reported =
-                        walk_flagged(&repository, &from, &to, flags, FilterMode::Full).await;
-                    assert!(
-                        reported.iter().all(|(_, path)| path != "a/b"),
-                        "case {index}, {flags:?}: {reported:?}"
+                for (flags, expected) in [
+                    (DiffFlags::PlacesDirectories, placed),
+                    (DiffFlags::empty(), None),
+                ] {
+                    let reported: Vec<String> =
+                        walk_flagged(&repository, &from, &to, flags, FilterMode::Full)
+                            .await
+                            .into_iter()
+                            .filter(|(_, path)| path == "a/b")
+                            .map(|(action, _)| action)
+                            .collect();
+                    assert_eq!(
+                        reported,
+                        expected.into_iter().map(String::from).collect::<Vec<_>>(),
+                        "case {index}, {flags:?}"
                     );
                 }
             }
@@ -1136,11 +1146,11 @@ async fn a_walk_under_one_view_reports_no_directory_whose_emptiness_changes() {
         .await;
 }
 
-/// A walk placing directories marks a delete in a directory the view excludes that still holds a
-/// file the view keeps, and no delete in one holding only what the view excludes. A walk not
-/// placing directories marks none.
+/// A walk marks no delete in a directory the view excludes, which it never creates for itself,
+/// whether it still holds a file the view keeps, which a removal of the directory finds on disk,
+/// or only what the view excludes, placing directories or not.
 #[tokio::test]
-async fn a_walk_placing_directories_marks_a_delete_beside_a_kept_file() {
+async fn a_walk_marks_no_delete_in_a_directory_the_view_excludes() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
     LORE_CONTEXT
         .scope(execution, async move {
@@ -1152,13 +1162,10 @@ async fn a_walk_placing_directories_marks_a_delete_beside_a_kept_file() {
             )
             .await;
             let to = committed_tree(&repository, &["a/b/z.txt", "c/y.bat"], &[]).await;
-            for (extra, marked) in [
-                (DiffFlags::PlacesDirectories, &["a/b/x.txt"][..]),
-                (DiffFlags::empty(), &[][..]),
-            ] {
+            for extra in [DiffFlags::PlacesDirectories, DiffFlags::empty()] {
                 let expected: Vec<(String, bool)> = ["a/b/x.txt", "c/x.txt"]
                     .iter()
-                    .map(|path| (path.to_string(), marked.contains(path)))
+                    .map(|path| (path.to_string(), false))
                     .collect();
                 assert_eq!(
                     deletes_marked(&repository, &from, &to, extra).await,
@@ -1170,34 +1177,51 @@ async fn a_walk_placing_directories_marks_a_delete_beside_a_kept_file() {
         .await;
 }
 
-/// A walk placing directories reads no kept file for a delete at the root, which no realize
-/// removes, nor for one in a directory the view keeps, which stays on disk.
+/// A walk placing directories marks a delete in a directory the view keeps and the revision holds
+/// empty, `e`, which the view creates for itself. It marks none at the root, which no realize
+/// removes, none in a directory the view keeps that holds only what the view excludes, `h`, none in
+/// one the view names, `m`, which the realize keeps by its name, and none beside a file the view
+/// keeps, `n`, which a removal of the directory finds on disk.
 #[tokio::test]
-async fn a_walk_placing_directories_reads_no_kept_file_where_the_directory_stays() {
+async fn a_walk_placing_directories_marks_a_delete_in_a_directory_created_for_itself() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
     LORE_CONTEXT
         .scope(execution, async move {
-            let repository =
-                repository_under_view(&immutable, &mutable, &["/*/", "!/*/**/*.txt", "!/n/"]);
+            let repository = repository_under_view(&immutable, &mutable, &["*.bat", "!/m/"]);
             let from = committed_tree(
                 &repository,
-                &["n/x.txt", "n/z.txt", "r.txt", "top.txt"],
+                &[
+                    "e/x.txt", "h/x.txt", "h/y.bat", "m/x.txt", "m/y.bat", "n/x.txt", "n/z.txt",
+                    "r.txt", "top.txt",
+                ],
                 &[],
             )
             .await;
-            let to = committed_tree(&repository, &["n/z.txt", "top.txt"], &[]).await;
+            let to = committed_tree(
+                &repository,
+                &["h/y.bat", "m/y.bat", "n/z.txt", "top.txt"],
+                &["e"],
+            )
+            .await;
             assert_eq!(
                 deletes_marked(&repository, &from, &to, DiffFlags::PlacesDirectories).await,
-                [("n/x.txt".to_string(), false), ("r.txt".to_string(), false)]
+                [
+                    ("e/x.txt".to_string(), true),
+                    ("h/x.txt".to_string(), false),
+                    ("m/x.txt".to_string(), false),
+                    ("n/x.txt".to_string(), false),
+                    ("r.txt".to_string(), false)
+                ]
             );
         })
         .await;
 }
 
-/// A walk placing directories marks a delete in a directory the view excludes that still holds a
-/// directory the view keeps, as one holding a file it keeps.
+/// A walk placing directories reads no child directory for a delete beside it, which stands on
+/// disk only for what is placed below it, and which a removal of the directory above finds: the
+/// delete in `a/b` beside the kept `a/b/c` is not marked.
 #[tokio::test]
-async fn a_walk_placing_directories_marks_a_delete_beside_a_placed_directory() {
+async fn a_walk_placing_directories_reads_no_child_directory_beside_a_delete() {
     let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
     LORE_CONTEXT
         .scope(execution, async move {
@@ -1207,7 +1231,7 @@ async fn a_walk_placing_directories_marks_a_delete_beside_a_placed_directory() {
             let to = committed_tree(&repository, &["a/b/c/k.bat"], &[]).await;
             assert_eq!(
                 deletes_marked(&repository, &from, &to, DiffFlags::PlacesDirectories).await,
-                [("a/b/x.txt".to_string(), true)]
+                [("a/b/x.txt".to_string(), false)]
             );
         })
         .await;

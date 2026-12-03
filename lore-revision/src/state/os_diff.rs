@@ -1317,7 +1317,8 @@ async fn flush_pending_dir_deletes(
 ///
 /// Materialization follows the view's directory rule: excluded children are pruned (never
 /// written), a non-excluded file or link materializes, and a directory materializes where the
-/// view keeps it ([`FilterStates::creates_directory`]) or a descendant materializes.
+/// view creates it for itself, as the revision holds it empty or the view names it
+/// ([`Filter::creates_directory`]), or a descendant materializes.
 ///
 /// Any other directory stands on disk only for what materializes below it, so its delete record
 /// is buffered in `pending` and emitted only once a materializing descendant proves it existed on
@@ -1334,7 +1335,9 @@ async fn flush_pending_dir_deletes(
 /// Under a staging intent [`stage_absent_subtree`] settles the subtree, and the answer is whether
 /// it deleted the subtree whole.
 ///
-/// A directory holding a link is never buffered: the link stays, so the directory does too.
+/// A directory holding a link is never buffered: the link stays, so the directory does too. One
+/// holding entries the view hides all of ([`hides_all_it_holds`]) materializes nothing, and isn't
+/// read.
 #[allow(clippy::too_many_arguments)]
 async fn emit_filesystem_subtree_deletes(
     state: Arc<State>,
@@ -1383,6 +1386,9 @@ async fn emit_filesystem_subtree_deletes(
     }
 
     let holds_link = LinkMountInfo::any_under(link_mounts, path);
+    if !holds_link && hides_all_it_holds(&repository, node, path, states) {
+        return Ok(false);
+    }
     if !holds_link {
         pending.push((node_id, path.clone()));
     }
@@ -1428,7 +1434,11 @@ async fn emit_filesystem_subtree_deletes(
         return Ok(true);
     }
 
-    if !states.excluded(filter_mode) && states.creates_directory() {
+    if !states.excluded(filter_mode)
+        && repository
+            .filter
+            .creates_directory(states, path, node.child().is_none())
+    {
         flush_pending_dir_deletes(&state, &repository, changes, pending, intent).await?;
         return Ok(true);
     }
@@ -1440,15 +1450,31 @@ async fn emit_filesystem_subtree_deletes(
     Ok(false)
 }
 
+/// Whether the directory `node` at `path`, with the view verdict `states`, holds entries, the view
+/// hides everything below it ([`Filter::view_hides_below`]) and doesn't create the directory for
+/// itself ([`Filter::creates_directory`]), so nothing below it, and so not the directory, was ever
+/// on disk, and a walk of its absence need not read what it holds.
+fn hides_all_it_holds(
+    repository: &RepositoryContext,
+    node: &Node,
+    path: &RelativePath,
+    states: FilterStates,
+) -> bool {
+    node.child().is_some()
+        && repository.filter.view_hides_below(states, path)
+        && !repository.filter.creates_directory(states, path, false)
+}
+
 /// Settle the deletion of the absent subtree at `node` for a staging walk, as `stage` stages an
 /// absent node ([`Absence`]), answering what it made of the node.
 ///
 /// A link stays while its mount is absent, and so does every directory on its path. A node the view
 /// excludes is not on disk, so its absence alone deletes nothing. A directory the working tree
-/// held, one the view keeps ([`FilterStates::creates_directory`]) or one holding a node it held, is
-/// deleted with everything below it, what the view excludes included, which committing drops with
-/// it, and one the view keeps and hides everything below ([`Filter::view_hides_below`]) is deleted
-/// at once, without a walk of what it holds. Where
+/// held, one the view creates for itself ([`Filter::creates_directory`]) or one holding a
+/// node it held, is deleted with everything below it, what the view excludes included, which
+/// committing drops with it. One holding entries the view hides all of ([`hides_all_it_holds`])
+/// is deleted at once where the view creates it for itself, and otherwise was never on disk,
+/// either way answered unread, unless `keeps_partial`. Where
 /// `keeps_partial`, as in a tree that registers a link, and in a directory that may hold a pending
 /// merge's change ([`holds_pending_merge_change`]), a directory stays wherever staging keeps or
 /// leaves out a node below it, as [`AbsentChildren`] says, or a link of `link_mounts` lies below
@@ -1473,11 +1499,16 @@ async fn stage_absent_subtree(
     }
     let keeps_partial = keeps_partial
         || holds_pending_merge_change(&state, NodeFlags::from_bits_retain(node.flags));
-    if node.is_directory()
-        && (keeps_partial
-            || !states.creates_directory()
-            || !repository.filter.view_hides_below(states, path))
-    {
+    let hides_below =
+        node.is_directory() && !keeps_partial && repository.filter.view_hides_below(states, path);
+    let creates = node.is_directory()
+        && repository
+            .filter
+            .creates_directory(states, path, node.child().is_none());
+    if hides_below && !creates && node.child().is_some() {
+        return Ok(Absence::NeverHeld);
+    }
+    if node.is_directory() && !(creates && hides_below) {
         match stage_absent_children(
             &state,
             &repository,
@@ -1558,7 +1589,11 @@ async fn stage_absent_children(
     if keeps_partial && !had_child && states.excluded(filter_mode) {
         return Ok(Absence::NeverHeld);
     }
-    Ok(settled.settle(states.creates_directory()))
+    Ok(settled.settle(
+        repository
+            .filter
+            .creates_directory(states, path, !had_child),
+    ))
 }
 
 /// Whether a staging walk leaves the entry `name` alone: a scratch file of the client's own making,

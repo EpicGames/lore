@@ -1697,20 +1697,95 @@ impl FilterInstance {
         if !self.reinclude.below(match_path, from, depth) {
             return from;
         }
-        let start = from as usize + 1;
-        let excludes = |line: &FilterLine| {
+        self.last_line(match_path, from as usize + 1, |line| {
             !line.negated && line.min_depth <= depth && line.hits(match_path, match_name)
-        };
+        })
+        .map_or(from, |number| number as u32)
+    }
+
+    /// The number of the last line numbered `floor` or later that `accepts` takes, among those
+    /// that can match the lowercase `path`: through the line index where the filter has one, and
+    /// otherwise all of them.
+    fn last_line(
+        &self,
+        path: &str,
+        floor: usize,
+        accepts: impl Fn(&FilterLine) -> bool,
+    ) -> Option<usize> {
         match &self.prefixes {
             None => self
                 .lines
-                .get(start..)
-                .and_then(|lines| lines.iter().rposition(excludes))
-                .map_or(from, |offset| (start + offset) as u32),
-            Some(prefixes) => prefixes
-                .last(match_path, start, |number| excludes(&self.lines[number]))
-                .map_or(from, |number| number as u32),
+                .iter()
+                .enumerate()
+                .skip(floor)
+                .rev()
+                .find(|(_, line)| accepts(line))
+                .map(|(number, _)| number),
+            Some(prefixes) => prefixes.last(path, floor, |number| accepts(&self.lines[number])),
         }
+    }
+
+    /// Whether a rule names the directory `path`: a re-inclusion that targets directories matches
+    /// it, and no exclusion after that re-inclusion matches it. A rule targets directories where it
+    /// ends in `/`, such as `!/Engine/Content/`, `!/Plugins/*/` or `!Content/`, or where it is a
+    /// path of literal components, such as `!/Engine/Content`. A rule that matches files as well,
+    /// such as `!/Plugins/**`, `!/Plugins/*` or `!Content`, names no directory, and neither does
+    /// the subtree companion of a path rule. Below an excluded parent, a rule counts only where
+    /// [`step`](Self::step) reads it there: at or after the line that decided the parent, and not
+    /// a name rule, so a rule that lost at an excluded ancestor names nothing below it.
+    ///
+    /// Reads the lines through the line index where the filter has one, and otherwise every line,
+    /// running a glob only for a re-inclusion that targets directories, and asks `parent` for the
+    /// parent's verdict only where such a rule matches `path`.
+    fn names_directory_below(
+        &self,
+        path: &impl FilterPath,
+        parent: impl FnOnce() -> FilterState,
+    ) -> bool {
+        if self.lines.is_empty() || path.is_empty() || path.as_str() == "." {
+            return false;
+        }
+        let lowercase = path.as_lowercase_str();
+        let name = path.name_lowercase();
+        let depth = component_count(lowercase);
+        let matches = |line: &FilterLine| line.min_depth <= depth && line.hits(lowercase, name);
+        let targets_directories =
+            |line: &FilterLine| line.directory || (line.compare == Compare::Text && !line.filename);
+        let names = |floor: usize, pruned: bool| {
+            self.last_line(lowercase, floor, |line| {
+                line.negated
+                    && targets_directories(line)
+                    && !(pruned && line.filename)
+                    && matches(line)
+            })
+        };
+        let Some(last) = names(0, false) else {
+            return false;
+        };
+        let parent = parent();
+        let named = if parent.excluded {
+            names(parent.decided_at as usize, true)
+        } else {
+            Some(last)
+        };
+        named.is_some_and(|named| {
+            self.last_line(lowercase, named + 1, |line| !line.negated && matches(line))
+                .is_none()
+        })
+    }
+
+    /// [`names_directory_below`](Self::names_directory_below), with the parent's verdict folded
+    /// down its ancestors as a walk steps them.
+    #[cfg(feature = "test-util")]
+    #[lore_macro::test_pub]
+    fn names_directory(&self, path: &impl FilterPath) -> bool {
+        self.names_directory_below(path, || match path.as_lowercase_str().rsplit_once('/') {
+            Some((parent, _)) => self.exclusion_state(
+                &RelativePath::new_from_initial_path(parent).expect("a parent path"),
+                true,
+            ),
+            None => FilterState::ROOT,
+        })
     }
 
     /// The exclusion verdict for `path`, given its parent's.
@@ -1811,18 +1886,9 @@ impl FilterInstance {
         } else {
             0
         };
-        let hides = |line: &FilterLine| line.excludes_every_name_below(path, depth);
-        let last = match &self.prefixes {
-            None => self
-                .lines
-                .iter()
-                .enumerate()
-                .skip(floor)
-                .rev()
-                .find(|(_, line)| hides(line))
-                .map(|(number, _)| number),
-            Some(prefixes) => prefixes.last(path, floor, |number| hides(&self.lines[number])),
-        };
+        let last = self.last_line(path, floor, |line| {
+            line.excludes_every_name_below(path, depth)
+        });
         last.is_some_and(|number| {
             !self.reinclude.below(path, number as u32, depth)
                 && (state.excluded || !self.reincludes_a_name_after(number))
@@ -2081,15 +2147,6 @@ impl FilterStates {
                 FilterState::ROOT
             },
         }
-    }
-
-    /// Whether an operation writing the working tree creates the directory these states describe,
-    /// whatever it holds: the view keeps it. A directory the view excludes stands on disk only as
-    /// the parent of what the operation creates below it: a kept file or directory, or a link or
-    /// layer mount. Reads the view slot of states stepped at the directory itself.
-    #[inline]
-    pub fn creates_directory(self) -> bool {
-        !self.view.excluded
     }
 
     /// Whether the path these states describe is itself excluded, for the slots in `mode`.
@@ -2665,6 +2722,39 @@ impl Filter {
             || self.ignore.covers_subtree(states.ignore, lowercase, depth))
             && (!mode.contains(FilterMode::View)
                 || self.view.covers_subtree(states.view, lowercase, depth))
+    }
+
+    /// Whether an operation writing the working tree creates the directory `path`, whose verdicts
+    /// stepped at `path` itself are `states`, for itself: the view keeps it, and the revision
+    /// holds it `empty` or the view names it (`FilterInstance::names_directory_below`), its
+    /// parent's verdict folded through the memo of ancestors. Any other directory stands on disk
+    /// only as the parent of what the operation creates below it: a kept file, a directory created
+    /// for itself, or a link or layer mount.
+    #[inline]
+    pub fn creates_directory(
+        &self,
+        states: FilterStates,
+        path: &impl FilterPath,
+        empty: bool,
+    ) -> bool {
+        !states.view.excluded
+            && (empty
+                || self
+                    .view
+                    .names_directory_below(path, || self.parent_exclusion_states(path).view))
+    }
+
+    /// [`creates_directory`](Self::creates_directory) for a walk that holds `parent`, the verdicts
+    /// at the directory's parent, which it reads in place of folding them.
+    #[inline]
+    pub fn creates_child_directory(
+        &self,
+        parent: FilterStates,
+        states: FilterStates,
+        path: &impl FilterPath,
+        empty: bool,
+    ) -> bool {
+        !states.view.excluded && (empty || self.view.names_directory_below(path, || parent.view))
     }
 
     /// Whether the view excludes everything below the directory `path`, whatever it is named,

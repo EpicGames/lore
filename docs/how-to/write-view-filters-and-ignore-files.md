@@ -62,13 +62,17 @@ A rule ending in a name, or in a name and `/`, matches that directory itself. A 
 | `/a/*` | Drops everything in `a`, and keeps `a` | Brings back the entries of `a`, and leaves `a` excluded. After `**`, what lies below the entries stays excluded. |
 | `/a/**` | Drops everything in `a`, and keeps `a` | Brings back everything in `a`, and leaves `a` excluded |
 
-Write `/a/` and `!/a/` for a directory, and `/a/*` to drop what a directory holds and keep the directory. Under an ignore file, `/a/*` and `/a/**` leave `a` itself unignored, so staging takes it empty.
+Write `/a/` and `!/a/` for a directory, and `/a/*` to drop what a directory holds and keep the directory. Under a view, a directory holding nothing kept is created only where a rule such as `!/a/` names it, as the next paragraphs describe. Under an ignore file, `/a/*` and `/a/**` leave `a` itself unignored, so staging takes it empty.
 
 As exclusions, `/a/*` and `/a/**` differ only below a later re-inclusion that brings back the entries of a directory in `a` without what lies below them: `/a/**` matches at every depth, so after `/a/**` and `!/a/b/*` the entries of `a/b` are kept and what lies below them is not, where after `/a/*` it is.
 
-Under a view, Lore creates every directory the view keeps, whatever it holds. A directory the view excludes is on disk only as the parent of what Lore creates below it: a file or directory the view keeps, or a link or layer mount. Lore walks such a directory only where a later re-inclusion could match below it, and creates it only where it finds something kept, so after `/*` and `!/a/**` the directory `a` stays off the disk while it is empty. `lore clone`, `lore sync`, `lore branch switch`, `lore branch merge`, `lore revision cherry-pick`, `lore revision revert`, `lore sync --view`, `lore reset`, `lore layer add`, and `lore link add` follow this, and `lore status` lists a directory as deleted only where they create it. A sync, branch switch, merge, cherry-pick, or revert removes an excluded directory once nothing Lore creates is left in it, and keeps one holding an untracked or ignored file. Inside a link's mount, a sync that doesn't reset the working tree and a branch switch keep every directory. A virtual instance lists every directory the view keeps, and every excluded directory Lore walks.
+Under a view, Lore creates a directory for what it places in it: a file the view keeps, a link or layer mount, or a directory it creates. It also creates a directory the view keeps for itself, whatever it holds, where a rule names it or the revision holds it empty. A rule names a directory where it is a re-inclusion that targets directories: one ending in `/`, such as `!/Engine/Content/`, `!/Plugins/*/` or `!Content/`, or a path without wildcards, such as `!/Engine/Content`. A rule that matches files as well, such as `!/Plugins/**`, `!/Plugins/*` or `!*.uasset`, names no directory, and an exclusion after the naming rule that matches the directory takes the name back.
 
-A directory the view keeps is one `lore stage` sees, so deleting it is a deletion like any other: `lore status` lists the directory as deleted, `lore stage` stages it as deleted, and everything below it goes with it, the files the view leaves out included, as part of the directory's deletion rather than for being absent. Committing removes them all from the revision. In a repository that holds a link, staging deletes only what the view keeps below such a directory, and the directory stays while it holds a link or anything the view leaves out, so `lore status` goes on listing its deletion. `lore unstage` takes the deletion back, and `lore reset` creates the directory again.
+A directory the view keeps only because no rule excludes it stays off the disk while it holds nothing the view keeps: under `/Plugins/**/*.uasset`, a folder holding only `.uasset` files, and `a` under `/a/*` or `/a/**`. A directory the view excludes stands only as the parent of what Lore places below it: after `/*`, `!/Engine/**` and `/Engine/Secret/`, neither `Engine/Secret` nor a folder in it is created, so the working tree doesn't show their names. Lore walks an excluded directory only where a later re-inclusion could match below it, so after `/*` and `!/a/**` the directory `a` stays off the disk while it is empty.
+
+`lore clone`, `lore sync`, `lore branch switch`, `lore branch merge`, `lore revision cherry-pick`, `lore revision revert`, `lore sync --view`, `lore reset`, `lore layer add`, and `lore link add` follow these rules, and `lore status` lists a directory as deleted only where they create it. A sync, branch switch, or `lore sync --view` removes a directory once nothing Lore places is left in it, unless the view creates it for itself, and keeps one holding an untracked or ignored file. A merge, cherry-pick, revert, `lore sync --reset`, a sync with `--root-file`, or a change of a link's pin removes only such a directory the view excludes. Inside a link's mount, a sync that doesn't reset the working tree and a branch switch keep every directory, and `lore sync --view` keeps the nearest directory the view keeps above what it deletes. A virtual instance lists every directory the view keeps, and every excluded directory Lore walks.
+
+A directory Lore creates is one `lore stage` sees, so deleting it is a deletion like any other: `lore status` lists the directory as deleted, `lore stage` stages it as deleted, and everything below it goes with it, the files the view leaves out included, as part of the directory's deletion rather than for being absent. Committing removes them all from the revision. In a repository that holds a link, staging deletes only what the view keeps below such a directory, and the directory stays while it holds a link or anything the view leaves out, so `lore status` goes on listing its deletion. `lore unstage` takes the deletion back, and `lore reset` creates the directory again.
 
 ## Differences from `.gitignore`
 
@@ -196,7 +200,7 @@ Engine/
 Engine/Content/
 ```
 
-`!/Engine/Content/` keeps the directory, so the instance holds it though `/Engine/Content/*` excludes everything in it.
+`!/Engine/Content/` names the directory, so the instance holds it though `/Engine/Content/*` excludes everything in it. A directory the view keeps without naming it, holding only what the view excludes, isn't created: under `/Plugins/**/*.uasset` alone, a folder holding only `.uasset` files stays off the disk.
 
 ### Exclude a directory without leaving it behind
 
@@ -212,7 +216,7 @@ Engine/Content/
 Engine/Content/a.uasset
 ```
 
-`/Engine/Content/Deep/*` excludes what `Deep/` holds and keeps `Deep/`, so the instance holds it empty, and an ignore file leaves it to stage empty.
+`/Engine/Content/Deep/*` excludes what `Deep/` holds and keeps `Deep/`, which the instance doesn't hold, as nothing in it is kept, and an ignore file leaves it to stage empty.
 
 ### Re-include one file deep inside an excluded tree
 

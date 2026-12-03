@@ -2534,9 +2534,10 @@ def test_dirty_delete_respects_view_filter(new_lore_repo):
     on-disk deletion regardless), so it is observed with `--check-dirty` after
     removing the view: that only re-examines nodes already marked dirty in the
     staged anchor, so the dirty-delete count reflects exactly what the recursion
-    wrote. With the fix only the `Templates` directory node is marked, so the
-    summary reports a single delete; without it, every filtered descendant
-    (`a.txt`, `sub`, `sub/b.txt`) would inflate the count.
+    wrote. The view names `Templates`, so the working tree holds it whatever it
+    holds, and only the `Templates` directory node is marked: the summary reports
+    a single delete. Without the fix, every filtered descendant (`a.txt`, `sub`,
+    `sub/b.txt`) would inflate the count.
     """
     repo: Lore = new_lore_repo()
 
@@ -2569,8 +2570,8 @@ def test_dirty_delete_respects_view_filter(new_lore_repo):
     summary = parse_status_summary_json(output)
     assert summary is not None, "check-dirty must emit a repositoryStatusSummary event"
     assert summary["deletes"] == 1, (
-        "only the Templates directory node should be marked dirty-delete; "
-        f"filtered descendants must not be carried forward, got: {summary}"
+        "only the Templates directory node, which the view names, should be marked "
+        f"dirty-delete; filtered descendants must not be carried forward, got: {summary}"
     )
 
     # And none of the filtered descendants should appear as dirty entries.

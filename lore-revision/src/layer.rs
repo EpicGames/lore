@@ -1109,7 +1109,9 @@ pub(crate) async fn sync_in_operation(
             &repository_target,
             &changes,
             &mount_path,
-            if options.view.is_some() || options.reset {
+            if options.reset {
+                &crate::fs::realize::EmptiedDirectories::Reset
+            } else if options.view.is_some() {
                 &crate::fs::realize::EmptiedDirectories::Target
             } else {
                 &crate::fs::realize::EmptiedDirectories::Unplaced

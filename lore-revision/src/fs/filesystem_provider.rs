@@ -1402,6 +1402,12 @@ impl InstanceOperationImpl {
         self.holds_state
     }
 
+    /// Whether the provider lists the directories of the revision it serves itself, as SWFS does,
+    /// so that a directory stands there whatever the operation creates or removes on disk.
+    pub fn lists_revision_directories(&self) -> bool {
+        matches!(self.dispatch, StaticDispatchInstanceOperation::Swfs(_))
+    }
+
     /// Whether the operation is handed the revisions of `repository` to hold
     /// ([`Self::hold_state`]): every repository realized through an operation of a provider that
     /// holds its state, except, on SWFS, a layer's, which the mount serves from the layer's own

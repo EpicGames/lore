@@ -741,15 +741,28 @@ fn walked_directory_state(filter: &FilterInstance, directory: &str) -> FilterSta
     state
 }
 
-/// The view creates each directory it keeps and none it excludes, whatever the directory holds:
-/// `/a` and `/a/` exclude `a` with everything in it, `/a/*` and `/a/**` exclude what `a` holds and
-/// keep `a`. A re-inclusion of `a` itself, `!/a` or `!/a/`, keeps `a` and everything in it, past
-/// `**` too; `!/a/*` and `!/a/**` keep what `a` holds and leave `a` excluded, and `!/a/*` reaches
-/// deeper only where no earlier line matches the deeper path itself. A later exclusion takes a
-/// directory out again. A walk and a whole-path query agree, and so does a step that reads the
-/// lines through the index.
+/// The view creates for itself each empty directory it keeps and none it excludes, and a directory
+/// holding entries only where it keeps it and names it: `/a` and `/a/` exclude `a` with everything
+/// in it, `/a/*` and `/a/**` exclude what `a` holds and keep `a`. A re-inclusion of `a` itself, `!/a`
+/// or `!/a/`, keeps `a` and everything in it, past `**` too, and names `a`; `!/a/*` and `!/a/**`
+/// keep what `a` holds and leave `a` excluded, and `!/a/*` reaches deeper only where no earlier
+/// line matches the deeper path itself. A later exclusion takes a directory out again. A walk and a
+/// whole-path query agree, and so does a step that reads the lines through the index.
 #[test]
-fn the_view_creates_each_directory_it_keeps_and_none_it_excludes() {
+fn the_view_creates_each_empty_directory_it_keeps_and_none_it_excludes() {
+    // The cases below whose directory, holding entries, the view creates for itself, as it names it.
+    let named: &[(&[&str], &str)] = &[
+        (&["/*", "!/a"], "a"),
+        (&["/*", "!/a/"], "a"),
+        (&["**", "!/a"], "a"),
+        (&["**", "!/a/"], "a"),
+        (
+            &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
+            "foo/bar",
+        ),
+        (&["/foo/", "!/foo/bar/", "/foo/bar/*"], "foo/bar"),
+        (&["/*", "!*/Saved/Config/"], "engine/saved/config"),
+    ];
     // Rules, directory, created.
     let cases: &[(&[&str], &str, bool)] = &[
         (&["/a"], "a", false),
@@ -827,16 +840,22 @@ fn the_view_creates_each_directory_it_keeps_and_none_it_excludes() {
         (&["!/a/", "/a/"], "a", false),
     ];
     for (rules, directory, created) in cases {
+        let holding = named.contains(&(*rules, *directory));
         for (layout, filter) in layouts(|filter| add_rules(filter, rules)) {
             let walked = walked_directory_state(&filter, directory);
             let states = FilterStates {
                 ignore: FilterState::ROOT,
                 view: walked,
             };
+            let view = from_instances(FilterInstance::default(), filter.clone()).expect("filter");
+            let directory_path = path(directory);
             assert_eq!(
-                states.creates_directory(),
-                *created,
-                "{rules:?} {layout} creates {directory}: {walked:?}"
+                (
+                    view.creates_directory(states, &directory_path, true),
+                    view.creates_directory(states, &directory_path, false)
+                ),
+                (*created, holding),
+                "{rules:?} {layout} creates {directory} empty and holding entries: {walked:?}"
             );
             assert_eq!(
                 filter.exclusion_state(&path(directory), true),
@@ -847,8 +866,8 @@ fn the_view_creates_each_directory_it_keeps_and_none_it_excludes() {
     }
 }
 
-/// The directory rule reads the view slot alone: a directory the ignore file excludes and the
-/// view keeps is created, and one the view excludes is not, whatever the ignore file says.
+/// The directory rule reads the view slot alone: an empty directory the ignore file excludes and
+/// the view keeps is created, and one the view excludes is not, whatever the ignore file says.
 #[test]
 fn the_view_creates_a_directory_whatever_the_ignore_file_says() {
     let mut ignore = FilterInstance::default();
@@ -857,18 +876,139 @@ fn the_view_creates_a_directory_whatever_the_ignore_file_says() {
     add_rules(&mut view, &["/b/"]);
     let filter = from_instances(ignore, view).expect("the filter");
     for (directory, created) in [("a", true), ("b", false), ("c", true)] {
+        let directory = path(directory);
         assert_eq!(
-            filter
-                .exclusion_states(&path(directory))
-                .creates_directory(),
+            filter.creates_directory(filter.exclusion_states(&directory), &directory, true),
             created,
             "{directory}"
         );
     }
-    assert!(
-        FilterStates::ROOT.creates_directory(),
-        "with no view, every directory is created"
+    let unfiltered = Filter::default();
+    assert_eq!(
+        (
+            unfiltered.creates_directory(FilterStates::ROOT, &path("a"), true),
+            unfiltered.creates_directory(FilterStates::ROOT, &path("a"), false)
+        ),
+        (true, false),
+        "with no view, every empty directory is created for itself, and no other"
     );
+}
+
+/// A rule names a directory where it is a re-inclusion that targets directories and matches the
+/// directory, and no later exclusion matches the directory: a rule ending in `/`, literal or a
+/// glob, a path rule of literal components, or a name rule ending in `/`. A rule that matches files
+/// as well names none, and neither does the subtree companion of a path rule, a path inclusion's
+/// own companion included. Below an excluded parent, a rule before the line that decided the parent,
+/// or a name rule, names nothing, as a walk doesn't read it there. Asked in every layout, so a
+/// filter read through the index agrees.
+#[test]
+fn the_view_names_a_directory_only_by_a_rule_that_targets_directories() {
+    // Rules, directory, named.
+    let cases: &[(&[&str], &str, bool)] = &[
+        (
+            &["/*", "!/Engine/Content/", "/Engine/Content/*"],
+            "engine/content",
+            true,
+        ),
+        (
+            &["/*", "!/Engine/Content/", "/Engine/Content/*"],
+            "engine",
+            false,
+        ),
+        (
+            &["/*", "!/Engine/Content", "/Engine/Content/*"],
+            "engine/content",
+            true,
+        ),
+        (
+            &["/*", "!/Engine/Content", "/Engine/Content/*"],
+            "engine/content/a",
+            false,
+        ),
+        (&["!/Engine/Content/"], "Engine/Content", true),
+        (&["/Plugins/**/*.uasset"], "plugins/p/content", false),
+        (&["/Plugins/**/*.uasset"], "plugins", false),
+        (&["**", "!/Plugins/**"], "plugins/p", false),
+        (&["**", "!/Plugins/*"], "plugins/p", false),
+        (&["**", "!/Plugins/*/"], "plugins/p", true),
+        (&["**", "!/Plugins/*/"], "plugins/p/content", false),
+        (&["**", "!/Plugins/**/"], "plugins/p/content", true),
+        (&["**", "!/Plugins/**/*.uasset"], "plugins/p", false),
+        (&["!Content/"], "plugins/p/content", true),
+        (&["!Content"], "plugins/p/content", false),
+        (&["!*.uasset"], "plugins/p/content", false),
+        (&["!/a/", "/a/"], "a", false),
+        (&["!/a/", "**", "!/*"], "a", false),
+        (&["!/a/", "/a/*"], "a", true),
+        (&["!/a/b/", "**", "!/a/"], "a/b", false),
+        (&["!/a/b/", "/a/", "!/a/*", "/a/b/*"], "a/b", false),
+        (&["/a/", "!/a/*", "!/a/b/"], "a/b", true),
+        (&["/*", "!Content/", "!/Engine/**"], "engine/content", false),
+        (&["/a/"], "a", false),
+        (&[], "a", false),
+    ];
+    for (rules, directory, named) in cases {
+        for (layout, filter) in layouts(|filter| add_rules(filter, rules)) {
+            assert_eq!(
+                filter.names_directory(&path(directory)),
+                *named,
+                "{rules:?} {layout} names {directory}"
+            );
+        }
+    }
+    let mut scoped = FilterInstance::default();
+    scoped.add_exclusion("**").expect("exclude");
+    scoped.add_path_inclusion(&path("a/b"));
+    assert!(
+        scoped.names_directory(&path("a/b")),
+        "a path inclusion names its path"
+    );
+    assert!(
+        !scoped.names_directory(&path("a/b/c")),
+        "a path inclusion's companion names nothing below it"
+    );
+}
+
+/// A directory the view keeps only because no rule excludes it, all of whose files a pattern
+/// excludes, isn't created, where a directory the view names is, whether it is empty or every file
+/// in it is excluded; and a directory the view excludes isn't created for itself, named or not.
+#[test]
+fn the_view_creates_a_directory_it_names_and_no_directory_it_keeps_implicitly() {
+    let view = |rules: &[&str]| {
+        let mut view = FilterInstance::default();
+        add_rules(&mut view, rules);
+        from_instances(FilterInstance::default(), view).expect("filter")
+    };
+    // Rules, directory, created holding entries.
+    let cases: &[(&[&str], &str, bool)] = &[
+        (&["/Plugins/**/*.uasset"], "plugins/p/content", false),
+        (
+            &["/*", "!/Engine/Content/", "/Engine/Content/*"],
+            "engine/content",
+            true,
+        ),
+        (
+            &["/*", "!/Engine/Content/", "/Engine/Content/*"],
+            "engine",
+            false,
+        ),
+        (&["!/Engine/Content/", "/Engine/"], "engine/content", false),
+        (
+            &["/*", "!/Engine/**", "/Engine/Secret/"],
+            "engine/secret/nested",
+            false,
+        ),
+    ];
+    for (rules, directory, created) in cases {
+        let filter = view(rules);
+        let directory = path(directory);
+        let states = filter.exclusion_states(&directory);
+        assert_eq!(
+            filter.creates_directory(states, &directory, false),
+            *created,
+            "{rules:?} creates {directory} holding entries"
+        );
+    }
 }
 
 /// A name rule of `*` and literal text, decided as the ending of the name, matches what the glob

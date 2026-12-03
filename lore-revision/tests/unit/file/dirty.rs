@@ -1338,13 +1338,15 @@ async fn a_walk_marks_nothing_for_an_excluded_directory_holding_nothing_kept() {
     );
 }
 
-/// A walk marks deleted a directory the working tree lacks that the view keeps, whatever it holds,
-/// and one the view excludes holding a kept file, with each directory below them: one a line
-/// keeps, below a parent the walk removes too or one that stands, nested directories holding only
-/// files extension rules exclude, `a` under `/a/**`, and `foo/bar/something` under `/foo/`,
-/// `!/foo/bar/`, `/foo/bar/something/specific/`, which holds only the excluded `specific`.
+/// A walk marks deleted a directory the working tree lacks that the view names, whatever it holds,
+/// or that holds a kept file, with each directory above it, and nothing for a directory the view
+/// keeps without naming it that holds nothing kept, as no operation created it: `a/b`, which a
+/// line names, below a parent the walk removes too or one that stands, and not nested directories
+/// holding only files extension rules exclude, `a` under `/a/**`, or `foo/bar/something` under
+/// `/foo/`, `!/foo/bar/`, `/foo/bar/something/specific/`, which holds only the excluded
+/// `specific`.
 #[tokio::test]
-async fn a_walk_marks_deleted_a_kept_directory_and_one_holding_a_kept_file() {
+async fn a_walk_marks_deleted_a_named_directory_and_those_above_a_kept_file() {
     type Case = (
         &'static [&'static str],
         &'static [&'static str],
@@ -1374,14 +1376,14 @@ async fn a_walk_marks_deleted_a_kept_directory_and_one_holding_a_kept_file() {
             &["*.bat"],
             &["a/b/c/x.bat", "a/b/y.bat", "a/kept.txt"],
             &["a/b"],
-            &["a/b", "a/b/c"],
+            &[],
         ),
-        (&["/a/**"], &["a/x.txt", "c.txt"], &["a"], &["a"]),
+        (&["/a/**"], &["a/x.txt", "c.txt"], &["a"], &[]),
         (
             &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
             &["foo/bar/b.txt", "foo/bar/something/specific/s.txt"],
             &["foo/bar/something"],
-            &["foo/bar/something"],
+            &[],
         ),
     ];
     for (view, files, removed, deleted) in cases {

@@ -835,30 +835,28 @@ async fn a_clone_under_the_example_view_creates_what_it_keeps_and_not_a_d() {
         .await;
 }
 
-/// A clone creates each directory the view keeps, whatever it holds: nested directories holding
-/// only files extension rules exclude, `a` under `/a/*` and `/a/**`, which exclude what `a` holds
-/// and not `a`, and under `/foo/`, `!/foo/bar/`, `/foo/bar/something/specific/` the directory
+/// A clone creates no directory holding nothing the view keeps, though the view keeps the
+/// directory, where no rule names it: nested directories holding only files extension rules or a
+/// file pattern exclude, `a` under `/a/*` and `/a/**`, which exclude what `a` holds and not `a`,
+/// and under `/foo/`, `!/foo/bar/`, `/foo/bar/something/specific/` the directory
 /// `foo/bar/something`, which holds only the excluded `specific`.
 #[tokio::test]
-async fn a_clone_creates_each_directory_the_view_keeps_whatever_it_holds() {
+async fn a_clone_creates_no_directory_holding_nothing_the_view_keeps() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             assert_cloned_trees(&[
                 (
                     &["*.bat", "*.uasset"],
                     &["a/b/c/x.bat", "a/b/y.uasset", "a/z.bat", "d/kept.txt"],
-                    &["a/", "a/b/", "a/b/c/", "d/", "d/kept.txt"],
+                    &["d/", "d/kept.txt"],
                 ),
                 (
-                    &["/a/*"],
-                    &["a/x.txt", "a/b/y.txt", "c.txt"],
-                    &["a/", "c.txt"],
+                    &["/drop/**/*.txt"],
+                    &["drop/a/x.txt", "drop/b/c/y.txt", "drop/k.bat"],
+                    &["drop/", "drop/k.bat"],
                 ),
-                (
-                    &["/a/**"],
-                    &["a/x.txt", "a/b/y.txt", "c.txt"],
-                    &["a/", "c.txt"],
-                ),
+                (&["/a/*"], &["a/x.txt", "a/b/y.txt", "c.txt"], &["c.txt"]),
+                (&["/a/**"], &["a/x.txt", "a/b/y.txt", "c.txt"], &["c.txt"]),
                 (
                     &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
                     &[
@@ -868,12 +866,164 @@ async fn a_clone_creates_each_directory_the_view_keeps_whatever_it_holds() {
                         "foo/bar/something/specific/s.txt",
                         "foo/bar/something/specific/deep/d.txt",
                     ],
-                    &["foo/", "foo/bar/", "foo/bar/b.txt", "foo/bar/something/"],
+                    &["foo/", "foo/bar/", "foo/bar/b.txt"],
+                ),
+            ])
+            .await;
+        })
+        .await;
+}
+
+/// A view leaving out files by pattern creates only the directories holding a kept file, where
+/// the rule of revision 2738, which created every directory the view keeps, created them all: of
+/// the nine directories below, the view keeps every one, and four hold a kept file.
+#[tokio::test]
+async fn a_pattern_view_creates_only_the_directories_holding_a_kept_file() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let rules: &[&str] = &["/Plugins/**/*.uasset"];
+            let entries: &[&str] = &[
+                "Plugins/P0/Content/D0/a.uasset",
+                "Plugins/P0/Content/D0/k.txt",
+                "Plugins/P0/Content/D1/a.uasset",
+                "Plugins/P1/Content/D0/a.uasset",
+                "Plugins/P1/Content/D1/b.uasset",
+            ];
+            let filter = crate::helper::test_filter(&[], rules);
+            let kept = [
+                "Plugins",
+                "Plugins/P0",
+                "Plugins/P0/Content",
+                "Plugins/P0/Content/D0",
+                "Plugins/P0/Content/D1",
+                "Plugins/P1",
+                "Plugins/P1/Content",
+                "Plugins/P1/Content/D0",
+                "Plugins/P1/Content/D1",
+            ]
+            .into_iter()
+            .filter(|directory| {
+                !filter
+                    .exclusion_states(&relative_path(directory))
+                    .excluded(FilterMode::View)
+            })
+            .count();
+            assert_eq!(kept, 9, "the view keeps every directory");
+            assert_eq!(
+                cloned_tree(rules, entries).await,
+                [
+                    "Plugins/",
+                    "Plugins/P0/",
+                    "Plugins/P0/Content/",
+                    "Plugins/P0/Content/D0/",
+                    "Plugins/P0/Content/D0/k.txt",
+                ],
+                "a clone under {rules:?} creates the four directories above k.txt, and none of \
+                 the five others the view keeps"
+            );
+        })
+        .await;
+}
+
+/// A clone creates a directory the view names, with each ancestor as its parent, whether the
+/// revision holds it empty or the view excludes everything in it: `!/a/b/` under `**`, a line
+/// naming a directory the view already keeps, each directory a directory glob names, a literal
+/// path, and the how-to's view that keeps `Engine/Content`. A directory the view keeps without
+/// naming it is created only for what is placed in it.
+#[tokio::test]
+async fn a_clone_creates_a_directory_the_view_names_whatever_it_holds() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            assert_cloned_trees(&[
+                (
+                    &["**", "!/a/b/", "/a/b/*"],
+                    &["a/b/x.txt", "a/b/c/y.txt", "a/z.txt"],
+                    &["a/", "a/b/"],
+                ),
+                (&["**", "!/a/b/", "/a/b/*"], &["a/b/"], &["a/", "a/b/"]),
+                (
+                    &["!/a/b/", "/a/b/*"],
+                    &["a/b/x.txt", "a/b/c/y.txt"],
+                    &["a/", "a/b/"],
                 ),
                 (
                     &["/foo/", "!/foo/bar/", "/foo/bar/*"],
                     &["foo/bar/b.txt", "foo/bar/x/y.txt"],
                     &["foo/", "foo/bar/"],
+                ),
+                (
+                    &["/*", "!*/Saved/Config/", "/*/Saved/Config/*"],
+                    &[
+                        "Engine/Saved/Config/a.ini",
+                        "Game/Saved/Config/b.ini",
+                        "Game/Saved/Logs/l.txt",
+                    ],
+                    &[
+                        "Engine/",
+                        "Engine/Saved/",
+                        "Engine/Saved/Config/",
+                        "Game/",
+                        "Game/Saved/",
+                        "Game/Saved/Config/",
+                    ],
+                ),
+                (
+                    &["/*", "!/Engine/Content/", "/Engine/Content/*"],
+                    &["Engine/Content/a.uasset", "Engine/Source/s.cpp", "top.txt"],
+                    &["Engine/", "Engine/Content/"],
+                ),
+                (
+                    &["/*", "!/Engine/Content", "/Engine/Content/*"],
+                    &["Engine/Content/a.uasset"],
+                    &["Engine/", "Engine/Content/"],
+                ),
+                (
+                    &["/Plugins/**/*.uasset", "!/Plugins/*/"],
+                    &["Plugins/P0/Content/a.uasset", "Plugins/P1/b.uasset"],
+                    &["Plugins/", "Plugins/P0/", "Plugins/P1/"],
+                ),
+            ])
+            .await;
+        })
+        .await;
+}
+
+/// A directory below a subtree the view excludes is created only as the parent of what the view
+/// places below it, so the working tree leaves out the names of the folders it holds: under `/*`,
+/// `!/Engine/**`, `/Engine/Secret/`, neither `Engine/Secret` nor a folder in it is created, and a
+/// re-inclusion of one file below them creates the directories above that file alone.
+#[tokio::test]
+async fn a_clone_creates_no_directory_below_an_excluded_subtree_but_above_what_it_places() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let entries: &[&str] = &[
+                "Engine/a.txt",
+                "Engine/Secret/Platform/x.txt",
+                "Engine/Secret/Platform/Sub/y.txt",
+                "Engine/Secret/Other/z.txt",
+            ];
+            assert_cloned_trees(&[
+                (
+                    &["/*", "!/Engine/**", "/Engine/Secret/"],
+                    entries,
+                    &["Engine/", "Engine/a.txt"],
+                ),
+                (
+                    &[
+                        "/*",
+                        "!/Engine/**",
+                        "/Engine/Secret/",
+                        "!/Engine/Secret/Platform/Sub/y.txt",
+                    ],
+                    entries,
+                    &[
+                        "Engine/",
+                        "Engine/Secret/",
+                        "Engine/Secret/Platform/",
+                        "Engine/Secret/Platform/Sub/",
+                        "Engine/Secret/Platform/Sub/y.txt",
+                        "Engine/a.txt",
+                    ],
                 ),
             ])
             .await;
@@ -882,12 +1032,13 @@ async fn a_clone_creates_each_directory_the_view_keeps_whatever_it_holds() {
 }
 
 /// A clone tells a directory from what it holds. An exclusion of `/a` or `/a/` excludes `a` and
-/// everything in it, and one of `/a/*` or `/a/**` excludes what `a` holds and keeps `a`. Below
-/// `**`, a re-inclusion of `!/a` or `!/a/` keeps `a` and everything in it, `!/a/*` keeps the
-/// entries of `a` and nothing below them, and `!/a/**` keeps everything below `a`: under the last
-/// two `a` is created as the parent of what they keep, and not when it is empty. Below `/*`, which
-/// excludes only the top level, `!/a/*` keeps everything below `a`. Followed by `!/a/b/*`, `/a/*`
-/// lets what lies below `a/b/c` follow it, and `/a/**` still excludes it.
+/// everything in it, and one of `/a/*` or `/a/**` excludes what `a` holds and keeps `a`, which
+/// holding nothing kept isn't created. Below `**`, a re-inclusion of `!/a` or `!/a/` keeps `a` and
+/// everything in it, `!/a/*` keeps the entries of `a` and nothing below them, and `!/a/**` keeps
+/// everything below `a`: under the last two `a` is created as the parent of what they keep, and
+/// not when it is empty. Below `/*`, which excludes only the top level, `!/a/*` keeps everything
+/// below `a`. Followed by `!/a/b/*`, `/a/*` lets what lies below `a/b/c` follow it, and `/a/**`
+/// still excludes it.
 #[tokio::test]
 async fn a_clone_tells_a_directory_from_what_it_holds() {
     LORE_CONTEXT
@@ -898,15 +1049,11 @@ async fn a_clone_tells_a_directory_from_what_it_holds() {
             assert_cloned_trees(&[
                 (&["/a"], entries, &["z.txt"]),
                 (&["/a/"], entries, &["z.txt"]),
-                (&["/a/*"], entries, &["a/", "z.txt"]),
-                (&["/a/**"], entries, &["a/", "z.txt"]),
+                (&["/a/*"], entries, &["z.txt"]),
+                (&["/a/**"], entries, &["z.txt"]),
                 (&["**", "!/a"], entries, below_everything),
                 (&["**", "!/a/"], entries, below_everything),
-                (
-                    &["**", "!/a/*"],
-                    entries,
-                    &["a/", "a/b/", "a/e/", "a/f.txt"],
-                ),
+                (&["**", "!/a/*"], entries, &["a/", "a/e/", "a/f.txt"]),
                 (&["**", "!/a/**"], entries, below_everything),
                 (&["/*", "!/a/*"], entries, below_everything),
                 (&["**", "!/a"], &["a/"], &["a/"]),
@@ -918,11 +1065,7 @@ async fn a_clone_tells_a_directory_from_what_it_holds() {
                     &["a/b/c/d.txt"],
                     &["a/", "a/b/", "a/b/c/", "a/b/c/d.txt"],
                 ),
-                (
-                    &["/a/**", "!/a/b/*"],
-                    &["a/b/c/d.txt"],
-                    &["a/", "a/b/", "a/b/c/"],
-                ),
+                (&["/a/**", "!/a/b/*"], &["a/b/c/d.txt"], &[]),
             ])
             .await;
         })
@@ -955,46 +1098,22 @@ async fn a_clone_creates_a_directory_the_view_excludes_only_above_what_it_keeps(
         .await;
 }
 
-/// A clone creates a directory the view keeps, though the view excludes everything in it: `!/a/b/`
-/// under `**`, a line keeping a directory the view already keeps, each directory a wildcard
-/// re-inclusion matches, and the how-to's view that keeps `Engine/Content` empty. Each ancestor is
-/// created as its parent.
+/// A clone creates a directory the view keeps without naming it, whose entries the view excludes,
+/// only where the revision holds it empty, with each ancestor as its parent: `a/b` under `**`,
+/// `!/a/*`, `/a/*/*`, which a file glob keeps, and `a` under `/a/*`.
 #[tokio::test]
-async fn a_clone_creates_a_kept_directory_whose_entries_the_view_excludes() {
+async fn a_clone_creates_an_unnamed_kept_directory_whose_entries_the_view_excludes_only_empty() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             assert_cloned_trees(&[
                 (
-                    &["**", "!/a/b/", "/a/b/*"],
-                    &["a/b/x.txt", "a/b/c/y.txt", "a/z.txt"],
-                    &["a/", "a/b/"],
-                ),
-                (
-                    &["!/a/b/", "/a/b/*"],
+                    &["**", "!/a/*", "/a/*/*"],
                     &["a/b/x.txt", "a/b/c/y.txt"],
-                    &["a/", "a/b/"],
+                    &[],
                 ),
-                (
-                    &["/*", "!*/Saved/Config/", "/*/Saved/Config/*"],
-                    &[
-                        "Engine/Saved/Config/a.ini",
-                        "Game/Saved/Config/b.ini",
-                        "Game/Saved/Logs/l.txt",
-                    ],
-                    &[
-                        "Engine/",
-                        "Engine/Saved/",
-                        "Engine/Saved/Config/",
-                        "Game/",
-                        "Game/Saved/",
-                        "Game/Saved/Config/",
-                    ],
-                ),
-                (
-                    &["/*", "!/Engine/Content/", "/Engine/Content/*"],
-                    &["Engine/Content/a.uasset", "Engine/Source/s.cpp", "top.txt"],
-                    &["Engine/", "Engine/Content/"],
-                ),
+                (&["**", "!/a/*", "/a/*/*"], &["a/b/"], &["a/", "a/b/"]),
+                (&["/a/*"], &["a/x.txt"], &[]),
+                (&["/a/*"], &["a/"], &["a/"]),
             ])
             .await;
         })
@@ -1055,12 +1174,13 @@ async fn a_clone_creates_the_directories_above_a_file_with_the_file() {
         .await;
 }
 
-/// A clone creates a chain of directories the view keeps and no file is written in with one call
-/// for its deepest directory: under `*.bat`, `a/b/c` holding only a `.bat` file costs one call
-/// for `a`, `a/b` and `a/b/c`. Under `/foo/`, `!/foo/bar/`, `/foo/bar/something/specific/`, the
-/// file written in `foo/bar` creates it with `foo`, and `foo/bar/something` costs one more call.
+/// A clone creates a chain of directories no file is written in with one call for its deepest
+/// directory, which the revision holds empty: under `*.bat`, the empty `a/b/c` costs one call for
+/// `a`, `a/b` and `a/b/c`, and `a/b/c` holding only a `.bat` file costs none. Under `/foo/`,
+/// `!/foo/bar/`, `/foo/bar/something/specific/`, the file written in `foo/bar` creates it with
+/// `foo`, and `foo/bar/something`, holding only the excluded `specific`, costs none.
 #[tokio::test]
-async fn a_clone_creates_a_chain_of_kept_directories_with_one_call() {
+async fn a_clone_creates_a_chain_of_directories_with_one_call() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             type Case = (
@@ -1070,12 +1190,13 @@ async fn a_clone_creates_a_chain_of_kept_directories_with_one_call() {
                 usize,
             );
             let cases: &[Case] = &[
-                (&["*.bat"], &["a/b/c/x.bat"], &["a/", "a/b/", "a/b/c/"], 1),
+                (&["*.bat"], &["a/b/c/"], &["a/", "a/b/", "a/b/c/"], 1),
+                (&["*.bat"], &["a/b/c/x.bat"], &[], 0),
                 (
                     &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
                     &["foo/bar/b.txt", "foo/bar/something/specific/s.txt"],
-                    &["foo/", "foo/bar/", "foo/bar/b.txt", "foo/bar/something/"],
-                    2,
+                    &["foo/", "foo/bar/", "foo/bar/b.txt"],
+                    1,
                 ),
             ];
             for (rules, entries, expected, calls) in cases {
@@ -1091,18 +1212,34 @@ async fn a_clone_creates_a_chain_of_kept_directories_with_one_call() {
         .await;
 }
 
-/// A clone creates a directory the view keeps, though the view excludes everything in it, when its
-/// entries continue into another node block: the walk carries the directory into the block it
-/// continues in and creates it after the last entry there.
+/// A clone whose directory's excluded entries continue into another node block creates the
+/// directory where the view names it, creates no such directory the view keeps without naming it,
+/// and creates the parent of a file the view keeps in the second block either way.
 #[tokio::test]
-async fn a_clone_creates_a_kept_directory_whose_excluded_entries_span_blocks() {
+async fn a_clone_creates_a_directory_whose_excluded_entries_span_blocks_only_where_named() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             let entries: Vec<String> = (0..SPANNING_ROOT_FILES)
                 .map(|index| format!("d/f{index:04}"))
                 .collect();
             let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
-            assert_cloned_trees(&[(&["!/d/", "/d/*"], &entries, &["d/"])]).await;
+            let last = format!("d/f{:04}", SPANNING_ROOT_FILES - 1);
+            let reincluded = format!("!/{last}");
+            assert_cloned_trees(&[
+                (&["!/d/", "/d/*"], &entries, &["d/"]),
+                (&["/d/*"], &entries, &[]),
+                (
+                    &["!/d/", "/d/*", reincluded.as_str()],
+                    &entries,
+                    &["d/", last.as_str()],
+                ),
+                (
+                    &["/d/*", reincluded.as_str()],
+                    &entries,
+                    &["d/", last.as_str()],
+                ),
+            ])
+            .await;
         })
         .await;
 }

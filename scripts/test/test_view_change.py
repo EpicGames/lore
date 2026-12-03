@@ -41,10 +41,11 @@ FILE_BYTES = 256
 
 # Excludes the dropped directory and everything below it.
 NARROW_VIEW = ["/assets/drop"]
-# Excludes what the directory holds and keeps the directory, so a clone and a sync
-# create it empty.
+# Excludes what the directory holds and keeps the directory without naming it, so
+# neither a clone nor a sync creates it.
 EMPTIED_VIEW = ["/assets/drop/**"]
-# The same, with a line that keeps the directory before the exclusion.
+# The same, with a line that names the directory before the exclusion, so a clone
+# and a sync create it empty.
 RE_INCLUDED_EMPTIED_VIEW = ["!/assets/drop/", "/assets/drop/**"]
 # The canonical shape of an authored view: drop everything at the top, re-include
 # the one tree wanted, then narrow within it. `*` cannot match below depth one, so
@@ -266,23 +267,24 @@ def test_sync_view_narrows_to_a_re_including_view(new_lore_repo, scratch_dir):
 
 
 @pytest.mark.smoke
-def test_sync_view_keeps_a_directory_its_children_leave_unless_the_view_excludes_it(
+def test_sync_view_keeps_a_directory_its_children_leave_only_where_the_view_names_it(
     new_lore_repo, scratch_dir
 ):
     """A view that drops what a directory holds keeps the directory once its
-    children leave, unless the view excludes the directory too, and the tree then
+    children leave only where a line of the view names it, and the tree then
     holds what a clone with that view does.
 
-    Under `/assets/drop` the view excludes `assets/drop`, so the sync deletes the
-    two files and the directory. Under `/assets/drop/**`, with or without a line
-    keeping `assets/drop` before it, the view excludes only what the directory
-    holds, so the sync deletes the two files and keeps it empty. A scan reports no
+    Under `/assets/drop` the view excludes `assets/drop`, and under
+    `/assets/drop/**` it keeps the directory without naming it. Either way
+    nothing is placed in `assets/drop`, so the sync deletes the two files and the
+    directory. With a line naming `assets/drop` before the exclusion, the sync
+    deletes the two files and keeps the directory empty. A scan reports no
     changes.
     """
     repo = committed_repository(new_lore_repo)
     for name, rules, deleted, kept in [
         ("excluded", NARROW_VIEW, 3, False),
-        ("emptied", EMPTIED_VIEW, 2, True),
+        ("emptied", EMPTIED_VIEW, 3, False),
         ("re-included", RE_INCLUDED_EMPTIED_VIEW, 2, True),
     ]:
         instance = repo.clone()
@@ -294,9 +296,7 @@ def test_sync_view_keeps_a_directory_its_children_leave_unless_the_view_excludes
         assert os.path.isdir(directory) == kept, f"{rules} keeps {DROPPED_DIRECTORY}"
         assert realized == Realized(
             files_written=0, bytes_written=0, files_deleted=deleted
-        ), (
-            f"under {rules}, the two files leave, and the directory where the view excludes it"
-        )
+        ), f"under {rules}, the two files leave, and the directory unless named"
         assert_status_clean(instance, f"{rules}: the tree agrees with the view")
         assert materialized(instance) == materialized(repo.clone(view=view)), (
             f"under {rules}, the tree holds what a clone with the same view would have"

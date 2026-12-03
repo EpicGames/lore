@@ -46,7 +46,7 @@ use crate::helper::test_commit;
 use crate::helper::test_filter;
 use crate::helper::test_staged_by_intent;
 
-/// A view that keeps `a/b` and leaves out everything in it, keeping `k.txt` and `o` beside it.
+/// A view that names `a/b` and leaves out everything in it, keeping `k.txt` and `o` beside it.
 const EMPTIED_VIEW: &[&str] = &["**", "!/a/b/", "/a/b/*", "!/k.txt", "!/o/"];
 /// The files [`EMPTIED_VIEW`] is cloned over: it leaves out those in `a/b`, `a/h.txt` and
 /// `h/z.txt`.
@@ -60,36 +60,38 @@ const EMPTIED_FILES: &[&str] = &[
 ];
 /// What cloning under [`EMPTIED_VIEW`] leaves out of the working tree of [`EMPTIED_FILES`].
 const EMPTIED_LEFT_OUT: &[&str] = &["a/b/x.txt", "a/b/c", "a/h.txt", "h"];
+/// The files [`EMPTIED_VIEW`] is cloned over beside the empty `a/b`, which it creates: it leaves
+/// out `a/h.txt` and `h/z.txt`.
+const EMPTY_KEPT_FILES: &[&str] = &["a/h.txt", "h/z.txt", "k.txt", "o/p.txt"];
 
 /// A directory the instance holds under a view, which a test removes from the working tree: `a`,
-/// which the view excludes and which holds the kept `a/b`, `a/b` itself, `a` holding the kept
-/// `a/v.txt` beside `a/b`, `src`, which holds `src/x.txt`, which the view keeps, and `src/y.bat`,
-/// which `*.bat` leaves out, `bin`, which the view keeps and which holds only `bin/y.bat`, which
-/// `*.bat` leaves out, `foo/bar/something`, which the view keeps and which holds only the excluded
-/// `specific`, and `a/b` replaced by a file the view leaves out.
+/// which the view excludes and which holds `a/b`, which the view names and which holds only what
+/// the view leaves out, `a/b` itself, `a` holding the kept `a/v.txt` beside `a/b`, `src`, which
+/// holds `src/x.txt`, which the view keeps, and `src/y.bat`, which `*.bat` leaves out, `bin`,
+/// which the view keeps and the revision holds empty, and `a/b` replaced by a file the view leaves
+/// out.
 #[derive(Clone, Copy, Debug)]
 enum Removed {
     ExcludedParent,
     Emptied,
     ExcludedHoldingFile,
     Kept,
-    OnlyHiddenFiles,
-    OnlyHiddenDirectory,
+    EmptyKept,
     ReplacedByFile,
 }
 
 impl Removed {
-    const EACH: [Self; 6] = [
+    const EACH: [Self; 5] = [
         Self::ExcludedParent,
         Self::Emptied,
         Self::ExcludedHoldingFile,
         Self::Kept,
-        Self::OnlyHiddenFiles,
-        Self::OnlyHiddenDirectory,
+        Self::EmptyKept,
     ];
 
     /// The view, the files committed, what cloning under the view leaves out of the working tree,
-    /// and the directory removed.
+    /// the directory removed, and the empty directories committed.
+    #[allow(clippy::type_complexity)]
     fn case(
         self,
     ) -> (
@@ -97,6 +99,7 @@ impl Removed {
         Vec<&'static str>,
         &'static [&'static str],
         &'static str,
+        &'static [&'static str],
     ) {
         match self {
             Self::ExcludedParent => (
@@ -104,42 +107,30 @@ impl Removed {
                 EMPTIED_FILES.to_vec(),
                 EMPTIED_LEFT_OUT,
                 "a",
+                &[],
             ),
             Self::Emptied | Self::ReplacedByFile => (
                 EMPTIED_VIEW.to_vec(),
                 EMPTIED_FILES.to_vec(),
                 EMPTIED_LEFT_OUT,
                 "a/b",
+                &[],
             ),
             Self::ExcludedHoldingFile => (
                 [EMPTIED_VIEW, &["!/a/v.txt"]].concat(),
                 [EMPTIED_FILES, &["a/v.txt"]].concat(),
                 EMPTIED_LEFT_OUT,
                 "a",
+                &[],
             ),
             Self::Kept => (
                 vec!["*.bat"],
                 vec!["src/x.txt", "src/y.bat", "k.txt"],
                 &["src/y.bat"],
                 "src",
+                &[],
             ),
-            Self::OnlyHiddenFiles => (
-                vec!["*.bat"],
-                vec!["bin/y.bat", "k.txt"],
-                &["bin/y.bat"],
-                "bin",
-            ),
-            Self::OnlyHiddenDirectory => (
-                vec!["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
-                vec![
-                    "foo/bar/b.txt",
-                    "foo/bar/something/specific/s.txt",
-                    "foo/top.txt",
-                    "k.txt",
-                ],
-                &["foo/top.txt", "foo/bar/something/specific"],
-                "foo/bar/something",
-            ),
+            Self::EmptyKept => (vec!["*.bat"], vec!["k.txt"], &[], "bin", &["bin"]),
         }
     }
 }
@@ -156,9 +147,9 @@ impl Reached {
     const EACH: [Self; 2] = [Self::Marked, Self::Scanned];
 }
 
-/// A removed directory in a tree that registers a link: `a` under [`EMPTIED_VIEW`] and `src` under
-/// `*.bat`, each beside a link at `z/deep/lib`, which the view leaves out, and `a` holding a link
-/// at `a/lib` beside `a/v.txt`, both of which the view keeps.
+/// A removed directory in a tree that registers a link: `a` under [`EMPTIED_VIEW`], holding the
+/// empty `a/b`, and `src` under `*.bat`, each beside a link at `z/deep/lib`, which the view leaves
+/// out, and `a` holding a link at `a/lib` beside `a/v.txt`, both of which the view keeps.
 #[derive(Clone, Copy, Debug)]
 enum Linked {
     ExcludedParent,
@@ -170,8 +161,8 @@ impl Linked {
     const EACH: [Self; 3] = [Self::ExcludedParent, Self::Kept, Self::LinkBelow];
 
     /// The view, the files committed, what cloning under the view leaves out of the working tree,
-    /// the directory removed, the link's mount path, and the deletions staging the removal stages
-    /// at or below the directory.
+    /// the directory removed, the link's mount path, the deletions staging the removal stages at
+    /// or below the directory, and the empty directories committed.
     #[allow(clippy::type_complexity)]
     fn case(
         self,
@@ -182,15 +173,17 @@ impl Linked {
         &'static str,
         &'static str,
         Vec<&'static str>,
+        &'static [&'static str],
     ) {
         match self {
             Self::ExcludedParent => (
                 EMPTIED_VIEW.to_vec(),
-                [EMPTIED_FILES, &["z/deep/f.txt"]].concat(),
-                &["a/b/x.txt", "a/b/c", "a/h.txt", "h", "z"],
+                [EMPTY_KEPT_FILES, &["z/deep/f.txt"]].concat(),
+                &["a/h.txt", "h", "z"],
                 "a",
                 "z/deep/lib",
-                vec![],
+                vec!["a/b"],
+                &["a/b"],
             ),
             Self::Kept => (
                 vec!["*.bat", "/z/"],
@@ -199,6 +192,7 @@ impl Linked {
                 "src",
                 "z/deep/lib",
                 vec!["src/x.txt"],
+                &[],
             ),
             Self::LinkBelow => (
                 vec!["**", "!/a/", "!/a/**", "!/k.txt"],
@@ -207,6 +201,7 @@ impl Linked {
                 "a",
                 "a/lib",
                 vec!["a/v.txt"],
+                &[],
             ),
         }
     }
@@ -220,7 +215,10 @@ async fn removed_under_view(
     removed: Removed,
     reached: Reached,
 ) -> Arc<State> {
-    let (view, files, left_out, directory) = removed.case();
+    let (view, files, left_out, directory, empty) = removed.case();
+    for path in empty {
+        std::fs::create_dir_all(instance.path.join(path)).expect("the empty directory");
+    }
     let first = committed(instance, &files).await;
     let replaced = matches!(removed, Removed::ReplacedByFile);
     left_out_and_removed(instance, &view, left_out, directory, replaced, reached).await;
@@ -235,7 +233,10 @@ async fn removed_beside_a_link(
     linked: Linked,
     reached: Reached,
 ) -> Arc<State> {
-    let (view, files, left_out, directory, mount, _) = linked.case();
+    let (view, files, left_out, directory, mount, _, empty) = linked.case();
+    for path in empty {
+        std::fs::create_dir_all(instance.path.join(path)).expect("the empty directory");
+    }
     committed(instance, &files).await;
     let linked_id = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
     mount_intermediate_at(&instance.repository, mount, linked_id, true).await;
@@ -509,7 +510,7 @@ async fn with_a_link_registered_staging_a_removed_directory_keeps_what_the_view_
             with_instance(|mut instance| async move {
                 let what = format!("{linked:?}, {reached:?}");
                 removed_beside_a_link(&mut instance, linked, reached).await;
-                let (_, _, _, directory, _, expected) = linked.case();
+                let (_, _, _, directory, _, expected, _) = linked.case();
 
                 staged_whole_tree(&instance, reached).await;
                 let staged = staged_state(&instance).await;
@@ -693,7 +694,7 @@ async fn a_staging_scan_walk_settles_a_removed_directory_as_staging_does() {
     for linked in Linked::EACH {
         with_instance(|mut instance| async move {
             removed_beside_a_link(&mut instance, linked, Reached::Marked).await;
-            let (_, _, _, directory, _, expected) = linked.case();
+            let (_, _, _, directory, _, expected, _) = linked.case();
             let staged = test_staged_by_intent(&instance.repository).await;
             assert_eq!(
                 deletions_staged_at_or_below(&instance, &staged, directory).await,
@@ -705,7 +706,7 @@ async fn a_staging_scan_walk_settles_a_removed_directory_as_staging_does() {
     }
 }
 
-/// Staging the deletion of a directory the view keeps and hides everything below, `a/b` under
+/// Staging the deletion of a directory the view names and hides everything below, `a/b` under
 /// [`EMPTIED_VIEW`], stages it at once and reads nothing of what it holds: no block holding a node
 /// below `a/b` has its names read, and `a/b` alone is counted.
 #[tokio::test]
@@ -765,4 +766,126 @@ async fn staging_a_removed_directory_the_view_hides_everything_below_reads_nothi
         assert_eq!(stats.directory_delete_count.load(Ordering::Relaxed), 1);
     })
     .await;
+}
+
+/// The absence of a directory the view keeps without naming it and hides everything below, `a/b`
+/// under `**`, `!/a/*`, `/a/*/*`, which holds entries, stages nothing, as no operation created it,
+/// and reads nothing of what it holds: no block holding a node below `a/b` has its names read, and
+/// nothing is counted.
+#[tokio::test]
+async fn staging_an_absent_unnamed_directory_the_view_hides_everything_below_reads_nothing() {
+    with_instance(|mut instance| async move {
+        let view: &[&str] = &["**", "!/a/*", "/a/*/*", "!/k.txt"];
+        let first = committed(&instance, EMPTIED_FILES).await;
+        instance.repository = Arc::new(
+            instance
+                .repository
+                .to_filter_context(Arc::new(test_filter(&[], view))),
+        );
+        let paths = tree_paths(&instance, &first).await;
+        let below: Vec<NodeID> = paths
+            .iter()
+            .filter(|(path, _)| under(path, "a/b") && path.as_str() != "a/b")
+            .map(|(_, node)| *node)
+            .collect();
+        assert!(!below.is_empty(), "the tree holds nodes below a/b");
+        let directory = RelativePath::new_from_initial_path("a/b").expect("a path");
+        let state = State::deserialize(instance.repository.clone(), first.revision())
+            .await
+            .expect("the revision");
+        let stats = Arc::new(StageStats::default());
+        let held = state
+            .node(instance.repository.clone(), paths["a/b"])
+            .await
+            .expect("the node")
+            .flags;
+
+        let absence = stage_absent_delete(
+            instance.repository.clone(),
+            state.clone(),
+            directory.clone(),
+            paths["a/b"],
+            NodeFlags::from_bits_retain(held),
+            NodeFlags::NoFlags,
+            stats.clone(),
+            None,
+            instance.repository.filter.exclusion_states(&directory),
+            false,
+            false,
+        )
+        .await
+        .expect("the stage");
+
+        assert_eq!(absence, Absence::NeverHeld);
+        for node in below {
+            assert!(
+                state
+                    .resident_block(NodeBlock::index(node))
+                    .is_none_or(|block| !block.is_nametable_deserialized()),
+                "the names of node {node}'s block were read"
+            );
+        }
+        assert_eq!(stats.file_delete_count.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.directory_delete_count.load(Ordering::Relaxed), 0);
+    })
+    .await;
+}
+
+/// The absence of a directory the view keeps without naming it that holds only what the view
+/// leaves out, stages nothing, as no operation created it: `bin` holding only `bin/y.bat` under
+/// `*.bat`, which a name rule leaves out, and `foo/bar/something` under `/foo/`, `!/foo/bar/` and
+/// `/foo/bar/something/specific/`, which holds only the excluded `specific`.
+#[tokio::test]
+async fn staging_an_absent_unnamed_directory_holding_only_what_the_view_leaves_out_stages_nothing()
+{
+    let cases: [(&[&str], &[&str], &str); 2] = [
+        (&["*.bat"], &["bin/y.bat", "k.txt"], "bin"),
+        (
+            &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
+            &["foo/bar/b.txt", "foo/bar/something/specific/s.txt", "k.txt"],
+            "foo/bar/something",
+        ),
+    ];
+    for (view, files, removed) in cases {
+        with_instance(|mut instance| async move {
+            let first = committed(&instance, files).await;
+            instance.repository = Arc::new(
+                instance
+                    .repository
+                    .to_filter_context(Arc::new(test_filter(&[], view))),
+            );
+            let paths = tree_paths(&instance, &first).await;
+            let directory = RelativePath::new_from_initial_path(removed).expect("a path");
+            let state = State::deserialize(instance.repository.clone(), first.revision())
+                .await
+                .expect("the revision");
+            let stats = Arc::new(StageStats::default());
+            let held = state
+                .node(instance.repository.clone(), paths[removed])
+                .await
+                .expect("the node")
+                .flags;
+
+            let absence = stage_absent_delete(
+                instance.repository.clone(),
+                state.clone(),
+                directory.clone(),
+                paths[removed],
+                NodeFlags::from_bits_retain(held),
+                NodeFlags::NoFlags,
+                stats.clone(),
+                None,
+                instance.repository.filter.exclusion_states(&directory),
+                false,
+                false,
+            )
+            .await
+            .expect("the stage");
+
+            assert_eq!(absence, Absence::NeverHeld, "{view:?} {removed}");
+            assert_eq!(stats.file_delete_count.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.directory_delete_count.load(Ordering::Relaxed), 0);
+        })
+        .await;
+    }
 }

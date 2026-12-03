@@ -436,23 +436,18 @@ struct BlockDiscoverItem {
     depth: u32,
     /// Cycle detector state, carried across block boundaries.
     cycle: SiblingCycleGuard,
-    /// In tree walk mode, whether the walk creates `repository_path` after its last entry: true
-    /// where the view keeps the directory and no entry walked so far creates it as an ancestor.
-    creates_after_walk: bool,
 }
 
 impl BlockDiscoverItem {
     /// The item walking the children of directory `parent` from `first_child`, at `path`, with the
     /// view filter's verdict `states` for it, one level below `depth`, at `key` in the walk's
-    /// order. `creates_after_walk` is whether the walk creates `path` unless one of its entries
-    /// does.
+    /// order.
     fn children(
         first_child: NodeID,
         parent: NodeID,
         path: RelativePath,
         states: FilterStates,
         depth: u32,
-        creates_after_walk: bool,
         key: OrderKey,
     ) -> Self {
         Self {
@@ -464,7 +459,6 @@ impl BlockDiscoverItem {
             follow_deps: false,
             depth: depth.saturating_add(1),
             cycle: SiblingCycleGuard::new(parent),
-            creates_after_walk,
         }
     }
 }
@@ -891,15 +885,13 @@ async fn next_block_item(
 /// `reserved` files [`Order::start`] reserved for them. Positions in the chain are counted from
 /// the item's own ([`OrderKey`]), every node stepped over included.
 ///
-/// The walk creates a directory the view keeps ([`FilterStates::creates_directory`]) only where
-/// none of its entries is a file or directory the view keeps: as it reaches one the revision holds
-/// empty, and after walking the last entry of any other. One with a kept file among its entries is
-/// created with the file, whose writer creates the file's parent and each directory above it
-/// before writing it, and one with a kept directory among them with that directory. A directory
-/// the view excludes is created only as an ancestor of what the clone creates below it. So a chain
-/// of directories the view keeps, each an entry of the one above, is created in one call, with the
-/// first file written below it, which NTFS logs together with the file, or with the deepest
-/// directory of the chain.
+/// The walk creates a directory for itself only where the view keeps it, and the revision holds it
+/// empty or the view names it ([`filter::Filter::creates_directory`]), as it reaches it. Any other
+/// directory is created only as an ancestor of what the clone creates below it, by the writer of
+/// the first file below it, which creates the file's parent and each directory above it before
+/// writing it. So a chain of directories is created in one call, with the first file written below
+/// it, which NTFS logs together with the file, and a directory holding nothing the view keeps or
+/// names is not created.
 #[allow(clippy::too_many_arguments)]
 async fn process_block_item(
     dispatcher: &Arc<BlockDiscoverDispatcher>,
@@ -915,7 +907,6 @@ async fn process_block_item(
     let mut current_node_id = item.node_id;
     let expected_parent = item.expected_parent;
     let mut cycle = item.cycle;
-    let mut creates_after_walk = item.creates_after_walk;
     let mut position = item.key.segment_start();
     let mut files = Vec::new();
 
@@ -958,13 +949,11 @@ async fn process_block_item(
                                 node_path,
                                 node_states,
                                 item.depth,
-                                false,
                                 OrderKey::default(),
                             ));
                         }
                     }
                     Walk::Clone(clone) if node.is_file() => {
-                        creates_after_walk = false;
                         clone
                             .stats
                             .discovery
@@ -1014,29 +1003,29 @@ async fn process_block_item(
                         });
                     }
                     Walk::Clone(clone) if node.is_directory() => {
-                        let first_child = node.child();
-                        let child_creates = node_states.creates_directory();
-                        creates_after_walk &= !child_creates;
-                        match first_child {
-                            Some(first_child) => dispatcher.dispatch(BlockDiscoverItem::children(
+                        if dispatcher.repository.filter.creates_child_directory(
+                            item.states,
+                            node_states,
+                            &node_path,
+                            node.child().is_none(),
+                        ) {
+                            ensure_directory(
+                                &node_path,
+                                &clone.operation,
+                                &clone.stats,
+                                execution_context().globals().dry_run(),
+                            )
+                            .await?;
+                        }
+                        if let Some(first_child) = node.child() {
+                            dispatcher.dispatch(BlockDiscoverItem::children(
                                 first_child,
                                 current_node_id,
                                 node_path,
                                 node_states,
                                 item.depth,
-                                child_creates,
                                 item.key.child_segment(position),
-                            )),
-                            None if child_creates => {
-                                ensure_directory(
-                                    &node_path,
-                                    &clone.operation,
-                                    &clone.stats,
-                                    execution_context().globals().dry_run(),
-                                )
-                                .await?;
-                            }
-                            None => {}
+                            ));
                         }
                     }
                     Walk::Clone(_) | Walk::Dependency(_) => {}
@@ -1062,22 +1051,10 @@ async fn process_block_item(
                     follow_deps: false,
                     depth: item.depth,
                     cycle,
-                    creates_after_walk,
                 });
                 break;
             }
-            None => {
-                if creates_after_walk && let Walk::Clone(clone) = &dispatcher.walk {
-                    ensure_directory(
-                        &item.repository_path,
-                        &clone.operation,
-                        &clone.stats,
-                        execution_context().globals().dry_run(),
-                    )
-                    .await?;
-                }
-                break;
-            }
+            None => break,
         }
     }
 
@@ -1201,7 +1178,6 @@ async fn process_block_item_dependency(
                 follow_deps: dep_ctx.recursive,
                 depth: item.depth + 1,
                 cycle: SiblingCycleGuard::new(INVALID_NODE),
-                creates_after_walk: false,
             });
         }
     }
@@ -2138,7 +2114,6 @@ async fn discover_tree(
             RelativePath::new(),
             FilterStates::ROOT,
             0,
-            false,
             OrderKey::root(),
         ));
     }
@@ -2243,7 +2218,6 @@ async fn discover_dependencies(
             follow_deps: true,
             depth: 0,
             cycle: SiblingCycleGuard::new(INVALID_NODE),
-            creates_after_walk: false,
         });
     }
 
@@ -2305,7 +2279,6 @@ pub async fn warm_tree(
                 RelativePath::new(),
                 FilterStates::ROOT,
                 0,
-                false,
                 OrderKey::default(),
             ));
         }
@@ -2372,7 +2345,6 @@ async fn clone_discover_link(
                     link_path,
                     link_states,
                     0,
-                    false,
                     slot.key.first_segment(),
                 ));
             }
@@ -2479,28 +2451,15 @@ pub async fn clone_execute(
 
 /// Clones what the directory `node` at `repository_path` holds, where the directory stands.
 /// `states` is the view filter's verdict for `repository_path`, which each child steps from rather
-/// than folding its whole path.
-pub(crate) fn clone_node(
+/// than folding its whole path. A child directory is created for itself only where the view keeps
+/// it, and the revision holds it empty or the view names it ([`filter::Filter::creates_directory`]); any
+/// other is created as the parent of what is written below it.
+pub(crate) async fn clone_node(
     ctx: CloneContext,
     storage: Arc<lore_transport::StorageSession>,
     repository_path: RelativePath,
     node: NodeID,
     states: FilterStates,
-) -> impl Future<Output = Result<(), CloneError>> {
-    clone_directory(ctx, storage, repository_path, node, states, false)
-}
-
-/// [`clone_node`], which with `creates` creates the directory after walking its entries where it
-/// holds no file or directory the view keeps ([`FilterStates::creates_directory`]). One that holds
-/// a kept file is created with the file's parent, and one that holds a kept directory with that
-/// directory.
-async fn clone_directory(
-    ctx: CloneContext,
-    storage: Arc<lore_transport::StorageSession>,
-    repository_path: RelativePath,
-    node: NodeID,
-    states: FilterStates,
-    mut creates: bool,
 ) -> Result<(), CloneError> {
     let repository = ctx.repository.clone();
     let state = ctx.state.clone();
@@ -2534,23 +2493,50 @@ async fn clone_directory(
         );
         if !excluded {
             if child_node.is_file() {
-                creates = false;
                 spawn_clone_file(&mut tasks, ctx.clone(), child_node, child_repository_path).await;
             } else if child_node.is_link() {
                 spawn_clone_link(&mut tasks, ctx.clone(), child_node, child_repository_path);
             } else if child_node.is_directory() {
-                let child_creates = child_states.creates_directory();
-                creates &= !child_creates;
-                let result = spawn_clone_directory(
-                    &mut tasks,
-                    ctx.clone(),
-                    storage.clone(),
-                    child_id,
-                    child_repository_path,
+                let creates = repository.filter.creates_child_directory(
+                    states,
                     child_states,
-                    child_creates,
-                )
-                .await;
+                    &child_repository_path,
+                    child_node.child().is_none(),
+                );
+                let result = if child_node.child().is_none() {
+                    if creates {
+                        ensure_directory(
+                            &child_repository_path,
+                            &ctx.operation,
+                            &ctx.stats,
+                            execution_context().globals().dry_run(),
+                        )
+                        .await
+                    } else {
+                        Ok(())
+                    }
+                } else if creates
+                    // Boxed: only a directory the view names and that holds entries takes it.
+                    && let Err(error) = Box::pin(ensure_directory(
+                        &child_repository_path,
+                        &ctx.operation,
+                        &ctx.stats,
+                        execution_context().globals().dry_run(),
+                    ))
+                    .await
+                {
+                    Err(error)
+                } else {
+                    spawn_clone_directory(
+                        &mut tasks,
+                        ctx.clone(),
+                        storage.clone(),
+                        child_id,
+                        child_repository_path,
+                        child_states,
+                    )
+                    .await
+                };
                 failure = failure.or(result
                     .inspect_err(|err| {
                         lore_warn!(
@@ -2589,38 +2575,20 @@ async fn clone_directory(
             .err());
     }
 
-    if let Some(err) = failure {
-        return Err(err);
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
-    if creates {
-        ensure_directory(
-            &repository_path,
-            &ctx.operation,
-            &ctx.stats,
-            execution_context().globals().dry_run(),
-        )
-        .await?;
-    }
-    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn clone_child_node(
     ctx: CloneContext,
     storage: Arc<lore_transport::StorageSession>,
     repository_path: RelativePath,
     node: NodeID,
     states: FilterStates,
-    creates: bool,
 ) -> Pin<Box<dyn Future<Output = Result<(), CloneError>> + Send>> {
-    Box::pin(clone_directory(
-        ctx,
-        storage,
-        repository_path,
-        node,
-        states,
-        creates,
-    ))
+    Box::pin(clone_node(ctx, storage, repository_path, node, states))
 }
 
 /// Creates `directory` and its ancestors, and records it in `stats`, so a later call for it makes
@@ -2932,7 +2900,6 @@ fn spawn_clone_link(
                     repository_path,
                     link_node,
                     link_states,
-                    false,
                 )
                 .await?;
             } else {
@@ -2945,9 +2912,8 @@ fn spawn_clone_link(
     });
 }
 
-/// Clones the directory `node` at `repository_path`, whose view verdict is `states`, creating it
-/// with `creates`, which says the view keeps it, as [`clone_directory`] describes.
-#[allow(clippy::too_many_arguments)]
+/// Clones the directory `node` at `repository_path`, whose view verdict is `states`, as
+/// [`clone_node`] describes.
 async fn spawn_clone_directory(
     tasks: &mut JoinSet<Result<(), CloneError>>,
     ctx: CloneContext,
@@ -2955,7 +2921,6 @@ async fn spawn_clone_directory(
     node: NodeID,
     repository_path: RelativePath,
     states: FilterStates,
-    creates: bool,
 ) -> Result<(), CloneError> {
     let stats = ctx.stats.clone();
     let inflight = stats
@@ -2963,7 +2928,7 @@ async fn spawn_clone_directory(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let future = async move {
-        let result = clone_child_node(ctx, storage, repository_path, node, states, creates).await;
+        let result = clone_child_node(ctx, storage, repository_path, node, states).await;
 
         stats
             .directory_inflight

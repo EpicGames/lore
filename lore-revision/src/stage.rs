@@ -3157,10 +3157,13 @@ impl AbsentChildren {
 /// A mount stays absent while the linked repository cannot be read, so the link stays. A node the
 /// view leaves out is not on disk, so its absence alone deletes nothing. The ignore file has no say
 /// over a node the tree tracks, and leaves out only an add marked dirty, which was never staged. A
-/// directory the working tree held, one the view keeps ([`FilterStates::creates_directory`]) or
-/// one holding a node it held, is staged as deleted with everything below it, what the filter
-/// leaves out included, which committing drops with it, and one the view keeps and hides everything
-/// below ([`Filter::view_hides_below`]) is staged so at once, what it holds unread. Where
+/// directory the working tree held, one the view creates for itself
+/// ([`Filter::creates_directory`]) or one holding a node it held, is staged as deleted with
+/// everything below it, what the filter leaves out included, which committing drops with it. One
+/// holding entries the view hides all of ([`Filter::view_hides_below`]) is staged as deleted where
+/// the view names it, and otherwise was never on disk, and is answered so, either way without
+/// reading what it holds, unless `keeps_partial`: the rule the scan's
+/// `hides_all_it_holds` applies, asked of the view before the node is read. Where
 /// `keeps_partial`, as in a tree that registers a link, and in a directory that may hold a pending
 /// merge's change ([`holds_pending_merge_change`]), a directory stays with every directory on its
 /// path wherever staging keeps or leaves out a node below it, as [`AbsentChildren`] says. A node
@@ -3199,11 +3202,25 @@ fn stage_absent_delete(
         }
 
         let keeps_partial = keeps_partial || holds_pending_merge_change(&state, held);
-        if held.is_directory()
-            && (keeps_partial
-                || !states.creates_directory()
-                || !repository.filter.view_hides_below(states, &relative_path))
+        let hides_below = held.is_directory()
+            && !keeps_partial
+            && repository.filter.view_hides_below(states, &relative_path);
+        let named_hiding_below = hides_below
+            && repository
+                .filter
+                .creates_directory(states, &relative_path, false);
+        if hides_below
+            && !named_hiding_below
+            && state
+                .node(repository.clone(), node_id)
+                .await
+                .forward::<StageError>("Failed to read the absent directory")?
+                .child()
+                .is_some()
         {
+            return Ok(Absence::NeverHeld);
+        }
+        if held.is_directory() && !named_hiding_below {
             match stage_absent_children(
                 &repository,
                 &state,
@@ -3320,7 +3337,11 @@ async fn stage_absent_children(
     {
         return Ok(Absence::NeverHeld);
     }
-    Ok(settled.settle(states.creates_directory()))
+    Ok(settled.settle(
+        repository
+            .filter
+            .creates_directory(states, relative_path, !had_child),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

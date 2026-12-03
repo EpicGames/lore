@@ -2,13 +2,16 @@
 # SPDX-License-Identifier: MIT
 """The directories an operation writing the working tree creates under a view.
 
-Every directory the view keeps is created, whatever it holds. A directory the
-view excludes is created only where it holds, at any depth, what the operation
-creates: a kept file, a kept directory, or a link or layer mount. Lore walks such
-a directory only where a re-inclusion could match below it. A clone, its dry run,
-a sync, a branch switch, a change of view, a reset, `layer add` and `link add`
-agree on it, and neither `lore dirty .` nor a scan reports a directory the
-operation left out as missing, or one it created as added.
+A directory is created where it holds, at any depth, what the operation places:
+a kept file, or a link or layer mount. A directory the view keeps is also created
+for itself where a rule names it, such as `!/a/b/`, or where the revision holds
+it empty. A directory the view keeps only because no rule excludes it, holding
+nothing the view keeps, is left out, and so is every directory the view excludes
+that holds nothing placed. Lore walks an excluded directory only where a
+re-inclusion could match below it. A clone, its dry run, a sync, a branch switch,
+a change of view, a reset, `layer add` and `link add` agree on it, and neither
+`lore dirty .` nor a scan reports a directory the operation left out as missing,
+or one it created as added.
 """
 
 import os
@@ -21,7 +24,7 @@ from test_utils import commit_and_push_files, to_posix, view_file, working_tree_
 
 from lore import Lore
 
-# A view holding each half of the rule: `a/b` is kept and everything in it
+# A view holding each half of the rule: `a/b` is named and everything in it
 # excluded, the excluded `a/c` holds the one file a line keeps, the excluded
 # `a/e/f` holds a re-included `.bat`, and the excluded `a/d` holds only what the
 # view excludes, though the `.bat` re-inclusion sends the walk into it.
@@ -29,9 +32,9 @@ VIEW = ["**", "!/a/**/*.bat", "!/a/b/", "/a/b/*", "!/a/c/file.txt"]
 # The same view without the lines keeping `a/b` and `a/c/file.txt`.
 NARROW_VIEW = ["**", "!/a/**/*.bat"]
 # A view of extension rules, which keeps every directory, and below `a` only the
-# file `a/e/f/deep.bat`.
+# file `a/e/f/deep.bat`, so only the directories above it are created there.
 EXTENSION_VIEW = ["*.txt", "*.thing"]
-# A view excluding everything in `a`, which keeps `a` itself.
+# A view excluding everything in `a`, which keeps `a` itself but doesn't create it.
 SUBTREE_VIEW = ["/a/**"]
 # A view keeping `foo/bar/something`, which holds only the excluded `specific`.
 FOO_VIEW = ["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"]
@@ -84,7 +87,7 @@ def test_a_clone_under_the_example_view_creates_a_b_and_a_c_and_no_a_d(
     new_lore_repo, scratch_dir
 ):
     """Under `**`, `!/a/**/*.bat`, `!/a/b/` and `!/a/c/file.txt` a clone creates
-    `a/b`, which the view keeps, `a/c`, which holds the file a line keeps, the
+    `a/b`, which the view names, `a/c`, which holds the file a line keeps, the
     directories holding a `.bat`, and `a` above them, and no `a/d`, which the view
     excludes and which holds only `some.thing`."""
     repo: Lore = new_lore_repo()
@@ -120,14 +123,14 @@ def test_a_clone_under_the_example_view_creates_a_b_and_a_c_and_no_a_d(
 
 
 @pytest.mark.smoke
-def test_a_clone_creates_each_directory_the_view_keeps_whatever_it_holds(
+def test_a_clone_creates_no_directory_holding_nothing_the_view_keeps(
     new_lore_repo, scratch_dir
 ):
-    """A clone creates each directory the view keeps, whatever it holds: nested
-    directories holding only files extension rules exclude, `a` under `/a/**`,
-    which excludes what `a` holds and not `a`, and `foo/bar/something` under
-    `FOO_VIEW`, which holds only the excluded `specific`. Neither `lore dirty .`
-    nor a scan reports a change."""
+    """A clone creates no directory holding nothing the view keeps, though the
+    view keeps it: nested directories holding only files extension rules exclude,
+    `a` under `/a/**`, which excludes what `a` holds and not `a`, and
+    `foo/bar/something` under `FOO_VIEW`, which holds only the excluded
+    `specific`. Neither `lore dirty .` nor a scan reports a change."""
     repo: Lore = new_lore_repo()
     commit_and_push_files(
         repo,
@@ -147,13 +150,13 @@ def test_a_clone_creates_each_directory_the_view_keeps_whatever_it_holds(
         (
             "extensions",
             ["*.bat", "*.uasset", "/a/", "/foo/", "/top.txt"],
-            ["ext", "ext/b", "ext/b/c", "ext/kept.txt"],
+            ["ext", "ext/kept.txt"],
         ),
-        ("subtree", ["/a/**", "/ext/", "/foo/"], ["a", "top.txt"]),
+        ("subtree", ["/a/**", "/ext/", "/foo/"], ["top.txt"]),
         (
             "foo",
             FOO_VIEW + ["/a/", "/ext/"],
-            ["foo", "foo/bar", "foo/bar/b.txt", "foo/bar/something", "top.txt"],
+            ["foo", "foo/bar", "foo/bar/b.txt", "top.txt"],
         ),
     ]:
         clone: Lore = repo.clone(view=view_file(scratch_dir, name, rules))
@@ -193,11 +196,11 @@ EVERYTHING_IN_A = ["a", "a/b", "a/b/c", "a/b/g.txt", "a/e", "a/f.txt"]
 SHAPE_VIEWS = [
     ("exclude-a", ["/a"], ["z.txt"]),
     ("exclude-a-directory", ["/a/"], ["z.txt"]),
-    ("exclude-a-entries", ["/a/*"], ["a", "z.txt"]),
-    ("exclude-a-subtree", ["/a/**"], ["a", "z.txt"]),
+    ("exclude-a-entries", ["/a/*"], ["z.txt"]),
+    ("exclude-a-subtree", ["/a/**"], ["z.txt"]),
     ("include-a", ["**", "!/a"], EVERYTHING_IN_A),
     ("include-a-directory", ["**", "!/a/"], EVERYTHING_IN_A),
-    ("include-a-entries", ["**", "!/a/*"], ["a", "a/b", "a/e", "a/f.txt"]),
+    ("include-a-entries", ["**", "!/a/*"], ["a", "a/e", "a/f.txt"]),
     ("include-a-subtree", ["**", "!/a/**"], EVERYTHING_IN_A),
     ("include-a-entries-below-top", ["/*", "!/a/*"], EVERYTHING_IN_A),
     (
@@ -245,13 +248,15 @@ def test_a_clone_and_a_change_of_view_tell_a_directory_from_what_it_holds(
 
 
 @pytest.mark.smoke
-def test_a_clone_creates_a_kept_directory_whose_entries_the_view_excludes(
+def test_a_clone_creates_a_directory_the_view_names_whatever_it_holds(
     new_lore_repo, scratch_dir
 ):
-    """A clone creates a directory the view keeps, with its ancestors, though the
-    view excludes everything in it: one the view excludes before a line keeps it,
-    one it already keeps, each directory a wildcard re-inclusion matches, and the
-    how-to's `Engine/Content`."""
+    """A clone creates a directory the view names, with its ancestors, though the
+    view excludes everything in it: one the view excludes before a line names it,
+    one it already keeps, each directory a directory glob names, and the how-to's
+    `Engine/Content`. It creates the empty `k/l` the revision holds, with `k`
+    above it, wherever the view keeps it, and no directory the view keeps without
+    naming it whose entries it excludes, such as `a/b` under `!/a/*`."""
     repo: Lore = new_lore_repo()
     commit_and_push_files(
         repo,
@@ -264,13 +269,14 @@ def test_a_clone_creates_a_kept_directory_whose_entries_the_view_excludes(
             "Game/Saved/Config/g.ini",
             "Game/Saved/Logs/l.txt",
         ],
+        ("k/l",),
     )
     for name, rules, created in [
         ("excluded", ["**", "!/a/b/", "/a/b/*"], ["a", "a/b"]),
         (
             "included",
             ["!/a/b/", "/a/b/*", "/Engine/", "/Game/"],
-            ["a", "a/b"],
+            ["a", "a/b", "k", "k/l"],
         ),
         (
             "wildcard",
@@ -285,10 +291,12 @@ def test_a_clone_creates_a_kept_directory_whose_entries_the_view_excludes(
             ],
         ),
         (
-            "empty",
+            "content",
             ["/*", "!/Engine/Content/", "/Engine/Content/*"],
             ["Engine", "Engine/Content"],
         ),
+        ("empty", ["**", "!/k/l/", "/k/l/*"], ["k", "k/l"]),
+        ("unnamed", ["**", "!/a/*", "/a/*/*"], []),
     ]:
         clone: Lore = repo.clone(view=view_file(scratch_dir, name, rules))
 
@@ -419,6 +427,37 @@ def test_a_sync_and_a_branch_switch_create_what_a_clone_does(
 
 
 @pytest.mark.smoke
+def test_no_operation_creates_a_folder_below_a_subtree_the_view_excludes(
+    new_lore_repo, scratch_dir
+):
+    """Under `/*`, `!/Engine/**` and `/Engine/Secret/`, a clone, a sync to a
+    revision adding the tree and a switch to a branch holding it create neither
+    `Engine/Secret` nor the folders in it, so their names stay off the disk, and
+    neither a scan nor `lore dirty .` reports a change."""
+    repo: Lore = new_lore_repo()
+    files = ["Engine/a.txt", "Engine/Secret/Platform/x.txt", "Engine/Secret/Other/y.txt"]
+    commit_and_push_files(repo, ["base.txt"])
+    view = view_file(scratch_dir, "view", ["/*", "!/Engine/**", "/Engine/Secret/"])
+    synced: Lore = repo.clone(view=view)
+    switched: Lore = repo.clone(view=view)
+    repo.branch_create("tree")
+    commit_and_push_files(repo, files)
+    repo.branch_switch("main")
+    commit_and_push_files(repo, files)
+
+    synced.sync()
+    switched.branch_switch("tree")
+    cloned: Lore = repo.clone(view=view)
+
+    for what, instance in [("clone", cloned), ("sync", synced), ("switch", switched)]:
+        assert working_tree_files(instance, directories=True) == [
+            "Engine",
+            "Engine/a.txt",
+        ], what
+        assert_nothing_missing(instance, what)
+
+
+@pytest.mark.smoke
 def test_a_sync_moves_a_file_into_directories_it_adds(new_lore_repo, scratch_dir):
     """A sync of a revision that moves a kept file into directories it adds
     creates them, and leaves the tree an instance cloned with the same view
@@ -446,7 +485,7 @@ def test_a_sync_moves_a_file_into_directories_it_adds(new_lore_repo, scratch_dir
 @pytest.mark.smoke
 def test_a_reset_restores_the_directories_a_clone_creates(new_lore_repo, scratch_dir):
     """`lore reset` of a tree the user removed creates what a clone under the same
-    view holds: the directory the view keeps, and the chain above each kept
+    view holds: the directory the view names, and the chain above each kept
     file."""
     repo: Lore = new_lore_repo()
     commit_and_push_files(repo, FILES)
@@ -463,7 +502,7 @@ def test_a_reset_restores_the_directories_a_clone_creates(new_lore_repo, scratch
 def test_sync_view_narrows_and_widens_to_what_a_clone_creates(
     new_lore_repo, scratch_dir
 ):
-    """A change of view creates the directories the new view keeps and those it
+    """A change of view creates the directories the new view names and those it
     keeps something in, and removes those it no longer creates once they are
     empty, from no view to `VIEW`, from `VIEW` to a view without its kept
     directories, to a view of extension rules, to `/a/**`, to `FOO_VIEW` and back,
@@ -528,31 +567,40 @@ def test_layer_add_and_link_add_create_what_a_clone_does(new_lore_repo, scratch_
 
 @pytest.mark.smoke
 @pytest.mark.parametrize(
-    "rules,files,removed,deleted",
+    "rules,files,empty,removed,deleted",
     [
-        (["**", "!/a/b/", "/a/b/*", "!/k.txt"], ["a/b/x.txt", "k.txt"], "a", "a/b"),
-        (["*.bat"], ["a/b/x.bat", "k.txt"], "a/b", "a/b"),
-        (["/a/**"], ["a/x.txt", "k.txt"], "a", "a"),
+        (
+            ["**", "!/a/b/", "/a/b/*", "!/k.txt"],
+            ["a/b/x.txt", "k.txt"],
+            (),
+            "a",
+            "a/b",
+        ),
+        (["**", "!/a/*", "/a/*/*", "!/k.txt"], ["k.txt"], ("a/b",), "a", "a/b"),
+        (["*.bat"], ["a/x.bat", "k.txt"], ("a/b",), "a/b", "a/b"),
+        (["/a/**"], ["k.txt"], ("a",), "a", "a"),
         (
             FOO_VIEW,
-            ["foo/bar/b.txt", "foo/bar/something/specific/s.txt", "k.txt"],
+            ["foo/bar/b.txt", "k.txt"],
+            ("foo/bar/something",),
             "foo/bar/something",
             "foo/bar/something",
         ),
     ],
-    ids=["kept", "extension", "subtree", "foo"],
+    ids=["named", "kept", "extension", "subtree", "foo"],
 )
-def test_scan_and_dirty_report_the_deletion_of_a_kept_directory(
-    new_lore_repo, scratch_dir, rules, files, removed, deleted
+def test_scan_and_dirty_report_the_deletion_of_a_directory_created_for_itself(
+    new_lore_repo, scratch_dir, rules, files, empty, removed, deleted
 ):
-    """Once the user removes a directory holding one the view keeps whose content
-    the view leaves out, `status --scan` reports the kept directory deleted, and
-    after `lore dirty .` a status reports the removed directory deleted, a removed
-    tree being reported by its top directory."""
+    """Once the user removes a directory holding one the view creates for itself,
+    as the view names it though it excludes everything in it, or as the view keeps
+    it and the revision holds it empty, `status --scan` reports that directory
+    deleted, and after `lore dirty .` a status reports the removed directory
+    deleted, a removed tree being reported by its top directory."""
     repo: Lore = new_lore_repo()
-    commit_and_push_files(repo, files)
+    commit_and_push_files(repo, files, empty)
     clone: Lore = repo.clone(view=view_file(scratch_dir, "view", rules))
-    # The kept directory stands after the clone, though it holds nothing kept.
+    # The directory stands after the clone, as the view creates it for itself.
     assert deleted in working_tree_files(clone, directories=True)
     shutil.rmtree(f"{clone.path}/{removed}")
 
@@ -570,38 +618,24 @@ def test_scan_and_dirty_report_the_deletion_of_a_kept_directory(
         assert path in reported, f"{what} reported {entries}"
 
 
-# A view keeping `a/b` and leaving out everything in it, beside `k.txt` and `o`.
+# A view naming `a/b` and leaving out everything in it, beside `k.txt` and `o`.
 EMPTIED_VIEW = ["**", "!/a/b/", "/a/b/*", "!/k.txt", "!/o/"]
 EMPTIED_FILES = ["a/b/x.txt", "a/b/c/y.txt", "a/h.txt", "h/z.txt", "k.txt", "o/p.txt"]
-# Each directory an instance holds under a view that a test removes, with the view
-# and the files committed: `a`, which the view excludes and which holds the kept
-# `a/b`, `src`, which holds `src/x.txt`, which the view keeps, and `src/y.bat`,
-# which `*.bat` leaves out, `bin`, which the view keeps and which holds only a
-# `.bat` file, and `foo/bar/something`, which `FOO_VIEW` keeps and which holds
-# only the excluded `specific`.
+# Each directory an instance holds under a view that a test removes, with the view,
+# the files and the empty directories committed: `a`, which the view excludes and
+# which holds `a/b`, which the view names, holding only what it excludes, `a` again
+# holding an `a/b` the view keeps and the revision holds empty, `src`, which holds
+# `src/x.txt`, which the view keeps, and `src/y.bat`, which `*.bat` leaves out, and
+# `bin`, which the view keeps and the revision holds empty.
 REMOVED = pytest.mark.parametrize(
-    ("rules", "files", "removed"),
+    ("rules", "files", "empty", "removed"),
     [
-        (EMPTIED_VIEW, EMPTIED_FILES, "a"),
-        (["*.bat"], ["src/x.txt", "src/y.bat", "k.txt"], "src"),
-        (["*.bat"], ["bin/y.bat", "k.txt"], "bin"),
-        (
-            FOO_VIEW,
-            [
-                "foo/bar/b.txt",
-                "foo/bar/something/specific/s.txt",
-                "foo/top.txt",
-                "k.txt",
-            ],
-            "foo/bar/something",
-        ),
+        (EMPTIED_VIEW, EMPTIED_FILES, (), "a"),
+        (EMPTIED_VIEW, ["a/h.txt", "h/z.txt", "k.txt", "o/p.txt"], ("a/b",), "a"),
+        (["*.bat"], ["src/x.txt", "src/y.bat", "k.txt"], (), "src"),
+        (["*.bat"], ["k.txt"], ("bin",), "bin"),
     ],
-    ids=[
-        "excluded-parent",
-        "holding-hidden",
-        "only-hidden-files",
-        "only-hidden-directory",
-    ],
+    ids=["excluded-parent", "excluded-parent-of-empty", "holding-hidden", "empty"],
 )
 
 
@@ -620,12 +654,13 @@ def listed_deleted(entries: list[dict], directory: str) -> dict | None:
 
 
 def removed_under_view(
-    repo: Lore, scratch_dir, rules, files, removed
+    repo: Lore, scratch_dir, rules, files, empty, removed
 ) -> tuple[Lore, list[str]]:
-    """An instance of `files` cloned under `rules` whose working tree lacks
-    `removed`, which `status --scan`, then `lore dirty .` and a plain status, list
-    as deleted, and what cloning it created, directories included."""
-    commit_and_push_files(repo, files)
+    """An instance of `files` and the `empty` directories cloned under `rules`
+    whose working tree lacks `removed`, which `status --scan`, then `lore dirty .`
+    and a plain status, list as deleted, and what cloning it created, directories
+    included."""
+    commit_and_push_files(repo, files, empty)
     instance: Lore = repo.clone(view=view_file(scratch_dir, "view", rules))
     created = working_tree_files(instance, directories=True)
     shutil.rmtree(f"{instance.path}/{removed}")
@@ -640,7 +675,7 @@ def removed_under_view(
 @pytest.mark.smoke
 @REMOVED
 def test_staging_a_removed_directory_deletes_it_with_everything_below_it(
-    new_lore_repo, scratch_dir, rules, files, removed
+    new_lore_repo, scratch_dir, rules, files, empty, removed
 ):
     """Once the user removes a directory the instance holds under its view,
     status lists it as deleted, `lore stage .` stages its deletion, and
@@ -648,7 +683,9 @@ def test_staging_a_removed_directory_deletes_it_with_everything_below_it(
     below the directory, the files the view hides included, and every other file.
     The view's other paths stay, and status is clean."""
     repo: Lore = new_lore_repo()
-    instance, created = removed_under_view(repo, scratch_dir, rules, files, removed)
+    instance, created = removed_under_view(
+        repo, scratch_dir, rules, files, empty, removed
+    )
     kept = [path for path in created if not under(path, removed)]
 
     instance.stage(".", offline=True)
@@ -667,13 +704,15 @@ def test_staging_a_removed_directory_deletes_it_with_everything_below_it(
 @pytest.mark.smoke
 @REMOVED
 def test_unstaging_a_removed_directory_takes_back_its_deletion_and_reset_creates_it(
-    new_lore_repo, scratch_dir, rules, files, removed
+    new_lore_repo, scratch_dir, rules, files, empty, removed
 ):
     """`lore unstage` of a removed directory whose deletion is staged takes the
     whole deletion back, so status lists the directory as deleted and not staged,
     and `lore reset` creates the directory again as cloning did."""
     repo: Lore = new_lore_repo()
-    instance, created = removed_under_view(repo, scratch_dir, rules, files, removed)
+    instance, created = removed_under_view(
+        repo, scratch_dir, rules, files, empty, removed
+    )
     instance.stage(".", offline=True)
 
     instance.unstage(removed, offline=True)
@@ -775,7 +814,10 @@ def test_sync_view_removes_what_it_no_longer_creates_in_links_and_layers(
 ):
     """A narrowing `sync --view` removes the directories the new view excludes
     below a link's mount and a layer's as in the repository's own tree, leaving
-    each mount, the directories the view keeps, and the files it keeps."""
+    each mount and the files the view keeps. A directory holding only what the
+    view excludes goes too, though the view keeps it, but in a link's tree, where
+    the realize keeps the nearest directory the view keeps above a delete so as to
+    keep the link's mount: `link/ext` stays."""
     repo: Lore = new_lore_repo()
     source: Lore = new_lore_repo(repo.name + "_source")
     commit_and_push_files(repo, ["main/b/x.txt", "keep.bat"])
@@ -791,22 +833,21 @@ def test_sync_view_removes_what_it_no_longer_creates_in_links_and_layers(
     assert working_tree_files(clone, directories=True) == [
         "keep.bat",
         "layer",
-        "layer/ext",
         "layer/s.bat",
         "link",
         "link/ext",
         "link/s.bat",
-        "main",
     ]
 
 
 @pytest.mark.smoke
-def test_a_merge_under_an_unchanged_view_keeps_what_a_branch_switch_keeps(
+def test_a_branch_switch_removes_a_directory_it_empties_of_what_the_view_keeps(
     new_lore_repo, scratch_dir
 ):
-    """A merge that deletes the one kept file of `a/b`, beside a file the view
-    excludes, keeps `a` and `a/b`, as a switch to a branch holding the same tree
-    does: neither changes the view."""
+    """A switch to a branch that deletes the one kept file of `a/b`, beside a file
+    the view excludes, removes `a/b` and `a`, as a clone of the branch holds
+    neither. A merge of the branch keeps them, as its changes don't say whether
+    the revision holds a directory empty."""
     repo: Lore = new_lore_repo()
     commit_and_push_files(repo, ["a/b/x.txt", "a/b/y.bat"])
     repo.branch_create("feature")
@@ -823,5 +864,89 @@ def test_a_merge_under_an_unchanged_view_keeps_what_a_branch_switch_keeps(
     merged.branch_merge("feature")
     switched.branch_switch("feature")
 
-    assert working_tree_files(switched, directories=True) == ["a", "a/b"]
+    assert working_tree_files(switched, directories=True) == []
     assert working_tree_files(merged, directories=True) == ["a", "a/b", "other.txt"]
+
+
+@pytest.mark.smoke
+def test_a_sync_keeps_a_named_directory_whose_subdirectory_it_empties(
+    new_lore_repo, scratch_dir
+):
+    """Under `!/a/` and `*.uasset`, a sync deleting `a/b/x.txt`, beside the
+    excluded `a/b/y.uasset`, removes `a/b`, which holds nothing placed, and keeps
+    `a`, which the view names, as a clone of the revision holds it, and neither a
+    scan nor `lore dirty .` reports a change."""
+    repo: Lore = new_lore_repo()
+    commit_and_push_files(repo, ["a/b/x.txt", "a/b/y.uasset", "k.txt"])
+    view = view_file(scratch_dir, "view", ["!/a/", "*.uasset"])
+    synced: Lore = repo.clone(view=view)
+    os.remove(f"{repo.path}/a/b/x.txt")
+    repo.stage(scan=True)
+    repo.commit()
+    repo.push()
+
+    synced.sync()
+
+    assert working_tree_files(synced, directories=True) == ["a", "k.txt"]
+    assert working_tree_files(repo.clone(view=view), directories=True) == ["a", "k.txt"]
+    assert_nothing_missing(synced, "the synced tree")
+
+
+@pytest.mark.smoke
+def test_a_merge_creates_a_kept_directory_it_leaves_empty(new_lore_repo, scratch_dir):
+    """Under `/Plugins/**/*.uasset`, a merge of a branch deleting the one file of
+    `Plugins/p`, which the view leaves out, and the one directory of `Plugins/q`,
+    which holds only what the view leaves out, creates `Plugins/p` and `Plugins/q`,
+    which the merged revision holds empty, as a clone of it does, and neither a
+    scan nor `lore dirty .` reports a change."""
+    repo: Lore = new_lore_repo()
+    commit_and_push_files(
+        repo, ["Plugins/p/x.uasset", "Plugins/q/Content/y.uasset", "k.txt"]
+    )
+    repo.branch_create("feature")
+    os.remove(f"{repo.path}/Plugins/p/x.uasset")
+    shutil.rmtree(f"{repo.path}/Plugins/q/Content")
+    repo.stage(scan=True)
+    repo.commit()
+    repo.push()
+    repo.branch_switch("main")
+    commit_and_push_files(repo, ["other.txt"])
+    view = view_file(scratch_dir, "view", ["/Plugins/**/*.uasset"])
+    merged: Lore = repo.clone(view=view)
+    assert working_tree_files(merged, directories=True) == ["k.txt", "other.txt"]
+
+    merged.branch_merge("feature")
+
+    assert working_tree_files(merged, directories=True) == [
+        "Plugins",
+        "Plugins/p",
+        "Plugins/q",
+        "k.txt",
+        "other.txt",
+    ]
+    assert_nothing_missing(merged, "the merged tree")
+
+
+@pytest.mark.smoke
+def test_a_scanned_stage_of_a_removed_named_directory_stages_each_kept_file(
+    new_lore_repo, scratch_dir
+):
+    """Under `/*`, `!/Engine/Content/` and `!/k.txt`, removing `Engine/Content`,
+    which holds the kept `a.txt`, and staging with `lore stage --scan .` reports
+    `a.txt` staged as deleted, as staging the marks of `lore dirty .` does, and
+    stages the directory as deleted."""
+    repo: Lore = new_lore_repo()
+    commit_and_push_files(repo, ["Engine/Content/a.txt", "k.txt"])
+    view = view_file(scratch_dir, "view", ["/*", "!/Engine/Content/", "!/k.txt"])
+    for scan in [True, False]:
+        instance: Lore = repo.clone(view=view)
+        shutil.rmtree(f"{instance.path}/Engine/Content")
+        if scan:
+            output = instance.stage(".", scan=True, offline=True, json=True)
+        else:
+            instance.dirty(".", offline=True)
+            output = instance.stage(".", offline=True, json=True)
+        assert "Engine/Content/a.txt" in to_posix(output), f"scan={scan}: {output}"
+        staged = parse_status_json(instance.status(json=True, offline=True))
+        entry = listed_deleted(staged, "Engine/Content")
+        assert entry and entry["flagStaged"], f"scan={scan}: {staged}"

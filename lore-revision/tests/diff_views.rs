@@ -486,22 +486,22 @@ mod tests {
     /// The changes a walk from `from` to `to` has to report below [`LAYERED`]: a path one side
     /// alone has [`held`] is added or deleted, and a file both hold is modified where its content
     /// differs. A directory one view keeps and the other excludes while holding a path held below
-    /// it is on disk under both, so it changes only where one side alone holds it.
+    /// it is on disk under both, so it changes only where one side alone holds it. A directory both
+    /// sides hold and both views keep is added or deleted alone ([`presence`]) where one view names
+    /// it and the other neither names it nor places a file below it.
     fn predicted(from: &Filter, to: &Filter) -> Vec<(String, String)> {
-        let older = held(
-            from,
-            LAYERS
-                .iter()
-                .filter(|(_, older, _)| older.is_some())
-                .map(|(path, ..)| *path),
-        );
-        let newer = held(
-            to,
-            LAYERS
-                .iter()
-                .filter(|(.., newer)| newer.is_some())
-                .map(|(path, ..)| *path),
-        );
+        let older_files: Vec<&str> = LAYERS
+            .iter()
+            .filter(|(_, older, _)| older.is_some())
+            .map(|(path, ..)| *path)
+            .collect();
+        let newer_files: Vec<&str> = LAYERS
+            .iter()
+            .filter(|(.., newer)| newer.is_some())
+            .map(|(path, ..)| *path)
+            .collect();
+        let older = held(from, older_files.iter().copied());
+        let newer = held(to, newer_files.iter().copied());
         let modified = LAYERS
             .iter()
             .filter(|(path, older_content, newer_content)| {
@@ -512,7 +512,66 @@ mod tests {
             .symmetric_difference(&newer)
             .map(|path| (if older.contains(path) { "D" } else { "A" }, *path))
             .chain(modified)
+            .chain(presence(from, &older_files, to, &newer_files))
             .map(|(action, path)| (action.to_string(), path.to_string()))
+            .collect()
+    }
+
+    /// The verdict `filter`'s view reaches at `path`, stepped from the root through every
+    /// ancestor.
+    fn verdict(filter: &Filter, path: &str, is_directory: bool) -> FilterState {
+        let mut state = FilterState::ROOT;
+        for (end, _) in path.match_indices('/').chain([(path.len(), "")]) {
+            let prefix = RelativePath::new_from_initial_path(&path[..end]).expect("Valid path");
+            state =
+                filter
+                    .view
+                    .child_exclusion_state(state, &prefix, end < path.len() || is_directory);
+        }
+        state
+    }
+
+    /// The directories below [`LAYERED`] that both `older_files` and `newer_files` hold and both
+    /// views keep, added where `to` alone names one and `from` places no file below it, and deleted
+    /// the other way round.
+    fn presence<'a>(
+        from: &Filter,
+        older_files: &[&'a str],
+        to: &Filter,
+        newer_files: &[&'a str],
+    ) -> Vec<(&'static str, &'a str)> {
+        let directories = |files: &[&'a str]| -> BTreeSet<&'a str> {
+            files
+                .iter()
+                .flat_map(|file| file.match_indices('/').map(|(end, _)| &file[..end]))
+                .filter(|directory| *directory != LAYERED)
+                .collect()
+        };
+        let places = |filter: &Filter, directory: &str, files: &[&str]| {
+            files.iter().any(|file| {
+                file.starts_with(&format!("{directory}/"))
+                    && !verdict(filter, file, false).excluded()
+            })
+        };
+        let names = |filter: &Filter, directory: &str| {
+            !verdict(filter, directory, true).excluded()
+                && filter
+                    .view
+                    .names_directory(&RelativePath::new_from_initial_path(directory).expect("path"))
+        };
+        let kept = |filter: &Filter, directory: &str| !verdict(filter, directory, true).excluded();
+        directories(older_files)
+            .intersection(&directories(newer_files))
+            .filter(|directory| kept(from, directory) && kept(to, directory))
+            .filter_map(
+                |directory| match (names(from, directory), names(to, directory)) {
+                    (true, false) if !places(to, directory, newer_files) => Some(("D", *directory)),
+                    (false, true) if !places(from, directory, older_files) => {
+                        Some(("A", *directory))
+                    }
+                    _ => None,
+                },
+            )
             .collect()
     }
 
@@ -989,13 +1048,13 @@ mod tests {
 
     /// Literal cases over [`SHARED_LAYER`] of a directory one view keeps and the other excludes.
     /// `layered/x/y/z` holds only files `/layered/x/y/z/*` excludes, a view that keeps the
-    /// directory, as one re-including it as well does. `/layered/x/y/z/` with
-    /// `!/layered/x/y/z/four.txt` excludes the directory and keeps a file in it, and with
-    /// `!/layered/x/y/z/none.txt` keeps nothing in it. The directory is added or deleted where one
-    /// view keeps it and the other excludes it and keeps nothing below it, and otherwise only the
-    /// files in it change.
+    /// directory without naming it, and one re-including it as well names it. `/layered/x/y/z/`
+    /// with `!/layered/x/y/z/four.txt` excludes the directory and keeps a file in it, and with
+    /// `!/layered/x/y/z/none.txt` keeps nothing in it. The directory holds files, so a view creates
+    /// it for itself only where it names it: it is added or deleted alone between the view naming
+    /// it and one placing nothing in it, and otherwise only the files in it change.
     #[tokio::test]
-    async fn a_directory_changes_only_where_one_view_keeps_it_and_the_other_excludes_it() {
+    async fn a_directory_holding_files_changes_with_its_files_or_where_one_view_names_it() {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
@@ -1013,14 +1072,14 @@ mod tests {
                 );
                 let cases: &[Case] = &[
                     (&[], &["!/layered/x/y/z/"], &[]),
-                    (emptied, re_included, &[]),
-                    (re_included, emptied, &[]),
+                    (emptied, re_included, &[("A", "layered/x/y/z")]),
+                    (re_included, emptied, &[("D", "layered/x/y/z")]),
                     (walked, emptied, &[("D", "layered/x/y/z/four.txt")]),
                     (emptied, walked, &[("A", "layered/x/y/z/four.txt")]),
                     (walked, &[], &[("A", "layered/x/y/z/three.tmp")]),
                     (&[], walked, &[("D", "layered/x/y/z/three.tmp")]),
-                    (hidden, emptied, &[("A", "layered/x/y/z")]),
-                    (emptied, hidden, &[("D", "layered/x/y/z")]),
+                    (hidden, emptied, &[]),
+                    (emptied, hidden, &[]),
                     (
                         &[],
                         re_included,

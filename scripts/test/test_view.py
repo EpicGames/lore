@@ -148,17 +148,18 @@ def test_view(new_lore_repo, scratch_dir):
 
 
 @pytest.mark.smoke
-def test_view_clone_creates_a_directory_whose_children_the_view_excludes(
+def test_view_clone_creates_a_directory_whose_children_the_view_excludes_only_named(
     new_lore_repo, scratch_dir
 ):
     """A clone under a view that excludes every child of a directory, but not the
-    directory itself, creates the directory empty.
+    directory itself, creates the directory empty only where the view names it.
 
     The committed tree holds `data` with two files and a nested subdirectory, and
-    an unrelated top-level file. Under `data/**`, and under `!/data/` and
-    `/data/**`, the view keeps `data` and excludes what it holds, and the clone
-    creates it empty. Either way the clone holds `keep.txt`, and a scan reports no
-    changes.
+    an unrelated top-level file. Under `data/**` the view keeps `data` without
+    naming it and excludes what it holds, and the clone leaves it out, as nothing
+    is placed in it. Under `!/data/` and `/data/**` the view names `data`, and the
+    clone creates it empty. Either way the clone holds `keep.txt`, and a scan
+    reports no changes.
     """
     repo: Lore = new_lore_repo()
 
@@ -181,7 +182,7 @@ def test_view_clone_creates_a_directory_whose_children_the_view_excludes(
 
     view_dir = scratch_dir("view", create=True)
     for name, rules, created in [
-        ("below", ["data/**"], [emptied_dir, keep]),
+        ("below", ["data/**"], [keep]),
         ("re-included", ["!/data/", "/data/**"], [emptied_dir, keep]),
     ]:
         view_path = os.path.join(view_dir, f"{name}.txt")

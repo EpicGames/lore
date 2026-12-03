@@ -1566,7 +1566,15 @@ async fn replace_file_on_chain(
         "",
     );
     lore_trace!("Dirty delete of a file a directory replaced: {file_path}");
-    dirty_delete_node(walk, file, &file_path, false, &mut String::new()).await?;
+    dirty_delete_node(
+        walk,
+        file,
+        &file_path,
+        false,
+        FilterStates::ROOT,
+        &mut String::new(),
+    )
+    .await?;
     let directory = dirty_add_directory(walk, parent, file_path.name(), file_path.as_str()).await?;
     ensure_dirty_parent_dirs(
         &walk.repository,
@@ -2308,8 +2316,8 @@ async fn clear_mark(
 /// holds it, the node keeps its move, for the commit to return it once the place frees
 /// ([`State::node_return_unstaged_move`]). `name` is a buffer the walk keeps across nodes.
 ///
-/// A directory below, and with `absent` the node itself, that the view excludes
-/// ([`FilterStates::creates_directory`]) stands in the working tree only for what is placed below
+/// A directory below, and with `absent` the node itself, that the view does not create for itself
+/// ([`Filter::creates_directory`]) stands in the working tree only for what is placed below
 /// it, so it is marked only where something below it is.
 async fn dirty_delete(
     walk: &DirtyWalk,
@@ -2319,8 +2327,7 @@ async fn dirty_delete(
     name: &mut String,
     absent: bool,
 ) -> Result<(), DirtyError> {
-    let uncreated = absent && !states.creates_directory();
-    if let (_, Some(below)) = dirty_delete_node(walk, node_id, path, uncreated, name).await? {
+    if let (_, Some(below)) = dirty_delete_node(walk, node_id, path, absent, states, name).await? {
         dirty_delete_below(walk, below, path, states, name).await?;
     }
     Ok(())
@@ -2339,14 +2346,17 @@ struct DeletedDirectory {
 /// [`dirty_delete`] of `node_id`, which stands at `path`, without its children: answers whether the
 /// node is marked, or was already, and the directory to walk below where it holds children to mark.
 ///
-/// With `uncreated`, the working tree lacks the node and the view excludes it
-/// ([`FilterStates::creates_directory`]): such a directory is not marked, and one holding children
-/// is answered deferred, for its walk to mark once it marks something below it.
+/// Where the working tree lacks the node (`absent`) and the view, which answers `states` there,
+/// does not create it for itself ([`Filter::creates_directory`]), a directory is not marked,
+/// and one holding children is answered deferred, for its walk to mark once it marks something
+/// below it, unless the view hides everything below it ([`Filter::view_hides_below`]), so nothing
+/// below it can be marked and its children aren't read. `states` is read only where `absent`.
 async fn dirty_delete_node(
     walk: &DirtyWalk,
     node_id: NodeID,
     path: &RelativePath,
-    uncreated: bool,
+    absent: bool,
+    states: FilterStates,
     name: &mut String,
 ) -> Result<(bool, Option<DeletedDirectory>), DirtyError> {
     let DirtyWalk {
@@ -2387,7 +2397,16 @@ async fn dirty_delete_node(
         Box::pin(discard_dirty_add(walk, added, false, name)).await?;
         return Ok((false, None));
     }
-    if !moved && is_directory && uncreated {
+    if !moved
+        && is_directory
+        && absent
+        && !repository
+            .filter
+            .creates_directory(states, path, first_child.is_none())
+    {
+        if repository.filter.view_hides_below(states, path) {
+            return Ok((false, None));
+        }
         return Ok((
             false,
             first_child.map(|first_child| DeletedDirectory {
@@ -2497,20 +2516,15 @@ fn dirty_delete_below<'a>(
                 );
                 continue;
             }
-            marked |= match dirty_delete_node(
-                walk,
-                child_node_id,
-                &child_path,
-                !child_states.creates_directory(),
-                name,
-            )
-            .await?
-            {
-                (_, Some(below)) => {
-                    dirty_delete_below(walk, below, &child_path, child_states, name).await?
-                }
-                (child_marked, None) => child_marked,
-            };
+            marked |=
+                match dirty_delete_node(walk, child_node_id, &child_path, true, child_states, name)
+                    .await?
+                {
+                    (_, Some(below)) => {
+                        dirty_delete_below(walk, below, &child_path, child_states, name).await?
+                    }
+                    (child_marked, None) => child_marked,
+                };
         }
         if !deleted.deferred {
             return Ok(true);

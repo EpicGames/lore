@@ -5,9 +5,9 @@ unchanged view.
 
 An operation that moves the working tree to another revision under the same view
 leaves the directories an instance cloned at that revision with that view holds:
-every directory the view keeps, and one it excludes only where it holds what the
-operation keeps. It keeps every directory holding anything, an untracked or an
-ignored file included.
+one holding what the operation keeps, and one the view keeps and either names or
+the revision holds empty. It keeps every directory holding anything, an untracked
+or an ignored file included.
 """
 
 from dataclasses import dataclass
@@ -351,7 +351,9 @@ def test_a_layer_sync_under_a_view_leaves_what_layering_creates(
 ):
     """A sync that carries a layer to its source's next revision under one view,
     resetting the working tree or not, leaves the directories below the mount that
-    layering that revision afresh creates."""
+    layering that revision afresh creates, but that a reset keeps `sub`, which the
+    view keeps and its delete empties of what the view keeps: a reset's changes
+    don't say whether the revision holds a directory empty."""
     repo: Lore = new_lore_repo()
     source: Lore = new_lore_repo(repo.name + "_source")
     commit_and_push(source, {path: path for path in files})
@@ -369,8 +371,9 @@ def test_a_layer_sync_under_a_view_leaves_what_layering_creates(
 
     layered: Lore = repo.clone(view=view)
     layered.layer_add("layer", source, "/")
-    assert working_tree_files(instance, directories=True) == working_tree_files(
-        layered, directories=True
+    kept_by_reset = ["layer/sub"] if reset and "sub/x.txt" in deleted else []
+    assert working_tree_files(instance, directories=True) == sorted(
+        working_tree_files(layered, directories=True) + kept_by_reset
     )
 
 
