@@ -25,7 +25,7 @@ pub async fn list(repository: Arc<RepositoryContext>) -> Result<(), LinkError> {
     Box::pin(list_recursive(
         repository,
         state_staged,
-        String::new(),
+        super::Mount::root(),
         parent_branch,
         0,
         &mut seen,
@@ -33,14 +33,14 @@ pub async fn list(repository: Arc<RepositoryContext>) -> Result<(), LinkError> {
     .await
 }
 
-/// Recursively enumerate links in `state`, descending into each linked
-/// repository so nested links are reported with their full (top-level
-/// relative) mount paths. Bounded by `MAX_LINK_DEPTH` and a visited-repository
-/// set to terminate on cycles.
+/// Recursively enumerate links in `state`, held at `mount`, descending into each
+/// linked repository so nested links are reported where the working tree holds
+/// them. Bounded by `MAX_LINK_DEPTH` and a visited-repository set to terminate
+/// on cycles.
 async fn list_recursive(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
-    path_prefix: String,
+    mount: super::Mount,
     parent_branch: BranchId,
     link_depth: usize,
     seen: &mut std::collections::HashSet<RepositoryId>,
@@ -55,24 +55,21 @@ async fn list_recursive(
             .node_path(repository.clone(), link_reference.local_node)
             .await
             .forward::<LinkError>("Failed resolving link node")?;
+        let Some(full_path) = mount.spell_str(&local_path) else {
+            continue;
+        };
 
         let local_node = state
             .node(repository.clone(), link_reference.local_node)
             .await
             .forward::<LinkError>("Specified node is not a link node")?;
 
-        let full_path = if path_prefix.is_empty() {
-            local_path
-        } else {
-            format!("{path_prefix}/{local_path}")
-        };
-
         let link_context = repository.to_link_context(link_reference.repository).await;
 
         let resolved_branch = link_reference.resolve_branch(parent_branch);
 
         let Some(described) = super::skip_denied(
-            (link_reference.repository, &full_path),
+            (link_reference.repository, full_path.as_str()),
             super::describe_link(link_context.clone(), link_reference.signature, &local_node),
         )
         .await?
@@ -83,9 +80,9 @@ async fn list_recursive(
         event::LoreEvent::LinkEntry(LoreLinkEntryEventData {
             link: link_reference.repository,
             link_node: link_reference.local_node,
-            link_path: full_path.clone().into(),
+            link_path: full_path.as_str().into(),
             source_node: local_node.child,
-            source_path: described.source_path.into(),
+            source_path: super::display_path(described.source_path.as_str()).into(),
             branch: resolved_branch,
             tracking: link_reference.is_tracking() as u8,
             revision: link_reference.signature,
@@ -97,7 +94,10 @@ async fn list_recursive(
             Box::pin(list_recursive(
                 link_context,
                 described.link_state,
-                full_path,
+                super::Mount {
+                    path: full_path,
+                    source: described.source_path,
+                },
                 resolved_branch,
                 link_depth + 1,
                 seen,
@@ -148,7 +148,7 @@ pub async fn list_staged(
     Box::pin(list_staged_recursive(
         repository,
         state_staged,
-        String::new(),
+        super::Mount::root(),
         0,
         &mut seen,
         &mut result,
@@ -157,14 +157,14 @@ pub async fn list_staged(
     Ok(result)
 }
 
-/// Recursively collect staged links in `state`, descending into each linked
-/// repository so a nested link with staged content is reported with its full
-/// (top-level relative) mount path. Bounded by `MAX_LINK_DEPTH` and a
+/// Recursively collect staged links in `state`, held at `mount`, descending into
+/// each linked repository so a nested link with staged content is reported
+/// where the working tree holds it. Bounded by `MAX_LINK_DEPTH` and a
 /// visited-repository set.
 async fn list_staged_recursive(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
-    path_prefix: String,
+    mount: super::Mount,
     link_depth: usize,
     seen: &mut std::collections::HashSet<RepositoryId>,
     result: &mut Vec<StagedLinkInfo>,
@@ -187,15 +187,13 @@ async fn list_staged_recursive(
             .node_path(repository.clone(), link_ref.local_node)
             .await
             .forward::<LinkError>("Failed resolving link node")?;
-        let full_path = if path_prefix.is_empty() {
-            local_path
-        } else {
-            format!("{path_prefix}/{local_path}")
+        let Some(full_path) = mount.spell_str(&local_path) else {
+            continue;
         };
 
         let link_repository = repository.to_link_context(link_ref.repository).await;
         let Some(link_state) = super::skip_denied(
-            (link_ref.repository, &full_path),
+            (link_ref.repository, full_path.as_str()),
             State::deserialize(link_repository.clone(), link_ref.signature),
         )
         .await
@@ -214,24 +212,28 @@ async fn list_staged_recursive(
             .count;
 
             event::LoreEvent::LinkStagedEntry(LoreLinkStagedEntryEventData {
-                path: LoreString::from_str(&full_path),
+                path: LoreString::from_str(full_path.as_str()),
                 repository: link_ref.repository,
                 staged_file_count,
             })
             .send();
 
             result.push(StagedLinkInfo {
-                mount_path: full_path.clone(),
+                mount_path: full_path.to_string(),
                 repository: link_ref.repository,
                 staged_file_count,
             });
         }
 
         if link_depth + 1 < crate::state::MAX_LINK_DEPTH && seen.insert(link_ref.repository) {
+            let link_mount =
+                super::Mount::of_link(&link_repository, &link_state, node.child, full_path)
+                    .await
+                    .forward::<LinkError>("Failed resolving link source path")?;
             Box::pin(list_staged_recursive(
                 link_repository,
                 link_state,
-                full_path,
+                link_mount,
                 link_depth + 1,
                 seen,
                 result,

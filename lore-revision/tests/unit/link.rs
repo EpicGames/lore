@@ -30,11 +30,13 @@ use lore_storage::hash::hash_string;
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
 use crate::helper::in_memory;
+use crate::helper::in_memory::Linked;
 use crate::helper::in_memory::add;
 use crate::helper::in_memory::branch_id;
 use crate::helper::in_memory::directory;
 use crate::helper::in_memory::link_node;
 use crate::helper::in_memory::linked_revision;
+use crate::helper::in_memory::linked_revision_storing;
 
 fn link(link_repository_id: RepositoryId, link_node_id: NodeID) -> LinkContext {
     LinkContext {
@@ -1222,10 +1224,26 @@ fn first_reach(repository: RepositoryId, pin: Hash, mount_path: &str) -> LinkRea
         repository,
         pin,
         branch: branch_id(),
-        mount_path: mount_path.to_string(),
+        source: LinkSource {
+            revision: pin,
+            node: ROOT_NODE,
+        },
+        place: LinkPlace::Mounted(mount_path.parse().expect("a path")),
         depth: 1,
         leads: true,
     }
+}
+
+/// The places a walk reached `repository` at.
+fn reached_places(reached: &[ReachedRepository], repository: RepositoryId) -> Vec<String> {
+    reached
+        .iter()
+        .find(|linked| linked.repository == repository)
+        .expect("the repository is reached")
+        .reaches
+        .iter()
+        .map(|reach| reach.place.to_string())
+        .collect()
 }
 
 /// A walk reaches a repository through a cycle once, reads each distinct pin of it, and never lists
@@ -1257,16 +1275,95 @@ async fn a_link_walk_reads_each_pin_once_and_skips_the_root() {
 
             let listed: Vec<_> = reached.iter().map(|linked| linked.repository).collect();
             assert_eq!(listed, [a, b]);
-            let a_paths: Vec<_> = reached[0]
-                .reaches
-                .iter()
-                .map(|r| r.mount_path.as_str())
-                .collect();
-            assert_eq!(a_paths, ["a", "a/b/a"]);
+            assert_eq!(reached_places(&reached, a), ["a", "a/b/a"]);
             let a_pins: Vec<_> = reached[0].pins.iter().map(|walked| walked.pin).collect();
             assert_eq!(a_pins, [a_pin, a_unlinked]);
             assert_eq!(reached[0].pins[0].linked, [b]);
             assert_eq!(reached[1].reaches[0].depth, 2);
+        })
+        .await;
+}
+
+/// A walk follows the links of a repository mounted from two of its folders through each mount: a
+/// link inside a mount's folder is reached where that mount holds it, and one outside both at its
+/// path in the repository holding it.
+#[tokio::test]
+async fn a_link_walk_names_nested_links_where_each_mount_holds_them() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let root = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let [holder, b, c, d] = [1, 2, 3, 4].map(|byte| RepositoryId::from([byte; 16]));
+            let mut entries = Vec::new();
+            for (path, linked) in [("f/b", b), ("g/c", c), ("x/d", d)] {
+                let pin = revision_linking(&root, linked, &[]).await;
+                entries.push((path, Linked::Link(linked, pin)));
+            }
+            let pin = linked_revision_storing(&root, holder, &entries).await;
+            let context = root.to_link_context(holder).await;
+            let state = State::deserialize(context.clone(), pin)
+                .await
+                .expect("reading the holder's revision");
+            let mut first_level = Vec::new();
+            for (mount, folder) in [("m1", "f"), ("m2", "g")] {
+                let source = state
+                    .find_subnode(context.clone(), ROOT_NODE, hash_string(folder))
+                    .await
+                    .expect("finding the mounted folder");
+                first_level.push(LinkReach {
+                    source: LinkSource {
+                        revision: pin,
+                        node: source,
+                    },
+                    ..first_reach(holder, pin, mount)
+                });
+            }
+
+            let reached = collect_with_context(&root, first_level)
+                .await
+                .expect("walking the links");
+
+            assert_eq!(reached_places(&reached, b), ["m1/b"]);
+            assert_eq!(reached_places(&reached, c), ["m2/c"]);
+            assert_eq!(
+                reached_places(&reached, d),
+                [format!("x/d in linked repository {holder}")]
+            );
+        })
+        .await;
+}
+
+/// A walk follows the links of a repository reached at two depths through both places.
+#[tokio::test]
+async fn a_link_walk_follows_a_repository_reached_at_two_depths_through_both() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let root = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let [a, b, c] = [1, 2, 3].map(|byte| RepositoryId::from([byte; 16]));
+            let c_pin = revision_linking(&root, c, &[]).await;
+            let b_pin = revision_linking(&root, b, &[("c", c, c_pin)]).await;
+            let a_pin = revision_linking(&root, a, &[("b", b, b_pin)]).await;
+
+            let reached = collect_with_context(
+                &root,
+                vec![first_reach(a, a_pin, "a"), first_reach(b, b_pin, "b")],
+            )
+            .await
+            .expect("walking the links");
+
+            assert_eq!(reached_places(&reached, b), ["b", "a/b"]);
+            assert_eq!(reached_places(&reached, c), ["b/c", "a/b/c"]);
         })
         .await;
 }

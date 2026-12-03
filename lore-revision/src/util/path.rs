@@ -1306,6 +1306,14 @@ impl PartialEq for RelativePath {
     }
 }
 
+impl Eq for RelativePath {}
+
+impl Hash for RelativePath {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
 impl AsRef<str> for RelativePath {
     fn as_ref(&self) -> &str {
         self.as_str()

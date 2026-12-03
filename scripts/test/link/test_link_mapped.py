@@ -14,11 +14,14 @@ from link_helpers import (
     assert_link_holds,
     make_mapped_parent,
     make_repo,
+    mapped_links_in_mapped_links,
     push_revision,
     update_link,
 )
+from lore_parsers import parse_jsonl
 from test_utils import (
     pins_by_link_path,
+    registered_links,
     read_text,
     status_by_path,
     unstaged_entries,
@@ -317,3 +320,85 @@ def test_mapped_link_commit_of_a_repository_linked_under_two_mounts(
     clone = parent.clone()
     assert_link_holds(clone, f"{MAPPED_FOO}/nested", {"n1.txt": "edited through a\n"})
     assert_link_holds(clone, f"{MAPPED_BAR}/nested", {"n2.txt": "edited through b\n"})
+
+
+@pytest.mark.smoke
+def test_mapped_link_nested_links_are_named_where_each_mount_holds_them(new_lore_repo):
+    """The links a repository mounted from two folders holds are listed, staged, dumped and
+    branched at the path each mount holds them at, once per mount whose folder holds them."""
+    urc, n, pn = mapped_links_in_mapped_links(new_lore_repo)
+    nested = {"n1": n.get_id(), "n1/pn": pn.get_id(), "n2": n.get_id(), "n2/pn": pn.get_id()}
+    assert registered_links(urc) == nested
+    for mount in nested:
+        [info] = parse_jsonl(urc.link_info(mount, json=True), "linkInfo")
+        assert info["entry"]["linkPath"] == mount
+
+    created = parse_jsonl(urc.branch_create("feature", json=True), "linkBranchCreate")
+    assert sorted(event["linkPath"] for event in created) == sorted(nested)
+
+    urc.write_files({"n1/pn/pn.txt": "one\n", "n2/pn/pn.txt": "two\n"})
+    urc.stage(["n1/pn/pn.txt", "n2/pn/pn.txt"])
+    assert urc.link_list(staged=True).splitlines() == [
+        "n1 (0 files changed)",
+        "n1/pn (1 file changed)",
+        "n2 (0 files changed)",
+        "n2/pn (1 file changed)",
+    ]
+
+    dumped = parse_jsonl(urc.repository_dump(json=True), "repositoryStateDumpNode")
+    assert sorted(node["name"] for node in dumped) == [
+        "a.txt",
+        "n1",
+        "n1/n.txt",
+        "n1/pn",
+        "n1/pn/pn.txt",
+        "n2",
+        "n2/n.txt",
+        "n2/pn",
+        "n2/pn/pn.txt",
+    ]
+    shallow = parse_jsonl(
+        urc.repository_dump(max_depth=2, json=True), "repositoryStateDumpNode"
+    )
+    assert sorted(node["name"] for node in shallow) == [
+        "a.txt",
+        "n1",
+        "n1/n.txt",
+        "n1/pn",
+        "n2",
+        "n2/n.txt",
+        "n2/pn",
+    ]
+
+
+@pytest.mark.smoke
+def test_mapped_link_merged_in_reports_branches_where_the_working_tree_holds_them(
+    new_lore_repo,
+):
+    """A merged branch mounting a folder of a repository with no branch to land on reports the
+    branches the merge makes there, and in the repository linked inside that folder, at the paths
+    the working tree holds them at."""
+    x = make_repo(new_lore_repo, {"x.txt": "x\n"})
+    h = make_repo(new_lore_repo, {"N/h.txt": "h\n", "O/o.txt": "o\n"})
+    add_a_link(h, x, link_path="N/xb")
+    urc = make_repo(new_lore_repo, {"a.txt": "base\n"})
+    urc.branch_create("release")
+    urc.write_commit_push("Change on release", {"release.txt": "release\n"})
+    urc.branch_create("feature")
+    add_a_link(urc, h, "N", link_path="hh")
+    urc.branch_switch("release")
+    urc.write_commit_push("Change on release again", {"release.txt": "again\n"})
+
+    merged = urc.branch_merge_start("feature", message="Merge feature", json=True)
+
+    created = parse_jsonl(merged, "linkBranchCreate")
+    assert sorted(event["linkPath"] for event in created) == ["hh", "hh/xb"]
+    dumped = parse_jsonl(urc.repository_dump(json=True), "repositoryStateDumpNode")
+    assert sorted(node["name"] for node in dumped) == [
+        "a.txt",
+        "hh",
+        "hh/h.txt",
+        "hh/xb",
+        "hh/xb/x.txt",
+        "release.txt",
+    ]

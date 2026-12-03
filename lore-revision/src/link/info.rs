@@ -109,7 +109,7 @@ pub(crate) async fn info(
             link_node: link_node_id,
             link_path: LoreString::from(link_path.as_str()),
             source_node: link_node.child,
-            source_path: LoreString::from(described.source_path.as_str()),
+            source_path: LoreString::from(super::display_path(described.source_path.as_str())),
             branch: resolved_branch,
             tracking: link_reference.is_tracking() as u8,
             revision: link_reference.signature,

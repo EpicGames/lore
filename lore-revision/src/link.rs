@@ -456,28 +456,32 @@ pub(crate) fn denied(id: RepositoryId) -> bool {
 /// `read` of the repository `id` linked at `path`, or `None` where the repository refuses the
 /// caller, which the rest of the call then skips without reading it again. Any other failure names
 /// the link.
-pub(crate) async fn skip_denied<T, E: ErrorSet + FfiError>(
-    (id, path): (RepositoryId, &str),
+pub(crate) async fn skip_denied<T, E: ErrorSet + FfiError, P: std::fmt::Display + ?Sized>(
+    (id, path): (RepositoryId, &P),
     read: impl Future<Output = Result<T, E>>,
 ) -> Result<Option<T>, E> {
     if denied(id) {
         return Ok(None);
     }
+    let display = || {
+        let path = path.to_string();
+        display_path(&path).to_owned()
+    };
     match read.await {
         Ok(value) => Ok(Some(value)),
         Err(err) if is_refusal(&err) => {
             lore_debug!(
                 "Skipping the link at {}, as linked repository {id} refuses access: {err}",
-                display_path(path)
+                display()
             );
             if let Some(context) = crate::runtime::try_execution_context() {
                 context.deny_repository(id);
             }
             Ok(None)
         }
-        Err(err) => Err(err).forward_any_with(|| {
-            format!("reading linked repository {id} at {}", display_path(path))
-        }),
+        Err(err) => {
+            Err(err).forward_any_with(|| format!("reading linked repository {id} at {}", display()))
+        }
     }
 }
 
@@ -604,6 +608,15 @@ pub(crate) struct IncomingLink {
     pub link_path: String,
     /// The merged side's row of the link.
     pub link_reference: LinkReference,
+    /// The folder of the linked repository the link exposes.
+    pub source: LinkSource,
+}
+
+impl IncomingLink {
+    fn mount_path(&self) -> RelativePath {
+        let Ok(path) = RelativePath::from_str(&self.link_path);
+        path
+    }
 }
 
 /// The following links a merge of `state_source` into `state_target`, from `state_base`, brings
@@ -623,10 +636,11 @@ pub(crate) async fn incoming_following_links(
         rows.into_iter()
             .filter(|row| row.branch.is_zero() && row.flags & LinkFlags::DisableAutoFollow == 0)
             .map(async |link_reference| {
-                let link_path = state_source
-                    .node_path(repository.clone(), link_reference.local_node)
-                    .await
-                    .forward::<LinkError>("Failed resolving link node path")?;
+                let (link_path, node) = tokio::try_join!(
+                    state_source.node_path(repository.clone(), link_reference.local_node),
+                    state_source.node(repository.clone(), link_reference.local_node),
+                )
+                .forward::<LinkError>("Failed resolving link node path")?;
                 let (target, base) = tokio::try_join!(
                     link_node_to(
                         state_target,
@@ -645,6 +659,10 @@ pub(crate) async fn incoming_following_links(
                     (target.is_none() && base.is_none()).then_some(IncomingLink {
                         link_path,
                         link_reference,
+                        source: LinkSource {
+                            revision: node.address.hash,
+                            node: node.child,
+                        },
                     }),
                 )
             })
@@ -755,7 +773,8 @@ pub(crate) async fn create_branches_for_merged_links(
                             repository: *link_id,
                             pin: mount.link_reference.signature,
                             branch: mount.link_reference.resolve_branch(merged_branch),
-                            mount_path: mount.link_path.clone(),
+                            source: mount.source,
+                            place: LinkPlace::Mounted(mount.mount_path()),
                             depth: 1,
                             leads: true,
                         })
@@ -822,9 +841,13 @@ pub(crate) async fn create_branches_for_merged_links(
     }
 
     for (linked, branch, _, outcome) in created {
-        for reach in &linked.reaches {
+        for mount_path in linked
+            .reaches
+            .iter()
+            .filter_map(|reach| reach.place.mount_path())
+        {
             report_branch_outcome(
-                &reach.mount_path,
+                mount_path.as_str(),
                 linked.repository,
                 branch,
                 outcome.revision,
@@ -879,10 +902,8 @@ pub(crate) fn report_branch_outcome(
     .send();
 }
 
-/// A linked repository a branch cascade acts on, with a mount path for
-/// reporting.
+/// A linked repository a branch cascade acts on.
 pub struct LinkTarget {
-    pub mount_path: String,
     pub repository: RepositoryId,
     pub context: Arc<RepositoryContext>,
 }
@@ -933,9 +954,8 @@ pub fn group_by<T, K: PartialEq>(
 /// For operations that cascade into every linked repository, including the
 /// links nested inside them.
 ///
-/// A repository reached through several links is listed once, at the mount
-/// path of the outermost link reaching it. One that refuses the caller is left
-/// out.
+/// A repository reached through several links is listed once. One that refuses
+/// the caller is left out.
 pub async fn list_with_context(
     repository: Arc<RepositoryContext>,
 ) -> Result<Vec<LinkTarget>, LinkError> {
@@ -948,12 +968,11 @@ pub async fn list_with_context(
         .into_iter()
         .filter(LinkReference::auto_follows)
         .map(|link| (state.as_ref(), link, true));
-    let first_level = Box::pin(reach_links(&repository, rows, parent_branch, "", 0)).await;
+    let first_level = Box::pin(reach_links(&repository, rows, parent_branch)).await?;
     let reached = Box::pin(collect_with_context(&repository, first_level)).await?;
     Ok(reached
         .into_iter()
-        .map(|mut linked| LinkTarget {
-            mount_path: linked.reaches.swap_remove(0).mount_path,
+        .map(|linked| LinkTarget {
             repository: linked.repository,
             context: linked.context,
         })
@@ -968,8 +987,9 @@ pub(crate) struct LinkReach {
     pub pin: Hash,
     /// The branch the link resolves to.
     pub branch: BranchId,
-    /// The path the link is mounted at, from the root of the walk.
-    pub mount_path: String,
+    /// The folder of the linked repository the link exposes.
+    pub source: LinkSource,
+    pub place: LinkPlace,
     /// The number of links from the root of the walk to this one, one for a link the root holds.
     pub depth: usize,
     /// Whether the next commit keeps the link: a link the staged state replaces, or one below it,
@@ -997,45 +1017,176 @@ pub(crate) struct ReachedRepository {
     pub pins: Vec<WalkedPin>,
 }
 
-/// The `rows` a holder on `holder_branch` mounted at `mount_prefix` holds, `depth` links below the
-/// root of the walk, as reaches. Each row names the state holding it, and whether it leads.
+/// The node a link exposes, in the revision of the linked repository that numbers it.
+#[lore_macro::test_pub]
+#[derive(Clone, Copy)]
+pub(crate) struct LinkSource {
+    pub revision: Hash,
+    pub node: NodeID,
+}
+
+impl LinkSource {
+    /// The path of the folder in the repository of `context`, read from `state` where `state` is
+    /// the revision numbering the node.
+    async fn path(
+        self,
+        context: &Arc<RepositoryContext>,
+        state: &State,
+    ) -> Result<RelativePath, LinkError> {
+        if self.node == ROOT_NODE {
+            return Ok(RelativePath::new());
+        }
+        let read;
+        let numbering = if state.revision() == self.revision {
+            state
+        } else {
+            read = State::deserialize(context.clone(), self.revision)
+                .await
+                .forward::<LinkError>("Failed deserializing state")?;
+            &read
+        };
+        link_source_path(context.clone(), numbering, self.node)
+            .await
+            .forward::<LinkError>("Failed resolving link source path")
+    }
+}
+
+/// Where a link a walk follows stands.
+#[lore_macro::test_pub]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum LinkPlace {
+    /// The path the working tree holds it at, from the root of the walk.
+    Mounted(RelativePath),
+    /// Its path in `holder`, outside the folder each mount of `holder` exposes. A cascade still
+    /// follows it.
+    Unmounted {
+        holder: RepositoryId,
+        path: RelativePath,
+    },
+}
+
+impl LinkPlace {
+    pub(crate) fn mount_path(&self) -> Option<&RelativePath> {
+        match self {
+            Self::Mounted(path) => Some(path),
+            Self::Unmounted { .. } => None,
+        }
+    }
+}
+
+impl std::fmt::Display for LinkPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mounted(path) => f.write_str(display_path(path.as_str())),
+            Self::Unmounted { holder, path } => {
+                write!(f, "{path} in linked repository {holder}")
+            }
+        }
+    }
+}
+
+/// The `rows` the root of a walk on `holder_branch` holds, as reaches. Each row names the state
+/// holding it, and whether it leads.
 #[lore_macro::test_pub]
 pub(crate) async fn reach_links<'a>(
     repository: &Arc<RepositoryContext>,
     rows: impl IntoIterator<Item = (&'a State, LinkReference, bool)>,
     holder_branch: BranchId,
-    mount_prefix: &str,
-    depth: usize,
-) -> Vec<LinkReach> {
-    futures::future::join_all(rows.into_iter().map(|(state, link, leads)| async move {
-        let local_path = state
-            .node_path(repository.clone(), link.local_node)
-            .await
-            .unwrap_or_default();
-        LinkReach {
-            repository: link.repository,
-            pin: link.signature,
-            branch: link.resolve_branch(holder_branch),
-            mount_path: if mount_prefix.is_empty() {
-                local_path
-            } else {
-                format!("{mount_prefix}/{local_path}")
-            },
-            depth: depth + 1,
+) -> Result<Vec<LinkReach>, LinkError> {
+    futures::future::try_join_all(rows.into_iter().map(|(state, link, leads)| async move {
+        let held = HeldLink::read(repository, state, link).await?;
+        Ok(held.reach(&Holder {
+            repository: repository.id,
+            mount: Some(Mount::root()),
+            branch: holder_branch,
+            depth: 0,
             leads,
-        }
+        }))
     }))
     .await
 }
 
+/// A link row of a holder's revision, with the path the holder holds it at.
+struct HeldLink {
+    link: LinkReference,
+    path: RelativePath,
+    source: LinkSource,
+}
+
+/// A repository holding links, as a walk reaches it.
+struct Holder {
+    repository: RepositoryId,
+    /// Where the working tree holds it, `None` where no mount does.
+    mount: Option<Mount>,
+    branch: BranchId,
+    /// The number of links from the root of the walk to it.
+    depth: usize,
+    leads: bool,
+}
+
+impl HeldLink {
+    async fn read(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        link: LinkReference,
+    ) -> Result<Self, LinkError> {
+        let (node, path) = tokio::try_join!(
+            state.node(repository.clone(), link.local_node),
+            state.node_path(repository.clone(), link.local_node),
+        )
+        .forward::<LinkError>("Failed resolving link node")?;
+        let Ok(path) = RelativePath::from_str(&path);
+        Ok(Self {
+            link,
+            path,
+            source: LinkSource {
+                revision: node.address.hash,
+                node: node.child,
+            },
+        })
+    }
+
+    /// The link reached through `holder`.
+    fn reach(&self, holder: &Holder) -> LinkReach {
+        let place = match holder
+            .mount
+            .as_ref()
+            .and_then(|mount| mount.spell(&self.path))
+        {
+            Some(path) => LinkPlace::Mounted(path),
+            None => LinkPlace::Unmounted {
+                holder: holder.repository,
+                path: self.path.clone(),
+            },
+        };
+        LinkReach {
+            repository: self.link.repository,
+            pin: self.link.signature,
+            branch: self.link.resolve_branch(holder.branch),
+            source: self.source,
+            place,
+            depth: holder.depth + 1,
+            leads: holder.leads,
+        }
+    }
+}
+
+/// A revision of a linked repository a walk read, with its auto-following links, none past the
+/// depth limit.
+struct PinRead {
+    state: Arc<State>,
+    held: Vec<HeldLink>,
+}
+
 /// Walks the links below `first_level`, the links the root of the walk holds, level by level, so
-/// that a repository is first reached through the outermost link reaching it. Each distinct pin of
-/// a repository is read once, so the links of whichever pin an operation settles on are reached,
-/// and the pins of one level are read [`MAX_CONCURRENT_LINK_TASKS`] at a time.
+/// that a repository is first reached through the outermost link reaching it. The links of each
+/// repository are followed through every place it is reached at, and each distinct pin is read
+/// once, so the links of whichever pin an operation settles on are reached, and the pins of one
+/// level are read [`MAX_CONCURRENT_LINK_TASKS`] at a time.
 ///
-/// Bounded by `MAX_LINK_DEPTH` and the pins already read, so a link cycle terminates. The root of
-/// the walk is never listed. A repository that refuses the caller is left out, with the
-/// repositories reached only through it.
+/// Bounded by `MAX_LINK_DEPTH`, so a link cycle terminates. The root of the walk is never listed.
+/// A repository that refuses the caller is left out, with the repositories reached only through
+/// it.
 #[lore_macro::test_pub]
 pub(crate) async fn collect_with_context(
     root: &Arc<RepositoryContext>,
@@ -1045,7 +1196,8 @@ pub(crate) async fn collect_with_context(
         root: root.id,
         reached: Vec::new(),
         index: HashMap::new(),
-        read: HashSet::new(),
+        read: HashMap::new(),
+        followed: HashSet::new(),
     };
     let mut level = walk.add(root, first_level).await;
     loop {
@@ -1056,66 +1208,143 @@ pub(crate) async fn collect_with_context(
                 .retain(|linked| reachable.contains(&linked.repository));
             return Ok(walk.reached);
         }
-        let reads = level
+        let pins = group_by(level, |&(position, reach)| {
+            (position, walk.reached[position].reaches[reach].pin)
+        });
+        let follows = pins
             .iter()
-            .map(|&(position, reach)| {
-                let linked = &walk.reached[position];
-                let reach = &linked.reaches[reach];
-                let context = &linked.context;
-                async move {
-                    let Some(state) = skip_denied(
-                        (reach.repository, &reach.mount_path),
-                        State::deserialize(context.clone(), reach.pin),
-                    )
-                    .await
-                    .forward::<LinkError>("Failed deserializing state")?
-                    else {
-                        return Ok(None);
-                    };
-                    let nested = if reach.depth < crate::state::MAX_LINK_DEPTH {
-                        let links = state
-                            .link_list(context.clone())
-                            .await
-                            .forward_with::<LinkError, _>(|| unreachable(reach.repository))?;
-                        let rows = links
-                            .into_iter()
-                            .filter(LinkReference::auto_follows)
-                            .map(|link| (state.as_ref(), link, reach.leads));
-                        reach_links(context, rows, reach.branch, &reach.mount_path, reach.depth)
-                            .await
-                    } else {
-                        Vec::new()
-                    };
-                    Ok::<_, LinkError>(Some((state.revision_number(), nested)))
-                }
+            .map(|((position, pin), reaches)| {
+                let linked = &walk.reached[*position];
+                let read = walk.read.get(&(linked.repository, *pin)).cloned();
+                let reaches: Vec<&LinkReach> = reaches
+                    .iter()
+                    .map(|&(_, reach)| &linked.reaches[reach])
+                    .collect();
+                follow_pin(linked, *pin, read, reaches)
             })
             .collect();
         // Boxed once a level, so a walk over no links holds none of the reads.
-        let read = Box::pin(try_join_links(reads)).await?;
+        let followed = Box::pin(try_join_links(follows)).await?;
 
         let mut next = Vec::new();
-        for (&(position, reach), read) in level.iter().zip(read) {
-            let Some((number, nested)) = read else {
+        for (((position, pin), _), followed) in pins.iter().zip(followed) {
+            let Some((read, nested)) = followed else {
                 continue;
             };
-            let mut linked: Vec<RepositoryId> = nested
-                .iter()
-                .map(|link| link.repository)
-                .filter(|repository| *repository != walk.root)
-                .collect();
-            linked.sort_unstable();
-            linked.dedup();
-            let holder = &mut walk.reached[position];
-            holder.pins.push(WalkedPin {
-                pin: holder.reaches[reach].pin,
-                number,
-                linked,
-            });
+            let holder = &mut walk.reached[*position];
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                walk.read.entry((holder.repository, *pin))
+            {
+                let mut linked: Vec<RepositoryId> = read
+                    .held
+                    .iter()
+                    .map(|held| held.link.repository)
+                    .filter(|repository| *repository != walk.root)
+                    .collect();
+                linked.sort_unstable();
+                linked.dedup();
+                holder.pins.push(WalkedPin {
+                    pin: *pin,
+                    number: read.state.revision_number(),
+                    linked,
+                });
+                entry.insert(read);
+            }
             let context = holder.context.clone();
             next.extend(walk.add(&context, nested).await);
         }
         level = next;
     }
+}
+
+/// Reads `pin` of `linked`, reached at `place`, `depth` links below the root of the walk, or `None`
+/// where the repository refuses the caller.
+async fn read_pin(
+    linked: &ReachedRepository,
+    pin: Hash,
+    place: &LinkPlace,
+    depth: usize,
+) -> Result<Option<Arc<PinRead>>, LinkError> {
+    let context = &linked.context;
+    let Some(state) = skip_denied(
+        (linked.repository, place),
+        State::deserialize(context.clone(), pin),
+    )
+    .await
+    .forward::<LinkError>("Failed deserializing state")?
+    else {
+        return Ok(None);
+    };
+    let held = if depth < crate::state::MAX_LINK_DEPTH {
+        let links = state
+            .link_list(context.clone())
+            .await
+            .forward_with::<LinkError, _>(|| unreachable(linked.repository))?;
+        futures::future::try_join_all(
+            links
+                .into_iter()
+                .filter(LinkReference::auto_follows)
+                .map(|link| HeldLink::read(context, &state, link)),
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    Ok(Some(Arc::new(PinRead { state, held })))
+}
+
+/// The links of `pin` of `linked`, which `read` holds where it was read already, reached through
+/// each of `reaches`, the links of one level pinning it, or `None` where the repository refuses the
+/// caller. A link no mount of `reaches` holds is reached once, unmounted.
+async fn follow_pin(
+    linked: &ReachedRepository,
+    pin: Hash,
+    read: Option<Arc<PinRead>>,
+    reaches: Vec<&LinkReach>,
+) -> Result<Option<(Arc<PinRead>, Vec<LinkReach>)>, LinkError> {
+    let context = &linked.context;
+    let depth = reaches[0].depth;
+    let read = if let Some(read) = read {
+        read
+    } else if let Some(read) = read_pin(linked, pin, &reaches[0].place, depth).await? {
+        read
+    } else {
+        return Ok(None);
+    };
+    if read.held.is_empty() || depth >= crate::state::MAX_LINK_DEPTH {
+        return Ok(Some((read, Vec::new())));
+    }
+    let holders = futures::future::try_join_all(reaches.iter().map(async |reach| {
+        let mount = match &reach.place {
+            LinkPlace::Mounted(path) => Some(Mount {
+                path: path.clone(),
+                source: reach.source.path(context, &read.state).await?,
+            }),
+            LinkPlace::Unmounted { .. } => None,
+        };
+        Ok::<_, LinkError>(Holder {
+            repository: linked.repository,
+            mount,
+            branch: reach.branch,
+            depth,
+            leads: reach.leads,
+        })
+    }))
+    .await?;
+    let mut nested = Vec::new();
+    for held in &read.held {
+        let before = nested.len();
+        nested.extend(
+            holders
+                .iter()
+                .map(|holder| held.reach(holder))
+                .filter(|reach| reach.place.mount_path().is_some()),
+        );
+        if nested.len() == before {
+            nested.push(held.reach(&holders[0]));
+        }
+    }
+    Ok(Some((read, nested)))
 }
 
 /// The repositories of `reached` that links reach from the root of the walk without passing through
@@ -1146,17 +1375,19 @@ pub(crate) fn reachable_around<'a>(
     reachable
 }
 
-/// The repositories a walk over nested links reached, and the pins it read.
+/// The repositories a walk over nested links reached, the pins it read, and the places it followed
+/// them through.
 struct LinkWalk {
     root: RepositoryId,
     reached: Vec<ReachedRepository>,
     index: HashMap<RepositoryId, usize>,
-    read: HashSet<(RepositoryId, Hash)>,
+    read: HashMap<(RepositoryId, Hash), Arc<PinRead>>,
+    followed: HashSet<(RepositoryId, Hash, LinkPlace)>,
 }
 
 impl LinkWalk {
     /// Records `reaches`, made from the revision of `holder` that holds them, returning the
-    /// position of each pin not read yet and of the reach naming it.
+    /// position of each place of a pin not followed yet and of the reach naming it.
     async fn add(
         &mut self,
         holder: &Arc<RepositoryContext>,
@@ -1186,16 +1417,19 @@ impl LinkWalk {
             });
         }
 
-        let mut unread = Vec::new();
+        let mut unfollowed = Vec::new();
         for reach in reaches {
             let position = self.index[&reach.repository];
             let linked = &mut self.reached[position];
-            if self.read.insert((reach.repository, reach.pin)) {
-                unread.push((position, linked.reaches.len()));
+            if self
+                .followed
+                .insert((reach.repository, reach.pin, reach.place.clone()))
+            {
+                unfollowed.push((position, linked.reaches.len()));
             }
             linked.reaches.push(reach);
         }
-        unread
+        unfollowed
     }
 }
 
@@ -1354,7 +1588,6 @@ pub async fn find_with_context(
     }
 
     Ok(LinkTarget {
-        mount_path: path.to_string(),
         repository: resolved.link_context.id,
         context: resolved.link_context,
     })
@@ -3212,7 +3445,7 @@ pub struct ResolvedLink {
 /// the link context, the link node and the pin.
 pub struct DescribedLink {
     pub link_state: Arc<State>,
-    pub source_path: String,
+    pub source_path: RelativePath,
 }
 
 /// Where the working tree materializes the subtree at `source` of a repository.
@@ -3313,7 +3546,7 @@ pub(crate) async fn link_remounted(
 }
 
 /// Reads the pinned state of a linked repository and the path the link exposes
-/// from it, normalising a root mount to `/`.
+/// from it.
 pub async fn describe_link(
     link_context: Arc<RepositoryContext>,
     signature: Hash,
@@ -3329,7 +3562,7 @@ pub async fn describe_link(
 
     Ok(DescribedLink {
         link_state,
-        source_path: display_path(source_path.as_str()).to_string(),
+        source_path,
     })
 }
 

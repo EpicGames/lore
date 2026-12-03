@@ -3804,6 +3804,7 @@ fn missing_branch(link_id: RepositoryId, landed: &[LandedMount<'_>], pin: Hash) 
                     signature: pin,
                     ..mount.link_reference
                 },
+                source: mount.source,
             })
             .collect(),
     )

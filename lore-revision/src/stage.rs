@@ -6620,7 +6620,7 @@ async fn store_chosen_link_row(
             .await
             .forward::<StageError>("Failed to read the link row at a mount")
     };
-    let (Some((chosen_row, _)), Some((staged_row, _))) =
+    let (Some((chosen_row, chosen_source)), Some((staged_row, _))) =
         tokio::try_join!(rows(chosen), rows(state))?
     else {
         return Ok(None);
@@ -6640,6 +6640,10 @@ async fn store_chosen_link_row(
         link_reference: state::LinkReference {
             local_node: staged_row.local_node,
             ..chosen_row
+        },
+        source: link::LinkSource {
+            revision: chosen_row.signature,
+            node: chosen_source,
         },
     }))
 }

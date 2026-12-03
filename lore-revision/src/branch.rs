@@ -3513,20 +3513,19 @@ impl CascadeRepository {
         &self.reached.reaches[self.start]
     }
 
-    /// The paths the repository's outcome is reported under: those of the links the next commit
-    /// keeps, or of every link where none does.
-    fn report_paths(&self) -> impl Iterator<Item = &str> {
+    /// The links the repository's outcome is reported under: those the next commit keeps, or every
+    /// link where none does.
+    fn report_reaches(&self) -> impl Iterator<Item = &link::LinkReach> {
         let leads = self.reached.reaches.iter().any(|reach| reach.leads);
         self.reached
             .reaches
             .iter()
             .filter(move |reach| reach.leads || !leads)
-            .map(|reach| reach.mount_path.as_str())
     }
 
     fn mounts(&self) -> String {
-        self.report_paths()
-            .map(link::display_path)
+        self.report_reaches()
+            .map(|reach| reach.place.to_string())
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -3562,9 +3561,12 @@ impl LinkedBranches {
     /// Reports how each linked repository's branch was resolved, once the whole create succeeded.
     fn report(&self, branch: BranchId) {
         for (linked, outcome) in &self.outcomes {
-            for path in linked.report_paths() {
+            for path in linked
+                .report_reaches()
+                .filter_map(|reach| reach.place.mount_path())
+            {
                 link::report_branch_outcome(
-                    path,
+                    path.as_str(),
                     linked.reached.repository,
                     branch,
                     outcome.revision,
@@ -3611,10 +3613,12 @@ async fn create_linked_branches(
             rows.push((mount_state, mount.link, mount.staged == staged));
         }
     }
-    let first_level = link::reach_links(repository, rows, current_branch, "", 0).await;
-    let reached = link::collect_with_context(repository, first_level)
-        .await
-        .forward::<BranchError>("walking the nested links")?;
+    let reached = async {
+        let first_level = link::reach_links(repository, rows, current_branch).await?;
+        link::collect_with_context(repository, first_level).await
+    }
+    .await
+    .forward::<BranchError>("walking the nested links")?;
     let repositories =
         link::try_join_links(reached.into_iter().map(cascade_start).collect()).await?;
     let refusing = groups.iter().any(|(link_id, _)| link::denied(*link_id));
@@ -3626,7 +3630,7 @@ async fn create_linked_branches(
         .iter()
         .map(|linked| {
             link::skip_denied(
-                (linked.reached.repository, &linked.start().mount_path),
+                (linked.reached.repository, &linked.start().place),
                 create_cascade_branch(cascade, linked),
             )
         })
@@ -3787,9 +3791,7 @@ async fn cascade_start(reached: link::ReachedRepository) -> Result<CascadeReposi
                     "the links at {} and {} pin revisions of repository {} on lines that diverged. \
                      Pin them on one line with `lore link update <path> --pin <revision>`, \
                      commit, and create the branch again",
-                    link::display_path(&current.mount_path),
-                    link::display_path(&reach.mount_path),
-                    reached.repository
+                    current.place, reach.place, reached.repository
                 ),
             }));
         }
@@ -3940,7 +3942,7 @@ async fn repin_holders(
                         .forward_with::<BranchError, _>(|| {
                             format!(
                                 "deserializing the revision linked at {}",
-                                link::display_path(&holder.start().mount_path)
+                                holder.start().place
                             )
                         })?;
                     let holder_groups = cascade_mounts(context, &holder_state, None).await?;

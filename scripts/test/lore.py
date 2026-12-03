@@ -649,7 +649,7 @@ class Lore:
             ["repository", "dump"]
             + (["--path", self._fix_path(path)] if path else [])
             + (["--revision", revision] if revision else [])
-            + (["--max-depth", max_depth] if max_depth else []),
+            + (["--max-depth", str(max_depth)] if max_depth else []),
             **kwargs,
         )
 

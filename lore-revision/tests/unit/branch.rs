@@ -6213,7 +6213,13 @@ fn reached_at(
                     repository: repository.id,
                     pin,
                     branch: in_memory::branch_id(),
-                    mount_path: format!("mount{position}"),
+                    source: lore_revision::link::LinkSource {
+                        revision: pin,
+                        node: lore_revision::node::ROOT_NODE,
+                    },
+                    place: lore_revision::link::LinkPlace::Mounted(
+                        format!("mount{position}").parse().expect("a path"),
+                    ),
                     depth: 1,
                     leads,
                 },

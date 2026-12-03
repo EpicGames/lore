@@ -148,15 +148,14 @@ pub async fn dump_node(
         let link_entry = link_state
             .node(linked_repository.clone(), link_entry_id)
             .await?;
-        let link_expected_parent = link_entry.parent;
-        let mut link_child_node_ref = Some(link_entry_id);
-        let mut link_cycle = SiblingCycleGuard::new(link_expected_parent);
+        let mut link_child_node_ref = link_entry.child();
+        let mut link_cycle = SiblingCycleGuard::new(link_entry_id);
         while let Some(child_node_id) = link_child_node_ref {
             let fut = dump_node_recurse(
                 link_state.clone(),
                 linked_repository.clone(),
                 child_node_id,
-                link_expected_parent,
+                link_entry_id,
                 subpath.clone(),
                 depth + 1,
                 max_depth,
