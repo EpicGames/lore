@@ -1,4 +1,5 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+# SPDX-FileCopyrightText: 2026 yuhina0515
 # SPDX-License-Identifier: MIT
 import logging
 import time
@@ -483,3 +484,17 @@ def test_file_history_of_a_cherry_picked_file_in_a_reused_slot_starts_at_the_che
     assert [(entry["revision"], entry["action"]) for entry in entries] == [
         (revision, "add")
     ], entries
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("offline", [True, False])
+def test_revision_history_json_sends_one_complete(new_lore_repo, offline):
+    """`--json revision history` sends only its own events: one `complete`, and none from
+    looking up user names."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("first", {"text.txt": "One line\n"}, offline=True)
+
+    output = repo.run(["revision", "history"], json=True, offline=offline, local=True)
+
+    assert [event["status"] for event in parse_jsonl(output, "complete")] == [0], output
+    assert parse_jsonl(output, "authUserInfo") == [], output
