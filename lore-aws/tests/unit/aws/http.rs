@@ -66,6 +66,27 @@ fn limited_client_waiting(max: usize, acquire_timeout: Duration) -> HttpClient {
     .expect("a client builds")
 }
 
+/// Wait until exactly `count` of `client`'s requests are queued for a connection, failing the test
+/// after five seconds.
+///
+/// A request counts only once it is queued, so a released connection goes to it before any request
+/// that queues later.
+pub(crate) async fn until_waiting(client: &HttpClient, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    loop {
+        let waiting = client.requests_waiting();
+        if waiting == count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{waiting} requests are queued for a connection, not {count}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// An operation deadline `after` from now.
 fn deadline_in(after: Duration) -> Instant {
     Instant::now() + after
@@ -177,18 +198,23 @@ async fn a_request_waits_for_a_connection_past_its_attempt_timeout() {
             let answering = StubServer::start(vec![StubResponse::ok("{}")]).await;
             let client = limited_client(1);
 
-            let _held = client.send(
+            let held = client.send(
                 HttpRequest::new(Method::GET, silent.endpoint()),
-                Duration::from_millis(300),
+                Duration::from_secs(30),
             );
             silent.wait_for_requests(1).await;
 
-            let response = client
-                .send_by(
-                    HttpRequest::new(Method::GET, answering.endpoint()),
-                    Duration::from_millis(100),
-                    deadline_in(Duration::from_secs(2)),
-                )
+            let queued = client.send_by(
+                HttpRequest::new(Method::GET, answering.endpoint()),
+                Duration::from_secs(2),
+                deadline_in(Duration::from_secs(8)),
+            );
+            until_waiting(&client, 1).await;
+            // Held past the attempt's timeout once the request is waiting.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            drop(held);
+
+            let response = queued
                 .await
                 .expect("a connection is released before the deadline");
 
@@ -279,18 +305,21 @@ async fn a_connection_released_within_the_acquire_timeout_is_taken() {
             let answering = StubServer::start(vec![StubResponse::ok("{}")]).await;
             let client = limited_client_waiting(1, Duration::from_secs(2));
 
-            let _held = client.send(
+            let held = client.send(
                 HttpRequest::new(Method::GET, silent.endpoint()),
-                Duration::from_millis(200),
+                Duration::from_secs(30),
             );
             silent.wait_for_requests(1).await;
 
-            let response = client
-                .send_by(
-                    HttpRequest::new(Method::GET, answering.endpoint()),
-                    Duration::from_secs(5),
-                    distant_deadline(),
-                )
+            let queued = client.send_by(
+                HttpRequest::new(Method::GET, answering.endpoint()),
+                Duration::from_secs(5),
+                distant_deadline(),
+            );
+            until_waiting(&client, 1).await;
+            drop(held);
+
+            let response = queued
                 .await
                 .expect("the held connection is released within the acquire timeout");
 
@@ -319,7 +348,9 @@ async fn a_dropped_request_waiting_for_a_connection_is_never_sent() {
                 HttpRequest::new(Method::GET, answering.endpoint()),
                 Duration::from_secs(30),
             );
+            until_waiting(&client, 1).await;
             drop(abandoned);
+            until_waiting(&client, 0).await;
             drop(held);
 
             let response = client
@@ -378,31 +409,38 @@ async fn an_exchange_that_queued_ends_by_the_deadline_as_a_connection_limit_time
             let server = StubServer::silent().await;
             let client = limited_client(1);
 
-            let _held = client.send(
+            let held = client.send(
                 HttpRequest::new(Method::GET, server.endpoint()),
-                Duration::from_millis(400),
+                Duration::from_secs(30),
             );
             server.wait_for_requests(1).await;
 
             let started = Instant::now();
-            let error = client
-                .send_by(
-                    HttpRequest::new(Method::GET, server.endpoint()),
-                    Duration::from_millis(500),
-                    deadline_in(Duration::from_millis(600)),
-                )
-                .await
-                .expect_err("the stub never answers");
+            let queued = client.send_by(
+                HttpRequest::new(Method::GET, server.endpoint()),
+                Duration::from_secs(3),
+                deadline_in(Duration::from_secs(6)),
+            );
+            until_waiting(&client, 1).await;
+            // The deadline leaves 3 s past the timeout, and a wait that begins inside them and ends
+            // after them cuts the timeout short. Releasing the held connection 3.2 s after the
+            // request starts to wait ends the wait past them and still leaves time before the
+            // deadline to send the request.
+            tokio::time::sleep(Duration::from_millis(3200)).await;
+            drop(held);
+
+            let error = queued.await.expect_err("the stub never answers");
 
             assert!(
                 matches!(error, TransportError::ConnectionLimitTimeout),
                 "unexpected failure: {error:?}"
             );
             assert!(
-                started.elapsed() < Duration::from_secs(3),
+                started.elapsed() < Duration::from_secs(9),
                 "the exchange ran {:?}, past its deadline",
                 started.elapsed()
             );
+            server.wait_for_requests(2).await;
             assert_eq!(server.request_count(), 2);
         })
         .await;
@@ -418,32 +456,39 @@ async fn a_stream_that_queued_ends_by_the_deadline_as_a_connection_limit_timeout
             let server = StubServer::silent().await;
             let client = limited_client(1);
 
-            let _held = client.send_streaming(
+            let held = client.send_streaming(
                 HttpRequest::new(Method::GET, server.endpoint()),
-                Duration::from_millis(400),
-                deadline_in(Duration::from_millis(400)),
+                Duration::from_secs(30),
+                distant_deadline(),
             );
             server.wait_for_requests(1).await;
 
             let started = Instant::now();
-            let error = client
-                .send_streaming(
-                    HttpRequest::new(Method::GET, server.endpoint()),
-                    Duration::from_millis(500),
-                    deadline_in(Duration::from_millis(600)),
-                )
-                .await
-                .expect_err("the stub never answers");
+            let queued = client.send_streaming(
+                HttpRequest::new(Method::GET, server.endpoint()),
+                Duration::from_secs(3),
+                deadline_in(Duration::from_secs(6)),
+            );
+            until_waiting(&client, 1).await;
+            // The deadline leaves 3 s past the timeout, and a wait that begins inside them and ends
+            // after them cuts the timeout short. Releasing the held connection 3.2 s after the
+            // request starts to wait ends the wait past them and still leaves time before the
+            // deadline to send the request.
+            tokio::time::sleep(Duration::from_millis(3200)).await;
+            drop(held);
+
+            let error = queued.await.expect_err("the stub never answers");
 
             assert!(
                 matches!(error, TransportError::ConnectionLimitTimeout),
                 "unexpected failure: {error:?}"
             );
             assert!(
-                started.elapsed() < Duration::from_secs(3),
+                started.elapsed() < Duration::from_secs(9),
                 "the stream waited {:?}, past its deadline",
                 started.elapsed()
             );
+            server.wait_for_requests(2).await;
             assert_eq!(server.request_count(), 2);
         })
         .await;
@@ -459,25 +504,30 @@ async fn an_exchange_whose_timeout_the_deadline_had_already_cut_times_out_as_a_t
             let server = StubServer::silent().await;
             let client = limited_client(1);
 
-            let _held = client.send(
+            let held = client.send(
                 HttpRequest::new(Method::GET, server.endpoint()),
-                Duration::from_millis(300),
+                Duration::from_secs(30),
             );
             server.wait_for_requests(1).await;
 
-            let error = client
-                .send_by(
-                    HttpRequest::new(Method::GET, server.endpoint()),
-                    Duration::from_secs(10),
-                    deadline_in(Duration::from_millis(600)),
-                )
-                .await
-                .expect_err("the stub never answers");
+            let queued = client.send_by(
+                HttpRequest::new(Method::GET, server.endpoint()),
+                Duration::from_secs(10),
+                deadline_in(Duration::from_secs(3)),
+            );
+            until_waiting(&client, 1).await;
+            // Queued for a while, which leaves the timeout the deadline cut the service's however
+            // long the wait.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held);
+
+            let error = queued.await.expect_err("the stub never answers");
 
             assert!(
                 matches!(error, TransportError::Io(_)),
                 "unexpected failure: {error:?}"
             );
+            server.wait_for_requests(2).await;
             assert_eq!(server.request_count(), 2);
         })
         .await;
@@ -496,25 +546,32 @@ async fn an_exchange_whose_body_stalls_after_a_wait_ends_as_a_connection_limit_t
             .await;
             let client = limited_client(1);
 
-            let _held = client.send(
+            let held = client.send(
                 HttpRequest::new(Method::GET, silent.endpoint()),
-                Duration::from_millis(400),
+                Duration::from_secs(30),
             );
             silent.wait_for_requests(1).await;
 
-            let error = client
-                .send_by(
-                    HttpRequest::new(Method::GET, stalling.endpoint()),
-                    Duration::from_millis(500),
-                    deadline_in(Duration::from_millis(600)),
-                )
-                .await
-                .expect_err("the body never arrives in time");
+            let queued = client.send_by(
+                HttpRequest::new(Method::GET, stalling.endpoint()),
+                Duration::from_secs(3),
+                deadline_in(Duration::from_secs(6)),
+            );
+            until_waiting(&client, 1).await;
+            // The deadline leaves 3 s past the timeout, and a wait that begins inside them and ends
+            // after them cuts the timeout short. Releasing the held connection 3.2 s after the
+            // request starts to wait ends the wait past them and still leaves time before the
+            // deadline to send the request.
+            tokio::time::sleep(Duration::from_millis(3200)).await;
+            drop(held);
+
+            let error = queued.await.expect_err("the body never arrives in time");
 
             assert!(
                 matches!(error, TransportError::ConnectionLimitTimeout),
                 "unexpected failure: {error:?}"
             );
+            stalling.wait_for_requests(1).await;
             assert_eq!(stalling.request_count(), 1);
         })
         .await;
@@ -555,25 +612,27 @@ async fn an_exchange_whose_wait_left_its_timeout_whole_times_out_as_a_transport_
             let server = StubServer::silent().await;
             let client = limited_client(1);
 
-            let _held = client.send(
+            let held = client.send(
                 HttpRequest::new(Method::GET, server.endpoint()),
-                Duration::from_millis(100),
+                Duration::from_secs(30),
             );
             server.wait_for_requests(1).await;
 
-            let error = client
-                .send_by(
-                    HttpRequest::new(Method::GET, server.endpoint()),
-                    Duration::from_millis(200),
-                    distant_deadline(),
-                )
-                .await
-                .expect_err("the stub never answers");
+            let queued = client.send_by(
+                HttpRequest::new(Method::GET, server.endpoint()),
+                Duration::from_secs(2),
+                deadline_in(Duration::from_secs(8)),
+            );
+            until_waiting(&client, 1).await;
+            drop(held);
+
+            let error = queued.await.expect_err("the stub never answers");
 
             assert!(
                 matches!(error, TransportError::Io(_)),
                 "unexpected failure: {error:?}"
             );
+            server.wait_for_requests(2).await;
             assert_eq!(server.request_count(), 2);
         })
         .await;
@@ -588,26 +647,28 @@ async fn a_stream_whose_wait_left_its_timeout_whole_times_out_as_a_transport_fai
             let server = StubServer::silent().await;
             let client = limited_client(1);
 
-            let _held = client.send_streaming(
+            let held = client.send_streaming(
                 HttpRequest::new(Method::GET, server.endpoint()),
-                Duration::from_millis(100),
-                deadline_in(Duration::from_millis(100)),
+                Duration::from_secs(30),
+                distant_deadline(),
             );
             server.wait_for_requests(1).await;
 
-            let error = client
-                .send_streaming(
-                    HttpRequest::new(Method::GET, server.endpoint()),
-                    Duration::from_millis(200),
-                    distant_deadline(),
-                )
-                .await
-                .expect_err("the stub never answers");
+            let queued = client.send_streaming(
+                HttpRequest::new(Method::GET, server.endpoint()),
+                Duration::from_secs(2),
+                deadline_in(Duration::from_secs(8)),
+            );
+            until_waiting(&client, 1).await;
+            drop(held);
+
+            let error = queued.await.expect_err("the stub never answers");
 
             assert!(
                 matches!(error, TransportError::Io(_)),
                 "unexpected failure: {error:?}"
             );
+            server.wait_for_requests(2).await;
             assert_eq!(server.request_count(), 2);
         })
         .await;
@@ -651,26 +712,31 @@ async fn a_stream_whose_timeout_the_deadline_had_already_cut_times_out_as_a_tran
             let server = StubServer::silent().await;
             let client = limited_client(1);
 
-            let _held = client.send_streaming(
+            let held = client.send_streaming(
                 HttpRequest::new(Method::GET, server.endpoint()),
-                Duration::from_millis(300),
-                deadline_in(Duration::from_millis(300)),
+                Duration::from_secs(30),
+                distant_deadline(),
             );
             server.wait_for_requests(1).await;
 
-            let error = client
-                .send_streaming(
-                    HttpRequest::new(Method::GET, server.endpoint()),
-                    Duration::from_secs(10),
-                    deadline_in(Duration::from_millis(600)),
-                )
-                .await
-                .expect_err("the stub never answers");
+            let queued = client.send_streaming(
+                HttpRequest::new(Method::GET, server.endpoint()),
+                Duration::from_secs(10),
+                deadline_in(Duration::from_secs(3)),
+            );
+            until_waiting(&client, 1).await;
+            // Queued for a while, which leaves the timeout the deadline cut the service's however
+            // long the wait.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held);
+
+            let error = queued.await.expect_err("the stub never answers");
 
             assert!(
                 matches!(error, TransportError::Io(_)),
                 "unexpected failure: {error:?}"
             );
+            server.wait_for_requests(2).await;
             assert_eq!(server.request_count(), 2);
         })
         .await;
@@ -727,6 +793,43 @@ async fn a_stream_that_found_a_connection_free_times_out_as_a_transport_failure(
         .await;
 }
 
+/// A stream whose headers do not arrive within its timeout releases its connection as it gives up,
+/// so a request waiting for that connection is sent.
+#[tokio::test]
+async fn a_stream_that_times_out_releases_its_connection() {
+    LORE_CONTEXT
+        .scope(crate::store::setup_execution("test".to_string()), async {
+            let silent = StubServer::silent().await;
+            let answering = StubServer::start(vec![StubResponse::ok("{}")]).await;
+            let client = limited_client(1);
+
+            let held = client.send_streaming(
+                HttpRequest::new(Method::GET, silent.endpoint()),
+                Duration::from_secs(3),
+                distant_deadline(),
+            );
+            silent.wait_for_requests(1).await;
+
+            let queued = client.send(
+                HttpRequest::new(Method::GET, answering.endpoint()),
+                Duration::from_secs(10),
+            );
+            until_waiting(&client, 1).await;
+
+            let held = held.await.expect_err("the stub never answers");
+            assert!(
+                matches!(held, TransportError::Io(_)),
+                "unexpected failure: {held:?}"
+            );
+            let response = queued
+                .await
+                .expect("the stream that timed out released the connection");
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(answering.request_count(), 1);
+        })
+        .await;
+}
+
 /// A stream's body is still on its connection, so the stream holds the connection until it is
 /// dropped, and a request waiting for it is sent after that.
 #[tokio::test]
@@ -775,6 +878,7 @@ async fn a_stream_holds_its_connection_until_it_is_dropped() {
                 stream.bytes().await.expect("the body is read").as_ref(),
                 b"payload"
             );
+            server.wait_for_requests(2).await;
             assert_eq!(server.request_count(), 2);
         })
         .await;
@@ -998,15 +1102,15 @@ async fn a_streamed_body_may_outlast_the_attempt_timeout_within_the_deadline() {
         .scope(crate::store::setup_execution("test".to_string()), async {
             let body = vec![b's'; 2_048];
             let server = StubServer::start(vec![
-                StubResponse::chunked(200, body.clone(), 512).paced(Duration::from_millis(150)),
+                StubResponse::chunked(200, body.clone(), 512).paced(Duration::from_millis(750)),
             ])
             .await;
 
             let stream = capped_client()
                 .send_streaming(
                     HttpRequest::new(Method::GET, server.endpoint()),
-                    Duration::from_millis(200),
-                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    Duration::from_secs(2),
+                    tokio::time::Instant::now() + Duration::from_secs(8),
                 )
                 .await
                 .expect("the headers arrive inside the attempt's timeout");
@@ -1029,15 +1133,15 @@ async fn a_streamed_body_still_arriving_at_the_deadline_fails() {
         .scope(crate::store::setup_execution("test".to_string()), async {
             let server = StubServer::start(vec![
                 StubResponse::chunked(200, vec![b's'; 2_048], 512)
-                    .paced(Duration::from_millis(300)),
+                    .paced(Duration::from_millis(750)),
             ])
             .await;
 
             let mut stream = capped_client()
                 .send_streaming(
                     HttpRequest::new(Method::GET, server.endpoint()),
-                    Duration::from_secs(1),
-                    tokio::time::Instant::now() + Duration::from_millis(500),
+                    Duration::from_secs(5),
+                    tokio::time::Instant::now() + Duration::from_secs(2),
                 )
                 .await
                 .expect("the headers arrive inside the attempt's timeout");

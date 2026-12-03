@@ -555,7 +555,7 @@ async fn a_malformed_listing_is_a_protocol_failure() {
         "<ListVersionsResult><Version><Key>3f2a",
     )])
     .await;
-    let client = client_for(&server, Duration::from_millis(400));
+    let client = client_for(&server, Duration::from_secs(5));
 
     let error = client
         .list_object_versions(BUCKET, KEY)

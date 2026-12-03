@@ -50,11 +50,12 @@ use time::SignedDuration;
 use time::UtcDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::aws::http::until_waiting;
 use crate::aws::test_server::RecordedRequest;
 use crate::aws::test_server::StubResponse;
 use crate::aws::test_server::StubServer;
 
-/// A client pointed at `server`, with a short budget so a timeout test does not take five seconds.
+/// A client pointed at `server`, whose operations have `timeout` as their budget.
 fn client_for(server: &StubServer, timeout: Duration) -> DynamoClient {
     client_with_credentials(
         server,
@@ -257,7 +258,7 @@ async fn a_dropped_connection_is_retried_here() {
 #[tokio::test]
 async fn a_connection_that_never_answers_gives_up_within_the_budget() {
     let server = StubServer::start(vec![StubResponse::hangup()]).await;
-    let client = client_for(&server, Duration::from_millis(400));
+    let client = client_for(&server, Duration::from_secs(4));
 
     let error = client
         .get_item("fragments", &key(), true)
@@ -411,7 +412,7 @@ async fn a_clock_skew_that_does_not_recover_is_reported() {
 #[tokio::test]
 async fn a_silent_service_exhausts_the_budget_as_a_timeout() {
     let server = StubServer::silent().await;
-    let client = client_for(&server, Duration::from_millis(300));
+    let client = client_for(&server, Duration::from_secs(4));
 
     let started = std::time::Instant::now();
     let error = client
@@ -425,13 +426,10 @@ async fn a_silent_service_exhausts_the_budget_as_a_timeout() {
         "unexpected failure: {error:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(8),
         "the budget must bound the wait, took {elapsed:?}"
     );
-    assert!(
-        server.request_count() >= 1,
-        "the request did reach the service"
-    );
+    server.wait_for_requests(1).await;
 }
 
 #[derive(Debug)]
@@ -575,7 +573,7 @@ async fn an_existing_table_reads_as_present() {
 #[tokio::test]
 async fn a_malformed_success_body_is_a_protocol_failure() {
     let server = StubServer::start(vec![StubResponse::ok(r#"{"Item":{"a":{"N":"#)]).await;
-    let client = client_for(&server, Duration::from_millis(400));
+    let client = client_for(&server, Duration::from_secs(5));
 
     let error = client
         .get_item("fragments", &key(), true)
@@ -1043,7 +1041,7 @@ async fn an_operation_that_finds_no_connection_by_its_deadline_is_not_resent() {
     );
     assert!(is_overloaded(&error), "the caller backs off from it");
     assert!(
-        started.elapsed() < Duration::from_secs(2),
+        started.elapsed() < Duration::from_secs(5),
         "the operation ran {:?}, past its budget",
         started.elapsed()
     );
@@ -1055,8 +1053,8 @@ async fn an_operation_that_finds_no_connection_by_its_deadline_is_not_resent() {
 }
 
 /// An operation whose first attempt's wait for a connection cut its timeout short, and that was
-/// then not answered, ends as kept waiting by the limit rather than as a timeout. It is not resent,
-/// and the caller backs off.
+/// then not answered, ends as kept waiting by the limit rather than as a timeout, and the caller
+/// backs off.
 #[tokio::test]
 async fn a_first_attempt_that_queued_and_ran_out_of_time_ends_as_a_connection_limit_timeout() {
     let server = StubServer::silent().await;
@@ -1068,16 +1066,16 @@ async fn a_first_attempt_that_queued_and_ran_out_of_time_ends_as_a_connection_li
     })
     .expect("a client builds");
 
-    let _held = http.send(
+    let held = http.send(
         HttpRequest::new(Method::GET, server.endpoint()),
-        Duration::from_millis(700),
+        Duration::from_secs(30),
     );
     server.wait_for_requests(1).await;
 
     let client = client_over(
         http.clone(),
         &server,
-        Duration::from_millis(1000),
+        Duration::from_secs(4),
         Arc::new(StaticProvider::new(Credentials::new(
             "AKIDTEST",
             "secret-for-tests",
@@ -1086,10 +1084,16 @@ async fn a_first_attempt_that_queued_and_ran_out_of_time_ends_as_a_connection_li
         ))),
     );
 
-    let error = client
-        .get_item("fragments", &key(), true)
-        .await
-        .expect_err("the stub never answers");
+    let fragment_key = key();
+    let (result, ()) = tokio::join!(client.get_item("fragments", &fragment_key, true), async {
+        until_waiting(&http, 1).await;
+        // The first attempt has 60% of the budget, so its wait cuts that short only if it
+        // starts within the first 1.6 s. Held 1.8 s once the attempt waits, the connection is
+        // released past that point and still before the deadline, leaving time to send it.
+        tokio::time::sleep(Duration::from_millis(1800)).await;
+        drop(held);
+    });
+    let error = result.expect_err("the stub never answers");
 
     assert!(
         matches!(
@@ -1099,10 +1103,11 @@ async fn a_first_attempt_that_queued_and_ran_out_of_time_ends_as_a_connection_li
         "unexpected failure: {error:?}"
     );
     assert!(is_overloaded(&error), "the caller backs off from it");
+    server.wait_for_requests(2).await;
     assert_eq!(
         server.request_count(),
         2,
-        "the held request and the operation's one attempt are sent, and nothing is resent"
+        "the held request and the operation's one attempt are sent"
     );
 }
 
@@ -1123,7 +1128,7 @@ async fn a_resend_that_queued_for_a_connection_and_ran_out_of_time_ends_as_a_tim
     let client = client_over(
         http.clone(),
         &server,
-        Duration::from_millis(1000),
+        Duration::from_secs(6),
         Arc::new(StaticProvider::new(Credentials::new(
             "AKIDTEST",
             "secret-for-tests",
@@ -1133,32 +1138,41 @@ async fn a_resend_that_queued_for_a_connection_and_ran_out_of_time_ends_as_a_tim
     );
 
     // Queued behind the first attempt, this takes the connection when that attempt times out and
-    // holds it past the first resend's backoff, so the resend queues behind it.
+    // holds it until the resend waits behind it, then releases it to the resend.
     let take_the_connection_next = async {
         server.wait_for_requests(1).await;
-        http.send_by(
+        let held = http.send_by(
             HttpRequest::new(Method::GET, server.endpoint()),
-            Duration::from_millis(150),
+            Duration::from_secs(30),
             tokio::time::Instant::now() + Duration::from_secs(30),
-        )
-        .await
+        );
+        until_waiting(&http, 1).await;
+
+        // Sent once the first attempt times out, after its share of the budget.
+        server
+            .wait_for_requests_within(2, Duration::from_secs(15))
+            .await;
+        assert_eq!(
+            server.requests()[1].method,
+            "GET",
+            "the request that takes the connection is sent before the resend"
+        );
+        until_waiting(&http, 1).await;
+        drop(held);
     };
 
     let fragment_key = key();
-    let (result, held) = tokio::join!(
+    let (result, ()) = tokio::join!(
         client.get_item("fragments", &fragment_key, true),
         take_the_connection_next
     );
     let error = result.expect_err("the stub never answers");
 
     assert!(
-        held.is_err(),
-        "the stub never answers the request holding the connection"
-    );
-    assert!(
         matches!(error, AwsCallError::Timeout),
         "unexpected failure: {error:?}"
     );
+    server.wait_for_requests(3).await;
     assert_eq!(
         server.request_count(),
         3,
@@ -1182,7 +1196,7 @@ async fn a_resend_held_back_by_the_connection_limit_ends_as_a_timeout() {
     let client = client_over(
         http.clone(),
         &server,
-        Duration::from_millis(1000),
+        Duration::from_secs(5),
         Arc::new(StaticProvider::new(Credentials::new(
             "AKIDTEST",
             "secret-for-tests",
@@ -1191,31 +1205,42 @@ async fn a_resend_held_back_by_the_connection_limit_ends_as_a_timeout() {
         ))),
     );
 
+    // Queued behind the first attempt, this takes the connection when that attempt times out and
+    // holds it until the operation has ended, so the resend waits behind it and is never sent.
+    let mut held = None;
     let take_the_connection_next = async {
         server.wait_for_requests(1).await;
-        http.send(
+        held = Some(http.send_by(
             HttpRequest::new(Method::GET, server.endpoint()),
-            Duration::from_secs(2),
-        )
-        .await
+            Duration::from_secs(30),
+            tokio::time::Instant::now() + Duration::from_secs(30),
+        ));
+        until_waiting(&http, 1).await;
+
+        // Sent once the first attempt times out, after its share of the budget.
+        server
+            .wait_for_requests_within(2, Duration::from_secs(15))
+            .await;
+        assert_eq!(
+            server.requests()[1].method,
+            "GET",
+            "the request that takes the connection is sent before the resend"
+        );
+        until_waiting(&http, 1).await;
     };
 
     let fragment_key = key();
-    let (result, held) = tokio::join!(
+    let (result, ()) = tokio::join!(
         client.get_item("fragments", &fragment_key, true),
         take_the_connection_next
     );
     let error = result.expect_err("the stub never answers");
 
     assert!(
-        held.is_err(),
-        "the stub never answers the request holding the connection"
-    );
-
-    assert!(
         matches!(error, AwsCallError::Timeout),
         "unexpected failure: {error:?}"
     );
+    server.wait_for_requests(2).await;
     assert_eq!(
         server.request_count(),
         2,

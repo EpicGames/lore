@@ -237,7 +237,13 @@ impl StubServer {
 
     /// Wait until the stub has received `count` requests, failing the test after five seconds.
     pub async fn wait_for_requests(&self, count: usize) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        self.wait_for_requests_within(count, Duration::from_secs(5))
+            .await;
+    }
+
+    /// Wait until the stub has received `count` requests, failing the test after `limit`.
+    pub async fn wait_for_requests_within(&self, count: usize, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
 
         while self.request_count() < count {
             assert!(

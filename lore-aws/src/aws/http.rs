@@ -410,6 +410,18 @@ impl HttpClient {
         }
     }
 
+    /// How many of this client's requests are queued for a connection, so a test can release one
+    /// once a request is queued for it.
+    #[cfg(feature = "test-util")]
+    pub fn requests_waiting(&self) -> usize {
+        self.connections
+            .as_ref()
+            .and_then(|connections| connections.limit.as_ref())
+            .map_or(0, |limit| {
+                limit.waiting.load(std::sync::atomic::Ordering::Acquire)
+            })
+    }
+
     /// Send `request`, reading the whole body, as an operation of its own: [`Self::send_by`] with
     /// `timeout` bounding the whole of it.
     #[inline]
@@ -604,6 +616,9 @@ struct ConnectionLimit {
     acquire_timeout: Option<Duration>,
     /// How long each request waited for a connection, in milliseconds, whether or not it got one.
     wait: Histogram<f64>,
+    /// The requests queued for a permit.
+    #[cfg(feature = "test-util")]
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 impl fmt::Debug for Connections {
@@ -641,6 +656,8 @@ impl Connections {
                 permits: Semaphore::new(max.get()),
                 acquire_timeout,
                 wait: HttpInstruments.latency_histogram_ms(CONNECTION_WAIT_METRIC_NAME),
+                #[cfg(feature = "test-util")]
+                waiting: std::sync::atomic::AtomicUsize::new(0),
             }),
             None => None,
         };
@@ -690,12 +707,15 @@ impl Connections {
         }
 
         let waiting = Instant::now();
+        let acquire = limit.permits.acquire();
+        #[cfg(feature = "test-util")]
+        let acquire = counted_while_queued(acquire, &limit.waiting);
         let held = match tokio::time::timeout_at(
             limit
                 .acquire_timeout
                 .and_then(|timeout| waiting.checked_add(timeout))
                 .map_or(deadline, |end| deadline.min(end)),
-            limit.permits.acquire(),
+            acquire,
         )
         .await
         {
@@ -716,6 +736,49 @@ impl Connections {
         } else {
             None
         }
+    }
+}
+
+/// `acquire`, counted in `count` from when it first returns pending until it ends or is dropped.
+///
+/// A semaphore's acquire joins the queue for a permit when it first returns pending, so the count
+/// covers only requests already queued, and a request counted is served before any that queues later.
+#[cfg(feature = "test-util")]
+async fn counted_while_queued<T>(
+    acquire: impl Future<Output = T>,
+    count: &std::sync::atomic::AtomicUsize,
+) -> T {
+    // Dropped after the acquire, so the count falls only once the request has left the queue.
+    let mut counted = None;
+    let mut acquire = std::pin::pin!(acquire);
+
+    std::future::poll_fn(|context| {
+        let polled = acquire.as_mut().poll(context);
+        if polled.is_pending() && counted.is_none() {
+            counted = Some(CountedWait::new(count));
+        }
+        polled
+    })
+    .await
+}
+
+/// A request counted among those queued for a connection until it is dropped, so a wait its caller
+/// abandons stops counting too.
+#[cfg(feature = "test-util")]
+struct CountedWait<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(feature = "test-util")]
+impl<'a> CountedWait<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Self(count)
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl Drop for CountedWait<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 
