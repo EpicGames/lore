@@ -398,3 +398,55 @@ fn an_unreadable_path_warns_once_per_spell() {
     check(&root, &paths, false, &mut warned);
     assert_eq!(warned, [true]);
 }
+
+mod publish_free_space {
+    use std::sync::Arc;
+
+    use lore_revision::store::composite::FreeSpace;
+
+    use super::*;
+
+    /// Volumes as a check builds them, from `mounts` and the store `paths` on them.
+    fn checked<'a>(paths: &'a [&'a str], mounts: &'a [(&'a str, u64)]) -> Volumes<'a> {
+        let mut volumes = Volumes::new();
+        for path in paths {
+            let (mount_point, available_bytes) =
+                mount_for(path, mounts).expect("every path is on a mount");
+            add_store_to_volume(&mut volumes, mount_point, available_bytes, Path::new(*path));
+        }
+        volumes
+    }
+
+    #[test]
+    fn a_reading_takes_the_free_space_of_the_volume_holding_its_path() {
+        let mounts = [("/srv", 64), ("/var", 512)];
+        let paths = ["/srv/urc", "/var/lore"];
+        let volumes = checked(&paths, &mounts);
+        let srv = Arc::new(FreeSpace::default());
+        let var = Arc::new(FreeSpace::default());
+
+        publish_free_space(
+            &volumes,
+            &[
+                (PathBuf::from("/srv/urc"), srv.clone()),
+                (PathBuf::from("/var/lore"), var.clone()),
+            ],
+        );
+
+        assert_eq!(srv.bytes(), Some(64));
+        assert_eq!(var.bytes(), Some(512));
+    }
+
+    #[test]
+    fn a_reading_whose_path_no_volume_holds_is_cleared() {
+        let mounts = [("/srv", 64)];
+        let paths = ["/srv/urc"];
+        let volumes = checked(&paths, &mounts);
+        let elsewhere = Arc::new(FreeSpace::default());
+        elsewhere.record(1024);
+
+        publish_free_space(&volumes, &[(PathBuf::from("/var/lore"), elsewhere.clone())]);
+
+        assert_eq!(elsewhere.bytes(), None);
+    }
+}

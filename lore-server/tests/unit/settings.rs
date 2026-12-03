@@ -37,10 +37,10 @@ fn http_settings(extra_keys: &str) -> HttpSettings {
 const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
 
 #[test]
-fn local_store_monitor_checks_every_thirty_seconds_below_ten_gibibytes() {
+fn local_store_monitor_checks_every_ten_seconds_below_ten_gibibytes() {
     let settings = LocalStoreMonitorSettings::default();
 
-    assert_eq!(settings.check_interval_seconds, 30);
+    assert_eq!(settings.check_interval_seconds, 10);
     assert_eq!(settings.low_space_threshold_bytes, TEN_GIB);
 }
 
@@ -51,7 +51,7 @@ fn server_settings_default_the_local_store_monitor_table() {
     let server: ServerSettings =
         toml::from_str("").expect("[server] with no tables should deserialize");
 
-    assert_eq!(server.local_store_monitor.check_interval_seconds, 30);
+    assert_eq!(server.local_store_monitor.check_interval_seconds, 10);
     assert_eq!(
         server.local_store_monitor.low_space_threshold_bytes,
         TEN_GIB

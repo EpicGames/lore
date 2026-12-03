@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use lore_base::lore_spawn;
+use lore_revision::store::composite::FreeSpace;
 use smallvec::SmallVec;
 use sysinfo::DiskRefreshKind;
 use sysinfo::Disks;
@@ -298,13 +300,29 @@ where
     volumes
 }
 
-/// Warns for every volume below the threshold.
+/// Records in each reading the free space of the volume holding its path, and
+/// clears a reading whose path no volume holds.
+#[lore_macro::test_pub]
+fn publish_free_space(volumes: &Volumes<'_>, published: &[(PathBuf, Arc<FreeSpace>)]) {
+    for (path, free_space) in published {
+        match volumes
+            .iter()
+            .find(|volume| volume.stores.contains(&path.as_path()))
+        {
+            Some(volume) => free_space.record(volume.available_bytes),
+            None => free_space.clear(),
+        }
+    }
+}
+
+/// Warns for every volume below the threshold, and publishes what it read.
 ///
 /// Only the space figures are refreshed. Device kind and per-disk I/O counters
 /// cost syscalls the check has no use for.
 fn check_available_space(
     disks: &mut Disks,
     paths: &[PathBuf],
+    published: &[(PathBuf, Arc<FreeSpace>)],
     threshold_bytes: u64,
     warned_unreadable: &mut [bool],
 ) {
@@ -324,6 +342,7 @@ fn check_available_space(
     for volume in &volumes {
         report_volume(volume, threshold_bytes);
     }
+    publish_free_space(&volumes, published);
 }
 
 /// Starts periodic monitoring of the disk space available to the local stores.
@@ -332,7 +351,15 @@ fn check_available_space(
 /// so at once. Duplicate paths are collapsed, stores sharing a volume are
 /// checked once, and a `check_interval_seconds` of zero turns monitoring off.
 /// One mount table is kept for the server's life and refreshed in place.
-pub fn start_local_store_monitor(mut paths: Vec<PathBuf>, settings: &LocalStoreMonitorSettings) {
+///
+/// Each check records the free space of the volume holding each path of
+/// `published` in its reading. A reading stays empty while monitoring is off,
+/// and for a path not among `paths`.
+pub fn start_local_store_monitor(
+    mut paths: Vec<PathBuf>,
+    published: Vec<(PathBuf, Arc<FreeSpace>)>,
+    settings: &LocalStoreMonitorSettings,
+) {
     paths.sort();
     paths.dedup();
 
@@ -356,7 +383,13 @@ pub fn start_local_store_monitor(mut paths: Vec<PathBuf>, settings: &LocalStoreM
 
         loop {
             ticker.tick().await;
-            check_available_space(&mut disks, &paths, threshold_bytes, &mut warned_unreadable);
+            check_available_space(
+                &mut disks,
+                &paths,
+                &published,
+                threshold_bytes,
+                &mut warned_unreadable,
+            );
         }
     });
 }

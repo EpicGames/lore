@@ -361,6 +361,52 @@ mod local_stores {
             vec![true]
         );
     }
+
+    mod composite_local_tier_path {
+        use lore_server::server::composite_local_tier_path;
+
+        use super::*;
+
+        #[test]
+        fn is_the_path_of_the_composite_local_tier() {
+            assert_eq!(
+                composite_local_tier_path(&locations(COMPOSITE_WITH_LOCAL_TIER, LOCAL_MUTABLE)),
+                Some(local_store_path("/tmp/lore-server"))
+            );
+        }
+
+        #[test]
+        fn is_absent_without_a_composite_store() {
+            assert_eq!(
+                composite_local_tier_path(&locations(LOCAL_IMMUTABLE, LOCAL_MUTABLE)),
+                None
+            );
+        }
+
+        /// A composite store whose local tier is remote writes no local tier, though a later
+        /// tier writes a local store.
+        #[test]
+        fn is_absent_where_the_composite_local_tier_is_remote() {
+            let cache_is_remote = r#"
+                    mode = "composite"
+
+                    [composite.local]
+                    mode = "remote"
+
+                    [composite.durable]
+                    mode = "local"
+
+                    [composite.durable.local]
+                    flush_delay_seconds = 10
+                    path = "/var/lore/durable"
+                "#;
+
+            assert_eq!(
+                composite_local_tier_path(&locations(cache_is_remote, REMOTE_MUTABLE)),
+                None
+            );
+        }
+    }
 }
 
 /// Covers the `[server.http]` to `LoreHttpServerSettings` mapping, the one seam

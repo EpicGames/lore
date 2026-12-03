@@ -38,6 +38,7 @@ use lore_revision::notification::NotificationSender;
 use lore_revision::runtime::execution_context;
 use lore_revision::store::composite::CompositeStore;
 use lore_revision::store::composite::CompositeStoreBuilder;
+use lore_revision::store::composite::FreeSpace;
 use lore_revision::store::remote::RemoteImmutableStore;
 use lore_revision::store::remote::RemoteMutableStore;
 use lore_storage::FlushOptions;
@@ -986,10 +987,12 @@ impl ConfiguredImmutableStore {
     }
 }
 
+/// `local_free_space` is the reading of the volume a composite store's local tier is on.
 async fn configure_immutable_store_via_plugin(
     registry: &PluginRegistry,
     settings: &Settings,
     topology: Option<Arc<dyn Topology + Send + Sync>>,
+    local_free_space: &Arc<FreeSpace>,
 ) -> Result<ConfiguredImmutableStore> {
     let mode = &settings.immutable_store.mode;
 
@@ -999,8 +1002,14 @@ async fn configure_immutable_store_via_plugin(
             .composite
             .as_ref()
             .ok_or(anyhow!("Missing composite store settings"))?;
-        let composite =
-            configure_composite_store(registry, composite_settings, settings, topology).await?;
+        let composite = configure_composite_store(
+            registry,
+            composite_settings,
+            settings,
+            topology,
+            local_free_space,
+        )
+        .await?;
         return Ok(ConfiguredImmutableStore {
             local_tier: Some(composite.local()),
             store: composite,
@@ -1252,7 +1261,7 @@ fn local_store_locations(
     if immutable.mode == store_mode::COMPOSITE
         && let Some(composite) = immutable.composite.as_ref()
     {
-        let tiers = std::iter::once(("immutable composite local", &composite.local))
+        let tiers = std::iter::once((COMPOSITE_LOCAL_TIER_LABEL, &composite.local))
             .chain(
                 composite
                     .durable
@@ -1287,6 +1296,18 @@ fn local_store_locations(
     );
 
     stores
+}
+
+/// The label of the composite immutable store's local tier.
+const COMPOSITE_LOCAL_TIER_LABEL: &str = "immutable composite local";
+
+/// Where the composite immutable store's local tier is written, if the server writes one.
+#[lore_macro::test_pub]
+fn composite_local_tier_path(stores: &[LocalStoreLocation]) -> Option<PathBuf> {
+    stores
+        .iter()
+        .find(|store| store.reaches_disk && store.label == COMPOSITE_LOCAL_TIER_LABEL)
+        .map(|store| store.path.clone())
 }
 
 /// The store paths the disk space monitor watches.
@@ -1612,10 +1633,30 @@ async fn configure_composite_store(
     settings: &CompositeStoreSettings,
     global_settings: &Settings,
     topology: Option<Arc<dyn Topology + Send + Sync>>,
+    local_free_space: &Arc<FreeSpace>,
 ) -> Result<Arc<CompositeStore>> {
     info!("Wiring up Composite store");
 
-    let mut composite_store_builder = CompositeStoreBuilder::default()
+    let mut composite_store_builder = CompositeStoreBuilder::default();
+    if let Some(min_free_bytes) = settings.local_cache_min_free_bytes {
+        if global_settings
+            .server
+            .local_store_monitor
+            .check_interval_seconds
+            == 0
+        {
+            warn!(
+                min_free_bytes,
+                "The composite store's local_cache_min_free_bytes is set, but the local store \
+                 monitor is off, so free space is never read and the local tier is written \
+                 whatever its free space. Set server.local_store_monitor.check_interval_seconds \
+                 above 0."
+            );
+        }
+        composite_store_builder = composite_store_builder
+            .with_local_cache_floor(local_free_space.clone(), min_free_bytes);
+    }
+    composite_store_builder = composite_store_builder
         .with_cache_metadata(
             settings.cache_metadata.unwrap_or_default(),
             settings.cache_metadata_semaphore_size,
@@ -2135,6 +2176,27 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
 
     let local_stores = local_store_locations(&settings.immutable_store, &settings.mutable_store);
     report_local_store_locations(&local_stores);
+    let local_free_space = Arc::new(FreeSpace::default());
+    let composite_local_tier = composite_local_tier_path(&local_stores);
+    if composite_local_tier.is_none()
+        && settings.immutable_store.mode == store_mode::COMPOSITE
+        && let Some(min_free_bytes) = settings
+            .immutable_store
+            .composite
+            .as_ref()
+            .and_then(|composite| composite.local_cache_min_free_bytes)
+    {
+        warn!(
+            min_free_bytes,
+            "The composite store's local_cache_min_free_bytes is set, but its local tier is not a \
+             local store with a path in [immutable_store.composite.local.local], so its free \
+             space is never read and the local tier is written whatever its free space."
+        );
+    }
+    let published_free_space = composite_local_tier
+        .map(|path| (path, local_free_space.clone()))
+        .into_iter()
+        .collect();
 
     #[cfg(feature = "seeding")]
     {
@@ -2192,7 +2254,13 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
     let ConfiguredImmutableStore {
         store: immutable_store,
         local_tier,
-    } = configure_immutable_store_via_plugin(&plugin_registry, &settings, topology.clone()).await?;
+    } = configure_immutable_store_via_plugin(
+        &plugin_registry,
+        &settings,
+        topology.clone(),
+        &local_free_space,
+    )
+    .await?;
 
     let mutable_store =
         configure_mutable_store_via_plugin(&plugin_registry, &settings, immutable_store.clone())
@@ -2200,6 +2268,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
 
     crate::util::local_store_monitor::start_local_store_monitor(
         monitored_local_store_paths(local_stores),
+        published_free_space,
         &settings.server.local_store_monitor,
     );
 

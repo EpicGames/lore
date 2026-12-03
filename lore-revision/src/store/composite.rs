@@ -18,12 +18,15 @@ use std::time::Duration;
 use opentelemetry::metrics::Gauge;
 use opentelemetry::metrics::Histogram;
 
+mod local_cache_gate;
 pub mod replica_factory;
 mod topology_refresh;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
+pub use local_cache_gate::FreeSpace;
+use local_cache_gate::LocalCacheGate;
 use lore_base::lore_spawn;
 use lore_base::runtime::DetachingJoinSet;
 use lore_base::types::HealResult;
@@ -296,6 +299,9 @@ pub struct CompositeStoreBuilder {
     /// Payloads are only stored in the durable store and replicas.
     /// Local `get()` calls that hit metadata-only entries fall through to durable/replicas for payloads.
     local_metadata_only: bool,
+    /// The free space of the local store's volume, and the bytes of it below which writes to the
+    /// local store stop. `None` writes whatever the free space.
+    local_cache_floor: Option<(Arc<FreeSpace>, u64)>,
     /// The delay applied to durable store operations so replicas are given a chance
     /// to fulfill a request first. `Duration` default is 0 length (no delay)
     durable_delay: Duration,
@@ -338,6 +344,19 @@ impl CompositeStoreBuilder {
     /// Local `get()` calls that need the payload will fall through to durable/replicas.
     pub fn with_local_metadata_only(mut self, local_metadata_only: bool) -> Self {
         self.local_metadata_only = local_metadata_only;
+        self
+    }
+
+    /// Stop writing what reads, puts and copies return to the local store while `free_space`
+    /// reads below `min_free_bytes`, and start again once it reads a tenth above it. Each write
+    /// is checked once, when the work leading to it is scheduled, and runs to the end once it is.
+    /// Writes go ahead while `free_space` holds no reading.
+    pub fn with_local_cache_floor(
+        mut self,
+        free_space: Arc<FreeSpace>,
+        min_free_bytes: u64,
+    ) -> Self {
+        self.local_cache_floor = Some((free_space, min_free_bytes));
         self
     }
 
@@ -457,6 +476,15 @@ impl CompositeStoreBuilder {
         ));
 
         let provider = CompositeStoreInstrumentProvider;
+        let local_cache_gate = self.local_cache_floor.filter(|_| !local_durable).map(
+            |(free_space, min_free_bytes)| {
+                LocalCacheGate::new(
+                    free_space,
+                    min_free_bytes,
+                    provider.gauge("local.caching_enabled"),
+                )
+            },
+        );
         Ok(CompositeStore {
             local: Arc::new(local),
             read_replicas: RwLock::new(self.read_replicas.into()),
@@ -467,6 +495,7 @@ impl CompositeStoreBuilder {
             cache_metadata: self.cache_metadata,
             cache_metadata_semaphore,
             local_metadata_only: self.local_metadata_only,
+            local_cache_gate,
             record_copy_out_of_band: self.record_copy_out_of_band.unwrap_or(true),
             read_replica_selection: self.read_replica_selection,
             round_robin_max_tries: self
@@ -626,6 +655,9 @@ pub struct CompositeStore {
     cache_metadata_semaphore: Arc<Semaphore>,
     /// If true, local store only caches metadata (no payloads)
     local_metadata_only: bool,
+    /// Stops writes to the local store while its volume is short of free space. `None` where the
+    /// local store is the durable one, or where no floor is set.
+    local_cache_gate: Option<LocalCacheGate>,
     /// Whether a copy the durable store accepted is also recorded locally and at the write
     /// replicas. Off leaves the durable store the only holder of the destination association.
     record_copy_out_of_band: bool,
@@ -1072,6 +1104,77 @@ impl CompositeStore {
         self.write_replicas.read().await.clone()
     }
 
+    /// [`ImmutableStore::get_metadata`], for a caller that may already have checked the local
+    /// write with the free-space floor: `fill_cleared` says so, and it is not checked again.
+    async fn get_metadata_implementation(
+        self: Arc<Self>,
+        partition: Partition,
+        address: Address,
+        fill_cleared: bool,
+    ) -> Result<StoreGetData, StoreError> {
+        // Anything the local store matched is an answer: a level below `MatchFull` describes the
+        // same bytes reached under another context, which is what it was asked to describe.
+        if let Ok(result) = self
+            .local
+            .store()
+            .get_metadata(partition, address)
+            .await
+            .map(CompositeStoreHit::Local)
+            && result.inner().match_made != StoreMatch::MatchNone
+        {
+            return result.into_counted_result(&self.instruments.counter_get_metadata);
+        }
+
+        match self.inflight_get_metadatas.request((partition, address)) {
+            RequestRole::RequestMaker(guard) => {
+                let result = self
+                    .clone()
+                    .get_metadata_from_remotes(partition, address, fill_cleared)
+                    .await;
+                guard.broadcast(&result);
+                result
+            }
+            RequestRole::Ready(result) => result,
+            RequestRole::ResultAwaiter(mut receiver) => {
+                self.instruments
+                    .counter_get_metadata_inflight_receiver
+                    .add(1, &[]);
+                receiver.recv().await.unwrap_or_else(|receive_error| {
+                    Err(StoreError::internal_with_context(
+                        receive_error,
+                        "Failed to get_metadata inflight result",
+                    ))
+                })
+            }
+        }
+    }
+
+    /// Whether a write to the local store may start. A write turned away for want of free space is
+    /// counted under `context` with the outcome `low_space`.
+    fn local_cache_open(&self, context: &'static str) -> bool {
+        let Some(gate) = &self.local_cache_gate else {
+            return true;
+        };
+        if gate.is_open() {
+            return true;
+        }
+        count_outcome(
+            context,
+            &self.instruments.counter_local_caching,
+            false,
+            "low_space",
+        );
+        false
+    }
+
+    /// Whether a put sent to the write replicas would reach any. A list a topology refresh holds
+    /// counts as reaching some, since it may hold replicas by the time a put is sent.
+    fn has_write_replicas(&self) -> bool {
+        self.write_replicas
+            .try_read()
+            .map_or(true, |replicas| !replicas.is_empty())
+    }
+
     /// Detached fan-out of a put to every write replica, skipped where a topology refresh holds the
     /// list: replicas accelerate reads rather than own content, so waiting on it is not worth a put.
     fn replicate_put(
@@ -1180,35 +1283,37 @@ impl CompositeStore {
             };
             match query_result {
                 Ok(result) => {
-                    let fill = (!self.local_durable).then(|| {
-                        let store = self.local.store();
-                        let fragment = result.inner().fragment;
-                        let mut flags = fragment.flags | FragmentFlags::PayloadStoredLocal;
-                        // A replica is not this composite's durable store, so its answer keeps the
-                        // durable bit the replica reported. Marking it durable here would let
-                        // eviction drop a copy that the durable store may never have held.
-                        if durable_confirmed || matches!(result, CompositeStoreHit::Durable(_)) {
-                            flags |= FragmentFlags::PayloadStoredDurable;
-                        }
-                        let payload = if self.local_metadata_only {
-                            None
-                        } else {
-                            result.inner().payload.clone()
-                        };
-                        LocalFill {
-                            joined: store.try_join_claim(),
-                            store,
-                            partition,
-                            address,
-                            fragment: Fragment { flags, ..fragment },
-                            caching: self
-                                .instruments
-                                .caching
-                                .start(payload.as_ref().map_or(0, Bytes::len)),
-                            payload,
-                            counter: self.instruments.counter_local_caching.clone(),
-                        }
-                    });
+                    let fill = (!self.local_durable && self.local_cache_open("put_after_get"))
+                        .then(|| {
+                            let store = self.local.store();
+                            let fragment = result.inner().fragment;
+                            let mut flags = fragment.flags | FragmentFlags::PayloadStoredLocal;
+                            // A replica is not this composite's durable store, so its answer keeps the
+                            // durable bit the replica reported. Marking it durable here would let
+                            // eviction drop a copy that the durable store may never have held.
+                            if durable_confirmed || matches!(result, CompositeStoreHit::Durable(_))
+                            {
+                                flags |= FragmentFlags::PayloadStoredDurable;
+                            }
+                            let payload = if self.local_metadata_only {
+                                None
+                            } else {
+                                result.inner().payload.clone()
+                            };
+                            LocalFill {
+                                joined: store.try_join_claim(),
+                                store,
+                                partition,
+                                address,
+                                fragment: Fragment { flags, ..fragment },
+                                caching: self
+                                    .instruments
+                                    .caching
+                                    .start(payload.as_ref().map_or(0, Bytes::len)),
+                                payload,
+                                counter: self.instruments.counter_local_caching.clone(),
+                            }
+                        });
                     let Ok(get_data) =
                         result.into_counted_result::<Infallible>(&self.instruments.counter_get);
                     return Ok((
@@ -1237,10 +1342,13 @@ impl CompositeStore {
         Err(error_to_return)
     }
 
+    /// `fill_cleared` is set by a caller that has already checked the local write with the
+    /// free-space floor, so it is not checked again.
     async fn get_metadata_from_remotes(
         self: Arc<Self>,
         partition: Partition,
         address: Address,
+        fill_cleared: bool,
     ) -> Result<StoreGetData, StoreError> {
         let mut remote = pin!(
             self.remote_read(
@@ -1292,6 +1400,7 @@ impl CompositeStore {
         if self.cache_metadata
             && best_result.inner().match_made == StoreMatch::MatchFull
             && !self.local_durable
+            && (fill_cleared || self.local_cache_open("put_after_get_metadata"))
         {
             let local_store = self.local.store();
             let fragment = best_result.inner().fragment;
@@ -1333,7 +1442,14 @@ impl CompositeStore {
             )
             .await?;
 
-        if !self.local_durable && self.record_copy_out_of_band {
+        let records_out_of_band = !self.local_durable && self.record_copy_out_of_band;
+        let cache_locally = records_out_of_band && self.local_cache_open("local_put_after_copy");
+        // With the local write turned away, the recording still runs for the write replicas.
+        if records_out_of_band
+            && (cache_locally
+                || (!composite_behavior.copy_behavior.do_not_replicate
+                    && self.has_write_replicas()))
+        {
             let store = self.clone();
             let cache_counter = self.instruments.counter_local_caching.clone();
             let destination_address = Address {
@@ -1400,7 +1516,7 @@ impl CompositeStore {
                 } else {
                     destination_payload.clone()
                 };
-                if record_locally {
+                if record_locally && cache_locally {
                     let local_copy_result = self
                         .local
                         .store()
@@ -1689,6 +1805,7 @@ impl ImmutableStore for CompositeStore {
                             && !self.local_durable
                             && let Ok(permit) =
                                 self.cache_metadata_semaphore.clone().try_acquire_owned()
+                            && self.local_cache_open("get_metadata_after_query")
                         {
                             let store = self.clone();
                             let match_partition = resolved.partition;
@@ -1698,7 +1815,9 @@ impl ImmutableStore for CompositeStore {
                             lore_spawn!(async move {
                                 let _claim = claim_for_task(&store.local.target, joined).await;
                                 let _permit = permit;
-                                let result = store.get_metadata(match_partition, address).await;
+                                let result = store
+                                    .get_metadata_implementation(match_partition, address, true)
+                                    .await;
                                 count_result("get_metadata_after_query", &cache_counter, &result);
                             });
                         }
@@ -1738,51 +1857,24 @@ impl ImmutableStore for CompositeStore {
     /// source of truth: when it responds the remaining replica queries are detached.
     ///
     /// A representation that had to come from elsewhere is written back to the local store without
-    /// its payload, so the next caller finds it in process.
+    /// its payload, so the next caller finds it in process, unless the local tier is below its
+    /// free-space floor.
     ///
     /// Callers that miss locally on the same partition and address while a remote read is already
     /// in flight wait on that one rather than starting their own, and every one of them observes the
     /// same outcome, success or failure.
-    async fn get_metadata(
+    ///
+    /// Written out rather than `async`, so the boxed future is the implementation's own and not a
+    /// wrapper holding the arguments beside it.
+    fn get_metadata<'async_trait>(
         self: Arc<Self>,
         partition: Partition,
         address: Address,
-    ) -> Result<StoreGetData, StoreError> {
-        // Anything the local store matched is an answer: a level below `MatchFull` describes the
-        // same bytes reached under another context, which is what it was asked to describe.
-        if let Ok(result) = self
-            .local
-            .store()
-            .get_metadata(partition, address)
-            .await
-            .map(CompositeStoreHit::Local)
-            && result.inner().match_made != StoreMatch::MatchNone
-        {
-            return result.into_counted_result(&self.instruments.counter_get_metadata);
-        }
-
-        match self.inflight_get_metadatas.request((partition, address)) {
-            RequestRole::RequestMaker(guard) => {
-                let result = self
-                    .clone()
-                    .get_metadata_from_remotes(partition, address)
-                    .await;
-                guard.broadcast(&result);
-                result
-            }
-            RequestRole::Ready(result) => result,
-            RequestRole::ResultAwaiter(mut receiver) => {
-                self.instruments
-                    .counter_get_metadata_inflight_receiver
-                    .add(1, &[]);
-                receiver.recv().await.unwrap_or_else(|receive_error| {
-                    Err(StoreError::internal_with_context(
-                        receive_error,
-                        "Failed to get_metadata inflight result",
-                    ))
-                })
-            }
-        }
+    ) -> Pin<Box<dyn Future<Output = Result<StoreGetData, StoreError>> + Send + 'async_trait>>
+    where
+        Self: 'async_trait,
+    {
+        Box::pin(self.get_metadata_implementation(partition, address, false))
     }
 
     async fn get(
@@ -1801,7 +1893,7 @@ impl ImmutableStore for CompositeStore {
     /// so the destination can be recorded without reading the content back. A refused copy is not fallen
     /// back on and fails the put. Recovery is the caller's: it still holds the payload and
     /// retries. The local store and the replicas are sent the destination's content once the
-    /// association exists.
+    /// association exists, the local store only while its tier is above its free-space floor.
     async fn put(
         self: Arc<Self>,
         partition: Partition,
@@ -1859,8 +1951,12 @@ impl ImmutableStore for CompositeStore {
             .put(partition, address, fragment, payload.clone(), force)
             .await?;
 
-        // Durable store succeeded, safe to cache and replicate
+        // Durable store succeeded, safe to cache and replicate.
+        // Replicas are sent this flag whether or not the local write below is turned away.
         if !self.local_durable {
+            fragment.flags |= FragmentFlags::PayloadStoredLocal;
+        }
+        if !self.local_durable && self.local_cache_open("put") {
             // Cache detached in local store if it is not the durable store
             let local = self.local.store();
             let local_payload = if self.local_metadata_only {
@@ -1868,7 +1964,6 @@ impl ImmutableStore for CompositeStore {
             } else {
                 payload.clone()
             };
-            fragment.flags |= FragmentFlags::PayloadStoredLocal;
             let cache_counter = self.instruments.counter_local_caching.clone();
             let caching = self
                 .instruments
@@ -2039,12 +2134,21 @@ impl ImmutableStore for CompositeStore {
 }
 
 fn count_result<T>(context: &'static str, counter: &Counter<u64>, result: &Result<T, StoreError>) {
+    count_outcome(context, counter, result.is_ok(), result_outcome(result));
+}
+
+fn count_outcome(
+    context: &'static str,
+    counter: &Counter<u64>,
+    success: bool,
+    outcome: &'static str,
+) {
     counter.add(
         1,
         &[
             KeyValue::new(METRICS_OPERATION_CONTEXT_ATTRIBUTE_NAME, context),
-            KeyValue::new(METRICS_SUCCESS_ATTRIBUTE_NAME, result.is_ok()),
-            KeyValue::new("outcome", result_outcome(result)),
+            KeyValue::new(METRICS_SUCCESS_ATTRIBUTE_NAME, success),
+            KeyValue::new("outcome", outcome),
         ],
     );
 }

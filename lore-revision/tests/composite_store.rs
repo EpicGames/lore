@@ -7237,4 +7237,429 @@ mod tests {
             }
         }
     }
+
+    mod local_cache_floor {
+        use lore_revision::store::composite::FreeSpace;
+
+        use super::*;
+
+        /// The free space, in bytes, below which the fixtures stop writing to the local store.
+        const FLOOR: u64 = 1000;
+        /// The free space at which stopped writes start again.
+        const RESUME_AT: u64 = FLOOR + FLOOR / 10;
+
+        struct Fixture {
+            composite: Arc<lore_revision::store::composite::CompositeStore>,
+            local: Arc<dyn ImmutableStore>,
+            durable: Arc<dyn ImmutableStore>,
+            free_space: Arc<FreeSpace>,
+            partition: Partition,
+        }
+
+        /// A composite over two real stores, with a floor of [`FLOOR`] on the free space of its local
+        /// store's volume, which reads `free`, or holds no reading where `free` is `None`.
+        async fn fixture(free: Option<u64>) -> Fixture {
+            let durable = immutable::create(
+                None::<&Path>,
+                immutable::ImmutableStoreCreateOptions::none(),
+                false,
+                ImmutableStoreSettings::default(),
+            )
+            .await
+            .expect("durable should have been created");
+            fixture_over(free, durable, None).await
+        }
+
+        /// The same over `durable`, and over `write_replica` where one is given.
+        async fn fixture_over(
+            free: Option<u64>,
+            durable: Arc<dyn ImmutableStore>,
+            write_replica: Option<Arc<TestStore<'static>>>,
+        ) -> Fixture {
+            let local = immutable::create(
+                None::<&Path>,
+                immutable::ImmutableStoreCreateOptions::none(),
+                false,
+                ImmutableStoreSettings::default(),
+            )
+            .await
+            .expect("local should have been created");
+            let free_space = Arc::new(FreeSpace::default());
+            if let Some(free) = free {
+                free_space.record(free);
+            }
+
+            let mut builder = CompositeStoreBuilder::default()
+                .with_cache_metadata(true, None)
+                .with_local_cache_floor(free_space.clone(), FLOOR)
+                .with_durable("test-durable".to_string(), durable.clone())
+                .expect("durable should have worked")
+                .with_local("test-local".to_string(), local.clone())
+                .expect("local should have worked");
+            if let Some(replica) = write_replica {
+                builder = builder.with_replica("test-replica".to_string(), replica, false, true);
+            }
+            let composite = builder.build().expect("build should have worked");
+
+            Fixture {
+                composite: Arc::new(composite),
+                local,
+                durable,
+                free_space,
+                partition: random::<RepositoryId>(),
+            }
+        }
+
+        /// How long a test waits for a detached write to the local store.
+        const WRITE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(5);
+        /// How long a test waits before checking that a write was turned away. A write that was
+        /// turned away leaves nothing to poll for, so this is the time a write that went ahead has
+        /// to land.
+        const TURNED_AWAY_GRACE: tokio::time::Duration = tokio::time::Duration::from_millis(100);
+
+        async fn resolve_locally(fixture: &Fixture, address: Address) -> StoreMatch {
+            lore_storage::immutable_store::query_one(&fixture.local, fixture.partition, address)
+                .await
+                .expect("local resolve failed")
+                .match_made
+        }
+
+        /// What the local store resolves `address` at once a detached write of it has landed, or
+        /// after [`WRITE_TIMEOUT`] if none does.
+        async fn local_match_once_written(fixture: &Fixture, address: Address) -> StoreMatch {
+            let deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+            loop {
+                let found = resolve_locally(fixture, address).await;
+                if found == StoreMatch::MatchFull || tokio::time::Instant::now() >= deadline {
+                    return found;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        /// What the local store resolves `address` at, after [`TURNED_AWAY_GRACE`].
+        async fn local_match_after_grace(fixture: &Fixture, address: Address) -> StoreMatch {
+            tokio::time::sleep(TURNED_AWAY_GRACE).await;
+            resolve_locally(fixture, address).await
+        }
+
+        fn count(store: &TestStore<'static>, verb: &str) -> u32 {
+            store
+                .invocations
+                .read()
+                .unwrap()
+                .get(verb)
+                .copied()
+                .unwrap_or_default()
+        }
+
+        /// Puts fresh content through the composite and returns its address.
+        async fn put(fixture: &Fixture) -> Address {
+            let (fragment, address, payload) = generate_random();
+            fixture
+                .composite
+                .clone()
+                .put(fixture.partition, address, fragment, Some(payload), false)
+                .await
+                .expect("composite put failed");
+            address
+        }
+
+        /// Puts fresh content in the durable store alone, as another node would have, and returns
+        /// its address.
+        async fn put_durable(fixture: &Fixture) -> Address {
+            let (fragment, address, payload) = generate_random();
+            fixture
+                .durable
+                .clone()
+                .put(fixture.partition, address, fragment, Some(payload), false)
+                .await
+                .expect("durable put failed");
+            address
+        }
+
+        mod put {
+            use super::*;
+
+            #[tokio::test]
+            async fn a_put_below_the_floor_is_stored_durably_and_not_locally() {
+                LORE_CONTEXT
+                    .scope(setup_test_execution(), async move {
+                        let fixture = fixture(Some(FLOOR - 1)).await;
+
+                        let address = put(&fixture).await;
+
+                        assert_eq!(
+                            local_match_after_grace(&fixture, address).await,
+                            StoreMatch::MatchNone
+                        );
+                        let durable = lore_storage::immutable_store::query_one(
+                            &fixture.durable,
+                            fixture.partition,
+                            address,
+                        )
+                        .await
+                        .expect("durable resolve failed");
+                        assert_eq!(durable.match_made, StoreMatch::MatchFull);
+                    })
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn a_put_at_the_floor_is_written_locally() {
+                LORE_CONTEXT
+                    .scope(setup_test_execution(), async move {
+                        let fixture = fixture(Some(FLOOR)).await;
+
+                        let address = put(&fixture).await;
+
+                        assert_eq!(
+                            local_match_once_written(&fixture, address).await,
+                            StoreMatch::MatchFull
+                        );
+                    })
+                    .await;
+            }
+
+            /// Writes that stopped below the floor stay stopped at the floor, and start again once free
+            /// space reaches the floor plus a tenth of it.
+            #[tokio::test]
+            async fn stopped_writes_start_again_only_at_the_resume_mark() {
+                LORE_CONTEXT
+                    .scope(setup_test_execution(), async move {
+                        let fixture = fixture(Some(FLOOR - 1)).await;
+                        let below = put(&fixture).await;
+
+                        fixture.free_space.record(FLOOR);
+                        let at_floor = put(&fixture).await;
+
+                        fixture.free_space.record(RESUME_AT);
+                        let resumed = put(&fixture).await;
+
+                        assert_eq!(
+                            local_match_after_grace(&fixture, below).await,
+                            StoreMatch::MatchNone
+                        );
+                        assert_eq!(
+                            local_match_after_grace(&fixture, at_floor).await,
+                            StoreMatch::MatchNone
+                        );
+                        assert_eq!(
+                            local_match_once_written(&fixture, resumed).await,
+                            StoreMatch::MatchFull
+                        );
+                    })
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn writes_go_ahead_without_a_reading() {
+                LORE_CONTEXT
+                    .scope(setup_test_execution(), async move {
+                        let fixture = fixture(None).await;
+
+                        let address = put(&fixture).await;
+
+                        assert_eq!(
+                            local_match_once_written(&fixture, address).await,
+                            StoreMatch::MatchFull
+                        );
+                    })
+                    .await;
+            }
+        }
+
+        mod get {
+            use super::*;
+
+            #[tokio::test]
+            async fn a_get_below_the_floor_is_answered_and_not_written_locally() {
+                LORE_CONTEXT
+                    .scope(setup_test_execution(), async move {
+                        let fixture = fixture(Some(FLOOR - 1)).await;
+                        let address = put_durable(&fixture).await;
+
+                        let result = fixture
+                            .composite
+                            .clone()
+                            .get(fixture.partition, address)
+                            .await
+                            .expect("composite get failed");
+
+                        assert_eq!(result.match_made, StoreMatch::MatchFull);
+                        assert_eq!(
+                            local_match_after_grace(&fixture, address).await,
+                            StoreMatch::MatchNone
+                        );
+                    })
+                    .await;
+            }
+        }
+
+        mod get_metadata {
+            use super::*;
+
+            #[tokio::test]
+            async fn a_get_metadata_below_the_floor_is_answered_and_not_written_locally() {
+                LORE_CONTEXT
+                    .scope(setup_test_execution(), async move {
+                        let fixture = fixture(Some(FLOOR - 1)).await;
+                        let address = put_durable(&fixture).await;
+
+                        let result = fixture
+                            .composite
+                            .clone()
+                            .get_metadata(fixture.partition, address)
+                            .await
+                            .expect("composite get_metadata failed");
+
+                        assert_eq!(result.match_made, StoreMatch::MatchFull);
+                        assert_eq!(
+                            local_match_after_grace(&fixture, address).await,
+                            StoreMatch::MatchNone
+                        );
+                    })
+                    .await;
+            }
+        }
+
+        mod copy {
+            use super::*;
+
+            #[tokio::test]
+            async fn a_copy_below_the_floor_is_made_durably_and_not_written_locally() {
+                LORE_CONTEXT
+                    .scope(setup_test_execution(), async move {
+                        let fixture = fixture(Some(FLOOR - 1)).await;
+                        let source = put_durable(&fixture).await;
+                        let destination = Address {
+                            hash: source.hash,
+                            context: random::<Context>(),
+                        };
+
+                        fixture
+                            .composite
+                            .clone()
+                            .copy(
+                                fixture.partition,
+                                source,
+                                fixture.partition,
+                                destination.context,
+                                CopyBehavior {
+                                    durable: true,
+                                    do_not_replicate: false,
+                                },
+                            )
+                            .await
+                            .expect("copy failed");
+
+                        assert_eq!(
+                            local_match_after_grace(&fixture, destination).await,
+                            StoreMatch::MatchNone
+                        );
+                    })
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn a_copy_below_the_floor_still_reaches_the_write_replicas() {
+                LORE_CONTEXT
+                    .scope(setup_test_execution(), async move {
+                        let durable = immutable::create(
+                            None::<&Path>,
+                            immutable::ImmutableStoreCreateOptions::none(),
+                            false,
+                            ImmutableStoreSettings::default(),
+                        )
+                        .await
+                        .expect("durable should have been created");
+                        let replica = Arc::new(TestStore::succeeding());
+                        let fixture =
+                            fixture_over(Some(FLOOR - 1), durable, Some(replica.clone())).await;
+                        let source = put_durable(&fixture).await;
+                        let destination = Address {
+                            hash: source.hash,
+                            context: random::<Context>(),
+                        };
+
+                        fixture
+                            .composite
+                            .clone()
+                            .copy(
+                                fixture.partition,
+                                source,
+                                fixture.partition,
+                                destination.context,
+                                CopyBehavior {
+                                    durable: true,
+                                    do_not_replicate: false,
+                                },
+                            )
+                            .await
+                            .expect("copy failed");
+
+                        assert_eq!(
+                            local_match_after_grace(&fixture, destination).await,
+                            StoreMatch::MatchNone
+                        );
+                        assert_eq!(count(&replica, "put"), 1);
+                    })
+                    .await;
+            }
+        }
+
+        mod query {
+            use super::*;
+
+            /// Queries for content the durable store holds in full, and returns how many metadata
+            /// reads it was sent afterwards, all of them to fill the local store, read
+            /// [`TURNED_AWAY_GRACE`] after the first is sent, or after that grace alone where `free`
+            /// is below the floor.
+            async fn metadata_fills(free: u64) -> u32 {
+                let durable = Arc::new(TestStore::succeeding());
+                let fixture = fixture_over(Some(free), durable.clone(), None).await;
+                let (_, address, _) = generate_random();
+                let mut results = [StoreMatchResult::default()];
+
+                fixture
+                    .composite
+                    .clone()
+                    .query(fixture.partition, &[address], &mut results)
+                    .await
+                    .expect("composite query failed");
+                assert_eq!(results[0].match_made, StoreMatch::MatchFull);
+
+                if free < FLOOR {
+                    tokio::time::sleep(TURNED_AWAY_GRACE).await;
+                    return count(&durable, "get_metadata");
+                }
+                let deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+                while count(&durable, "get_metadata") == 0 && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+                }
+                // Long enough for a second fill to show, which the caller's count then catches.
+                tokio::time::sleep(TURNED_AWAY_GRACE).await;
+                count(&durable, "get_metadata")
+            }
+
+            #[tokio::test]
+            async fn a_query_at_the_floor_reads_metadata_to_fill_the_local_store() {
+                LORE_CONTEXT
+                    .scope(setup_test_execution(), async move {
+                        assert_eq!(metadata_fills(FLOOR).await, 1);
+                    })
+                    .await;
+            }
+
+            #[tokio::test]
+            async fn a_query_below_the_floor_reads_no_metadata_to_fill_the_local_store() {
+                LORE_CONTEXT
+                    .scope(setup_test_execution(), async move {
+                        assert_eq!(metadata_fills(FLOOR - 1).await, 0);
+                    })
+                    .await;
+            }
+        }
+    }
 }
