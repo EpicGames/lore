@@ -36,6 +36,7 @@ mod helper;
 mod hooks;
 mod invariants;
 mod log;
+mod lookup_index;
 mod model;
 mod probes;
 mod retries;

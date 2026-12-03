@@ -13,6 +13,7 @@ use smallvec::SmallVec;
 use tokio::task::JoinSet;
 
 use crate::node::BLOCK_NODE_COUNT;
+use crate::node::ChainPatch;
 use crate::node::Node;
 use crate::node::NodeBlock;
 use crate::node::NodeBlockData;
@@ -20,6 +21,7 @@ use crate::node::NodeBlockWriter;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
+use crate::node::PatchKind;
 use crate::node::SiblingCycleGuard;
 use crate::repository::RepositoryContext;
 use crate::state::State;
@@ -227,13 +229,42 @@ async fn detach_exclusive(
         } else {
             predecessor.sibling = node.sibling;
         }
+        let append_detach_patch = |writer: &mut NodeBlockWriter<'_>| {
+            if let Some(log) = writer.chain_log_mut(parent_index) {
+                log.append(ChainPatch {
+                    name_hash: node.name_hash,
+                    block: Arc::downgrade(block),
+                    node: node_id,
+                    kind: PatchKind::Detached,
+                });
+            }
+        };
         if predecessor_block_index == block_index {
             finish(&mut writer, counts);
+        }
+        if predecessor_block_index == parent_block_index {
+            append_detach_patch(&mut writer);
         }
         writer.mark_dirty()
     };
     if dirtied {
         modified(state, predecessor_block, predecessor_block_index);
+    }
+    // Look up via `resident_block` rather than keeping `parent_block` live across the predecessor
+    // walk's await, which would grow `detach_exclusive` and every discard caller's future by 8 B.
+    if predecessor_block_index != parent_block_index
+        && let Some(parent_block) = state.resident_block(parent_block_index)
+        && parent_block.has_chain_log(parent_index)
+    {
+        let mut writer = parent_block.write();
+        if let Some(log) = writer.chain_log_mut(parent_index) {
+            log.append(ChainPatch {
+                name_hash: node.name_hash,
+                block: Arc::downgrade(block),
+                node: node_id,
+                kind: PatchKind::Detached,
+            });
+        }
     }
     if predecessor_block_index != block_index {
         let dirtied = {

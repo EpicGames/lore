@@ -440,6 +440,19 @@ fn listings_beside_served_changes_of_their_directories_replay_to_the_state() {
     );
 }
 
+#[test]
+fn wide_lookup_index_beside_mutations_replays_to_the_state() {
+    let runs: Vec<Run> = [2, 6, 13]
+        .into_iter()
+        .map(|seed| replayed(Mix::WideLookup, seed))
+        .collect();
+    made(on_states(&runs), Mix::WideLookup.makes());
+    assert!(
+        runs.iter().any(|run| run.indexed_dirs > 0),
+        "wide-lookup runs must actually populate LookupIndex"
+    );
+}
+
 /// Whether a collection of the dirty paths in `runs` collected one.
 fn collected_some(runs: &[Run]) -> bool {
     (runs.iter().flat_map(|run| &run.calls))

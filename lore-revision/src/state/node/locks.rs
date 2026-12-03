@@ -246,10 +246,10 @@ impl<'a> BlockLocks<'a> {
         }
     }
 
-    /// Appends the patch to `directory`'s log, which a listing watches, with a weak reference to
-    /// `node_id`'s block, which every primitive holds locked too. Without that block no patch can
-    /// be written, so the log leaves every earlier reader stale. Out of line, so a directory
-    /// without a log, the only kind outside a VFS provider's State, carries none of it.
+    /// Appends the patch to `directory`'s log, which a listing or lookup index watches, with a
+    /// weak reference to `node_id`'s block, which every primitive holds locked too. Without that
+    /// block no patch can be written, so the log leaves every earlier reader stale. Out of line,
+    /// so a directory without a log carries none of it.
     #[inline(never)]
     fn log_patch(&mut self, directory: NodeID, kind: PatchKind, name_hash: u64, node_id: NodeID) {
         let index = Node::index(directory);

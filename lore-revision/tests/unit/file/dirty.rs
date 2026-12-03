@@ -869,6 +869,51 @@ async fn dirtying_a_directory_of_new_directories_steps_through_each_a_few_times_
     .await;
 }
 
+/// Marking dirty the removal of many subdirectories marked dirty as added in a wide directory
+/// keeps the directory's chain mark valid across each exclusive directory discard, so the
+/// removals step through the directory a few times per child rather than re-listing each time.
+#[tokio::test]
+async fn reverting_added_subdirectories_in_a_wide_directory_steps_a_few_times_each() {
+    with_instance(|instance| async move {
+        const N: usize = 128;
+        committed(&instance, &["wide/seed", "other.txt"]).await;
+        let mut dirs = Vec::with_capacity(N);
+        for index in 0..N {
+            let dir = format!("wide/sub{index:03}");
+            made_directory(&instance, &dir);
+            written(&instance, &[&format!("{dir}/f.txt")]);
+            dirs.push(dir);
+        }
+        dirtied(&instance, "wide").await;
+        for dir in &dirs {
+            std::fs::remove_dir_all(instance.path.join(dir)).expect("the removal on disk");
+        }
+        step_counting::set_chain_step_counting(true);
+        let before = step_counting::thread_walk_steps();
+        let signature = dirty(
+            instance.repository.clone(),
+            LoreArray::from_vec(
+                dirs.iter()
+                    .map(|path| LoreString::from(&instance.path.join(path)))
+                    .collect(),
+            ),
+        )
+        .await
+        .expect("the dirty marks");
+        let steps = step_counting::thread_walk_steps() - before;
+        assert!(
+            steps < 8 * N as u64,
+            "the subdirectory removals took {steps} steps through children"
+        );
+        let adds = children_marked(&instance, signature, "wide", |node| {
+            node.is_directory() && node.is_dirty_add()
+        })
+        .await;
+        assert_eq!(adds, 0, "the removed subdirectories leave the staged tree");
+    })
+    .await;
+}
+
 /// Two new names in one directory differing only in case, as a case-sensitive file system holds
 /// them side by side, take one node: the second finds the node added for the first, which the
 /// directory's listing, taken before that add, lacks. A case-insensitive file system holds one of

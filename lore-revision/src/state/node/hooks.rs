@@ -82,6 +82,8 @@ pub enum Point {
     NodePath,
     /// A directory's chain log read.
     ListingLog,
+    /// An unserved lookup index probe or build boundary.
+    LookupIndex,
     /// An absence checked against a chain log.
     AbsentCheck,
     /// A block about to load from the store, where a drain of the pending queue reads one not in

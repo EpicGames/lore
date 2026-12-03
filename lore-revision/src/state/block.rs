@@ -1362,8 +1362,10 @@ impl ChainLog {
 
     /// Drops every patch the log holds, its slot freed: a reader at an earlier position finds
     /// the log no longer covers it, so no patch of the freed directory speaks for the slot taken
-    /// again.
+    /// again. Advances `seq` so even a reader whose saved position equaled `seq` sees the slot as
+    /// freed and never treats it as unchanged.
     fn forget(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
         self.floor = self.seq;
     }
 
@@ -2868,6 +2870,12 @@ impl NodeBlock {
         if let Some(state) = self.hooks.state.get() {
             crate::state::node::hooks::log::named(state, node, name);
         }
+    }
+
+    /// Whether the directory at `node_index` currently has an installed chain log.
+    #[inline]
+    pub(in crate::state) fn has_chain_log(&self, node_index: usize) -> bool {
+        self.read().chain_log(node_index).is_some()
     }
 
     /// [`Self::node_with_chain_changes`], with the position of the directory's chain log where a

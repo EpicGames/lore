@@ -35,6 +35,7 @@ mod dump;
 mod found;
 mod hierarchy_walk;
 mod link_target;
+mod lookup_index;
 mod namespace;
 mod pending;
 mod relocate;
@@ -467,7 +468,7 @@ pub(crate) struct HoldingStore {
 }
 
 /// A store over `backing`'s holding nothing yet, and a repository reading through it.
-async fn holding_repository(
+pub(crate) async fn holding_repository(
     backing: &Arc<RepositoryContext>,
 ) -> (Arc<HoldingStore>, Arc<RepositoryContext>) {
     let (store, repository) = holding_context(backing).await;
@@ -538,15 +539,15 @@ impl HoldingStore {
         Some(error.clone())
     }
 
-    fn gets(&self) -> usize {
+    pub(crate) fn gets(&self) -> usize {
         self.gets.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn hold(&self, hash: Hash) {
+    pub(crate) fn hold(&self, hash: Hash) {
         self.held.lock().expect("held hashes").push(hash);
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         self.held.lock().expect("held hashes").clear();
         self.released.notify_waiters();
     }

@@ -229,6 +229,9 @@ pub enum Op {
     /// `a` and of `c`, which the first and the second revision hold below some node a pin
     /// exposes, a short wait between, so the reads meet the repins of it.
     LinkReads(&'static str),
+    /// Repeated name lookups in a wide directory, crossing `INDEX_STEP_THRESHOLD` to build, probe,
+    /// and drain the directory's `LookupIndex` beside concurrent mutations.
+    WideFinds(&'static str),
 }
 
 /// A repin's pin: whole, of `src` in the revision named; or of the revision alone, keeping the node
@@ -342,6 +345,8 @@ pub struct Run {
     /// found held.
     pub yields: u64,
     pub contentions: u64,
+    /// Peak count of indexed directories seen on the State before each burst's reclaim.
+    pub indexed_dirs: usize,
 }
 
 impl Run {
@@ -546,6 +551,7 @@ pub fn replayed_on_workers(mix: Mix, ops: &[Op], settings: Settings) -> Result<R
         nodes: tree.nodes.clone(),
         yields: 0,
         contentions: 0,
+        indexed_dirs: 0,
     };
     let bursts = variant.bursts();
     let size = ops.len().div_ceil(bursts).max(1);
@@ -610,6 +616,10 @@ pub fn replayed_on_workers(mix: Mix, ops: &[Op], settings: Settings) -> Result<R
                 panicked.push(format!("the task after the mix: {message}"));
             }
         }
+        // Sample indexed directory count before the quiescent reclaim clears `LookupIndex`.
+        run.indexed_dirs = run
+            .indexed_dirs
+            .max(lore_revision::state::lookup_index::test_util::indexed_dir_count(&tree.state));
         // The point between bursts, where nothing runs, as a stage or a commit sweeps before its
         // save and a VFS provider where it paused its requests.
         if panicked.is_empty() {
@@ -1110,6 +1120,21 @@ async fn run_op(tree: &Tree, task: usize, op: Op, published: &tokio::sync::watch
                 }
             }
         }
+        Op::WideFinds(dir) => {
+            let parent = at(dir);
+            // Lookup absent and deep existing names so two slow scans build `LookupIndex` and
+            // subsequent probes hit fast/slow index paths and drain the directory's `ChainLog`.
+            for target in [
+                "absent_wide_probe",
+                "w00",
+                "w18",
+                "w35",
+                "absent_wide_probe_2",
+                "w00",
+            ] {
+                let _ = ops::find(tree, parent, target).await;
+            }
+        }
     }
 }
 
@@ -1467,6 +1492,50 @@ pub fn listing_mix() -> Vec<Op> {
     ops
 }
 
+/// Wide unserved tree with two directories (`a`, `b`) above `INDEX_STEP_THRESHOLD` children whose
+/// children span two node blocks, so concurrent lookups build, probe (both resident `probe_fast`
+/// and evicted-block `resolve_lookup_index_slow` across bursts), drain, and evict `LookupIndex`
+/// entries beside creates, detaches, renames, moves, and marks.
+pub async fn wide_lookup_tree(repository: Arc<RepositoryContext>) -> Tree {
+    let mut before: Vec<String> = Vec::with_capacity(40);
+    let mut after: Vec<String> = Vec::with_capacity(40);
+    for i in 0..18u32 {
+        before.push(format!("a/w{i:02}"));
+        before.push(format!("b/w{i:02}"));
+    }
+    for i in 18..36u32 {
+        after.push(format!("a/w{i:02}"));
+        after.push(format!("b/w{i:02}"));
+    }
+    after.push("c/m0".to_string());
+    after.push("c/m1".to_string());
+    let before_refs: Vec<&str> = before.iter().map(String::as_str).collect();
+    let after_refs: Vec<&str> = after.iter().map(String::as_str).collect();
+    Tree::spread_in(repository, &before_refs, "fill", &after_refs).await
+}
+
+/// Wide unserved lookup mix: concurrent `find_subnode` probes (triggering `LookupIndex` build,
+/// fast/slow probes across resident and evicted candidate blocks, and `ChainLog` drains) beside
+/// creates, create-removes, renames, marks, and staged moves.
+pub fn wide_lookup(rounds: usize) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for round in 0..rounds.min(ROUNDS) {
+        let dir = ["a", "b"][round % 2];
+        let other = ["b", "a"][round % 2];
+        ops.extend([
+            Op::WideFinds(dir),
+            Op::WideFinds(other),
+            Op::Create(dir),
+            Op::CreateRemove(dir),
+            Op::DiffAdd(other),
+            Op::Rename(["a/w05", "b/w05", "a/w06", "b/w06"][round]),
+            Op::Mark(["a/w10", "b/w10", "a/w11", "b/w11"][round]),
+            Op::StagedMove(["c/m0", "c/m1", "c/m0", "c/m1"][round], dir, round % 2 == 0),
+        ]);
+    }
+    ops
+}
+
 /// A mix: its setup's tree, its operations and what runs alone after them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mix {
@@ -1477,6 +1546,9 @@ pub enum Mix {
     ExclusiveAcrossBlocks,
     /// The shared claim's changes, the C API's, then the pending drain alone.
     Shared,
+    /// Wide unserved directories exercising `LookupIndex` builds, probes, and `ChainLog` drains
+    /// beside concurrent creates, detaches, renames, marks, and moves.
+    WideLookup,
     /// The served changes beside a settle of a directory they change.
     ServedSettle,
     /// The served changes beside a swap's copy of a directory into one.
@@ -1492,10 +1564,11 @@ pub enum Mix {
 }
 
 impl Mix {
-    pub const EVERY: [Self; 9] = [
+    pub const EVERY: [Self; 10] = [
         Self::Exclusive,
         Self::ExclusiveAcrossBlocks,
         Self::Shared,
+        Self::WideLookup,
         Self::ServedSettle,
         Self::ServedSwapCopy,
         Self::ServedSwapDetach,
@@ -1510,6 +1583,7 @@ impl Mix {
             Self::Exclusive => "exclusive",
             Self::ExclusiveAcrossBlocks => "exclusive-across-blocks",
             Self::Shared => "shared",
+            Self::WideLookup => "wide-lookup",
             Self::ServedSettle => "served-settle",
             Self::ServedSwapCopy => "served-swap-copy",
             Self::ServedSwapDetach => "served-swap-detach",
@@ -1531,7 +1605,7 @@ impl Mix {
         variant != Variant::Fault
             || matches!(
                 self,
-                Self::Exclusive | Self::ExclusiveAcrossBlocks | Self::Shared
+                Self::Exclusive | Self::ExclusiveAcrossBlocks | Self::Shared | Self::WideLookup
             )
     }
 
@@ -1549,6 +1623,7 @@ impl Mix {
             Self::Exclusive => exclusive_tree(false, repository).await,
             Self::ExclusiveAcrossBlocks => exclusive_tree(true, repository).await,
             Self::Shared => shared_tree(repository).await,
+            Self::WideLookup => wide_lookup_tree(repository).await,
             Self::ServedSettle
             | Self::ServedSwapCopy
             | Self::ServedSwapDetach
@@ -1589,7 +1664,11 @@ impl Mix {
             Self::ServedSwapDetach => Some(Op::SwapDetach("c/h")),
             Self::ServedSwapRewrite => Some(Op::SwapRewrite("c/r")),
             Self::ServedFlip => Some(Op::Flip("c/f")),
-            Self::Exclusive | Self::ExclusiveAcrossBlocks | Self::Shared | Self::Listing => None,
+            Self::Exclusive
+            | Self::ExclusiveAcrossBlocks
+            | Self::Shared
+            | Self::WideLookup
+            | Self::Listing => None,
         }
     }
 
@@ -1599,6 +1678,7 @@ impl Mix {
         match self {
             Self::Exclusive | Self::ExclusiveAcrossBlocks => exclusive(rounds),
             Self::Shared => shared(rounds),
+            Self::WideLookup => wide_lookup(rounds),
             Self::Listing => listing_mix(),
             Self::ServedSettle
             | Self::ServedSwapCopy
@@ -1645,6 +1725,13 @@ impl Mix {
                 "Word in StagedModify",
                 "Word in DeleteLevel",
                 "Word in Restore",
+            ],
+            Self::WideLookup => &[
+                "Publish",
+                "Detach Always",
+                "Rename",
+                "Move",
+                "Word in UnservedMark",
             ],
             Self::ServedSettle => &[
                 "Allocated",

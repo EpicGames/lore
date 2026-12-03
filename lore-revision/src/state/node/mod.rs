@@ -72,9 +72,11 @@
 //!   slot. A detached record keeps its `sibling`, so a reader that copied its predecessor walks on
 //!   through it, and keeps its name through name-table repacks. So between sweeps on a served
 //!   State, and while a shared claim lives, a node ID stays the same node, and a chain mark
-//!   compared by ID never meets a reused slot; a sweep that frees one makes every older mark and
-//!   absence proof stale. Staging, under its exclusive claim, defers its discards to its end, so
-//!   its marks never meet one either.
+//!   compared by ID never meets a reused slot; a sweep or pending drain freeing slots moves the
+//!   State's reclaim count, making every older mark, lookup index entry and absence proof stale
+//!   (an exclusive discard empties the freed directory's chain log and logs a detach on its
+//!   parent's chain log when watched). Staging, under its exclusive claim, defers its discards to
+//!   its end, so its marks never meet one either.
 //! - **C4. Order in a chain.** Adds and attaches prepend. Reattaching a node, and moving it to
 //!   another directory, re-prepend it; renaming it in place (`node_rename`, or `node_move` within
 //!   its directory) keeps its position. A search for a name added since a mark
@@ -102,13 +104,14 @@
 //!   [`REATTACH_CHANGES`](crate::state::REATTACH_CHANGES), and respelling it in place counts 0.
 //!   Respelling through a reattach re-prepends: detaching counts a move and prepending 1. A
 //!   replaced holder's detach counts a move across directories and 0 within one. A discard's detach
-//!   of its root (`node_discard_fused`, `node_discard_free`), a build's private add and abandoning
-//!   a build count nothing. Counts belong to the slot and survive freeing and taking it again. A
-//!   count is a `u32` per directory, kept in memory per block and restarting when the block loads
-//!   again, so every comparison carries the block's `Arc` and compares it by pointer. A false
-//!   "unchanged" needs the count to come back to the same value, 65,536 moves out within one
-//!   comparison window: accepted. Counts are stored with Release and loaded with Acquire, since
-//!   some readers load them without the block lock.
+//!   of its root (`node_discard_fused`, `node_discard_free`) counts nothing, though where its
+//!   parent has a chain log it appends a detach patch so indexed lookups drop the root; a build's
+//!   private add and abandoning a build count and log nothing. Counts belong to the slot and
+//!   survive freeing and taking it again. A count is a `u32` per directory, kept in memory per
+//!   block and restarting when the block loads again, so every comparison carries the block's `Arc`
+//!   and compares it by pointer. A false "unchanged" needs the count to come back to the same
+//!   value, 65,536 moves out within one comparison window: accepted. Counts are stored with Release
+//!   and loaded with Acquire, since some readers load them without the block lock.
 //! - **C6. Walks.** A walk whose head and count were read together, and whose count is unchanged at
 //!   its end, has a valid answer. A caller walking a parent it reads anyway takes the parent's
 //!   record from the walk (`with_parent`, `with_parent_in`). A caller holding a record read earlier
@@ -165,7 +168,10 @@
 //! - **C13. Locks.**
 //!   - Order: a VFS provider's inode table shard guards, then the State's runtime lock, then node
 //!     block locks in ascending order, at most six, or a file-metadata block lock. The State's data
-//!     lock is taken alone.
+//!     lock and its lookup index locks (table lock alone on cold metadata transitions; or one
+//!     per-directory entry lock, then at most that directory's own block read lock to drain its
+//!     chain log; hot probes read the active directory snapshot lock-free via `ArcSwap`) are
+//!     independent of the write-side block lock paths.
 //!   - The C API takes its shared claim before the moves permit. tokio's `RwLock` is fair, so a
 //!     reader queues behind a waiting writer, and the reverse order deadlocks against a waiting
 //!     commit.
@@ -174,11 +180,12 @@
 //!     one taken under a guard of its own block, as the locks are not reentrant: a writer reads
 //!     names through its own guard.
 //!   - A section registers its blocks with the State only once its guards are dropped.
-//!   - Nothing awaits under the inode table's, runtime, data or block locks but a save, which holds
-//!     a node block's upgradable read and then its read across the store writes (C14), with no
-//!     writer beside it. Borrowed block guards are not `Send`, so a `Send` future holding one
-//!     across an await does not compile; the owned ones, a name read in place (`NodeNameLock`) and
-//!     a save's holds, are `Send`, and only `state-hooks` catches a task parking with one.
+//!   - Nothing awaits under the inode table's, runtime, data, lookup index or block locks but a
+//!     save, which holds a node block's upgradable read and then its read across the store writes
+//!     (C14), with no writer beside it. Borrowed block guards are not `Send`, so a `Send` future
+//!     holding one across an await does not compile; the owned ones, a name read in place
+//!     (`NodeNameLock`) and a save's holds, are `Send`, and only `state-hooks` catches a task
+//!     parking with one.
 //!   - Under `state-hooks`, the module asserts the block locks' ascending order and, where a
 //!     scheduler is installed on the thread, that no task reaches a scheduling point holding a
 //!     block guard, and the deterministic scheduler panics where a task finds a block's lock held
@@ -232,9 +239,9 @@
 //!     way leaves every flag, and a drain dropped before its frees leaves the queue.
 //!   - A freed slot's chain log is emptied, so a directory or a build taking the slot again
 //!     inherits no patch.
-//!   - Every chain mark and absence proof records the State's reclaim count, which a sweep's
-//!     drain or scan moves where it frees a slot, in the poll of its frees, and answers stale once
-//!     it moved.
+//!   - Every chain mark, lookup index entry and absence proof records the State's reclaim count,
+//!     which a sweep's drain or scan moves once it frees slots (in the poll of its frees); every
+//!     older mark, lookup index entry and absence proof answers stale once it moved.
 //!
 //! # Limitations
 //!
@@ -277,9 +284,9 @@
 //!   linked and layer States they save beside it, so a slot one of those calls left detached or in
 //!   flight there stays until a sweep of that State.
 //! - **Chain logs.** A log keeps its largest ring while its block is in memory, at most
-//!   [`crate::node::CHAIN_LOG_MAX`] patches of 24 bytes for each directory a listing watched, even
-//!   once no listing watches it or its slot is freed: a block of watched directories may hold 12
-//!   MiB of logs.
+//!   [`crate::node::CHAIN_LOG_MAX`] patches of 24 bytes for each directory a listing or lookup
+//!   index watched, even once no listing or index watches it or its slot is freed: a block of
+//!   watched directories may hold 12 MiB of logs.
 //! - **Detached names.** A detached record keeps its name (C3) until a sweep frees it (C15), so a
 //!   served State's name tables keep the name of every node it detached until the provider's next
 //!   sweep that finds it released.
