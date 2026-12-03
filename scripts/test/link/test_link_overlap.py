@@ -73,6 +73,24 @@ def test_link_add_rejects_an_overlapping_source_path(
 
 
 @pytest.mark.smoke
+@pytest.mark.parametrize("through", ["hh", "kk"])
+def test_link_add_through_a_folder_mount_names_the_overlapped_link_where_it_is_shown(
+    new_lore_repo, through
+):
+    linked = make_repo(new_lore_repo, {"src/x.txt": "x\n"})
+    holder = make_repo(new_lore_repo, {"N/n.txt": "n\n", "M/m.txt": "m\n"})
+    add_a_link(holder, linked, "/src", link_path="N/a")
+    parent = make_repo(new_lore_repo, {"p.txt": "p\n"})
+    add_a_link(parent, holder, "/N", link_path="hh")
+    add_a_link(parent, holder, "/M", link_path="kk")
+
+    with pytest.raises(OverlappingLinkError) as failure:
+        parent.link_add(f"{through}/b", linked.get_id(), "/src")
+
+    assert "hh/a" in error_line(failure)
+
+
+@pytest.mark.smoke
 def test_link_add_allows_disjoint_source_paths_and_refuses_one_folder_twice(
     new_lore_repo,
 ):

@@ -193,16 +193,18 @@ async fn restorable_link(
         .forward::<LinkError>("Failed to find link registry entry")?;
 
     let linked_repository = at.repository.to_link_context(link_id).await;
-    let source_path = link::pinned_source_path(linked_repository.clone(), current_link_node)
-        .await
-        .forward::<LinkError>("Failed resolving link source path")?;
+    let (source_path, mount) = tokio::try_join!(
+        link::pinned_source_path(linked_repository.clone(), current_link_node),
+        link::Mount::holding(&at.repository, &at.state, at.node, at.path.clone()),
+    )
+    .forward::<LinkError>("Failed resolving link source path")?;
     link::check_source_path_overlap(
         &at.state,
         at.repository.clone(),
         linked_repository.clone(),
         source_path,
         &at.path,
-        None,
+        &[mount],
         at.node,
         link::SameFolder::Refuse,
     )

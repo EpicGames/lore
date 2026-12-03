@@ -114,6 +114,10 @@ pub async fn add(
     let holders = chain.holder_ids();
     link::refuse_link_into_holder(&link, &holders, &link_path).await?;
 
+    let innermost_mounts = chain
+        .innermost_mounts()
+        .await
+        .forward::<LinkError>("Failed resolving the mounts of the repository holding the link")?;
     let inner_repository = chain.innermost.repository.clone();
     let inner_state = chain.innermost.state.clone();
     let remainder_path = chain.remainder_path.clone();
@@ -278,7 +282,7 @@ pub async fn add(
             link.clone(),
             resolved_source_path,
             &clone_path,
-            Some(&chain.innermost.path),
+            &innermost_mounts,
             crate::node::INVALID_NODE,
             link::SameFolder::Refuse,
         )
@@ -436,9 +440,8 @@ pub async fn add(
             },
             ..Default::default()
         };
-        let link_node = stage::stage_single_node(
-            inner_repository.clone(),
-            inner_state.clone(),
+        let link_node = stage::stage_single_node_below(
+            chain.innermost.clone(),
             remainder_path.clone().freeze(),
             node,
             Arc::default(),

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use bitflags::bitflags;
 use dashmap::DashMap;
 use futures::StreamExt;
+use lore_base::text::fold_eq;
 use lore_base::types::BranchPoint;
 use lore_error_set::prelude::*;
 use lore_transport::Connection;
@@ -2361,6 +2362,56 @@ impl ResolvedLinkChain {
             .chain([(&self.innermost.repository, &self.innermost.state)])
     }
 
+    /// Where the working tree shows `innermost`'s repository: the root where no link was crossed,
+    /// else each mount of it, at the pin crossed, by the repository holding the innermost link
+    /// crossed.
+    pub(crate) async fn innermost_mounts(&self) -> Result<Vec<Mount>, StateError> {
+        let Some((level, above)) = self.levels.split_last() else {
+            return Ok(vec![Mount::root()]);
+        };
+        let (repository, state) = (&level.repository, &level.state);
+        let holder_mount = match above.last() {
+            Some(above) => {
+                let node = above
+                    .state
+                    .node(above.repository.clone(), above.link_node_id)
+                    .await?;
+                Mount::of_link(repository, state, node.child, above.mount.clone()).await?
+            }
+            None => Mount::root(),
+        };
+        let pin = state
+            .node(repository.clone(), level.link_node_id)
+            .await?
+            .address
+            .hash;
+        let mut mounts = Vec::new();
+        for row in state.link_list(repository.clone()).await? {
+            if row.repository != level.child_repository_id {
+                continue;
+            }
+            let (path, node) = tokio::try_join!(
+                state.node_path(repository.clone(), row.local_node),
+                state.node(repository.clone(), row.local_node),
+            )?;
+            if node.address.hash != pin {
+                continue;
+            }
+            if let Some(path) = holder_mount.spell_str(&path) {
+                mounts.push(
+                    Mount::of_link(
+                        &self.innermost.repository,
+                        &self.innermost.state,
+                        node.child,
+                        path,
+                    )
+                    .await?,
+                );
+            }
+        }
+        Ok(mounts)
+    }
+
     /// The repositories of [`Self::holders`].
     pub fn holder_ids(&self) -> Vec<RepositoryId> {
         self.holders().map(|(holder, _)| holder.id).collect()
@@ -3478,6 +3529,22 @@ impl Mount {
         })
     }
 
+    /// The mount showing `node` of `state` at `path`: both paths of `node`, in the repository and
+    /// in the working tree, without the trailing names they share.
+    pub(crate) async fn holding(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        node: NodeID,
+        mut path: RelativePath,
+    ) -> Result<Self, StateError> {
+        let mut source = link_source_path(repository.clone(), state, node).await?;
+        while !path.is_empty() && !source.is_empty() && fold_eq(path.name(), source.name()) {
+            path.pop();
+            source.pop();
+        }
+        Ok(Self { path, source })
+    }
+
     /// Where the working tree holds `path`, a path of the repository, or `None` outside the
     /// subtree.
     pub(crate) fn spell(&self, path: &RelativePath) -> Option<RelativePath> {
@@ -3610,7 +3677,7 @@ pub async fn check_incoming_mount_overlaps(
             link_context,
             source_path.clone(),
             change.path(),
-            Some(&RelativePath::new()),
+            &[Mount::root()],
             change.from.mapping.node,
             SameFolder::Allow,
         )
@@ -3661,17 +3728,16 @@ impl SameFolder {
 /// `source_path` must be the path as stored in the linked repository, so that it
 /// compares directly against what the existing mounts resolve to.
 /// `mount_path` is where the mount being written stands in the working tree, and `exclude_node` is
-/// its node, which must not be compared against itself. `mount_root` is where `state`'s repository
-/// stands in the working tree, derived from `mount_path` and `exclude_node` where `None`, so the
-/// refusal names both mounts as the working tree shows them.
+/// its node, which must not be compared against itself. `mounts` are where the working tree shows
+/// `state`'s repository, so the refusal names both mounts as the working tree shows them.
 #[allow(clippy::too_many_arguments)]
-pub async fn check_source_path_overlap(
+pub(crate) async fn check_source_path_overlap(
     state: &State,
     repository: Arc<RepositoryContext>,
     link_context: Arc<RepositoryContext>,
     source_path: RelativePath,
     mount_path: &RelativePath,
-    mount_root: Option<&RelativePath>,
+    mounts: &[Mount],
     exclude_node: NodeID,
     same_folder: SameFolder,
 ) -> Result<(), StateError> {
@@ -3700,36 +3766,19 @@ pub async fn check_source_path_overlap(
             continue;
         }
 
-        let link_path = state
-            .node_path(repository.clone(), link_reference.local_node)
-            .await
-            .forward::<StateError>("Failed resolving link node")?;
-        let mount_root = if let Some(root) = mount_root {
-            root.as_str().to_owned()
-        } else {
-            let below_root = state
-                .node_path(repository.clone(), exclude_node)
-                .await
-                .forward::<StateError>("Failed resolving link node")?;
-            mount_path
-                .as_str()
-                .strip_suffix(below_root.as_str())
-                .unwrap_or_default()
-                .trim_end_matches('/')
-                .to_owned()
-        };
-        let link_path = if mount_root.is_empty() {
-            link_path
-        } else {
-            format!("{mount_root}/{link_path}")
-        };
+        let link_path =
+            link_source_path(repository.clone(), state, link_reference.local_node).await?;
+        let link_path = mounts
+            .iter()
+            .find_map(|mount| mount.spell(&link_path))
+            .unwrap_or(link_path);
 
         return Err(InvalidArguments {
             reason: format!(
                 "mounting {} at {} overlaps the link already mounted at {} from source path {}",
                 display_path(source_path.as_str()),
                 display_path(mount_path.as_str()),
-                display_path(&link_path),
+                display_path(link_path.as_str()),
                 display_path(mounted_source.as_str()),
             ),
         }

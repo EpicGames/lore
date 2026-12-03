@@ -10072,6 +10072,15 @@ impl NodeMapping {
         }
     }
 
+    /// `below`, a path below `node`, as a path from the top-level repository instance root.
+    pub fn path_below(&self, below: &RelativePath) -> RelativePath {
+        if self.path.is_empty() {
+            below.clone()
+        } else {
+            self.path.join(below.as_str())
+        }
+    }
+
     /// The node this mapping holds at `path`, or an invalid node where it holds none.
     ///
     /// `path` is spelled from the top-level repository instance root, as every change is, and the

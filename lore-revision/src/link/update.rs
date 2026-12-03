@@ -208,7 +208,7 @@ pub(crate) async fn update(
         else {
             continue;
         };
-        let mount_path = chain.innermost.path.join(below.as_str());
+        let mount_path = chain.innermost.path_below(&below);
         if let Some(mount) = moved
             .iter()
             .find(|mount| mount.link_node == row.local_node())

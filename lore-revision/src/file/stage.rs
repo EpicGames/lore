@@ -573,13 +573,7 @@ async fn created_path(
         .node_path_below(start.repository.clone(), created, start.node)
         .await
         .forward::<StageError>("Failed to resolve the path of a shared ancestor")?;
-    Ok(below.map(|below| {
-        if start.path.is_empty() {
-            below
-        } else {
-            RelativePath::new_from_clean_parts(start.path.as_str(), below.as_str())
-        }
-    }))
+    Ok(below.map(|below| start.path_below(&below)))
 }
 
 /// What a stage's targets name a child of, in a directory enclosing the current target.

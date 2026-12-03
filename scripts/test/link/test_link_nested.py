@@ -788,3 +788,49 @@ def test_link_add_pins_the_branch_it_creates(new_lore_repo, named_by):
     assert link_pin(repo_a, repo_b.get_id()) == repo_b.branch_info().local_latest
     assert "feature" in remote_branch_names(repo_b)
     fail_unless_holds(repo_a, "libs/b/b.txt", "b\n")
+
+
+def _mounted_holder(new_lore_repo, scratch_dir, layout):
+    """Returns (parent, mount, holder, folder): `parent` reaches `folder` of `holder`, its root
+    where empty, at `mount`. The view keeps `p.txt` so a clone without it holds the same files."""
+    if layout == "viewed_root_mount":
+        holder = make_repo(new_lore_repo, {"n.txt": "n\n"})
+        parent = make_repo(new_lore_repo, {"p.txt": "p\n"})
+        add_a_link(parent, holder, link_path="hh")
+        parent.sync(view=view_file(scratch_dir, "mount", ["**", "!/hh/", "!/p.txt"]))
+        return parent, "hh", holder, ""
+    if layout == "nested":
+        holder = make_repo(new_lore_repo, {"M/m.txt": "m\n"})
+        middle = make_repo(new_lore_repo, {"N/n.txt": "n\n"})
+        add_a_link(middle, holder, "/M", link_path="N/gg")
+        parent = make_repo(new_lore_repo, {"p.txt": "p\n"})
+        add_a_link(parent, middle, "/N", link_path="hh")
+        return parent, "hh/gg", holder, "M/"
+    if layout == "two_mounts":
+        holder = make_repo(new_lore_repo, {"N/n.txt": "n\n", "M/m.txt": "m\n"})
+        parent = make_repo(new_lore_repo, {"p.txt": "p\n"})
+        add_a_link(parent, holder, "/N", link_path="hh")
+        add_a_link(parent, holder, "/M", link_path="kk")
+        return parent, "kk", holder, "M/"
+    raise ValueError(layout)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("layout", ["viewed_root_mount", "nested", "two_mounts"])
+def test_link_add_through_a_mount_lands_below_its_source(
+    new_lore_repo, scratch_dir, layout
+):
+    parent, mount, holder, folder = _mounted_holder(new_lore_repo, scratch_dir, layout)
+    linked = make_repo(new_lore_repo, {"x.txt": "x\n"})
+    parent_files = working_tree_files(parent)
+    holder_files = working_tree_files(holder.clone())
+
+    add_a_link(parent, linked, link_path=f"{mount}/sub/xc")
+
+    assert registered_links(parent)[f"{mount}/sub/xc"] == linked.get_id()
+    expected = sorted([*parent_files, f"{mount}/sub/xc/x.txt"])
+    assert working_tree_files(parent) == expected
+    assert working_tree_files(parent.clone()) == expected
+    assert working_tree_files(holder.clone()) == sorted(
+        [*holder_files, f"{folder}sub/xc/x.txt"]
+    )

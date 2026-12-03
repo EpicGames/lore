@@ -81,7 +81,7 @@ pub(crate) async fn remove(
         .node_path_below(inner_repository.clone(), link_node_id, chain.innermost.node)
         .await
     {
-        Ok(Some(below)) => chain.innermost.path.join(below.as_str()),
+        Ok(Some(below)) => chain.innermost.path_below(&below),
         _ => link_path.clone(),
     };
 

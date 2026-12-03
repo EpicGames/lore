@@ -676,11 +676,7 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
             }
         };
 
-        let full_relative_path = if base.path.is_empty() {
-            remainder_path.clone()
-        } else {
-            RelativePath::new_from_clean_parts(base.path.as_str(), remainder_path.as_str())
-        };
+        let full_relative_path = base.path_below(&remainder_path);
 
         let staged_info = if let Some(info) = resolved_info {
             Some(info)
@@ -1472,7 +1468,7 @@ async fn resolve_ambiguous(
     if let Some(below) = found.held.as_ref().and_then(|held| held.below(&base.path)) {
         return Ok(RelativePath::new_from_clean_parts(below, ""));
     }
-    let ambiguous = util::fs::AmbiguousSpelling(base.path.join(remainder.as_str()));
+    let ambiguous = util::fs::AmbiguousSpelling(base.path_below(remainder));
     lore_error!("{ambiguous}");
     Err(StageError::internal(ambiguous.to_string()))
 }
@@ -1857,7 +1853,7 @@ async fn tree_spelled_path(
             .parent;
     }
     if at != base.node {
-        return Ok(base.path.join(remainder.as_str()));
+        return Ok(base.path_below(remainder));
     }
     let mut spelled = base.path.clone();
     for name in names.iter().rev() {
@@ -2451,10 +2447,66 @@ impl StageDescent {
     }
 }
 
+/// [`stage_single_node_below`] from `state`'s root, for a path spelled from the top-level
+/// repository instance root.
 #[lore_macro::test_pub]
-pub(crate) async fn stage_single_node(
+pub(crate) fn stage_single_node(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
+    relative_path: RelativePath,
+    node: Node,
+    stats: Arc<StageStats>,
+    link_tracker: Option<Arc<crate::link::LinkTracker>>,
+    filter_mode: FilterMode,
+) -> impl Future<Output = Result<NodeLink, StageError>> + Send {
+    stage_node_below(
+        repository,
+        state,
+        ROOT_NODE,
+        0,
+        relative_path,
+        node,
+        stats,
+        link_tracker,
+        filter_mode,
+    )
+}
+
+/// Stages `node` at `remainder_path`, spelled below `base.node`. The filter reads the working-tree
+/// path, `base.path` joined with `remainder_path`.
+#[inline]
+pub(crate) fn stage_single_node_below(
+    base: NodeMapping,
+    remainder_path: RelativePath,
+    node: Node,
+    stats: Arc<StageStats>,
+    link_tracker: Option<Arc<crate::link::LinkTracker>>,
+    filter_mode: FilterMode,
+) -> impl Future<Output = Result<NodeLink, StageError>> + Send {
+    debug_assert!(!remainder_path.is_empty());
+    let relative_path = base.path_below(&remainder_path);
+    stage_node_below(
+        base.repository,
+        base.state,
+        base.node,
+        base.path.len() as u32,
+        relative_path,
+        node,
+        stats,
+        link_tracker,
+        filter_mode,
+    )
+}
+
+/// Stages `node` at the working-tree path `relative_path`, whose part past its first `from_len`
+/// bytes is spelled below `from_node` of `state`. An offset rather than that part as a path, which
+/// the future would hold to its end.
+#[allow(clippy::too_many_arguments)]
+async fn stage_node_below(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    from_node: NodeID,
+    from_len: u32,
     relative_path: RelativePath,
     node: Node,
     stats: Arc<StageStats>,
@@ -2484,11 +2536,17 @@ pub(crate) async fn stage_single_node(
         return Ok(NodeLink::invalid());
     }
 
-    let mut parent_path = relative_path.clone();
-    parent_path.pop();
-
+    let parent_path = relative_path.parent_path();
+    let parent_below = parent_path
+        .as_str()
+        .get(from_len as usize..)
+        .unwrap_or_default();
     let base_node = state
-        .locate_node(repository.clone(), parent_path.as_str())
+        .locate_node_below(
+            repository.clone(),
+            from_node,
+            parent_below.trim_start_matches('/'),
+        )
         .await
         .forward_with::<StageError, _>(|| format!("Invalid path {parent_path}"))?;
     if !base_node.is_valid_or_root() {
