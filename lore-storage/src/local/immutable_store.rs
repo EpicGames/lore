@@ -2239,8 +2239,8 @@ impl LocalImmutableStore {
             });
             group.push(Arc::new(ImmutableStoreGroup {
                 bucket: [const { OnceLock::new() }; BUCKET_COUNT],
-                dirty: std::array::from_fn(|_| AtomicBool::new(false)),
-                soft_dirty: std::array::from_fn(|_| AtomicBool::new(false)),
+                dirty: [const { AtomicBool::new(false) }; BUCKET_COUNT],
+                soft_dirty: [const { AtomicBool::new(false) }; BUCKET_COUNT],
                 bucket_count: std::sync::atomic::AtomicUsize::new(level.count),
                 serialize_version: std::sync::atomic::AtomicU32::new(survey.serialize_version),
                 fan_out_threshold: settings.fan_out_threshold,

@@ -7,12 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::Condvar;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
-use std::sync::PoisonError;
 
 use lore_base::error::BranchNotFound;
 use lore_base::lore_spawn;
@@ -38,6 +33,8 @@ use crate::helper::committed_repository;
 use crate::helper::create_branch_on_instance;
 use crate::helper::in_memory;
 use crate::helper::setup_test_execution;
+use crate::orders::Order;
+use crate::orders::every_order;
 
 /// The branch the races are about.
 const RACED: u8 = 1;
@@ -546,8 +543,7 @@ struct Run {
     /// The operation let go on at each point, and the step it stopped at, `None` for its end.
     trace: Vec<(usize, Option<BranchStep>)>,
     /// The option taken at each point, and how many there were.
-    taken: Vec<usize>,
-    options: Vec<usize>,
+    order: Order,
 }
 
 /// Runs `ops` from `start`, letting go on at each point the operation `pick` chooses among those
@@ -624,121 +620,24 @@ async fn run_order(
             .collect(),
         end: Model::read(&repository).await,
         trace,
-        taken,
-        options,
+        order: Order { taken, options },
     }
 }
 
 /// Runs `ops` from `start` in every order of their steps that switches away from an operation
 /// that hasn't ended at most `preemptions` times, and checks each with [`check`].
-///
-/// The orders run on as many threads as the machine has cores. Each thread runs its orders one at
-/// a time on a current-thread runtime of its own, so each order runs as it would alone. An order
-/// starts from the choices of the order that found it and takes the first option at every later
-/// point; every other option it meets past those choices is the start of another order, so each
-/// order runs once.
 fn race(start: Start, ops: &[Op], preemptions: usize) {
-    let orders = Orders {
-        state: Mutex::new(OrdersState {
-            pending: vec![Vec::new()],
-            running: 0,
-            failed: false,
-        }),
-        changed: Condvar::new(),
-    };
-    let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("a runtime for the orders of a race")
-                    .block_on(Box::pin(with_execution(async {
-                        while let Some(choices) = orders.take() {
-                            let running = Running(&orders);
-                            let run = run_order(start, ops, preemptions, |point, _| {
-                                choices.get(point).copied().unwrap_or(0)
-                            })
-                            .await;
-                            check(start, ops, &run);
-                            let mut found = Vec::new();
-                            for point in choices.len()..run.taken.len() {
-                                for option in run.taken[point] + 1..run.options[point] {
-                                    let mut order = run.taken[..point].to_vec();
-                                    order.push(option);
-                                    found.push(order);
-                                }
-                            }
-                            running.end(found);
-                        }
-                    })));
-            });
-        }
+    every_order(async |choices: &[usize]| {
+        Box::pin(with_execution(async {
+            let run = run_order(start, ops, preemptions, |point, _| {
+                choices.get(point).copied().unwrap_or(0)
+            })
+            .await;
+            check(start, ops, &run);
+            run.order
+        }))
+        .await
     });
-}
-
-/// The orders of a race left to run, which the threads running the race share.
-struct Orders {
-    state: Mutex<OrdersState>,
-    changed: Condvar,
-}
-
-struct OrdersState {
-    /// The choices each order left to run starts with.
-    pending: Vec<Vec<usize>>,
-    /// The orders running, which may yet find more.
-    running: usize,
-    /// Whether an order failed its check, which ends the race.
-    failed: bool,
-}
-
-impl Orders {
-    fn lock(&self) -> MutexGuard<'_, OrdersState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The choices of the next order to run, counted as running, waiting while none is left and
-    /// a running order may yet find one. `None` once every order has run, or one has failed.
-    fn take(&self) -> Option<Vec<usize>> {
-        let mut state = self.lock();
-        loop {
-            if state.failed {
-                return None;
-            }
-            if let Some(choices) = state.pending.pop() {
-                state.running += 1;
-                return Some(choices);
-            }
-            if state.running == 0 {
-                return None;
-            }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
-
-/// An order [`Orders::take`] handed out. Dropped without [`Running::end`], as when its check
-/// panics, it fails the race, so that the other threads stop rather than wait for it.
-struct Running<'a>(&'a Orders);
-
-impl Running<'_> {
-    /// Ends the order, adding the orders it `found`.
-    fn end(self, found: Vec<Vec<usize>>) {
-        self.0.lock().pending.extend(found);
-    }
-}
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        let mut state = self.0.lock();
-        state.running -= 1;
-        state.failed |= std::thread::panicking();
-        self.0.changed.notify_all();
-    }
 }
 
 /// Checks that each operation of `run` that failed failed as one that finds the branch or a name

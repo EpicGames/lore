@@ -41,6 +41,7 @@ mod merge;
 mod metadata;
 mod node;
 mod notification;
+mod orders;
 mod paged_remote;
 mod progress;
 mod protocol;

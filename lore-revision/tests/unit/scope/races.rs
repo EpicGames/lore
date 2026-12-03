@@ -23,6 +23,8 @@ use tokio::task::JoinSet;
 use super::scope_id;
 use super::scoped;
 use crate::branch::null_repository;
+use crate::orders::Order;
+use crate::orders::every_order;
 
 /// The scope the races are about.
 pub(super) const RACED: u8 = 1;
@@ -378,8 +380,7 @@ struct Run {
     finished: Vec<Finished>,
     end: Model,
     trace: Vec<(usize, Option<BranchStep>)>,
-    taken: Vec<usize>,
-    options: Vec<usize>,
+    order: Order,
 }
 
 /// Runs `ops` from `start`, letting go on at each point the operation `pick` chooses among those
@@ -425,29 +426,20 @@ async fn run_order(start: Start, ops: &[Op], mut pick: impl FnMut(usize) -> usiz
             .collect(),
         end: Model::read(&repository).await,
         trace,
-        taken,
-        options,
+        order: Order { taken, options },
     }
 }
 
 /// Runs `ops` from `start` in every order of their steps, and checks each with [`check`].
-async fn race(start: Start, ops: &[Op]) {
-    scoped(async {
-        let mut choices: Vec<usize> = Vec::new();
-        loop {
+fn race(start: Start, ops: &[Op]) {
+    every_order(async |choices: &[usize]| {
+        scoped(async {
             let run = run_order(start, ops, |point| choices.get(point).copied().unwrap_or(0)).await;
             check(start, ops, &run);
-            let Some(point) = (0..run.taken.len())
-                .rev()
-                .find(|&point| run.taken[point] + 1 < run.options[point])
-            else {
-                return;
-            };
-            choices = run.taken[..point].to_vec();
-            choices.push(run.taken[point] + 1);
-        }
-    })
-    .await;
+            run.order
+        })
+        .await
+    });
 }
 
 /// Checks that every name of `run`'s end maps to the scope that holds it ([`Model::agrees`]),
@@ -551,50 +543,49 @@ const OPS: [Op; 9] = [
 ];
 
 /// Races every pair of [`OPS`], from `start`.
-async fn race_pairs(start: Start) {
+fn race_pairs(start: Start) {
     for (i, &first) in OPS.iter().enumerate() {
         for &second in &OPS[i..] {
-            race(start, &[first, second]).await;
+            race(start, &[first, second]);
         }
     }
 }
 
-#[tokio::test]
-async fn pairs_race_on_a_live_scope() {
-    race_pairs(Start::Live).await;
+#[test]
+fn pairs_race_on_a_live_scope() {
+    race_pairs(Start::Live);
 }
 
-#[tokio::test]
-async fn pairs_race_on_an_archived_scope() {
-    race_pairs(Start::Archived).await;
+#[test]
+fn pairs_race_on_an_archived_scope() {
+    race_pairs(Start::Archived);
 }
 
-#[tokio::test]
-async fn pairs_race_on_a_scope_whose_rename_stopped() {
-    race_pairs(Start::StoppedRename).await;
+#[test]
+fn pairs_race_on_a_scope_whose_rename_stopped() {
+    race_pairs(Start::StoppedRename);
 }
 
-#[tokio::test]
-async fn pairs_race_on_a_scope_whose_restore_stopped() {
-    race_pairs(Start::StoppedRestore).await;
+#[test]
+fn pairs_race_on_a_scope_whose_restore_stopped() {
+    race_pairs(Start::StoppedRestore);
 }
 
-#[tokio::test]
-async fn pairs_race_on_a_scope_renamed_once() {
-    race_pairs(Start::Renamed).await;
+#[test]
+fn pairs_race_on_a_scope_renamed_once() {
+    race_pairs(Start::Renamed);
 }
 
-#[tokio::test]
-async fn pairs_race_on_a_scope_whose_archive_stopped() {
-    race_pairs(Start::StoppedArchive).await;
+#[test]
+fn pairs_race_on_a_scope_whose_archive_stopped() {
+    race_pairs(Start::StoppedArchive);
 }
 
-#[tokio::test]
-async fn two_creates_of_new_scopes_race_for_one_name() {
+#[test]
+fn two_creates_of_new_scopes_race_for_one_name() {
     let creates = [Op::Create(OTHER, SEA), Op::Create(THIRD, SEA)];
-    scoped(async {
-        let mut choices: Vec<usize> = Vec::new();
-        loop {
+    every_order(async |choices: &[usize]| {
+        scoped(async {
             let run = run_order(Start::Live, &creates, |point| {
                 choices.get(point).copied().unwrap_or(0)
             })
@@ -605,17 +596,10 @@ async fn two_creates_of_new_scopes_race_for_one_name() {
                 .filter(|f| f.outcome == Outcome::Succeeded)
                 .count();
             assert_eq!(succeeded, 1, "steps: {:?}", run.trace);
-            let Some(point) = (0..run.taken.len())
-                .rev()
-                .find(|&point| run.taken[point] + 1 < run.options[point])
-            else {
-                return;
-            };
-            choices = run.taken[..point].to_vec();
-            choices.push(run.taken[point] + 1);
-        }
-    })
-    .await;
+            run.order
+        })
+        .await
+    });
 }
 
 /// A write of a scope whose claim stopped settles it: the name the claim held is free again, and
