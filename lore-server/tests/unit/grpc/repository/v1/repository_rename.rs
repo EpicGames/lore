@@ -6,12 +6,14 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::KeyType;
+use lore_proto::lore::notification;
 use lore_proto::lore::repository::v1::RepositoryGetRequest;
 use lore_proto::lore::repository::v1::RepositoryRenameRequest;
 use lore_proto::lore::repository::v1::repository_get_request::Query;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::METADATA_MAX_SIZE;
 use lore_revision::metadata::Metadata;
+use lore_revision::notification::NotificationSender;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
@@ -34,6 +36,7 @@ use tonic::Request;
 use tonic::Status;
 
 use crate::authnz::repository_registry::serve;
+use crate::notification::testing::MockNotificationSender;
 use crate::store::test_support::FailingSwapStore;
 use crate::store::test_support::RacedNameWriteStore;
 use crate::store::test_support::TestInstrumentProvider;
@@ -168,6 +171,10 @@ fn caller(identity: &str, groups: &[&str]) -> AuthorizationToken {
     }
 }
 
+fn local_notifications() -> Arc<dyn NotificationSender> {
+    Arc::new(lore_server::notification::local::NotificationSender::default())
+}
+
 async fn rename(
     stores: &Stores,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
@@ -175,16 +182,29 @@ async fn rename(
     id: RepositoryId,
     name: &str,
 ) -> Result<(), Status> {
-    handler(
+    let local_sender = Arc::new(lore_server::notification::local::NotificationSender::default());
+    let mut rx = local_sender.register(id);
+    let notifications: Arc<dyn NotificationSender> = local_sender;
+    let result = handler(
         rename_request(id, name, AuthorizationToken::default()),
         registry,
         &allow_all(),
+        &notifications,
         stores.0.clone(),
         mutable_store,
         &TestInstrumentProvider,
     )
     .await
-    .map(drop)
+    .map(drop);
+    if result.is_ok() {
+        rx.try_recv()
+            .expect("successful rename publishes a notification");
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "unexpected extra or failed-rename notification"
+    );
+    result
 }
 
 #[tokio::test]
@@ -194,6 +214,7 @@ async fn owner_or_admin_renames_a_non_creators_repository() {
 
     Box::pin(LORE_CONTEXT.scope(execution, async move {
         let stores = (immutable_store, mutable_store);
+        let notifications = local_notifications();
         for action in ["owner", "admin"] {
             let id = random::<RepositoryId>();
             seed_repository(&stores, id).await;
@@ -202,6 +223,7 @@ async fn owner_or_admin_renames_a_non_creators_repository() {
                 verified_rename_request(id, NEW_NAME, caller("mallory", &[action])),
                 &RepositoryRegistry::Unregistered,
                 &global_grants(),
+                &notifications,
                 stores.0.clone(),
                 stores.1.clone(),
                 &TestInstrumentProvider,
@@ -228,6 +250,7 @@ async fn the_creator_with_write_may_rename_and_others_may_not() {
 
     Box::pin(LORE_CONTEXT.scope(execution, async move {
         let stores = (immutable_store, mutable_store);
+        let notifications = local_notifications();
         let id = random::<RepositoryId>();
         seed_repository(&stores, id).await;
 
@@ -235,6 +258,7 @@ async fn the_creator_with_write_may_rename_and_others_may_not() {
             verified_rename_request(id, NEW_NAME, caller("mallory", &["write"])),
             &RepositoryRegistry::Unregistered,
             &global_grants(),
+            &notifications,
             stores.0.clone(),
             stores.1.clone(),
             &TestInstrumentProvider,
@@ -262,6 +286,7 @@ async fn the_creator_with_write_may_rename_and_others_may_not() {
             creator_on(random::<RepositoryId>()),
             &RepositoryRegistry::Unregistered,
             &resource_grants(),
+            &notifications,
             stores.0.clone(),
             stores.1.clone(),
             &TestInstrumentProvider,
@@ -275,6 +300,7 @@ async fn the_creator_with_write_may_rename_and_others_may_not() {
             creator_on(id),
             &RepositoryRegistry::Unregistered,
             &resource_grants(),
+            &notifications,
             stores.0.clone(),
             stores.1.clone(),
             &TestInstrumentProvider,
@@ -546,12 +572,14 @@ async fn a_registry_refusal_changes_nothing() {
         for (name, registry, expected) in cases {
             let id = random::<RepositoryId>();
             seed_repository(&stores, id).await;
+            let notifications = local_notifications();
 
             let mut request = verified_rename_request(id, NEW_NAME, caller("mallory", &["write"]));
             let status = handler(
                 request,
                 &registry,
                 &global_grants(),
+                &notifications,
                 stores.0.clone(),
                 stores.1.clone(),
                 &TestInstrumentProvider,
@@ -568,6 +596,7 @@ async fn a_registry_refusal_changes_nothing() {
                 request,
                 &registry,
                 &global_grants(),
+                &notifications,
                 stores.0.clone(),
                 stores.1.clone(),
                 &TestInstrumentProvider,
@@ -816,18 +845,38 @@ async fn a_concurrent_rename_to_the_same_name_succeeds() {
         let stores = (immutable_store, mutable_store);
         let id = random::<RepositoryId>();
         seed_repository(&stores, id).await;
-        let renamed = metadata_blob(&stores, id, NEW_NAME, "").await;
+        let renamed = metadata_blob(&stores, id, NEW_NAME, "changed concurrently").await;
 
-        rename(
-            &stores,
-            RacedNameWriteStore::pointing_metadata_at(stores.1.clone(), [renamed]),
+        let local_sender =
+            Arc::new(lore_server::notification::local::NotificationSender::default());
+        let mut rx = local_sender.register(id);
+        let notifications: Arc<dyn NotificationSender> = local_sender;
+
+        handler(
+            verified_rename_request(id, NEW_NAME, caller("mallory", &["owner"])),
             &RepositoryRegistry::Unregistered,
-            id,
-            NEW_NAME,
+            &global_grants(),
+            &notifications,
+            stores.0.clone(),
+            RacedNameWriteStore::pointing_metadata_at(stores.1.clone(), [renamed]),
+            &TestInstrumentProvider,
         )
         .await
         .expect("the other rename made the same change");
         assert_renamed(&stores, id).await;
+
+        let event = rx.try_recv().expect("rename publishes an event");
+        assert_eq!(
+            event.event,
+            Some(notification::event::Event::RepositoryRenamed(
+                notification::RepositoryRenamed {
+                    name: NEW_NAME.to_string(),
+                    previous_name: String::new(),
+                    user_id: "mallory".to_string(),
+                }
+            ))
+        );
+        assert!(rx.try_recv().is_err(), "exactly one event");
     }))
     .await;
 }
@@ -1047,6 +1096,135 @@ async fn a_name_that_overfills_the_metadata_is_refused() {
             .await
             .expect("a shorter name fits");
         assert_eq!(metadata(&stores, id).await.name, NEW_NAME);
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_rename_publishes_one_event_and_a_repeat_clears_previous_name() {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let stores = (immutable_store, mutable_store);
+        let id = random::<RepositoryId>();
+        seed_repository(&stores, id).await;
+
+        let local_sender =
+            Arc::new(lore_server::notification::local::NotificationSender::default());
+        let mut rx = local_sender.register(id);
+        let notifications: Arc<dyn NotificationSender> = local_sender;
+
+        handler(
+            verified_rename_request(id, NEW_NAME, caller("mallory", &["owner"])),
+            &RepositoryRegistry::Unregistered,
+            &global_grants(),
+            &notifications,
+            stores.0.clone(),
+            stores.1.clone(),
+            &TestInstrumentProvider,
+        )
+        .await
+        .expect("the rename succeeds");
+
+        let event = rx.try_recv().expect("rename publishes an event");
+        assert_eq!(Context::from(event.repository), Context::from(id));
+        assert_eq!(
+            event.event,
+            Some(notification::event::Event::RepositoryRenamed(
+                notification::RepositoryRenamed {
+                    name: NEW_NAME.to_string(),
+                    previous_name: OLD_NAME.to_string(),
+                    user_id: "mallory".to_string(),
+                }
+            ))
+        );
+        assert!(rx.try_recv().is_err(), "exactly one event");
+
+        handler(
+            verified_rename_request(id, NEW_NAME, caller("mallory", &["owner"])),
+            &RepositoryRegistry::Unregistered,
+            &global_grants(),
+            &notifications,
+            stores.0.clone(),
+            stores.1.clone(),
+            &TestInstrumentProvider,
+        )
+        .await
+        .expect("repeating the rename succeeds");
+
+        let repeat = rx.try_recv().expect("repeat publishes again");
+        assert_eq!(Context::from(repeat.repository), Context::from(id));
+        assert_eq!(
+            repeat.event,
+            Some(notification::event::Event::RepositoryRenamed(
+                notification::RepositoryRenamed {
+                    name: NEW_NAME.to_string(),
+                    previous_name: String::new(),
+                    user_id: "mallory".to_string(),
+                }
+            ))
+        );
+        assert!(rx.try_recv().is_err(), "exactly one event on repeat");
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_rename_publishes_nothing() {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let stores = (immutable_store, mutable_store);
+        let id = random::<RepositoryId>();
+        seed_repository(&stores, id).await;
+
+        let mut mock = MockNotificationSender::new();
+        mock.expect_repository_renamed().times(0);
+        let notifications: Arc<dyn NotificationSender> = Arc::new(mock);
+
+        handler(
+            verified_rename_request(id, NEW_NAME, caller("mallory", &["write"])),
+            &RepositoryRegistry::Unregistered,
+            &global_grants(),
+            &notifications,
+            stores.0.clone(),
+            stores.1.clone(),
+            &TestInstrumentProvider,
+        )
+        .await
+        .expect_err("non-creator write is refused");
+
+        let (refusing, _stub) = serve(Some(Status::permission_denied("refused"))).await;
+        handler(
+            verified_rename_request(id, NEW_NAME, caller("mallory", &["owner"])),
+            &refusing,
+            &global_grants(),
+            &notifications,
+            stores.0.clone(),
+            stores.1.clone(),
+            &TestInstrumentProvider,
+        )
+        .await
+        .expect_err("registry refuses");
+
+        handler(
+            verified_rename_request(id, NEW_NAME, caller("mallory", &["owner"])),
+            &RepositoryRegistry::Unregistered,
+            &global_grants(),
+            &notifications,
+            stores.0.clone(),
+            FailingSwapStore::after(
+                stores.1.clone(),
+                KeyType::RepositoryMetadata,
+                0,
+                StoreError::internal("refusing metadata write"),
+            ),
+            &TestInstrumentProvider,
+        )
+        .await
+        .expect_err("metadata write fails");
     }))
     .await;
 }

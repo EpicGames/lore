@@ -426,6 +426,14 @@ impl lore_revision::notification::NotificationSender for MockNotificationSender 
         _ip_addr: Option<String>,
     ) {
     }
+    async fn repository_renamed(
+        &self,
+        _repository: RepositoryId,
+        _name: &str,
+        _previous_name: &str,
+        _user_id: &str,
+    ) {
+    }
 }
 
 #[async_trait]

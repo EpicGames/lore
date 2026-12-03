@@ -27,6 +27,7 @@ use lore_proto::lore::repository::v1::ScopeGetResponse;
 use lore_proto::lore::repository::v1::ScopeRenameRequest;
 use lore_proto::lore::repository::v1::ScopeRenameResponse;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryService;
+use lore_revision::notification::NotificationSender;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
@@ -74,6 +75,7 @@ pub struct LoreRepositoryV1Service {
     registry: RepositoryRegistry,
     authorizer: Arc<dyn RepositoryAuthorizer>,
     repository_catalog: Arc<dyn RepositoryCatalog>,
+    notification_sender: Arc<dyn NotificationSender>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -88,6 +90,7 @@ impl LoreRepositoryV1Service {
         registry: RepositoryRegistry,
         authorizer: Arc<dyn RepositoryAuthorizer>,
         repository_catalog: Arc<dyn RepositoryCatalog>,
+        notification_sender: Arc<dyn NotificationSender>,
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
         mutable_store: Arc<dyn lore_storage::MutableStore>,
         hook_dispatcher: Arc<HookDispatcher>,
@@ -98,6 +101,7 @@ impl LoreRepositoryV1Service {
             registry,
             authorizer,
             repository_catalog,
+            notification_sender,
             immutable_store,
             mutable_store,
             hook_dispatcher,
@@ -157,6 +161,7 @@ impl RepositoryService for LoreRepositoryV1Service {
                 request,
                 &self.registry,
                 &self.authorizer,
+                &self.notification_sender,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
                 &self.instrument_provider,

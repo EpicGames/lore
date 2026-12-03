@@ -10,6 +10,7 @@ use lore_proto::lore::repository::v1::RepositoryRenameResponse;
 use lore_revision::lore::RepositoryId;
 use lore_revision::lore::execution_context;
 use lore_revision::metadata::Metadata;
+use lore_revision::notification::NotificationSender;
 use lore_revision::repository;
 use lore_revision::repository::MetadataSwap;
 use lore_revision::repository::NameBind;
@@ -57,6 +58,7 @@ pub async fn handler(
     request: Request<RepositoryRenameRequest>,
     registry: &RepositoryRegistry,
     authorizer: &Arc<dyn RepositoryAuthorizer>,
+    notification_sender: &Arc<dyn NotificationSender>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     instrument_provider: &impl InstrumentProvider,
@@ -112,21 +114,34 @@ pub async fn handler(
             registry.rename(authorization, id, &name).await?;
 
             let bind = bind_new_name(repository.clone(), &name).await?;
-            if metadata.name == name {
+            let previous_name = if metadata.name == name {
                 if let Err(status) = check_name_held(repository.clone(), &name).await {
                     return Err(unbind_after_lost_write(repository, &name, bind, status).await);
                 }
+                ""
             } else {
-                if let Err(status) =
-                    swap_metadata_name(repository.clone(), metadata_hash, &metadata.name, &name)
-                        .await
+                let swapped = match swap_metadata_name(
+                    repository.clone(),
+                    metadata_hash,
+                    &metadata.name,
+                    &name,
+                )
+                .await
                 {
-                    return Err(unbind_after_lost_write(repository, &name, bind, status).await);
-                }
+                    Ok(swapped) => swapped,
+                    Err(status) => {
+                        return Err(unbind_after_lost_write(repository, &name, bind, status).await);
+                    }
+                };
                 // Past the metadata write a repeat no longer knows the old name, so a failed
                 // unbind cannot fail the call.
                 unbind_name(repository.clone(), &metadata.name).await;
-            }
+                if swapped { metadata.name.as_str() } else { "" }
+            };
+
+            notification_sender
+                .repository_renamed(id, &name, previous_name, &user_id)
+                .await;
 
             info!(
                 repository_id = %id,
@@ -230,13 +245,14 @@ async fn bind_new_name(repository: Arc<RepositoryContext>, name: &str) -> Result
 }
 
 /// Retries CAS while another writer only changed a non-name key so concurrent metadata edits
-/// survive the rename.
+/// survive the rename. Returns `Ok(true)` if this call installed the new name, and `Ok(false)` if
+/// a concurrent writer already held `name` in a different metadata blob.
 async fn swap_metadata_name(
     repository: Arc<RepositoryContext>,
     mut expected: Hash,
     previous_name: &str,
     name: &str,
-) -> Result<(), Status> {
+) -> Result<bool, Status> {
     let id = repository.id;
     for _ in 0..METADATA_SWAP_ATTEMPTS {
         let swap = match repository::metadata_set_name(repository.clone(), expected, name)
@@ -254,7 +270,7 @@ async fn swap_metadata_name(
             })?,
         };
         let current = match swap {
-            MetadataSwap::Updated(_) => return Ok(()),
+            MetadataSwap::Updated(_) => return Ok(true),
             MetadataSwap::Lost { current } if current.is_zero() => {
                 return Err(repository_not_found(id));
             }
@@ -268,7 +284,7 @@ async fn swap_metadata_name(
             })?
             .name;
         if current_name == name {
-            return Ok(());
+            return Ok(false);
         }
         if current_name != previous_name {
             return Err(Status::aborted(format!(

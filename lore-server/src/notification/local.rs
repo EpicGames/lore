@@ -16,6 +16,7 @@ use lore_proto::lore::notification;
 use lore_proto::lore::notification::BranchCreated;
 use lore_proto::lore::notification::BranchDeleted;
 use lore_proto::lore::notification::BranchPushed;
+use lore_proto::lore::notification::RepositoryRenamed;
 use lore_proto::lore::notification::ResourceLocked;
 use lore_proto::lore::notification::ResourceUnlocked;
 use lore_revision::lore::BranchId;
@@ -171,5 +172,22 @@ impl lore_revision::notification::NotificationSender for NotificationSender {
         _ip_addr: Option<String>,
     ) {
         // No-op for local notifications
+    }
+
+    async fn repository_renamed(
+        &self,
+        repository: RepositoryId,
+        name: &str,
+        previous_name: &str,
+        user_id: &str,
+    ) {
+        self.send_event(
+            repository,
+            notification::event::Event::RepositoryRenamed(RepositoryRenamed {
+                name: name.to_string(),
+                previous_name: previous_name.to_string(),
+                user_id: user_id.to_string(),
+            }),
+        );
     }
 }

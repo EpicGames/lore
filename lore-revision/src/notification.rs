@@ -327,4 +327,19 @@ where
         revision_number: u64,
         ip_addr: Option<String>,
     );
+
+    /// Publishes a `RepositoryRenamed` event for `repository`.
+    ///
+    /// `previous_name` is empty when the rename found `name` already in place on the repository.
+    /// Subscribers may receive the same rename more than once when a caller repeats an interrupted
+    /// rename.
+    async fn repository_renamed(
+        &self,
+        _repository: RepositoryId,
+        _name: &str,
+        _previous_name: &str,
+        _user_id: &str,
+    ) {
+        // Default no-op keeps out-of-tree notification plugins building until they adopt it.
+    }
 }

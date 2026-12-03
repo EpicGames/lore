@@ -69,5 +69,13 @@ mockall::mock! {
             revision_number: u64,
             ip_addr: Option<String>,
         );
+
+        async fn repository_renamed(
+            &self,
+            repository: RepositoryId,
+            name: &str,
+            previous_name: &str,
+            user_id: &str,
+        );
     }
 }
