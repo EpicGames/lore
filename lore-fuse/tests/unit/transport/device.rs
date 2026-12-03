@@ -13,6 +13,7 @@ use lore_fuse::mount::MountOptions;
 use lore_fuse::mount::mount;
 use lore_fuse::mount::unmount_path;
 use lore_fuse::skip_without_fuse;
+use lore_fuse::test_support::SOURCE_DESKTOP_SERVICES_SKIP;
 use lore_fuse::transport::Transport;
 use lore_fuse::transport::TransportError;
 use lore_fuse::transport::TransportWorker;
@@ -65,9 +66,8 @@ mod needs_fuse {
         let dir = TempDir::new("lore-fuse-transport-disconnect-test-");
         let options = MountOptions {
             // Nothing answers INIT here, so a desktop service probing the new mount would block in it
-            // and hold it busy, and only a plain unmount ends the connection. GIO's services (such as
-            // gvfsd-trash) skip a mount whose source is `none`.
-            fsname: "none".to_string(),
+            // and hold it busy, and only a plain unmount ends the connection.
+            fsname: SOURCE_DESKTOP_SERVICES_SKIP.to_string(),
             max_read: 1 << 20,
             fusermount: None,
         };

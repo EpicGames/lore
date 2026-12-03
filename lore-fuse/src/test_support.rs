@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Test helpers: FUSE availability probing and the `skip_without_fuse!` gate.
+//! Test helpers: FUSE availability probing, the `skip_without_fuse!` gate, and the mount source
+//! that desktop services skip.
 
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
@@ -17,6 +18,13 @@ pub const NEEDS_FUSE_FILTER: &str = "needs_fuse::";
 /// The packages that hold the tests that mount FUSE. A run of the FUSE tests names each, with
 /// [`NEEDS_FUSE_FILTER`].
 pub const FUSE_TEST_PACKAGES: [&str; 3] = ["lore-fuse", "lore-integration-tests", "lore-revision"];
+
+/// A mount source that desktop services skip.
+///
+/// GNOME's `gvfsd-trash` sends requests to a new mount. It looks up `.Trash` and
+/// `.Trash-<uid>` in the root, and each file created there. GIO's services, including
+/// `gvfsd-trash`, skip a mount whose source is `none`.
+pub const SOURCE_DESKTOP_SERVICES_SKIP: &str = "none";
 
 /// What this machine offers for running a real FUSE mount.
 pub struct FuseAvailability {

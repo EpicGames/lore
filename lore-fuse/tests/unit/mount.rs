@@ -20,6 +20,7 @@ use lore_fuse::mount::unmount_path;
 use lore_fuse::mount::unmount_path_retrying_busy;
 use lore_fuse::mount::*;
 use lore_fuse::skip_without_fuse;
+use lore_fuse::test_support::SOURCE_DESKTOP_SERVICES_SKIP;
 
 /// A mount is found by its source wherever it is listed: under a renamed parent, beneath or
 /// above another mount at the same path, past any number of optional fields, and with the
@@ -266,9 +267,8 @@ mod needs_fuse {
         let dir = TempDir::new("lore-fuse-mount-test-");
         let options = MountOptions {
             // Nothing answers INIT here, so a desktop service probing the new mount would block in it
-            // and hold it busy, failing the plain unmount. GIO's services (such as gvfsd-trash) skip a
-            // mount whose source is `none`.
-            fsname: "none".to_string(),
+            // and hold it busy, failing the plain unmount.
+            fsname: SOURCE_DESKTOP_SERVICES_SKIP.to_string(),
             max_read: 1 << 20,
             fusermount: None,
         };
@@ -292,7 +292,7 @@ mod needs_fuse {
 
         let dir = TempDir::new("lore-fuse-mount-cloexec-test-");
         let options = MountOptions {
-            fsname: "none".to_string(),
+            fsname: SOURCE_DESKTOP_SERVICES_SKIP.to_string(),
             max_read: 1 << 20,
             fusermount: None,
         };
