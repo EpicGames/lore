@@ -232,6 +232,21 @@ fn validate_create_input(
     Ok(())
 }
 
+/// Refuses a `name` that [`repository::is_valid_name`] rejects, or that parses as the ID of a
+/// repository other than `id`, since a lookup by name resolves such a name as that ID.
+pub(super) fn check_name(name: &str, id: RepositoryId) -> Result<(), Status> {
+    if !repository::is_valid_name(name) {
+        return Err(Status::invalid_argument("Invalid repository name"));
+    }
+    if let Ok(name_id) = Context::from_str(name)
+        && !name_id.is_zero()
+        && RepositoryId::from(name_id) != id
+    {
+        return Err(Status::invalid_argument("Invalid repository name"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn repository_create_inner(
     repository: Arc<RepositoryContext>,
@@ -245,17 +260,7 @@ async fn repository_create_inner(
     authorization: Option<String>,
 ) -> Result<(RepositoryMetadata, lore_storage::Hash), Status> {
     validate_create_input(name, description, default_branch_name, creator)?;
-
-    if !repository::is_valid_name(name) {
-        return Err(Status::invalid_argument("Invalid repository name"));
-    }
-
-    if let Ok(name_id) = Context::from_str(name)
-        && !name_id.is_zero()
-        && RepositoryId::from(name_id) != repository.id
-    {
-        return Err(Status::invalid_argument("Invalid repository name"));
-    }
+    check_name(name, repository.id)?;
 
     if let Ok((metadata, metadata_hash)) =
         repository_load_id(repository.clone(), repository.id, None, None)

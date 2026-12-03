@@ -891,13 +891,20 @@ pub async fn store_repository_metadata(
         .expect("the metadata pointer stores");
 }
 
-/// A [`lore_storage::MutableStore`] in which another writer stores `racing` under the key of the
-/// first repository name mapping a caller writes, just before that write, as a write that races
-/// the caller's would. Every operation delegates to the wrapped store.
+/// A [`lore_storage::MutableStore`] in which another writer stores a value of `racing` under the
+/// key of a repository name mapping, or of a repository metadata pointer, just before a caller
+/// writes it, as a write that races the caller's would: the first value before the caller's first
+/// write of that key type, the second before its second, until `racing` runs out. Built with
+/// [`RacedNameWriteStore::racing_name_bind`], it runs a write of another key instead, before the
+/// caller's first name mapping write. Every operation delegates to the wrapped store.
 pub struct RacedNameWriteStore {
     inner: Arc<dyn lore_storage::MutableStore>,
-    racing: std::sync::Mutex<Option<lore_base::types::Hash>>,
+    key_type: lore_base::types::KeyType,
+    racing: std::sync::Mutex<std::collections::VecDeque<lore_base::types::Hash>>,
+    racing_write: std::sync::Mutex<Option<RacingWrite>>,
 }
+
+type RacingWrite = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 impl RacedNameWriteStore {
     /// A store whose first name mapping write is preceded by a write that binds the name to
@@ -908,9 +915,39 @@ impl RacedNameWriteStore {
     ) -> Arc<dyn lore_storage::MutableStore> {
         Arc::new(Self {
             inner,
-            racing: std::sync::Mutex::new(Some(lore_base::types::Hash::from_context(
-                racing.into(),
-            ))),
+            key_type: lore_base::types::KeyType::RepositoryId,
+            racing: std::sync::Mutex::new(
+                [lore_base::types::Hash::from_context(racing.into())].into(),
+            ),
+            racing_write: std::sync::Mutex::default(),
+        })
+    }
+
+    /// A store whose first name mapping write is preceded by `racing`, such as a write of the
+    /// repository's metadata pointer.
+    pub fn racing_name_bind(
+        inner: Arc<dyn lore_storage::MutableStore>,
+        racing: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Arc<dyn lore_storage::MutableStore> {
+        Arc::new(Self {
+            inner,
+            key_type: lore_base::types::KeyType::RepositoryId,
+            racing: std::sync::Mutex::default(),
+            racing_write: std::sync::Mutex::new(Some(Box::pin(racing))),
+        })
+    }
+
+    /// A store whose first metadata pointer writes are each preceded by a write that points the
+    /// repository at the next metadata blob of `racing`.
+    pub fn pointing_metadata_at(
+        inner: Arc<dyn lore_storage::MutableStore>,
+        racing: impl IntoIterator<Item = lore_base::types::Hash>,
+    ) -> Arc<dyn lore_storage::MutableStore> {
+        Arc::new(Self {
+            inner,
+            key_type: lore_base::types::KeyType::RepositoryMetadata,
+            racing: std::sync::Mutex::new(racing.into_iter().collect()),
+            racing_write: std::sync::Mutex::default(),
         })
     }
 
@@ -920,10 +957,15 @@ impl RacedNameWriteStore {
         key: lore_base::types::Hash,
         key_type: lore_base::types::KeyType,
     ) {
-        if key_type != lore_base::types::KeyType::RepositoryId {
+        if key_type != self.key_type {
             return;
         }
-        let racing = self.racing.lock().expect("the racing value").take();
+        let racing_write = self.racing_write.lock().expect("the racing write").take();
+        if let Some(racing_write) = racing_write {
+            racing_write.await;
+            return;
+        }
+        let racing = self.racing.lock().expect("the racing value").pop_front();
         if let Some(racing) = racing {
             self.inner
                 .clone()
@@ -991,6 +1033,117 @@ impl lore_storage::MutableStore for RacedNameWriteStore {
         key_type: lore_base::types::KeyType,
     ) -> Result<lore_base::types::Hash, StoreError> {
         self.race(partition, key, key_type).await;
+        self.inner
+            .clone()
+            .compare_and_swap(partition, key, expected, value, key_type)
+            .await
+    }
+
+    async fn list(
+        self: Arc<Self>,
+        partition: lore_base::types::Partition,
+        key_type: lore_base::types::KeyType,
+        consistency: lore_storage::ReadConsistency,
+    ) -> Result<lore_storage::KeyValueStream, StoreError> {
+        self.inner
+            .clone()
+            .list(partition, key_type, consistency)
+            .await
+    }
+
+    async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
+        self.inner.clone().flush(options).await
+    }
+}
+
+/// A [`lore_storage::MutableStore`] that lets the first `passing` compare-and-swaps of `key_type`
+/// through and fails every later one with `error`. Every other operation delegates to the wrapped
+/// store.
+pub struct FailingSwapStore {
+    inner: Arc<dyn lore_storage::MutableStore>,
+    key_type: lore_base::types::KeyType,
+    passing: std::sync::Mutex<usize>,
+    error: StoreError,
+}
+
+impl FailingSwapStore {
+    pub fn after(
+        inner: Arc<dyn lore_storage::MutableStore>,
+        key_type: lore_base::types::KeyType,
+        passing: usize,
+        error: StoreError,
+    ) -> Arc<dyn lore_storage::MutableStore> {
+        Arc::new(Self {
+            inner,
+            key_type,
+            passing: std::sync::Mutex::new(passing),
+            error,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl lore_storage::MutableStore for FailingSwapStore {
+    /// Joins the claim of the store this one wraps.
+    async fn hold_for_command(
+        self: std::sync::Arc<Self>,
+    ) -> std::result::Result<
+        Option<lore_storage::local::store_lock::StoreGuard>,
+        lore_storage::StoreError,
+    > {
+        lore_storage::MutableStore::hold_for_command(self.inner.clone()).await
+    }
+
+    fn stored_typed_key(
+        &self,
+        key: lore_base::types::Hash,
+        key_type: lore_base::types::KeyType,
+    ) -> lore_base::types::Hash {
+        self.inner.stored_typed_key(key, key_type)
+    }
+
+    /// Joins the claim of the store this one wraps.
+    fn try_join_claim(&self) -> Option<lore_storage::local::store_lock::StoreGuard> {
+        self.inner.try_join_claim()
+    }
+
+    async fn load(
+        self: Arc<Self>,
+        partition: lore_base::types::Partition,
+        key: lore_base::types::Hash,
+        key_type: lore_base::types::KeyType,
+    ) -> Result<lore_base::types::Hash, StoreError> {
+        self.inner.clone().load(partition, key, key_type).await
+    }
+
+    async fn store(
+        self: Arc<Self>,
+        partition: lore_base::types::Partition,
+        key: lore_base::types::Hash,
+        value: lore_base::types::Hash,
+        key_type: lore_base::types::KeyType,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .clone()
+            .store(partition, key, value, key_type)
+            .await
+    }
+
+    async fn compare_and_swap(
+        self: Arc<Self>,
+        partition: lore_base::types::Partition,
+        key: lore_base::types::Hash,
+        expected: lore_base::types::Hash,
+        value: lore_base::types::Hash,
+        key_type: lore_base::types::KeyType,
+    ) -> Result<lore_base::types::Hash, StoreError> {
+        if key_type == self.key_type {
+            let mut passing = self.passing.lock().expect("the passing count");
+            if *passing == 0 {
+                return Err(self.error.clone());
+            }
+            *passing -= 1;
+        }
         self.inner
             .clone()
             .compare_and_swap(partition, key, expected, value, key_type)

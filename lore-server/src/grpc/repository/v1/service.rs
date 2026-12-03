@@ -39,6 +39,7 @@ use super::repository_get;
 use super::repository_list;
 use super::repository_metadata_get;
 use super::repository_metadata_set;
+use super::repository_rename;
 use super::scope_archive;
 use super::scope_create;
 use super::scope_get;
@@ -148,11 +149,20 @@ impl RepositoryService for LoreRepositoryV1Service {
 
     async fn repository_rename(
         &self,
-        _request: Request<RepositoryRenameRequest>,
+        request: Request<RepositoryRenameRequest>,
     ) -> Result<Response<RepositoryRenameResponse>, Status> {
-        Err(Status::unimplemented(
-            "lore.repository.v1.RepositoryService.RepositoryRename not yet implemented",
-        ))
+        timeout_grpc(
+            self.rpc_timeout,
+            repository_rename::handler(
+                request,
+                &self.registry,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
     }
 
     async fn repository_get(

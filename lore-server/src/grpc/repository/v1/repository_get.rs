@@ -196,17 +196,27 @@ pub(super) async fn repository_load_id(
     }
 
     let repository = Arc::new(repository.to_server_context(id));
+    let (metadata, metadata_hash) = repository_load_metadata(repository.clone()).await?;
+
+    check_name_binds_id(repository.clone(), &metadata.name, id).await?;
+
+    Ok((metadata, metadata_hash))
+}
+
+/// The metadata blob of the repository `repository` is a context for, plus the metadata pointer
+/// hash, read by ID alone, without the name index.
+pub(super) async fn repository_load_metadata(
+    repository: Arc<RepositoryContext>,
+) -> Result<(RepositoryMetadata, Hash), RepositoryError> {
+    let id = repository.id;
     let metadata_hash = repository::metadata_hash(repository.clone())
         .await
         .forward_with::<RepositoryError, _>(|| {
             format!("Repository {id} metadata hash not found")
         })?;
-    let metadata = repository::metadata(repository.clone(), metadata_hash)
+    let metadata = repository::metadata(repository, metadata_hash)
         .await
         .forward_with::<RepositoryError, _>(|| format!("Repository {id} metadata not found"))?;
-
-    check_name_binds_id(repository.clone(), &metadata.name, id).await?;
-
     Ok((metadata, metadata_hash))
 }
 

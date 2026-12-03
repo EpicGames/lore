@@ -234,11 +234,11 @@ async fn unregistered_sends_nothing() {
 /// `RepositoryRename` requests with their `authorization` header, answering
 /// each with `status`, `OK` when `None`.
 #[derive(Default)]
-struct Registry {
+pub(crate) struct Registry {
     status: Option<Status>,
     registers: Mutex<Vec<(RepositoryRegisterRequest, Option<String>)>>,
     unregisters: Mutex<Vec<(RepositoryUnregisterRequest, Option<String>)>>,
-    renames: Mutex<Vec<(RepositoryRenameRequest, Option<String>)>>,
+    pub(crate) renames: Mutex<Vec<(RepositoryRenameRequest, Option<String>)>>,
 }
 
 fn authorization<T>(request: &tonic::Request<T>) -> Option<String> {
@@ -305,7 +305,7 @@ impl RepositoryRegistryService for Registry {
     }
 }
 
-async fn serve(status: Option<Status>) -> (RepositoryRegistry, Arc<Registry>) {
+pub(crate) async fn serve(status: Option<Status>) -> (RepositoryRegistry, Arc<Registry>) {
     let stub = Arc::new(Registry {
         status,
         ..Registry::default()
