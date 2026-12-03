@@ -12,6 +12,8 @@ use lore_error_set::prelude::*;
 use smallvec::SmallVec;
 use tokio::task::JoinSet;
 
+use crate::filter::FilterMode;
+use crate::filter::FilterStates;
 use crate::node::BLOCK_NODE_COUNT;
 use crate::node::ChainPatch;
 use crate::node::Node;
@@ -24,12 +26,14 @@ use crate::node::NodeIDExt;
 use crate::node::PatchKind;
 use crate::node::SiblingCycleGuard;
 use crate::repository::RepositoryContext;
+use crate::state::LinkMountInfo;
 use crate::state::State;
 use crate::state::StateError;
 use crate::state::clear_propagation;
 #[cfg(feature = "state-hooks")]
 use crate::state::node::hooks::log;
 use crate::subtask;
+use crate::util::path::RelativePath;
 
 /// Read-only walk of `parent_node_id`'s `child → sibling → …` chain formatted for diagnostic
 /// error messages. Called only from the error paths of a discard's detach and of a chain change
@@ -857,7 +861,8 @@ async fn discard_emptied_adds(
 /// Nodes walks over a tree found stale, each with the tree it belongs to, and the unstaged dirty
 /// moves they found the working tree no longer holds, to return
 /// ([`State::nodes_return_removed_moves`]), held for [`Self::apply`] until every walk that marks
-/// the tree has drained.
+/// the tree has drained. A walk that only reports holds here the deletions it found of nodes a
+/// walk that marks would discard ([`HeldDeletion`]), until it has ended.
 ///
 /// A walk crosses into linked and layer trees, so what it holds can belong to several.
 #[derive(Default)]
@@ -866,6 +871,24 @@ pub struct WalkDiscards {
     returns: SegQueue<ReturnBatch>,
     /// Whether a directory marked dirty as added and not staged leaves with the last node it held.
     emptied_adds: bool,
+    /// Held while [`Self::take_back`] holds the batches out of the queue.
+    taking_back: parking_lot::Mutex<()>,
+    deletions: parking_lot::Mutex<Vec<HeldDeletion>>,
+}
+
+/// The deletion of a node marked dirty as added and not staged, which a walk that only reports
+/// found missing from its directory, held until the walk has ended: a walk of another spelling of
+/// a directory above it takes it back where it finds the node's entry there
+/// ([`WalkDiscards::take_back`]), and the walk reports each one left as deleted.
+pub(crate) struct HeldDeletion {
+    pub(crate) state: Arc<State>,
+    pub(crate) repository: Arc<RepositoryContext>,
+    pub(crate) node: NodeID,
+    pub(crate) path: RelativePath,
+    /// The filter's verdict at the node, as the walk that held it read it.
+    pub(crate) states: FilterStates,
+    pub(crate) filter_mode: FilterMode,
+    pub(crate) link_mounts: Arc<Vec<LinkMountInfo>>,
 }
 
 /// Nodes of `state` a walk found stale, and the directories among the adds it found that take
@@ -925,7 +948,53 @@ impl WalkDiscards {
             batches: SegQueue::new(),
             returns: SegQueue::new(),
             emptied_adds: true,
+            taking_back: parking_lot::Mutex::new(()),
+            deletions: parking_lot::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Takes `node` of `state` back out of the nodes held for discarding, or out of the deletions
+    /// held ([`HeldDeletion`]), answering whether it was held. Every batch is taken out of the
+    /// queue and put back, a cold path: only a node a walk of another spelling of its directory
+    /// finds on disk is taken back.
+    pub(crate) fn take_back(&self, state: &Arc<State>, node: NodeID) -> bool {
+        {
+            let mut deletions = self.deletions.lock();
+            if let Some(at) = deletions
+                .iter()
+                .position(|held| held.node == node && Arc::ptr_eq(&held.state, state))
+            {
+                deletions.swap_remove(at);
+                return true;
+            }
+        }
+        let _taking_back = self.taking_back.lock();
+        let mut held = Vec::new();
+        let mut taken = false;
+        while let Some(mut batch) = self.batches.pop() {
+            if !taken && Arc::ptr_eq(&batch.state, state) {
+                let before = batch.nodes.len();
+                batch.nodes.retain(|queued| *queued != node);
+                taken = batch.nodes.len() != before;
+            }
+            held.push(batch);
+        }
+        for batch in held {
+            self.batches.push(batch);
+        }
+        taken
+    }
+
+    /// Holds `deletion` until the walk holding it has ended.
+    pub(crate) fn hold_deletion(&self, deletion: HeldDeletion) {
+        self.deletions.lock().push(deletion);
+    }
+
+    /// Takes out the deletions held, ordered by path.
+    pub(crate) fn take_deletions(&self) -> Vec<HeldDeletion> {
+        let mut deletions = std::mem::take(&mut *self.deletions.lock());
+        deletions.sort_unstable_by(|lhs, rhs| lhs.path.as_str().cmp(rhs.path.as_str()));
+        deletions
     }
 
     /// Hold `nodes` of `state` for discarding.
@@ -998,7 +1067,7 @@ impl WalkDiscards {
 
     /// Whether no node is held, which leaves nothing to [apply](Self::apply).
     pub(crate) fn is_empty(&self) -> bool {
-        self.batches.is_empty() && self.returns.is_empty()
+        self.batches.is_empty() && self.returns.is_empty() && self.deletions.lock().is_empty()
     }
 
     /// Discards every node held, then returns every unstaged dirty move held

@@ -75,6 +75,7 @@ use crate::state::Return;
 use crate::state::ReturnOptions;
 use crate::state::State;
 use crate::state::StateNodeChildrenIterator;
+use crate::state::os_diff::holds_tree_spelling;
 use crate::state::recorded_time_matches;
 use crate::util::path::RelativePath;
 
@@ -1113,9 +1114,17 @@ async fn dirty_resolved_path<C: FileCheck>(
 ) -> Result<(), DirtyError> {
     let mut nodes = base;
     let mut remaining = names.clone();
+    let mut beside = false;
     while !remaining.is_empty() {
         let name_hash = crate::hash::hash_string(remaining.pop_root());
         nodes = nodes.child(walk, name_hash).await;
+        if !beside
+            && walk.mount.is_none()
+            && walk.operation.is_some()
+            && nodes.staged.is_valid_node_id()
+        {
+            beside = spelled_beside_tree(walk, nodes.staged, path, &remaining).await?;
+        }
         if !remaining.is_empty()
             && let Some(&reference) = walk.link_reference(nodes.staged)
             && let Some(link) = staged_node(walk, nodes).await
@@ -1128,6 +1137,10 @@ async fn dirty_resolved_path<C: FileCheck>(
             ))
             .await;
         }
+    }
+
+    if beside && nodes.staged.is_valid_node_id() {
+        return Box::pin(scan_named_beside(walk, path)).await;
     }
 
     if pruned && !tracks(walk, nodes, None).await? {
@@ -1211,6 +1224,77 @@ async fn dirty_resolved_path<C: FileCheck>(
         }
     };
     marking.await.map(drop)
+}
+
+/// Whether the last component of `path` before `remaining`, the components of a path of the
+/// working tree a walk with no mount has yet to resolve, which `node` of the staged tree stands
+/// for, is spelled other than the node's name while the working tree holds the node's spelling
+/// beside it ([`holds_tree_spelling`]). Compares the name, which copies nothing, and reads the
+/// directory holding the component only where it is spelled otherwise.
+async fn spelled_beside_tree(
+    walk: &DirtyWalk,
+    node: NodeID,
+    path: &RelativePath,
+    remaining: &RelativePath,
+) -> Result<bool, DirtyError> {
+    let resolved = match remaining.len() {
+        0 => path.as_str(),
+        rest => &path.as_str()[..path.len() - rest - 1],
+    };
+    let (parent, name) = resolved.rsplit_once('/').unwrap_or(("", resolved));
+    if walk
+        .state_staged
+        .node_name_is(walk.repository.clone(), node, name)
+        .await
+        .forward::<DirtyError>("Failed to read the name of a node")?
+    {
+        return Ok(false);
+    }
+    Box::pin(holds_tree_spelling(
+        walk.operation()?,
+        &walk.state_staged,
+        &walk.repository,
+        node,
+        parent,
+        name,
+    ))
+    .await
+    .forward::<DirtyError>("Failed to read the spellings of a path")
+}
+
+/// Marks `path`, a path a caller names in another spelling than the tree's while the working
+/// tree holds the tree's spelling beside it, as a status scan of the path marks it: what the
+/// other spelling holds below the tracked node, the tracked entry left as it is. Reading the
+/// content where marking alone reads none, only for such a path. The scan reads the directory
+/// holding the component spelled otherwise for the spellings it holds once more, as a status scan
+/// of the path does, so the directory is read twice: only such a path pays the second read.
+///
+/// A cold path, boxed by its caller: only a named path in another spelling reaches it.
+async fn scan_named_beside(walk: &DirtyWalk, path: &RelativePath) -> Result<(), DirtyError> {
+    let mut changes = crate::state::diff_filesystem_queuing(
+        walk.operation()?,
+        crate::fs::filesystem_provider::FilesystemDiffTree {
+            repository: walk.repository.clone(),
+            state: walk.state_staged.clone(),
+        },
+        crate::fs::filesystem_provider::FilesystemDiffTree {
+            repository: walk.repository.clone(),
+            state: walk.state_current.clone(),
+        },
+        Some(path.clone()),
+        FilterMode::Full,
+        crate::fs::filesystem_provider::FilesystemDiffIntent::MarkDirty,
+        Arc::new(Vec::new()),
+        None,
+    )
+    .await
+    .forward::<DirtyError>("Failed to scan a path in another spelling")?;
+    while changes.next().await.is_some() {}
+    changes
+        .finish()
+        .await
+        .forward::<DirtyError>("Failed to scan a path in another spelling")?;
+    Ok(())
 }
 
 /// Whether either tree holds a node where `nodes` names one.

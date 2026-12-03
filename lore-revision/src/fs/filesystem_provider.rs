@@ -1217,7 +1217,8 @@ pub struct InstanceOperationImpl {
     /// reads, which it does where the operation answers for the tree itself, rather than reading
     /// the file system.
     lists_through_operation: AtomicBool,
-    /// How many directories were listed through the operation.
+    /// How many directories were listed through the operation, for their entries or for the
+    /// spellings of a name.
     #[cfg(feature = "test-util")]
     directory_reads: std::sync::atomic::AtomicUsize,
 }
@@ -1254,7 +1255,8 @@ impl InstanceOperationImpl {
             .store(through_operation, Ordering::Release);
     }
 
-    /// How many directories were listed through the operation.
+    /// How many directories were listed through the operation, for their entries or for the
+    /// spellings of a name.
     #[cfg(feature = "test-util")]
     pub fn directory_reads(&self) -> usize {
         self.directory_reads.load(Ordering::Relaxed)
@@ -1988,6 +1990,8 @@ impl InstanceOperation for InstanceOperationImpl {
         path: &RelativePath,
         name: &str,
     ) -> Result<Vec<String>, FsError> {
+        #[cfg(feature = "test-util")]
+        self.directory_reads.fetch_add(1, Ordering::Relaxed);
         match &self.dispatch {
             #[cfg(feature = "test-util")]
             StaticDispatchInstanceOperation::Test(this) => this.names_folding_to(path, name).await,

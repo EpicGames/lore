@@ -1322,6 +1322,25 @@ fn may_be_symlink(stat: &lore_io::Stat) -> bool {
     stat.kind == StatKind::Other || stat.reparse_point
 }
 
+/// Whether a component of `path`, a path of the working tree at `root`, may be a symbolic link
+/// ([`may_be_symlink`]), which a walk of the working tree passes over rather than follows. Reads
+/// each component until the first the working tree does not hold.
+pub(crate) async fn crosses_symlink(root: &Path, path: &RelativePath) -> bool {
+    let mut absolute = root.to_path_buf();
+    for name in path.as_str().split('/').filter(|name| !name.is_empty()) {
+        absolute.push(name);
+        match lore_io::IoDriver::global()
+            .symlink_stat(absolute.clone())
+            .await
+        {
+            Ok(stat) if may_be_symlink(&stat) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// [`held_duplicate`] where `from_path` or `to_path` may be a symbolic link ([`may_be_symlink`]):
 /// the two compared as symbolic links, neither followed ([`lore_io::IoDriver::compare_symlinks`]).
 /// Two holding the same target text are alike, two holding other target text are refused as

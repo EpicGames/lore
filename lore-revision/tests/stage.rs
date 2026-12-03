@@ -7667,10 +7667,10 @@ mod tests {
 
     /// A status scan of a tracked directory the working tree holds beside another spelling, the
     /// tracked file changed and a new file below the other spelling, reports each change once:
-    /// the tracked file as modified and the new file as added, no deletion of a file that is
-    /// there or never was, and no move of the directory.
+    /// the tracked file as modified under the tree's spelling, and the new file as added at its
+    /// path on disk; no deletion of a file that is there or never was, no move of the directory,
+    /// and no add of the other spelling, which is no directory of its own.
     #[tokio::test]
-    #[ignore = "the scan reports the tracked file deleted and modified, and the directory moved"]
     #[allow(clippy::large_futures)]
     async fn status_scan_of_two_spellings_of_a_directory_reports_each_change_once() {
         if !spellings_coexist() {
@@ -7690,17 +7690,12 @@ mod tests {
             let mut reported =
                 test_reported(&test_scan(fixture.repository.clone(), staged, current).await);
             reported.sort();
-            let folded: Vec<(String, String)> = reported
-                .iter()
-                .map(|(action, path)| (action.clone(), path.to_lowercase()))
-                .collect();
             assert_eq!(
-                folded,
+                reported,
                 [
-                    ("A".to_string(), "dir_net/c.txt".to_string()),
-                    ("M".to_string(), "dir_net/a.txt".to_string())
-                ],
-                "{reported:?}"
+                    ("A".to_string(), "Dir_net/C.txt".to_string()),
+                    ("M".to_string(), "Dir_Net/A.txt".to_string())
+                ]
             );
         })
         .await;
@@ -9854,6 +9849,1337 @@ mod tests {
                             "{case_change:?}, dry run {}: {instead}",
                             globals.dry_run
                         ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A scan over two spellings of a tracked name, under each intent that does not stage, each
+    /// layout scanned five times: the entry spelled as the tracked child stands for it and the
+    /// other spelling is untracked, what it holds reported as added at its path on disk where the
+    /// intent reports untracked entries and left out where it reports tracked ones alone, the
+    /// other spelling of a directory itself reported as nothing. A directory, a file, and a directory
+    /// whose other spelling holds a file of the tracked file's name. An entry spelled otherwise
+    /// with none spelled as the child stands for it, reported as moved, also where a symbolic
+    /// link holds the child's spelling, as a listing holds no link.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn status_scan_of_two_spellings_takes_the_entry_spelled_as_the_tracked_child() {
+        use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let directory: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let layouts: [(&str, Layout<'_>, Layout<'_>, bool); 5] = [
+                (
+                    "directory",
+                    directory,
+                    &[("Dir_Net/A.txt", "a changed"), ("Dir_net/C.txt", "c")],
+                    false,
+                ),
+                (
+                    "file",
+                    &[("Guide.txt", "g")],
+                    &[("Guide.txt", "g changed"), ("guide.txt", "x")],
+                    false,
+                ),
+                (
+                    "same name below",
+                    directory,
+                    &[("Dir_Net/A.txt", "a"), ("Dir_net/A.txt", "b")],
+                    false,
+                ),
+                ("lone", directory, &[("Dir_net/A.txt", "a")], false),
+                ("link", directory, &[("Dir_net/A.txt", "a")], true),
+            ];
+            let reported_as = |label: &str,
+                               intent: FilesystemDiffIntent|
+             -> &'static [(&'static str, &'static str)] {
+                let tracked_only = matches!(intent, FilesystemDiffIntent::ReportTracked);
+                match (label, tracked_only) {
+                    ("directory", false) => &[("A", "Dir_net/C.txt"), ("M", "Dir_Net/A.txt")],
+                    ("directory", true) => &[("M", "Dir_Net/A.txt")],
+                    ("file", false) => &[("A", "guide.txt"), ("M", "Guide.txt")],
+                    ("file", true) => &[("M", "Guide.txt")],
+                    ("same name below", false) => &[("A", "Dir_net/A.txt")],
+                    ("same name below", true) => &[],
+                    _ => &[("V", "Dir_net")],
+                }
+            };
+            let mut wrong = Vec::new();
+            for (label, committed, on_disk, linked) in layouts {
+                for intent in [
+                    FilesystemDiffIntent::Report,
+                    FilesystemDiffIntent::ReportTracked,
+                    FilesystemDiffIntent::MarkDirty,
+                ] {
+                    for _ in 0..5 {
+                        let fixture = layout_repository(committed, on_disk).await;
+                        #[cfg(unix)]
+                        if linked {
+                            std::os::unix::fs::symlink("Dir_net", fixture.path.join("Dir_Net"))
+                                .expect("Failed to create the link");
+                        }
+                        #[cfg(not(unix))]
+                        if linked {
+                            continue;
+                        }
+                        let (current, staged, _) = state::State::deserialize_current_and_staged(
+                            fixture.repository.clone(),
+                        )
+                        .await
+                        .expect("Failed to deserialize the states");
+                        let staged = staged.unwrap_or_else(|| current.clone());
+                        let mut reported = test_reported(
+                            &test_scan_with_intent(
+                                fixture.repository.clone(),
+                                staged,
+                                current,
+                                intent,
+                            )
+                            .await,
+                        );
+                        reported.sort();
+                        let expected: Vec<(String, String)> = reported_as(label, intent)
+                            .iter()
+                            .map(|(action, path)| ((*action).to_string(), (*path).to_string()))
+                            .collect();
+                        if reported != expected {
+                            wrong.push(format!("{label}, {intent:?}: {reported:?}"));
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// Each directory of the instance's staged tree, the dirty marks a scan saved among it, that
+    /// holds two nodes of one folded name, as the directory's path and the two names, sorted.
+    async fn saved_tree_twins(repository: &Arc<RepositoryContext>) -> Vec<String> {
+        let (current, staged, _) = state::State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Failed to deserialize the states");
+        let state = staged.unwrap_or(current);
+        let mut twins = Vec::new();
+        let mut stack = vec![(node::ROOT_NODE, String::new())];
+        while let Some((parent, prefix)) = stack.pop() {
+            let mut seen: Vec<(u64, String)> = Vec::new();
+            for child in state
+                .node_children(repository.clone(), parent)
+                .await
+                .expect("Failed to read children")
+            {
+                let name = state
+                    .node_name_clone(repository.clone(), child)
+                    .await
+                    .expect("Failed to read a node name");
+                let node = state
+                    .node(repository.clone(), child)
+                    .await
+                    .expect("Failed to read a node");
+                if let Some((_, other)) = seen.iter().find(|(hash, _)| *hash == node.name_hash) {
+                    twins.push(format!("{prefix}: {other} {name}"));
+                }
+                if node.is_directory() {
+                    stack.push((child, format!("{prefix}{name}/")));
+                }
+                seen.push((node.name_hash, name));
+            }
+        }
+        twins.sort();
+        twins
+    }
+
+    /// A repository opened as the command line opens it, so a status of it finds its branch, with
+    /// `committed` committed and the working tree replaced with `on_disk`.
+    async fn status_layout_repository(
+        committed: Layout<'_>,
+        on_disk: Layout<'_>,
+    ) -> (Arc<RepositoryContext>, TempDir) {
+        let tempdir = generate_tempdir();
+        let path = tempdir.to_path_buf();
+        let branch_id = lore_revision::lore::BranchId::from(uuid::Uuid::now_v7());
+        let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+        repository::create_local(
+            path.as_path(),
+            &write_token,
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            branch_id,
+            branch::DEFAULT_DEFAULT_NAME.to_string(),
+            repository::RepositoryConfig::default(),
+            false,
+        )
+        .await
+        .expect("Failed to initialize repository");
+        write_layout(&path, committed);
+        let repository = repository::load_and_connect_with_token(
+            path.as_path(),
+            repository::RepositoryAccess::ReadWrite,
+            Some(write_token),
+        )
+        .await
+        .expect("Failed to open the repository");
+        instance::store_current_anchor_branch(&repository, branch_id)
+            .await
+            .expect("Failed to store anchor branch");
+        stage_paths(&repository, &path, &["."], true, false).await;
+        commit::commit_boxed(
+            repository.clone(),
+            repository
+                .try_write_token()
+                .expect("The repository was opened for writing"),
+            CommitOptions::new("Initial".to_string()),
+        )
+        .await
+        .expect("Commit failed");
+        clear_working_tree(&path);
+        write_layout(&path, on_disk);
+        (repository, tempdir)
+    }
+
+    /// [`status_layout_repository`] scanned by `scans` statuses, then staged at the root from the
+    /// dirty marks under `case_change` with `globals`: what the stage left, and the twins the
+    /// saved tree holds then ([`saved_tree_twins`]).
+    async fn stage_after_scans(
+        committed: Layout<'_>,
+        on_disk: Layout<'_>,
+        scans: usize,
+        case_change: stage::StageCaseChange,
+        globals: LoreGlobalArgs,
+    ) -> (CaseStage, Vec<String>) {
+        let (repository, _dir) = status_layout_repository(committed, on_disk).await;
+        for _ in 0..scans {
+            test_status_events_at(repository.clone(), None, true).await;
+        }
+        let root = repository.require_path().expect("a path").to_path_buf();
+        let before = held_below(&root);
+        let staged = LORE_CONTEXT
+            .scope(
+                test_execution_with(globals),
+                file::stage::stage(
+                    repository.clone(),
+                    repository.try_write_token().expect("writable"),
+                    LoreArray::from_vec(vec![LoreString::from(&root)]),
+                    StageOptions {
+                        case_change,
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await;
+        let tree = match &staged {
+            Ok(signature) => staged_layout(&repository, *signature).await,
+            Err(_) => Vec::new(),
+        };
+        let twins = saved_tree_twins(&repository).await;
+        (
+            CaseStage {
+                staged: staged.is_ok(),
+                error: staged.err(),
+                tree,
+                next: next_layout(&repository).await,
+                before,
+                after: held_below(&root),
+            },
+            twins,
+        )
+    }
+
+    /// The layouts of two spellings of a tracked name a scan records below the tracked node: a
+    /// new file below the other spelling of a directory, beside a changed and an unchanged tracked
+    /// file; the same nested below a tracked directory; a new file below a tracked directory the
+    /// other spelling holds too; and a tracked file the other spelling alone holds.
+    const RECORDED_BELOW: [(&str, Layout<'static>, Layout<'static>); 5] = [
+        (
+            "changed",
+            &[("Dir_Net/A.txt", "a")],
+            &[("Dir_Net/A.txt", "a changed"), ("Dir_net/C.txt", "c")],
+        ),
+        (
+            "unchanged",
+            &[("Dir_Net/A.txt", "a")],
+            &[("Dir_Net/A.txt", "a"), ("Dir_net/C.txt", "c")],
+        ),
+        (
+            "nested",
+            &[("Top/Dir_Net/A.txt", "a")],
+            &[("Top/Dir_Net/A.txt", "a"), ("Top/Dir_net/C.txt", "c")],
+        ),
+        (
+            "below both",
+            &[("Dir_Net/Sub/A.txt", "a")],
+            &[("Dir_Net/Sub/A.txt", "a"), ("Dir_net/Sub/C.txt", "c")],
+        ),
+        (
+            "tracked below the other",
+            &[("Dir_Net/A.txt", "a"), ("Dir_Net/B.txt", "b")],
+            &[("Dir_Net/A.txt", "a"), ("Dir_net/B.txt", "b")],
+        ),
+    ];
+
+    /// Status scans of two spellings of a tracked name, three in a row, each layout of
+    /// [`RECORDED_BELOW`], a second spelling of a tracked file, and two spellings of a tracked
+    /// directory neither of which is the tree's: each scan reports what the first reports, and
+    /// after each, and after a stage of the root under each case option that follows them, no
+    /// directory of the saved tree holds two nodes of one folded name.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn scans_over_two_spellings_save_one_node_of_each_folded_name() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let others: [(&str, Layout<'_>, Layout<'_>); 2] = [
+                (
+                    "file",
+                    &[("Guide.txt", "g")],
+                    &[("Guide.txt", "g changed"), ("guide.txt", "x")],
+                ),
+                (
+                    "neither the tree's",
+                    &[("Dir_Net/A.txt", "a")],
+                    &[("DIR_NET/A.txt", "a"), ("dir_net/A.txt", "a")],
+                ),
+            ];
+            let mut wrong = Vec::new();
+            for (label, committed, on_disk) in RECORDED_BELOW.into_iter().chain(others) {
+                let (repository, _dir) = status_layout_repository(committed, on_disk).await;
+                let mut first = None;
+                for scan in 0..3 {
+                    let mut reported = test_status_events_at(repository.clone(), None, true).await;
+                    reported.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
+                    let twins = saved_tree_twins(&repository).await;
+                    if !twins.is_empty() {
+                        wrong.push(format!("{label}, scan {scan}: {twins:?}"));
+                    }
+                    match &first {
+                        None => first = Some(reported),
+                        Some(first) if *first != reported => {
+                            wrong
+                                .push(format!("{label}, scan {scan}: {reported:?}, not {first:?}"));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                for case_change in CASE_OPTIONS {
+                    let (_, twins) =
+                        stage_after_scans(committed, on_disk, 1, case_change, plain()).await;
+                    if !twins.is_empty() {
+                        wrong.push(format!("{label}, stage {case_change:?}: {twins:?}"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// Where a stage of the root from the dirty marks, after one status scan or two, of each of
+    /// `layouts`, under each case option, real and dry run, does other than a stage of the root
+    /// that walks does in an instance of its own: what it staged, whether it failed, and what it
+    /// left on disk, a dry run changing nothing there.
+    async fn stage_after_scans_unlike_walks(
+        layouts: &[(&str, Layout<'_>, Layout<'_>)],
+    ) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for (label, committed, on_disk) in layouts {
+            for case_change in CASE_OPTIONS {
+                let walked =
+                    stage_layout(committed, on_disk, &[""], case_change, true, plain()).await;
+                for scans in [1, 2] {
+                    for globals in [plain(), dry_run()] {
+                        let (marked, _) = stage_after_scans(
+                            committed,
+                            on_disk,
+                            scans,
+                            case_change,
+                            globals.clone(),
+                        )
+                        .await;
+                        let on_disk_right = if globals.dry_run == 0 {
+                            files_on_disk(&marked) == files_on_disk(&walked)
+                        } else {
+                            marked.before == marked.after
+                        };
+                        if (marked.staged, &marked.tree) != (walked.staged, &walked.tree)
+                            || !on_disk_right
+                        {
+                            wrong.push(format!(
+                                "{label}, {case_change:?}, {scans} scans, dry run {}: {:?} {:?} \
+                                 on disk {:?}, walked {:?} {:?} on disk {:?}",
+                                globals.dry_run,
+                                marked.staged,
+                                marked.tree,
+                                files_on_disk(&marked),
+                                walked.staged,
+                                walked.tree,
+                                files_on_disk(&walked)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        wrong
+    }
+
+    /// A stage of the root from the dirty marks, after one status scan or two, of each layout of
+    /// [`RECORDED_BELOW`], under each case option, real and dry run, stages what a stage of the
+    /// root that walks stages in an instance of its own, fails where it fails, and leaves the
+    /// working tree as it does; a dry run changes nothing on disk.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_after_a_scan_of_two_spellings_stages_what_a_walk_stages() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let wrong = stage_after_scans_unlike_walks(&RECORDED_BELOW).await;
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A tracked file, a tracked directory, a directory one level down, and a tracked directory
+    /// holding another, each the working tree holds under another spelling alone, its content
+    /// unchanged: a stage of the root from the
+    /// dirty marks after a status scan, under each case option, real and dry run, does what a
+    /// stage of the root that walks does: `Rename` stages the move, `Keep` renames the entry on
+    /// disk to the tree's spelling, `Error` fails.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_after_a_scan_of_a_respelled_tracked_entry_stages_what_a_walk_stages() {
+        in_execution(async {
+            let layouts: [(&str, Layout<'_>, Layout<'_>); 4] = [
+                ("file", &[("Guide.txt", "g")], &[("guide.txt", "g")]),
+                (
+                    "directory",
+                    &[("Dir_Net/A.txt", "a")],
+                    &[("DIR_NET/A.txt", "a")],
+                ),
+                (
+                    "directory below",
+                    &[("Top/Dir_Net/A.txt", "a"), ("Top/k.txt", "k")],
+                    &[("Top/DIR_NET/A.txt", "a"), ("Top/k.txt", "k")],
+                ),
+                (
+                    "nested directory",
+                    &[("Dir_Net/A.txt", "a"), ("Dir_Net/Sub/B.txt", "b")],
+                    &[("DIR_NET/A.txt", "a"), ("DIR_NET/Sub/B.txt", "b")],
+                ),
+            ];
+            let wrong = stage_after_scans_unlike_walks(&layouts).await;
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A scan of a directory holding a second spelling of a tracked file and of a tracked
+    /// directory, marking and reporting alike, listing through the operation, reads directories,
+    /// for their entries or for spellings, as often as a scan of it holding neither, but for the
+    /// other spelling of the directory, which it lists once: what an entry spelled otherwise
+    /// stands for is settled against the listing the walk read.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn scan_of_two_spellings_reads_the_directory_no_more_than_one_without() {
+        use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
+        use lore_revision::fs::filesystem_provider::FilesystemDiffTree;
+        use lore_revision::fs::filesystem_provider::FilesystemProvider;
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Top/Dir_Net/A.txt", "a"), ("Top/Guide.txt", "g")];
+            let respelled: Layout<'_> = &[
+                ("Top/Dir_Net/A.txt", "a"),
+                ("Top/Dir_net/C.txt", "c"),
+                ("Top/Guide.txt", "g"),
+                ("Top/guide.txt", "x"),
+            ];
+            for intent in [
+                FilesystemDiffIntent::Report,
+                FilesystemDiffIntent::MarkDirty,
+            ] {
+                let mut reads = Vec::new();
+                for on_disk in [committed, respelled] {
+                    let fixture = layout_repository(committed, on_disk).await;
+                    let (current, staged, _) =
+                        state::State::deserialize_current_and_staged(fixture.repository.clone())
+                            .await
+                            .expect("Failed to deserialize the states");
+                    let staged = staged.unwrap_or_else(|| current.clone());
+                    let operation = FilesystemProvider::begin_operation(
+                        fixture.repository.file_system().as_ref(),
+                    )
+                    .await
+                    .expect("Failed to start filesystem operation");
+                    operation.set_listing_through_operation(true);
+                    let mut stream = state::diff_filesystem(
+                        &operation,
+                        FilesystemDiffTree {
+                            repository: fixture.repository.clone(),
+                            state: staged,
+                        },
+                        FilesystemDiffTree {
+                            repository: fixture.repository.clone(),
+                            state: current,
+                        },
+                        None,
+                        lore_revision::filter::FilterMode::Full,
+                        intent,
+                        Arc::new(Vec::new()),
+                    )
+                    .await
+                    .expect("Failed to diff filesystem");
+                    while stream.next().await.is_some() {}
+                    stream.finish().await.expect("Failed to diff filesystem");
+                    reads.push(operation.directory_reads());
+                    operation
+                        .finalize()
+                        .await
+                        .expect("Failed to finish filesystem operation");
+                }
+                assert_eq!(reads[0] + 1, reads[1], "directory reads under {intent:?}");
+            }
+        })
+        .await;
+    }
+
+    /// Three layouts where the tracked entry is on disk under its own spelling beside another
+    /// spelling a scan saves nothing for: a second spelling of a tracked file, a file both
+    /// spellings of a tracked directory hold, and a file spelled as another spelling of a tracked
+    /// directory, each other spelling with the tracked content. A status scan reports the other
+    /// spelling as added. A stage of the root from the dirty marks after it, real and dry run,
+    /// under each case option, does not settle it: it stages the tracked entry unchanged and
+    /// leaves both spellings on disk. A stage of the root that walks applies the case option:
+    /// `Keep` drops the other spelling, `Rename` takes it, `Error` fails, and a file against a
+    /// directory fails under each.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_without_a_scan_leaves_a_spelling_the_scan_saves_nothing_for() {
+        use lore_revision::interface::LoreFileAction;
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let layouts: [(&str, Layout<'_>, Layout<'_>, &str); 3] = [
+                (
+                    "file",
+                    &[("Guide.txt", "g")],
+                    &[("Guide.txt", "g"), ("guide.txt", "g")],
+                    "guide.txt",
+                ),
+                (
+                    "file below both",
+                    &[("Dir_Net/A.txt", "a")],
+                    &[("Dir_Net/A.txt", "a"), ("Dir_net/A.txt", "a")],
+                    "Dir_net/A.txt",
+                ),
+                (
+                    "file for a directory",
+                    &[("Dir_Net/A.txt", "a")],
+                    &[("Dir_Net/A.txt", "a"), ("Dir_net", "a")],
+                    "Dir_net",
+                ),
+            ];
+            let mut wrong = Vec::new();
+            for (label, committed, on_disk, other) in layouts {
+                let (repository, _dir) = status_layout_repository(committed, on_disk).await;
+                let reported = test_status_events_at(repository, None, true).await;
+                let added: Vec<(String, LoreFileAction)> = reported
+                    .into_iter()
+                    .map(|(path, action, _)| (path, action))
+                    .collect();
+                if added != [(other.to_string(), LoreFileAction::Add)] {
+                    wrong.push(format!("{label}, scan: {added:?}"));
+                }
+                for case_change in CASE_OPTIONS {
+                    for globals in [plain(), dry_run()] {
+                        let (marked, _) =
+                            stage_after_scans(committed, on_disk, 1, case_change, globals.clone())
+                                .await;
+                        if !marked.staged
+                            || marked.tree != unchanged(committed)
+                            || marked.before != marked.after
+                        {
+                            wrong.push(format!(
+                                "{label}, {case_change:?}, dry run {}, from the marks: {} {:?} {:?}",
+                                globals.dry_run,
+                                marked.staged,
+                                marked.tree,
+                                marked.on_disk()
+                            ));
+                        }
+                    }
+                    let walked =
+                        stage_layout(committed, on_disk, &[""], case_change, true, plain()).await;
+                    let right = match (label, case_change) {
+                        (_, stage::StageCaseChange::Error) | ("file for a directory", _) => {
+                            !walked.staged && walked.before == walked.after
+                        }
+                        (_, stage::StageCaseChange::Keep) => {
+                            walked.staged
+                                && walked.tree == unchanged(committed)
+                                && files_on_disk(&walked) == expected_on_disk(committed)
+                        }
+                        ("file", stage::StageCaseChange::Rename) => {
+                            walked.staged
+                                && walked.tree == layout_of(&[("guide.txt", "R")])
+                                && files_on_disk(&walked) == expected_on_disk(&[("guide.txt", "g")])
+                        }
+                        (_, stage::StageCaseChange::Rename) => {
+                            walked.staged
+                                && walked.tree == layout_of(&[("Dir_net/A.txt", "-")])
+                                && files_on_disk(&walked)
+                                    == expected_on_disk(&[("Dir_net/A.txt", "a")])
+                        }
+                    };
+                    if !right {
+                        wrong.push(format!(
+                            "{label}, {case_change:?}, walked: {} {:?} {:?}",
+                            walked.staged,
+                            walked.tree,
+                            walked.on_disk()
+                        ));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// New entries of one directory that share a folded name, nothing tracked under it: two files,
+    /// two files inside a new directory, two new directories, and three files. After one status
+    /// scan and after two, no directory of the saved tree holds two nodes of one folded name, each
+    /// scan reports what the first does, and every spelling on disk is reported as added.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn scans_over_new_spellings_save_one_node_of_each_folded_name() {
+        use lore_revision::interface::LoreFileAction;
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Keep.txt", "k")];
+            let layouts: [(&str, Layout<'_>); 4] = [
+                (
+                    "files",
+                    &[("Keep.txt", "k"), ("y.txt", "1"), ("Y.txt", "2")],
+                ),
+                (
+                    "files in a new directory",
+                    &[("Keep.txt", "k"), ("New/x.txt", "1"), ("New/X.txt", "2")],
+                ),
+                (
+                    "directories",
+                    &[("Keep.txt", "k"), ("New/a.txt", "1"), ("new/b.txt", "2")],
+                ),
+                (
+                    "three files",
+                    &[
+                        ("Keep.txt", "k"),
+                        ("ab.txt", "1"),
+                        ("AB.txt", "2"),
+                        ("Ab.txt", "3"),
+                    ],
+                ),
+            ];
+            let mut wrong = Vec::new();
+            for (label, on_disk) in layouts {
+                let (repository, _dir) = status_layout_repository(committed, on_disk).await;
+                let mut first = None;
+                for scan in 0..2 {
+                    let mut reported = test_status_events_at(repository.clone(), None, true).await;
+                    reported.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
+                    let twins = saved_tree_twins(&repository).await;
+                    if !twins.is_empty() {
+                        wrong.push(format!("{label}, scan {scan}: {twins:?}"));
+                    }
+                    for (path, _) in on_disk.iter().filter(|(path, _)| *path != "Keep.txt") {
+                        if !reported
+                            .iter()
+                            .any(|(at, action, _)| at == path && *action == LoreFileAction::Add)
+                        {
+                            wrong.push(format!(
+                                "{label}, scan {scan}: {path} not added in {reported:?}"
+                            ));
+                        }
+                    }
+                    match &first {
+                        None => first = Some(reported),
+                        Some(first) if *first != reported => {
+                            wrong
+                                .push(format!("{label}, scan {scan}: {reported:?}, not {first:?}"));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A working tree holding each tracked entry of [`NAMED_BESIDE_COMMITTED`] under the tree's
+    /// spelling and beside it another spelling: a directory at the root and one level down, each
+    /// holding a new file and not the tracked one, and a file.
+    const NAMED_BESIDE_ON_DISK: Layout<'static> = &[
+        ("Dir_Net/A.txt", "a"),
+        ("Dir_net/C.txt", "c"),
+        ("Guide.txt", "g"),
+        ("guide.txt", "other"),
+        ("Sub/Dir_Net/A.txt", "a"),
+        ("Sub/Dir_net/D.txt", "d"),
+    ];
+
+    /// The tree [`NAMED_BESIDE_ON_DISK`] stands beside.
+    const NAMED_BESIDE_COMMITTED: Layout<'static> = &[
+        ("Dir_Net/A.txt", "a"),
+        ("Guide.txt", "g"),
+        ("Sub/Dir_Net/A.txt", "a"),
+    ];
+
+    /// The paths given in another spelling than the tree's, beside the tree's spelling on disk.
+    const NAMED_BESIDE_PATHS: [&str; 4] = ["Dir_net", "Dir_net/C.txt", "guide.txt", "Sub/Dir_net"];
+
+    /// Where a scan or a dirty mark of `given` in an instance of [`NAMED_BESIDE_COMMITTED`] over
+    /// [`NAMED_BESIDE_ON_DISK`] leaves a tracked file reported or saved as deleted while the
+    /// working tree holds it under the tree's spelling, or two nodes of one folded name in a
+    /// directory, and where a stage of the root without `--scan` after it stages a deletion.
+    async fn named_beside_wrong(given: &str, dirty: bool) -> Vec<String> {
+        use lore_revision::interface::LoreFileAction;
+        let (repository, _dir) =
+            status_layout_repository(NAMED_BESIDE_COMMITTED, NAMED_BESIDE_ON_DISK).await;
+        let root = repository.require_path().expect("a path").to_path_buf();
+        let mut wrong = Vec::new();
+        if dirty {
+            file::dirty::dirty(
+                repository.clone(),
+                LoreArray::from_vec(vec![LoreString::from(&root.join(given))]),
+            )
+            .await
+            .expect("mark the path dirty");
+        } else {
+            let reported =
+                test_status_events_at(repository.clone(), Some(vec![relative_path(given)]), true)
+                    .await;
+            for (path, action, _) in &reported {
+                if *action == LoreFileAction::Delete {
+                    wrong.push(format!("{given}: scan reports {path} deleted"));
+                }
+            }
+        }
+        let twins = saved_tree_twins(&repository).await;
+        if !twins.is_empty() {
+            wrong.push(format!("{given}: {twins:?}"));
+        }
+        let (_, staged, _) = state::State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Failed to deserialize the states");
+        if let Some(staged) = staged {
+            let mut stack = vec![(node::ROOT_NODE, String::new())];
+            while let Some((parent, prefix)) = stack.pop() {
+                for child in staged
+                    .node_children(repository.clone(), parent)
+                    .await
+                    .expect("Failed to read children")
+                {
+                    let name = staged
+                        .node_name_clone(repository.clone(), child)
+                        .await
+                        .expect("Failed to read a node name");
+                    let node = staged
+                        .node(repository.clone(), child)
+                        .await
+                        .expect("Failed to read a node");
+                    if node.is_dirty_delete() {
+                        wrong.push(format!("{given}: {prefix}{name} saved as deleted"));
+                    }
+                    if node.is_directory() {
+                        stack.push((child, format!("{prefix}{name}/")));
+                    }
+                }
+            }
+        }
+        let staged = file::stage::stage(
+            repository.clone(),
+            repository.try_write_token().expect("writable"),
+            LoreArray::from_vec(vec![LoreString::from(&root)]),
+            StageOptions::default(),
+        )
+        .await;
+        if let Ok(signature) = staged {
+            let tree = staged_layout(&repository, signature).await;
+            for (path, action) in tree {
+                if action == "D" {
+                    wrong.push(format!("{given}: stage after it stages {path} deleted"));
+                }
+            }
+        }
+        wrong
+    }
+
+    /// A status scan and a dirty mark of a path given in another spelling than the tree's, while
+    /// the working tree holds the tree's spelling too, each path of [`NAMED_BESIDE_PATHS`]: no
+    /// tracked file is reported or saved as deleted, no directory of the saved tree holds two
+    /// nodes of one folded name, and a stage of the root without `--scan` after it stages no
+    /// deletion.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn scan_and_dirty_of_a_path_in_another_spelling_beside_the_trees_delete_nothing() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let mut wrong = Vec::new();
+            for given in NAMED_BESIDE_PATHS {
+                for dirty in [false, true] {
+                    wrong.extend(named_beside_wrong(given, dirty).await);
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A status scan and a dirty mark of a path in another spelling of a tracked directory, beside
+    /// the tree's spelling, that is a symbolic link to a directory outside the working tree: the
+    /// link is not followed, as a scan of the root passes over it, so nothing it holds is reported
+    /// or saved below the tracked directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn scan_and_dirty_of_a_path_in_another_spelling_follow_no_symbolic_link() {
+        use lore_revision::interface::LoreFileAction;
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let outside = generate_tempdir();
+            std::fs::write(outside.child("X.txt"), "x").expect("write a file");
+            let mut wrong = Vec::new();
+            for dirty in [false, true] {
+                let (repository, _dir) = status_layout_repository(
+                    &[("Dir_Net/Sub/A.txt", "a")],
+                    &[("Dir_Net/Sub/A.txt", "a"), ("Dir_net/K.txt", "k")],
+                )
+                .await;
+                let root = repository.require_path().expect("a path").to_path_buf();
+                std::os::unix::fs::symlink(&outside, root.join("Dir_net/Sub"))
+                    .expect("Failed to create the link");
+                if dirty {
+                    file::dirty::dirty(
+                        repository.clone(),
+                        LoreArray::from_vec(vec![LoreString::from(&root.join("Dir_net/Sub"))]),
+                    )
+                    .await
+                    .expect("mark the path dirty");
+                } else {
+                    let reported = test_status_events_at(
+                        repository.clone(),
+                        Some(vec![relative_path("Dir_net/Sub")]),
+                        true,
+                    )
+                    .await;
+                    if reported
+                        .iter()
+                        .any(|(_, action, _)| *action == LoreFileAction::Add)
+                    {
+                        wrong.push(format!("scan reports {reported:?}"));
+                    }
+                }
+                let (current, staged, _) =
+                    state::State::deserialize_current_and_staged(repository.clone())
+                        .await
+                        .expect("Failed to deserialize the states");
+                let state = staged.unwrap_or(current);
+                for directory in
+                    children_named(&repository, &state, node::ROOT_NODE, "Dir_Net").await
+                {
+                    for sub in children_named(&repository, &state, directory, "Sub").await {
+                        if !children_named(&repository, &state, sub, "X.txt")
+                            .await
+                            .is_empty()
+                        {
+                            wrong.push(format!("dirty {dirty}: Dir_Net/Sub/X.txt saved"));
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A walk that reports tracked changes alone, given a path in another spelling than the
+    /// tree's while the working tree holds the tree's spelling too, a directory, a file below it
+    /// and a file, each other spelling holding other content: it reports nothing, as the walk of
+    /// the root leaves the other spellings out.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn tracked_walk_of_a_path_in_another_spelling_beside_the_trees_reports_nothing() {
+        use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a"), ("Guide.txt", "g")];
+            let on_disk: Layout<'_> = &[
+                ("Dir_Net/A.txt", "a"),
+                ("Dir_net/A.txt", "other"),
+                ("Guide.txt", "g"),
+                ("guide.txt", "other"),
+            ];
+            let mut wrong = Vec::new();
+            for given in ["Dir_net", "Dir_net/A.txt", "guide.txt"] {
+                let fixture = layout_repository(committed, on_disk).await;
+                let (current, staged, _) =
+                    state::State::deserialize_current_and_staged(fixture.repository.clone())
+                        .await
+                        .expect("Failed to deserialize the states");
+                let staged = staged.unwrap_or_else(|| current.clone());
+                let reported = test_reported(
+                    &test_scan_path_with_intent(
+                        fixture.repository.clone(),
+                        staged,
+                        current,
+                        Some(relative_path(given)),
+                        FilesystemDiffIntent::ReportTracked,
+                    )
+                    .await,
+                );
+                if !reported.is_empty() {
+                    wrong.push(format!("{given}: {reported:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A new file beside a nested working copy of the same folded name, which sorts last in byte
+    /// order and so stands for the name: a status scan reports the file as added, once and again,
+    /// rather than dropping it with the working copy the walk leaves out.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn scan_reports_a_new_file_beside_a_nested_working_copy_of_its_name() {
+        use lore_revision::interface::LoreFileAction;
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let (repository, _dir) = status_layout_repository(
+                &[("Keep.txt", "k")],
+                &[
+                    ("Keep.txt", "k"),
+                    ("X.txt", "x"),
+                    ("x.txt/.lore/marker", "m"),
+                ],
+            )
+            .await;
+            for _ in 0..2 {
+                let reported = test_status_events_at(repository.clone(), None, true).await;
+                assert!(
+                    reported
+                        .iter()
+                        .any(|(path, action, _)| path == "X.txt" && *action == LoreFileAction::Add),
+                    "{reported:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A tracked file the ignore file excludes, unchanged, beside a second spelling of it holding
+    /// other content, which the ignore file excludes too and the tree does not track: a scan that
+    /// reports and one that marks report nothing, and the marking scan leaves the tracked file
+    /// unmarked.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn scan_leaves_out_an_ignored_second_spelling_of_a_tracked_file() {
+        use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            for intent in [
+                FilesystemDiffIntent::Report,
+                FilesystemDiffIntent::MarkDirty,
+            ] {
+                let (repository, _, tempdir) = ignoring_repository(&["Build.log"], "*.log\n").await;
+                test_file_write(tempdir.join("build.log").as_path(), b"other");
+                let (current, staged, _) =
+                    state::State::deserialize_current_and_staged(repository.clone())
+                        .await
+                        .expect("Failed to deserialize the states");
+                let staged = staged.unwrap_or_else(|| current.clone());
+                let reported = test_reported(
+                    &test_scan_with_intent(repository.clone(), staged.clone(), current, intent)
+                        .await,
+                );
+                assert!(reported.is_empty(), "{intent:?}: {reported:?}");
+                let tracked = staged
+                    .find_node(repository.clone(), "Build.log")
+                    .await
+                    .expect("Failed to find the tracked file");
+                assert!(!tracked.is_dirty(), "{intent:?}: {tracked:?}");
+            }
+        })
+        .await;
+    }
+
+    /// What each walk that only reports finds in the instance, as action and path, each sorted:
+    /// `lore diff` of the working tree, a walk that reports from the saved dirty marks, and a
+    /// status scan run as a dry run.
+    async fn reporting_walks(repository: &Arc<RepositoryContext>) -> Vec<Vec<(String, String)>> {
+        use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
+        let (current, staged, _) = state::State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Failed to deserialize the states");
+        let staged = staged.unwrap_or_else(|| current.clone());
+        let diffed = lore_revision::diff::diff_filesystem_paths(
+            repository.clone(),
+            current.clone(),
+            staged.clone(),
+            None,
+        )
+        .await
+        .expect("Failed to diff the working tree");
+        let reported = test_scan_with_intent(
+            repository.clone(),
+            staged,
+            current,
+            FilesystemDiffIntent::Report,
+        )
+        .await;
+        let mut walks = vec![test_reported(&diffed), test_reported(&reported)];
+        walks.push(
+            test_status_events_with(repository.clone(), None, true, dry_run())
+                .await
+                .into_iter()
+                .map(|(path, action, _)| (format!("{action:?}"), path))
+                .collect(),
+        );
+        for walk in &mut walks {
+            walk.sort();
+        }
+        walks
+    }
+
+    /// [`reporting_walks`] after a status scan of an instance of `committed` over `on_disk`, with
+    /// `removed` then taken off the working tree.
+    async fn reporting_walks_after_a_scan(
+        committed: Layout<'_>,
+        on_disk: Layout<'_>,
+        removed: Option<&str>,
+    ) -> Vec<Vec<(String, String)>> {
+        let (repository, _dir) = status_layout_repository(committed, on_disk).await;
+        test_status_events_at(repository.clone(), None, true).await;
+        if let Some(removed) = removed {
+            let root = repository.require_path().expect("a path").to_path_buf();
+            std::fs::remove_file(root.join(removed)).expect("remove the file");
+        }
+        reporting_walks(&repository).await
+    }
+
+    /// A tracked directory `Dir_Net` on disk under its own spelling and as `Dir_net`, a status
+    /// scan having saved below `Dir_Net` what `Dir_net` holds: a file, a directory holding one,
+    /// and two files of which one is then removed. Each walk that only reports then reports what
+    /// it reports where the working tree holds the same below `Dir_Net`, a file on disk at its
+    /// path on disk: no file `Dir_net` holds is reported deleted, and the file removed is.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn reporting_walks_after_a_scan_of_two_spellings_report_what_one_spelling_does() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let committed: Layout<'_> = &[("Dir_Net/A.txt", "a")];
+            let layouts: [(&str, Layout<'_>, Option<&str>); 3] = [
+                ("file", &[("Dir_net/C.txt", "c")], None),
+                ("nested directory", &[("Dir_net/Sub/C.txt", "c")], None),
+                (
+                    "gone",
+                    &[("Dir_net/C.txt", "c"), ("Dir_net/D.txt", "d")],
+                    Some("C.txt"),
+                ),
+            ];
+            let mut wrong = Vec::new();
+            for (label, other, removed) in layouts {
+                let on_disk: Vec<(&str, &str)> = std::iter::once(("Dir_Net/A.txt", "a"))
+                    .chain(other.iter().copied())
+                    .collect();
+                let tree_spelled: Vec<(String, &str)> = on_disk
+                    .iter()
+                    .map(|(path, content)| (path.replace("Dir_net", "Dir_Net"), *content))
+                    .collect();
+                let tree_spelled: Vec<(&str, &str)> = tree_spelled
+                    .iter()
+                    .map(|(path, content)| (path.as_str(), *content))
+                    .collect();
+                let reported = reporting_walks_after_a_scan(
+                    committed,
+                    &on_disk,
+                    removed.map(|name| format!("Dir_net/{name}")).as_deref(),
+                )
+                .await;
+                let mut expected = reporting_walks_after_a_scan(
+                    committed,
+                    &tree_spelled,
+                    removed.map(|name| format!("Dir_Net/{name}")).as_deref(),
+                )
+                .await;
+                for walk in &mut expected {
+                    for (action, path) in walk.iter_mut() {
+                        if action != "D" && action != "Delete" && path != "Dir_Net/A.txt" {
+                            *path = path.replace("Dir_Net", "Dir_net");
+                        }
+                    }
+                    walk.sort();
+                }
+                if reported != expected {
+                    wrong.push(format!("{label}: {reported:?}, not {expected:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// The tree [`FOUND_AGAIN`] is found again over, `Dir_Net/A.txt` staged as deleted.
+    const FOUND_AGAIN_COMMITTED: Layout<'static> =
+        &[("Dir_Net/A.txt", "a"), ("Dir_Net/B.txt", "b")];
+
+    /// A file staged as deleted, then held again by the working tree: under the tree's spelling
+    /// with the same content and with other content, under another spelling of its directory
+    /// alone, and under another spelling of its directory beside the tree's spelling. Each with
+    /// the path the file is at on disk.
+    const FOUND_AGAIN: [(&str, Layout<'static>, &str); 4] = [
+        (
+            "tree's spelling",
+            &[("Dir_Net/A.txt", "a"), ("Dir_Net/B.txt", "b")],
+            "Dir_Net/A.txt",
+        ),
+        (
+            "tree's spelling changed",
+            &[("Dir_Net/A.txt", "x"), ("Dir_Net/B.txt", "b")],
+            "Dir_Net/A.txt",
+        ),
+        (
+            "other spelling alone",
+            &[("Dir_net/A.txt", "a"), ("Dir_net/B.txt", "b")],
+            "Dir_net/A.txt",
+        ),
+        (
+            "both spellings",
+            &[("Dir_net/A.txt", "a"), ("Dir_Net/B.txt", "b")],
+            "Dir_net/A.txt",
+        ),
+    ];
+
+    /// An instance of [`FOUND_AGAIN_COMMITTED`] with the deletion of `Dir_Net/A.txt` staged, the
+    /// working tree then replaced with `found`.
+    async fn found_again_repository(found: Layout<'_>) -> (Arc<RepositoryContext>, TempDir) {
+        let (repository, dir) =
+            status_layout_repository(FOUND_AGAIN_COMMITTED, &[("Dir_Net/B.txt", "b")]).await;
+        let root = repository.require_path().expect("a path").to_path_buf();
+        stage_paths(&repository, &root, &["Dir_Net/A.txt"], true, false).await;
+        clear_working_tree(&root);
+        write_layout(&root, found);
+        (repository, dir)
+    }
+
+    /// The node of `Dir_Net/A.txt` the staged tree holds staged as deleted, where it holds one.
+    async fn staged_deletion(repository: &Arc<RepositoryContext>) -> Option<node::NodeID> {
+        let (current, staged, _) = state::State::deserialize_current_and_staged(repository.clone())
+            .await
+            .expect("Failed to deserialize the states");
+        let state = staged.unwrap_or(current);
+        for directory in children_named(repository, &state, node::ROOT_NODE, "Dir_Net").await {
+            for file in children_named(repository, &state, directory, "A.txt").await {
+                let node = state
+                    .node(repository.clone(), file)
+                    .await
+                    .expect("Failed to read a node");
+                if node.is_staged_delete() {
+                    return Some(file);
+                }
+            }
+        }
+        None
+    }
+
+    /// A file staged as deleted and found again, each layout of [`FOUND_AGAIN`] and one where
+    /// both spellings of its directory hold it: after one status scan and after two, no directory
+    /// of the saved tree holds two nodes of one folded name, the deletion is still staged, and the
+    /// second scan reports what the first does. A scan that marks reports the node staged as
+    /// deleted as added once, at the file's path on disk, the tree's spelling where both hold it.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn scans_of_a_file_found_again_after_its_deletion_was_staged_save_no_second_node() {
+        use lore_revision::fs::filesystem_provider::FilesystemDiffIntent;
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let both: (&str, Layout<'_>, &str) = (
+                "both spellings hold it",
+                &[
+                    ("Dir_Net/A.txt", "a"),
+                    ("Dir_net/A.txt", "x"),
+                    ("Dir_Net/B.txt", "b"),
+                ],
+                "Dir_Net/A.txt",
+            );
+            let mut wrong = Vec::new();
+            for (label, found, at) in FOUND_AGAIN.into_iter().chain([both]) {
+                let (repository, _dir) = found_again_repository(found).await;
+                let mut first = None;
+                for scan in 0..2 {
+                    let mut reported = test_status_events_at(repository.clone(), None, true).await;
+                    reported.sort_by(|lhs, rhs| lhs.0.cmp(&rhs.0));
+                    let twins = saved_tree_twins(&repository).await;
+                    if !twins.is_empty() {
+                        wrong.push(format!("{label}, scan {scan}: {twins:?}"));
+                    }
+                    if staged_deletion(&repository).await.is_none() {
+                        wrong.push(format!("{label}, scan {scan}: the deletion is not staged"));
+                    }
+                    match &first {
+                        None => first = Some(reported),
+                        Some(first) if *first != reported => {
+                            wrong
+                                .push(format!("{label}, scan {scan}: {reported:?}, not {first:?}"));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let (repository, _dir) = found_again_repository(found).await;
+                let (current, staged, _) =
+                    state::State::deserialize_current_and_staged(repository.clone())
+                        .await
+                        .expect("Failed to deserialize the states");
+                let staged = staged.unwrap_or_else(|| current.clone());
+                let deleted = staged_deletion(&repository).await;
+                let marked = test_scan_with_intent(
+                    repository.clone(),
+                    staged,
+                    current,
+                    FilesystemDiffIntent::MarkDirty,
+                )
+                .await;
+                let paired: Vec<(String, String)> = test_reported(
+                    &marked
+                        .into_iter()
+                        .filter(|change| Some(change.to.mapping.node) == deleted)
+                        .collect::<Vec<_>>(),
+                );
+                if paired != [("A".to_string(), at.to_string())] {
+                    wrong.push(format!("{label}, marking walk: {paired:?}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// [`found_again_repository`] of `found`, scanned by `scans` statuses, then staged at the
+    /// root under `case_change` with `globals`, walking where `scan`.
+    async fn stage_found_again(
+        found: Layout<'_>,
+        scans: usize,
+        scan: bool,
+        case_change: stage::StageCaseChange,
+        globals: LoreGlobalArgs,
+    ) -> CaseStage {
+        let (repository, _dir) = found_again_repository(found).await;
+        for _ in 0..scans {
+            test_status_events_at(repository.clone(), None, true).await;
+        }
+        let root = repository.require_path().expect("a path").to_path_buf();
+        let before = held_below(&root);
+        let staged = LORE_CONTEXT
+            .scope(
+                test_execution_with(globals),
+                file::stage::stage(
+                    repository.clone(),
+                    repository.try_write_token().expect("writable"),
+                    LoreArray::from_vec(vec![LoreString::from(&root)]),
+                    StageOptions {
+                        case_change,
+                        scan,
+                        ..Default::default()
+                    },
+                ),
+            )
+            .await;
+        let tree = match &staged {
+            Ok(signature) => staged_layout(&repository, *signature).await,
+            Err(_) => Vec::new(),
+        };
+        CaseStage {
+            staged: staged.is_ok(),
+            error: staged.err(),
+            tree,
+            next: next_layout(&repository).await,
+            before,
+            after: held_below(&root),
+        }
+    }
+
+    /// A file staged as deleted and found again, each layout of [`FOUND_AGAIN`]: a stage of the
+    /// root from the dirty marks after one status scan or two, under each case option, real and
+    /// dry run, stages what `lore stage --scan` of the root stages in a fresh instance, fails
+    /// where it fails, and leaves the working tree as it does; a dry run changes nothing on disk.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_after_a_scan_of_a_file_found_again_stages_what_a_walk_stages() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            let mut wrong = Vec::new();
+            for (label, found, _) in FOUND_AGAIN {
+                for case_change in CASE_OPTIONS {
+                    let walked = stage_found_again(found, 0, true, case_change, plain()).await;
+                    for scans in [1, 2] {
+                        for globals in [plain(), dry_run()] {
+                            let marked = stage_found_again(
+                                found,
+                                scans,
+                                false,
+                                case_change,
+                                globals.clone(),
+                            )
+                            .await;
+                            let on_disk_right = if globals.dry_run == 0 {
+                                files_on_disk(&marked) == files_on_disk(&walked)
+                            } else {
+                                marked.before == marked.after
+                            };
+                            if (marked.staged, &marked.tree) != (walked.staged, &walked.tree)
+                                || !on_disk_right
+                            {
+                                wrong.push(format!(
+                                    "{label}, {case_change:?}, {scans} scans, dry run {}: {:?} \
+                                     {:?} on disk {:?}, walked {:?} {:?} on disk {:?}",
+                                    globals.dry_run,
+                                    marked.staged,
+                                    marked.tree,
+                                    files_on_disk(&marked),
+                                    walked.staged,
+                                    walked.tree,
+                                    files_on_disk(&walked)
+                                ));
+                            }
+                        }
                     }
                 }
             }

@@ -1532,36 +1532,47 @@ async fn a_deleted_directory_a_move_empties_is_removed() {
     .await;
 }
 
-/// A second spelling beside the tracked file is judged against the node as the tracked one is.
+/// A second spelling beside the tracked file, which stands for it, is an untracked file: holding
+/// the tree's content it goes with the deleted directory, and holding other content it is kept,
+/// with the directory around it, while the tracked file goes, verified or forced.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_second_spelling_beside_the_tracked_file_is_judged_against_its_node() {
+async fn a_second_spelling_beside_the_tracked_file_is_kept_as_untracked() {
     Box::pin(with_execution(async {
-        let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
-        let repository = working_tree_repository(dir.path()).await;
         let content = pseudo_random_bytes(1174, 0);
-        let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
-        write_working_files(&repository, &[(TRACKED, &content), (VARIANT, &content)]).await;
+        let other = pseudo_random_bytes(1174, 1);
+        for verify in [true, false] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let repository = working_tree_repository(dir.path()).await;
+            let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+            write_working_files(&repository, &[(TRACKED, &content), (VARIANT, &content)]).await;
 
-        Box::pin(delete_plugin(&repository, &state, &[TRACKED], true))
-            .await
-            .expect("a second spelling holding the tree's content is no local change");
-        assert!(!working_path_exists(&repository, PLUGIN).await);
+            Box::pin(delete_plugin(&repository, &state, &[TRACKED], verify))
+                .await
+                .expect("a second spelling holding the tree's content is no local change");
+            assert!(
+                !working_path_exists(&repository, PLUGIN).await,
+                "verified: {verify}"
+            );
 
-        write_working_files(
-            &repository,
-            &[
-                (TRACKED, &content),
-                (VARIANT, &pseudo_random_bytes(1174, 1)),
-            ],
-        )
-        .await;
-        assert!(
-            is_local_modifications(
-                &Box::pin(verify_delete(&repository, &state, PLUGIN, &[])).await
-            ),
-            "A second spelling holding other content is local work"
-        );
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let repository = working_tree_repository(dir.path()).await;
+            let state = plugin_tree(&repository, &[(TRACKED, &content)]).await;
+            write_working_files(&repository, &[(TRACKED, &content), (VARIANT, &other)]).await;
+
+            Box::pin(delete_plugin(&repository, &state, &[TRACKED], verify))
+                .await
+                .expect("a second spelling holding other content is an untracked file");
+            assert!(
+                !working_path_exists(&repository, TRACKED).await,
+                "verified: {verify}: the tracked file goes"
+            );
+            assert_eq!(
+                working_file(&repository, VARIANT).await,
+                other,
+                "verified: {verify}: the other spelling stays"
+            );
+        }
     }))
     .await;
 }

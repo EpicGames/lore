@@ -605,6 +605,23 @@ pub async fn test_status_events_at(
     paths: Option<Vec<lore_revision::util::path::RelativePath>>,
     scan: bool,
 ) -> Vec<(String, lore_revision::interface::LoreFileAction, bool)> {
+    test_status_events_with(
+        repository,
+        paths,
+        scan,
+        lore_revision::interface::LoreGlobalArgs::default(),
+    )
+    .await
+}
+
+/// [`test_status_events_at`] run with `globals`, such as those of a dry run.
+#[allow(dead_code)]
+pub async fn test_status_events_with(
+    repository: std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    paths: Option<Vec<lore_revision::util::path::RelativePath>>,
+    scan: bool,
+    globals: lore_revision::interface::LoreGlobalArgs,
+) -> Vec<(String, lore_revision::interface::LoreFileAction, bool)> {
     let files = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = files.clone();
     let callback: lore_revision::interface::LoreEventCallback = Some(Box::new(move |event| {
@@ -618,7 +635,7 @@ pub async fn test_status_events_at(
     }));
     let execution = std::sync::Arc::new(
         lore_revision::interface::ExecutionContext::new_client_with_user_id(
-            lore_revision::interface::LoreGlobalArgs::default(),
+            globals,
             lore_revision::relay::EventDispatcher::new(callback),
             "test-user".to_string(),
         ),

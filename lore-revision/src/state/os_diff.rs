@@ -59,6 +59,7 @@ use crate::state::DiffSide;
 use crate::state::diff::NodeMatch;
 use crate::state::diff::get_filtered_node_and_path;
 use crate::state::diff::get_node_match;
+use crate::state::node::discard::HeldDeletion;
 use crate::state::stream::emit;
 use crate::util::path::EntryPath;
 use crate::util::path::RelativePath;
@@ -396,6 +397,20 @@ async fn diff_filesystem_subtree_impl(
     mut ctx: FilesystemDiffContext,
     changes: &ChangeSender,
 ) -> Result<FilesystemDiffStats, StateError> {
+    if ctx.named_path.is_some()
+        && ctx.intent.stage().is_none()
+        && ctx.from.node.is_valid_node_id()
+        && named_beside_tree(
+            &ctx.operation,
+            &ctx.from.state,
+            &ctx.from.repository,
+            ctx.from.node,
+            &ctx.filesystem_path,
+        )
+        .await?
+    {
+        return Box::pin(diff_named_beside(ctx, changes)).await;
+    }
     let absolute_path = ctx
         .filesystem_path
         .to_absolute_path(ctx.from.repository.require_path()?)
@@ -515,6 +530,164 @@ async fn diff_filesystem_subtree_impl(
             Ok(stats)
         }
     }
+}
+
+/// Whether `path`, a path a caller names that the `state`'s tree holds as `node`, spells a
+/// component other than the tree does where the working tree also holds that component in the
+/// tree's spelling: the path then names another spelling beside the entry the tree's spelling
+/// stands for ([`diff_named_beside`]), the given spelling being an entry of its own. Compares each
+/// component with the node's name, which copies nothing, and reads a directory only for a
+/// component spelled otherwise, for the spellings it holds of the tree's name
+/// ([`holds_tree_spelling`]). Stops at the root of `state`'s tree.
+///
+/// Where the working tree holds a component in the given spelling alone, the path is walked as
+/// the tree's entry: what it holds is compared with the tree's, and the difference in spelling
+/// alone is neither reported nor marked dirty. A scan of the parent, or `lore stage --scan` of the
+/// path, settles it.
+pub(crate) async fn named_beside_tree(
+    operation: &InstanceOperationImpl,
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    mut node: NodeID,
+    path: &RelativePath,
+) -> Result<bool, StateError> {
+    let mut rest = path.as_str();
+    while !rest.is_empty() && node.is_valid_node_id() {
+        let (parent, name) = match rest.rfind('/') {
+            Some(at) => (&rest[..at], &rest[at + 1..]),
+            None => ("", rest),
+        };
+        if !state.node_name_is(repository.clone(), node, name).await?
+            && Box::pin(holds_tree_spelling(
+                operation, state, repository, node, parent, name,
+            ))
+            .await?
+        {
+            return Ok(true);
+        }
+        node = state.node(repository.clone(), node).await?.parent;
+        rest = parent;
+    }
+    Ok(false)
+}
+
+/// Whether the working tree's directory `parent` holds `node` in the tree's spelling beside an
+/// entry of its own spelled `given`. A file system that folds case holds one entry, which `given`
+/// and the tree's spelling both name.
+///
+/// A cold path, boxed by its caller: only a named path spelled other than the tree reaches it.
+pub(crate) async fn holds_tree_spelling(
+    operation: &InstanceOperationImpl,
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    node: NodeID,
+    parent: &str,
+    given: &str,
+) -> Result<bool, StateError> {
+    let spelled = state.node_name_clone(repository.clone(), node).await?;
+    let directory = RelativePath::new_from_initial_path(parent)
+        .forward::<StateError>("the directory of a named path")?;
+    let names = operation
+        .names_folding_to(&directory, &spelled)
+        .await
+        .forward_any::<StateError>("Failed to read the spellings a directory holds")?;
+    Ok(names.contains(&spelled) && names.iter().any(|held| held == given))
+}
+
+/// The walk over `ctx`'s path, a path a caller names that spells an entry other than the tree
+/// does beside the entry the tree's spelling stands for ([`named_beside_tree`]), as the walk of
+/// its parent settles such an entry ([`settle_other_spellings`]): a directory the tree holds as a
+/// directory is walked against the tree's node ([`diff_filesystem_other_spelling`]), and anything
+/// else is reported as added and recorded nowhere, a marking walk marking the tree's node dirty,
+/// and left out by a walk that reports tracked changes alone. A path through a symbolic link
+/// names nothing the walk of its parent would walk ([`crate::fs::os::crosses_symlink`]).
+///
+/// A cold path, boxed by its caller: only a named path in another spelling reaches it.
+async fn diff_named_beside(
+    ctx: FilesystemDiffContext,
+    changes: &ChangeSender,
+) -> Result<FilesystemDiffStats, StateError> {
+    if crate::fs::os::crosses_symlink(ctx.from.repository.require_path()?, &ctx.filesystem_path)
+        .await
+    {
+        return Ok(FilesystemDiffStats::default());
+    }
+    let node = ctx
+        .from
+        .state
+        .node(ctx.from.repository.clone(), ctx.from.node)
+        .await?;
+    let info = ctx
+        .operation
+        .file_info(&ctx.filesystem_path)
+        .await
+        .forward_any::<StateError>("Failed to describe the path")?;
+    if !info.exists() {
+        return Ok(FilesystemDiffStats::default());
+    }
+    let (states, excluded) = ctx.from.repository.filter.child_excludes_tree(
+        ctx.states,
+        &ctx.filesystem_path,
+        info.is_dir(),
+        ctx.filter_mode,
+    );
+    if excluded {
+        return Ok(FilesystemDiffStats::default());
+    }
+    if info.is_dir() && node.is_directory() {
+        let tree_path = ctx
+            .from
+            .state
+            .node_path(ctx.from.repository.clone(), ctx.from.node)
+            .await?;
+        let tree_path = RelativePath::new_from_initial_path(tree_path)
+            .forward::<StateError>("the tree's path of a named path")?;
+        let FilesystemDiffContext { from, .. } = &ctx;
+        let from = NodeMapping {
+            path: tree_path,
+            ..from.clone()
+        };
+        return diff_filesystem_other_spelling(
+            FilesystemDiffContext {
+                from,
+                states,
+                from_states: states,
+                named_path: None,
+                ..ctx
+            },
+            changes,
+        )
+        .await;
+    }
+    match ctx.intent {
+        FilesystemDiffIntent::ReportTracked => return Ok(FilesystemDiffStats::default()),
+        FilesystemDiffIntent::MarkDirty => {
+            mark_dirty(&ctx.from.state, &ctx.from.repository, ctx.from.node).await?;
+        }
+        _ => {}
+    }
+    let from = NodeMapping {
+        node: INVALID_NODE,
+        ..ctx.from.clone()
+    };
+    let current = NodeMapping {
+        node: INVALID_NODE,
+        ..ctx.current.clone()
+    };
+    diff_filesystem_subtree_recurse(
+        FilesystemDiffContext {
+            from,
+            current,
+            states,
+            from_states: states,
+            named_path: None,
+            intent: FilesystemDiffIntent::Report,
+            discards: None,
+            ..ctx
+        },
+        changes,
+    )
+    .await
 }
 
 /// How the file at `file_path` compares to `from_node`: a type change, a modification, or
@@ -948,6 +1121,28 @@ async fn emit_add_node_single(
     Ok(())
 }
 
+/// Marks `node`, a file of `node_list` staged for delete that a walk that marks and does not
+/// stage finds again at `path`, dirty, and reports it as added. The staged delete stays, for a
+/// stage to take back ([`staged_entry`]), and no node is added beside it.
+async fn found_again(
+    node_list: &StateChildrenNodes,
+    node: NodeID,
+    path: &RelativePath,
+    changes: &ChangeSender,
+    stats: &FilesystemDiffStats,
+) -> Result<(), StateError> {
+    mark_dirty(&node_list.state, &node_list.repository, node).await?;
+    emit_add_node_single(
+        node_list.repository.clone(),
+        node_list.state.clone(),
+        node,
+        path,
+        changes,
+        stats,
+    )
+    .await
+}
+
 /// Handle the result of a single file comparison and create appropriate changes.
 ///
 /// This is the unified code path for handling single file node changes in both
@@ -1002,6 +1197,10 @@ async fn handle_single_file_compare_result(
                         ctx.intent,
                     )
                     .await?;
+                } else if matches!(ctx.intent, FilesystemDiffIntent::MarkDirty)
+                    && ctx.from_node_id.is_valid_node_id()
+                {
+                    mark_dirty(&ctx.state_from, &ctx.repository_from, ctx.from_node_id).await?;
                 }
                 let item_path = file_path.to_path();
                 add_change(
@@ -1146,8 +1345,9 @@ async fn handle_single_file_compare_result(
     Ok(INVALID_NODE)
 }
 
-/// A staging walk includes the children staged for delete, so a path the file system
-/// still holds takes its delete back rather than being added a second time beside it.
+/// A walk that marks includes the children staged for delete, so a path the file system
+/// still holds pairs with its node rather than being added a second time beside it: a staging
+/// walk takes the delete back, and any other marks the node dirty.
 async fn collect_node_list(
     traversal: &NodeMapping,
     include_deleted: bool,
@@ -1201,8 +1401,7 @@ async fn diff_filesystem_directory(
     changes: &ChangeSender,
 ) -> Result<FilesystemDiffStats, StateError> {
     // Collect state node lists (always directory mode here)
-    let staging = ctx.intent.stage().is_some();
-    let mut node_list = collect_node_list(&ctx.from, staging).await?;
+    let mut node_list = collect_node_list(&ctx.from, ctx.intent.marks_dirty()).await?;
 
     let mut current_node_list = collect_node_list(&ctx.current, false).await?;
 
@@ -1801,17 +2000,25 @@ async fn diff_filesystem_directory_walk(
     pending_discards: &mut Vec<NodeID>,
 ) -> Result<(), StateError> {
     let repository_root = ctx.from.repository.require_path()?;
-    let staging = ctx.intent.stage().is_some();
-    let forced = staging && execution_context().globals().force();
+    let mut walk = Respelling::of(ctx.intent);
+    let forced = walk.stages() && execution_context().globals().force();
     let mut nested_probe: Option<std::path::PathBuf> = None;
     let mut new_file_list = vec![];
     let mut entry_buffer = ctx
         .filesystem_path
         .to_buf_with_capacity(RelativePath::COMPONENT_ROOM);
-    while let Some(item) = file_listing
-        .next_unless(|entry| passes_over(ctx, entry, stats))
-        .await
-    {
+    loop {
+        let Some(item) = file_listing
+            .next_unless(|entry| passes_over(ctx, entry, stats))
+            .await
+        else {
+            if walk != Respelling::Held {
+                break;
+            }
+            file_listing = settled_last_first(take_respelled(node_list, &mut new_file_list));
+            walk = Respelling::Settling;
+            continue;
+        };
         let Some(item) = item.forward::<StateError>("Unusable directory entry")? else {
             continue;
         };
@@ -1824,8 +2031,10 @@ async fn diff_filesystem_directory_walk(
         // past the ignore slot, which the tree is asked only where the rules would leave the entry
         // out. An entry the filter drops is left unclaimed, as before.
         let claimed =
-            claim_named_child(node_list, node_list_found, item.name_hash, staging).await?;
-        if staging && staging_leaves_out(node_list, item.name.as_str(), item.info.is_dir()).await? {
+            claim_named_child(node_list, node_list_found, item.name_hash, walk.stages()).await?;
+        if walk.stages()
+            && staging_leaves_out(node_list, item.name.as_str(), item.info.is_dir()).await?
+        {
             if let Some(index) = claimed {
                 node_list_found[index] = true;
             }
@@ -1866,7 +2075,6 @@ async fn diff_filesystem_directory_walk(
         };
 
         let from_named_node = &node_list.children[current_index];
-        node_list_found[current_index] = true;
 
         let current_match = match current_node_list
             .children
@@ -1901,8 +2109,18 @@ async fn diff_filesystem_directory_walk(
         )
         .await?
         else {
+            node_list_found[current_index] = true;
             continue;
         };
+        if from_match.renamed() && walk.holds_back(node_list_found[current_index]) {
+            if walk.settles() && matches!(ctx.intent, FilesystemDiffIntent::ReportTracked) {
+                continue;
+            }
+            new_file_list.push((item, item_states));
+            walk = walk.held();
+            continue;
+        }
+        node_list_found[current_index] = true;
         let from_node = from_match.node;
 
         let was_file = from_node.is_file();
@@ -1930,6 +2148,17 @@ async fn diff_filesystem_directory_walk(
         };
 
         if was_file && is_file {
+            if !walk.stages() && from_node.is_staged_delete() {
+                found_again(
+                    node_list,
+                    from_named_node.node,
+                    &entry.to_path(),
+                    changes,
+                    stats,
+                )
+                .await?;
+                continue;
+            }
             match staged {
                 StagedEntry::Settled => continue,
                 StagedEntry::Undeleted => {
@@ -1992,6 +2221,19 @@ async fn diff_filesystem_directory_walk(
                 stats,
             )
             .await?;
+
+            if matches!(compare_result, SingleFileCompareResult::Unmodified)
+                && respelled_below(ctx, from_match.renamed())
+            {
+                stats.file_retain.fetch_add(1, Ordering::Relaxed);
+                mark_dirty(
+                    &node_list.state,
+                    &node_list.repository,
+                    from_named_node.node,
+                )
+                .await?;
+                continue;
+            }
 
             // Create context for generating changes
             let file_ctx = FileDiffContext {
@@ -2082,6 +2324,95 @@ async fn diff_filesystem_directory_walk(
         }
     }
 
+    if walk == Respelling::SettlingBeside {
+        let beside = take_respelled(node_list, &mut new_file_list);
+        return Box::pin(diff_filesystem_directory_settle_beside(
+            ctx,
+            beside,
+            &mut new_file_list,
+            node_list,
+            current_node_list,
+            node_list_found,
+            &mut nested_probe,
+            repository_root,
+            tasks,
+            changes,
+            stats,
+            pending_discards,
+        ))
+        .await;
+    }
+    diff_filesystem_directory_settle(
+        ctx,
+        &mut new_file_list,
+        node_list,
+        current_node_list,
+        node_list_found,
+        &mut nested_probe,
+        repository_root,
+        tasks,
+        changes,
+        stats,
+        pending_discards,
+    )
+    .await
+}
+
+/// [`diff_filesystem_directory_settle`], then `beside`, the entries of the directory found
+/// untracked beside the entry standing for the tracked child each folds to
+/// ([`settle_other_spellings`]).
+///
+/// A cold path, boxed by its caller: only two spellings of one name reach it.
+#[allow(clippy::too_many_arguments)]
+async fn diff_filesystem_directory_settle_beside(
+    ctx: &FilesystemDiffContext,
+    beside: Vec<(FileListItem, FilterStates)>,
+    new_file_list: &mut Vec<(FileListItem, FilterStates)>,
+    node_list: &StateChildrenNodes,
+    current_node_list: &StateChildrenNodes,
+    node_list_found: &[bool],
+    nested_probe: &mut Option<std::path::PathBuf>,
+    repository_root: &std::path::Path,
+    tasks: &mut SubtreeTasks,
+    changes: &ChangeSender,
+    stats: &mut FilesystemDiffStats,
+    pending_discards: &mut Vec<NodeID>,
+) -> Result<(), StateError> {
+    diff_filesystem_directory_settle(
+        ctx,
+        new_file_list,
+        node_list,
+        current_node_list,
+        node_list_found,
+        nested_probe,
+        repository_root,
+        tasks,
+        changes,
+        stats,
+        pending_discards,
+    )
+    .await?;
+    settle_other_spellings(ctx, beside, node_list, current_node_list, changes, stats).await
+}
+
+/// The passes of [`diff_filesystem_directory_walk`] once its listing has ended: the nodes no entry
+/// matched, the entries no node matched, and the walks below the directory. A walk that marks and
+/// does not stage records one of the new entries sharing a folded name and settles the others
+/// beside it ([`take_folded_twins`]).
+#[allow(clippy::too_many_arguments)]
+async fn diff_filesystem_directory_settle(
+    ctx: &FilesystemDiffContext,
+    new_file_list: &mut Vec<(FileListItem, FilterStates)>,
+    node_list: &StateChildrenNodes,
+    current_node_list: &StateChildrenNodes,
+    node_list_found: &[bool],
+    nested_probe: &mut Option<std::path::PathBuf>,
+    repository_root: &std::path::Path,
+    tasks: &mut SubtreeTasks,
+    changes: &ChangeSender,
+    stats: &mut FilesystemDiffStats,
+    pending_discards: &mut Vec<NodeID>,
+) -> Result<(), StateError> {
     diff_filesystem_missing_nodes(
         ctx,
         node_list,
@@ -2092,13 +2423,17 @@ async fn diff_filesystem_directory_walk(
     )
     .await?;
 
+    let twins = matches!(ctx.intent, FilesystemDiffIntent::MarkDirty)
+        .then(|| take_folded_twins(new_file_list))
+        .filter(|twins| !twins.is_empty());
+
     diff_filesystem_new_entries(
         ctx,
-        &mut new_file_list,
+        new_file_list,
         current_node_list,
-        &mut nested_probe,
+        nested_probe,
         repository_root,
-        staging,
+        ctx.intent.stage().is_some(),
         tasks,
         changes,
         stats,
@@ -2109,7 +2444,493 @@ async fn diff_filesystem_directory_walk(
         diff_filesystem_subtree_merge_task(joined, stats)?;
     }
 
+    if let Some(twins) = twins {
+        Box::pin(settle_folded_twins(
+            ctx,
+            twins,
+            current_node_list,
+            changes,
+            stats,
+        ))
+        .await?;
+    }
+
     Ok(())
+}
+
+/// Where a walk of one directory stands with the entries it lists spelled other than the tracked
+/// child each folds to ([`diff_filesystem_directory_walk`]). A walk that stages settles each as
+/// it lists it. Any other walk holds each back in its list of new entries until the listing has
+/// ended, then lists those again to settle them, keeping each it finds untracked beside the entry
+/// standing for the child in that list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Respelling {
+    Staging,
+    Listing,
+    /// Listing, with an entry held back.
+    Held,
+    Settling,
+    /// Settling, with an entry kept untracked.
+    SettlingBeside,
+}
+
+impl Respelling {
+    fn of(intent: FilesystemDiffIntent) -> Self {
+        match intent.stage() {
+            Some(_) => Self::Staging,
+            None => Self::Listing,
+        }
+    }
+
+    fn stages(self) -> bool {
+        self == Self::Staging
+    }
+
+    fn settles(self) -> bool {
+        matches!(self, Self::Settling | Self::SettlingBeside)
+    }
+
+    /// Whether an entry spelled other than its child goes to the list of new entries rather than
+    /// standing for the child: while listing, and while settling where `claimed`, another entry
+    /// standing for the child already.
+    fn holds_back(self, claimed: bool) -> bool {
+        match self {
+            Self::Staging => false,
+            Self::Listing | Self::Held => true,
+            Self::Settling | Self::SettlingBeside => claimed,
+        }
+    }
+
+    /// The walk once an entry went to the list of new entries.
+    fn held(self) -> Self {
+        match self {
+            Self::Listing | Self::Held => Self::Held,
+            _ => Self::SettlingBeside,
+        }
+    }
+}
+
+/// Takes out of `entries`, the entries a walk that stages nothing found no child for, each one
+/// that folds to a child of `node_list` after all: an entry spelled other than the tracked child
+/// it folds to, which the walk held back there until its listing ended, or found untracked beside
+/// the entry standing for the child once it had ([`diff_filesystem_directory_walk`]).
+fn take_respelled(
+    node_list: &StateChildrenNodes,
+    entries: &mut Vec<(FileListItem, FilterStates)>,
+) -> Vec<(FileListItem, FilterStates)> {
+    entries
+        .extract_if(.., |(item, _)| {
+            node_list
+                .children
+                .binary_search_by(|child| child.name.cmp(&item.name_hash))
+                .is_ok()
+        })
+        .collect()
+}
+
+/// Takes out of `entries`, the new entries of one directory, each that shares its folded name
+/// with another and is not the last of them in byte order, which stands for the name, so that
+/// the directory holds one node of each folded name ([`settle_folded_twins`]). Sorts `entries` in
+/// place, by name hash and then by name from the last, and allocates only where two share a name.
+fn take_folded_twins(
+    entries: &mut Vec<(FileListItem, FilterStates)>,
+) -> Vec<(FileListItem, FilterStates)> {
+    if entries.len() < 2 {
+        return Vec::new();
+    }
+    entries.sort_unstable_by(|(lhs, _), (rhs, _)| {
+        lhs.name_hash
+            .cmp(&rhs.name_hash)
+            .then_with(|| rhs.name.cmp(&lhs.name))
+    });
+    let mut previous = None;
+    entries
+        .extract_if(.., |(item, _)| {
+            previous.replace(item.name_hash) == Some(item.name_hash)
+        })
+        .collect()
+}
+
+/// Settles `twins`, new entries of the directory `ctx` stands at that share a folded name with
+/// the one the walk recorded, once the walk of the directory has ended, as entries spelled other
+/// than a child of the directory are settled ([`settle_other_spellings`]): a directory beside the
+/// recorded directory is walked against its node, and any other entry is reported as added and
+/// recorded nowhere. Reads the directory's children again, which now hold the recorded one.
+///
+/// A cold path, boxed by its caller: only two new spellings of one name reach it.
+async fn settle_folded_twins(
+    ctx: &FilesystemDiffContext,
+    twins: Vec<(FileListItem, FilterStates)>,
+    current_node_list: &StateChildrenNodes,
+    changes: &ChangeSender,
+    stats: &mut FilesystemDiffStats,
+) -> Result<(), StateError> {
+    let mut recorded = collect_node_list(&ctx.from, false).await?;
+    named_node_sort(&mut recorded.children);
+    settle_other_spellings(ctx, twins, &recorded, current_node_list, changes, stats).await
+}
+
+/// The entries a walk held back, listed again to be settled: the entry spelled as the child each
+/// folds to stood for it already where the listing held one, and of the others the last spelling
+/// in byte order is listed first, so that it stands for the child where none did.
+fn settled_last_first(mut held: Vec<(FileListItem, FilterStates)>) -> crate::fs::os::EntryListing {
+    held.sort_unstable_by(|(lhs, _), (rhs, _)| {
+        (rhs.name_hash, &rhs.name).cmp(&(lhs.name_hash, &lhs.name))
+    });
+    crate::fs::os::EntryListing::Items(
+        held.into_iter()
+            .map(|(item, _)| item)
+            .collect::<Vec<_>>()
+            .into_iter(),
+    )
+}
+
+/// Settles `beside`, the entries of the directory `ctx` stands at that stand untracked beside a
+/// tracked child of `node_list` spelled otherwise, once the walk of the directory has ended, the
+/// walks below it included, so that the directory holds one node of each folded name. A
+/// directory beside a tracked directory is walked against the child's node
+/// ([`diff_filesystem_other_spelling`]). Any other entry the filter keeps as untracked
+/// ([`untracked_states`]) is reported as added and recorded nowhere, and a marking walk marks the
+/// child dirty, so that a stage reads it; so is an entry beside no child, as one beside a new
+/// entry the walk left out, such as a nested working copy.
+///
+/// A cold path, boxed by its caller: only two spellings of one name reach it.
+async fn settle_other_spellings(
+    ctx: &FilesystemDiffContext,
+    beside: Vec<(FileListItem, FilterStates)>,
+    node_list: &StateChildrenNodes,
+    current_node_list: &StateChildrenNodes,
+    changes: &ChangeSender,
+    stats: &mut FilesystemDiffStats,
+) -> Result<(), StateError> {
+    let mut reported = Vec::new();
+    let mut merged = Vec::new();
+    for (item, states) in beside {
+        let Ok(index) = node_list
+            .children
+            .binary_search_by(|child| child.name.cmp(&item.name_hash))
+        else {
+            reported.push((item, states));
+            continue;
+        };
+        let child = node_list.children[index];
+        let node = node_list
+            .state
+            .node(node_list.repository.clone(), child.node)
+            .await?;
+        if item.info.is_dir() && node.is_directory() {
+            merged.push((item, states, child));
+            continue;
+        }
+        let Some(states) = untracked_states(ctx, &item) else {
+            continue;
+        };
+        if ctx.intent.marks_dirty() {
+            mark_dirty(&node_list.state, &node_list.repository, child.node).await?;
+        }
+        reported.push((item, states));
+    }
+    if !reported.is_empty() {
+        report_untracked(ctx, &mut reported, current_node_list, changes, stats).await?;
+    }
+    for (item, states, child) in merged {
+        let Some(from_match) =
+            get_node_match(node_list, child.node, item.name.as_str(), &ctx.from.path).await?
+        else {
+            continue;
+        };
+        let current_match = match current_node_list
+            .children
+            .binary_search_by(|named| named.name.cmp(&item.name_hash))
+        {
+            Ok(index) => {
+                let current_node_id = current_node_list.children[index].node;
+                get_node_match(
+                    current_node_list,
+                    current_node_id,
+                    item.name.as_str(),
+                    &ctx.current.path,
+                )
+                .await?
+                .map(|matched| (current_node_id, matched))
+            }
+            Err(_) => None,
+        };
+        let subtree = matched_directory_subtree(
+            ctx,
+            node_list,
+            current_node_list,
+            &child,
+            &current_match,
+            from_match.path(&ctx.from.path, item.name.as_str()),
+            ctx.filesystem_path.join(item.name.as_str()),
+            states,
+        )
+        .await?;
+        stats.append(Box::pin(diff_filesystem_other_spelling(subtree, changes)).await?);
+    }
+    Ok(())
+}
+
+/// The filter's verdict for `item`, an entry of the directory `ctx` stands at, as an entry the
+/// tree does not track, or `None` where the filter leaves it out.
+fn untracked_states(ctx: &FilesystemDiffContext, item: &FileListItem) -> Option<FilterStates> {
+    let path = ctx.filesystem_path.join(item.name.as_str());
+    let (states, reason, _) = ctx.from.repository.filter.child_untracked_reason(
+        ctx.states,
+        &path,
+        item.info.is_dir(),
+        ctx.filter_mode.at(false),
+    );
+    (!Filter::emit(&path, reason)).then_some(states)
+}
+
+/// Whether a marking walk that does not stage stands in a directory the working tree spells other
+/// than the tree does, where a file spelled as its node is not `renamed`: a stage that reads the
+/// dirty marks then reads such a file only where it is marked ([`mark_dirty`]), a directory marked
+/// alone being read for the changes marked below it.
+fn respelled_below(ctx: &FilesystemDiffContext, renamed: bool) -> bool {
+    !renamed
+        && matches!(ctx.intent, FilesystemDiffIntent::MarkDirty)
+        && ctx.from.path.as_str() != ctx.filesystem_path.as_str()
+}
+
+/// Marks `node` dirty with no action, so that a stage that reads the dirty marks reads it: a
+/// tracked file the working tree holds under another spelling alone, or below a directory it
+/// spells otherwise, or a tracked entry beside another spelling of it, whose case option only such
+/// a stage settles.
+async fn mark_dirty(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    node: NodeID,
+) -> Result<(), StateError> {
+    state
+        .node_mark(
+            repository,
+            node,
+            Mark::dirty(NodeFlags::Dirty, Ext::Keep, false),
+        )
+        .await
+}
+
+/// Reports `entries` of the directory `ctx` stands at as added, as a walk that only reports
+/// reports new entries, walking below a directory among them, and records none of them.
+async fn report_untracked(
+    ctx: &FilesystemDiffContext,
+    entries: &mut [(FileListItem, FilterStates)],
+    current_node_list: &StateChildrenNodes,
+    changes: &ChangeSender,
+    stats: &mut FilesystemDiffStats,
+) -> Result<(), StateError> {
+    let reporting = FilesystemDiffContext {
+        operation: ctx.operation.clone(),
+        from: ctx.from.clone(),
+        current: ctx.current.clone(),
+        filesystem_path: ctx.filesystem_path.clone(),
+        states: ctx.states,
+        from_states: ctx.from_states,
+        named_path: None,
+        filter_mode: ctx.filter_mode,
+        intent: FilesystemDiffIntent::Report,
+        discards: None,
+        layer_mounts: ctx.layer_mounts.clone(),
+        link_mounts: ctx.link_mounts.clone(),
+    };
+    let mut nested_probe = None;
+    let mut tasks = JoinSet::new();
+    let reported = async {
+        diff_filesystem_new_entries(
+            &reporting,
+            entries,
+            current_node_list,
+            &mut nested_probe,
+            ctx.from.repository.require_path()?,
+            false,
+            &mut tasks,
+            changes,
+            stats,
+        )
+        .await?;
+        while let Some(joined) = tasks.join_next().await {
+            diff_filesystem_subtree_merge_task(joined, stats)?;
+        }
+        Ok::<_, StateError>(())
+    }
+    .await;
+    let drained = lore_drain_tasks!(tasks, StateError::internal("Task failure"));
+    reported?;
+    drained
+}
+
+/// Walks the directory `ctx.filesystem_path`, another spelling of the tracked directory
+/// `ctx.from` stands at, once the walk of the spelling the tree takes has ended, so that the
+/// directory's node stands for both and holds one node of each folded name. An entry folding to
+/// no child is recorded below that node, one folding to a child marked dirty as added that the
+/// other walk found missing and held takes the child back ([`WalkDiscards::take_back`]), and a
+/// walk that marks pairs one folding to a child staged for delete with that child, where the
+/// tree's spelling of the directory holds no entry of its name ([`tree_spelling_holds`]); each is
+/// walked as an entry of the directory ([`diff_filesystem_directory_walk`]). An entry folding to
+/// any other child stands beside it ([`settle_other_spellings`]). Each entry is reported at its path
+/// on disk.
+///
+/// A cold path, boxed by its caller: only two spellings of a tracked directory reach it.
+async fn diff_filesystem_other_spelling(
+    ctx: FilesystemDiffContext,
+    changes: &ChangeSender,
+) -> Result<FilesystemDiffStats, StateError> {
+    let absolute_path = ctx
+        .filesystem_path
+        .to_absolute_path(ctx.from.repository.require_path()?)
+        .forward::<StateError>("placing the walked directory below the root")?;
+    let crate::fs::os::PathListingResult::Directory { mut listing } =
+        list_walk_path(&ctx, absolute_path).await?
+    else {
+        return Ok(FilesystemDiffStats::default());
+    };
+    let mut node_list = collect_node_list(&ctx.from, ctx.intent.marks_dirty()).await?;
+    let mut current_node_list = collect_node_list(&ctx.current, false).await?;
+    named_node_sort(&mut node_list.children);
+    named_node_sort(&mut current_node_list.children);
+
+    let mut stats = FilesystemDiffStats::default();
+    let mut walked = Vec::new();
+    let mut taken_back = StateChildrenNodes {
+        repository: node_list.repository.clone(),
+        state: node_list.state.clone(),
+        children: Vec::new(),
+    };
+    let mut beside = Vec::new();
+    let mut entry_buffer = ctx
+        .filesystem_path
+        .to_buf_with_capacity(RelativePath::COMPONENT_ROOM);
+    loop {
+        let Some(item) = listing
+            .next_unless(|entry| passes_over(&ctx, entry, &stats))
+            .await
+        else {
+            break;
+        };
+        let Some(item) = item.forward::<StateError>("Unusable directory entry")? else {
+            continue;
+        };
+        if is_reserved_node_name(item.name.as_str()) {
+            continue;
+        }
+        let Ok(index) = node_list
+            .children
+            .binary_search_by(|child| child.name.cmp(&item.name_hash))
+        else {
+            walked.push(item);
+            continue;
+        };
+        let child = node_list.children[index];
+        let node = node_list
+            .state
+            .node(node_list.repository.clone(), child.node)
+            .await?;
+        if (node.is_staged_delete()
+            && !Box::pin(tree_spelling_holds(&ctx, item.name.as_str())).await?)
+            || (node.is_dirty_add()
+                && !node.is_staged()
+                && ctx
+                    .discards
+                    .as_ref()
+                    .is_some_and(|discards| discards.take_back(&node_list.state, child.node)))
+        {
+            taken_back.children.push(child);
+            walked.push(item);
+            continue;
+        }
+        let entry = EntryPath::enter(&mut entry_buffer, item.name.as_str());
+        let is_directory = item.info.is_dir();
+        let (states, reason) = ctx
+            .from
+            .repository
+            .filter
+            .child_tracked_reason(
+                ctx.states,
+                entry.path(),
+                is_directory,
+                (ctx.filter_mode | FilterMode::KeepTracked).at(false),
+                async || Ok::<_, StateError>(false),
+            )
+            .await?;
+        if Filter::emit(entry.path(), reason) {
+            continue;
+        }
+        if !matches!(ctx.intent, FilesystemDiffIntent::ReportTracked) {
+            beside.push((item, states));
+        }
+    }
+
+    named_node_sort(&mut taken_back.children);
+    let mut found = vec![false; taken_back.children.len()];
+    let mut tasks = JoinSet::new();
+    let mut pending_discards = Vec::new();
+    let walked_result = diff_filesystem_directory_walk(
+        &ctx,
+        crate::fs::os::EntryListing::Items(walked.into_iter()),
+        &taken_back,
+        &current_node_list,
+        &mut found,
+        &mut tasks,
+        changes,
+        &mut stats,
+        &mut pending_discards,
+    )
+    .await;
+    let drain_result = lore_drain_tasks!(tasks, StateError::internal("Task failure"));
+    walked_result?;
+    drain_result?;
+    if let Some(discards) = &ctx.discards {
+        discards.queue(
+            node_list.state.clone(),
+            node_list.repository.clone(),
+            pending_discards,
+        );
+    }
+    settle_other_spellings(
+        &ctx,
+        beside,
+        &node_list,
+        &current_node_list,
+        changes,
+        &mut stats,
+    )
+    .await?;
+    Ok(stats)
+}
+
+/// Whether the working tree holds an entry folding to `name` in the directory `ctx.from` spells
+/// as the tree does, beside `ctx.filesystem_path`, another spelling of it: there the walk of the
+/// tree's spelling paired the entry with its node ([`diff_filesystem_directory_walk`]).
+///
+/// A cold path, boxed by its caller: only a node staged for delete below two spellings of its
+/// directory reaches it.
+async fn tree_spelling_holds(ctx: &FilesystemDiffContext, name: &str) -> Result<bool, StateError> {
+    let parent = ctx
+        .filesystem_path
+        .as_str()
+        .rsplit_once('/')
+        .map_or("", |(parent, _)| parent);
+    let tree_name = ctx
+        .from
+        .path
+        .as_str()
+        .rsplit_once('/')
+        .map_or(ctx.from.path.as_str(), |(_, name)| name);
+    let directory = if parent.is_empty() {
+        RelativePath::new_from_initial_path(tree_name)
+    } else {
+        RelativePath::new_from_initial_path(format!("{parent}/{tree_name}"))
+    }
+    .forward::<StateError>("the tree's spelling of a directory")?;
+    Ok(!ctx
+        .operation
+        .names_folding_to(&directory, name)
+        .await
+        .forward_any::<StateError>("Failed to read the spellings a directory holds")?
+        .is_empty())
 }
 
 /// Reports one entry `ctx.from`'s directory holds no node for, walking below it where it is a
@@ -2444,11 +3265,6 @@ async fn diff_filesystem_matched_directory(
 ) -> Result<bool, StateError> {
     let item_path = entry.to_path();
     let from_path = from_match.path(&ctx.from.path, item.name.as_str());
-    let current_path = current_match
-        .as_ref()
-        .map_or_else(RelativePath::new, |(_, matched)| {
-            matched.path(&ctx.current.path, item.name.as_str())
-        });
     let uncommitted = ctx.intent.marks_dirty() && !current_node_id.is_valid_node_id();
     if uncommitted {
         let probe = ctx
@@ -2546,6 +3362,58 @@ async fn diff_filesystem_matched_directory(
         )
         .await?;
     }
+    let subtree = matched_directory_subtree(
+        ctx,
+        node_list,
+        current_node_list,
+        from_named_node,
+        current_match,
+        from_path,
+        item_path,
+        item_states,
+    )
+    .await?;
+    if excluded_new {
+        let parent = NodeMapping {
+            repository: node_list.repository.clone(),
+            state: node_list.state.clone(),
+            path: ctx.from.path.clone(),
+            node: from_node.parent,
+        };
+        Box::pin(diff_filesystem_new_excluded_dispatch(
+            subtree, parent, tasks, changes, stats,
+        ))
+        .await?;
+    } else {
+        diff_filesystem_subtree_dispatch(subtree, tasks, changes, stats).await?;
+    }
+
+    Ok(true)
+}
+
+/// The walk below the directory of the working tree at `item_path`, with the filter's verdict
+/// `item_states`, matched against `from_named_node` of `node_list` at `from_path` and against the
+/// current revision's node `current_match` names, crossing a link the current revision holds
+/// there.
+#[allow(clippy::too_many_arguments)]
+async fn matched_directory_subtree(
+    ctx: &FilesystemDiffContext,
+    node_list: &StateChildrenNodes,
+    current_node_list: &StateChildrenNodes,
+    from_named_node: &StateNamedNode,
+    current_match: &Option<(NodeID, NodeMatch)>,
+    from_path: RelativePath,
+    item_path: RelativePath,
+    item_states: FilterStates,
+) -> Result<FilesystemDiffContext, StateError> {
+    let (current_node_id, current_node, current_path) = match current_match {
+        Some((node_id, matched)) => (
+            *node_id,
+            matched.node,
+            matched.path(&ctx.current.path, item_path.name()),
+        ),
+        None => (INVALID_NODE, Node::default(), RelativePath::new()),
+    };
     let from_item_states = from_directory_states(ctx, &from_path, &item_path, item_states);
     let current_link = current_node.is_link().then(|| current_node.linked_node());
     let (from, current) = crate::state::cross_links(
@@ -2567,7 +3435,7 @@ async fn diff_filesystem_matched_directory(
         Some(_) => Arc::new(Vec::new()),
         None => ctx.link_mounts.clone(),
     };
-    let subtree = FilesystemDiffContext {
+    Ok(FilesystemDiffContext {
         operation: ctx.operation.clone(),
         from: NodeMapping {
             repository: from.repository,
@@ -2590,23 +3458,7 @@ async fn diff_filesystem_matched_directory(
         discards: ctx.discards.clone(),
         layer_mounts: ctx.layer_mounts.clone(),
         link_mounts: link_mounts_recurse,
-    };
-    if excluded_new {
-        let parent = NodeMapping {
-            repository: node_list.repository.clone(),
-            state: node_list.state.clone(),
-            path: ctx.from.path.clone(),
-            node: from_node.parent,
-        };
-        Box::pin(diff_filesystem_new_excluded_dispatch(
-            subtree, parent, tasks, changes, stats,
-        ))
-        .await?;
-    } else {
-        diff_filesystem_subtree_dispatch(subtree, tasks, changes, stats).await?;
-    }
-
-    Ok(true)
+    })
 }
 
 /// Replaces a node whose type the file system changed, file to directory or back, for
@@ -2775,15 +3627,20 @@ async fn diff_filesystem_missing_nodes(
             continue;
         };
 
-        // A staging walk sees the nodes already staged for delete, and the file system still not
-        // holding one says nothing new about it, but for staged flags the walk sets and it lacks.
-        if let Some(stage) = ctx.intent.stage()
-            && crate::stage::deletion_staged_already(
-                NodeFlags::from_bits_retain(from_node.node.flags),
-                stage.node_flags,
-            )
-        {
-            continue;
+        // A walk that marks sees the nodes already staged for delete, and the file system still
+        // not holding one says nothing new about it, but for staged flags a staging walk sets and
+        // it lacks.
+        match ctx.intent.stage() {
+            Some(stage)
+                if crate::stage::deletion_staged_already(
+                    NodeFlags::from_bits_retain(from_node.node.flags),
+                    stage.node_flags,
+                ) =>
+            {
+                continue;
+            }
+            None if from_node.node.is_staged_delete() => continue,
+            _ => {}
         }
 
         if ctx.intent.marks_dirty() && from_node.node.is_directory() {
@@ -2804,6 +3661,23 @@ async fn diff_filesystem_missing_nodes(
         }
 
         if keeps_absent_link(&from_node.node, &from_node.path) {
+            continue;
+        }
+
+        if !ctx.intent.marks_dirty()
+            && let Some(discards) = &ctx.discards
+            && from_node.node.is_dirty_add()
+            && !from_node.node.is_staged()
+        {
+            discards.hold_deletion(HeldDeletion {
+                state: node_list.state.clone(),
+                repository: node_list.repository.clone(),
+                node: from_named_node.node,
+                path: from_node.path,
+                states: from_node_states,
+                filter_mode: deletion_mode,
+                link_mounts: ctx.link_mounts.clone(),
+            });
             continue;
         }
 
@@ -2868,40 +3742,103 @@ async fn diff_filesystem_missing_nodes(
             ctx.filesystem_path
         );
 
-        add_change(
-            NodeChangeState {
-                mapping: NodeMapping {
-                    repository: node_list.repository.clone(),
-                    state: node_list.state.clone(),
-                    path: from_node.path.clone(),
-                    node: from_named_node.node,
-                },
-                observed: None,
-                flags: NodeFlags::from_bits_retain(from_node.node.flags),
-                address: from_node.node.address,
-                mode: from_node.node.mode,
+        report_deleted(
+            NodeMapping {
+                repository: node_list.repository.clone(),
+                state: node_list.state.clone(),
+                path: from_node.path,
+                node: from_named_node.node,
             },
-            NodeChangeState {
-                mapping: NodeMapping {
-                    repository: node_list.repository.clone(),
-                    state: node_list.state.clone(),
-                    path: from_node.path.clone(),
-                    node: INVALID_NODE,
-                },
-                observed: None,
-                flags: NodeFlags::NoFlags,
-                address: Address::default(),
-                mode: 0,
-            },
-            FileAction::Delete,
-            change::Flags::None,
-            changes,
+            &from_node.node,
             deletion_mode,
             from_node_states,
+            changes,
         )
         .await?;
     }
 
+    Ok(())
+}
+
+/// Reports `node`, which `from` maps, as deleted, its node left as it is.
+async fn report_deleted(
+    from: NodeMapping,
+    node: &Node,
+    filter_mode: FilterMode,
+    states: FilterStates,
+    changes: &ChangeSender,
+) -> Result<(), StateError> {
+    let to = NodeMapping {
+        node: INVALID_NODE,
+        ..from.clone()
+    };
+    add_change(
+        NodeChangeState {
+            mapping: from,
+            observed: None,
+            flags: NodeFlags::from_bits_retain(node.flags),
+            address: node.address,
+            mode: node.mode,
+        },
+        NodeChangeState {
+            mapping: to,
+            observed: None,
+            flags: NodeFlags::NoFlags,
+            address: Address::default(),
+            mode: 0,
+        },
+        FileAction::Delete,
+        change::Flags::None,
+        changes,
+        filter_mode,
+        states,
+    )
+    .await
+}
+
+/// Reports each deletion a walk that only reports held and no walk took back
+/// ([`HeldDeletion`]), in the order of their paths: a file as deleted, and of a directory what
+/// the working tree held of it ([`emit_filesystem_subtree_deletes`]). Only a walk that only
+/// reports holds a deletion, so each is reported as such a walk reports it.
+///
+/// A cold path, boxed by its caller: only a walk over the dirty marks a scan saved holds any.
+async fn report_held_deletions(
+    discards: &WalkDiscards,
+    changes: &ChangeSender,
+) -> Result<(), StateError> {
+    for held in discards.take_deletions() {
+        let node = held.state.node(held.repository.clone(), held.node).await?;
+        if node.is_directory() {
+            emit_filesystem_subtree_deletes(
+                held.state,
+                held.repository,
+                held.node,
+                &node,
+                &held.path,
+                held.states,
+                held.filter_mode,
+                FilesystemDiffIntent::Report,
+                changes,
+                &mut Vec::new(),
+                &held.link_mounts,
+            )
+            .await?;
+            continue;
+        }
+        report_deleted(
+            NodeMapping {
+                repository: held.repository,
+                state: held.state,
+                path: held.path,
+                node: held.node,
+            },
+            &node,
+            held.filter_mode,
+            held.states,
+            changes,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -3834,7 +4771,11 @@ fn diff_filesystem_subtree_recurse<'a>(
 ///
 /// A marking walk handed no queue for what it finds stale holds it on one of its own and
 /// discards it once the whole walk has drained, so no directory discards while another is
-/// still marking. Discarding is boxed as the cold path: most walks find nothing stale.
+/// still marking. A walk that only reports over a tree no revision committed, which a scan saves
+/// its dirty marks into, holds on a queue of its own the deletions it finds of nodes marked dirty
+/// as added, and reports those no walk of another spelling took back once the whole walk has
+/// drained ([`HeldDeletion`]). Discarding and reporting are boxed as the cold path: most walks
+/// find nothing stale.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -3842,7 +4783,7 @@ pub(crate) fn diff_os_filesystem(
     mut diff: FilesystemDiffContext,
     changes: &ChangeSender,
 ) -> impl Future<Output = Result<FilesystemDiffStats, StateError>> + Send + '_ {
-    let owned = (diff.discards.is_none() && diff.intent.marks_dirty()).then(|| {
+    let owned = holds_discards(&diff).then(|| {
         let discards = Arc::new(WalkDiscards::default());
         diff.discards = Some(discards.clone());
         discards
@@ -3850,10 +4791,28 @@ pub(crate) fn diff_os_filesystem(
     async move {
         let stats = diff_filesystem_subtree_recurse(diff, changes).await?;
         if let Some(discards) = owned.filter(|discards| !discards.is_empty()) {
-            Box::pin(discards.apply()).await?;
+            Box::pin(settle_held(&discards, changes)).await?;
         }
         Ok(stats)
     }
+}
+
+/// Whether a walk handed no queue holds one of its own for what it finds stale: a walk that marks,
+/// and a walk that only reports over a tree no revision committed, which a scan saves its dirty
+/// marks into ([`HeldDeletion`]).
+pub(crate) fn holds_discards(diff: &FilesystemDiffContext) -> bool {
+    diff.discards.is_none() && (diff.intent.marks_dirty() || diff.from.state.revision_number() == 0)
+}
+
+/// Discards the nodes `discards` holds, then reports the deletions it holds
+/// ([`report_held_deletions`]), once every walk holding them has drained. A cold path, which its
+/// callers box: most walks find nothing stale.
+pub(crate) async fn settle_held(
+    discards: &WalkDiscards,
+    changes: &ChangeSender,
+) -> Result<(), StateError> {
+    discards.apply().await?;
+    report_held_deletions(discards, changes).await
 }
 
 /// Reports the directory `ctx` stands at as added where `ctx.from` holds it and the revision it

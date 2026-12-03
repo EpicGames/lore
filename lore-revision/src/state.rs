@@ -10918,10 +10918,9 @@ pub(crate) fn diff_paths(
     paths: Vec<RelativePath>,
 ) -> ChangeStream<FilesystemDiffStats> {
     ChangeStream::spawn(move |changes| async move {
-        // A marking walk holds what it finds stale until every walk over the tree has drained,
-        // which is all of these.
-        let owned = (diff.discards.is_none() && diff.intent.marks_dirty())
-            .then(|| Arc::new(WalkDiscards::default()));
+        // A walk holds what it finds stale until every walk over the tree has drained, which is
+        // all of these.
+        let owned = os_diff::holds_discards(&diff).then(|| Arc::new(WalkDiscards::default()));
         let discards = diff.discards.clone().or_else(|| owned.clone());
 
         let mut stats = FilesystemDiffStats::default();
@@ -10942,7 +10941,7 @@ pub(crate) fn diff_paths(
             stats.append(walked);
         }
         if let Some(owned) = owned.filter(|discards| !discards.is_empty()) {
-            Box::pin(owned.apply()).await?;
+            Box::pin(os_diff::settle_held(&owned, &changes)).await?;
         }
         Ok(stats)
     })

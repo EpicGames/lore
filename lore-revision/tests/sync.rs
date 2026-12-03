@@ -482,6 +482,53 @@ mod tests {
             .expect("Test task failed");
     }
 
+    /// A reset sync over a tracked directory the working tree holds under its own spelling and
+    /// another restores the tracked file under the tree's spelling and leaves the other spelling,
+    /// an untracked directory, as it is: a file there of the tracked file's name, holding content
+    /// of the user's, and an untracked file stay. Only a case-sensitive file system holds the two
+    /// spellings side by side.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reset_sync_leaves_another_spelling_of_a_tracked_directory_untracked() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution, async move {
+                let instance = Box::pin(test_repository_create(
+                    immutable_store,
+                    mutable_store,
+                    RepositoryId::from(uuid::Uuid::now_v7()),
+                ))
+                .await;
+                if case_insensitive(&instance.path) {
+                    return;
+                }
+                let path = |relative: &str| instance.path.join(relative);
+                fs::create_dir_all(path("Docs")).expect("Failed to create the directory");
+                test_file_write(&path("Docs/a.txt"), b"committed");
+                let first = test_commit_tree(&instance, "First").await.revision();
+                test_file_write(&path("Docs/a.txt"), b"changed");
+                fs::create_dir_all(path("docs")).expect("Failed to create the directory");
+                test_file_write(&path("docs/a.txt"), b"user");
+                test_file_write(&path("docs/u.txt"), b"untracked");
+
+                sync_to(&instance, first, true).await;
+
+                let expected = std::collections::BTreeMap::from([
+                    ("Docs".to_string(), None),
+                    ("Docs/a.txt".to_string(), Some(b"committed".to_vec())),
+                    ("docs".to_string(), None),
+                    ("docs/a.txt".to_string(), Some(b"user".to_vec())),
+                    ("docs/u.txt".to_string(), Some(b"untracked".to_vec())),
+                ]);
+                assert_eq!(working_tree(instance.path.as_path()), expected);
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
     /// A provider that holds its state in a `State` refuses a sync restricted to a dependency set,
     /// as it holds whole revisions, before the instance moves.
     #[tokio::test(flavor = "multi_thread")]
