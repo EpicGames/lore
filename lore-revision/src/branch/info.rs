@@ -92,7 +92,7 @@ pub struct LoreBranchInfoEventData {
     pub branch_point: Hash,
     /// Identifier of the user who created the branch.
     pub creator: LoreString,
-    /// Creation time of the branch as a timestamp.
+    /// Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
     pub created: u64,
     /// Stack of branch points this branch was created from.
     pub stack: LoreArray<LoreBranchPoint>,

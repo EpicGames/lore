@@ -1357,7 +1357,11 @@ pub enum LoreMetadataType {
     Numeric = 5,
     /// Text: UTF-8 bytes, not terminated.
     String = 6,
-    /// Raw bytes, stored exactly as supplied and of any length.
+    /// Raw bytes in a metadata value. In `lore_file_metadata_set`,
+    /// `lore_revision_metadata_set`, `lore_branch_metadata_set`, and
+    /// `lore_repository_metadata_set`, including their async variants, pass a
+    /// UTF-8 file path in `values`. Lore stores the file contents and records
+    /// their address as `LORE_METADATA_TYPE_ADDRESS`.
     Binary = 255,
 }
 
