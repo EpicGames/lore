@@ -468,7 +468,7 @@ impl MountResources {
             .flatten()
             .filter(|staged| Some(*staged) != current_revision);
         if let Some(current_revision) = current_revision {
-            self.modified.observe_revision(current_revision).await;
+            self.modified.observe_revision(current_revision);
         }
         let deserialize = |revision: Option<Hash>, failure: &'static str| async move {
             match revision {

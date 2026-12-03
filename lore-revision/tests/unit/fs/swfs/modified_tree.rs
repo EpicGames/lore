@@ -10,6 +10,7 @@ use lore_revision::fs::swfs::frozen_files::moves_in;
 use lore_revision::fs::swfs::modified_tree::Change;
 use lore_revision::fs::swfs::modified_tree::Coverage;
 use lore_revision::fs::swfs::modified_tree::ModifiedTree;
+use lore_revision::fs::swfs::modified_tree::RecordedChild;
 use lore_revision::fs::swfs::served_tree::ServedTree;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
@@ -58,12 +59,16 @@ async fn sorted_paths(tree: &ModifiedTree) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn an_added_file_is_recorded_dirty_add_with_its_directories() {
+async fn a_created_file_is_recorded_as_modified_with_its_directories() {
     with_tree(async |tree| {
-        tree.mark_added("d1/a.txt").await.unwrap();
+        tree.record(Change::Created {
+            path: "d1/a.txt".into(),
+            directory: false,
+        })
+        .await;
 
         let file = node_of(&tree, "d1/a.txt").await;
-        assert!(file.is_dirty_add());
+        assert!(file.is_dirty_modify());
         assert!(!file.is_staged(), "the record carries no staged flags");
         assert!(node_of(&tree, "d1").await.is_dirty());
         assert!(tree.is_modified("d1/a.txt").await.unwrap());
@@ -93,15 +98,36 @@ async fn a_modified_file_is_recorded_dirty_modify() {
     .await;
 }
 
+/// SWFS reports a new file's create and its write from threads of its own, so either may be
+/// recorded last, and the record must hold the file alike whichever is.
 #[tokio::test]
-async fn a_write_after_a_create_keeps_the_file_an_add() {
-    with_tree(async |tree| {
-        tree.mark_added("a.txt").await.unwrap();
-        tree.mark_modified("a.txt").await.unwrap();
+async fn a_file_created_and_written_is_recorded_alike_in_either_order() {
+    let created = || Change::Created {
+        path: "d1/a.txt".into(),
+        directory: false,
+    };
+    let written = || Change::Written("d1/a.txt".into());
+    for changes in [[created(), written()], [written(), created()]] {
+        with_tree(async |tree| {
+            for change in changes {
+                tree.record(change).await;
+            }
 
-        assert!(node_of(&tree, "a.txt").await.is_dirty_add());
-    })
-    .await;
+            let file = node_of(&tree, "d1/a.txt").await;
+            assert!(file.is_dirty_modify());
+            assert!(!file.is_dirty_add());
+            assert_eq!(tree.coverage("d1/a.txt").await.unwrap(), Coverage::Changed);
+            assert_eq!(
+                tree.children("d1").await.unwrap(),
+                vec![RecordedChild {
+                    name: "a.txt".into(),
+                    coverage: Coverage::Changed,
+                }]
+            );
+            assert_eq!(sorted_paths(&tree).await, vec!["d1/a.txt"]);
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -116,12 +142,17 @@ async fn a_deleted_file_is_recorded_dirty_delete() {
 }
 
 #[tokio::test]
-async fn a_move_is_a_delete_of_the_old_path_and_an_add_of_the_new() {
+async fn a_move_is_a_delete_of_the_old_path_and_a_change_at_the_new() {
     with_tree(async |tree| {
-        tree.mark_moved("d1/a.txt", "d1/c.txt").await.unwrap();
+        tree.record(Change::Moved {
+            from: "d1/a.txt".into(),
+            to: "d1/c.txt".into(),
+            directory: false,
+        })
+        .await;
 
         assert!(node_of(&tree, "d1/a.txt").await.is_dirty_delete());
-        assert!(node_of(&tree, "d1/c.txt").await.is_dirty_add());
+        assert!(node_of(&tree, "d1/c.txt").await.is_dirty_modify());
         assert_eq!(sorted_paths(&tree).await, vec!["d1/a.txt", "d1/c.txt"]);
     })
     .await;
@@ -130,7 +161,7 @@ async fn a_move_is_a_delete_of_the_old_path_and_an_add_of_the_new() {
 #[tokio::test]
 async fn clear_forgets_every_recorded_path() {
     with_tree(async |tree| {
-        tree.mark_added("a.txt").await.unwrap();
+        tree.mark_modified("a.txt").await.unwrap();
         tree.mark_deleted("d1/b.txt").await.unwrap();
 
         tree.clear();
@@ -176,11 +207,11 @@ async fn record_marks_each_change_as_the_matching_modification() {
         })
         .await;
 
-        assert!(node_of(&tree, "a.txt").await.is_dirty_add());
+        assert!(node_of(&tree, "a.txt").await.is_dirty_modify());
         assert!(node_of(&tree, "b.txt").await.is_dirty_modify());
         assert!(node_of(&tree, "c.txt").await.is_dirty_delete());
         assert!(node_of(&tree, "d.txt").await.is_dirty_delete());
-        assert!(node_of(&tree, "e.txt").await.is_dirty_add());
+        assert!(node_of(&tree, "e.txt").await.is_dirty_modify());
     })
     .await;
 }
@@ -317,18 +348,18 @@ async fn a_new_revision_empties_the_record_and_leaves_it_untrusted() {
         tree.set_trusted(true);
         tree.record(Change::Written("a.txt".into())).await;
 
-        tree.observe_revision(first).await;
+        tree.observe_revision(first);
         assert!(
             tree.is_trusted(),
             "the first revision seen is the one the record started against"
         );
         assert!(tree.is_modified("a.txt").await.unwrap());
 
-        tree.observe_revision(first).await;
+        tree.observe_revision(first);
         assert!(tree.is_trusted());
         assert!(tree.is_modified("a.txt").await.unwrap());
 
-        tree.observe_revision(second).await;
+        tree.observe_revision(second);
         assert!(!tree.is_trusted());
         assert!(!tree.is_modified("a.txt").await.unwrap());
         assert!(sorted_paths(&tree).await.is_empty());
@@ -350,12 +381,12 @@ async fn a_revision_a_thaw_describes_from_moves_the_record_rather_than_emptying_
     with_tree(async |tree| {
         let first = Hash::from_u64(1);
         let second = Hash::from_u64(2);
-        tree.observe_revision(first).await;
+        tree.observe_revision(first);
         tree.set_trusted(true);
         tree.record(Change::Written("a.txt".into())).await;
 
         tree.begin_thaw();
-        tree.observe_revision(second).await;
+        tree.observe_revision(second);
         tree.end_thaw(Some(&[])).await;
 
         assert!(tree.is_trusted());
@@ -401,6 +432,52 @@ async fn a_path_recorded_while_frozen_is_kept_by_the_thaw_naming_it() {
         tree.end_thaw(Some(&paths(&["touched.txt"]))).await;
 
         assert_eq!(sorted_paths(&tree).await, vec!["touched.txt"]);
+    })
+    .await;
+}
+
+/// SWFS calls its callbacks while a thaw is applied to the record. A path recorded after the thaw
+/// looked it up may lose its mark to the thaw dropping the path, so the record is left untrusted.
+#[tokio::test]
+async fn a_path_recorded_while_a_thaw_drops_it_leaves_the_record_untrusted() {
+    with_tree(async |tree| {
+        tree.set_trusted(true);
+        tree.begin_freeze();
+        tree.begin_thaw();
+        let named = paths(&["dir/named.txt", "other.txt"]);
+
+        let kept = tree.forget_untouched(&named).await;
+        tree.record(Change::Written("dir/named.txt".into())).await;
+        tree.stop_keeping_touched(&named, kept);
+
+        assert_eq!(kept, 0);
+        assert!(!tree.is_trusted());
+    })
+    .await;
+}
+
+/// A path recorded while a thaw is applied that the thaw did not name loses nothing to it, nor
+/// does one recorded once the thaw has been applied, so the record stays trusted and holds both.
+#[tokio::test]
+async fn a_path_a_thaw_did_not_name_recorded_while_it_is_applied_keeps_the_record_trusted() {
+    with_tree(async |tree| {
+        tree.set_trusted(true);
+        tree.begin_freeze();
+        tree.record(Change::Written("touched.txt".into())).await;
+        tree.begin_thaw();
+        let named = paths(&["touched.txt", "named.txt"]);
+
+        let kept = tree.forget_untouched(&named).await;
+        tree.record(Change::Written("unnamed.txt".into())).await;
+        tree.stop_keeping_touched(&named, kept);
+        tree.record(Change::Written("named.txt".into())).await;
+
+        assert_eq!(kept, 1);
+        assert!(tree.is_trusted());
+        assert_eq!(
+            sorted_paths(&tree).await,
+            vec!["named.txt", "touched.txt", "unnamed.txt"]
+        );
     })
     .await;
 }
@@ -945,9 +1022,11 @@ async fn a_rebuild_takes_a_path_swfs_calls_new_as_the_revision_has_it_since() {
             tree.coverage("a/b/c/sibling.txt").await.unwrap(),
             Coverage::Changed
         );
-        // A path the revision lacks is still an add.
-        assert!(node_of(&tree, "a/b/c/new.txt").await.is_dirty_add());
-        assert!(!node_of(&tree, "a/b/c/sibling.txt").await.is_dirty_add());
+        // A file the revision lacks is changed as one it holds is.
+        assert_eq!(
+            tree.coverage("a/b/c/new.txt").await.unwrap(),
+            Coverage::Changed
+        );
     })
     .await;
 }

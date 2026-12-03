@@ -453,7 +453,7 @@ mod tests {
     async fn record_at_current_revision(repository: &Arc<RepositoryContext>) -> Arc<ModifiedTree> {
         let record = Arc::new(ModifiedTree::new(repository.clone()));
         let (current, _) = test_anchor_states(repository).await;
-        record.observe_revision(current.revision()).await;
+        record.observe_revision(current.revision());
         record
     }
 

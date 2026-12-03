@@ -22,6 +22,7 @@ use crate::node::NodeID;
 use crate::node::ROOT_NODE;
 use crate::repository::DOT_LOREIGNORE;
 use crate::repository::RepositoryContext;
+use crate::state::AttachOutcome;
 use crate::state::Clear;
 use crate::state::Ext;
 use crate::state::Mark;
@@ -52,11 +53,8 @@ pub struct ModifiedTree {
     revision: RwLock<Option<Hash>>,
     /// What the revision tracks, which the ignore rules leave alone.
     served: RwLock<Option<Arc<ServedTree>>>,
-    /// Held while the record is changed. SWFS calls its callbacks from threads of its own, and a
-    /// directory two of them find missing would be added twice.
-    updating: tokio::sync::Mutex<()>,
     /// The lowercase paths a callback recorded since the mount was last frozen, until the thaw
-    /// ending that freeze is applied: SWFS keeps the user's version of a name touched while
+    /// ending that freeze has been applied: SWFS keeps the user's version of a name touched while
     /// frozen, so the thaw naming it does not take it off SWFS's list.
     touched_while_frozen: parking_lot::Mutex<Option<HashSet<String>>>,
     /// Whether a thaw is being described, which moves the record to the revision it describes
@@ -142,7 +140,6 @@ impl ModifiedTree {
             ignore: RwLock::new(Arc::default()),
             revision: RwLock::new(None),
             served: RwLock::new(None),
-            updating: tokio::sync::Mutex::new(()),
             touched_while_frozen: parking_lot::Mutex::new(None),
             thawing: std::sync::atomic::AtomicBool::new(false),
         }
@@ -229,7 +226,7 @@ impl ModifiedTree {
                 directory,
             } => {
                 if !self.is_ignored(path, directory).await? {
-                    self.mark(path, NodeFlags::DirtyAdd, directory).await?;
+                    self.mark(path, made(directory), directory).await?;
                 }
             }
             &Change::Deleted {
@@ -249,7 +246,7 @@ impl ModifiedTree {
                     self.mark(from, NodeFlags::DirtyDelete, directory).await?;
                 }
                 if !self.is_ignored(to, directory).await? {
-                    self.mark(to, NodeFlags::DirtyAdd, directory).await?;
+                    self.mark(to, made(directory), directory).await?;
                 }
             }
         }
@@ -297,8 +294,7 @@ impl ModifiedTree {
     /// different one than the record was built against empties it and leaves it untrusted, so the
     /// next diff rebuilds it: the revision moved without a thaw of this process naming what
     /// changed.
-    pub async fn observe_revision(&self, revision: Hash) {
-        let _updating = self.updating.lock().await;
+    pub fn observe_revision(&self, revision: Hash) {
         let previous = self.revision.write().replace(revision);
         if previous.is_some_and(|previous| previous != revision)
             && !self.thawing.load(std::sync::atomic::Ordering::Acquire)
@@ -327,18 +323,32 @@ impl ModifiedTree {
     /// thaw that did not finish, or whose files were not all named, which leaves the record
     /// untrusted and empty, as a revision moved without a thaw does.
     pub async fn end_thaw(&self, named: Option<&[RelativePath]>) {
-        let _updating = self.updating.lock().await;
         self.thawing
             .store(false, std::sync::atomic::Ordering::Release);
-        let touched = self.touched_while_frozen.lock().take().unwrap_or_default();
         let Some(named) = named else {
+            self.touched_while_frozen.lock().take();
             self.clear();
             self.distrust();
             return;
         };
+        let kept = self.forget_untouched(named).await;
+        self.stop_keeping_touched(named, kept);
+    }
+
+    /// Takes off the record each of `named` that no callback recorded since the freeze, and
+    /// returns how many of them one did.
+    #[lore_macro::test_pub]
+    async fn forget_untouched(&self, named: &[RelativePath]) -> usize {
         let state = self.state();
+        let mut kept = 0;
         for path in named {
-            if touched.contains(&path.as_str().to_lowercase()) {
+            let touched = self
+                .touched_while_frozen
+                .lock()
+                .as_ref()
+                .is_some_and(|touched| touched.contains(path.as_lowercase_str()));
+            if touched {
+                kept += 1;
                 continue;
             }
             if let Err(error) = self.forget(&state, path).await {
@@ -348,6 +358,26 @@ impl ModifiedTree {
                 );
                 self.distrust();
             }
+        }
+        kept
+    }
+
+    /// Ends the keeping of the paths recorded since the freeze. A callback records beside
+    /// [`forget_untouched`](Self::forget_untouched), which found `kept` of `named` recorded: where
+    /// more of them are recorded by its end, one was recorded after it was looked up, and its mark
+    /// may have been taken off the record with the path, so the record is left untrusted.
+    #[lore_macro::test_pub]
+    fn stop_keeping_touched(&self, named: &[RelativePath], kept: usize) {
+        let touched = self.touched_while_frozen.lock().take().unwrap_or_default();
+        if touched.is_empty() {
+            return;
+        }
+        let recorded = named
+            .iter()
+            .filter(|path| touched.contains(path.as_lowercase_str()))
+            .count();
+        if recorded != kept {
+            self.distrust();
         }
     }
 
@@ -373,10 +403,10 @@ impl ModifiedTree {
     /// walking the tree, and trusts it. A directory that only holds a change is left out.
     ///
     /// SWFS marks a path new against the source as it was when the path was created, not against
-    /// `revision`, the state the record measures from, which may have taken it in since: so a path
-    /// SWFS calls new is recorded as added only where `revision` lacks it, and otherwise as a
-    /// modified file or, for a directory, not at all, since an added directory would cover what
-    /// changed below it. A deletion is recorded where `revision` holds the path, whether or not
+    /// `revision`, the state the record measures from, which may have taken it in since: so a
+    /// directory SWFS calls new is recorded as added only where `revision` lacks it, and otherwise
+    /// not at all, since an added directory would cover what changed below it. A file is recorded
+    /// as modified either way. A deletion is recorded where `revision` holds the path, whether or not
     /// SWFS calls it new; one it does not hold, created and deleted since, deleted nothing. A rename
     /// is recorded whatever SWFS calls it.
     ///
@@ -458,22 +488,12 @@ impl ModifiedTree {
         *self.state.write() = State::new();
     }
 
-    pub async fn mark_added(&self, path: &str) -> Result<(), StateError> {
-        self.mark(path, NodeFlags::DirtyAdd, false).await
-    }
-
     pub async fn mark_modified(&self, path: &str) -> Result<(), StateError> {
         self.mark(path, NodeFlags::DirtyModify, false).await
     }
 
     pub async fn mark_deleted(&self, path: &str) -> Result<(), StateError> {
         self.mark(path, NodeFlags::DirtyDelete, false).await
-    }
-
-    /// SWFS does not track moves, so a move is a delete of `from` and an add of `to`.
-    pub async fn mark_moved(&self, from: &str, to: &str) -> Result<(), StateError> {
-        self.mark_deleted(from).await?;
-        self.mark_added(to).await
     }
 
     /// Whether `path` itself carries a modification, rather than only holding one below it.
@@ -582,77 +602,84 @@ impl ModifiedTree {
         Ok(paths)
     }
 
+    /// Marks `path` with `flags`, adding it, as a directory where `directory` says, and each
+    /// directory leading to it, where the record lacks them. A mark takes the place of the one
+    /// the path held.
     async fn mark(&self, path: &str, flags: NodeFlags, directory: bool) -> Result<(), StateError> {
-        let _updating = self.updating.lock().await;
         let state = self.state();
-        let mut parent = ROOT_NODE;
         let segments = path_segments(path);
-        for (index, segment) in segments.iter().copied().enumerate() {
-            let is_leaf = index + 1 == segments.len();
-            let name_hash = crate::hash::hash_string(segment);
-            let existing = state
-                .find_subnode(self.repository.clone(), parent, name_hash)
-                .await
-                .ok();
-            if is_leaf {
-                return self
-                    .mark_leaf(&state, parent, existing, segment, flags, directory)
-                    .await;
-            }
-            parent = if let Some(directory) = existing {
-                directory
-            } else {
-                // A directory node carries no File or Link flag.
-                let directory = Node {
-                    name_hash,
-                    ..Default::default()
-                };
-                let id = state
-                    .node_add(self.repository.clone(), parent, directory, segment)
-                    .await?;
+        let Some((leaf, directories)) = segments.split_last() else {
+            return Ok(());
+        };
+        let mut parent = ROOT_NODE;
+        for name in directories {
+            // A directory node carries no File or Link flag.
+            let (held, added) = self.child(&state, parent, name, NodeFlags::NoFlags).await?;
+            if added {
                 state
                     .node_mark(
                         &self.repository,
-                        id,
+                        held,
                         Mark::dirty(NodeFlags::Dirty, Ext::Keep, true),
                     )
                     .await?;
-                id
-            };
-        }
-        Ok(())
-    }
-
-    async fn mark_leaf(
-        &self,
-        state: &Arc<State>,
-        parent: NodeID,
-        existing: Option<NodeID>,
-        name: &str,
-        flags: NodeFlags,
-        directory: bool,
-    ) -> Result<(), StateError> {
-        let id = if let Some(id) = existing {
-            // A write to a file this record knows is new leaves it new.
-            let node = state.node(self.repository.clone(), id).await?;
-            if flags == NodeFlags::DirtyModify && node.is_dirty_add() {
-                return Ok(());
             }
-            id
+            parent = held;
+        }
+        let kind = if directory {
+            NodeFlags::NoFlags
         } else {
-            let node = Node {
-                flags: if directory { 0 } else { NodeFlags::File.bits() },
-                name_hash: crate::hash::hash_string(name),
-                ..Default::default()
-            };
-            state
-                .node_add(self.repository.clone(), parent, node, name)
-                .await?
+            NodeFlags::File
         };
+        let (id, _) = self.child(&state, parent, leaf, kind).await?;
         // Propagates up, so a walk that prunes clean directories still reaches this one.
         state
             .node_mark(&self.repository, id, Mark::dirty(flags, Ext::Keep, true))
             .await
+    }
+
+    /// The child `name` of `parent` in `state`, added as a node of `kind` where `parent` holds
+    /// none of the name, and whether this call added it. SWFS calls its callbacks from threads of
+    /// its own, so two may add one name together: the add is checked, and the one that finds the
+    /// name held takes the node holding it.
+    async fn child(
+        &self,
+        state: &State,
+        parent: NodeID,
+        name: &str,
+        kind: NodeFlags,
+    ) -> Result<(NodeID, bool), StateError> {
+        let name_hash = crate::hash::hash_string(name);
+        if let Ok(held) = state
+            .find_subnode(self.repository.clone(), parent, name_hash)
+            .await
+        {
+            return Ok((held, false));
+        }
+        let node = Node {
+            flags: kind.bits(),
+            name_hash,
+            ..Default::default()
+        };
+        match state
+            .node_attach(self.repository.clone(), parent, node, name)
+            .await?
+        {
+            AttachOutcome::Attached(added) => Ok((added, true)),
+            AttachOutcome::Exists(held) => Ok((held, false)),
+        }
+    }
+}
+
+/// The mark of a path SWFS reports made. A file takes the mark of one written: nothing that reads
+/// the record tells a new file from a changed one, and SWFS reports a write beside the create,
+/// either of which may be recorded last. A directory is marked added, which stands for all below
+/// it.
+fn made(directory: bool) -> NodeFlags {
+    if directory {
+        NodeFlags::DirtyAdd
+    } else {
+        NodeFlags::DirtyModify
     }
 }
 
