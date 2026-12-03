@@ -17,12 +17,7 @@ use std::thread;
 
 use lore_base::runtime::processor_count;
 
-/// The points of one order of a race: the option it took at each, by its index among those the
-/// point offered, and how many the point offered.
-pub(crate) struct Order {
-    pub(crate) taken: Vec<usize>,
-    pub(crate) options: Vec<usize>,
-}
+use crate::race_fixture::Order;
 
 impl Order {
     /// The choices that start each order that takes a later option than this one at a point past
@@ -44,7 +39,7 @@ impl Order {
 /// Runs `run` once for each order of a race, given the options the order takes at its first
 /// points. `run` takes the first option at every later point, and returns the [`Order`] it ran.
 ///
-/// Orders run on a process-wide pool of [`order_cores`] worker threads. Each worker owns one
+/// Orders run on a process-wide pool of a worker thread per core. Each worker owns one
 /// current-thread Tokio runtime reused across orders for the life of the process, so orders must
 /// cancel or drop any tasks they spawn before returning. Every option an order meets past the
 /// choices it was given is queued as the start of another order, so each order runs once. If an
@@ -85,13 +80,6 @@ where
         }
         resume_unwind(payload);
     }
-}
-
-/// The cores the orders of races run on: three in four of the machine's, which leaves the rest to
-/// the tests that run beside the races, some of which measure their own time.
-fn order_cores() -> usize {
-    let cores = processor_count();
-    (cores - cores / 4).max(1)
 }
 
 /// Runs one order of `F` on `runtime` using the type-erased closure pointer from [`Job`].
@@ -168,7 +156,7 @@ static POOL: LazyLock<Pool> = LazyLock::new(|| {
         }),
         available: Condvar::new(),
     };
-    for index in 0..order_cores() {
+    for index in 0..processor_count() {
         thread::Builder::new()
             .name(format!("order-worker-{index}"))
             .spawn(worker_loop)

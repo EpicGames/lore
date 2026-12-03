@@ -131,6 +131,8 @@ state-hooks = []
 # the stress example (`examples/state_stress`) and the deterministic scenarios
 # (`tests/state_scenarios`), both run by hand.
 state-stress = ["state-hooks", "test-util"]
+# Builds the `race_orders` test target.
+race-orders = []
 
 [[test]]
 name = "compile_fail"
@@ -142,6 +144,14 @@ required-features = ["compile_fail_tests"]
 name = "state_scenarios"
 path = "tests/state_scenarios/main.rs"
 required-features = ["state-stress"]
+
+# The branch and scope races through every order of their steps, or every one within a bound on
+# their preemptions: hundreds of thousands of orders, run by hand or from a scheduled job. Naming the
+# feature keeps them out of a plain `cargo test`, whose unit tests keep the targeted races.
+[[test]]
+name = "race_orders"
+path = "tests/race_orders/main.rs"
+required-features = ["race-orders"]
 
 [lints]
 workspace = true

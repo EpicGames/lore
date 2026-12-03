@@ -9,7 +9,6 @@ mod remote;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
 use lore_revision::branch::record;
 use lore_revision::branch::record::NamedRecord;
@@ -26,18 +25,10 @@ use lore_storage::StoreError;
 use lore_storage::test_util::StoreCall;
 
 use crate::branch::hooked_repository;
-use crate::branch::null_repository;
-use crate::helper::setup_test_execution;
-
-/// The scope id made of `byte`.
-fn scope_id(byte: u8) -> ScopeId {
-    ScopeId::from([byte; 16])
-}
-
-/// Runs `body` with the execution context a server request has.
-async fn scoped<F: Future>(body: F) -> F::Output {
-    Box::pin(LORE_CONTEXT.scope(setup_test_execution(), body)).await
-}
+use crate::race_fixture::null_repository;
+use crate::race_fixture::scope_id;
+use crate::race_fixture::scoped;
+use crate::scope_races;
 
 /// Creates scope `byte` named `name` in `repository`, by `creator` at 7. A create the scope's
 /// state refuses panics.
@@ -557,9 +548,9 @@ async fn an_old_name_a_stopped_rename_left_is_released_by_the_next_write() {
     scoped(async {
         let repository = null_repository().await;
         create(&repository, 1, "release").await.unwrap();
-        races::stop_at(
+        scope_races::stop_at(
             &repository,
-            races::Op::Rename(races::RACED, "shipped"),
+            scope_races::Op::Rename(scope_races::RACED, "shipped"),
             lore_revision::test_util::BranchStep::RenameReleasing,
         )
         .await;
@@ -589,9 +580,9 @@ async fn a_restore_releases_the_name_a_stopped_archive_left() {
     scoped(async {
         let repository = null_repository().await;
         create(&repository, 1, "release").await.unwrap();
-        races::stop_at(
+        scope_races::stop_at(
             &repository,
-            races::Op::Archive(races::RACED),
+            scope_races::Op::Archive(scope_races::RACED),
             lore_revision::test_util::BranchStep::ArchiveReleasing,
         )
         .await;
@@ -642,15 +633,15 @@ async fn a_stale_release_leaves_a_later_claim_of_the_name() {
 async fn a_repeated_create_claims_the_name_a_stopped_create_left_unclaimed() {
     scoped(async {
         let repository = null_repository().await;
-        races::stop_at(
+        scope_races::stop_at(
             &repository,
-            races::Op::Create(races::RACED, "release"),
+            scope_races::Op::Create(scope_races::RACED, "release"),
             lore_revision::test_util::BranchStep::CreateMetadataStored,
         )
         .await;
         assert_eq!(by_name(&repository, "release").await, None);
         assert_eq!(
-            by_id(&repository, races::RACED).await,
+            by_id(&repository, scope_races::RACED).await,
             Some(live(1, "release"))
         );
         assert_eq!(
@@ -677,15 +668,15 @@ async fn an_archive_releases_the_name_a_settled_restore_under_it_claimed() {
             .await
             .unwrap()
             .unwrap();
-        races::stop_at(
+        scope_races::stop_at(
             &repository,
-            races::Op::Restore(races::RACED, "release"),
+            scope_races::Op::Restore(scope_races::RACED, "release"),
             lore_revision::test_util::BranchStep::RestoreNameClaimed,
         )
         .await;
-        races::stop_at(
+        scope_races::stop_at(
             &repository,
-            races::Op::Archive(races::RACED),
+            scope_races::Op::Archive(scope_races::RACED),
             lore_revision::test_util::BranchStep::PendingRestoreSettled,
         )
         .await;

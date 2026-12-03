@@ -85,21 +85,13 @@ use crate::paged_remote::hooked_client_stores;
 use crate::paged_remote::paging_remote;
 use crate::paged_remote::remote_line;
 use crate::paged_remote::writing_client_on;
-
-fn branch_id(byte: u8) -> BranchId {
-    BranchId::from([byte; 16])
-}
-
-fn revision(byte: u8) -> Hash {
-    Hash::from([byte; 32])
-}
-
-fn branch_point(branch: u8, revision_byte: u8) -> BranchPoint {
-    BranchPoint {
-        branch: branch_id(branch),
-        revision: revision(revision_byte),
-    }
-}
+use crate::race_fixture::branch_id;
+use crate::race_fixture::branch_point;
+use crate::race_fixture::create_on;
+use crate::race_fixture::mapped;
+pub(crate) use crate::race_fixture::null_repository;
+use crate::race_fixture::revision;
+use crate::race_fixture::with_execution;
 
 /// Names bytes that are not metadata, stored in `repository`'s local store, as the metadata of
 /// `branch`, so a read of the local copy fails.
@@ -362,44 +354,6 @@ fn metadata_creator_matches_reads_the_creator_only_for_a_filter() {
     assert!(!metadata_creator_matches(Some("ana"), &creatorless));
     assert!(metadata_creator_matches(Some("ana"), &by_ana));
     assert!(!metadata_creator_matches(Some("Ana"), &by_ana));
-}
-
-/// Run a body with an execution context installed, which the revision store
-/// reads through `execution_context()`.
-async fn with_execution<F: Future>(body: F) -> F::Output {
-    let execution = Arc::new(lore_revision::interface::ExecutionContext::new_client(
-        lore_revision::interface::LoreGlobalArgs::default(),
-        lore_revision::relay::EventDispatcher::no_dispatch(),
-    ));
-    lore_base::runtime::LORE_CONTEXT
-        .scope(execution, body)
-        .await
-}
-
-/// A repository backed by in-memory stores and no remote, so every read has to
-/// come from the revisions the test wrote.
-pub(crate) async fn null_repository() -> Arc<RepositoryContext> {
-    let immutable_store = lore_storage::local::immutable_store::create(
-        None::<&str>,
-        lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
-        false,
-        lore_storage::ImmutableStoreSettings::default(),
-    )
-    .await
-    .expect("in-memory immutable store");
-    let mutable_store = lore_storage::local::mutable_store::create(
-        None::<&str>,
-        lore_storage::MutableStoreSettings::default(),
-        immutable_store.clone(),
-    )
-    .await
-    .expect("in-memory mutable store");
-
-    Arc::new(RepositoryContext::new_null_context(
-        immutable_store,
-        mutable_store,
-        allow_all_repositories(),
-    ))
 }
 
 /// Write a revision carrying nothing but its parent and number, which is all
@@ -1980,15 +1934,6 @@ async fn each_relayed_diff_item_is_held_once() {
 /// The name the name-claim tests claim, release and look up.
 const CLAIMED_NAME: &str = "claimed";
 
-/// The id the mapping of `name` holds in `repository`'s local store, `None` where it holds none.
-async fn mapped(repository: &Arc<RepositoryContext>, name: &str) -> Option<BranchId> {
-    match load_name_to_id_local(repository.clone(), name).await {
-        Ok(id) => Some(id),
-        Err(err) if err.is_branch_not_found() => None,
-        Err(err) => panic!("reading the mapping of {name}: {err:?}"),
-    }
-}
-
 /// Stores `latest` as the latest revision of the id derived from `name`, the shape of a branch
 /// that takes its id from its name.
 async fn store_derived_latest(repository: &Arc<RepositoryContext>, name: &str, latest: Hash) {
@@ -3088,29 +3033,6 @@ async fn create_root(
     name: &str,
 ) -> Result<BranchId, BranchError> {
     create_on(repository, id, name, Vec::new()).await
-}
-
-/// Creates the branch `id` named `name`, with `stack` as its branch points, with [`create`], as a
-/// file-system create does.
-async fn create_on(
-    repository: &Arc<RepositoryContext>,
-    id: BranchId,
-    name: &str,
-    stack: Vec<BranchPoint>,
-) -> Result<BranchId, BranchError> {
-    create(
-        repository.clone(),
-        &in_memory::token(),
-        id,
-        name,
-        default_category(),
-        "creator",
-        1,
-        stack,
-        false,
-        false,
-    )
-    .await
 }
 
 /// Writes the record of the root branch `id` named [`CLAIMED_NAME`] at a latest revision, claiming
