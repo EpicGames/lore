@@ -5001,6 +5001,14 @@ typedef struct lore_branch_diff_args_t {
   struct lore_string_t path;
   // Attempt to auto resolve conflicts
   uint8_t auto_resolve;
+  // Send each listed file's patch, where it has one, after the file's event
+  uint8_t file_diff;
+  // Number of unchanged context lines per unified-diff hunk
+  uint32_t context_lines;
+  // Treat lines that differ only in trailing whitespace as equal
+  uint8_t ignore_whitespace_eol;
+  // Collapse runs of internal whitespace to a single space for comparison
+  uint8_t ignore_whitespace_inline;
 } lore_branch_diff_args_t;
 
 // Arguments for applying write protection to a branch.
@@ -5837,6 +5845,14 @@ typedef struct lore_revision_diff_args_t {
   struct lore_string_t revision_target;
   // Repository-relative paths to restrict the diff to; empty for all
   struct lore_string_array_t paths;
+  // Send each listed file's patch, where it has one, after the file's event
+  uint8_t file_diff;
+  // Number of unchanged context lines per unified-diff hunk
+  uint32_t context_lines;
+  // Treat lines that differ only in trailing whitespace as equal
+  uint8_t ignore_whitespace_eol;
+  // Collapse runs of internal whitespace to a single space for comparison
+  uint8_t ignore_whitespace_inline;
 } lore_revision_diff_args_t;
 
 // Arguments for finding revisions by metadata or revision number.
@@ -7840,6 +7856,7 @@ void lore_branch_info_async(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_BRANCH_DIFF_CHANGE_END` | `lore_branch_diff_change_end_event_data_t` | Emitted after all changed files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_BEGIN` | `lore_branch_diff_conflict_begin_event_data_t` | Emitted before the list of conflicting files begins |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT` | `lore_branch_diff_conflict_event_data_t` | Emitted for each file that has a conflict between the two branches |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_BRANCH_DIFF_CHANGE` or `LORE_EVENT_BRANCH_DIFF_CONFLICT` with its patch, when `file_diff` is set and the file has a patch |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_END` | `lore_branch_diff_conflict_end_event_data_t` | Emitted after all conflict files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_END` | `lore_branch_diff_end_event_data_t` | Emitted after all diff results have been streamed |
 int32_t lore_branch_diff(const struct lore_global_args_t *globals,
@@ -7872,6 +7889,7 @@ int32_t lore_branch_diff(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_BRANCH_DIFF_CHANGE_END` | `lore_branch_diff_change_end_event_data_t` | Emitted after all changed files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_BEGIN` | `lore_branch_diff_conflict_begin_event_data_t` | Emitted before the list of conflicting files begins |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT` | `lore_branch_diff_conflict_event_data_t` | Emitted for each file that has a conflict between the two branches |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_BRANCH_DIFF_CHANGE` or `LORE_EVENT_BRANCH_DIFF_CONFLICT` with its patch, when `file_diff` is set and the file has a patch |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_END` | `lore_branch_diff_conflict_end_event_data_t` | Emitted after all conflict files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_END` | `lore_branch_diff_end_event_data_t` | Emitted after all diff results have been streamed |
 void lore_branch_diff_async(const struct lore_global_args_t *globals,
@@ -11855,6 +11873,7 @@ void lore_revision_info_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_REVISION_DIFF_FILE` | `lore_revision_diff_file_event_data_t` | Emitted for each file that differs between the two revisions |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_REVISION_DIFF_FILE` with its patch, when `file_diff` is set and the file has a patch |
 // | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 int32_t lore_revision_diff(const struct lore_global_args_t *globals,
                            const struct lore_revision_diff_args_t *args,
@@ -11881,6 +11900,7 @@ int32_t lore_revision_diff(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_REVISION_DIFF_FILE` | `lore_revision_diff_file_event_data_t` | Emitted for each file that differs between the two revisions |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_REVISION_DIFF_FILE` with its patch, when `file_diff` is set and the file has a patch |
 // | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 void lore_revision_diff_async(const struct lore_global_args_t *globals,
                               const struct lore_revision_diff_args_t *args,

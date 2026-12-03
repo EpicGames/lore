@@ -6440,16 +6440,16 @@ async fn search_common_ancestor_from_merges(
     })
 }
 
-/// Send the event that begins a branch diff, reporting the resolved branches
-/// and revisions being compared. Sent before the diff runs, so it precedes
-/// the diff's own diagnostics in the event stream.
-pub fn dispatch_diff_events(
+/// Send the events of a branch diff: the resolved branches and revisions being compared, then
+/// each change and each conflict, each followed by what `follow` sends for it.
+pub(crate) async fn dispatch_diff_events(
     diff: &DiffResult,
     source_branch: BranchId,
     source_branch_name: &str,
     target_branch: BranchId,
     target_branch_name: &str,
-) {
+    follow: &impl diff::FollowDiffItem,
+) -> Result<(), BranchError> {
     event::LoreEvent::BranchDiffBegin(LoreBranchDiffBeginEventData {
         source_branch,
         source_branch_name: source_branch_name.into(),
@@ -6471,6 +6471,7 @@ pub fn dispatch_diff_events(
             change: LoreBranchDiffNodeData::new(change),
         })
         .send();
+        follow.follow_change(change).await?;
     }
 
     event::LoreEvent::BranchDiffChangeEnd(LoreBranchDiffChangeEndEventData::default()).send();
@@ -6486,9 +6487,11 @@ pub fn dispatch_diff_events(
             target_change: LoreBranchDiffNodeData::new(&conflict.1),
         })
         .send();
+        follow.follow_conflict(conflict).await?;
     }
 
     event::LoreEvent::BranchDiffConflictEnd(LoreBranchDiffConflictEndEventData::default()).send();
 
     event::LoreEvent::BranchDiffEnd(LoreBranchDiffEndEventData::default()).send();
+    Ok(())
 }

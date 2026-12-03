@@ -49,6 +49,8 @@ use lore::revision;
 use lore::revision::LoreRevisionFindArgs;
 use parking_lot::Mutex;
 
+use super::file::FileDiffPatchArgs;
+use super::file::print_file_diff;
 use super::file::print_metadata;
 use super::file::user_ids_from_metadata;
 use crate::cli::EventCallbackExt;
@@ -255,6 +257,9 @@ pub struct RevisionDiffArgs {
     /// Path to a targets file
     #[clap(long, value_name = "file")]
     targets: Option<String>,
+
+    #[clap(flatten)]
+    patch: FileDiffPatchArgs,
 }
 
 #[derive(Subcommand)]
@@ -1555,6 +1560,10 @@ pub fn handle_revision_diff(globals: LoreGlobalArgs, args: &RevisionDiffArgs) ->
         revision_source: LoreString::from(&args.source),
         revision_target: LoreString::from(&args.target),
         paths,
+        file_diff: args.patch.file_diff.into(),
+        context_lines: args.patch.display.context,
+        ignore_whitespace_eol: args.patch.display.ignore_space_at_eol.into(),
+        ignore_whitespace_inline: args.patch.display.ignore_space_change.into(),
     };
 
     let _pager = Pager::new();
@@ -1583,6 +1592,12 @@ pub fn handle_revision_diff(globals: LoreGlobalArgs, args: &RevisionDiffArgs) ->
                     );
                 }
             }
+            LoreEvent::FileDiff(data) => print_file_diff(
+                data.path.as_str(),
+                data.patch.as_str(),
+                data.action,
+                &display_path,
+            ),
             LoreEvent::Complete(_) => {}
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);

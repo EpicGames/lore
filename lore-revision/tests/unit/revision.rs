@@ -26,6 +26,7 @@ use crate::fs::filesystem_provider::test_store_create;
 mod case_rename;
 mod deletion_walk;
 mod diff;
+mod diff_patches;
 mod fast_forward_merge;
 mod held_before_replacement;
 mod info;

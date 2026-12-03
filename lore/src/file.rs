@@ -189,13 +189,26 @@ async fn diff_impl(
         args.target_revision.into(),
         paths,
         args.diff3 != 0,
-        file::diff::DiffOptions {
-            context_lines: args.context_lines,
-            ignore_whitespace_eol: args.ignore_whitespace_eol != 0,
-            ignore_whitespace_inline: args.ignore_whitespace_inline != 0,
-        },
+        diff_options(
+            args.context_lines,
+            args.ignore_whitespace_eol,
+            args.ignore_whitespace_inline,
+        ),
     )
     .await
+}
+
+/// The options of a diff's patches, from the fields of a C API call's arguments that give them.
+pub(crate) fn diff_options(
+    context_lines: u32,
+    ignore_whitespace_eol: u8,
+    ignore_whitespace_inline: u8,
+) -> file::diff::DiffOptions {
+    file::diff::DiffOptions {
+        context_lines,
+        ignore_whitespace_eol: ignore_whitespace_eol != 0,
+        ignore_whitespace_inline: ignore_whitespace_inline != 0,
+    }
 }
 
 /// Arguments for clearing all metadata associated with a file.

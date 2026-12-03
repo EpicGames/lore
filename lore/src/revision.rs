@@ -1038,6 +1038,14 @@ pub struct LoreRevisionDiffArgs {
     pub revision_target: LoreString,
     /// Repository-relative paths to restrict the diff to; empty for all
     pub paths: LoreArray<LoreString>,
+    /// Send each listed file's patch, where it has one, after the file's event
+    pub file_diff: u8,
+    /// Number of unchanged context lines per unified-diff hunk
+    pub context_lines: u32,
+    /// Treat lines that differ only in trailing whitespace as equal
+    pub ignore_whitespace_eol: u8,
+    /// Collapse runs of internal whitespace to a single space for comparison
+    pub ignore_whitespace_inline: u8,
 }
 
 /// Computes the file-level differences between two revisions.
@@ -1059,6 +1067,7 @@ pub struct LoreRevisionDiffArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::RevisionDiffFile`](crate::interface::LoreEvent::RevisionDiffFile) | Emitted for each file that differs between the two revisions |
+/// | [`LoreEvent::FileDiff`](crate::interface::LoreEvent::FileDiff) | Emitted after a file's `RevisionDiffFile` event with its patch, when `file_diff` is set and the file has a patch |
 /// | [`LoreEvent::RevisionResolve`](crate::interface::LoreEvent::RevisionResolve) | Emitted when resolving a revision number |
 pub fn diff(
     globals: LoreGlobalArgs,
@@ -1076,43 +1085,86 @@ fn diff_local(
     repository_call_read(globals, callback, args, diff, diff_impl)
 }
 
-async fn diff_impl(
+/// Diffs the revisions `args` names, with patches where its `file_diff` is set. An empty target is
+/// the current revision.
+///
+/// Takes `args` apart before building the future, which holds only the fields it reads. Not an
+/// `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn diff_impl(
     repository: Arc<RepositoryContext>,
     args: LoreRevisionDiffArgs,
-) -> Result<(), revision::diff::DiffError> {
-    let paths = if !args.paths.is_empty() {
-        Some(
-            convert_user_paths(repository.require_path()?, args.paths)
-                .forward::<revision::diff::DiffError>("invalid path argument")?,
+) -> impl Future<Output = Result<(), revision::diff::DiffError>> {
+    let LoreRevisionDiffArgs {
+        revision_source,
+        revision_target,
+        paths,
+        file_diff,
+        context_lines,
+        ignore_whitespace_eol,
+        ignore_whitespace_inline,
+    } = args;
+    let options = (file_diff != 0).then(|| {
+        crate::file::diff_options(
+            context_lines,
+            ignore_whitespace_eol,
+            ignore_whitespace_inline,
         )
-    } else {
-        None
-    };
+    });
+    async move {
+        let paths = if !paths.is_empty() {
+            Some(
+                convert_user_paths(repository.require_path()?, paths)
+                    .forward::<revision::diff::DiffError>("invalid path argument")?,
+            )
+        } else {
+            None
+        };
 
-    let source_hash = revision::resolve_boxed(
-        repository.clone(),
-        args.revision_source.as_str(),
-        execution_context().globals().search_location(),
-    )
-    .await
-    .forward::<revision::diff::DiffError>("invalid revision")?;
-
-    // No target provided, use current revision
-    let target_hash = if args.revision_target.is_empty() {
-        lore_revision::instance::load_current_anchor_boxed(&repository)
-            .await
-            .map_or_default(|(revision, _branch)| revision)
-    } else {
-        revision::resolve_boxed(
+        let source_hash = revision::resolve_boxed(
             repository.clone(),
-            args.revision_target.as_str(),
+            revision_source.as_str(),
             execution_context().globals().search_location(),
         )
         .await
-        .forward::<revision::diff::DiffError>("invalid revision")?
-    };
+        .forward::<revision::diff::DiffError>("invalid revision")?;
 
-    lore_revision::revision::diff::diff_boxed(repository, source_hash, target_hash, paths).await
+        let target_hash = if revision_target.is_empty() {
+            lore_revision::instance::load_current_anchor_boxed(&repository)
+                .await
+                .map_or_default(|(revision, _branch)| revision)
+        } else {
+            revision::resolve_boxed(
+                repository.clone(),
+                revision_target.as_str(),
+                execution_context().globals().search_location(),
+            )
+            .await
+            .forward::<revision::diff::DiffError>("invalid revision")?
+        };
+
+        match options {
+            Some(options) => {
+                lore_revision::revision::diff::diff_with_patches_boxed(
+                    repository,
+                    source_hash,
+                    target_hash,
+                    paths,
+                    options,
+                )
+                .await
+            }
+            None => {
+                lore_revision::revision::diff::diff_boxed(
+                    repository,
+                    source_hash,
+                    target_hash,
+                    paths,
+                )
+                .await
+            }
+        }
+    }
 }
 
 /// Arguments for cherry-picking a revision onto the current branch.

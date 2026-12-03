@@ -60,6 +60,7 @@ use crate::fs::fuse::notifications::Invalidations;
 use crate::fs::fuse::notifications::Pending;
 use crate::fs::fuse::served::Served;
 use crate::fs::hold;
+use crate::infer::DIFFABLE_HEAD;
 use crate::lore::Hash;
 use crate::lore_debug;
 use crate::lore_error;
@@ -81,9 +82,6 @@ use crate::state::SerializedBlocks;
 use crate::state::State;
 use crate::state::Stop;
 use crate::util::path::RelativePath;
-
-/// How much of a file `infer_is_diffable` reads.
-const INFER_PREFIX: usize = 4096;
 
 /// The most an instance write hands one WRITE handler call.
 const WRITE_CHUNK: usize = 1 << 20;
@@ -2138,8 +2136,8 @@ impl InstanceOperation for FuseOperation {
             };
             let repository = self.filesystem.served().repository.clone();
             let len =
-                usize::try_from(entry.size).map_or(INFER_PREFIX, |size| size.min(INFER_PREFIX));
-            let mut buffer = [0u8; INFER_PREFIX];
+                usize::try_from(entry.size).map_or(DIFFABLE_HEAD, |size| size.min(DIFFABLE_HEAD));
+            let mut buffer = [0u8; DIFFABLE_HEAD];
             let options = crate::immutable::read_options_from_repository(&repository);
             self.filesystem
                 .scoped(crate::immutable::read_into(

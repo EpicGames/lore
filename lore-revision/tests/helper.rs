@@ -917,6 +917,23 @@ pub fn in_execution<F: std::future::Future<Output = ()> + Send + 'static>(
 /// A repository opened as the command line opens it, so a status run finds its branch and
 /// reads `ignore` as the `.loreignore` it holds, with `files` and one more file committed.
 /// The write token it holds is what lets a scan persist a node it creates.
+/// Drops the fragment at `hash` from `repository`'s store, so a read of it goes to the remote.
+#[allow(dead_code)]
+pub async fn drop_fragment(
+    repository: &lore_revision::repository::RepositoryContext,
+    hash: lore_base::types::Hash,
+) {
+    repository
+        .immutable_store()
+        .obliterate(
+            repository.id,
+            lore_base::types::Address::zero_context_hash(hash),
+            std::sync::Arc::default(),
+        )
+        .await
+        .expect("dropping the fragment");
+}
+
 #[allow(dead_code)]
 pub async fn committed_repository(
     ignore: &str,

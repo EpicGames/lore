@@ -247,6 +247,17 @@ pub struct FileDiffArgs {
     #[clap(long, action, required = false)]
     diff3: bool,
 
+    #[clap(flatten)]
+    display: FileDiffDisplayArgs,
+
+    #[clap(flatten)]
+    paths: FileOptionalPathsTargetsArgs,
+}
+
+/// The flags that set how a diff command computes each file's patch.
+#[derive(Args)]
+#[group(skip)]
+pub struct FileDiffDisplayArgs {
     /// Number of unchanged context lines to show around each hunk
     #[clap(
         long,
@@ -256,18 +267,35 @@ pub struct FileDiffArgs {
         value_parser = parse_context_lines,
         allow_negative_numbers = true
     )]
-    context: u32,
+    pub context: u32,
 
     /// Treat lines that differ only in trailing whitespace as unchanged
     #[clap(long, action, required = false)]
-    ignore_space_at_eol: bool,
+    pub ignore_space_at_eol: bool,
 
     /// Collapse runs of internal whitespace to a single space before comparing
     #[clap(long, action, required = false)]
-    ignore_space_change: bool,
+    pub ignore_space_change: bool,
+}
+
+/// The flags that add each listed file's patch to the output of a diff command. The display flags
+/// require `--file-diff`.
+#[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("file_diff_display")
+        .args(["context", "ignore_space_at_eol", "ignore_space_change"])
+        .multiple(true)
+        .requires("file_diff")
+))]
+pub struct FileDiffPatchArgs {
+    /// If given, also print the patch of each listed file that has one, as `lore file diff` prints
+    /// it: two-way for a revision diff, three-way for a branch diff. `-U`, `--ignore-space-at-eol`
+    /// and `--ignore-space-change` need it
+    #[clap(long, action, required = false)]
+    pub file_diff: bool,
 
     #[clap(flatten)]
-    paths: FileOptionalPathsTargetsArgs,
+    pub display: FileDiffDisplayArgs,
 }
 
 #[derive(clap::ValueEnum, Clone, Default)]
@@ -905,9 +933,9 @@ pub fn handle_file_diff(globals: LoreGlobalArgs, args: &FileDiffArgs) -> u8 {
         source_revision: LoreString::from(&args.source),
         target_revision: LoreString::from(&args.target),
         diff3: args.diff3 as u8,
-        context_lines: args.context,
-        ignore_whitespace_eol: args.ignore_space_at_eol as u8,
-        ignore_whitespace_inline: args.ignore_space_change as u8,
+        context_lines: args.display.context,
+        ignore_whitespace_eol: args.display.ignore_space_at_eol as u8,
+        ignore_whitespace_inline: args.display.ignore_space_change as u8,
     };
 
     let _pager = Pager::new();
@@ -916,53 +944,12 @@ pub fn handle_file_diff(globals: LoreGlobalArgs, args: &FileDiffArgs) -> u8 {
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::FileDiff(data) => {
-                // Always show unified diff patches for all actions
-                match data.action {
-                    LoreFileAction::Keep
-                    | LoreFileAction::Delete
-                    | LoreFileAction::Add
-                    | LoreFileAction::Move => {
-                        // Show patch content
-                        println!();
-                        println!(
-                            "{}{}{}",
-                            CommonStyles::HEADERS,
-                            display_path(data.path.as_str()),
-                            anstyle::Reset
-                        );
-                        let patch_str = data.patch.as_str();
-                        let patch_lines = patch_str.lines();
-                        for line in patch_lines {
-                            let style = if line.starts_with("<<<<<<<")
-                                || line.starts_with("|||||||")
-                                || line.starts_with("=======")
-                                || line.starts_with(">>>>>>>")
-                            {
-                                BranchStyles::CONFLICT
-                            } else {
-                                match line.chars().next() {
-                                    Some('+') => FileDiffStyles::ADDITIONS,
-                                    Some('-') => FileDiffStyles::DELETIONS,
-                                    None | Some(_) => FileDiffStyles::DEFAULT,
-                                }
-                            };
-                            println!("{}{}{}", style, line, anstyle::Reset);
-                        }
-                        println!();
-                    }
-                    LoreFileAction::Copy => {
-                        // Status format for Copy
-                        println!(
-                            "{}{}{} {}",
-                            FileActionStyle::from_action(data.action),
-                            data.action.as_string_short(),
-                            anstyle::Reset,
-                            display_path(data.path.as_str())
-                        );
-                    }
-                }
-            }
+            LoreEvent::FileDiff(data) => print_file_diff(
+                data.path.as_str(),
+                data.patch.as_str(),
+                data.action,
+                &display_path,
+            ),
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
             }
@@ -972,6 +959,56 @@ pub fn handle_file_diff(globals: LoreGlobalArgs, args: &FileDiffArgs) -> u8 {
     ));
 
     return run_command(globals, diff_args.into(), callback) as u8;
+}
+
+/// Prints the patch of a `FileDiff` event for the file at `path`, styled by line, under the path
+/// as `display_path` gives it, and a copied file as its status line.
+pub fn print_file_diff(
+    path: &str,
+    patch: &str,
+    action: LoreFileAction,
+    display_path: &impl Fn(&str) -> String,
+) {
+    match action {
+        LoreFileAction::Keep
+        | LoreFileAction::Delete
+        | LoreFileAction::Add
+        | LoreFileAction::Move => {
+            println!();
+            println!(
+                "{}{}{}",
+                CommonStyles::HEADERS,
+                display_path(path),
+                anstyle::Reset
+            );
+            for line in patch.lines() {
+                let style = if line.starts_with("<<<<<<<")
+                    || line.starts_with("|||||||")
+                    || line.starts_with("=======")
+                    || line.starts_with(">>>>>>>")
+                {
+                    BranchStyles::CONFLICT
+                } else {
+                    match line.chars().next() {
+                        Some('+') => FileDiffStyles::ADDITIONS,
+                        Some('-') => FileDiffStyles::DELETIONS,
+                        None | Some(_) => FileDiffStyles::DEFAULT,
+                    }
+                };
+                println!("{}{}{}", style, line, anstyle::Reset);
+            }
+            println!();
+        }
+        LoreFileAction::Copy => {
+            println!(
+                "{}{}{} {}",
+                FileActionStyle::from_action(action),
+                action.as_string_short(),
+                anstyle::Reset,
+                display_path(path)
+            );
+        }
+    }
 }
 
 pub fn handle_file_hash(globals: LoreGlobalArgs, args: &FileHashArgs) -> u8 {

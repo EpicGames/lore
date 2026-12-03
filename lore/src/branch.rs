@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use futures::future::Either;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_revision::branch;
@@ -203,6 +204,14 @@ pub struct LoreBranchDiffArgs {
     pub path: LoreString,
     /// Attempt to auto resolve conflicts
     pub auto_resolve: u8,
+    /// Send each listed file's patch, where it has one, after the file's event
+    pub file_diff: u8,
+    /// Number of unchanged context lines per unified-diff hunk
+    pub context_lines: u32,
+    /// Treat lines that differ only in trailing whitespace as equal
+    pub ignore_whitespace_eol: u8,
+    /// Collapse runs of internal whitespace to a single space for comparison
+    pub ignore_whitespace_inline: u8,
 }
 
 /// Computes the diff between two branches, reporting changed and conflicting files.
@@ -229,6 +238,7 @@ pub struct LoreBranchDiffArgs {
 /// | [`LoreEvent::BranchDiffChangeEnd`](crate::interface::LoreEvent::BranchDiffChangeEnd) | Emitted after all changed files have been reported |
 /// | [`LoreEvent::BranchDiffConflictBegin`](crate::interface::LoreEvent::BranchDiffConflictBegin) | Emitted before the list of conflicting files begins |
 /// | [`LoreEvent::BranchDiffConflict`](crate::interface::LoreEvent::BranchDiffConflict) | Emitted for each file that has a conflict between the two branches |
+/// | [`LoreEvent::FileDiff`](crate::interface::LoreEvent::FileDiff) | Emitted after a file's `BranchDiffChange` or `BranchDiffConflict` event with its patch, when `file_diff` is set and the file has a patch |
 /// | [`LoreEvent::BranchDiffConflictEnd`](crate::interface::LoreEvent::BranchDiffConflictEnd) | Emitted after all conflict files have been reported |
 /// | [`LoreEvent::BranchDiffEnd`](crate::interface::LoreEvent::BranchDiffEnd) | Emitted after all diff results have been streamed |
 pub fn diff(
@@ -239,19 +249,40 @@ pub fn diff(
     dispatch_call(globals, args, callback, diff_local)
 }
 
+/// Runs [`diff`] in this process. The path with patches is boxed: only a call with `file_diff` set
+/// takes it, once per call.
 fn diff_local(
     globals: LoreGlobalArgs,
     args: LoreBranchDiffArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
     repository_call_read(globals, callback, args, diff, move |repository, args| {
-        lore_revision::branch::diff::diff(
-            repository,
-            args.source.to_string(),
-            args.target.to_string(),
-            args.path.to_string(),
-            args.auto_resolve != 0,
-        )
+        let source = args.source.to_string();
+        let target = args.target.to_string();
+        let path = args.path.to_string();
+        let auto_resolve = args.auto_resolve != 0;
+        if args.file_diff == 0 {
+            Either::Left(lore_revision::branch::diff::diff(
+                repository,
+                source,
+                target,
+                path,
+                auto_resolve,
+            ))
+        } else {
+            Either::Right(Box::pin(lore_revision::branch::diff::diff_with_patches(
+                repository,
+                source,
+                target,
+                path,
+                auto_resolve,
+                crate::file::diff_options(
+                    args.context_lines,
+                    args.ignore_whitespace_eol,
+                    args.ignore_whitespace_inline,
+                ),
+            )))
+        }
     })
 }
 

@@ -7,7 +7,6 @@ use lore_revision::infer::SCAN_WINDOW;
 use lore_revision::infer::infer_is_conflicted;
 use lore_revision::infer::infer_is_diffable_by_slice;
 use lore_revision::infer::infer_is_upackage_by_slice;
-use lore_revision::infer::infer_is_utf8_by_slice;
 use lore_storage::ContentSource;
 
 /// A file holding `contents`, alive for as long as the returned directory is.
@@ -20,30 +19,48 @@ fn file_holding(contents: &[u8]) -> (lore_base::test_util::TempDir, PathBuf) {
 }
 
 #[test]
-fn is_utf8() {
+fn utf8_is_diffable_and_invalid_utf8_is_not() {
     let one_sparkle_heart = vec![240, 159, 146, 150];
     assert!(
-        infer_is_utf8_by_slice(&one_sparkle_heart),
-        "One sparkle heart is UTF-8"
+        infer_is_diffable_by_slice(&one_sparkle_heart),
+        "One sparkle heart is diffable"
     );
 
     let two_sparkle_hearts = vec![240, 159, 146, 150, 240, 159, 146, 150];
     assert!(
-        infer_is_utf8_by_slice(&two_sparkle_hearts),
-        "Two sparkle hearts are UTF-8"
-    );
-
-    let two_sparkle_hearts_truncated = vec![240, 159, 146, 150, 240, 159, 146];
-    assert!(
-        !infer_is_utf8_by_slice(&two_sparkle_hearts_truncated),
-        "Two sparkle hearts with the last one truncated does not count as UTF-8"
+        infer_is_diffable_by_slice(&two_sparkle_hearts),
+        "Two sparkle hearts are diffable"
     );
 
     let three_sparkle_heart_invalid = vec![240, 159, 146, 150, 240, 159, 240, 159, 146, 150];
     assert!(
-        !infer_is_utf8_by_slice(&three_sparkle_heart_invalid),
-        "Three sparkle hearts with the middle one being invalid does not count as UTF-8"
+        !infer_is_diffable_by_slice(&three_sparkle_heart_invalid),
+        "Three sparkle hearts with the middle one cut short are not diffable"
     );
+}
+
+/// Text ending in bytes that start no character is not diffable.
+#[test]
+fn text_ending_in_bytes_that_start_no_character_is_not_diffable() {
+    for ending in [&b"\xFF"[..], b"\xFF\xFF", b"\x80"] {
+        let bytes = [&b"line\n"[..], ending].concat();
+        assert!(!infer_is_diffable_by_slice(&bytes), "{bytes:?}");
+    }
+}
+
+/// Text cut inside its last character, as a read of a file's first bytes can cut it, is diffable,
+/// for a character of each encoded length.
+#[test]
+fn text_cut_inside_its_last_character_is_diffable() {
+    for character in ["\u{e9}", "\u{20ac}", "\u{1f496}"] {
+        let text = format!("line\n{character}");
+        for cut in 1..character.len() {
+            assert!(
+                infer_is_diffable_by_slice(&text.as_bytes()[..text.len() - cut]),
+                "{character:?} cut {cut} bytes short"
+            );
+        }
+    }
 }
 
 #[test]

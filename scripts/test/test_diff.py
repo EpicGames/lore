@@ -6,11 +6,22 @@ import os
 import pytest
 
 from error_types import ImproperArgumentsError
+from error_types import LoreException
 from lore import Lore
 from lore_parsers import parse_jsonl
 from lore_parsers import parse_status_json
 
 logger = logging.getLogger(__name__)
+
+# The exit status of a command line clap refuses.
+USAGE_EXIT = 2
+
+# Each display flag of the diff commands, as the `Lore` helpers take it.
+DISPLAY_FLAGS = [
+    {"context": 0},
+    {"ignore_space_at_eol": True},
+    {"ignore_space_change": True},
+]
 
 
 @pytest.mark.smoke
@@ -2085,3 +2096,120 @@ def test_branch_diff_lists_a_file_the_branch_added_again(new_lore_repo):
 
     assert added_again in output, output
     assert "Top.txt" not in output, output
+
+
+def _without_lines(output: str, listed: str) -> list[str]:
+    """The lines of `output` without the lines of `listed`, which `output` holds in order."""
+    remaining = listed.splitlines()
+    kept = []
+    for line in output.splitlines():
+        if remaining and line == remaining[0]:
+            remaining.pop(0)
+        else:
+            kept.append(line)
+    assert not remaining, f"{remaining} missing from:\n{output}"
+    return kept
+
+
+@pytest.mark.smoke
+def test_revision_diff_file_diff_prints_the_file_diff_patches(new_lore_repo):
+    """`lore revision diff --file-diff` prints, besides each listed file, the patch
+    `lore file diff` prints for the same revisions under each display flag, and
+    each flag changes the output. A display flag without `--file-diff` is a usage
+    error."""
+    repo: Lore = new_lore_repo()
+    lines = [f"Line {i:02d}\n" for i in range(1, 11)]
+    repo.write_commit_push(
+        "Base",
+        {"kept.txt": lines, "eol.txt": "alpha\n", "inline.txt": "alpha beta\n"},
+        offline=True,
+    )
+    base = repo.revision_info(offline=True).signature
+    edited = list(lines)
+    edited[4] = "Line 05 (modified)\n"
+    repo.write_commit_push(
+        "Edit",
+        {
+            "kept.txt": edited,
+            "eol.txt": "alpha  \n",
+            "inline.txt": "alpha   beta\n",
+            "added.txt": "added\n",
+        },
+        offline=True,
+    )
+    target = repo.revision_info(offline=True).signature
+
+    listed = repo.revision_diff(base, target=target, offline=True)
+    outputs = []
+    for options in [{}] + DISPLAY_FLAGS:
+        patched = repo.revision_diff(
+            base, target=target, file_diff=True, offline=True, **options
+        )
+        patches = repo.file_diff(source=base, target=target, offline=True, **options)
+        assert _without_lines(patched, listed) == patches.splitlines(), patched
+        outputs.append(patched)
+    assert len(set(outputs)) == len(outputs), outputs
+
+    for flag in DISPLAY_FLAGS:
+        with pytest.raises(LoreException) as failure:
+            repo.revision_diff(base, target=target, offline=True, **flag)
+        assert failure.value.returncode == USAGE_EXIT, flag
+
+
+@pytest.mark.smoke
+def test_branch_diff_file_diff_prints_the_file_diff3_patches(new_lore_repo):
+    """`lore branch diff --file-diff` prints, besides each listed file, the patch
+    `lore file diff --diff3` prints from the target branch's latest to the source
+    branch's under each display flag, and each flag changes the output. A display
+    flag without `--file-diff` is a usage error."""
+    repo: Lore = new_lore_repo()
+    lines = "".join(f"Line {i:02d}\n" for i in range(1, 11))
+    repo.write_commit_push(
+        "Base",
+        {
+            "feature.txt": lines,
+            "eol.txt": "alpha\n",
+            "inline.txt": "alpha beta\n",
+            "main.txt": "one\n",
+        },
+        offline=True,
+    )
+    repo.branch_create("feature", offline=True)
+    repo.write_commit_push(
+        "Feature",
+        {
+            "feature.txt": lines.replace("Line 05", "Line 05 (feature)"),
+            "eol.txt": "alpha  \n",
+            "inline.txt": "alpha   beta\n",
+            "added.txt": "added\n",
+        },
+        offline=True,
+    )
+    feature = repo.revision_info(offline=True).signature
+    repo.branch_switch("main", offline=True)
+    repo.write_commit_push("Main", {"main.txt": "main\n"}, offline=True)
+    main = repo.revision_info(offline=True).signature
+
+    listed = repo.branch_diff("main", source="feature", offline=True)
+    outputs = []
+    for options in [{}] + DISPLAY_FLAGS:
+        patched = repo.branch_diff(
+            "main", source="feature", file_diff=True, offline=True, **options
+        )
+        patches = repo.file_diff(
+            ["added.txt", "eol.txt", "feature.txt", "inline.txt"],
+            source=main,
+            target=feature,
+            diff3=True,
+            offline=True,
+            **options,
+        )
+        assert "+Line 05 (feature)" in patches, patches
+        assert _without_lines(patched, listed) == patches.splitlines(), patched
+        outputs.append(patched)
+    assert len(set(outputs)) == len(outputs), outputs
+
+    for flag in DISPLAY_FLAGS:
+        with pytest.raises(LoreException) as failure:
+            repo.branch_diff("main", source="feature", offline=True, **flag)
+        assert failure.value.returncode == USAGE_EXIT, flag

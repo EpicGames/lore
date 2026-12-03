@@ -994,6 +994,14 @@ revision
 
 * `--source <source>` — Name of the source branch
 * `--auto-resolve` — Attempt to auto resolve conflicts if true
+* `--file-diff` — If given, also print the patch of each listed file that has one, as `lore file diff` prints it:
+  two-way for a revision diff, three-way for a branch diff. `-U`, `--ignore-space-at-eol` and `--ignore-space-change`
+  need it
+* `-U`, `--context <n>` — Number of unchanged context lines to show around each hunk
+
+  Default value: `3`
+* `--ignore-space-at-eol` — Treat lines that differ only in trailing whitespace as unchanged
+* `--ignore-space-change` — Collapse runs of internal whitespace to a single space before comparing
 
 ## `lore branch archive`
 
@@ -1265,6 +1273,14 @@ Diff two revisions
 * `--target <revision_target>` — Target revision to compare, by default the current revision
 * `--path <PATH>` — Optional path in repository
 * `--targets <file>` — Path to a targets file
+* `--file-diff` — If given, also print the patch of each listed file that has one, as `lore file diff` prints it:
+  two-way for a revision diff, three-way for a branch diff. `-U`, `--ignore-space-at-eol` and `--ignore-space-change`
+  need it
+* `-U`, `--context <n>` — Number of unchanged context lines to show around each hunk
+
+  Default value: `3`
+* `--ignore-space-at-eol` — Treat lines that differ only in trailing whitespace as unchanged
+* `--ignore-space-change` — Collapse runs of internal whitespace to a single space before comparing
 
 ## `lore revision find`
 

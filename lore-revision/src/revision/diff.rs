@@ -10,6 +10,9 @@ use crate::change::NodeChange;
 use crate::diff;
 use crate::errors::*;
 use crate::event;
+use crate::file;
+use crate::file::diff::DiffOptions;
+use crate::file::diff::DiffSide;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::link;
@@ -132,14 +135,79 @@ fn link_path_in_scope(link_path: &str, paths: Option<&[RelativePath]>) -> bool {
     })
 }
 
+/// What a revision diff sends after the `RevisionDiffFile` event of each change.
+#[lore_macro::test_pub]
+pub(crate) trait FollowChange: Sync {
+    /// Sends what follows the event of `change`, a change from `source` to `target`.
+    fn follow(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        source: &Arc<State>,
+        target: &Arc<State>,
+        change: &NodeChange,
+    ) -> impl Future<Output = Result<(), DiffError>> + Send;
+}
+
+/// Sends nothing after a change's event.
+#[lore_macro::test_pub]
+pub(crate) struct NoPatch;
+
+impl FollowChange for NoPatch {
+    async fn follow(
+        &self,
+        _repository: &Arc<RepositoryContext>,
+        _source: &Arc<State>,
+        _target: &Arc<State>,
+        _change: &NodeChange,
+    ) -> Result<(), DiffError> {
+        Ok(())
+    }
+}
+
+/// Sends the `FileDiff` event of a change's file, its unified diff under the options.
+struct UnifiedPatch(DiffOptions);
+
+impl FollowChange for UnifiedPatch {
+    fn follow(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        source: &Arc<State>,
+        target: &Arc<State>,
+        change: &NodeChange,
+    ) -> impl Future<Output = Result<(), DiffError>> + Send {
+        futures::FutureExt::map(
+            file::diff::emit_unified_diffs(
+                repository.clone(),
+                source,
+                DiffSide::Revision(target),
+                std::slice::from_ref(change),
+                &[],
+                self.0,
+            ),
+            |diffed| diffed.forward::<DiffError>("diffing the file's content"),
+        )
+    }
+}
+
 /// Calculate the difference between two revisions, as the set of changes that describe
 /// going from revision 'source' to revision 'target', optionally filtered by a set of paths
 #[lore_macro::test_pub]
-pub(crate) async fn diff(
+pub(crate) fn diff(
     repository: Arc<RepositoryContext>,
     source: Hash,
     target: Hash,
     paths: Option<Vec<RelativePath>>,
+) -> impl Future<Output = Result<(), DiffError>> {
+    diff_following(repository, source, target, paths, NoPatch)
+}
+
+/// [`diff`], with each change's event followed by what `follow` sends for it.
+async fn diff_following(
+    repository: Arc<RepositoryContext>,
+    source: Hash,
+    target: Hash,
+    paths: Option<Vec<RelativePath>>,
+    follow: impl FollowChange,
 ) -> Result<(), DiffError> {
     let state_source = State::deserialize(repository.clone(), source)
         .await
@@ -187,15 +255,21 @@ pub(crate) async fn diff(
         .send();
     }
 
-    send_file_changes(diff).await
+    send_file_changes(&repository, &state_source, &state_target, diff, &follow).await
 }
 
 /// Sends a `RevisionDiffFile` event for each change, reading from each side's node whether it is
-/// a file.
+/// a file, and after each what `follow` sends for the change.
 ///
 /// Reads the changes by reference, so it holds no change across the node reads.
 #[lore_macro::test_pub]
-async fn send_file_changes(diff: Vec<NodeChange>) -> Result<(), DiffError> {
+async fn send_file_changes(
+    repository: &Arc<RepositoryContext>,
+    source: &Arc<State>,
+    target: &Arc<State>,
+    diff: Vec<NodeChange>,
+    follow: &impl FollowChange,
+) -> Result<(), DiffError> {
     for change in &diff {
         let mut old_is_file = false;
         if change.from.mapping.node != INVALID_NODE {
@@ -223,6 +297,8 @@ async fn send_file_changes(diff: Vec<NodeChange>) -> Result<(), DiffError> {
             new_is_file,
         ))
         .send();
+
+        follow.follow(repository, source, target, change).await?;
     }
 
     Ok(())
@@ -236,4 +312,22 @@ pub fn diff_boxed(
     paths: Option<Vec<RelativePath>>,
 ) -> crate::BoxFuture<'static, Result<(), DiffError>> {
     Box::pin(diff(repository, source, target, paths))
+}
+
+/// [`diff`], with each change's event followed by the `FileDiff` event of its file, where the file
+/// has a unified diff under `options`. Boxed for cross-crate use.
+pub fn diff_with_patches_boxed(
+    repository: Arc<RepositoryContext>,
+    source: Hash,
+    target: Hash,
+    paths: Option<Vec<RelativePath>>,
+    options: DiffOptions,
+) -> crate::BoxFuture<'static, Result<(), DiffError>> {
+    Box::pin(diff_following(
+        repository,
+        source,
+        target,
+        paths,
+        UnifiedPatch(options),
+    ))
 }

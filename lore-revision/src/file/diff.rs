@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use lore_base::types::FRAGMENT_SIZE_THRESHOLD;
 use lore_error_set::prelude::*;
 use serde::Serialize;
 
@@ -17,6 +18,7 @@ use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
 use crate::immutable::read_options_from_repository;
+use crate::infer::DIFFABLE_HEAD;
 use crate::infer::infer_is_diffable_by_slice;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
@@ -120,11 +122,27 @@ pub struct DiffOptions {
 /// Only the target of a diff against the working tree reads from the tree, so an operation is
 /// opened for the output of such a diff alone and not around the whole of it: calculating the
 /// changes against the filesystem opens one of its own, and a filesystem holds one at a time.
+#[lore_macro::test_pub]
 #[derive(Clone, Copy)]
-enum DiffSide<'a> {
+pub(crate) enum DiffSide<'a> {
     Revision(&'a Arc<State>),
     Working(&'a Arc<InstanceOperationImpl>),
 }
+
+/// The names the labels of a three-way diff's conflicts give its two sides.
+#[derive(Clone, Copy)]
+pub(crate) struct Diff3SideNames {
+    /// The name of the side read from the source state.
+    pub(crate) source: &'static str,
+    /// The name of the side read from the target.
+    pub(crate) target: &'static str,
+}
+
+/// The names the labels of a three-way file diff's conflicts give its sides.
+const SIDE_NAMES: Diff3SideNames = Diff3SideNames {
+    source: "source",
+    target: "target",
+};
 
 impl<'a> DiffSide<'a> {
     /// The revision the side reads from, and `None` for the working tree, which names none.
@@ -436,6 +454,7 @@ async fn file_diff3(
             &state_base,
             &diff_result.conflicts,
             &paths,
+            &SIDE_NAMES,
             options,
         )
         .await
@@ -454,9 +473,12 @@ async fn file_diff3(
 
 /// Emit diffs for non-conflicting changes in diff3 mode.
 ///
-/// If only the target branch modified a file, emits a base-to-target diff.
-/// If both branches modified it without conflict, merges and diffs source to merge result.
-async fn emit_diff3_changes(
+/// A file whose content in `state_source` is the base's gets the patch from the base to `target`;
+/// one both sides changed gets the patch from `state_source` to the clean merge of the two. An add
+/// or a move whose file `target` does not hold at its path is one the side `state_source` reads
+/// made alone, which merging leaves as it is, and gets no patch.
+#[lore_macro::test_pub]
+pub(crate) async fn emit_diff3_changes(
     repository: Arc<RepositoryContext>,
     state_source: &Arc<State>,
     target: DiffSide<'_>,
@@ -472,7 +494,7 @@ async fn emit_diff3_changes(
             if !move_matches_paths(paths, change.path(), from_path) {
                 continue;
             }
-            emit_move_diff(
+            match emit_move_diff(
                 repository.clone(),
                 DiffSide::Revision(state_base),
                 target,
@@ -480,7 +502,11 @@ async fn emit_diff3_changes(
                 change.path(),
                 options,
             )
-            .await?;
+            .await
+            {
+                Err(err) if err.is_file_not_found() => {}
+                result => result?,
+            }
             continue;
         }
 
@@ -506,7 +532,11 @@ async fn emit_diff3_changes(
             DiffContent::empty()
         };
         let target_content = if is_to_file {
-            diff_read_file(repository.clone(), target, change.path()).await?
+            match diff_read_file(repository.clone(), target, change.path()).await {
+                Ok(content) => content,
+                Err(err) if err.is_file_not_found() => continue,
+                Err(err) => return Err(err),
+            }
         } else {
             DiffContent::empty()
         };
@@ -604,15 +634,20 @@ async fn emit_diff3_changes(
 
 /// Emit three-way merge output for conflicting changes in diff3 mode.
 ///
-/// Conflict pairs use `branch::diff3`'s internal convention (swapped from CLI):
-/// `source_change` corresponds to CLI `--target`, `target_change` to CLI `--source`.
-async fn emit_diff3_conflicts(
+/// Each pair holds the change of the side `target` reads, then the change of the side
+/// `state_source` reads, and each side is read at the path where it holds the file: the base where
+/// it stood, each other side at its own change's path. The merge takes `state_source`'s content as
+/// its first side and `target`'s as its second, and `names` names the two sides in the labels of
+/// each conflict's patch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn emit_diff3_conflicts(
     repository: Arc<RepositoryContext>,
     state_source: &Arc<State>,
     target: DiffSide<'_>,
     state_base: &Arc<State>,
     conflicts: &[(NodeChange, NodeChange)],
     paths: &[RelativePath],
+    names: &Diff3SideNames,
     options: DiffOptions,
 ) -> Result<(), DiffError> {
     for (source_change, target_change) in conflicts {
@@ -633,21 +668,23 @@ async fn emit_diff3_conflicts(
         let target_has_file = source_change.to.flags.contains(NodeFlags::File);
         let source_has_file = target_change.to.flags.contains(NodeFlags::File);
 
-        let base = if base_has_file {
+        let source = if source_has_file {
             diff_read_file(
                 repository.clone(),
-                DiffSide::Revision(state_base),
-                source_change.path(),
+                DiffSide::Revision(state_source),
+                target_change.path(),
             )
             .await?
         } else {
             DiffContent::empty()
         };
-        let source = if source_has_file {
+        let base = if base_has_file {
             diff_read_file(
                 repository.clone(),
-                DiffSide::Revision(state_source),
-                source_change.path(),
+                DiffSide::Revision(state_base),
+                source_change
+                    .relocated_from()
+                    .unwrap_or(source_change.path()),
             )
             .await?
         } else {
@@ -665,13 +702,12 @@ async fn emit_diff3_conflicts(
             continue;
         }
 
-        let source_label = format!("source@{}", state_source.revision_number());
+        let source_label = format!("{}@{}", names.source, state_source.revision_number());
         let target_label = match target.revision() {
-            Some(state_target) => format!("target@{}", state_target.revision_number()),
-            None => "target".to_string(),
+            Some(state_target) => format!("{}@{}", names.target, state_target.revision_number()),
+            None => names.target.to_string(),
         };
 
-        // mine = CLI --source, theirs = CLI --target
         match merge3_text(
             base.text(),
             source.text(),
@@ -707,7 +743,10 @@ async fn emit_diff3_conflicts(
     Ok(())
 }
 
-async fn emit_unified_diffs(
+/// Emit a `FileDiff` event for each file of `changes` that `paths` names, or of every change
+/// where `paths` is empty, that has a patch from its content in `state_source` to its content in
+/// `target`.
+pub(crate) async fn emit_unified_diffs(
     repository: Arc<RepositoryContext>,
     state_source: &Arc<State>,
     target: DiffSide<'_>,
@@ -1196,21 +1235,23 @@ impl DiffContent {
     }
 }
 
-/// Build display content from raw bytes.
+/// Whether `bytes`, a file's content or its first [`DIFFABLE_HEAD`] bytes, show as text in a diff.
 ///
-/// An empty buffer (an absent side) is text, not binary. UTF-16 BOM input is
-/// exempt from the binary check: `decode_text_for_display` renders it as
-/// readable text, and the diff path intentionally shows UTF-16 as text — unlike
-/// the merge path, where `infer_is_diffable_by_slice` treats UTF-16 as binary
-/// to preserve bytes. Everything else (null bytes, non-text MIME, Unreal
-/// packages, invalid UTF-8) is classified as binary, and its bytes are never
-/// decoded.
+/// An empty buffer (an absent side) is text, and so is UTF-16 with a byte order mark, which
+/// `decode_text_for_display` renders as text. Everything else `infer_is_diffable_by_slice` rejects
+/// (non-text MIME, Unreal packages, invalid UTF-8) is binary.
+fn shows_as_text(bytes: &[u8]) -> bool {
+    bytes.is_empty() || is_utf16_bom(bytes) || infer_is_diffable_by_slice(bytes)
+}
+
+/// Build display content from raw bytes, binary where they don't show as text, whose bytes are
+/// never decoded.
 #[lore_macro::test_pub]
 fn make_diff_content(bytes: &[u8]) -> DiffContent {
-    if !bytes.is_empty() && !is_utf16_bom(bytes) && !infer_is_diffable_by_slice(bytes) {
-        DiffContent::Binary
-    } else {
+    if shows_as_text(bytes) {
         DiffContent::Text(decode_text_for_display(bytes).into_owned())
+    } else {
+        DiffContent::Binary
     }
 }
 
@@ -1233,26 +1274,31 @@ async fn diff_read_file(
         }
     };
 
-    let (node, (repository, state)) = state
+    let found = match state
         .locate_node(repository.clone(), relative_path.as_str())
         .await
-        .map_err(|err| {
-            forward_refusal_or(err, "finding the file to diff", |_err| {
-                DiffError::from(FileNotFound {
-                    resource: relative_path.to_string(),
-                })
-            })
-        })?
-        .held((repository, state.clone()))
-        .into_parts();
+    {
+        Err(err) if err.is_node_not_found() => {
+            return Err(FileNotFound {
+                resource: relative_path.to_string(),
+            }
+            .into());
+        }
+        found => found.forward::<DiffError>("finding the file to diff")?,
+    };
+    let (node, (repository, state)) = found.held((repository, state.clone())).into_parts();
 
     read_node_content(repository, &state, node, relative_path).await
 }
 
 /// Read and classify the content of one file node in a revision.
 ///
-/// The read falls through to the remote, so a sparse instance holding no local
-/// payload still answers. `relative_path` names the file in the errors alone.
+/// The read falls through to the remote, so a sparse instance holding no local payload still
+/// answers. A file larger than [`FRAGMENT_SIZE_THRESHOLD`], which the store holds as several
+/// fragments, has its first [`DIFFABLE_HEAD`] bytes read first, and one they show as binary is
+/// read no further. A smaller file is read whole once: the store may hold it as one fragment,
+/// which a read of part of it decodes whole. `relative_path` names the file in the errors alone.
+#[lore_macro::test_pub]
 pub(crate) async fn read_node_content(
     repository: Arc<RepositoryContext>,
     state: &Arc<State>,
@@ -1268,6 +1314,21 @@ pub(crate) async fn read_node_content(
         return Err(DiffError::internal(format!(
             "The given path is not a file: {relative_path}"
         )));
+    }
+
+    if node.size > FRAGMENT_SIZE_THRESHOLD as u64
+        && !shows_as_text(
+            &immutable::read(
+                repository.clone(),
+                node.address,
+                Some(0..DIFFABLE_HEAD),
+                read_options_from_repository(&repository).with_decompress(),
+            )
+            .await
+            .forward::<DiffError>("Failed reading data for diff")?,
+        )
+    {
+        return Ok(DiffContent::Binary);
     }
 
     let content = immutable::read(

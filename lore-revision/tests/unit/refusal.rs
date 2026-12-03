@@ -99,6 +99,7 @@ use crate::helper::TestRepository;
 use crate::helper::committed_repository;
 use crate::helper::create_branch_on_instance;
 use crate::helper::default_repository_creation_args;
+use crate::helper::drop_fragment;
 use crate::helper::in_memory;
 use crate::helper::path_arguments;
 use crate::helper::relative_path;
@@ -1777,19 +1778,6 @@ async fn start_from_merge(repository: &Arc<RepositoryContext>, revision: Hash, m
     lore_revision::instance::store_current_anchor(repository, merge)
         .await
         .expect("moving the instance to the merge");
-}
-
-/// Drops the fragment at `hash` from `repository`'s store, so a read of it goes to the remote.
-async fn drop_fragment(repository: &RepositoryContext, hash: Hash) {
-    repository
-        .immutable_store()
-        .obliterate(
-            repository.id,
-            Address::zero_context_hash(hash),
-            Arc::default(),
-        )
-        .await
-        .expect("dropping the fragment");
 }
 
 /// A reset to where a file was last merged from a branch reads the revisions the file was in,

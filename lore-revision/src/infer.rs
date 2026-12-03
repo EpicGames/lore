@@ -16,6 +16,9 @@ async fn infer_into_buffer(source: &ContentSource<'_>, max: u64) -> io::Result<b
     handle.read_all(std::cmp::min(max, size) as usize).await
 }
 
+/// How much of a file's content the checks for diffable content read.
+pub const DIFFABLE_HEAD: usize = 4 * 1024;
+
 pub fn infer_type_by_slice(buffer: &[u8]) -> Option<&str> {
     // Is it containing a magic marker known to the infer crate?
     if let Some(kind) = infer::get(buffer) {
@@ -25,28 +28,17 @@ pub fn infer_type_by_slice(buffer: &[u8]) -> Option<&str> {
     None
 }
 
-pub fn infer_is_utf8_by_slice(buffer: &[u8]) -> bool {
-    // Is it containing a valid utf8 string?
-    std::str::from_utf8(buffer).is_ok()
-}
-
+/// Whether `buffer` begins with the Unreal package tag, in either byte order.
 pub fn infer_is_upackage_by_slice(buffer: &[u8]) -> bool {
-    // Is it containing an unreal magic marker?
-    if buffer.len() >= 4 {
-        let package_file_tag = vec![0x9E, 0x2A, 0x83, 0xC1];
-        if buffer[..4] == package_file_tag {
-            return true;
-        }
-
-        let package_file_tag_swapped = vec![0xC1, 0x83, 0x2A, 0x9E];
-        if buffer[..4] == package_file_tag_swapped {
-            return true;
-        }
-    }
-
-    false
+    matches!(
+        buffer.get(..4),
+        Some([0x9E, 0x2A, 0x83, 0xC1] | [0xC1, 0x83, 0x2A, 0x9E])
+    )
 }
 
+/// Whether `buffer`, a file's content or its first bytes, is text to diff: not empty, not an
+/// Unreal package, of no MIME type but HTML, shell script and XML, and UTF-8, where a character
+/// cut short at the end of `buffer` counts.
 pub fn infer_is_diffable_by_slice(buffer: &[u8]) -> bool {
     // Check if it's an unreal asset.
     if infer_is_upackage_by_slice(buffer) {
@@ -62,20 +54,8 @@ pub fn infer_is_diffable_by_slice(buffer: &[u8]) -> bool {
         return false;
     }
 
-    // Check if it's a utf8 string.
-    // Do this on substrings to disregard utf8 truncation at the end of the buffer.
-    for n in 0..3 {
-        let len = buffer.len() - n;
-        if len == 0 {
-            return false;
-        }
-
-        if infer_is_utf8_by_slice(&buffer[..len]) {
-            return true;
-        }
-    }
-
-    false
+    !buffer.is_empty()
+        && std::str::from_utf8(buffer).map_or_else(|cut| cut.error_len().is_none(), |_| true)
 }
 
 /// Check if conflict markers are present in line.
@@ -258,7 +238,6 @@ async fn holds_conflict_markers(handle: &ContentHandle, file_size: u64) -> io::R
 ///
 /// * `source` - Where the content to check is read from.
 pub async fn infer_is_diffable(source: &ContentSource<'_>) -> io::Result<bool> {
-    // Inspect the first 4 KiB of the content at most.
-    let buffer = infer_into_buffer(source, 4 * 1024).await?;
+    let buffer = infer_into_buffer(source, DIFFABLE_HEAD as u64).await?;
     Ok(infer_is_diffable_by_slice(buffer.as_ref()))
 }
