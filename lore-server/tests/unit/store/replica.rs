@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,8 +39,6 @@ use lore_transport::ProtocolError;
 use lore_transport::quic::client::ConnectionStats;
 use mockall::predicate::eq;
 use rand::random;
-use tokio::join;
-use tokio::select;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::Receiver;
 
@@ -109,6 +108,14 @@ impl ClientFactory for ChannelFactory {
     }
 }
 
+/// A client factory that every slot shares.
+fn one_factory(
+    factory: impl ClientFactory<Output = MockClient>,
+) -> impl Fn(usize) -> Arc<dyn ClientFactory<Output = MockClient>> {
+    let factory: Arc<dyn ClientFactory<Output = MockClient>> = Arc::new(factory);
+    move |_| factory.clone()
+}
+
 fn make_client_container_config() -> ClientContainerConfig {
     let retry = RetryPolicy::builder()
         .with_initial_backoff_millis(50)
@@ -128,7 +135,8 @@ async fn make_replica() -> Arc<Replica<MockClient>> {
     // allow 1 creation for initialization
     tx.send(Ok(make_mock_client())).await.unwrap();
     let replica = Replica::new(
-        Arc::new(factory),
+        NonZeroUsize::MIN,
+        one_factory(factory),
         make_client_container_config(),
         LabelArray::default(),
     )
@@ -171,7 +179,8 @@ async fn satisfies_the_immutable_store_contract() {
 
             tx.send(Ok(client)).await.unwrap();
             let replica = Replica::new(
-                Arc::new(factory),
+                NonZeroUsize::MIN,
+                one_factory(factory),
                 make_client_container_config(),
                 LabelArray::default(),
             )
@@ -225,93 +234,6 @@ async fn copy_returns_error() {
         .await;
 }
 
-mod regenerate_client {
-    use super::*;
-
-    #[tokio::test]
-    async fn regenerate_client_guarded_by_permit() {
-        let execution =
-            lore_server::util::setup_execution("test", String::default(), String::default());
-        LORE_CONTEXT
-            .scope(execution, async move {
-                let (tx, rx) = mpsc::channel(2);
-                // once during creation, allow one other for the test reconnect
-                tx.send(Ok(make_mock_client())).await.expect("send 1");
-                tx.send(Ok(make_mock_client())).await.expect("send 2");
-                let factory = ChannelFactory { rx: rx.into() };
-
-                let replica = Replica::new(
-                    Arc::new(factory),
-                    make_client_container_config(),
-                    LabelArray::default(),
-                )
-                .await
-                .expect("Creation should work");
-                let replica = Arc::new(replica);
-                let original_epoch = replica.client_container.epoch();
-                assert_eq!(original_epoch, 0);
-
-                let regen_1 = replica.regenerate_client(original_epoch);
-                let regen_2 = replica.regenerate_client(original_epoch);
-
-                let (output_1, output_2) = join!(regen_1, regen_2);
-                // 1 regenerated and the other didn't
-                assert_ne!(
-                    output_1.expect("future 1 failed"),
-                    output_2.expect("future 2 failed")
-                );
-                assert_eq!(replica.client_container.epoch(), original_epoch + 1);
-            })
-            .await;
-    }
-
-    #[tokio::test]
-    async fn regenerate_unhealthy_client_eventually_succeeds() {
-        let execution =
-            lore_server::util::setup_execution("test", String::default(), String::default());
-        LORE_CONTEXT
-            .scope(execution, async move {
-                let (tx, rx) = mpsc::channel(15);
-                let factory = ChannelFactory { rx: rx.into() };
-
-                // allow 1 creation for initialization
-                tx.send(Ok(make_mock_client())).await.unwrap();
-                let replica = Replica::new(
-                    Arc::new(factory),
-                    make_client_container_config(),
-                    LabelArray::default(),
-                )
-                .await
-                .expect("Creation should work");
-                let replica = Arc::new(replica);
-                assert!(replica.client_container.is_healthy());
-
-                for _n in 1..10 {
-                    tx.send(Err(ProtocolError::internal("test-error")))
-                        .await
-                        .expect("send error");
-                }
-
-                let regen = replica.regenerate_client(replica.client_container.epoch());
-
-                tokio::pin!(regen);
-                select! {
-                    _ = &mut regen => {panic!("regen should not finish at this point");},
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {},
-                }
-                // client should still be marked as unhealthy as regen is not finished
-                assert!(!replica.client_container.is_healthy());
-
-                tx.send(Ok(make_mock_client())).await.expect("send success");
-
-                let did_regen = regen.await.expect("regen should work");
-                assert!(did_regen);
-                assert!(replica.client_container.is_healthy());
-            })
-            .await;
-    }
-}
-
 mod handle_service_response {
     use super::*;
 
@@ -327,7 +249,8 @@ mod handle_service_response {
                 // allow 1 creation for initialization
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -335,11 +258,12 @@ mod handle_service_response {
                 .expect("Creation should work");
                 let replica = Arc::new(replica);
 
-                let (meta, _) = replica.client_container.request_client(None);
+                let (meta, _) = replica.client_containers[0].request_client(None);
                 let start_epoch = meta.client_epoch;
                 let error = handle_service_response::<(), MockClient>(
                     Err(ReplicationStoreClientError::ConnectionFailed),
-                    replica.clone(),
+                    &replica,
+                    0,
                     meta.clone(),
                 )
                 .unwrap_err();
@@ -347,32 +271,34 @@ mod handle_service_response {
 
                 // the spawned loop should be hanging in regenerate
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                assert!(!replica.client_container.is_healthy());
+                assert!(!replica.client_containers[0].is_healthy());
 
                 // unblock and observe new client regenerated
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                assert!(replica.client_container.is_healthy());
-                assert_eq!(replica.client_container.epoch(), start_epoch + 1);
+                assert!(replica.client_containers[0].is_healthy());
+                assert_eq!(replica.client_containers[0].epoch(), start_epoch + 1);
 
                 // Reporting the replaced client's failure again leaves its successor in place. A
                 // regeneration would mark the client unhealthy and wait on the empty factory.
                 let error = handle_service_response::<(), MockClient>(
                     Err(ReplicationStoreClientError::ConnectionFailed),
-                    replica.clone(),
+                    &replica,
+                    0,
                     meta,
                 )
                 .unwrap_err();
                 assert!(matches!(error, StoreError::Internal(_)));
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                assert!(replica.client_container.is_healthy());
-                assert_eq!(replica.client_container.epoch(), start_epoch + 1);
+                assert!(replica.client_containers[0].is_healthy());
+                assert_eq!(replica.client_containers[0].epoch(), start_epoch + 1);
             })
             .await;
     }
 
+    /// Dropping the replica stops its reconnects, releasing the factory a reconnect waits on.
     #[tokio::test]
-    async fn connection_failed_loop_stops_when_replica_dropped() {
+    async fn dropping_the_replica_stops_its_reconnects() {
         let execution =
             lore_server::util::setup_execution("test", String::default(), String::default());
         LORE_CONTEXT
@@ -382,31 +308,78 @@ mod handle_service_response {
 
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
                 .await
                 .expect("Creation should work");
-                let replica = Arc::new(replica);
 
-                let start_epoch = replica.client_container.epoch();
-                let _error = handle_service_response::<(), MockClient>(
+                let (meta, _) = replica.client_containers[0].request_client(None);
+                handle_service_response::<(), MockClient>(
                     Err(ReplicationStoreClientError::ConnectionFailed),
-                    replica.clone(),
-                    ServiceRequestMeta {
-                        client_epoch: start_epoch,
-                        address: None,
-                    },
-                );
+                    &replica,
+                    0,
+                    meta,
+                )
+                .expect_err("a connection failure fails the request");
 
-                // drop the replica — the weak ref in the loop should break it
                 drop(replica);
 
-                // the spawned task should exit without panicking once it tries
-                // to upgrade the weak reference
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                // if we reach here without a panic, the loop exited cleanly
+                tokio::time::timeout(Duration::from_secs(5), tx.closed())
+                    .await
+                    .expect("the reconnect should stop and drop the factory");
+            })
+            .await;
+    }
+
+    /// However many requests report the same failed connection, the replica reconnects it once
+    /// and starts no task per report.
+    #[tokio::test]
+    async fn many_failure_reports_start_no_tasks() {
+        let execution =
+            lore_server::util::setup_execution("test", String::default(), String::default());
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let (tx, rx) = mpsc::channel(1);
+                let factory = ChannelFactory { rx: rx.into() };
+                tx.send(Ok(make_mock_client())).await.unwrap();
+                let replica = Replica::new(
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
+                    make_client_container_config(),
+                    LabelArray::default(),
+                )
+                .await
+                .expect("Creation should work");
+                let metrics = tokio::runtime::Handle::current().metrics();
+                let tasks_before = metrics.num_alive_tasks();
+
+                let (meta, _) = replica.client_containers[0].request_client(None);
+                for _ in 0..1000 {
+                    handle_service_response::<(), MockClient>(
+                        Err(ReplicationStoreClientError::ConnectionFailed),
+                        &replica,
+                        0,
+                        meta.clone(),
+                    )
+                    .expect_err("a connection failure fails the request");
+                }
+                assert_eq!(metrics.num_alive_tasks(), tasks_before);
+
+                tx.send(Ok(make_mock_client())).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while replica.client_containers[0].epoch() != 1 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the slot should reconnect");
+                assert!(replica.client_containers[0].is_healthy());
+                // A second reconnect would take a client the factory doesn't have.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(replica.client_containers[0].epoch(), 1);
             })
             .await;
     }
@@ -429,7 +402,8 @@ mod handle_service_response {
                     Err(ReplicationStoreClientError::ServiceError(
                         ReplicationServiceErrorCode::AddressNotFound,
                     )),
-                    replica.clone(),
+                    &replica,
+                    0,
                     context.clone(),
                 )
                 .unwrap_err();
@@ -439,7 +413,8 @@ mod handle_service_response {
                     Err(ReplicationStoreClientError::ServiceError(
                         ReplicationServiceErrorCode::SlowDown,
                     )),
-                    replica.clone(),
+                    &replica,
+                    0,
                     context.clone(),
                 )
                 .unwrap_err();
@@ -486,7 +461,8 @@ mod put {
         LORE_CONTEXT
             .scope(execution, async move {
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -529,7 +505,8 @@ mod put {
 
                 tx.send(Ok(client)).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -563,7 +540,8 @@ mod put {
 
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -574,8 +552,8 @@ mod put {
                 // mark unhealthy via ConnectionFailed regenerate
                 // drive the regenerate forward enough to mark unhealthy, then drop
                 {
-                    let regen = replica.client_container.regenerate_client(
-                        replica.client_container.epoch(),
+                    let regen = replica.client_containers[0].regenerate_client(
+                        replica.client_containers[0].epoch(),
                         GenerateClientReason::ConnectionFailed,
                     );
                     tokio::pin!(regen);
@@ -584,7 +562,7 @@ mod put {
                         _ = tokio::time::sleep(Duration::from_millis(100)) => {},
                     }
                 }
-                assert!(!replica.client_container.is_healthy());
+                assert!(!replica.client_containers[0].is_healthy());
 
                 let repository: Context = random();
                 let (fragment, address, payload) = fragment::generate_random();
@@ -648,7 +626,8 @@ mod query {
 
                 tx.send(Ok(client)).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -729,7 +708,8 @@ mod query {
 
                 tx.send(Ok(client)).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -793,7 +773,8 @@ mod query {
 
                 tx.send(Ok(client)).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -822,7 +803,8 @@ mod query {
 
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -832,8 +814,8 @@ mod query {
 
                 // drive the regenerate forward enough to mark unhealthy, then drop
                 {
-                    let regen = replica.client_container.regenerate_client(
-                        replica.client_container.epoch(),
+                    let regen = replica.client_containers[0].regenerate_client(
+                        replica.client_containers[0].epoch(),
                         GenerateClientReason::ConnectionFailed,
                     );
                     tokio::pin!(regen);
@@ -842,7 +824,7 @@ mod query {
                         _ = tokio::time::sleep(Duration::from_millis(100)) => {},
                     }
                 }
-                assert!(!replica.client_container.is_healthy());
+                assert!(!replica.client_containers[0].is_healthy());
 
                 let repository: Context = random();
                 let (_, address, _) = fragment::generate_random();
@@ -902,7 +884,8 @@ mod get {
 
                 tx.send(Ok(client)).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -943,7 +926,8 @@ mod get {
 
                 tx.send(Ok(client)).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -971,7 +955,8 @@ mod get {
 
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -981,8 +966,8 @@ mod get {
 
                 // drive the regenerate forward enough to mark unhealthy, then drop
                 {
-                    let regen = replica.client_container.regenerate_client(
-                        replica.client_container.epoch(),
+                    let regen = replica.client_containers[0].regenerate_client(
+                        replica.client_containers[0].epoch(),
                         GenerateClientReason::ConnectionFailed,
                     );
                     tokio::pin!(regen);
@@ -991,7 +976,7 @@ mod get {
                         _ = tokio::time::sleep(Duration::from_millis(100)) => {},
                     }
                 }
-                assert!(!replica.client_container.is_healthy());
+                assert!(!replica.client_containers[0].is_healthy());
 
                 let repository: Context = random();
                 let (_, address, _) = fragment::generate_random();
@@ -1047,7 +1032,8 @@ mod get_metadata {
 
                 tx.send(Ok(client)).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -1104,7 +1090,8 @@ mod get_metadata {
 
                 tx.send(Ok(client)).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -1144,7 +1131,8 @@ mod get_metadata {
 
                 tx.send(Ok(client)).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -1173,7 +1161,8 @@ mod get_metadata {
 
                 tx.send(Ok(make_mock_client())).await.unwrap();
                 let replica = Replica::new(
-                    Arc::new(factory),
+                    NonZeroUsize::MIN,
+                    one_factory(factory),
                     make_client_container_config(),
                     LabelArray::default(),
                 )
@@ -1182,8 +1171,8 @@ mod get_metadata {
                 let replica = Arc::new(replica);
 
                 {
-                    let regen = replica.client_container.regenerate_client(
-                        replica.client_container.epoch(),
+                    let regen = replica.client_containers[0].regenerate_client(
+                        replica.client_containers[0].epoch(),
                         GenerateClientReason::ConnectionFailed,
                     );
                     tokio::pin!(regen);
@@ -1192,7 +1181,7 @@ mod get_metadata {
                         _ = tokio::time::sleep(Duration::from_millis(100)) => {},
                     }
                 }
-                assert!(!replica.client_container.is_healthy());
+                assert!(!replica.client_containers[0].is_healthy());
 
                 let repository: Context = random();
                 let (_, address, _) = fragment::generate_random();
@@ -1201,6 +1190,216 @@ mod get_metadata {
                     .get_metadata(repository.into(), address)
                     .await
                     .expect_err("get_metadata should fail when unhealthy");
+                assert!(matches!(error, StoreError::Internal(_)));
+            })
+            .await;
+    }
+}
+
+mod client_slots {
+    use super::*;
+
+    const TWO_CLIENTS: NonZeroUsize = NonZeroUsize::new(2).expect("2 is not zero");
+
+    /// A factory per slot, each holding `clients[slot]` for the slot's first connection, and the
+    /// senders that hand each slot its later connections.
+    async fn slot_factories(
+        clients: Vec<MockClient>,
+    ) -> (
+        Vec<Arc<dyn ClientFactory<Output = MockClient>>>,
+        Vec<mpsc::Sender<Result<MockClient, ProtocolError>>>,
+    ) {
+        let mut factories: Vec<Arc<dyn ClientFactory<Output = MockClient>>> = Vec::new();
+        let mut senders = Vec::new();
+        for client in clients {
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(Ok(client)).await.expect("send the first client");
+            factories.push(Arc::new(ChannelFactory { rx: rx.into() }));
+            senders.push(tx);
+        }
+        (factories, senders)
+    }
+
+    async fn make_two_slot_replica(
+        clients: Vec<MockClient>,
+    ) -> (
+        Arc<Replica<MockClient>>,
+        Vec<mpsc::Sender<Result<MockClient, ProtocolError>>>,
+    ) {
+        let (factories, senders) = slot_factories(clients).await;
+        let replica = Replica::new(
+            TWO_CLIENTS,
+            |slot| factories[slot].clone(),
+            make_client_container_config(),
+            LabelArray::default(),
+        )
+        .await
+        .expect("Creation should work");
+        (Arc::new(replica), senders)
+    }
+
+    fn client_answering_gets(times: usize) -> MockClient {
+        let mut client = make_mock_client();
+        client
+            .expect_local_get()
+            .times(times)
+            .returning(|_| Ok(StoreGetData::default()));
+        client
+    }
+
+    #[tokio::test]
+    async fn sequential_requests_take_turns_between_slots() {
+        let execution =
+            lore_server::util::setup_execution("test", String::default(), String::default());
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let (replica, _senders) =
+                    make_two_slot_replica(vec![client_answering_gets(2), client_answering_gets(2)])
+                        .await;
+
+                for _ in 0..4 {
+                    replica
+                        .clone()
+                        .get(random::<Context>().into(), random())
+                        .await
+                        .expect("get should work");
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn requests_skip_a_reconnecting_slot() {
+        let execution =
+            lore_server::util::setup_execution("test", String::default(), String::default());
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let (replica, _senders) =
+                    make_two_slot_replica(vec![make_mock_client(), client_answering_gets(3)]).await;
+
+                let regen = replica.client_containers[0]
+                    .regenerate_client(0, GenerateClientReason::ConnectionFailed);
+                tokio::pin!(regen);
+                assert!(futures::poll!(&mut regen).is_pending());
+                assert!(!replica.client_containers[0].is_healthy());
+
+                for _ in 0..3 {
+                    replica
+                        .clone()
+                        .get(random::<Context>().into(), random())
+                        .await
+                        .expect("get should go to the healthy slot");
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_failure_regenerates_only_its_slot() {
+        let execution =
+            lore_server::util::setup_execution("test", String::default(), String::default());
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let (replica, senders) =
+                    make_two_slot_replica(vec![make_mock_client(), make_mock_client()]).await;
+
+                let (meta, _) = replica.client_containers[1].request_client(None);
+                let error = handle_service_response::<(), MockClient>(
+                    Err(ReplicationStoreClientError::ConnectionFailed),
+                    &replica,
+                    1,
+                    meta,
+                )
+                .expect_err("a connection failure fails the request");
+                assert!(matches!(error, StoreError::Internal(_)));
+
+                senders[1]
+                    .send(Ok(make_mock_client()))
+                    .await
+                    .expect("send the replacement client");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while replica.client_containers[1].epoch() != 1 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("slot 1 should reconnect");
+
+                assert!(replica.client_containers[1].is_healthy());
+                assert!(replica.client_containers[0].is_healthy());
+                assert_eq!(replica.client_containers[0].epoch(), 0);
+            })
+            .await;
+    }
+
+    /// The second of two sequential requests goes to slot 1, so its connection failure must
+    /// reconnect slot 1 and leave slot 0's client in place.
+    #[tokio::test]
+    async fn a_failed_request_reconnects_the_slot_it_used() {
+        let execution =
+            lore_server::util::setup_execution("test", String::default(), String::default());
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let mut failing = make_mock_client();
+                failing
+                    .expect_local_get()
+                    .times(1)
+                    .returning(|_| Err(ReplicationStoreClientError::ConnectionFailed));
+                let (replica, senders) =
+                    make_two_slot_replica(vec![client_answering_gets(1), failing]).await;
+
+                replica
+                    .clone()
+                    .get(random::<Context>().into(), random())
+                    .await
+                    .expect("the first get goes to slot 0");
+                let error = replica
+                    .clone()
+                    .get(random::<Context>().into(), random())
+                    .await
+                    .expect_err("the second get fails on slot 1");
+                assert!(matches!(error, StoreError::Internal(_)));
+
+                senders[1]
+                    .send(Ok(make_mock_client()))
+                    .await
+                    .expect("send the replacement client");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while replica.client_containers[1].epoch() != 1 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("slot 1 should reconnect");
+
+                assert!(replica.client_containers[0].is_healthy());
+                assert_eq!(replica.client_containers[0].epoch(), 0);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn requests_fail_when_every_slot_is_reconnecting() {
+        let execution =
+            lore_server::util::setup_execution("test", String::default(), String::default());
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let (replica, _senders) =
+                    make_two_slot_replica(vec![make_mock_client(), make_mock_client()]).await;
+
+                let regen_0 = replica.client_containers[0]
+                    .regenerate_client(0, GenerateClientReason::ConnectionFailed);
+                let regen_1 = replica.client_containers[1]
+                    .regenerate_client(0, GenerateClientReason::ConnectionFailed);
+                tokio::pin!(regen_0, regen_1);
+                assert!(futures::poll!(&mut regen_0).is_pending());
+                assert!(futures::poll!(&mut regen_1).is_pending());
+
+                let error = replica
+                    .clone()
+                    .get(random::<Context>().into(), random())
+                    .await
+                    .expect_err("get should fail with no healthy slot");
                 assert!(matches!(error, StoreError::Internal(_)));
             })
             .await;

@@ -48,6 +48,7 @@ use lore_server::quic::replication_store_service::client::ReplicationStoreClient
 use lore_server::quic::replication_store_service::client::StoreClient;
 use lore_server::quic::replication_store_service::client_container::ClientFactory;
 use lore_server::quic::replication_store_service::client_container::QuicClientFactory;
+use lore_server::quic::replication_store_service::client_container::client_slot_label;
 use lore_server::quic::replication_store_service::peer_responses::PeerResponseObserver;
 use lore_server::quic::replication_store_service::server::ReplicationStoreService;
 use lore_server::quic::stream_handler::AdmissionLimits;
@@ -197,6 +198,7 @@ async fn connect(server: SocketAddr) -> Result<ReplicationStoreClient> {
             KeyValue::new("peer_id", "bench-peer"),
             KeyValue::new("peer_locality", "SameRegion"),
             KeyValue::new("replica_type", "read"),
+            client_slot_label(0),
         ],
         Some(SLOW_RESPONSE_THRESHOLD),
     )));

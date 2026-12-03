@@ -19,6 +19,7 @@ fn observer() -> PeerResponseObserver {
             KeyValue::new("peer_id", "peer-1"),
             KeyValue::new("peer_locality", "SameRegion"),
             KeyValue::new("replica_type", "read"),
+            KeyValue::new("client_slot", 1),
         ],
         Some(THRESHOLD),
     )
@@ -74,7 +75,7 @@ mod response_labels {
     use super::*;
 
     #[test]
-    fn carries_the_peer_opcode_and_status() {
+    fn carries_the_peer_slot_opcode_and_status() {
         let labels = observer().response_labels(&response(
             Command::ImmutableLocalGet,
             None,
@@ -84,6 +85,7 @@ mod response_labels {
 
         assert_eq!(label(&labels, "peer_id"), Value::from("peer-1"));
         assert_eq!(label(&labels, "replica_type"), Value::from("read"));
+        assert_eq!(label(&labels, "client_slot"), Value::from(1));
         assert_eq!(
             label(&labels, OPCODE_LABEL_KEY),
             Value::from("immutable_local_get")
@@ -171,6 +173,7 @@ mod is_slow {
                 KeyValue::new("peer_id", "peer-2"),
                 KeyValue::new("peer_locality", "OtherRegion"),
                 KeyValue::new("replica_type", "read"),
+                KeyValue::new("client_slot", 0),
             ],
             None,
         );

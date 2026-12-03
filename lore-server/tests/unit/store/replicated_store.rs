@@ -1680,8 +1680,9 @@ mod new {
     }
 }
 
-mod select_slot {
+mod least_loaded_slot {
     use lore_server::quic::replication_store_service::client_container::RequestKind;
+    use lore_server::quic::replication_store_service::client_container::least_loaded_slot;
 
     use super::*;
 
@@ -1690,7 +1691,7 @@ mod select_slot {
         let (store, _tx) = make_store_with_slots(TWO_CLIENTS).await;
 
         let chosen: Vec<usize> = (0..4)
-            .map(|_| store.select_slot(RequestKind::Get))
+            .map(|turn| least_loaded_slot(&store.client_containers, turn, RequestKind::Get))
             .collect();
 
         assert_eq!(chosen, vec![0, 1, 0, 1]);
@@ -1701,8 +1702,11 @@ mod select_slot {
         let (store, _tx) = make_store_with_slots(TWO_CLIENTS).await;
         let (_, _, _held) = store.client_containers[0].lease(RequestKind::Get, None);
 
-        for _ in 0..4 {
-            assert_eq!(store.select_slot(RequestKind::Get), 1);
+        for turn in 0..4 {
+            assert_eq!(
+                least_loaded_slot(&store.client_containers, turn, RequestKind::Get),
+                1
+            );
         }
     }
 
@@ -1711,8 +1715,11 @@ mod select_slot {
         let (store, _tx) = make_store_with_slots(TWO_CLIENTS).await;
         let (_, _, _held) = store.client_containers[0].lease(RequestKind::Get, None);
 
-        for _ in 0..4 {
-            assert_eq!(store.select_slot(RequestKind::Put), 1);
+        for turn in 0..4 {
+            assert_eq!(
+                least_loaded_slot(&store.client_containers, turn, RequestKind::Put),
+                1
+            );
         }
     }
 
@@ -1723,8 +1730,11 @@ mod select_slot {
         let (_, _, _put_2) = store.client_containers[0].lease(RequestKind::Put, None);
         let (_, _, _get) = store.client_containers[1].lease(RequestKind::Get, None);
 
-        for _ in 0..4 {
-            assert_eq!(store.select_slot(RequestKind::Get), 0);
+        for turn in 0..4 {
+            assert_eq!(
+                least_loaded_slot(&store.client_containers, turn, RequestKind::Get),
+                0
+            );
         }
     }
 
@@ -1745,8 +1755,11 @@ mod select_slot {
                 assert!(futures::poll!(&mut regen).is_pending());
                 assert!(!store.client_containers[0].is_healthy());
 
-                for _ in 0..4 {
-                    assert_eq!(store.select_slot(RequestKind::Get), 1);
+                for turn in 0..4 {
+                    assert_eq!(
+                        least_loaded_slot(&store.client_containers, turn, RequestKind::Get),
+                        1
+                    );
                 }
             })
             .await;

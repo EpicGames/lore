@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::error::Error;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,8 +32,11 @@ use crate::quic::initial_cwnd::DEFAULT_PEER_INITIAL_CWND_BYTES;
 use crate::quic::initial_cwnd::InitialCwndBytes;
 use crate::quic::initial_cwnd::default_peer_initial_cwnd_bytes;
 use crate::quic::replication_store_service::client::CommandPermitWait;
+use crate::quic::replication_store_service::client::ReplicationStoreClient;
 use crate::quic::replication_store_service::client_container;
 use crate::quic::replication_store_service::client_container::ClientContainerConfig;
+use crate::quic::replication_store_service::client_container::ClientFactory;
+use crate::quic::replication_store_service::client_container::client_slot_label;
 use crate::quic::replication_store_service::peer_responses::PeerResponseObserver;
 use crate::store::grpc_replica::GrpcReplica;
 use crate::store::grpc_replica::ReplicationClient;
@@ -122,6 +126,15 @@ pub struct ReplicaFactorySettings {
     /// alone exceeds any useful threshold. Unset, no response is logged. The log is rate limited;
     /// the response metrics record every response either way.
     pub slow_response_threshold_ms: Option<u64>,
+    /// QUIC clients each peer replica holds, read and write, same region and other region alike,
+    /// each with its own connection and its own `client_message_buffer` permits. A request goes to the healthy client with the
+    /// fewest requests of its kind in flight.
+    #[serde(default = "default_num_clients")]
+    pub num_clients: NonZeroUsize,
+}
+
+fn default_num_clients() -> NonZeroUsize {
+    NonZeroUsize::MIN
 }
 
 fn default_read_replicas_enabled() -> bool {
@@ -148,6 +161,7 @@ pub struct ReplicationStoreTargetFactory {
     pub enable_same_region_write: bool,
     pub initial_cwnd_bytes: InitialCwndBytes,
     pub slow_response_threshold: Option<Duration>,
+    pub num_clients: NonZeroUsize,
 }
 
 impl ReplicationStoreTargetFactory {
@@ -170,6 +184,7 @@ impl ReplicationStoreTargetFactory {
             enable_same_region_write: true,
             initial_cwnd_bytes: DEFAULT_PEER_INITIAL_CWND_BYTES,
             slow_response_threshold: None,
+            num_clients: NonZeroUsize::MIN,
         }
     }
 
@@ -231,26 +246,36 @@ impl ReplicationStoreTargetFactory {
         };
         let user_agent_component = peer_user_agent_component(peer_info.locality, replica_type);
 
-        let mut factory =
-            client_container::QuicClientFactory::new(remote_url, self.quic_certs.clone());
-        factory.command_behavior.message_limit = self.client_message_buffer;
-        factory.command_behavior.permit_wait = peer_command_permit_wait(replica_type);
-        factory.quic_max_reconnects = Some(5);
-        factory.sni_override = sni_override;
-        factory.transport_config.expected_rtt_ms = rtt_ms;
-        factory.transport_config.initial_cwnd = Some(self.initial_cwnd_bytes.get());
-        factory.user_agent = Some(user_agent_with_component(user_agent_component));
         let peer_labels = [
             KeyValue::new(METRICS_PEER_ID_LABEL, peer_info.metric_id.clone()),
             KeyValue::new(METRICS_PEER_LOCALITY_LABEL, peer_info.locality.as_str()),
-            // A peer serving both roles is two targets holding a connection each. Without
-            // this they record under one series and the two connections' statistics merge.
+            // A peer serving both roles is two targets, each holding its own connections.
+            // Without this the two targets record under one series and their statistics merge.
             KeyValue::new(METRICS_REPLICA_TYPE_LABEL, replica_type.as_str()),
         ];
-        factory.response_observer = Some(Arc::new(PeerResponseObserver::new(
-            peer_labels.clone(),
-            peer_slow_response_threshold(peer_info.locality, self.slow_response_threshold),
-        )));
+        let slow_response_threshold =
+            peer_slow_response_threshold(peer_info.locality, self.slow_response_threshold);
+        // One factory per slot, so that each slot's responses record under its own slot label.
+        let client_factory =
+            |slot: usize| -> Arc<dyn ClientFactory<Output = ReplicationStoreClient>> {
+                let mut factory = client_container::QuicClientFactory::new(
+                    remote_url.clone(),
+                    self.quic_certs.clone(),
+                );
+                factory.command_behavior.message_limit = self.client_message_buffer;
+                factory.command_behavior.permit_wait = peer_command_permit_wait(replica_type);
+                factory.quic_max_reconnects = Some(5);
+                factory.sni_override = sni_override.clone();
+                factory.transport_config.expected_rtt_ms = rtt_ms;
+                factory.transport_config.initial_cwnd = Some(self.initial_cwnd_bytes.get());
+                factory.user_agent = Some(user_agent_with_component(user_agent_component));
+                let [peer_id, locality, role] = peer_labels.clone();
+                factory.response_observer = Some(Arc::new(PeerResponseObserver::new(
+                    [peer_id, locality, role, client_slot_label(slot)],
+                    slow_response_threshold,
+                )));
+                Arc::new(factory)
+            };
 
         let container_config = ClientContainerConfig {
             regenerate_retry_policy: RetryPolicy::builder()
@@ -262,9 +287,10 @@ impl ReplicationStoreTargetFactory {
         };
 
         let replica = Replica::new(
-            Arc::new(factory),
+            self.num_clients,
+            client_factory,
             container_config,
-            SmallVec::from_iter(peer_labels),
+            SmallVec::from_iter(peer_labels.clone()),
         )
         .await?;
         let replica = Arc::new(replica);

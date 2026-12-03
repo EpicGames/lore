@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::TryFutureExt;
 use futures::future::join_all;
+use futures::future::try_join_all;
 use lore_base::lore_spawn;
 use lore_base::types::Address;
 use lore_base::types::Context;
@@ -25,12 +29,12 @@ use lore_telemetry::METRICS_OPERATION_LATENCY_METRIC_NAME;
 use lore_telemetry::observe::Observe;
 use lore_transport::ProtocolError;
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::Gauge;
 use opentelemetry::metrics::Histogram;
 use parking_lot::Mutex;
-use smallvec::SmallVec;
+use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use tokio_util::task::AbortOnDropHandle;
-use tracing::Instrument;
 use tracing::instrument;
 use tracing::warn;
 
@@ -51,7 +55,21 @@ use crate::quic::replication_store_service::client_container::ClientContainer;
 use crate::quic::replication_store_service::client_container::ClientContainerConfig;
 use crate::quic::replication_store_service::client_container::ClientFactory;
 use crate::quic::replication_store_service::client_container::GenerateClientReason;
+use crate::quic::replication_store_service::client_container::RequestKind;
+use crate::quic::replication_store_service::client_container::SlotLease;
+use crate::quic::replication_store_service::client_container::client_slot_label;
+use crate::quic::replication_store_service::client_container::lease_least_loaded;
 use crate::quic::replication_store_service::client_container::observe_regenerate;
+use crate::quic::replication_store_service::client_container::observe_slot_stats;
+use crate::quic::replication_store_service::client_container::record_slot_inflight;
+
+/// The kinds of request a replica sends to its peer.
+const REPLICA_REQUEST_KINDS: [RequestKind; 4] = [
+    RequestKind::Query,
+    RequestKind::Get,
+    RequestKind::GetMetadata,
+    RequestKind::Put,
+];
 
 #[derive(Clone)]
 struct ReplicaProvider {
@@ -72,6 +90,8 @@ impl InstrumentProvider for ReplicaProvider {
 struct ReplicaInstruments {
     operation_latency: Histogram<f64>,
     regenerate_latency_histogram: Histogram<f64>,
+    /// Sampled per slot and request kind, counting only requests on each slot's current client.
+    inflight_requests_gauge: Gauge<u64>,
     provider: ReplicaProvider,
 }
 
@@ -82,42 +102,87 @@ impl ReplicaInstruments {
                 .latency_histogram_ms(METRICS_OPERATION_LATENCY_METRIC_NAME),
             regenerate_latency_histogram: instrument_provider
                 .latency_histogram_ms("client.regenerate.duration"),
+            inflight_requests_gauge: instrument_provider.gauge("client.inflight_requests"),
             provider: instrument_provider,
         }
     }
 }
 
 #[lore_macro::test_pub]
-#[allow(dead_code)]
 pub struct Replica<ClientType: StoreClient> {
-    client_container: Arc<ClientContainer<ClientType>>,
+    /// One client per slot, each with its own connection to the peer. A request goes to the slot
+    /// [`lease_least_loaded`] picks.
+    client_containers: Box<[Arc<ClientContainer<ClientType>>]>,
+    /// Where the next slot search starts. It advances on every request so that slots with equal
+    /// counts take turns.
+    next_slot: AtomicUsize,
+    /// Wakes each slot's supervisor when a request reports that the slot's connection failed.
+    connection_failures: Box<[Arc<Notify>]>,
     client_monitor_task: Mutex<Option<AbortOnDropHandle<()>>>,
     instruments: ReplicaInstruments,
+    _supervisor_tasks: Box<[AbortOnDropHandle<()>]>,
 }
 
 impl<ClientType> Replica<ClientType>
 where
     ClientType: StoreClient,
 {
+    /// Connects `num_clients` clients, slot `n` through the factory `client_factory(n)` returns,
+    /// and fails if any of them cannot connect.
     pub async fn new(
-        client_factory: Arc<dyn ClientFactory<Output = ClientType>>,
+        num_clients: NonZeroUsize,
+        client_factory: impl Fn(usize) -> Arc<dyn ClientFactory<Output = ClientType>>,
         container_config: ClientContainerConfig,
         metric_labels: LabelArray,
     ) -> Result<Self, ProtocolError> {
-        let container = ClientContainer::new(client_factory, container_config).await?;
+        let client_containers: Box<[_]> = try_join_all((0..num_clients.get()).map(|slot| {
+            ClientContainer::new(client_factory(slot), container_config.clone()).map_ok(Arc::new)
+        }))
+        .await?
+        .into();
+        let instruments = ReplicaInstruments::new(ReplicaProvider {
+            labels: metric_labels,
+        });
+        let connection_failures: Box<[_]> = client_containers
+            .iter()
+            .map(|_| Arc::new(Notify::new()))
+            .collect();
+        let supervisor_tasks = client_containers
+            .iter()
+            .zip(&connection_failures)
+            .enumerate()
+            .map(|(slot, (container, connection_failed))| {
+                let mut labels: LabelArray =
+                    instruments.provider.labels().iter().cloned().collect();
+                labels.push(client_slot_label(slot));
+                AbortOnDropHandle::new(lore_spawn!(supervise_slot(
+                    slot,
+                    container.clone(),
+                    connection_failed.clone(),
+                    instruments.regenerate_latency_histogram.clone(),
+                    labels,
+                )))
+            })
+            .collect();
 
         Ok(Self {
-            client_container: Arc::new(container),
-            instruments: ReplicaInstruments::new(ReplicaProvider {
-                labels: metric_labels,
-            }),
+            client_containers,
+            next_slot: AtomicUsize::new(0),
+            connection_failures,
+            instruments,
             client_monitor_task: None.into(),
+            _supervisor_tasks: supervisor_tasks,
         })
     }
 
     pub fn setup_client_stats_monitor(self: &Arc<Self>, monitor_interval: Duration) {
-        let quic_instruments =
-            ClientMetrics::new("store_replica", self.instruments.provider.labels().to_vec());
+        let slot_metrics: Vec<ClientMetrics> = (0..self.client_containers.len())
+            .map(|slot| {
+                let mut labels = self.instruments.provider.labels().to_vec();
+                labels.push(client_slot_label(slot));
+                ClientMetrics::new("store_replica", labels)
+            })
+            .collect();
 
         let weak = Arc::downgrade(self);
         let task = lore_spawn!({
@@ -130,10 +195,14 @@ where
                     let Some(store) = weak.upgrade() else {
                         break;
                     };
-                    let stats = store.client_container.connection_stats().await;
-                    if let Some(stats) = stats {
-                        quic_instruments.observe(&stats);
-                    }
+                    record_slot_inflight(
+                        &store.client_containers,
+                        &REPLICA_REQUEST_KINDS,
+                        &store.instruments.inflight_requests_gauge,
+                        |kind, slot| store.operation_labels(kind, slot),
+                    );
+                    observe_slot_stats(&store.client_containers, &slot_metrics, monitor_interval)
+                        .await;
                 }
             }
         });
@@ -141,27 +210,28 @@ where
         *write = Some(AbortOnDropHandle::new(task));
     }
 
-    /// Caution: the concrete QUIC client requires an execution context
-    #[lore_macro::test_pub]
-    async fn regenerate_client(
-        self: &Arc<Self>,
-        expected_epoch: u64,
-    ) -> Result<bool, ProtocolError> {
-        let labels = {
-            let mut labels = SmallVec::new();
-            labels.extend(self.instruments.provider.labels().iter().cloned());
-            labels
-        };
+    /// Leases a client for a request of `kind` from the slot [`lease_least_loaded`] picks. Fails
+    /// when that slot is reconnecting, which it normally is only when every slot is.
+    fn lease(
+        &self,
+        kind: RequestKind,
+        address: Option<Address>,
+    ) -> Result<SlotLease<ClientType>, StoreError> {
+        let lease = lease_least_loaded(&self.client_containers, &self.next_slot, kind, address);
+        if !self.client_containers[lease.slot].is_healthy() {
+            return Err(StoreError::internal("client is unhealthy"));
+        }
+        Ok(lease)
+    }
 
-        self.client_container
-            .regenerate_client(expected_epoch, GenerateClientReason::ConnectionFailed)
-            .observe(
-                self.instruments.regenerate_latency_histogram.clone(),
-                labels,
-                observe_regenerate(),
-            )
-            .await
-            .output
+    /// The labels an operation of `kind` on `slot` is recorded under.
+    fn operation_labels(&self, kind: RequestKind, slot: usize) -> LabelArray {
+        let mut labels = self
+            .instruments
+            .provider
+            .get_labels_for_operation_context(kind.as_str());
+        labels.push(client_slot_label(slot));
+        labels
     }
 
     async fn do_query(
@@ -169,7 +239,8 @@ where
         repository: Partition,
         addresses: Vec<Address>,
     ) -> Result<QueryResponse, StoreError> {
-        let (meta, client) = self.client_container.request_client(None);
+        let lease = self.lease(RequestKind::Query, None)?;
+        let client = lease.client;
 
         let service_result = async move {
             let context = execution_context();
@@ -187,15 +258,13 @@ where
         }
         .observe(
             self.instruments.operation_latency.clone(),
-            self.instruments
-                .provider
-                .get_labels_for_operation_context("query"),
+            self.operation_labels(RequestKind::Query, lease.slot),
             observe_client_interaction(),
         )
         .await
         .output;
 
-        handle_service_response(service_result, self, meta)
+        handle_service_response(service_result, &self, lease.slot, lease.meta)
     }
 }
 
@@ -229,10 +298,6 @@ where
         results: &mut [StoreMatchResult],
     ) -> Result<(), StoreError> {
         debug_assert_eq!(addresses.len(), results.len());
-
-        if !self.client_container.is_healthy() {
-            return Err(StoreError::internal("client is unhealthy"));
-        }
 
         let batch_futures = addresses
             .chunks(query::MAX_ADDRESSES)
@@ -272,11 +337,8 @@ where
         repository: Partition,
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
-        if !self.client_container.is_healthy() {
-            return Err(StoreError::internal("client is unhealthy"));
-        }
-
-        let (meta, client) = self.client_container.request_client(Some(address));
+        let lease = self.lease(RequestKind::GetMetadata, Some(address))?;
+        let client = lease.client;
 
         let service_result = async move {
             let context = execution_context();
@@ -294,15 +356,13 @@ where
         }
         .observe(
             self.instruments.operation_latency.clone(),
-            self.instruments
-                .provider
-                .get_labels_for_operation_context("get_metadata"),
+            self.operation_labels(RequestKind::GetMetadata, lease.slot),
             observe_client_interaction(),
         )
         .await
         .output;
 
-        handle_service_response(service_result, self, meta)
+        handle_service_response(service_result, &self, lease.slot, lease.meta)
     }
 
     #[lore_macro::lore_instrument]
@@ -312,11 +372,8 @@ where
         repository: Partition,
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
-        if !self.client_container.is_healthy() {
-            return Err(StoreError::internal("client is unhealthy"));
-        }
-
-        let (meta, client) = self.client_container.request_client(Some(address));
+        let lease = self.lease(RequestKind::Get, Some(address))?;
+        let client = lease.client;
 
         let service_result = async move {
             let context = execution_context();
@@ -334,15 +391,13 @@ where
         }
         .observe(
             self.instruments.operation_latency.clone(),
-            self.instruments
-                .provider
-                .get_labels_for_operation_context("get"),
+            self.operation_labels(RequestKind::Get, lease.slot),
             observe_client_interaction(),
         )
         .await
         .output;
 
-        handle_service_response(service_result, self, meta)
+        handle_service_response(service_result, &self, lease.slot, lease.meta)
     }
 
     #[lore_macro::lore_instrument]
@@ -355,11 +410,8 @@ where
         payload: Option<Bytes>,
         force: bool,
     ) -> Result<(), StoreError> {
-        if !self.client_container.is_healthy() {
-            return Err(StoreError::internal("client is unhealthy"));
-        }
-
-        let (meta, client) = self.client_container.request_client(Some(address));
+        let lease = self.lease(RequestKind::Put, Some(address))?;
+        let client = lease.client;
 
         let service_result = async move {
             let request = make_put_message(repository, address, fragment, payload, force)?;
@@ -368,15 +420,13 @@ where
         }
         .observe(
             self.instruments.operation_latency.clone(),
-            self.instruments
-                .provider
-                .get_labels_for_operation_context("put"),
+            self.operation_labels(RequestKind::Put, lease.slot),
             observe_client_interaction(),
         )
         .await
         .output;
 
-        handle_service_response(service_result, self, meta)
+        handle_service_response(service_result, &self, lease.slot, lease.meta)
     }
 
     async fn obliterate(
@@ -440,7 +490,8 @@ where
 #[lore_macro::test_pub]
 fn handle_service_response<ResponseType, ClientType>(
     result: Result<ResponseType, ReplicationStoreClientError>,
-    replica: Arc<Replica<ClientType>>,
+    replica: &Replica<ClientType>,
+    slot: usize,
     meta: ServiceRequestMeta,
 ) -> Result<ResponseType, StoreError>
 where
@@ -449,36 +500,50 @@ where
     match result {
         Ok(output) => Ok(output),
         Err(ReplicationStoreClientError::ConnectionFailed) => {
-            let weak = Arc::downgrade(&replica);
-            lore_spawn!({
-                async move {
-                    // Replica behaviour is that requests will early out if the client is unhealthy
-                    // therefore there will be only a handful of requests that will experience
-                    // the ConnectionFailed result. It is up to them to reestablish the connection,
-                    // as no one else will come later to drive that reconnect. Loop until it is
-                    // healed.
-                    loop {
-                        // if we get dropped then it is because the replica target has been removed
-                        // from the cluster so we can never reconnect to it
-                        let Some(upgraded) = weak.upgrade() else {
-                            break;
-                        };
-
-                        let regen_result = upgraded.regenerate_client(meta.client_epoch).await;
-                        if let Err(err) = regen_result {
-                            warn!(
-                                ?err,
-                                "Failed to regenerate replica client from ConnectionFailed response"
-                            );
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                .in_current_span()
-            });
+            if replica.client_containers[slot].report_connection_failed(meta.client_epoch) {
+                replica.connection_failures[slot].notify_one();
+            }
             Err(StoreError::internal("connection failed"))
         }
         Err(error) => Err(map_client_error_to_store_error(error, &meta)),
+    }
+}
+
+/// Owns every reconnect of one slot: after a request reports the slot's connection failed, it
+/// reconnects until the slot is healthy again.
+async fn supervise_slot<ClientType: StoreClient>(
+    slot: usize,
+    container: Arc<ClientContainer<ClientType>>,
+    connection_failed: Arc<Notify>,
+    regenerate_latency: Histogram<f64>,
+    labels: LabelArray,
+) {
+    loop {
+        connection_failed.notified().await;
+        // Requests skip an unhealthy slot, so no later failure would prompt another attempt. Each
+        // attempt starts by waiting out the container's connection-lost sleep, which paces these
+        // retries.
+        while !container.is_healthy() {
+            let result = container
+                .regenerate_client(container.epoch(), GenerateClientReason::ConnectionFailed)
+                .observe(
+                    regenerate_latency.clone(),
+                    labels.clone(),
+                    observe_regenerate(),
+                )
+                .await
+                .output;
+            match result {
+                Ok(true) => {}
+                // Something else holds the slot's regeneration. Retrying straight away would spin
+                // on it, so wait for the next failure report instead.
+                Ok(false) => break,
+                Err(err) => warn!(
+                    ?err,
+                    client_slot = slot,
+                    "Failed to regenerate replica client after a connection failure"
+                ),
+            }
+        }
     }
 }

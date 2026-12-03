@@ -60,9 +60,13 @@ use crate::quic::replication_store_service::client_container::ClientContainer;
 use crate::quic::replication_store_service::client_container::ClientContainerConfig;
 use crate::quic::replication_store_service::client_container::ClientFactory;
 use crate::quic::replication_store_service::client_container::GenerateClientReason;
-use crate::quic::replication_store_service::client_container::InflightGuard;
 use crate::quic::replication_store_service::client_container::RequestKind;
+use crate::quic::replication_store_service::client_container::SlotLease;
+use crate::quic::replication_store_service::client_container::client_slot_label;
+use crate::quic::replication_store_service::client_container::lease_least_loaded;
 use crate::quic::replication_store_service::client_container::observe_regenerate;
+use crate::quic::replication_store_service::client_container::observe_slot_stats;
+use crate::quic::replication_store_service::client_container::record_slot_inflight;
 
 /// An [`ImmutableStore`] implementation that forwards all operations to a remote Lore Server,
 /// rather than e.g. accessing storage resources directly from a suboptimal geographic location.
@@ -92,14 +96,6 @@ pub struct ReplicatedStore<ClientType: StoreClient> {
     /// One per slot. Each owns every reconnect of its slot.
     _supervisor_tasks: Box<[AbortOnDropHandle<()>]>,
     _client_monitor_task: AbortOnDropHandle<()>,
-}
-
-struct Lease<ClientType: StoreClient> {
-    slot: usize,
-    meta: ServiceRequestMeta,
-    client: Arc<ClientType>,
-    /// Keeps the request counted as in flight until the lease drops.
-    _inflight: InflightGuard,
 }
 
 impl<ClientType> ReplicatedStore<ClientType>
@@ -162,39 +158,8 @@ where
         }))
     }
 
-    /// Picks the slot for a request of `kind`: the healthy slot with the fewest requests of that
-    /// kind in flight, then the fewest in total, or any slot when none is healthy.
-    #[lore_macro::test_pub]
-    fn select_slot(&self, kind: RequestKind) -> usize {
-        let num_slots = self.client_containers.len();
-        let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % num_slots;
-        let mut least: Option<(usize, (usize, usize))> = None;
-        for offset in 0..num_slots {
-            let slot = (start + offset) % num_slots;
-            let container = &self.client_containers[slot];
-            // An unhealthy slot is waiting to replace a client whose connection failed. Its
-            // requests fail fast, so its count stays low and would otherwise attract more of them.
-            if !container.is_healthy() {
-                continue;
-            }
-            let inflight = (container.inflight(kind), container.inflight_total());
-            if least.is_none_or(|(_, least_inflight)| inflight < least_inflight) {
-                least = Some((slot, inflight));
-            }
-        }
-        // Every slot is reconnecting, and a request fails on any of them until one is back.
-        least.map_or(start, |(slot, _)| slot)
-    }
-
-    fn lease(&self, kind: RequestKind, address: Option<Address>) -> Lease<ClientType> {
-        let slot = self.select_slot(kind);
-        let (meta, client, inflight) = self.client_containers[slot].lease(kind, address);
-        Lease {
-            slot,
-            meta,
-            client,
-            _inflight: inflight,
-        }
+    fn lease(&self, kind: RequestKind, address: Option<Address>) -> SlotLease<ClientType> {
+        lease_least_loaded(&self.client_containers, &self.next_slot, kind, address)
     }
 
     async fn do_query(
@@ -650,7 +615,7 @@ async fn regenerate_slot<ClientType: StoreClient>(
         let mut labels = SmallVec::new();
         labels.extend(instruments.provider.labels().iter().cloned());
         labels.push(reason_label);
-        labels.push(slot_label(slot));
+        labels.push(client_slot_label(slot));
         labels
     };
     container
@@ -672,7 +637,7 @@ async fn monitor_clients<ClientType: StoreClient>(
     let slot_metrics: Vec<ClientMetrics> = (0..containers.len())
         .map(|slot| {
             let mut labels = instruments.provider.labels().to_vec();
-            labels.push(slot_label(slot));
+            labels.push(client_slot_label(slot));
             ClientMetrics::new("replicated_store", labels)
         })
         .collect();
@@ -682,36 +647,19 @@ async fn monitor_clients<ClientType: StoreClient>(
     interval.tick().await; // skip immediate first tick
     loop {
         interval.tick().await;
-        for (slot, container) in containers.iter().enumerate() {
-            for kind in RequestKind::ALL {
-                instruments.inflight_requests_gauge.record(
-                    container.inflight(kind) as u64,
-                    &operation_labels(kind, slot),
-                );
-            }
-        }
-        join_all(
-            containers
-                .iter()
-                .zip(&slot_metrics)
-                .map(|(container, metrics)| async move {
-                    // A stalled connection can be slow to report its stats. Each slot reports as
-                    // soon as its stats arrive. If they take longer than one reporting interval,
-                    // that slot misses the tick.
-                    let stats =
-                        tokio::time::timeout(monitor_interval, container.connection_stats());
-                    if let Ok(Some(stats)) = stats.await {
-                        metrics.observe(&stats);
-                    }
-                }),
-        )
-        .await;
+        record_slot_inflight(
+            &containers,
+            &RequestKind::ALL,
+            &instruments.inflight_requests_gauge,
+            operation_labels,
+        );
+        observe_slot_stats(&containers, &slot_metrics, monitor_interval).await;
     }
 }
 
 fn operation_labels(kind: RequestKind, slot: usize) -> LabelArray {
     let mut labels = ReplicatedStoreProvider.get_labels_for_operation_context(kind.as_str());
-    labels.push(slot_label(slot));
+    labels.push(client_slot_label(slot));
     labels
 }
 
@@ -744,10 +692,6 @@ impl ReplicatedStoreInstruments {
             provider: instrument_provider,
         }
     }
-}
-
-fn slot_label(slot: usize) -> KeyValue {
-    KeyValue::new("client_slot", slot as i64)
 }
 
 /// How long after startup a slot first refreshes its client. The slots are spaced evenly across

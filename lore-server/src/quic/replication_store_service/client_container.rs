@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::join_all;
 use lore_base::types::Address;
 use lore_revision::util::time::RetryPolicy;
 use lore_telemetry::LabelArray;
@@ -19,11 +20,13 @@ use lore_transport::quic::client::DEFAULT_EXPECTED_RTT_MS;
 use lore_transport::quic::client::TransportConfig;
 use lore_transport::quic::response_observer::ResponseObserver;
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::Gauge;
 use parking_lot::RwLock;
 use parking_lot::RwLockReadGuard;
 use tokio::sync::Semaphore;
 use tracing::error;
 
+use crate::quic::client_monitor::ClientMetrics;
 use crate::quic::replication_store_service::DEFAULT_CLIENT_MESSAGE_LIMIT;
 use crate::quic::replication_store_service::client::CommandBehavior;
 use crate::quic::replication_store_service::client::CommandPermitWait;
@@ -273,13 +276,15 @@ where
             .load(Ordering::Relaxed)
     }
 
-    /// The number of requests of every kind leased on the current client and still in flight.
-    pub fn inflight_total(&self) -> usize {
+    /// The number of requests of `kind`, then of every kind, leased on the current client and
+    /// still in flight.
+    pub fn inflight_with_total(&self, kind: RequestKind) -> (usize, usize) {
         let current = self.current.read();
-        RequestKind::ALL
+        let total = RequestKind::ALL
             .into_iter()
             .map(|kind| current.inflight.count(kind).load(Ordering::Relaxed))
-            .sum()
+            .sum();
+        (current.inflight.count(kind).load(Ordering::Relaxed), total)
     }
 
     /// Reads the current client together with the metadata that reports a failure on it.
@@ -385,6 +390,110 @@ where
         }
         .await
     }
+}
+
+/// The label naming which of a store's clients to one remote a metric belongs to.
+pub fn client_slot_label(slot: usize) -> KeyValue {
+    KeyValue::new("client_slot", slot as i64)
+}
+
+/// The slot of `containers` for a request of `kind`: the healthy slot with the fewest requests of
+/// that kind in flight, then the fewest in total, or any slot when none is healthy. The search
+/// starts at `turn` modulo the number of slots, so a caller that advances `turn` on every request
+/// has slots with equal counts take turns.
+pub fn least_loaded_slot<ClientType: StoreClient>(
+    containers: &[Arc<ClientContainer<ClientType>>],
+    turn: usize,
+    kind: RequestKind,
+) -> usize {
+    let num_slots = containers.len();
+    if num_slots == 1 {
+        return 0;
+    }
+    let start = turn % num_slots;
+    let mut least: Option<(usize, (usize, usize))> = None;
+    for offset in 0..num_slots {
+        let slot = (start + offset) % num_slots;
+        let container = &containers[slot];
+        // An unhealthy slot is waiting to replace a client whose connection failed. Its
+        // requests fail fast, so its count stays low and would otherwise attract more of them.
+        if !container.is_healthy() {
+            continue;
+        }
+        let inflight = container.inflight_with_total(kind);
+        if least.is_none_or(|(_, least_inflight)| inflight < least_inflight) {
+            least = Some((slot, inflight));
+        }
+    }
+    // Every slot is reconnecting, and a request fails on any of them until one is back.
+    least.map_or(start, |(slot, _)| slot)
+}
+
+/// A request's client, leased from one slot of a store's clients to one remote.
+pub struct SlotLease<ClientType: StoreClient> {
+    pub slot: usize,
+    pub meta: ServiceRequestMeta,
+    pub client: Arc<ClientType>,
+    /// Keeps the request counted as in flight on its slot until the lease drops.
+    _inflight: InflightGuard,
+}
+
+/// Leases a client for a request of `kind` from the slot [`least_loaded_slot`] picks, advancing
+/// `next_slot` so that slots with equal counts take turns.
+pub(crate) fn lease_least_loaded<ClientType: StoreClient>(
+    containers: &[Arc<ClientContainer<ClientType>>],
+    next_slot: &AtomicUsize,
+    kind: RequestKind,
+    address: Option<Address>,
+) -> SlotLease<ClientType> {
+    let slot = if containers.len() == 1 {
+        0
+    } else {
+        least_loaded_slot(containers, next_slot.fetch_add(1, Ordering::Relaxed), kind)
+    };
+    let (meta, client, inflight) = containers[slot].lease(kind, address);
+    SlotLease {
+        slot,
+        meta,
+        client,
+        _inflight: inflight,
+    }
+}
+
+/// Records each slot's requests in flight of each of `kinds` on `gauge` under `labels(kind, slot)`.
+pub(crate) fn record_slot_inflight<ClientType: StoreClient>(
+    containers: &[Arc<ClientContainer<ClientType>>],
+    kinds: &[RequestKind],
+    gauge: &Gauge<u64>,
+    labels: impl Fn(RequestKind, usize) -> LabelArray,
+) {
+    for (slot, container) in containers.iter().enumerate() {
+        for &kind in kinds {
+            gauge.record(container.inflight(kind) as u64, &labels(kind, slot));
+        }
+    }
+}
+
+/// Records the connection statistics of each of `containers` under the `metrics` at the same
+/// index. A slot whose statistics take longer than `timeout` to arrive misses this round, so a
+/// stalled connection doesn't hold up the others.
+pub(crate) async fn observe_slot_stats<ClientType: StoreClient>(
+    containers: &[Arc<ClientContainer<ClientType>>],
+    metrics: &[ClientMetrics],
+    timeout: Duration,
+) {
+    join_all(
+        containers
+            .iter()
+            .zip(metrics)
+            .map(|(container, metrics)| async move {
+                let stats = tokio::time::timeout(timeout, container.connection_stats());
+                if let Ok(Some(stats)) = stats.await {
+                    metrics.observe(&stats);
+                }
+            }),
+    )
+    .await;
 }
 
 pub fn observe_regenerate()

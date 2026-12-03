@@ -103,3 +103,28 @@ mod peer_slow_response_threshold {
         );
     }
 }
+
+mod num_clients {
+    use std::num::NonZeroUsize;
+
+    use super::*;
+
+    #[test]
+    fn omitted_is_one() {
+        let settings = parse("").expect("valid settings");
+
+        assert_eq!(settings.num_clients, NonZeroUsize::MIN);
+    }
+
+    #[test]
+    fn is_read_from_the_settings() {
+        let settings = parse("num_clients = 2").expect("valid settings");
+
+        assert_eq!(settings.num_clients.get(), 2);
+    }
+
+    #[test]
+    fn zero_is_rejected() {
+        parse("num_clients = 0").expect_err("a replica needs at least one client");
+    }
+}

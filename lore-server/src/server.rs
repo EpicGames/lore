@@ -1718,6 +1718,7 @@ async fn configure_composite_store(
         factory.slow_response_threshold = factory_settings
             .slow_response_threshold_ms
             .map(Duration::from_millis);
+        factory.num_clients = factory_settings.num_clients;
 
         composite_store_builder = composite_store_builder.with_replica_builder(Arc::new(factory));
     }

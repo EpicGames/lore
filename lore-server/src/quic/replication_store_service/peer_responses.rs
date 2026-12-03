@@ -65,16 +65,16 @@ impl PeerResponseInstruments {
 
 /// Records how the responses from one peer's connection arrive, and logs those slow to arrive.
 pub struct PeerResponseObserver {
-    /// The labels naming the peer and the role of the connection, as the peer's other client
-    /// metrics carry them.
-    peer: [KeyValue; 3],
+    /// The labels naming the peer, the role of the connection and the client slot it belongs to,
+    /// as the peer's other client metrics carry them.
+    peer: [KeyValue; 4],
     /// Wait for a request to be written, for its response's header, or for the rest of the
     /// response, above which the response is logged. Unset, no response is logged.
     slow_response_threshold: Option<Duration>,
 }
 
 impl PeerResponseObserver {
-    pub fn new(peer: [KeyValue; 3], slow_response_threshold: Option<Duration>) -> Self {
+    pub fn new(peer: [KeyValue; 4], slow_response_threshold: Option<Duration>) -> Self {
         Self {
             peer,
             slow_response_threshold,
@@ -83,12 +83,13 @@ impl PeerResponseObserver {
 
     /// The labels a response is recorded under: the peer's, then its opcode and status.
     #[lore_macro::test_pub]
-    fn response_labels(&self, response: &ObservedResponse) -> [KeyValue; 5] {
-        let [peer_id, locality, replica_type] = self.peer.clone();
+    fn response_labels(&self, response: &ObservedResponse) -> [KeyValue; 6] {
+        let [peer_id, locality, replica_type, client_slot] = self.peer.clone();
         [
             peer_id,
             locality,
             replica_type,
+            client_slot,
             KeyValue::new(OPCODE_LABEL_KEY, opcode_label(response.opcode)),
             KeyValue::new(
                 RESPONSE_STATUS_LABEL_KEY,
@@ -133,6 +134,7 @@ impl ResponseObserver for PeerResponseObserver {
             peer_id = %self.peer[0].value,
             peer_locality = %self.peer[1].value,
             replica_type = %self.peer[2].value,
+            client_slot = %self.peer[3].value,
             opcode = opcode_label(response.opcode),
             response_status = response_status_label(response.error_status),
             payload_bytes = response.payload_bytes,
