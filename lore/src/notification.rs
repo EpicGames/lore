@@ -41,6 +41,7 @@ pub struct LoreNotificationSubscribeArgs {}
 /// | [`LoreEvent::NotificationBranchPushed`](crate::interface::LoreEvent::NotificationBranchPushed) | Emitted when a branch is pushed to (push notification) |
 /// | [`LoreEvent::NotificationResourceLocked`](crate::interface::LoreEvent::NotificationResourceLocked) | Emitted when a resource is locked (push notification) |
 /// | [`LoreEvent::NotificationResourceUnlocked`](crate::interface::LoreEvent::NotificationResourceUnlocked) | Emitted when a resource is unlocked (push notification) |
+/// | [`LoreEvent::NotificationRepositoryRenamed`](crate::interface::LoreEvent::NotificationRepositoryRenamed) | Emitted when the repository is renamed (push notification) |
 pub fn subscribe(
     globals: LoreGlobalArgs,
     args: LoreNotificationSubscribeArgs,

@@ -63,6 +63,20 @@ pub struct LoreNotificationBranchDeletedEventData {
     pub branch: BranchId,
 }
 
+/// Data for a notification that a repository was renamed.
+#[repr(C)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreNotificationRepositoryRenamedEventData {
+    /// Name of the repository after the rename.
+    pub name: LoreString,
+    /// Name of the repository before the rename. Empty when the rename found the new name
+    /// already in place.
+    pub previous_name: LoreString,
+    /// Identifier of the user that renamed the repository.
+    pub user_id: LoreString,
+}
+
 /// Data for a notification that resources were locked.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]

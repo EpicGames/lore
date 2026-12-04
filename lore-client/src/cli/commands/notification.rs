@@ -71,6 +71,16 @@ fn handle_notification_subscribe(globals: LoreGlobalArgs, args: &SubscribeArgs) 
                     println!("Resource unlocked by {}: {}", data.user_id, path);
                 }
             }
+            LoreEvent::NotificationRepositoryRenamed(data) => {
+                if data.previous_name.is_empty() {
+                    println!("Repository renamed by {}: {}", data.user_id, data.name);
+                } else {
+                    println!(
+                        "Repository renamed by {}: {} -> {}",
+                        data.user_id, data.previous_name, data.name
+                    );
+                }
+            }
             _ => {}
         }) as EventCallbackFn)
             .with_defaults(),

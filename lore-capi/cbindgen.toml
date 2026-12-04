@@ -678,6 +678,7 @@ include = [
 "LoreNotificationBranchCreatedEventData" = "lore_notification_branch_created_event_data_t"
 "LoreNotificationBranchDeletedEventData" = "lore_notification_branch_deleted_event_data_t"
 "LoreNotificationBranchPushedEventData" = "lore_notification_branch_pushed_event_data_t"
+"LoreNotificationRepositoryRenamedEventData" = "lore_notification_repository_renamed_event_data_t"
 "LoreNotificationResourceLockedEventData" = "lore_notification_resource_locked_event_data_t"
 "LoreNotificationResourceUnlockedEventData" = "lore_notification_resource_unlocked_event_data_t"
 "LoreNotificationSubscribedEventData" = "lore_notification_subscribed_event_data_t"

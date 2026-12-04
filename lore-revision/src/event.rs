@@ -172,6 +172,7 @@ use crate::metadata::clear::LoreMetadataClearRevisionEventData;
 use crate::notification::LoreNotificationBranchCreatedEventData;
 use crate::notification::LoreNotificationBranchDeletedEventData;
 use crate::notification::LoreNotificationBranchPushedEventData;
+use crate::notification::LoreNotificationRepositoryRenamedEventData;
 use crate::notification::LoreNotificationResourceLockedEventData;
 use crate::notification::LoreNotificationResourceUnlockedEventData;
 use crate::notification::LoreNotificationSubscribedEventData;
@@ -1400,6 +1401,8 @@ pub enum LoreEvent {
     ScopeArchive(LoreScopeEventData),
     /// The scope of a branch, which a branch create and a branch info report.
     BranchScope(LoreBranchScopeEventData),
+    /// A notification that a repository was renamed.
+    NotificationRepositoryRenamed(LoreNotificationRepositoryRenamedEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

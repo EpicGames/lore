@@ -3988,6 +3988,17 @@ typedef struct lore_branch_scope_event_data_t {
   uint8_t inherited;
 } lore_branch_scope_event_data_t;
 
+// Data for a notification that a repository was renamed.
+typedef struct lore_notification_repository_renamed_event_data_t {
+  // Name of the repository after the rename.
+  struct lore_string_t name;
+  // Name of the repository before the rename. Empty when the rename found the new name
+  // already in place.
+  struct lore_string_t previous_name;
+  // Identifier of the user that renamed the repository.
+  struct lore_string_t user_id;
+} lore_notification_repository_renamed_event_data_t;
+
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
 //
@@ -4516,6 +4527,8 @@ enum lore_event_id_t {
   LORE_EVENT_SCOPE_ARCHIVE,
   // The scope of a branch, which a branch create and a branch info report.
   LORE_EVENT_BRANCH_SCOPE,
+  // A notification that a repository was renamed.
+  LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -4782,6 +4795,7 @@ typedef struct lore_event_t {
     struct lore_scope_event_data_t scope_rename;
     struct lore_scope_event_data_t scope_archive;
     struct lore_branch_scope_event_data_t branch_scope;
+    struct lore_notification_repository_renamed_event_data_t notification_repository_renamed;
   };
 } lore_event_t;
 
@@ -13948,6 +13962,7 @@ void lore_service_set_use_automatically_async(const struct lore_global_args_t *g
 // | `LORE_EVENT_NOTIFICATION_BRANCH_PUSHED` | `lore_notification_branch_pushed_event_data_t` | Emitted when a branch is pushed to (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_LOCKED` | `lore_notification_resource_locked_event_data_t` | Emitted when a resource is locked (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_UNLOCKED` | `lore_notification_resource_unlocked_event_data_t` | Emitted when a resource is unlocked (push notification) |
+// | `LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED` | `lore_notification_repository_renamed_event_data_t` | Emitted when the repository is renamed (push notification) |
 int32_t lore_notification_subscribe(const struct lore_global_args_t *globals,
                                     const struct lore_notification_subscribe_args_t *args,
                                     struct lore_event_callback_config_t callback);
@@ -13978,6 +13993,7 @@ int32_t lore_notification_subscribe(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_NOTIFICATION_BRANCH_PUSHED` | `lore_notification_branch_pushed_event_data_t` | Emitted when a branch is pushed to (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_LOCKED` | `lore_notification_resource_locked_event_data_t` | Emitted when a resource is locked (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_UNLOCKED` | `lore_notification_resource_unlocked_event_data_t` | Emitted when a resource is unlocked (push notification) |
+// | `LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED` | `lore_notification_repository_renamed_event_data_t` | Emitted when the repository is renamed (push notification) |
 void lore_notification_subscribe_async(const struct lore_global_args_t *globals,
                                        const struct lore_notification_subscribe_args_t *args,
                                        struct lore_event_callback_config_t callback);
