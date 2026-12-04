@@ -1235,6 +1235,8 @@ async fn held_duplicate_dropped(from_path: &Path, to_path: &Path) -> std::io::Re
 }
 
 /// What a move finds at its destination ([`held_duplicate`]).
+#[lore_macro::test_pub]
+#[derive(Debug, PartialEq, Eq)]
 enum HeldDuplicate {
     /// The destination holds nothing, so the move replaces nothing.
     Nothing,
@@ -1258,36 +1260,43 @@ enum HeldDuplicate {
 /// be one, a name that is neither a file nor a directory or a reparse point, the two are compared
 /// as symbolic links ([`linked_duplicate`]), and two that are neither, as two reparse points of
 /// another kind, as files or directories. A `from_path` naming nothing is answered as naming the
-/// entry `to_path` does, as nothing can be told about it.
+/// entry `to_path` does, as nothing can be told about it, and so are two whose identities cannot
+/// be read. The two are described, and told apart as one entry or two, in one job on the syscall
+/// pool ([`lore_io::IoDriver::symlink_stat_pair`]), and two that are one entry are answered
+/// without the comparison of symbolic links.
+#[lore_macro::test_pub]
 async fn held_duplicate(
     from_path: &Path,
     to_path: &Path,
     held: HeldFiles,
 ) -> std::io::Result<HeldDuplicate> {
-    let driver = lore_io::IoDriver::global();
-    let (to_kind, to_len, to_linked) = match driver.symlink_stat(to_path).await {
-        Ok(stat) => (stat.kind, stat.len, may_be_symlink(&stat)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(HeldDuplicate::Nothing);
-        }
-        Err(err) => return Err(err),
-    };
-    let (from_kind, from_len, from_linked) = match driver.symlink_stat(from_path).await {
-        Ok(stat) => (stat.kind, stat.len, may_be_symlink(&stat)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(HeldDuplicate::OneEntry);
-        }
-        Err(err) => return Err(err),
-    };
-    if (from_linked || to_linked)
-        && let Some(held) = Box::pin(linked_duplicate(from_path, to_path)).await?
-    {
+    let (from_kind, from_len, to_kind, to_len, linked, one_entry) =
+        match lore_io::IoDriver::global()
+            .symlink_stat_pair(from_path, to_path)
+            .await?
+        {
+            lore_io::StatPair::ToMissing => return Ok(HeldDuplicate::Nothing),
+            lore_io::StatPair::FromMissing => return Ok(HeldDuplicate::OneEntry),
+            lore_io::StatPair::Both {
+                from,
+                to,
+                one_entry,
+            } => (
+                from.kind,
+                from.len,
+                to.kind,
+                to.len,
+                may_be_symlink(&from) || may_be_symlink(&to),
+                one_entry,
+            ),
+        };
+    if one_entry == Some(true) {
+        return Ok(HeldDuplicate::OneEntry);
+    }
+    if linked && let Some(held) = Box::pin(linked_duplicate(from_path, to_path)).await? {
         return Ok(held);
     }
-    if !matches!(
-        driver.names_one_entry(from_path, to_path).await,
-        Ok(Some(false))
-    ) {
+    if one_entry.is_none() {
         return Ok(HeldDuplicate::OneEntry);
     }
     match (from_kind, to_kind) {

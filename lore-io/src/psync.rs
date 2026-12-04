@@ -375,6 +375,27 @@ impl PsyncDriver {
             .await
     }
 
+    pub(crate) async fn symlink_stat_pair(
+        &self,
+        paths: PathPair,
+    ) -> std::io::Result<crate::StatPair> {
+        SyscallPool::global()
+            .submit_read(move || {
+                let Some((to, to_read)) = identifying_symlink_stat(paths.second())? else {
+                    return Ok(crate::StatPair::ToMissing);
+                };
+                let Some((from, from_read)) = identifying_symlink_stat(paths.first())? else {
+                    return Ok(crate::StatPair::FromMissing);
+                };
+                Ok(crate::StatPair::Both {
+                    from,
+                    to,
+                    one_entry: one_entry(&paths, from_read, to_read),
+                })
+            })
+            .await
+    }
+
     pub(crate) async fn compare_symlinks(
         &self,
         from: PathBuf,
@@ -1184,10 +1205,58 @@ fn names_nothing(err: &std::io::Error) -> bool {
     )
 }
 
+/// Two paths held in one allocation, for a job on the pool that reads both, which owns them.
+pub(crate) struct PathPair {
+    bytes: Box<[u8]>,
+    split: usize,
+}
+
+impl PathPair {
+    /// `first` and `second`, copied into one allocation.
+    pub(crate) fn new(first: &std::path::Path, second: &std::path::Path) -> Self {
+        let (first, second) = (
+            first.as_os_str().as_encoded_bytes(),
+            second.as_os_str().as_encoded_bytes(),
+        );
+        let mut bytes = Vec::with_capacity(first.len() + second.len());
+        bytes.extend_from_slice(first);
+        bytes.extend_from_slice(second);
+        Self {
+            bytes: bytes.into_boxed_slice(),
+            split: first.len(),
+        }
+    }
+
+    /// The first path.
+    pub(crate) fn first(&self) -> &std::path::Path {
+        // SAFETY: the bytes before `split` are the encoded bytes of one `OsStr`, copied whole.
+        std::path::Path::new(unsafe {
+            std::ffi::OsStr::from_encoded_bytes_unchecked(&self.bytes[..self.split])
+        })
+    }
+
+    /// The second path.
+    pub(crate) fn second(&self) -> &std::path::Path {
+        // SAFETY: the bytes from `split` are the encoded bytes of one `OsStr`, copied whole.
+        std::path::Path::new(unsafe {
+            std::ffi::OsStr::from_encoded_bytes_unchecked(&self.bytes[self.split..])
+        })
+    }
+}
+
+/// What tells one entry of a file system from another: the device and inode numbers on Unix.
+#[cfg(target_family = "unix")]
+type EntryIdentity = (u64, u64);
+
+/// What tells one entry of a file system from another: the volume serial number and file ID on
+/// Windows.
+#[cfg(target_family = "windows")]
+type EntryIdentity = (u64, [u8; 16]);
+
 /// The device and inode numbers of the file `path` names, symbolic links followed, and `None`
 /// where it names nothing.
 #[cfg(target_family = "unix")]
-fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, u64)>> {
+fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<EntryIdentity>> {
     use std::os::unix::fs::MetadataExt;
 
     match std::fs::metadata(path) {
@@ -1199,16 +1268,41 @@ fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, u64)>>
 
 /// The device and inode numbers of the entry `path` names, a symbolic link as the link itself.
 #[cfg(target_family = "unix")]
-fn unfollowed_identity(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+fn unfollowed_identity(path: &std::path::Path) -> std::io::Result<EntryIdentity> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = std::fs::symlink_metadata(path)?;
     Ok((metadata.dev(), metadata.ino()))
 }
 
+/// What [`symlink_stat_impl`] answers for `path`, with the device and inode numbers of the entry,
+/// a symbolic link as the link itself, both from one `lstat`; `None` where `path` names nothing,
+/// its stat failing as `NotFound`.
+#[cfg(target_family = "unix")]
+fn identifying_symlink_stat(
+    path: &std::path::Path,
+) -> std::io::Result<Option<(crate::Stat, EntryIdentity)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some((
+            crate::Stat::from(&metadata),
+            (metadata.dev(), metadata.ino()),
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether the two entries of `paths` are one, from the identities their stats read.
+#[cfg(target_family = "unix")]
+fn one_entry(_paths: &PathPair, first: EntryIdentity, second: EntryIdentity) -> Option<bool> {
+    Some(first == second)
+}
+
 /// The device and inode numbers of the file `file` has open.
 #[cfg(target_family = "unix")]
-fn handle_file_id(file: &File) -> std::io::Result<(u64, u64)> {
+fn handle_file_id(file: &File) -> std::io::Result<EntryIdentity> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = file.metadata()?;
@@ -1222,7 +1316,7 @@ fn handle_file_id(file: &File) -> std::io::Result<(u64, u64)> {
 /// the 64-bit file index `GetFileInformationByHandle` answers with, which `std` and the `same-file`
 /// crate read a file's identity from.
 #[cfg(target_family = "windows")]
-fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, [u8; 16])>> {
+fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<EntryIdentity>> {
     use std::os::windows::fs::OpenOptionsExt;
 
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
@@ -1243,7 +1337,7 @@ fn entry_identity(path: &std::path::Path) -> std::io::Result<Option<(u64, [u8; 1
 /// The volume serial number and file ID of the entry `path` names, a symbolic link or junction as
 /// the reparse point itself, read as [`entry_identity`] reads them.
 #[cfg(target_family = "windows")]
-fn unfollowed_identity(path: &std::path::Path) -> std::io::Result<(u64, [u8; 16])> {
+fn unfollowed_identity(path: &std::path::Path) -> std::io::Result<EntryIdentity> {
     use std::os::windows::fs::OpenOptionsExt;
 
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
@@ -1257,10 +1351,37 @@ fn unfollowed_identity(path: &std::path::Path) -> std::io::Result<(u64, [u8; 16]
     handle_file_id(&file)
 }
 
+/// What a stat on Windows reads of an entry's identity: nothing, as the identity is read through
+/// a handle of its own ([`one_entry`]).
+#[cfg(target_family = "windows")]
+struct IdentityUnread;
+
+/// What [`symlink_stat_impl`] answers for `path`, which reads no identity; `None` where `path`
+/// names nothing, its stat failing as `NotFound`.
+#[cfg(target_family = "windows")]
+fn identifying_symlink_stat(
+    path: &std::path::Path,
+) -> std::io::Result<Option<(crate::Stat, IdentityUnread)>> {
+    match symlink_stat_impl(path) {
+        Ok(stat) => Ok(Some((stat, IdentityUnread))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether the two entries of `paths` are one, a symbolic link or junction as the reparse point
+/// itself ([`unfollowed_identity`]), read once both stats have found an entry; `None` where the
+/// identity of either cannot be read.
+#[cfg(target_family = "windows")]
+fn one_entry(paths: &PathPair, _first: IdentityUnread, _second: IdentityUnread) -> Option<bool> {
+    let first = unfollowed_identity(paths.first()).ok()?;
+    Some(unfollowed_identity(paths.second()).ok()? == first)
+}
+
 /// The volume serial number and file ID of the file `file` has open, read as [`entry_identity`]
 /// reads them.
 #[cfg(target_family = "windows")]
-fn handle_file_id(file: &File) -> std::io::Result<(u64, [u8; 16])> {
+fn handle_file_id(file: &File) -> std::io::Result<EntryIdentity> {
     use std::os::windows::io::AsRawHandle;
 
     use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;

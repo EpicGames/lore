@@ -31,6 +31,24 @@ pub enum Symlinks {
     Neither,
 }
 
+/// What [`IoDriver::symlink_stat_pair`](crate::IoDriver::symlink_stat_pair) reads of two paths,
+/// `from` and `to`, neither followed where it is a symbolic link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatPair {
+    /// `to` names nothing, and `from` is not read.
+    ToMissing,
+    /// `from` names nothing, and `to` names an entry.
+    FromMissing,
+    /// Both name an entry, each described as
+    /// [`IoDriver::symlink_stat`](crate::IoDriver::symlink_stat) describes it. `one_entry` is
+    /// whether the two are one entry, `None` where the identity of either cannot be read.
+    Both {
+        from: Stat,
+        to: Stat,
+        one_entry: Option<bool>,
+    },
+}
+
 /// The kind, size, modification time and permission bits of what a path names.
 ///
 /// [`IoDriver::stat`](crate::IoDriver::stat) answers it with symbolic links followed, and

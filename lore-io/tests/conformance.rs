@@ -641,6 +641,119 @@ async fn names_one_entry_answers_for_paths_reaching_one_file() {
     }
 }
 
+/// Two paths are described and told apart as one entry in one read, as the separate calls answer:
+/// a `to` naming nothing is answered first, whatever `from` names, even a path through a file,
+/// then a `from` naming nothing, and on Unix a `to` through a file fails as its stat does.
+/// Of two paths naming entries, each stat is what [`IoDriver::symlink_stat`] answers. A path and
+/// another spelling of it where the file system folds case, and two hard links of one file, are
+/// one entry, as [`IoDriver::names_one_entry`] answers; two files are not, and neither are a
+/// symbolic link and the file it names, nor two junctions to one directory on Windows, which
+/// [`IoDriver::names_one_entry`] follows to one entry. The spellings are read only where the file
+/// system folds case, the links and junctions where the platform makes them.
+#[tokio::test]
+async fn symlink_stat_pair_answers_as_the_separate_reads_do() {
+    use lore_io::StatPair;
+
+    for driver in drivers() {
+        let dir = TempDir::new("lore-io-statpair-");
+        for name in ["Rock.mesh", "Other.mesh"] {
+            driver
+                .write_file_bytes(dir.child(name), Bytes::from_static(b"data"), false)
+                .await
+                .unwrap();
+        }
+        driver.create_dir_all(dir.child("Meshes")).await.unwrap();
+        let folds_case = driver.stat(dir.child("ROCK.MESH")).await.is_ok();
+        let hard_linked = std::fs::hard_link(dir.child("Rock.mesh"), dir.child("hard")).is_ok();
+        let linked = file_link(&dir.child("Rock.mesh"), &dir.child("link"));
+        let backend = driver.backend_name();
+
+        for (from, to, answer) in [
+            ("absent", "missing", StatPair::ToMissing),
+            ("Rock.mesh/child", "missing", StatPair::ToMissing),
+            ("Rock.mesh", "missing", StatPair::ToMissing),
+            ("absent", "Rock.mesh", StatPair::FromMissing),
+        ] {
+            assert_eq!(
+                driver
+                    .symlink_stat_pair(&dir.child(from), &dir.child(to))
+                    .await
+                    .expect("an answer"),
+                answer,
+                "{from} and {to}, {backend}"
+            );
+        }
+
+        #[cfg(target_family = "unix")]
+        assert_eq!(
+            driver
+                .symlink_stat_pair(&dir.child("Rock.mesh"), &dir.child("Other.mesh/child"))
+                .await
+                .expect_err("a path through a file fails its stat")
+                .kind(),
+            std::io::ErrorKind::NotADirectory,
+            "{backend}"
+        );
+
+        let mut cases = vec![
+            ("Rock.mesh", "Rock.mesh", true, true),
+            ("Rock.mesh", "Other.mesh", false, false),
+        ];
+        if folds_case {
+            cases.extend([
+                ("Rock.mesh", "ROCK.MESH", true, true),
+                ("Meshes", "MESHES", true, true),
+            ]);
+        }
+        if hard_linked {
+            cases.push(("Rock.mesh", "hard", true, true));
+        }
+        if linked {
+            cases.push(("link", "Rock.mesh", false, true));
+        }
+        #[cfg(target_family = "windows")]
+        if lore_io::junction::create_junction(&dir.child("Meshes"), &dir.child("first")).is_ok()
+            && lore_io::junction::create_junction(&dir.child("Meshes"), &dir.child("second"))
+                .is_ok()
+        {
+            cases.push(("first", "second", false, true));
+        }
+        for (from, to, one, followed) in cases {
+            let answer = driver
+                .symlink_stat_pair(&dir.child(from), &dir.child(to))
+                .await
+                .expect("an answer");
+            let StatPair::Both {
+                from: from_stat,
+                to: to_stat,
+                one_entry,
+            } = answer
+            else {
+                panic!("{from} and {to} both name an entry, {backend}: {answer:?}");
+            };
+            assert_eq!(one_entry, Some(one), "{from} and {to}, {backend}");
+            assert_eq!(
+                from_stat,
+                driver.symlink_stat(dir.child(from)).await.unwrap(),
+                "{from}, {backend}"
+            );
+            assert_eq!(
+                to_stat,
+                driver.symlink_stat(dir.child(to)).await.unwrap(),
+                "{to}, {backend}"
+            );
+            assert_eq!(
+                driver
+                    .names_one_entry(dir.child(from), dir.child(to))
+                    .await
+                    .unwrap(),
+                Some(followed),
+                "{from} and {to} followed, {backend}"
+            );
+        }
+    }
+}
+
 /// Two paths compare as symbolic links without either being followed: two links holding the same
 /// target text are alike, whether or not it names anything, and links holding other text unlike. A
 /// link is apart from the file it names and from any other file, two files are neither, and a path

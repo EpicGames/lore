@@ -1467,6 +1467,82 @@ async fn a_refused_rename_of_a_directory_to_its_own_entry_keeps_it() {
     );
 }
 
+/// The jobs [`held_duplicate`] queues on the syscall pool, of every kind and priority, and its
+/// answer.
+async fn held_duplicate_counted(
+    from: &Path,
+    to: &Path,
+    held: HeldFiles,
+) -> (u64, std::io::Result<HeldDuplicate>) {
+    let before = lore_io::pool::queued_on_this_thread();
+    let answer = held_duplicate(from, to, held).await;
+    let queued = lore_io::pool::queued_on_this_thread().since(before);
+    (queued.reads.iter().chain(&queued.writes).sum(), answer)
+}
+
+/// The duplicate check of a move reads both names, and whether they are one entry, in one job on
+/// the syscall pool: for a destination naming nothing, a source naming nothing, two directories,
+/// two files the move replaces, which are answered without their content being compared, and two
+/// names of one entry, two hard links of a file or a symbolic link and itself, which are answered
+/// as one entry without their content or link targets being compared.
+#[tokio::test]
+async fn a_duplicate_check_reads_both_names_in_one_job() {
+    let dir = temp_dir();
+    for name in ["from_dir", "to_dir"] {
+        std::fs::create_dir(dir.path().join(name)).expect("create a directory");
+    }
+    for name in ["from_file", "to_file"] {
+        std::fs::write(dir.path().join(name), name).expect("write a file");
+    }
+    let path = |name: &str| dir.path().join(name);
+    std::fs::hard_link(path("from_file"), path("hard")).expect("link the file");
+    #[cfg(target_family = "unix")]
+    let linked = std::os::unix::fs::symlink("to_file", path("link")).is_ok();
+    #[cfg(target_family = "windows")]
+    let linked = std::os::windows::fs::symlink_file("to_file", path("link")).is_ok();
+
+    let mut cases = vec![
+        (
+            "from_file",
+            "absent",
+            HeldFiles::Kept,
+            HeldDuplicate::Nothing,
+        ),
+        (
+            "absent",
+            "to_file",
+            HeldFiles::Kept,
+            HeldDuplicate::OneEntry,
+        ),
+        (
+            "from_dir",
+            "to_dir",
+            HeldFiles::Kept,
+            HeldDuplicate::Directories,
+        ),
+        (
+            "from_file",
+            "to_file",
+            HeldFiles::Replaced,
+            HeldDuplicate::Files,
+        ),
+        (
+            "from_file",
+            "hard",
+            HeldFiles::Kept,
+            HeldDuplicate::OneEntry,
+        ),
+    ];
+    if linked {
+        cases.push(("link", "link", HeldFiles::Kept, HeldDuplicate::OneEntry));
+    }
+    for (from, to, held, answer) in cases {
+        let (jobs, held) = held_duplicate_counted(&path(from), &path(to), held).await;
+        assert_eq!(held.expect("an answer"), answer, "{from} onto {to}");
+        assert_eq!(jobs, 1, "{from} onto {to}");
+    }
+}
+
 /// The content each fragment of a list [`stored_node`] stores holds, in bytes.
 const LEAF_LEN: usize = 16 * 1024;
 

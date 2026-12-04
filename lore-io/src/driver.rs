@@ -19,7 +19,7 @@
 //! The operations every backend runs the same way go to the psync backend directly, outside the
 //! backend surface, and a backend cannot override them: `write_file_segments_atomic`,
 //! `write_file_segments`, `set_len`, `empty`, `next_data`, `is_at_raw`, `remove_dir_all_keeping`,
-//! `names_one_entry` and `compare_symlinks` run on the syscall pool, and
+//! `names_one_entry`, `symlink_stat_pair` and `compare_symlinks` run on the syscall pool, and
 //! `remove_dir_all_in_background` on a thread of its own.
 //!
 //! There is no trait, and none is needed to make that complete: adding a variant to
@@ -510,6 +510,24 @@ impl IoDriver {
         to: impl Into<PathBuf>,
     ) -> std::io::Result<Option<bool>> {
         PsyncDriver.names_one_entry(from.into(), to.into()).await
+    }
+
+    /// `from` and `to` described as [`Self::symlink_stat`] describes them, neither followed, and
+    /// whether the two are one entry, read in one job on the syscall pool, which takes both paths
+    /// in one allocation. `to` is read first, and a path names nothing where its
+    /// stat fails as [`std::io::ErrorKind::NotFound`]; any other failure of either stat is the
+    /// answer. One entry is one name's entry, a symbolic link as the link itself: the same device
+    /// and inode numbers on Unix, read with the stat, and the same volume serial number and file
+    /// ID on Windows, read through a handle opened on the reparse point itself once both stats
+    /// have found an entry.
+    pub async fn symlink_stat_pair(
+        &self,
+        from: &Path,
+        to: &Path,
+    ) -> std::io::Result<crate::StatPair> {
+        PsyncDriver
+            .symlink_stat_pair(crate::psync::PathPair::new(from, to))
+            .await
     }
 
     /// How `from` and `to` compare as symbolic links, neither followed: [`Symlinks::OneEntry`]

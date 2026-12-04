@@ -560,6 +560,14 @@ async fn each_psync_operation_queues_as_its_kind() {
             run(|| driver.names_one_entry(path("file"), path("file"))),
         ),
         (
+            "a stat of two names",
+            Kind::Read,
+            run(|| async {
+                let file = path("file");
+                driver.symlink_stat_pair(&file, &file).await
+            }),
+        ),
+        (
             "a comparison of links",
             Kind::Read,
             run(|| driver.compare_symlinks(path("file"), path("file"))),
