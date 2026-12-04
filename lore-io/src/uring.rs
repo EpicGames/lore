@@ -500,6 +500,15 @@ impl UringDriver {
         PsyncDriver.open(options, path).await
     }
 
+    /// Opens to read only, as [`PsyncDriver::open_to_read`] does.
+    pub(crate) async fn open_to_read(
+        &self,
+        options: std::fs::OpenOptions,
+        path: PathBuf,
+    ) -> std::io::Result<File> {
+        PsyncDriver.open_to_read(options, path).await
+    }
+
     pub(crate) async fn open_read_head(
         &self,
         options: std::fs::OpenOptions,

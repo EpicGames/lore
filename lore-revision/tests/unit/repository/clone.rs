@@ -2224,3 +2224,347 @@ async fn a_clone_without_direct_file_write_writes_a_fragment_list_with_no_tempor
         })
         .await;
 }
+
+/// The syscall pool priorities the file operations of cloning take.
+mod priorities {
+    use lore_io::pool::QueuedJobs;
+    use lore_io::pool::queued_on_this_thread;
+    use lore_io::pool::scope::Priority;
+    use lore_storage::FragmentFlags;
+
+    use super::*;
+    use crate::repository::test_helpers::store_fragment;
+    use crate::repository::test_helpers::stored_as_list;
+    use crate::repository::test_helpers::working_tree_repository;
+
+    /// Clones `state` into the working tree of `repository`, answering the reads and the writes
+    /// this thread queued at each priority meanwhile. The test's runtime runs every task cloning
+    /// spawns on this thread, so the counts take in all of them.
+    async fn clone_counting(repository: Arc<RepositoryContext>, state: Arc<State>) -> QueuedJobs {
+        let ctx = CloneContext {
+            operation: repository
+                .file_system()
+                .begin_operation()
+                .await
+                .expect("Starting test operation"),
+            repository,
+            state,
+            options: Arc::default(),
+            stats: Arc::default(),
+            modified_times: Arc::default(),
+        };
+        let before = queued_on_this_thread();
+        clone_in_path(ctx).await.expect("cloning");
+        queued_on_this_thread().since(before)
+    }
+
+    /// A state holding `node` at `path`.
+    async fn state_holding(
+        repository: &Arc<RepositoryContext>,
+        path: &str,
+        node: Node,
+    ) -> Arc<State> {
+        let state = State::new();
+        stage_single_node(
+            repository.clone(),
+            state.clone(),
+            relative_path(path),
+            node,
+            Arc::default(),
+            None,
+            FilterMode::empty(),
+        )
+        .await
+        .expect("stage the node");
+        state
+    }
+
+    /// The writes of a file stored as a fragment list, its leaves' writes included, take high
+    /// priority, and a file of one fragment is written at normal priority, a write's.
+    #[tokio::test]
+    async fn a_large_file_is_written_at_high_priority_and_a_small_one_at_normal() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                const LEAF: usize = 64 * 1024;
+                const LEAVES: usize = 6;
+                let large: Vec<u8> = (0..LEAVES * LEAF)
+                    .map(|index| (index % 251) as u8)
+                    .collect();
+                let temp = TempDir::new("lore-clone-large-priority-");
+                let repository = working_tree_repository(temp.path()).await;
+                let node = stored_as_list(&repository, &large, LEAF).await;
+                let state = state_holding(&repository, "large.bin", node).await;
+
+                let writes = clone_counting(repository, state).await.writes;
+
+                assert_eq!(
+                    std::fs::read(temp.path().join("large.bin")).ok(),
+                    Some(large)
+                );
+                assert!(
+                    writes[Priority::High.index()] >= LEAVES as u64,
+                    "{writes:?} writes for a file of {LEAVES} leaves"
+                );
+
+                let small = b"a file of one fragment".to_vec();
+                let temp = TempDir::new("lore-clone-small-priority-");
+                let repository = working_tree_repository(temp.path()).await;
+                let mut node = file_node(&small);
+                node.address = store_fragment(
+                    &repository,
+                    &small,
+                    FragmentFlags::empty(),
+                    small.len() as u64,
+                )
+                .await;
+                let state = state_holding(&repository, "small.txt", node).await;
+
+                let QueuedJobs { reads, writes } = clone_counting(repository, state).await;
+
+                assert_eq!(
+                    std::fs::read(temp.path().join("small.txt")).ok(),
+                    Some(small)
+                );
+                assert_eq!(writes[Priority::High.index()], 0, "{writes:?}");
+                assert!(writes[Priority::Normal.index()] >= 1, "{writes:?}");
+                assert!(reads[Priority::High.index()] >= 1, "{reads:?}");
+                assert_eq!(reads[Priority::Normal.index()], 0, "{reads:?}");
+            })
+            .await;
+    }
+
+    /// A revision of the empty files and the directories `entries` name, stored in an in-memory
+    /// store, with the dependency of each `(file, dependency)` of `dependencies` recorded, and read
+    /// back through a store that records the scope each get it answers runs in. Answers the
+    /// repository, its working tree, the state read back and the scopes recorded since. The files
+    /// have no content, so every get the state's walks make loads a node block, a name table or
+    /// file metadata.
+    async fn revision_recording_scopes(
+        entries: impl IntoIterator<Item = String>,
+        dependencies: &[(&str, &str)],
+    ) -> (
+        Arc<RepositoryContext>,
+        TempDir,
+        Arc<State>,
+        Arc<parking_lot::Mutex<Vec<Priority>>>,
+    ) {
+        let immutable = lore_storage::local::immutable_store::create(
+            None::<&str>,
+            lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
+            false,
+            lore_storage::ImmutableStoreSettings::default(),
+        )
+        .await
+        .expect("in-memory immutable store");
+        let mutable = lore_storage::local::mutable_store::create(
+            None::<&str>,
+            lore_storage::MutableStoreSettings::default(),
+            immutable.clone(),
+        )
+        .await
+        .expect("in-memory mutable store");
+        let temp = TempDir::new("lore-clone-walk-priority-");
+        let written = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(immutable.clone(), mutable.clone())
+                    .with_path(temp.path()),
+            )
+            .with_write_token(
+                lore_revision::repository::RepositoryWriteToken::acquire(temp.path()).await,
+            ),
+        );
+        let staged = State::new();
+        for name in entries {
+            let node = match name.strip_suffix('/') {
+                Some(_) => empty_directory_node(),
+                None => Node {
+                    address: Default::default(),
+                    ..file_node(b"")
+                },
+            };
+            stage_single_node(
+                written.clone(),
+                staged.clone(),
+                relative_path(name.trim_end_matches('/')),
+                node,
+                Arc::default(),
+                None,
+                FilterMode::empty(),
+            )
+            .await
+            .expect("stage the node");
+        }
+        for (file, dependency) in dependencies {
+            let mut data = lore_revision::dependency::DependencyData::new();
+            data.add(own_node(&written, &staged, dependency).await, &[]);
+            lore_revision::dependency::store_dependency_data(
+                written.clone(),
+                &staged,
+                own_node(&written, &staged, file).await,
+                lore_revision::dependency::DEPENDENCIES_KEY,
+                &data,
+            )
+            .await
+            .expect("record the dependency");
+        }
+        let token = written
+            .try_write_token()
+            .expect("a test repository carries a write token");
+        let revision = staged
+            .serialize(written.clone(), token)
+            .await
+            .expect("store the revision");
+
+        let scopes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = scopes.clone();
+        let hooked = lore_storage::test_util::HookedImmutableStore::wrap(
+            immutable,
+            move |call, _partition, _address| {
+                if call == lore_storage::test_util::ImmutableCall::Get {
+                    recorded
+                        .lock()
+                        .push(lore_io::pool::scope::current_priority());
+                }
+                Ok(())
+            },
+        );
+        let tree = TempDir::new("lore-clone-walk-priority-tree-");
+        let repository = Arc::new(
+            RepositoryContext::new(
+                default_repository_creation_args(hooked, mutable).with_path(tree.path()),
+            )
+            .with_write_token(
+                lore_revision::repository::RepositoryWriteToken::acquire(tree.path()).await,
+            ),
+        );
+        let state = State::deserialize(repository.clone(), revision)
+            .await
+            .expect("read the revision");
+        scopes.lock().clear();
+        (repository, tree, state, scopes)
+    }
+
+    /// `entries` as owned names.
+    fn names(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|entry| entry.to_string()).collect()
+    }
+
+    /// The node at `path` in the tree of `state`.
+    async fn own_node(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        path: &str,
+    ) -> lore_revision::node::NodeID {
+        state
+            .locate_node(repository.clone(), path)
+            .await
+            .expect("locate the node")
+            .into_own_node()
+            .expect("the node is the tree's own")
+    }
+
+    /// Clones `state` into the working tree of `repository` with `options`.
+    async fn clone_with(
+        repository: Arc<RepositoryContext>,
+        state: Arc<State>,
+        options: CloneOptions,
+    ) {
+        let ctx = CloneContext {
+            operation: repository
+                .file_system()
+                .begin_operation()
+                .await
+                .expect("Starting test operation"),
+            repository,
+            state,
+            options: Arc::new(options),
+            stats: Arc::default(),
+            modified_times: Arc::default(),
+        };
+        clone_in_path(ctx).await.expect("cloning");
+    }
+
+    /// Cloning a revision read from the store loads every block of its walk inside a top-priority
+    /// scope, so every get the walk makes runs at top priority.
+    #[tokio::test]
+    async fn the_walk_loads_its_blocks_at_top_priority() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (repository, tree, state, scopes) =
+                    revision_recording_scopes(names(&["a", "d/", "d/b", "d/c"]), &[]).await;
+
+                clone_with(repository, state, CloneOptions::default()).await;
+
+                assert!(tree.path().join("d/c").exists());
+                let scopes = scopes.lock();
+                assert!(!scopes.is_empty(), "the walk loaded no block");
+                assert!(
+                    scopes.iter().all(|scope| *scope == Priority::Top),
+                    "a get of the walk ran below top priority: {scopes:?}"
+                );
+            })
+            .await;
+    }
+
+    /// Cloning a root file and the files it depends on loads every block, name table and file
+    /// metadata the dependency walk reads at top priority: the walk's block loads, the
+    /// dependency data of each file it follows, and the path of each dependency, whose directory
+    /// is in another node block than the root file's.
+    #[tokio::test]
+    async fn the_dependency_walk_loads_at_top_priority() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let fillers = (0..BLOCK_NODE_COUNT).map(|index| format!("f{index:04}"));
+                let entries = names(&["root.txt"])
+                    .into_iter()
+                    .chain(fillers)
+                    .chain(names(&["deps/", "deps/dep.txt"]));
+                let (repository, tree, state, scopes) =
+                    revision_recording_scopes(entries, &[("root.txt", "deps/dep.txt")]).await;
+
+                clone_with(
+                    repository,
+                    state,
+                    CloneOptions {
+                        root_files: vec!["root.txt".to_string()],
+                        ..Default::default()
+                    },
+                )
+                .await;
+
+                assert!(tree.path().join("deps/dep.txt").exists(), "the dependency");
+                assert!(!tree.path().join("f0000").exists(), "no other file");
+                let scopes = scopes.lock();
+                assert!(!scopes.is_empty(), "the walk loaded nothing");
+                assert!(
+                    scopes.iter().all(|scope| *scope == Priority::Top),
+                    "a get of the dependency walk ran below top priority: {scopes:?}"
+                );
+            })
+            .await;
+    }
+
+    /// A tree warm-up, which runs in the background, loads its blocks at the default priorities,
+    /// never at top.
+    #[tokio::test]
+    async fn a_tree_warm_up_loads_at_the_default_priorities() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (repository, _tree, state, scopes) =
+                    revision_recording_scopes(names(&["a", "d/", "d/b", "e/", "e/f"]), &[]).await;
+
+                let warmed = warm_tree(repository, state, u32::MAX, never())
+                    .await
+                    .expect("warm the tree");
+
+                assert!(warmed.blocks > 0, "the warm-up loaded no block");
+                let scopes = scopes.lock();
+                assert!(!scopes.is_empty(), "the warm-up loaded nothing");
+                assert!(
+                    !scopes.contains(&Priority::Top),
+                    "a get of the warm-up ran at top priority: {scopes:?}"
+                );
+            })
+            .await;
+    }
+}

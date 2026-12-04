@@ -237,7 +237,8 @@ fn try_lock(file: &IoFile) -> std::io::Result<LockAttempt> {
 /// and holds the whole range: syncs it where `sync_data` asks, removes its resume record, and
 /// renames it into place at `target`. Runs as a task of its own that holds `file`, and with it the
 /// lock, to the end, so a read dropped while it runs leaves the task to finish, and no other read
-/// empties the file before the rename moves it.
+/// empties the file before the rename moves it. The task carries the caller's priority on the
+/// syscall pool ([`lore_io::carry_priority`]).
 ///
 /// The resume record goes before the rename, while the lock guards the file, so it never names a
 /// file no longer at `temporary`. A rename that fails leaves the file without it, so the next read
@@ -249,7 +250,7 @@ pub(crate) fn finish(
     sync_data: bool,
 ) -> JoinHandle<Result<(), StorageError>> {
     let target = target.to_path_buf();
-    lore_base::lore_spawn!(async move {
+    lore_base::lore_spawn!(lore_io::carry_priority(async move {
         if sync_data {
             file.sync_data()
                 .await
@@ -266,7 +267,7 @@ pub(crate) fn finish(
                 &format!("rename {} -> {}", temporary.display(), target.display()),
             )
         })
-    })
+    }))
 }
 
 /// Removes the resume record of `temporary`. A failure is logged and fails nothing: the next

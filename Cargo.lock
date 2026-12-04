@@ -2124,7 +2124,10 @@ dependencies = [
 name = "lore-io"
 version = "0.15.1-nightly"
 dependencies = [
+ "arc-swap",
  "bytes",
+ "crossbeam-queue",
+ "crossbeam-utils",
  "futures",
  "io-uring",
  "libc",

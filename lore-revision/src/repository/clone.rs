@@ -808,6 +808,13 @@ impl BlockDiscoverDispatcher {
     }
 }
 
+/// Loads block `block_index` for the walk of `dispatcher` and processes the items of `queue` it
+/// holds. When cloning walks the tree, or the dependencies it follows, every file operation of the
+/// load takes the syscall pool's top priority ([`lore_io::top_priority`]): its reads, a store write
+/// it makes itself, and the tasks it spawns that carry its priority, such as the read of a payload
+/// stored as a fragment list. So its loads do not wait behind the writes of the files the walk has
+/// already handed out. A warm walk's load, which runs in the background, takes the default
+/// priorities.
 async fn block_discover_task(
     dispatcher: Arc<BlockDiscoverDispatcher>,
     block_index: usize,
@@ -821,10 +828,13 @@ async fn block_discover_task(
         if dispatcher.is_shutdown() || dispatcher.stopped() {
             return;
         }
-        dispatcher
+        let load = dispatcher
             .state
-            .block_with_nametable(dispatcher.repository.clone(), block_index)
-            .await
+            .block_with_nametable(dispatcher.repository.clone(), block_index);
+        match &dispatcher.walk {
+            Walk::Clone(_) | Walk::Dependency(_) => lore_io::top_priority(load).await,
+            Walk::Warm(_) => load.await,
+        }
     };
     let block =
         match loaded.forward::<CloneError>("Failed to deserialize revision state node block") {
@@ -1065,6 +1075,10 @@ async fn process_block_item(
     Ok(())
 }
 
+/// Processes `item` of a dependency walk: hands its file on to be written, and follows its
+/// dependencies. The loads of its dependency data and of each dependency's path take the syscall
+/// pool's top priority, as the walk's block loads do ([`block_discover_task`]); the parent
+/// directories it creates take a write's default.
 async fn process_block_item_dependency(
     dispatcher: &Arc<BlockDiscoverDispatcher>,
     clone: &DependencySink,
@@ -1111,12 +1125,12 @@ async fn process_block_item_dependency(
         return Ok(());
     }
 
-    let dep_data = dependency::load_dependency_data(
+    let dep_data = lore_io::top_priority(dependency::load_dependency_data(
         dispatcher.repository.clone(),
         &dispatcher.state,
         item.node_id,
         dependency::DEPENDENCIES_KEY,
-    )
+    ))
     .await;
 
     if let Ok(dep_data) = dep_data {
@@ -1131,10 +1145,12 @@ async fn process_block_item_dependency(
             }
 
             // Resolve filesystem-relative path for the dependency target
-            let Ok(dep_path_str) = dispatcher
-                .state
-                .node_path(dispatcher.repository.clone(), entry.node)
-                .await
+            let Ok(dep_path_str) = lore_io::top_priority(
+                dispatcher
+                    .state
+                    .node_path(dispatcher.repository.clone(), entry.node),
+            )
+            .await
             else {
                 continue; // Stale dependency, skip silently
             };
@@ -2090,16 +2106,15 @@ async fn discover(
 
 /// Walks the tree of `ctx.state` from its root, handing the files the view keeps to an [`Order`]
 /// within `limits`, and sends them to `file_tx` in the order it releases them ([`emit_in_order`]).
-/// Answers what the order counted, which it logs.
+/// Answers what the order counted, which it logs. Loads the root at the syscall pool's top
+/// priority, as the walk loads every block ([`block_discover_task`]).
 async fn discover_tree(
     ctx: CloneContext,
     limits: OrderLimits,
     file_tx: &mpsc::Sender<CloneWorkItem>,
 ) -> Result<OrderCounts, CloneError> {
     let order = Arc::new(Order::new(limits));
-    let root = ctx
-        .state
-        .node(ctx.repository.clone(), ROOT_NODE)
+    let root = lore_io::top_priority(ctx.state.node(ctx.repository.clone(), ROOT_NODE))
         .await
         .forward::<CloneError>("Failed to deserialize revision state node block")?;
     let dispatcher = Arc::new(BlockDiscoverDispatcher::new(
@@ -2167,17 +2182,22 @@ async fn emit_in_order(
     }
 }
 
-/// Discovers the files `ctx.options.root_files` depend on, and sends them to `file_tx`.
+/// Discovers the files `ctx.options.root_files` depend on, and sends them to `file_tx`. Resolves
+/// the root files at the syscall pool's top priority, as the walk loads every block
+/// ([`block_discover_task`]).
 async fn discover_dependencies(
     ctx: CloneContext,
     file_tx: mpsc::Sender<CloneWorkItem>,
 ) -> Result<(), CloneError> {
     // Dependency discovery mode, which leaves what lies outside the set absent.
     let options = ctx.options.clone();
-    let roots =
-        dependency::resolve::resolve_root_nodes(&ctx.repository, &ctx.state, &options.root_files)
-            .await
-            .forward::<CloneError>("Resolving the root files")?;
+    let roots = lore_io::top_priority(dependency::resolve::resolve_root_nodes(
+        &ctx.repository,
+        &ctx.state,
+        &options.root_files,
+    ))
+    .await
+    .forward::<CloneError>("Resolving the root files")?;
 
     for (_, repository_path) in &roots {
         let parent = repository_path.parent_path();
@@ -2292,7 +2312,9 @@ pub async fn warm_tree(
 
 /// Walks the tree the link `node` at `link_path` mounts, where its remote can be reached, handing
 /// its files to the order `slot` holds the link's place in. The place is released once the linked
-/// tree's first item is dispatched, or once the walk gives up on the link.
+/// tree's first item is dispatched, or once the walk gives up on the link. Loads the linked
+/// revision's state and the root of its tree at the syscall pool's top priority, as the walk loads
+/// every block ([`block_discover_task`]).
 async fn clone_discover_link(
     ctx: CloneContext,
     node: Node,
@@ -2313,9 +2335,10 @@ async fn clone_discover_link(
             .await
             .is_ok()
         {
-            let link_state = State::deserialize(linked_repository.clone(), signature)
-                .await
-                .forward::<CloneError>("Failed to load revision state")?;
+            let link_state =
+                lore_io::top_priority(State::deserialize(linked_repository.clone(), signature))
+                    .await
+                    .forward::<CloneError>("Failed to load revision state")?;
 
             lore_info!("Clone link {} in {}", linked_repository.id, link_path);
             let dry_run = execution_context().globals().dry_run();
@@ -2332,10 +2355,10 @@ async fn clone_discover_link(
                 slot.stop.clone(),
             ));
 
-            let root_node = link_state
-                .node(linked_repository.clone(), link_node)
-                .await
-                .forward::<CloneError>("Failed to deserialize revision state node block")?;
+            let root_node =
+                lore_io::top_priority(link_state.node(linked_repository.clone(), link_node))
+                    .await
+                    .forward::<CloneError>("Failed to deserialize revision state node block")?;
 
             if let Some(first_child) = root_node.child() {
                 let link_states = linked_repository.filter.mount_states(&link_path);
@@ -2674,14 +2697,25 @@ fn list_directories(directory: &RelativePath, stats: &CloneStats) {
     }
 }
 
+/// Whether the file `node` is large: its content is larger than
+/// [`lore_base::types::FRAGMENT_SIZE_THRESHOLD`], so it is stored as more than one fragment.
+fn is_large(node: &Node) -> bool {
+    node.size > lore_base::types::FRAGMENT_SIZE_THRESHOLD as u64
+}
+
 /// Writes `node` to `repository_path`, or retains the file there when it holds the node.
 ///
 /// Returns the modified time entry of a file written, or retained with a time older than the
 /// operation's clock floor ([`InstanceOperationImpl::clock_floor`]), which a comparison reads before
 /// reading the file; `None`
 /// for any other retained file, one a dry run would write, or one `ignore_existing` leaves in
-/// place. Counts the file as in flight, and holds `permit`, until it is done. Not an `async fn`,
-/// which would hold a second copy of its arguments.
+/// place. Counts the file as in flight, and holds `permit`, until it is done. The write of a large
+/// file ([`is_large`]), from its create through its reads from the store, its writes and the stat
+/// after them, to the setting of its executable bit, takes at least the syscall pool's high
+/// priority ([`lore_io::high_priority`]), which lifts its writes. Its checks of the file already at
+/// the path, and [`ensure_directory`]'s creation of the directory it goes in, which other files
+/// share, keep the default priorities. Not an `async fn`, which would hold a second copy of its
+/// arguments.
 #[allow(clippy::manual_async_fn)]
 fn clone_file(
     ctx: CloneContext,
@@ -2793,13 +2827,17 @@ fn clone_file(
         )
         .await?;
         if !call.dry_run() {
-            let (fragment, file_info) = set_file_to_node::<CloneError>(
+            let write = set_file_to_node::<CloneError>(
                 &operation,
                 repository.clone(),
                 &node,
                 &repository_path,
-            )
-            .await?;
+            );
+            let (fragment, file_info) = if is_large(&node) {
+                lore_io::high_priority(write).await?
+            } else {
+                write.await?
+            };
             stats
                 .complete
                 .bytes_transferred

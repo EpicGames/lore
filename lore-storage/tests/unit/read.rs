@@ -34,6 +34,8 @@ use lore_storage::write::try_acquire_in_flight;
 use lore_transport::ProtocolError;
 use lore_transport::StorageSession;
 
+use crate::store_fixture::stand_in_session;
+
 mod resume;
 
 async fn make_test_store() -> (TempDir, Arc<dyn ImmutableStore>) {
@@ -4989,15 +4991,6 @@ fn serve_compressed(
     lore_storage::test_util::serve_remote(address, fragment, payload);
     lore_storage::test_util::reset_counts();
     (address, content, stand_in_session())
-}
-
-/// A session for the stand-in remote: fetches never reach it, and a heal it is asked for fails.
-fn stand_in_session() -> Option<Arc<StorageSession>> {
-    Some(Arc::new(StorageSession::pending(|| async {
-        Err(lore_transport::ProtocolError::internal(
-            "the stand-in remote needs no session",
-        ))
-    })))
 }
 
 /// `size` bytes of content, the plain fragment describing it, and its address.

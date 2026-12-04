@@ -97,6 +97,12 @@ impl OpenOptions {
         self
     }
 
+    /// Whether an open with these options only reads: it neither writes, creates nor truncates,
+    /// so it runs on the syscall pool as a read.
+    pub(crate) fn only_reads(&self) -> bool {
+        !(self.write || self.create || self.create_new || self.truncate)
+    }
+
     /// The options for a handle the data path drives with its own `OVERLAPPED`.
     ///
     /// A synchronous Windows handle serializes every operation issued on it, whatever the caller

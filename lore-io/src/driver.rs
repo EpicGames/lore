@@ -243,6 +243,8 @@ impl IoDriver {
         }
     }
 
+    /// Opens the file at `path` with `options`. An open that only reads runs on the syscall pool
+    /// as a read, at a read's priority, and any other as a write.
     pub async fn open(
         &self,
         path: impl AsRef<Path>,
@@ -252,12 +254,22 @@ impl IoDriver {
         let path = path.as_ref().to_path_buf();
         #[cfg(all(feature = "test-util", target_family = "windows"))]
         let refused_writes = crate::unbuffered::test_util::refused_open(&path, options)?;
-        let file = match &*self.inner {
-            DriverInner::Psync(driver) => driver.open(std_options, path).await?,
-            #[cfg(target_os = "linux")]
-            DriverInner::Uring(driver) => driver.open(std_options, path).await?,
-            #[cfg(target_family = "windows")]
-            DriverInner::Iocp(driver) => driver.open(std_options, path).await?,
+        let file = if options.only_reads() {
+            match &*self.inner {
+                DriverInner::Psync(driver) => driver.open_to_read(std_options, path).await?,
+                #[cfg(target_os = "linux")]
+                DriverInner::Uring(driver) => driver.open_to_read(std_options, path).await?,
+                #[cfg(target_family = "windows")]
+                DriverInner::Iocp(driver) => driver.open_to_read(std_options, path).await?,
+            }
+        } else {
+            match &*self.inner {
+                DriverInner::Psync(driver) => driver.open(std_options, path).await?,
+                #[cfg(target_os = "linux")]
+                DriverInner::Uring(driver) => driver.open(std_options, path).await?,
+                #[cfg(target_family = "windows")]
+                DriverInner::Iocp(driver) => driver.open(std_options, path).await?,
+            }
         };
         let file = IoFile::new(self.clone(), Arc::new(file));
         #[cfg(all(feature = "test-util", target_family = "windows"))]
@@ -286,12 +298,19 @@ impl IoDriver {
     /// For header-then-body access patterns: when the file fits in the
     /// head, the caller is done after one dispatch; otherwise the
     /// returned handle serves the follow-up positional reads.
+    ///
+    /// `options` must only read ([`OpenOptions::only_reads`]): the dispatch runs on the syscall
+    /// pool as a read.
     pub async fn open_read_head(
         &self,
         path: impl AsRef<Path>,
         options: &OpenOptions,
         head_len: usize,
     ) -> std::io::Result<(IoFile, std::fs::Metadata, Bytes)> {
+        debug_assert!(
+            options.only_reads(),
+            "the head read runs on the syscall pool as a read"
+        );
         let std_options = options.to_std();
         let path = path.as_ref().to_path_buf();
         let (file, metadata, head) = match &*self.inner {

@@ -1027,6 +1027,39 @@ async fn a_resumed_read_finds_bytes_written_into_the_edge_of_a_hole() {
     }
 }
 
+/// A resumed read carries the scope it is polled in to every task it spawns: the fetch pool, each
+/// leaf it places from the temporary file or the store, the read-back of the edges of a hole that
+/// shares blocks with the leaves beside it, and the task that finishes the file. So outside every
+/// scope its writes queue at normal priority, inside a high-priority scope at high, and inside a
+/// top-priority scope every read and write queues at top. The runtime runs every task on the
+/// test's thread, which counts them.
+#[tokio::test]
+async fn a_resumed_read_carries_its_scope_to_every_task() {
+    use lore_io::pool::scope::Priority;
+    for scope in Priority::ALL {
+        let (_store_dir, store) = make_test_store().await;
+        if !crate::holes::holes_reported().await {
+            return;
+        }
+        let (root, leaves, content) = put_entries(&store, (0..LEAVES).map(unaligned_entry)).await;
+        let failing = leaves[FAILING].expect("a leaf of data where the read fails");
+        let target_dir = TempDir::new("lore-storage-resume-scope-");
+        let target = target_dir.path().join("content.bin");
+        read_failing_at(&store, root, failing, &target, None).await;
+
+        let (resumed, counts) = crate::queued_at::queued_in_scope(
+            scope,
+            read_resuming(store.clone(), root, &target, None),
+        )
+        .await;
+        resumed.expect("the resumed read completes");
+
+        assert_eq!(std::fs::read(&target).expect("read the target"), content);
+        assert_eq!(names(target_dir.path()), ["content.bin"]);
+        crate::queued_at::assert_queued_at(scope, counts, 0, 1, "a resumed read");
+    }
+}
+
 /// The entry at `index` of content ending in a hole that ends inside a block of the file system:
 /// as [`unaligned_entry`] makes them, but for the last entry, a hole.
 fn ending_entry(index: usize) -> Option<Vec<u8>> {

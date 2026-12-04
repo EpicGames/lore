@@ -6,33 +6,44 @@ use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Waker;
 use std::time::Duration;
-use std::time::Instant;
 
+use lore_io::pool::scope::Priority;
+use lore_io::pool::task::SyscallTask;
+use lore_io::pool::task::new_task;
 use lore_io::pool::*;
 use parking_lot::Mutex;
 
-/// A queue entry for the tests that put work in by hand rather than through `submit`, whose
-/// result nobody reads.
-fn queued_job(work: impl FnOnce() + Send + 'static) -> Arc<dyn Job> {
-    Arc::new(Task {
-        state: Mutex::new(TaskState::Pending {
-            work: Some(work),
-            waker: None,
-        }),
-    })
+mod priorities;
+
+/// A queue entry submitted at `submitted_at`, for the tests that put work in by hand rather than
+/// through `submit`, whose result nobody reads.
+fn queued_job_at(submitted_at: u64, work: impl FnOnce() + Send + 'static) -> Queued {
+    let (job, _task) = new_task(work);
+    Queued { job, submitted_at }
+}
+
+/// [`queued_job_at`] at the pool's epoch.
+fn queued_job(work: impl FnOnce() + Send + 'static) -> Queued {
+    queued_job_at(0, work)
+}
+
+/// Pushes `queued` into the queue of `priority` of `pool`, as a submission would, without waking
+/// or starting a thread.
+fn push(pool: &SyscallPool, priority: Priority, queued: Queued) {
+    pool.shared.queues[priority.index()].jobs.push(queued);
 }
 
 #[tokio::test]
 async fn submit_runs_work_and_returns_result() {
     let pool = SyscallPool::new(2);
-    let value = pool.submit(|| 7 * 6).await;
+    let value = pool.submit_write(|| 7 * 6).await;
     assert_eq!(value, 42);
 }
 
 #[tokio::test]
 async fn submissions_beyond_thread_cap_complete() {
     let pool = SyscallPool::new(2);
-    let tasks: Vec<_> = (0..64).map(|i| pool.submit(move || i * 2)).collect();
+    let tasks: Vec<_> = (0..64).map(|i| pool.submit_write(move || i * 2)).collect();
     for (i, task) in tasks.into_iter().enumerate() {
         assert_eq!(task.await, i * 2);
     }
@@ -42,7 +53,7 @@ async fn submissions_beyond_thread_cap_complete() {
 #[should_panic(expected = "deliberate")]
 async fn panic_on_pool_thread_resumes_on_awaiter() {
     let pool = SyscallPool::new(1);
-    pool.submit(|| panic!("deliberate")).await;
+    pool.submit_write(|| panic!("deliberate")).await;
 }
 
 /// Work run on its own thread runs on a thread of that name and takes no pool thread, so the
@@ -56,7 +67,7 @@ async fn work_on_its_own_thread_leaves_the_pool_free() {
         released.recv().expect("the release");
         std::thread::current().name().map(str::to_string)
     });
-    assert_eq!(pool.submit(|| 7 * 6).await, 42);
+    assert_eq!(pool.submit_write(|| 7 * 6).await, 42);
     release.send(()).expect("release the work");
 
     assert_eq!(own.await.as_deref(), Some("lore-io-test-own-thread"));
@@ -77,7 +88,7 @@ fn work_submitted_inside_the_call_runs_on_the_submitting_thread() {
 
     let task = run_file_operations_on_this_thread(|| {
         let counted = ran.clone();
-        let task = pool.submit(move || {
+        let task = pool.submit_write(move || {
             counted.fetch_add(1, Ordering::SeqCst);
             std::thread::current().id()
         });
@@ -102,7 +113,7 @@ fn work_submitted_inside_the_call_runs_on_the_submitting_thread() {
 async fn the_thread_goes_back_to_the_pool_after_the_call() {
     let pool = Arc::new(SyscallPool::new(1));
     let caller = std::thread::current().id();
-    let submitted_by = |pool: &SyscallPool| pool.submit(|| std::thread::current().id());
+    let submitted_by = |pool: &SyscallPool| pool.submit_write(|| std::thread::current().id());
 
     let (after_nested, elsewhere) = run_file_operations_on_this_thread(|| {
         run_file_operations_on_this_thread(|| {});
@@ -131,7 +142,7 @@ async fn the_thread_goes_back_to_the_pool_after_the_call() {
 #[test]
 fn panic_at_the_submission_resumes_on_awaiter() {
     let pool = SyscallPool::new(1);
-    let task = run_file_operations_on_this_thread(|| pool.submit(|| panic!("deliberate")));
+    let task = run_file_operations_on_this_thread(|| pool.submit_write(|| panic!("deliberate")));
 
     let mut task = std::pin::pin!(task);
     let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -151,16 +162,17 @@ async fn a_panic_in_the_call_leaves_the_thread_submitting_to_the_pool() {
     assert!(panicked.is_err());
 
     let caller = std::thread::current().id();
-    let ran_on = pool.submit(|| std::thread::current().id()).await;
+    let ran_on = pool.submit_write(|| std::thread::current().id()).await;
     assert_ne!(ran_on, caller, "back on a pool thread");
 }
 
-/// The snapshot is taken under one lock, so a burst cannot be observed with more threads
-/// than the cap allows or with counts that do not add up.
+/// A burst is never observed with more threads than the cap allows, and leaves nothing queued.
 #[tokio::test(flavor = "multi_thread")]
 async fn stats_stay_within_the_thread_cap_through_a_burst() {
     let pool = SyscallPool::new(4);
-    let tasks: Vec<_> = (0..64).map(|index| pool.submit(move || index)).collect();
+    let tasks: Vec<_> = (0..64)
+        .map(|index| pool.submit_write(move || index))
+        .collect();
     for (index, task) in tasks.into_iter().enumerate() {
         assert_eq!(task.await, index);
     }
@@ -179,71 +191,74 @@ async fn stats_stay_within_the_thread_cap_through_a_burst() {
 }
 
 /// With no worker alive, a queued job has nobody to run it, so the submitting thread must
-/// run it and must hand back the slot it reserved for the thread the OS refused. Leaving
+/// run it and must hand back the reservation it made for the thread the OS refused. Leaving
 /// either undone is a task that never completes.
 #[test]
 fn a_refused_worker_thread_releases_its_slot_and_runs_the_job() {
     let pool = SyscallPool::new(2);
     let ran = Arc::new(AtomicUsize::new(0));
     let flag = Arc::clone(&ran);
-    {
-        let mut state = pool.inner.state.lock();
-        state.push(
-            queued_job(move || {
-                flag.fetch_add(1, Ordering::SeqCst);
-            }),
-            Instant::now(),
-        );
-        state.running += 1;
-    }
+    push(
+        &pool,
+        Priority::Normal,
+        queued_job(move || {
+            flag.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    pool.shared.threads.fetch_add(1, Ordering::SeqCst);
 
-    pool.run_without_worker();
+    pool.shared.run_without_worker();
 
     assert_eq!(ran.load(Ordering::SeqCst), 1, "the job never ran");
-    {
-        let state = pool.inner.state.lock();
-        assert_eq!(state.running, 0, "the reserved slot was not released");
-        assert!(state.queue.is_empty());
-        assert_eq!(state.spawn_refused, 1);
-        assert_eq!(state.saturated, 0, "the pool was below its cap");
-    }
+    assert_eq!(
+        pool.shared.threads.load(Ordering::SeqCst),
+        0,
+        "the reservation was not released"
+    );
+    let stats = pool.stats();
+    assert_eq!(stats.queued, 0);
+    assert_eq!(stats.started, 1);
+    assert_eq!(stats.spawn_refused, 1);
+    assert_eq!(stats.saturated, 0, "the pool was below its cap");
     assert_eq!(
         pool.take_threads_high_water(),
         0,
         "a refused thread reached the window"
     );
-    assert_eq!(pool.stats().threads_high_water, 0);
+    assert_eq!(stats.threads_high_water, 0);
 }
 
-/// A live worker will drain the queue, so blocking the caller would buy nothing.
+/// A live worker will drain the queues, so blocking the caller would buy nothing.
 #[test]
 fn a_refused_worker_thread_leaves_the_job_when_one_is_alive() {
     let pool = SyscallPool::new(3);
     let ran = Arc::new(AtomicUsize::new(0));
     let flag = Arc::clone(&ran);
-    {
-        let mut state = pool.inner.state.lock();
-        state.push(
-            queued_job(move || {
-                flag.fetch_add(1, Ordering::SeqCst);
-            }),
-            Instant::now(),
-        );
-        state.running += 2;
-    }
+    push(
+        &pool,
+        Priority::Top,
+        queued_job(move || {
+            flag.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    pool.shared.threads.fetch_add(2, Ordering::SeqCst);
 
-    pool.run_without_worker();
+    pool.shared.run_without_worker();
 
     assert_eq!(
         ran.load(Ordering::SeqCst),
         0,
         "the live worker's job was taken"
     );
-    let state = pool.inner.state.lock();
-    assert_eq!(state.running, 1, "only the refused slot comes back");
-    assert_eq!(state.queue.len(), 1);
-    assert_eq!(state.spawn_refused, 1);
-    assert_eq!(state.saturated, 0, "the pool was below its cap");
+    assert_eq!(
+        pool.shared.threads.load(Ordering::SeqCst),
+        1,
+        "only the refused reservation comes back"
+    );
+    let stats = pool.stats();
+    assert_eq!(stats.queued, 1);
+    assert_eq!(stats.spawn_refused, 1);
+    assert_eq!(stats.saturated, 0, "the pool was below its cap");
 }
 
 /// The default is a tuned position on a measured curve, not an arbitrary number, so it is
@@ -334,7 +349,7 @@ fn assert_an_abandoned_result_is_dropped(poll_before_dropping: bool) {
 
     let payload = Arc::clone(&drops);
     let gate = Arc::clone(&release);
-    let mut task = Box::pin(pool.submit(move || {
+    let mut task = Box::pin(pool.submit_write(move || {
         while !gate.load(Ordering::SeqCst) {
             std::thread::yield_now();
         }
@@ -410,7 +425,7 @@ fn occupy_the_only_thread(pool: &SyscallPool) -> (Release, SyscallTask<()>) {
     let started = Arc::new(AtomicBool::new(false));
     let running = Arc::clone(&started);
     let gate = Arc::clone(&release);
-    let blocker = pool.submit(move || {
+    let blocker = pool.submit_write(move || {
         running.store(true, Ordering::SeqCst);
         while !gate.load(Ordering::SeqCst) {
             std::thread::yield_now();
@@ -429,7 +444,7 @@ const QUEUED: usize = 8;
 async fn queue_behind_a_held_job(pool: &SyscallPool) {
     let (release, blocker) = occupy_the_only_thread(pool);
     let queued: Vec<_> = (0..QUEUED)
-        .map(|index| pool.submit(move || index))
+        .map(|index| pool.submit_write(move || index))
         .collect();
     std::thread::sleep(HOLD);
     release.open();
@@ -449,7 +464,7 @@ mod stats {
     async fn a_queued_job_is_submitted_but_not_started() {
         let pool = SyscallPool::new(1);
         let (release, blocker) = occupy_the_only_thread(&pool);
-        let queued = pool.submit(|| ());
+        let queued = pool.submit_write(|| ());
 
         let stats = pool.stats();
         assert_eq!(stats.submitted, 2);
@@ -485,7 +500,7 @@ mod stats {
     async fn a_pool_below_its_cap_is_not_saturated() {
         let pool = SyscallPool::new(8);
         for index in 0..8 {
-            assert_eq!(pool.submit(move || index).await, index);
+            assert_eq!(pool.submit_write(move || index).await, index);
         }
 
         let stats = pool.stats();
@@ -517,6 +532,55 @@ mod take_queue_high_water {
         assert_eq!(pool.take_queue_high_water(), 0);
         assert_eq!(pool.stats().queue_high_water, QUEUED);
     }
+
+    /// A push as the peak is taken counts in the next peak, however it falls against the take.
+    /// With the only thread held, so every job stays queued, a second thread pushes jobs with a
+    /// pause that varies from push to push, while this one takes peaks: every peak counts at least
+    /// the jobs pushed before the previous take.
+    #[tokio::test]
+    async fn a_push_as_the_peak_is_taken_counts_in_the_next() {
+        let pool = SyscallPool::new(1);
+        let (release, blocker) = occupy_the_only_thread(&pool);
+        let pushed = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+        let short = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for push in 0..PEAK_RACE_ROUNDS {
+                    drop(pool.submit_write(|| ()));
+                    pushed.fetch_add(1, Ordering::SeqCst);
+                    pause(push);
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            let mut floor = 0;
+            let mut short = 0;
+            while !done.load(Ordering::SeqCst) {
+                if pool.take_queue_high_water() < floor {
+                    short += 1;
+                }
+                floor = pushed.load(Ordering::SeqCst);
+            }
+            short
+        });
+        release.open();
+        blocker.await;
+
+        assert_eq!(
+            short, 0,
+            "peaks short of the jobs pushed before the previous take"
+        );
+    }
+}
+
+/// Rounds of the races between taking a peak and the event that raises it.
+const PEAK_RACE_ROUNDS: usize = 100_000;
+
+/// Spins for a while that varies with `round`, so the events of a peak race fall at every
+/// point of the takes.
+fn pause(round: usize) {
+    for _ in 0..(round * 7) % 1024 {
+        std::hint::spin_loop();
+    }
 }
 
 mod take_threads_high_water {
@@ -540,18 +604,53 @@ mod take_threads_high_water {
         assert_eq!(pool.stats().threads_high_water, 1);
     }
 
-    /// A reserved slot does not count as a thread, in the peaks or the current count, until the
+    /// A reservation does not count as a thread, in the peaks or the current count, until the
     /// thread starts.
     #[test]
     fn counts_only_threads_that_have_started() {
         let pool = SyscallPool::new(2);
-        pool.inner.state.lock().running += 1;
+        pool.shared.threads.fetch_add(1, Ordering::SeqCst);
 
         assert_eq!(pool.take_threads_high_water(), 0);
         let stats = pool.stats();
         assert_eq!(stats.threads_high_water, 0);
         assert_eq!(stats.threads, 0);
         assert_eq!(stats.executing, 0);
+    }
+
+    /// A thread that starts as the peak is taken counts in the next peak, however its start falls
+    /// against the take. A second thread counts thread starts with a pause that varies from start
+    /// to start, while this one takes peaks: every peak counts at least the threads started before
+    /// the previous take.
+    #[test]
+    fn a_thread_starting_as_the_peak_is_taken_counts_in_the_next() {
+        let pool = SyscallPool::new(1);
+        let started = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+        let short = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for start in 0..PEAK_RACE_ROUNDS {
+                    pool.shared.thread_started();
+                    started.fetch_add(1, Ordering::SeqCst);
+                    pause(start);
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            let mut floor = 0;
+            let mut short = 0;
+            while !done.load(Ordering::SeqCst) {
+                if pool.take_threads_high_water() < floor {
+                    short += 1;
+                }
+                floor = started.load(Ordering::SeqCst);
+            }
+            short
+        });
+
+        assert_eq!(
+            short, 0,
+            "peaks short of the threads started before the previous take"
+        );
     }
 }
 
@@ -577,7 +676,7 @@ mod take_max_queue_wait {
     async fn counts_a_job_that_is_still_queued() {
         let pool = SyscallPool::new(1);
         let (release, blocker) = occupy_the_only_thread(&pool);
-        let queued = pool.submit(|| ());
+        let queued = pool.submit_write(|| ());
         std::thread::sleep(HOLD);
 
         let longest = pool.take_max_queue_wait();
@@ -608,7 +707,7 @@ async fn a_pool_lends_at_most_half_its_cap_and_keeps_the_rest_running() {
     let blocked: Vec<_> = (0..8)
         .map(|_| {
             let released = Arc::clone(&released);
-            pool.submit(move || {
+            pool.submit_write(move || {
                 let _ = released.lock().recv();
             })
         })
@@ -641,7 +740,7 @@ async fn idle_threads_past_the_cap_end_when_threads_are_lent() {
     let blocked: Vec<_> = (0..8)
         .map(|_| {
             let released = Arc::clone(&released);
-            pool.submit(move || {
+            pool.submit_write(move || {
                 let _ = released.lock().recv();
             })
         })
@@ -689,7 +788,7 @@ async fn busy_threads_are_not_lent() {
     let blocked: Vec<_> = (0..6)
         .map(|_| {
             let released = Arc::clone(&released);
-            pool.submit(move || {
+            pool.submit_write(move || {
                 let _ = released.lock().recv();
             })
         })
@@ -712,79 +811,50 @@ async fn busy_threads_are_not_lent() {
     }
 }
 
-/// Jobs that queued while threads were lent run on the whole cap once the threads come back,
-/// with no later submission needed to start a thread for them.
-#[tokio::test]
+/// Jobs that queued while threads were lent each get a thread once the threads come back, with no
+/// later submission needed to start one: the give-back counts the threads to start once, before it
+/// starts the first, which takes a job at once, and has reserved one for each queued job when it
+/// returns.
+#[tokio::test(flavor = "multi_thread")]
 async fn jobs_queued_while_threads_were_lent_get_the_threads_back() {
-    let pool = SyscallPool::new(8);
-    let lent = pool.lend(4);
+    let pool = SyscallPool::new(16);
+    let lent = std::mem::ManuallyDrop::new(pool.lend(8));
+    assert_eq!(lent.count(), 8, "given back below, by the pool itself");
     let (release, released) = std::sync::mpsc::channel::<()>();
     let released = Arc::new(Mutex::new(released));
-    let blocked: Vec<_> = (0..8)
+    let blocked: Vec<_> = (0..16)
         .map(|_| {
             let released = Arc::clone(&released);
-            pool.submit(move || {
+            pool.submit_write(move || {
                 let _ = released.lock().recv();
             })
         })
         .collect();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while pool.stats().queued > 4 {
+        while (pool.stats().executing, pool.stats().queued) != (8, 8) {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the pool runs its share");
-    let stats = pool.stats();
-    assert_eq!(
-        (stats.threads, stats.queued),
-        (4, 4),
-        "the rest wait for threads"
-    );
+    .expect("the pool runs its share, and the rest wait for threads");
 
-    drop(lent);
+    pool.give_back_lent(8);
 
+    let reserved = pool.shared.threads.load(Ordering::SeqCst) as u32;
+    assert_eq!(reserved, 16, "a thread reserved for each queued job");
     tokio::time::timeout(Duration::from_secs(5), async {
-        while pool.stats().executing < 8 {
+        while pool.stats().executing < 16 {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("the queued jobs run on the threads given back");
-    for _ in 0..8 {
+    for _ in 0..16 {
         release.send(()).expect("release a job");
     }
     for task in blocked {
         task.await;
     }
-}
-
-/// A refusal among threads reserved together hands back every slot not started and runs a job
-/// where no worker is alive, as a single refused thread does.
-#[test]
-fn refused_threads_reserved_together_release_their_slots() {
-    let pool = SyscallPool::new(4);
-    let ran = Arc::new(AtomicUsize::new(0));
-    let flag = Arc::clone(&ran);
-    {
-        let mut state = pool.inner.state.lock();
-        state.push(
-            queued_job(move || {
-                flag.fetch_add(1, Ordering::SeqCst);
-            }),
-            Instant::now(),
-        );
-        state.running += 3;
-    }
-
-    pool.run_without_workers(3);
-
-    assert_eq!(ran.load(Ordering::SeqCst), 1, "the job never ran");
-    assert_eq!(
-        pool.inner.state.lock().running,
-        0,
-        "slots were not released"
-    );
 }
 
 thread_local! {
@@ -793,26 +863,11 @@ thread_local! {
     static IDLE_BEGINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static IDLE_ENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static IDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether the thread runs the jobs of [`LOCK_TEST_POOL`], and whether its last begin hook
-    /// found that pool's lock free.
-    static IN_LOCK_TEST_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static BEGIN_FOUND_LOCK_FREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
-
-/// The pool of the test that the begin hook runs without the pool's lock held.
-static LOCK_TEST_POOL: std::sync::OnceLock<SyscallPool> = std::sync::OnceLock::new();
-
-/// Set by the begin hook on the thread of [`LOCK_TEST_POOL`].
-static LOCK_TEST_BEGUN: AtomicBool = AtomicBool::new(false);
 
 fn record_idle_begin() {
     IDLE_BEGINS.set(IDLE_BEGINS.get() + 1);
     IDLE.set(true);
-    if IN_LOCK_TEST_POOL.get() {
-        let pool = LOCK_TEST_POOL.get().expect("the pool of the lock test");
-        BEGIN_FOUND_LOCK_FREE.set(pool.inner.state.try_lock().is_some());
-        LOCK_TEST_BEGUN.store(true, Ordering::Release);
-    }
 }
 
 fn record_idle_end() {
@@ -842,10 +897,10 @@ async fn a_pool_thread_runs_the_idle_hooks_around_its_wait() {
     set_recording_idle_hooks();
     let pool = SyscallPool::new(1);
     let first = pool
-        .submit(|| (std::thread::current().id(), IDLE_BEGINS.get()))
+        .submit_write(|| (std::thread::current().id(), IDLE_BEGINS.get()))
         .await;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while pool.inner.state.lock().idle == 0 {
+    while pool.stats().executing != 0 {
         assert!(
             std::time::Instant::now() < deadline,
             "the pool thread never waited"
@@ -853,7 +908,7 @@ async fn a_pool_thread_runs_the_idle_hooks_around_its_wait() {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     let second = pool
-        .submit(|| (std::thread::current().id(), IDLE_BEGINS.get(), IDLE.get()))
+        .submit_write(|| (std::thread::current().id(), IDLE_BEGINS.get(), IDLE.get()))
         .await;
     assert_eq!(first.0, second.0, "one thread ran both");
     assert!(
@@ -863,27 +918,6 @@ async fn a_pool_thread_runs_the_idle_hooks_around_its_wait() {
     assert!(!second.2, "the end hook did not run before the work");
 }
 
-/// A pool thread runs the begin hook without the pool's lock held, which every submitter takes.
-#[tokio::test]
-async fn a_pool_thread_runs_the_begin_hook_without_the_pool_lock() {
-    set_recording_idle_hooks();
-    let pool = LOCK_TEST_POOL.get_or_init(|| SyscallPool::new(1));
-    pool.submit(|| IN_LOCK_TEST_POOL.set(true)).await;
-    // Polls a flag the hook sets rather than the pool's state, whose lock the hook would find held.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !LOCK_TEST_BEGUN.load(Ordering::Acquire) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the pool thread never waited"
-        );
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert!(
-        pool.submit(|| BEGIN_FOUND_LOCK_FREE.get()).await,
-        "the begin hook ran with the pool's lock held"
-    );
-}
-
 /// A pool thread that finds work queued as it ends a job takes the work without waiting, and runs
 /// neither hook.
 #[tokio::test]
@@ -891,7 +925,7 @@ async fn a_pool_thread_taking_queued_work_runs_no_idle_hook() {
     set_recording_idle_hooks();
     let pool = SyscallPool::new(1);
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let first = pool.submit(move || {
+    let first = pool.submit_write(move || {
         released.recv().expect("the release");
         (
             std::thread::current().id(),
@@ -899,7 +933,7 @@ async fn a_pool_thread_taking_queued_work_runs_no_idle_hook() {
             IDLE_ENDS.get(),
         )
     });
-    let second = pool.submit(|| {
+    let second = pool.submit_write(|| {
         (
             std::thread::current().id(),
             IDLE_BEGINS.get(),

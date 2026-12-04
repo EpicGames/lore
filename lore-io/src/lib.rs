@@ -16,7 +16,10 @@
 //!
 //! - `psync` — positional syscalls executed on a dedicated bounded syscall
 //!   pool (by default `min(2 × cores, 16)` threads, idle-reaped). The portable
-//!   baseline backend and the semantic reference for all others.
+//!   baseline backend and the semantic reference for all others. The pool
+//!   queues each job at the higher of its operation's default, high for a
+//!   read and normal for a write, and the priority of the scope its caller
+//!   polls ([`top_priority`], [`high_priority`], [`carry_priority`]).
 //! - `uring` (Linux 5.6+) — data-plane operations submitted to sharded
 //!   `io_uring` instances; synchronously-completing operations resolve on
 //!   the submitting thread, pending ones through a single reaper thread.
@@ -110,12 +113,16 @@ pub use iocp::IocpStats;
 pub use pool::IdleHooks;
 pub use pool::Lent;
 pub use pool::PoolStats;
+pub use pool::WithPriority;
+pub use pool::carry_priority;
+pub use pool::high_priority;
 pub use pool::lend_threads;
 pub use pool::requested_max_threads;
 pub use pool::run_file_operations_on_this_thread;
 pub use pool::set_default_max_threads;
 pub use pool::set_idle_hooks;
 pub use pool::set_max_threads;
+pub use pool::top_priority;
 pub use psync::create_dir_all_private;
 pub use psync::create_dir_in_existing_parent;
 pub use psync::stat_blocking;
@@ -140,7 +147,8 @@ pub fn pool_stats() -> PoolStats {
     pool::SyscallPool::global().stats()
 }
 
-/// The deepest the process-wide syscall pool's queue has been since the previous call.
+/// The deepest the process-wide syscall pool's queues have been, together, since the previous
+/// call.
 ///
 /// A burst shorter than the interval between samples reads as an empty queue in [`pool_stats`],
 /// and the high-water mark there only rises. This peak resets to the current depth on each call,
@@ -155,7 +163,7 @@ pub fn take_pool_threads_high_water() -> usize {
     pool::SyscallPool::global().take_threads_high_water()
 }
 
-/// The longest any job has waited in the process-wide syscall pool's queue since the previous
+/// The longest any job has waited in a queue of the process-wide syscall pool since the previous
 /// call, counting jobs still queued. Resets on each call, so it belongs to a single reader.
 pub fn take_pool_max_queue_wait() -> std::time::Duration {
     pool::SyscallPool::global().take_max_queue_wait()

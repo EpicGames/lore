@@ -660,7 +660,7 @@ async fn walk_intermediate_level(
         let remote_session = remote_session.clone();
         let claim = claim.clone();
         let base_index = first_index + 1;
-        lore_base::lore_spawn!(async move {
+        lore_base::lore_spawn!(lore_io::carry_priority(async move {
             for (offset, hash) in hashes.into_iter().enumerate() {
                 let index = base_index + offset;
                 let subaddress = Address { context, hash };
@@ -668,17 +668,17 @@ async fn walk_intermediate_level(
                 let remote_session = remote_session.clone();
                 let claim = claim.clone();
                 let handle: JoinHandle<Result<(Fragment, Bytes), StorageError>> =
-                    lore_base::lore_spawn!(async move {
+                    lore_base::lore_spawn!(lore_io::carry_priority(async move {
                         let _claim = claim;
                         load_fragment(store, partition, subaddress, options, remote_session).await
-                    });
+                    }));
 
                 if prefetch_tx.send((index, handle)).await.is_err() {
                     break;
                 }
             }
             Ok(())
-        })
+        }))
     };
 
     // The index travels with its handle so the sublist that arrives is checked against the
@@ -813,13 +813,16 @@ async fn fetch_unordered(
 
         let expected_size = leaf.expected_size;
         let clip = leaf.clip.clone();
-        lore_base::lore_spawn!(tasks, async move {
-            let (loaded_fragment, buffer) =
-                load_fragment(store, partition, subaddress, options, remote_session).await?;
-            let buffer = checked_leaf(&loaded_fragment, buffer, expected_size, &clip)?;
-            send_to_sink(&tx, DataMessage::Payload(offset, buffer, permit)).await;
-            Ok(())
-        });
+        lore_base::lore_spawn!(
+            tasks,
+            lore_io::carry_priority(async move {
+                let (loaded_fragment, buffer) =
+                    load_fragment(store, partition, subaddress, options, remote_session).await?;
+                let buffer = checked_leaf(&loaded_fragment, buffer, expected_size, &clip)?;
+                send_to_sink(&tx, DataMessage::Payload(offset, buffer, permit)).await;
+                Ok(())
+            })
+        );
 
         // Collect any completed tasks
         while let Some(join_result) = tasks.try_join_next() {
@@ -918,7 +921,7 @@ fn fetch_resuming(
                         };
                         lore_base::lore_spawn!(
                             tasks,
-                            check_hole_edges(file.clone(), parts, permit)
+                            lore_io::carry_priority(check_hole_edges(file.clone(), parts, permit))
                         );
                     }
                 }
@@ -939,7 +942,7 @@ fn fetch_resuming(
 
             lore_base::lore_spawn!(
                 tasks,
-                place_leaf(
+                lore_io::carry_priority(place_leaf(
                     store.clone(),
                     partition,
                     leaf,
@@ -949,7 +952,7 @@ fn fetch_resuming(
                     options,
                     remote_session.clone(),
                     claim.clone(),
-                )
+                ))
             );
 
             while let Some(join_result) = tasks.try_join_next() {
@@ -1535,7 +1538,7 @@ where
     let launcher: JoinHandle<Result<(), StorageError>> = {
         let store = store.clone();
         let remote_session = remote_session.clone();
-        lore_base::lore_spawn!(async move {
+        lore_base::lore_spawn!(lore_io::carry_priority(async move {
             while let Some(leaf) = next_leaf(&mut leaf_rx, &fetch_queue_tx).await {
                 if leaf.is_hole() {
                     let length = leaf.clip.end - leaf.clip.start;
@@ -1560,28 +1563,30 @@ where
                 let clip = leaf.clip.clone();
                 let claim = claim.clone();
 
-                let handle: JoinHandle<FetchResult<T>> = lore_base::lore_spawn!(async move {
-                    let _claim = claim;
-                    let (loaded_fragment, buffer) =
-                        load_fragment(store, partition, subaddress, options, remote_session)
-                            .await?;
-                    if loaded_fragment.flags & FragmentFlags::PayloadFragmented != 0 {
-                        return Err(StorageError::internal(
-                            "expected leaf fragment but peer returned an intermediate fragment list",
-                        ));
-                    }
-                    Ok((
-                        make_leaf(loaded_fragment, buffer, expected_size, clip)?,
-                        permit,
-                    ))
-                });
+                let handle: JoinHandle<FetchResult<T>> = lore_base::lore_spawn!(
+                    lore_io::carry_priority(async move {
+                        let _claim = claim;
+                        let (loaded_fragment, buffer) =
+                            load_fragment(store, partition, subaddress, options, remote_session)
+                                .await?;
+                        if loaded_fragment.flags & FragmentFlags::PayloadFragmented != 0 {
+                            return Err(StorageError::internal(
+                                "expected leaf fragment but peer returned an intermediate fragment list",
+                            ));
+                        }
+                        Ok((
+                            make_leaf(loaded_fragment, buffer, expected_size, clip)?,
+                            permit,
+                        ))
+                    })
+                );
 
                 if fetch_queue_tx.send(Queued::Fetch(handle)).await.is_err() {
                     break;
                 }
             }
             Ok(())
-        })
+        }))
     };
 
     // Consumer: await handles in FIFO order, send to caller's channel
@@ -1717,13 +1722,16 @@ async fn write_to_file(
             continue;
         };
         let file = file.clone();
-        lore_base::lore_spawn!(tasks, async move {
-            let _permit = permit;
-            file.write_all_at(payload, offset as u64)
-                .await
-                .map(|_returned| ())
-                .map_err(|e| StorageError::internal_with_context(e, "write to file"))
-        });
+        lore_base::lore_spawn!(
+            tasks,
+            lore_io::carry_priority(async move {
+                let _permit = permit;
+                file.write_all_at(payload, offset as u64)
+                    .await
+                    .map(|_returned| ())
+                    .map_err(|e| StorageError::internal_with_context(e, "write to file"))
+            })
+        );
 
         while let Some(join_result) = tasks.try_join_next() {
             result = result.and(
@@ -2035,8 +2043,14 @@ async fn write_unbuffered(
             && let Some(write) = next_write(&mut ready)
         {
             match &cached {
-                Some(cached) => lore_base::lore_spawn!(tasks, write_cached(cached.clone(), write)),
-                None => lore_base::lore_spawn!(tasks, write_sector(file.clone(), write)),
+                Some(cached) => lore_base::lore_spawn!(
+                    tasks,
+                    lore_io::carry_priority(write_cached(cached.clone(), write))
+                ),
+                None => lore_base::lore_spawn!(
+                    tasks,
+                    lore_io::carry_priority(write_sector(file.clone(), write))
+                ),
             };
         }
         if !open && tasks.is_empty() {
@@ -2225,6 +2239,10 @@ async fn open_cached(path: &Path) -> Result<IoFile, StorageError> {
 /// [`claim_for_task`](crate::immutable_store::claim_for_task), which every task the pipeline
 /// spawns that touches `store` holds until it ends.
 ///
+/// Each task the pipeline spawns carries the caller's priority on the syscall pool
+/// ([`lore_io::carry_priority`]), so a caller polling it inside [`lore_io::high_priority`] has
+/// every fetch and write of its leaves queued at high priority, not only those of its own polls.
+///
 /// Dropped, the pipeline detaches its tasks, which run on to their end: the walk and the fetch
 /// pool drain the loads they started, and the write sink writes what they deliver, as into a
 /// temporary file its caller has unlinked. Into the file of a read that resumes
@@ -2250,7 +2268,7 @@ pub async fn defragment_pipeline(
     // Stage 1: Tree walker
     let store_walker = store.clone();
     let session_walker = remote_session.clone();
-    let walker = lore_base::lore_spawn!(walk_fragment_tree(
+    let walker = lore_base::lore_spawn!(lore_io::carry_priority(walk_fragment_tree(
         store_walker,
         partition,
         address,
@@ -2261,21 +2279,22 @@ pub async fn defragment_pipeline(
         options,
         session_walker,
         claim.clone(),
-    ));
+    )));
 
     match sink {
         DefragmentSink::Stream { sender } => {
             let store_fetch = store.clone();
             let session_fetch = remote_session.clone();
-            let fetcher = lore_base::lore_spawn!(fetch_ordered_and_stream(
-                store_fetch,
-                partition,
-                leaf_rx,
-                sender,
-                options,
-                session_fetch,
-                claim,
-            ));
+            let fetcher =
+                lore_base::lore_spawn!(lore_io::carry_priority(fetch_ordered_and_stream(
+                    store_fetch,
+                    partition,
+                    leaf_rx,
+                    sender,
+                    options,
+                    session_fetch,
+                    claim,
+                )));
 
             let (walk_result, fetch_result) = tokio::join!(walker, fetcher);
             joined(walk_result).and(joined(fetch_result))
@@ -2339,7 +2358,7 @@ fn spawn_fetch_and_write(
     let (data_tx, data_rx) = channel::<DataMessage>(PIPELINE_DATA_CHANNEL_SIZE);
     let fetcher = if options.resume_write {
         let resumed = options.resume_held.then(|| file.clone());
-        lore_base::lore_spawn!(fetch_resuming(
+        lore_base::lore_spawn!(lore_io::carry_priority(fetch_resuming(
             store,
             partition,
             leaf_rx,
@@ -2348,9 +2367,9 @@ fn spawn_fetch_and_write(
             remote_session,
             resumed,
             claim,
-        ))
+        )))
     } else {
-        lore_base::lore_spawn!(fetch_unordered(
+        lore_base::lore_spawn!(lore_io::carry_priority(fetch_unordered(
             store,
             partition,
             leaf_rx,
@@ -2358,16 +2377,19 @@ fn spawn_fetch_and_write(
             options,
             remote_session,
             claim,
-        ))
+        )))
     };
     #[cfg(target_family = "windows")]
     if let Some(path) = unbuffered {
-        let writer = lore_base::lore_spawn!(write_unbuffered(file, path, size, data_rx));
+        let writer = lore_base::lore_spawn!(lore_io::carry_priority(write_unbuffered(
+            file, path, size, data_rx
+        )));
         return (fetcher, writer);
     }
     #[cfg(not(target_family = "windows"))]
     let _ = unbuffered;
-    let writer = lore_base::lore_spawn!(write_to_file(file, size, data_rx));
+    let writer =
+        lore_base::lore_spawn!(lore_io::carry_priority(write_to_file(file, size, data_rx)));
     (fetcher, writer)
 }
 
@@ -2375,7 +2397,8 @@ fn spawn_fetch_and_write(
 /// with its fragment and loaded as `options` asks.
 ///
 /// Not a [`DefragmentSink`] variant, which would grow every future holding a sink. `claim` as
-/// [`defragment_pipeline`] takes it.
+/// [`defragment_pipeline`] takes it, and its tasks carry the caller's priority as that pipeline's
+/// do.
 #[allow(clippy::too_many_arguments)]
 pub async fn defragment_pipeline_leaves(
     store: Arc<dyn ImmutableStore>,
@@ -2392,7 +2415,7 @@ pub async fn defragment_pipeline_leaves(
 
     let store_walker = store.clone();
     let session_walker = remote_session.clone();
-    let walker = lore_base::lore_spawn!(walk_fragment_tree(
+    let walker = lore_base::lore_spawn!(lore_io::carry_priority(walk_fragment_tree(
         store_walker,
         partition,
         address,
@@ -2403,8 +2426,8 @@ pub async fn defragment_pipeline_leaves(
         options,
         session_walker,
         claim.clone(),
-    ));
-    let fetcher = lore_base::lore_spawn!(fetch_ordered_leaves(
+    )));
+    let fetcher = lore_base::lore_spawn!(lore_io::carry_priority(fetch_ordered_leaves(
         store,
         partition,
         leaf_rx,
@@ -2412,7 +2435,7 @@ pub async fn defragment_pipeline_leaves(
         options,
         remote_session,
         claim,
-    ));
+    )));
 
     let (walk_result, fetch_result) = tokio::join!(walker, fetcher);
     joined(walk_result).and(joined(fetch_result))
@@ -2515,7 +2538,7 @@ pub async fn read_defragment(
         let remote_session = remote_session.clone();
         lore_base::lore_spawn!(
             subreads,
-            read_defragment_subread(
+            lore_io::carry_priority(read_defragment_subread(
                 store,
                 partition,
                 subaddress,
@@ -2525,7 +2548,7 @@ pub async fn read_defragment(
                 depth + 1,
                 remote_session,
                 scan.holes,
-            )
+            ))
         );
 
         while let Some(subresult) = subreads.try_join_next() {

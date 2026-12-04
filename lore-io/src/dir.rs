@@ -104,7 +104,7 @@ impl DirStream {
             }
             let reader = self.reader.take()?;
             let (reader, chunk) = SyscallPool::global()
-                .submit(move || read_chunk(reader))
+                .submit_read(move || read_chunk(reader))
                 .await;
             if chunk.is_empty() {
                 return None;

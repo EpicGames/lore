@@ -729,6 +729,18 @@ impl IocpDriver {
         Ok(file)
     }
 
+    /// Opens to read only, as [`PsyncDriver::open_to_read`] does, and registers the handle as
+    /// [`Self::open`] does.
+    pub(crate) async fn open_to_read(
+        &self,
+        options: std::fs::OpenOptions,
+        path: PathBuf,
+    ) -> std::io::Result<File> {
+        let file = PsyncDriver.open_to_read(options, path).await?;
+        self.register(&file)?;
+        Ok(file)
+    }
+
     /// Syncs through the syscall pool, because Windows has no overlapped `FlushFileBuffers`: it
     /// blocks its caller whatever the handle, so the only question is whose thread it blocks.
     pub(crate) async fn sync(&self, file: Arc<File>, data_only: bool) -> std::io::Result<()> {

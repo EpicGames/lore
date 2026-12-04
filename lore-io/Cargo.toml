@@ -9,7 +9,10 @@ name = "lore_io"
 test = false
 
 [dependencies]
+arc-swap = { workspace = true }
 bytes = { workspace = true }
+crossbeam-queue = { workspace = true }
+crossbeam-utils = { workspace = true }
 lore-macro = { workspace = true }
 parking_lot = { workspace = true }
 

@@ -798,7 +798,9 @@ impl StoreLock {
     }
 
     /// Advances the epoch to `stamp` in a task of its own, see [`Self::record_advance`], and
-    /// waits for it. Hands `gate` back once the advance is recorded.
+    /// waits for it. Hands `gate` back once the advance is recorded. The task carries the
+    /// caller's priority on the syscall pool ([`lore_io::carry_priority`]), as the caller waits
+    /// on it.
     ///
     /// # Errors
     ///
@@ -810,9 +812,11 @@ impl StoreLock {
         gate: tokio::sync::OwnedMutexGuard<()>,
         stale: bool,
     ) -> std::io::Result<tokio::sync::OwnedMutexGuard<()>> {
-        lore_base::lore_spawn!(Arc::clone(self).record_advance(stamp, held, gate, stale))
-            .await
-            .map_err(std::io::Error::other)?
+        lore_base::lore_spawn!(lore_io::carry_priority(
+            Arc::clone(self).record_advance(stamp, held, gate, stale)
+        ))
+        .await
+        .map_err(std::io::Error::other)?
     }
 
     /// Writes `stamp` as the epoch and records it as the directory's current one, with this

@@ -2723,6 +2723,397 @@ mod defragment_integration {
             "a hole is a fragment with no payload"
         );
     }
+
+    /// Bytes of each leaf of [`two_level_list`].
+    const LEAF_BYTES: usize = 1024;
+
+    /// Content of `sublists` lists of `leaves` leaves of [`LEAF_BYTES`] bytes each, under a root
+    /// list. The lists and every leaf but the last of each list are stored in `store`, so that
+    /// each task that loads one reads it from a packfile. The last leaf of each list is served by
+    /// the stand-in remote alone ([`lore_storage::test_util::serve_remote`]), so that a load
+    /// fetches it, and a read with the cache on stores its payload in `store` from the task that
+    /// fetched it, a packfile write. The root is stored as well. Answers the root's address,
+    /// fragment and payload, and the content.
+    async fn two_level_list(
+        store: &Arc<dyn ImmutableStore>,
+        partition: Partition,
+        context: Context,
+        sublists: u8,
+        leaves: u8,
+    ) -> (Address, Fragment, Bytes, Vec<u8>) {
+        let mut content = Vec::new();
+        let mut root_entries = Vec::new();
+        for sublist in 0..sublists {
+            let sublist_start = content.len() as u64;
+            let mut refs = Vec::new();
+            for leaf in 0..leaves {
+                let payload = vec![sublist.wrapping_mul(leaves).wrapping_add(leaf); LEAF_BYTES];
+                let address = if leaf + 1 == leaves {
+                    let address = Address {
+                        hash: hash::hash_slice(&payload),
+                        context,
+                    };
+                    let fragment = Fragment {
+                        flags: 0,
+                        size_payload: LEAF_BYTES as u32,
+                        size_content: LEAF_BYTES as u64,
+                    };
+                    lore_storage::test_util::serve_remote(
+                        address,
+                        fragment,
+                        Bytes::from(payload.clone()),
+                    );
+                    address
+                } else {
+                    put_leaf(store, partition, context, payload.clone()).await.0
+                };
+                refs.push(FragmentReference {
+                    hash: address.hash,
+                    offset_content: content.len() as u64,
+                });
+                content.extend_from_slice(&payload);
+            }
+            let sublist_address = put_list(
+                store,
+                partition,
+                context,
+                &refs,
+                content.len() as u64 - sublist_start,
+            )
+            .await;
+            root_entries.push((sublist_address, sublist_start));
+        }
+        let size = content.len() as u64;
+        let root = put_list(store, partition, context, &refs_at(&root_entries), size).await;
+        let (fragment, payload) = list_over(&root_entries, size);
+        (root, fragment, payload, content)
+    }
+
+    /// Sublists, and leaves per sublist, of [`two_level_list`]'s content in these tests.
+    const SUBLISTS: u8 = 3;
+    const LEAVES: u8 = 4;
+
+    /// The reads from the store's packfiles of a read of [`two_level_list`]'s content handed its
+    /// root: one for each sublist and for each leaf the store holds.
+    const PACKFILE_READS: u64 = SUBLISTS as u64 * LEAVES as u64;
+
+    /// The fewest writes the store queues for a read of [`two_level_list`]'s content with the
+    /// cache on: one for each leaf fetched from the remote, whose payload it stores.
+    const FETCHED_LEAF_WRITES: u64 = SUBLISTS as u64;
+
+    /// A pipeline writing a file from lists and leaves it loads from the store, and from the remote
+    /// for the leaves it lacks, carries the scope it is polled in to every task it spawns, at each
+    /// level of the lists and for each leaf. It reads with the cache on, so each fetched leaf's
+    /// payload is stored from its fetch task. So the store's writes of the fetched leaves and the
+    /// file's writes queue at normal priority outside every scope and at high inside a
+    /// high-priority scope, and inside a top-priority scope every read and write queues at top.
+    #[tokio::test]
+    async fn a_pipeline_fetching_from_the_remote_carries_its_scope_to_every_task() {
+        use lore_io::pool::scope::Priority;
+        let partition = Partition::from([0x2B; 16]);
+        let context = Context::from([0x2B; 16]);
+        for scope in Priority::ALL {
+            let (dir, store) = make_store().await;
+            let (root, fragment, payload, content) =
+                two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+            let size = content.len() as u64;
+            let (file, _) = lore_storage::defragment::open_file_write(
+                dir.path().join("target.bin"),
+                size as usize,
+                false,
+                false,
+            )
+            .await
+            .expect("create target file");
+            let pipeline = defragment_pipeline(
+                store.clone(),
+                partition,
+                root,
+                fragment,
+                payload,
+                0..size,
+                DefragmentSink::File {
+                    file,
+                    size: size as usize,
+                    unbuffered: None,
+                },
+                ReadOptions::default().with_decompress().with_cache(),
+                crate::store_fixture::stand_in_session(),
+                None,
+            );
+            let (written, counts) = crate::queued_at::queued_in_scope(scope, pipeline).await;
+            written.expect("the pipeline writes the file");
+
+            assert_eq!(
+                std::fs::read(dir.path().join("target.bin")).expect("read the file"),
+                content
+            );
+            crate::queued_at::assert_queued_at(
+                scope,
+                counts,
+                PACKFILE_READS,
+                u64::from(SUBLISTS * LEAVES) + FETCHED_LEAF_WRITES,
+                "a file's pipeline",
+            );
+        }
+    }
+
+    /// A pipeline writing a file opened unbuffered carries its scope to the tasks of the file's
+    /// writes, as [`a_pipeline_fetching_from_the_remote_carries_its_scope_to_every_task`] checks
+    /// for a file written through the file cache: the unbuffered writes, and where the volume
+    /// refuses those, the writes through the file cache the writer falls back to.
+    #[cfg(target_family = "windows")]
+    #[tokio::test]
+    async fn an_unbuffered_pipeline_carries_its_scope_to_every_write() {
+        use lore_io::pool::scope::Priority;
+        use lore_io::unbuffered::test_util::Refusal;
+        use lore_io::unbuffered::test_util::refuse_unbuffered;
+        let partition = Partition::from([0x2C; 16]);
+        let context = Context::from([0x2C; 16]);
+        for refused in [false, true] {
+            for scope in Priority::ALL {
+                let (dir, store) = make_store().await;
+                let (root, fragment, payload, content) =
+                    two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+                let size = content.len() as u64;
+                let target = dir.path().join("target");
+                std::fs::create_dir(&target).expect("create the target directory");
+                if refused {
+                    refuse_unbuffered(&target, Refusal::Write);
+                }
+                let path = target.join("target.bin");
+                let (file, unbuffered) =
+                    lore_storage::defragment::open_file_write(&path, size as usize, false, true)
+                        .await
+                        .expect("create target file");
+                assert!(unbuffered, "the volume takes unbuffered writes");
+                let before = lore_io::unbuffered_fallbacks();
+                let pipeline = defragment_pipeline(
+                    store.clone(),
+                    partition,
+                    root,
+                    fragment,
+                    payload,
+                    0..size,
+                    DefragmentSink::File {
+                        file,
+                        size: size as usize,
+                        unbuffered: Some(path.clone()),
+                    },
+                    ReadOptions::default().with_decompress().with_cache(),
+                    crate::store_fixture::stand_in_session(),
+                    None,
+                );
+                let (written, counts) = crate::queued_at::queued_in_scope(scope, pipeline).await;
+                written.expect("the pipeline writes the file");
+
+                assert_eq!(std::fs::read(&path).expect("read the file"), content);
+                if refused {
+                    assert!(
+                        lore_io::unbuffered_fallbacks() > before,
+                        "the refused writes fall back to the file cache"
+                    );
+                }
+                crate::queued_at::assert_queued_at(
+                    scope,
+                    counts,
+                    PACKFILE_READS,
+                    FETCHED_LEAF_WRITES + 1,
+                    "an unbuffered file's pipeline",
+                );
+            }
+        }
+    }
+
+    /// A pipeline streaming content it loads from the store and the remote carries its scope to
+    /// every task it spawns, as [`a_pipeline_fetching_from_the_remote_carries_its_scope_to_every_task`]
+    /// checks for a file's.
+    #[tokio::test]
+    async fn a_streaming_pipeline_carries_its_scope_to_every_task() {
+        use lore_io::pool::scope::Priority;
+        let partition = Partition::from([0x2C; 16]);
+        let context = Context::from([0x2C; 16]);
+        for scope in Priority::ALL {
+            let (_dir, store) = make_store().await;
+            let (root, fragment, payload, content) =
+                two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+            let (sender, mut receiver) = channel(content.len());
+            let pipeline = defragment_pipeline(
+                store.clone(),
+                partition,
+                root,
+                fragment,
+                payload,
+                0..content.len() as u64,
+                DefragmentSink::Stream { sender },
+                ReadOptions::default().with_decompress().with_cache(),
+                crate::store_fixture::stand_in_session(),
+                None,
+            );
+            let (streamed, counts) = crate::queued_at::queued_in_scope(scope, pipeline).await;
+            streamed.expect("the pipeline streams the content");
+
+            let mut received = Vec::new();
+            while let Ok(piece) = receiver.try_recv() {
+                received.extend_from_slice(&piece.expect("a piece"));
+            }
+            assert_eq!(received, content);
+            crate::queued_at::assert_queued_at(
+                scope,
+                counts,
+                PACKFILE_READS,
+                FETCHED_LEAF_WRITES,
+                "a streaming pipeline",
+            );
+        }
+    }
+
+    /// A streamed read of content it loads from the store and the remote carries its scope to the
+    /// pipeline it spawns, and through it to every task the pipeline spawns.
+    #[tokio::test]
+    async fn a_streamed_read_carries_its_scope_to_its_pipeline() {
+        use lore_io::pool::scope::Priority;
+        let partition = Partition::from([0x2E; 16]);
+        let context = Context::from([0x2E; 16]);
+        for scope in Priority::ALL {
+            let (_dir, store) = make_store().await;
+            let (root, _fragment, _payload, content) =
+                two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+            let (sender, mut receiver) = channel(content.len());
+            let read = lore_storage::read::read_stream(
+                store.clone(),
+                partition,
+                root,
+                None,
+                ReadOptions::default().with_cache(),
+                sender,
+                crate::store_fixture::stand_in_session(),
+            );
+            let (streamed, counts) = crate::queued_at::queued_in_scope(scope, async {
+                let streamed = read.await;
+                let mut received = Vec::new();
+                while let Some(piece) = receiver.recv().await {
+                    received.extend_from_slice(&piece.expect("a piece"));
+                }
+                streamed.map(|_| received)
+            })
+            .await;
+
+            assert_eq!(streamed.expect("the read streams the content"), content);
+            crate::queued_at::assert_queued_at(
+                scope,
+                counts,
+                PACKFILE_READS + 1,
+                FETCHED_LEAF_WRITES,
+                "a streamed read",
+            );
+        }
+    }
+
+    /// A resolved read streaming the leaves of content it loads from the store and the remote
+    /// carries its scope to the pipeline it spawns, and through it to every task the pipeline
+    /// spawns.
+    #[tokio::test]
+    async fn a_resolved_stream_carries_its_scope_to_its_pipeline() {
+        use lore_base::types::KeyType;
+        use lore_io::pool::scope::Priority;
+        use lore_storage::local::mutable_store::LocalMutableStore;
+        use lore_storage::local::mutable_store::MutableStoreSettings;
+        use lore_storage::mutable_store::MutableStore;
+        let partition = Partition::from([0x2F; 16]);
+        let context = Context::from([0x2F; 16]);
+        for scope in Priority::ALL {
+            let (dir, store) = make_store().await;
+            let (root, _fragment, _payload, content) =
+                two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+            let mutable: Arc<dyn MutableStore> = Arc::new(
+                LocalMutableStore::new(
+                    Some(PathBuf::from(dir.as_ref())),
+                    MutableStoreSettings::default(),
+                    store.clone(),
+                )
+                .await
+                .expect("create mutable store"),
+            );
+            let key = hash::hash_slice(b"a key naming the listed content");
+            mutable
+                .clone()
+                .store(partition, key, root.hash, KeyType::Resolve)
+                .await
+                .expect("publish the mapping");
+            let (sender, mut receiver) = channel(content.len());
+            let read = lore_storage::read::read_resolved_stream(
+                store.clone(),
+                mutable,
+                partition,
+                key,
+                context,
+                0,
+                ReadOptions::default().with_decompress().with_cache(),
+                sender,
+                crate::store_fixture::stand_in_session(),
+            );
+            let (streamed, counts) = crate::queued_at::queued_in_scope(scope, async {
+                let streamed = read.await;
+                let mut received = Vec::new();
+                while let Some(leaf) = receiver.recv().await {
+                    received.extend_from_slice(&leaf.expect("a leaf").1);
+                }
+                streamed.map(|_| received)
+            })
+            .await;
+
+            assert_eq!(streamed.expect("the read streams the leaves"), content);
+            crate::queued_at::assert_queued_at(
+                scope,
+                counts,
+                PACKFILE_READS + 1,
+                FETCHED_LEAF_WRITES,
+                "a resolved stream",
+            );
+        }
+    }
+
+    /// A read into a caller's buffer of content it loads from the store and the remote carries its
+    /// scope to every subread it spawns, at each level of the lists.
+    #[tokio::test]
+    async fn a_read_into_a_buffer_carries_its_scope_to_every_subread() {
+        use lore_io::pool::scope::Priority;
+        let partition = Partition::from([0x2D; 16]);
+        let context = Context::from([0x2D; 16]);
+        for scope in Priority::ALL {
+            let (_dir, store) = make_store().await;
+            let (root, fragment, payload, content) =
+                two_level_list(&store, partition, context, SUBLISTS, LEAVES).await;
+            let mut memory = vec![0u8; content.len()];
+            // SAFETY: `memory` outlives the read, which returns once every handle to it is gone.
+            let target =
+                unsafe { lore_storage::CallerBuffer::new(memory.as_mut_ptr(), memory.len()) };
+            let read = read_defragment(
+                store.clone(),
+                partition,
+                root,
+                0..content.len(),
+                fragment,
+                payload,
+                target,
+                ReadOptions::default().with_decompress().with_cache(),
+                0,
+                crate::store_fixture::stand_in_session(),
+            );
+            let (done, counts) = crate::queued_at::queued_in_scope(scope, read).await;
+            done.expect("the read fills the buffer");
+
+            assert_eq!(memory, content);
+            crate::queued_at::assert_queued_at(
+                scope,
+                counts,
+                PACKFILE_READS,
+                FETCHED_LEAF_WRITES,
+                "a read into a buffer",
+            );
+        }
+    }
 }
 
 mod whole_leaf {

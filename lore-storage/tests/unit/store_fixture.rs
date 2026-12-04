@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Payloads and entries for tests of the local immutable store's eviction and compaction.
+//! Payloads and entries for tests of the local immutable store's eviction and compaction, and a
+//! session for the stand-in remote.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -224,4 +225,17 @@ pub(crate) async fn group_entries(
     }
     entries.sort_unstable_by_key(|entry| entry.address.hash);
     entries
+}
+
+/// A session for the stand-in remote, which answers from what
+/// [`lore_storage::test_util::serve_remote`] set up on this thread: fetches never reach the
+/// session, and a heal it is asked for fails.
+pub(crate) fn stand_in_session() -> Option<Arc<lore_transport::StorageSession>> {
+    Some(Arc::new(lore_transport::StorageSession::pending(
+        || async {
+            Err(lore_transport::ProtocolError::internal(
+                "the stand-in remote needs no session",
+            ))
+        },
+    )))
 }

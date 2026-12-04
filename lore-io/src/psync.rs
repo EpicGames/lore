@@ -27,13 +27,26 @@ pub(crate) const MAX_IO_SEGMENTS: usize = 1024;
 pub(crate) struct PsyncDriver;
 
 impl PsyncDriver {
+    /// Opens `path` with `options`, as a write on the syscall pool: an open that may create,
+    /// truncate or write the file.
     pub(crate) async fn open(
         &self,
         options: std::fs::OpenOptions,
         path: PathBuf,
     ) -> std::io::Result<File> {
         SyscallPool::global()
-            .submit(move || retry_on_interrupt(|| options.open(&path)))
+            .submit_write(move || retry_on_interrupt(|| options.open(&path)))
+            .await
+    }
+
+    /// Opens `path` with `options`, which only read, as a read on the syscall pool.
+    pub(crate) async fn open_to_read(
+        &self,
+        options: std::fs::OpenOptions,
+        path: PathBuf,
+    ) -> std::io::Result<File> {
+        SyscallPool::global()
+            .submit_read(move || retry_on_interrupt(|| options.open(&path)))
             .await
     }
 
@@ -50,7 +63,7 @@ impl PsyncDriver {
         offset: u64,
     ) -> std::io::Result<Bytes> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_read(move || {
                 // SAFETY: truncated to the byte count below, so no uninitialised byte escapes.
                 let mut buffer = unsafe { crate::buffer::uninit_buffer(max_len) };
                 let read = read_at_impl(&file, &mut buffer, offset)?;
@@ -73,7 +86,7 @@ impl PsyncDriver {
         offset: u64,
     ) -> std::io::Result<Bytes> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_read(move || {
                 // SAFETY: every byte up to `len` is filled before returning, and a short read
                 // returns an error rather than the buffer.
                 let mut buffer = unsafe { crate::buffer::uninit_buffer(len) };
@@ -102,7 +115,7 @@ impl PsyncDriver {
         offset: u64,
     ) -> std::io::Result<B> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_write(move || {
                 write_all_at_impl(&file, &buffer.as_ref()[..len], offset)?;
                 Ok(buffer)
             })
@@ -118,7 +131,7 @@ impl PsyncDriver {
         offset: u64,
     ) -> std::io::Result<(B, usize)> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_write(move || {
                 let slice = &buffer.as_ref()[buffer_offset..buffer_offset + len];
                 let written = write_at_impl(&file, slice, offset)?;
                 Ok((buffer, written))
@@ -128,7 +141,7 @@ impl PsyncDriver {
 
     pub(crate) async fn read_file_bytes(&self, path: PathBuf) -> std::io::Result<Bytes> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_read(move || {
                 let file = crate::file::OpenOptions::new()
                     .read(true)
                     .to_std_blocking()
@@ -175,7 +188,7 @@ impl PsyncDriver {
         unbuffered: bool,
     ) -> std::io::Result<(std::fs::Metadata, bool)> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_write(move || {
                 if unbuffered {
                     crate::unbuffered::write_file(&path, &data, durable)
                 } else {
@@ -193,7 +206,7 @@ impl PsyncDriver {
         head_len: usize,
     ) -> std::io::Result<(File, std::fs::Metadata, Bytes)> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_read(move || {
                 let file = retry_on_interrupt(|| options.open(&path))?;
                 let metadata = file.metadata()?;
                 let len = std::cmp::min(head_len, metadata.len() as usize);
@@ -225,7 +238,7 @@ impl PsyncDriver {
         completion: C,
     ) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_write(move || {
                 let written = options
                     .open(&path)
                     .and_then(|file| write_segments(file, buffers, durable));
@@ -250,7 +263,7 @@ impl PsyncDriver {
         completion: C,
     ) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_write(move || {
                 let file = options.open(&temporary_path)?;
                 let written = write_segments(file, buffers, durable)
                     .and_then(|()| std::fs::rename(&temporary_path, &final_path));
@@ -276,7 +289,7 @@ impl PsyncDriver {
         offset: u64,
     ) -> std::io::Result<(B, usize)> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_read(move || {
                 let read = read_vectored_impl(&file, &mut buffers, skip, offset)?;
                 Ok((buffers, read))
             })
@@ -291,7 +304,7 @@ impl PsyncDriver {
         offset: u64,
     ) -> std::io::Result<(B, usize)> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_write(move || {
                 let written = write_vectored_impl(&file, &buffers, skip, offset)?;
                 Ok((buffers, written))
             })
@@ -308,7 +321,7 @@ impl PsyncDriver {
         offset: u64,
     ) -> Result<B, (std::io::Error, B)> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_write(move || {
                 let len = buffers.byte_segments().map(<[u8]>::len).sum();
                 match crate::unbuffered::write_padded_at(
                     &file,
@@ -325,23 +338,25 @@ impl PsyncDriver {
 
     pub(crate) async fn metadata(&self, path: PathBuf) -> std::io::Result<std::fs::Metadata> {
         SyscallPool::global()
-            .submit(move || std::fs::metadata(path))
+            .submit_read(move || std::fs::metadata(path))
             .await
     }
 
     pub(crate) async fn stat(&self, path: PathBuf) -> std::io::Result<crate::Stat> {
-        SyscallPool::global().submit(move || stat_impl(&path)).await
+        SyscallPool::global()
+            .submit_read(move || stat_impl(&path))
+            .await
     }
 
     pub(crate) async fn symlink_stat(&self, path: PathBuf) -> std::io::Result<crate::Stat> {
         SyscallPool::global()
-            .submit(move || symlink_stat_impl(&path))
+            .submit_read(move || symlink_stat_impl(&path))
             .await
     }
 
     pub(crate) async fn holds_name_exactly(&self, path: PathBuf) -> Option<bool> {
         SyscallPool::global()
-            .submit(move || holds_name_exactly_impl(&path))
+            .submit_read(move || holds_name_exactly_impl(&path))
             .await
     }
 
@@ -351,7 +366,7 @@ impl PsyncDriver {
         to: PathBuf,
     ) -> std::io::Result<Option<bool>> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_read(move || {
                 let Some(from) = entry_identity(&from)? else {
                     return Ok(None);
                 };
@@ -366,7 +381,7 @@ impl PsyncDriver {
         to: PathBuf,
     ) -> std::io::Result<crate::Symlinks> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_read(move || {
                 if unfollowed_identity(&from)? == unfollowed_identity(&to)? {
                     return Ok(crate::Symlinks::OneEntry);
                 }
@@ -384,12 +399,14 @@ impl PsyncDriver {
         &self,
         file: Arc<File>,
     ) -> std::io::Result<std::fs::Metadata> {
-        SyscallPool::global().submit(move || file.metadata()).await
+        SyscallPool::global()
+            .submit_read(move || file.metadata())
+            .await
     }
 
     pub(crate) async fn is_at(&self, file: Arc<File>, path: PathBuf) -> std::io::Result<bool> {
         SyscallPool::global()
-            .submit(move || Ok(entry_identity(&path)? == Some(handle_file_id(&file)?)))
+            .submit_read(move || Ok(entry_identity(&path)? == Some(handle_file_id(&file)?)))
             .await
     }
 
@@ -403,7 +420,7 @@ impl PsyncDriver {
         completion: C,
     ) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_write(move || {
                 if sparse {
                     crate::holes::make_sparse(&file);
                 }
@@ -417,7 +434,7 @@ impl PsyncDriver {
     /// Runs [`crate::holes::empty`] on the syscall pool, in one job. Returns the pool's task, as
     /// [`Self::next_data`] does.
     pub(crate) fn empty(file: Arc<File>, len: u64) -> SyscallTask<std::io::Result<()>> {
-        SyscallPool::global().submit(move || crate::holes::empty(&file, len))
+        SyscallPool::global().submit_write(move || crate::holes::empty(&file, len))
     }
 
     /// Runs [`crate::holes::next_data`] on the syscall pool. Returns the pool's task rather than
@@ -431,7 +448,7 @@ impl PsyncDriver {
         std::io::Result<Option<std::ops::Range<u64>>>,
         crate::DataCursor,
     )> {
-        SyscallPool::global().submit(move || {
+        SyscallPool::global().submit_read(move || {
             let found = crate::holes::next_data(&file, offset, &mut cursor);
             (found, cursor)
         })
@@ -444,25 +461,25 @@ impl PsyncDriver {
         file: Arc<File>,
         holes: Vec<std::ops::Range<u64>>,
     ) -> SyscallTask<std::io::Result<()>> {
-        SyscallPool::global().submit(move || crate::holes::punch_holes(&file, &holes))
+        SyscallPool::global().submit_write(move || crate::holes::punch_holes(&file, &holes))
     }
 
     /// Runs [`crate::holes::holds_holes`] on the syscall pool, as [`Self::next_data`] runs its
     /// lookup.
     #[cfg(target_vendor = "apple")]
     pub(crate) fn holds_holes(file: Arc<File>) -> SyscallTask<bool> {
-        SyscallPool::global().submit(move || crate::holes::holds_holes(&file))
+        SyscallPool::global().submit_read(move || crate::holes::holds_holes(&file))
     }
 
     pub(crate) async fn rename(&self, from: PathBuf, to: PathBuf) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || std::fs::rename(from, to))
+            .submit_write(move || std::fs::rename(from, to))
             .await
     }
 
     pub(crate) async fn remove_file(&self, path: PathBuf) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || std::fs::remove_file(path))
+            .submit_write(move || std::fs::remove_file(path))
             .await
     }
 
@@ -472,43 +489,43 @@ impl PsyncDriver {
         permissions: std::fs::Permissions,
     ) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || std::fs::set_permissions(path, permissions))
+            .submit_write(move || std::fs::set_permissions(path, permissions))
             .await
     }
 
     pub(crate) async fn make_owner_writable(&self, path: PathBuf) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || make_owner_writable_impl(&path))
+            .submit_write(move || make_owner_writable_impl(&path))
             .await
     }
 
     pub(crate) async fn read_dir(&self, path: PathBuf) -> std::io::Result<crate::DirStream> {
         SyscallPool::global()
-            .submit(move || crate::dir::open(path))
+            .submit_read(move || crate::dir::open(path))
             .await
     }
 
     pub(crate) async fn create_dir_all(&self, path: PathBuf) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || forgive_existing_dir(std::fs::create_dir_all(&path), &path))
+            .submit_write(move || forgive_existing_dir(std::fs::create_dir_all(&path), &path))
             .await
     }
 
     pub(crate) async fn remove_dir(&self, path: PathBuf) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || std::fs::remove_dir(path))
+            .submit_write(move || std::fs::remove_dir(path))
             .await
     }
 
     pub(crate) async fn copy(&self, from: PathBuf, to: PathBuf) -> std::io::Result<u64> {
         SyscallPool::global()
-            .submit(move || std::fs::copy(from, to))
+            .submit_write(move || std::fs::copy(from, to))
             .await
     }
 
     pub(crate) async fn remove_dir_all(&self, path: PathBuf) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || std::fs::remove_dir_all(path))
+            .submit_write(move || std::fs::remove_dir_all(path))
             .await
     }
 
@@ -519,7 +536,7 @@ impl PsyncDriver {
         reserved: impl Fn(&str) -> bool + Send + 'static,
     ) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || remove_tree_keeping(path, boundary, &reserved))
+            .submit_write(move || remove_tree_keeping(path, boundary, &reserved))
             .await
     }
 
@@ -549,7 +566,7 @@ impl PsyncDriver {
 
     pub(crate) async fn sync(&self, file: Arc<File>, data_only: bool) -> std::io::Result<()> {
         SyscallPool::global()
-            .submit(move || {
+            .submit_write(move || {
                 if data_only {
                     file.sync_data()
                 } else {

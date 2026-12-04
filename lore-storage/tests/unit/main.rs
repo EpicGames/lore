@@ -22,6 +22,7 @@ mod maintenance;
 mod mutable_conformance;
 mod mutable_store;
 mod packstore;
+mod queued_at;
 mod read;
 mod read_flight;
 mod store_fixture;

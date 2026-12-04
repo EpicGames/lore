@@ -186,6 +186,70 @@ async fn store_keys(store: &Arc<LocalMutableStore>, partition: Partition, count:
     keys
 }
 
+/// A lookup in a store reopened from disk loads the key's bucket, an index load, at top priority on
+/// the syscall pool, both under no scope and inside a high-priority one, as the immutable store
+/// loads its buckets. Its other reads take a read's high priority.
+#[tokio::test]
+async fn a_bucket_load_queues_at_top_priority_under_any_scope() {
+    use lore_io::pool::scope::Priority;
+    use lore_storage::mutable_store::MutableStore;
+
+    for scoped in [false, true] {
+        let dir = lore_base::test_util::TempDir::new("ms_index_priority_");
+        let settings = || MutableStoreSettings {
+            flush_delay_seconds: 3600,
+            ..client_settings()
+        };
+        let key = {
+            let store = Arc::new(
+                LocalMutableStore::new(
+                    Some(dir.path()),
+                    settings(),
+                    make_in_memory_immutable().await,
+                )
+                .await
+                .expect("store opens"),
+            );
+            let key = store_keys(&store, Partition::default(), 1).await[0];
+            let dyn_store: Arc<dyn MutableStore> = store;
+            dyn_store
+                .flush(FlushOptions::default())
+                .await
+                .expect("the flush");
+            key
+        };
+        let store: Arc<dyn MutableStore> = Arc::new(
+            LocalMutableStore::new(
+                Some(dir.path()),
+                settings(),
+                make_in_memory_immutable().await,
+            )
+            .await
+            .expect("store reopens"),
+        );
+        let before = lore_io::pool::queued_on_this_thread();
+
+        let load = store.load(Partition::default(), key, KeyType::BranchMetadata);
+        let loaded = if scoped {
+            lore_io::high_priority(load).await
+        } else {
+            load.await
+        };
+
+        assert_eq!(loaded.expect("the key loads"), Hash::from_u64(1));
+        let reads = lore_io::pool::queued_on_this_thread().since(before).reads;
+        assert!(
+            reads[Priority::Top.index()] >= 1,
+            "scoped {scoped}: the bucket load queued no read at top, {reads:?}"
+        );
+        assert_eq!(
+            reads[Priority::Normal.index()],
+            0,
+            "scoped {scoped}: a read at normal, {reads:?}"
+        );
+    }
+}
+
 /// Run the background timer's flush for every group's bucket 0, and nothing else. At level 1
 /// that is the only addressable bucket.
 async fn run_delayed_flush(store: &Arc<LocalMutableStore>) {

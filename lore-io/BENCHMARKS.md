@@ -125,6 +125,7 @@ on a volume before trusting a cold sitting there.
 | `LORE_BENCH_READ_SPREAD` | Files the two synthetic *warm* read phases spread over, each holding `1/N` of the data so the working set does not change with the count. Default 64, the larger phase's concurrency. At one it measures `io_uring`'s per-inode serialization and little else. The cold phases always read one file; see *Harness defects*. |
 | `LORE_IO_BACKEND` | Backend the driver selects (`auto`, `psync`, `uring` on Linux, `iocp` on Windows). `auto` selects `psync` on every platform, so this is how a completion backend is chosen outside the benchmark. The benchmark selects backends by engine tag instead, so this only matters when profiling something else in the process. |
 | `LORE_IO_POOL_THREADS` | Syscall pool cap, overriding `min(2 × cores, 16)` or a configured `[tokio] io_threads`. Rejects zero and anything above 128. |
+| `LORE_IO_POOL_WAIT_WEIGHT` | The syscall pool's wait weight W, overriding 24: a pool thread takes the oldest normal-priority job once it has waited more than W times as long as the oldest high-priority job. Accepts 1 to 100. |
 | `LORE_IO_IOCP_REAPERS` | Threads draining the Windows completion port, overriding the default of one. Accepts 1 to 64. For re-running the sweep below on another machine, not for sizing a deployment. |
 | `LORE_BENCH_COLD_BUDGET_GIB` | Total disk the cold data sets may occupy across every engine and both large-file phases. Default 32. `prepare-cold` sizes each phase to run for about a second at the rate it measures, and this caps the result; where the cap binds, the projected phase duration is reported and warned about if it falls under the 0.25 s floor. |
 | `LORE_ALLOCATOR` | Read by `lore-base`, which the benchmark links for its global allocator. `system` swaps rpmalloc for `std::alloc::System`. |
@@ -134,6 +135,7 @@ on a volume before trusting a cold sitting there.
 | `examples/pool-sweep.sh <warm\|cold> [passes] [caps]` | The pool cap sweep: one cap per process, cap order reversed on even passes, median per workload with ratios against 32. `BASELINE_CAP` moves that reference. |
 | `examples/build-ab.sh <rounds> <binary-a> <binary-b>` | An A/B of two *builds*, which the suite modes cannot vary: both binaries interleaved in one sitting, order alternated, with an engine whose code is identical in both as the noise floor. |
 | `examples/handle-fanout.rs` | Diagnostic, not a benchmark: spreads one workload over a varying number of handles to the same file, separating handle contention from dispatch cost. |
+| `examples/pool-contention.rs <contention\|priority\|jobs>` | The syscall pool alone, on a pool of 16 threads built directly: jobs per second, latency and CPU per job under many submitters (`contention`); the wait of a top-priority job behind a deep queue (`priority`); and the time per job of a count of jobs split between submitters, which under `scripts/allocations/allocount.c` gives the allocations per job (`jobs`). |
 
 ## Hosts
 
