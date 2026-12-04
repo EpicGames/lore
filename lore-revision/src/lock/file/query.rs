@@ -28,6 +28,7 @@ pub struct QueryOptions {
 
 #[error_set]
 pub enum QueryError {
+    Cancelled,
     Disconnected,
     InvalidArguments,
     SlowDown,

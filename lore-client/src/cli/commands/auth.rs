@@ -561,10 +561,21 @@ pub fn handle_auth_commands(cmd: &AuthCommands, globals: LoreGlobalArgs) -> u8 {
 
 pub fn resolve_user_ids(
     globals: LoreGlobalArgs,
-    user_ids: &[LoreString],
+    user_ids: Vec<LoreString>,
+) -> HashMap<String, String> {
+    resolve_user_ids_with(globals, user_ids, |globals, args, callback| {
+        run_command(globals, args.into(), callback)
+    })
+}
+
+#[lore_macro::test_pub]
+fn resolve_user_ids_with(
+    globals: LoreGlobalArgs,
+    user_ids: Vec<LoreString>,
+    run: impl FnOnce(LoreGlobalArgs, LoreAuthUserInfoArgs, lore::interface::LoreEventCallback) -> i32,
 ) -> HashMap<String, String> {
     let auth_args = LoreAuthUserInfoArgs {
-        user_ids: LoreArray::from_vec(user_ids.to_vec()),
+        user_ids: LoreArray::from_vec(user_ids),
     };
 
     let auth_data: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::default()));
@@ -584,11 +595,8 @@ pub fn resolve_user_ids(
             _ => (),
         })));
 
-    let result = run_command(globals.clone(), auth_args.into(), callback) as u8;
-
-    if result != 0 {
-        return HashMap::default();
-    }
+    // A failed lookup still keeps the names the library resolved before it failed.
+    run(globals, auth_args, callback);
 
     match Arc::try_unwrap(auth_data) {
         Ok(auth_data) => auth_data.into_inner(),

@@ -242,7 +242,7 @@ fn handle_scope_info(globals: LoreGlobalArgs, args: &ScopeInfoArgs) -> u8 {
         data.id
     );
     if !data.creator.is_empty() {
-        let names = auth::resolve_user_ids(globals, std::slice::from_ref(&data.creator));
+        let names = auth::resolve_user_ids(globals, vec![data.creator.clone()]);
         let creator = names
             .get(data.creator.as_str())
             .map_or(data.creator.as_str(), String::as_str);

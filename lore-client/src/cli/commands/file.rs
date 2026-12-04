@@ -1703,7 +1703,7 @@ fn audit_row(
 fn audit_rows(
     ranges: &[LoreFileAuditEventData],
     mut read_attribution: impl FnMut(Hash) -> Option<AuditAttribution>,
-    resolve_names: impl FnOnce(&[LoreString]) -> HashMap<String, String>,
+    resolve_names: impl FnOnce(Vec<LoreString>) -> HashMap<String, String>,
 ) -> Vec<String> {
     let mut attributions: HashMap<(Partition, Hash), Option<AuditAttribution>> = HashMap::new();
     for data in ranges
@@ -1727,7 +1727,7 @@ fn audit_rows(
     let names = if authors.is_empty() {
         HashMap::new()
     } else {
-        resolve_names(&authors)
+        resolve_names(authors)
     };
 
     ranges

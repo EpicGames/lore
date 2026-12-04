@@ -58,6 +58,7 @@ use crate::log;
 
 pub type LoreLogEventData = lore_revision::event::LoreLogEventData;
 pub type LoreMetadataEventData = lore_revision::event::LoreMetadataEventData;
+pub type LoreAuthUserInfoEventData = lore_revision::auth::userinfo::LoreAuthUserInfoEventData;
 
 pub type LoreFileStageProgressEventData = lore_revision::stage::LoreFileStageProgressEventData;
 pub type LoreFileStageCountData = lore_revision::stage::LoreFileStageCountData;
@@ -117,6 +118,11 @@ pub type LoreAuthUserInfoArgs = crate::auth::LoreAuthUserInfoArgs;
 
 /// Resolve user IDs to display names using the remote authentication service.
 /// Requires an authenticated connection.
+///
+/// The user directory may be asked in several requests. The call fails only
+/// when every request fails; otherwise a user ID whose request failed gets no
+/// event. The `LORE_EVENT_AUTH_USER_INFO` events delivered before a failure
+/// are valid.
 ///
 /// When no user IDs are provided, returns the current user's identity using
 /// locally cached tokens (equivalent to `lore_auth_local_user_info`).

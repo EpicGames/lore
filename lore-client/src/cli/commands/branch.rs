@@ -781,7 +781,7 @@ fn handle_branch_info(globals: LoreGlobalArgs, args: &BranchInfoArgs) -> u8 {
             );
         }
         if !data.creator.is_empty() {
-            let names = auth::resolve_user_ids(globals, std::slice::from_ref(&data.creator));
+            let names = auth::resolve_user_ids(globals, vec![data.creator.clone()]);
             let creator = if let Some(creator) = names.get(&data.creator.to_string()) {
                 creator.clone()
             } else {

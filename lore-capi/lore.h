@@ -7493,6 +7493,11 @@ uint32_t lore_event_type(const struct lore_event_t *event);
 // Resolve user IDs to display names using the remote authentication service.
 // Requires an authenticated connection.
 //
+// The user directory may be asked in several requests. The call fails only
+// when every request fails; otherwise a user ID whose request failed gets no
+// event. The `LORE_EVENT_AUTH_USER_INFO` events delivered before a failure
+// are valid.
+//
 // When no user IDs are provided, returns the current user's identity using
 // locally cached tokens (equivalent to `lore_auth_local_user_info`).
 //

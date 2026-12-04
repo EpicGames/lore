@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 
 use clap::Args;
 use clap::Subcommand;
-use lore::auth::LoreAuthUserInfoArgs;
 use lore::call_delegation::run_command;
 use lore::interface::Context;
 use lore::interface::FRAGMENT_SIZE_THRESHOLD;
@@ -56,6 +55,7 @@ use super::file::user_ids_from_metadata;
 use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
+use crate::commands::auth;
 use crate::config::config;
 use crate::pager::Pager;
 use crate::print;
@@ -2564,39 +2564,7 @@ fn resolve_revision_user_ids(
     }
 
     let user_ids: Vec<LoreString> = user_ids.iter().map(LoreString::from).collect();
-
-    let auth_args = LoreAuthUserInfoArgs {
-        user_ids: LoreArray::from_vec(user_ids),
-    };
-
-    let auth_data: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::default()));
-
-    let auth_data_clone = auth_data.clone();
-    // Sub-operation callback; safe to ignore error events.
-    let callback =
-        output_formatter().unwrap_or(Some(Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::AuthUserInfo(data) => {
-                auth_data_clone
-                    .lock()
-                    .insert(data.id.to_string(), data.name.to_string());
-            }
-            LoreEvent::Maintenance(data) => {
-                util::handle_maintenance_event(data);
-            }
-            _ => (),
-        })));
-
-    let result = run_command(globals, auth_args.into(), callback) as u8;
-
-    // If there was an error resolving names, don't bother doing anything else
-    if result != 0 {
-        return HashMap::default();
-    }
-
-    match Arc::try_unwrap(auth_data) {
-        Ok(auth_data) => auth_data.into_inner(),
-        Err(_) => HashMap::default(),
-    }
+    auth::resolve_user_ids(globals, user_ids)
 }
 
 /// Resolve a revision hash to the name of the branch the revision was

@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use lore_base::error::AddressNotFound;
+use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;
 use lore_base::error::Maintenance;
 use lore_base::error::NoRemote;
@@ -47,6 +48,7 @@ use crate::interface::LoreString;
 
 #[error_set]
 pub enum AuthStoreError {
+    Cancelled,
     TokenNotFound,
     // Raised when the command needs a repository to resolve an auth endpoint from and
     // was not run in one, which is a different fix for the caller than any of the below.
@@ -80,6 +82,12 @@ pub struct LoreAuthUserInfoArgs {
 ///
 /// Requires an authenticated connection. Queries the remote user service to
 /// resolve the provided user IDs to their display names.
+///
+/// The user directory may be asked in several requests. The call fails only
+/// when every request fails; otherwise a user ID whose request failed gets no
+/// event. The
+/// [`LoreEvent::AuthUserInfo`](crate::interface::LoreEvent::AuthUserInfo)
+/// events delivered before a failure are valid.
 ///
 /// When `user_ids` is empty, falls back to [`local_user_info`] to return the
 /// current user's identity without querying the user service.

@@ -1,6 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use async_trait::async_trait;
+use lore_base::error::Disconnected;
+use lore_base::error::SlowDown;
 use lore_revision::auth::userinfo::*;
+use lore_revision::lore::RepositoryId;
+use lore_transport::ProtocolError;
+use lore_transport::ResolvedUser;
+use lore_transport::UserService;
+use parking_lot::Mutex;
 
 #[test]
 fn strip_pulls_current_user_out_and_preserves_other_order() {
@@ -268,4 +279,255 @@ fn access_token_event_json_holds_the_claims_as_a_string() {
     assert_eq!(claims["sub"], "alice");
     let json = serde_json::to_value(&without_claims).expect("the event serializes");
     assert_eq!(json["claims"], "");
+}
+
+/// A user service that records the ids of each request and the most requests
+/// in flight at once, and fails each request whose index is in
+/// `failing_requests` with the error beside it. Each request yields a few
+/// times before it answers, so requests the caller runs at once overlap.
+#[derive(Default)]
+struct RecordingUserService {
+    requests: Mutex<Vec<Vec<String>>>,
+    failing_requests: Vec<(usize, ProtocolError)>,
+    cancel_on_request: Option<(usize, lore_revision::runtime::Cancellation)>,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    completed: AtomicUsize,
+}
+
+#[async_trait]
+impl UserService for RecordingUserService {
+    async fn get_user_info(
+        &self,
+        _user_url: &str,
+        _authz_token: &str,
+        _repository: RepositoryId,
+        user_ids: &[String],
+        _correlation_id: &str,
+    ) -> Result<Vec<ResolvedUser>, ProtocolError> {
+        let index = {
+            let mut requests = self.requests.lock();
+            requests.push(user_ids.to_vec());
+            requests.len() - 1
+        };
+        let in_flight = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+        if let Some((trigger, cancellation)) = &self.cancel_on_request
+            && *trigger == index
+        {
+            cancellation.cancel();
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.completed.fetch_add(1, Ordering::SeqCst);
+
+        if let Some((_, err)) = self.failing_requests.iter().find(|(i, _)| *i == index) {
+            return Err(err.clone());
+        }
+        Ok(user_ids
+            .iter()
+            .map(|id| ResolvedUser {
+                user_id: id.clone(),
+                user_name: format!("name-{id}"),
+            })
+            .collect())
+    }
+
+    async fn get_user_id(
+        &self,
+        _user_url: &str,
+        _authz_token: &str,
+        _repository: RepositoryId,
+        _display_name: &str,
+        _correlation_id: &str,
+    ) -> Result<Option<ResolvedUser>, ProtocolError> {
+        Ok(None)
+    }
+}
+
+fn numbered_ids(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("user-{index}")).collect()
+}
+
+async fn resolve_batched(
+    service: &RecordingUserService,
+    ids: &[String],
+) -> (Result<(), UserInfoError>, Vec<String>) {
+    let mut resolved = vec![];
+    let result = resolve_user_info_batched(
+        service,
+        "https://users.test",
+        "token",
+        RepositoryId::default(),
+        ids.to_vec(),
+        "correlation",
+        |user| {
+            assert_eq!(user.user_name, format!("name-{}", user.user_id));
+            resolved.push(user.user_id);
+        },
+    )
+    .await;
+    (result, resolved)
+}
+
+fn request_sizes(service: &RecordingUserService) -> Vec<usize> {
+    service.requests.lock().iter().map(Vec::len).collect()
+}
+
+#[tokio::test]
+async fn batched_lookup_splits_ids_into_requests_of_at_most_the_limit() {
+    for (count, expected_sizes) in [
+        (1, vec![1]),
+        (100, vec![100]),
+        (101, vec![100, 1]),
+        (201, vec![100, 100, 1]),
+        (250, vec![100, 100, 50]),
+    ] {
+        let service = RecordingUserService::default();
+        let ids = numbered_ids(count);
+
+        let (result, resolved) = resolve_batched(&service, &ids).await;
+
+        assert!(result.is_ok(), "{count} ids: {result:?}");
+        assert_eq!(request_sizes(&service), expected_sizes, "{count} ids");
+        assert_eq!(resolved, ids, "{count} ids");
+    }
+}
+
+#[tokio::test]
+async fn batched_lookup_sends_each_id_once_in_input_order() {
+    let mut ids = numbered_ids(105);
+    ids.extend(numbered_ids(105).into_iter().rev());
+
+    let service = RecordingUserService::default();
+    let (result, resolved) = resolve_batched(&service, &ids).await;
+
+    assert!(result.is_ok());
+    assert_eq!(request_sizes(&service), vec![100, 5]);
+    assert_eq!(resolved, numbered_ids(105));
+}
+
+#[tokio::test]
+async fn batched_lookup_resolves_the_other_requests_when_one_fails() {
+    let service = RecordingUserService {
+        failing_requests: vec![(1, Disconnected.into())],
+        ..Default::default()
+    };
+    let ids = numbered_ids(250);
+
+    let (result, resolved) = resolve_batched(&service, &ids).await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(request_sizes(&service), vec![100, 100, 50]);
+    let expected: Vec<String> = ids[..100].iter().chain(&ids[200..]).cloned().collect();
+    assert_eq!(resolved, expected);
+}
+
+#[tokio::test]
+async fn batched_lookup_fails_when_every_request_fails() {
+    let service = RecordingUserService {
+        failing_requests: vec![(0, Disconnected.into()), (1, SlowDown.into())],
+        ..Default::default()
+    };
+
+    let (result, resolved) = resolve_batched(&service, &numbered_ids(110)).await;
+
+    assert!(
+        matches!(result, Err(UserInfoError::Disconnected(_))),
+        "{result:?}"
+    );
+    assert_eq!(request_sizes(&service), vec![100, 10]);
+    assert!(resolved.is_empty());
+}
+
+#[tokio::test]
+async fn batched_lookup_of_no_ids_sends_no_request() {
+    let service = RecordingUserService::default();
+
+    let (result, resolved) = resolve_batched(&service, &[]).await;
+
+    assert!(result.is_ok());
+    assert!(service.requests.lock().is_empty());
+    assert!(resolved.is_empty());
+}
+
+#[tokio::test]
+async fn batched_lookup_runs_at_most_four_requests_at_once() {
+    let service = RecordingUserService::default();
+    let ids = numbered_ids(600);
+
+    let (result, resolved) = resolve_batched(&service, &ids).await;
+
+    assert!(result.is_ok());
+    assert_eq!(request_sizes(&service), vec![100; 6]);
+    assert_eq!(service.max_in_flight.load(Ordering::SeqCst), 4);
+    assert_eq!(resolved, ids);
+}
+
+#[tokio::test]
+async fn batched_lookup_stops_admitting_batches_and_drains_on_cancellation() {
+    use std::sync::Arc;
+
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_revision::interface::ExecutionContext;
+    use lore_revision::interface::LoreGlobalArgs;
+    use lore_revision::relay::EventDispatcher;
+    use lore_revision::runtime::Cancellation;
+
+    let cancellation = Cancellation::new();
+    let execution = Arc::new(
+        ExecutionContext::new_client(LoreGlobalArgs::default(), EventDispatcher::no_dispatch())
+            .with_cancellation(cancellation.clone()),
+    );
+    let service = RecordingUserService {
+        cancel_on_request: Some((0, cancellation)),
+        ..Default::default()
+    };
+    let ids = numbered_ids(600);
+
+    let (result, resolved) = LORE_CONTEXT
+        .scope(execution, resolve_batched(&service, &ids))
+        .await;
+
+    assert!(result.is_err_and(|err| err.is_cancelled()));
+    // The first four batches were pushed before the first poll triggered cancellation; no further
+    // batches are admitted, and all started requests finish before returning.
+    assert_eq!(request_sizes(&service), vec![100; 4]);
+    assert_eq!(service.completed.load(Ordering::SeqCst), 4);
+    assert_eq!(service.in_flight.load(Ordering::SeqCst), 0);
+    assert_eq!(resolved, ids[..400]);
+}
+
+#[tokio::test]
+async fn batched_lookup_reports_cancellation_when_all_batches_were_already_admitted() {
+    use std::sync::Arc;
+
+    use lore_base::runtime::LORE_CONTEXT;
+    use lore_revision::interface::ExecutionContext;
+    use lore_revision::interface::LoreGlobalArgs;
+    use lore_revision::relay::EventDispatcher;
+    use lore_revision::runtime::Cancellation;
+
+    let cancellation = Cancellation::new();
+    let execution = Arc::new(
+        ExecutionContext::new_client(LoreGlobalArgs::default(), EventDispatcher::no_dispatch())
+            .with_cancellation(cancellation.clone()),
+    );
+    let service = RecordingUserService {
+        cancel_on_request: Some((0, cancellation)),
+        ..Default::default()
+    };
+    let ids = numbered_ids(200);
+
+    let (result, resolved) = LORE_CONTEXT
+        .scope(execution, resolve_batched(&service, &ids))
+        .await;
+
+    assert!(result.is_err_and(|err| err.is_cancelled()));
+    assert_eq!(request_sizes(&service), vec![100, 100]);
+    assert_eq!(service.completed.load(Ordering::SeqCst), 2);
+    assert_eq!(service.in_flight.load(Ordering::SeqCst), 0);
+    assert_eq!(resolved, ids);
 }

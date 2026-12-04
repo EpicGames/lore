@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use futures::StreamExt;
+use futures::stream::FuturesOrdered;
 use lore_credential::get_domain_or_empty;
 use lore_credential::insecure_decode_token;
 use lore_credential::is_expired;
@@ -10,6 +13,7 @@ use lore_credential::token_store::vulnerable_all_tokens;
 use lore_credential::verify_jwt_usage_for_remote;
 use lore_error_set::prelude::*;
 use lore_transport::Connection;
+use lore_transport::ResolvedUser;
 use lore_transport::UserService;
 use serde::Serialize;
 
@@ -20,11 +24,14 @@ use crate::interface::LoreString;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
+use crate::lore_warn;
 use crate::repository::RepositoryContext;
+use crate::runtime::CancellationCheck;
 use crate::util::serde::u8_as_bool;
 
 #[error_set]
 pub enum UserInfoError {
+    Cancelled,
     Disconnected,
     NotAuthenticated,
     NotAuthorized,
@@ -149,6 +156,11 @@ async fn open_user_service(
 /// service and no directory, that is the token-only service, which answers
 /// every id with itself (see [`open_user_service`]).
 ///
+/// The service is asked in requests of at most [`MAX_USER_INFO_BATCH_SIZE`]
+/// distinct ids, as [`resolve_user_info_batched`] describes: the call succeeds
+/// when at least one request succeeds, and an id whose request failed gets no
+/// event.
+///
 /// Emits an [`LoreEvent::AuthUserInfo`] event per resolved user. The event's
 /// `id` field always echoes the requested id; the `name` field comes from
 /// the decoded token's `preferred_username` (falling back to `name`, then
@@ -242,28 +254,110 @@ pub(crate) async fn resolve_user_info(
         repository.id,
         remaining_ids.len()
     );
-    let resolved = service_access
-        .service
-        .get_user_info(
-            &service_access.user_url,
-            &service_access.token,
-            repository.id,
-            &remaining_ids,
-            &correlation_id,
-        )
-        .await
-        .forward::<UserInfoError>("Failed user service request")?;
-
-    for user in resolved {
-        LoreEvent::AuthUserInfo(LoreAuthUserInfoEventData {
-            id: user.user_id.into(),
-            name: user.user_name.into(),
-        })
-        .send();
-    }
+    resolve_user_info_batched(
+        service_access.service.as_ref(),
+        &service_access.user_url,
+        &service_access.token,
+        repository.id,
+        remaining_ids,
+        &correlation_id,
+        |user| {
+            LoreEvent::AuthUserInfo(LoreAuthUserInfoEventData {
+                id: user.user_id.into(),
+                name: user.user_name.into(),
+            })
+            .send();
+        },
+    )
+    .await?;
 
     lore_debug!("User info query successful");
 
+    Ok(())
+}
+
+/// The most user IDs [`resolve_user_info_batched`] sends in one user service
+/// request.
+const MAX_USER_INFO_BATCH_SIZE: usize = 100;
+
+/// The most user service requests [`resolve_user_info_batched`] runs
+/// concurrently, each on its own connection.
+const MAX_USER_INFO_CONCURRENT_REQUESTS: usize = 4;
+
+/// Resolves the distinct ids of `user_ids` through `service`, in requests of
+/// at most [`MAX_USER_INFO_BATCH_SIZE`] ids, and passes each resolved user to
+/// `on_resolved` in the order of the requests.
+///
+/// A failed request does not stop the other requests, and the users they
+/// resolve are still passed on. Fails with the error of the first failed
+/// request only when every request fails. On cancellation, stops admitting new
+/// requests, drains those already in flight, and returns `Cancelled`.
+#[lore_macro::test_pub]
+async fn resolve_user_info_batched(
+    service: &dyn UserService,
+    user_url: &str,
+    token: &str,
+    repository: RepositoryId,
+    user_ids: Vec<String>,
+    correlation_id: &str,
+    mut on_resolved: impl FnMut(ResolvedUser),
+) -> Result<(), UserInfoError> {
+    let keep: Vec<bool> = {
+        let mut seen = HashSet::with_capacity(user_ids.len());
+        user_ids.iter().map(|id| seen.insert(id.as_str())).collect()
+    };
+    let user_ids: Vec<String> = user_ids
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(id, keep)| keep.then_some(id))
+        .collect();
+    let num_batches = user_ids.len().div_ceil(MAX_USER_INFO_BATCH_SIZE);
+
+    let cancellation = CancellationCheck::current();
+    let mut in_flight = FuturesOrdered::new();
+    let mut next_batch = 0;
+    let mut first_error = None;
+    let mut failed_requests = 0;
+
+    loop {
+        while in_flight.len() < MAX_USER_INFO_CONCURRENT_REQUESTS
+            && next_batch < num_batches
+            && cancellation.check().is_ok()
+        {
+            let start = next_batch * MAX_USER_INFO_BATCH_SIZE;
+            let end = (start + MAX_USER_INFO_BATCH_SIZE).min(user_ids.len());
+            in_flight.push_back(service.get_user_info(
+                user_url,
+                token,
+                repository,
+                &user_ids[start..end],
+                correlation_id,
+            ));
+            next_batch += 1;
+        }
+
+        let Some(response) = in_flight.next().await else {
+            break;
+        };
+        match response {
+            Ok(resolved) => resolved.into_iter().for_each(&mut on_resolved),
+            Err(err) => {
+                failed_requests += 1;
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+
+    cancellation.check()?;
+    let Some(err) = first_error else {
+        return Ok(());
+    };
+    if failed_requests == num_batches {
+        return Err(err).forward::<UserInfoError>("Failed user service request");
+    }
+    lore_warn!(
+        "{failed_requests} of {num_batches} user info requests on repository {repository} failed, the first with: {err}"
+    );
     Ok(())
 }
 

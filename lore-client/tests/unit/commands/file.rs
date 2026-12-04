@@ -146,7 +146,7 @@ fn range(
 
 /// A name resolver that knows no names, as the auth service answers when it
 /// cannot be reached.
-fn no_names(_ids: &[LoreString]) -> HashMap<String, String> {
+fn no_names(_ids: Vec<LoreString>) -> HashMap<String, String> {
     HashMap::new()
 }
 
