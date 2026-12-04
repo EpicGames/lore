@@ -557,3 +557,100 @@ async fn signature_query_echoes_resolved_identifier() {
     }))
     .await;
 }
+
+#[tokio::test]
+async fn latest_of_a_branch_without_revisions_returns_invalid_argument() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let (branch_id, signatures) = create_branch_with_history(&repository_context, 0).await;
+        assert!(signatures.is_empty());
+
+        let err = handler(
+            make_request(
+                repository,
+                Query::Identifier(model_v1::RevisionIdentifier {
+                    branch_id: branch_id.into(),
+                    number: 0,
+                }),
+            ),
+            immutable_store,
+            mutable_store,
+            DEFAULT_HISTORY_STEP_SIZE,
+            RevisionListAcceleration::default(),
+        )
+        .await
+        .expect_err("a branch without revisions has no latest");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "Cannot get the info of a zeroed revision");
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn zero_branch_identifier_returns_invalid_argument() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let err = handler(
+            make_request(
+                repository,
+                Query::Identifier(model_v1::RevisionIdentifier {
+                    branch_id: BranchId::default().into(),
+                    number: 0,
+                }),
+            ),
+            immutable_store,
+            mutable_store,
+            DEFAULT_HISTORY_STEP_SIZE,
+            RevisionListAcceleration::default(),
+        )
+        .await
+        .expect_err("the zero branch has no latest");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(err.message(), "Cannot get the info of a zeroed revision");
+    }))
+    .await;
+}
+
+/// An empty signature and one of 32 zero bytes both name the zero hash, which is no revision.
+#[tokio::test]
+async fn zero_signature_returns_invalid_argument() {
+    for (case, signature) in [
+        ("empty signature", bytes::Bytes::new()),
+        ("all-zero signature", Hash::default().into()),
+    ] {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        let err = Box::pin(LORE_CONTEXT.scope(execution, async move {
+            handler(
+                make_request(repository, Query::Signature(signature)),
+                immutable_store,
+                mutable_store,
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+            )
+            .await
+            .expect_err(case)
+        }))
+        .await;
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{case}");
+        assert_eq!(
+            err.message(),
+            "Cannot get the info of a zeroed revision",
+            "{case}"
+        );
+    }
+}

@@ -71,6 +71,12 @@ pub async fn handler(
             let signature =
                 resolve_signature(&repository, query.into(), history_step_size, acceleration)
                     .await?;
+            // The zero hash is no revision: it has no state or metadata to report.
+            if signature.is_zero() {
+                return Err(Status::invalid_argument(
+                    "Cannot get the info of a zeroed revision",
+                ));
+            }
             debug!({REVISION} = %signature, "Loading revision info");
 
             let revision = load_revision(&repository, signature).await?;
