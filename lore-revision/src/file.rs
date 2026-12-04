@@ -10,6 +10,7 @@ pub mod info;
 pub mod obliterate;
 pub mod reset;
 pub mod stage;
+pub mod unmergeable;
 pub mod unstage;
 pub mod write;
 
@@ -22,6 +23,7 @@ use crate::errors::StateErrors;
 use crate::node::NodeID;
 use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
+use crate::state::PathStop;
 use crate::state::State;
 use crate::state::StateError;
 use crate::state::Stop;
@@ -39,15 +41,38 @@ pub(crate) async fn node_outside_links(
     let stop = state
         .find_to_link::<true>(repository, ROOT_NODE, path, true)
         .await?;
-    match stop.at {
-        Stop::End => Ok(stop.node),
-        Stop::Missing => Err(NodeNotFound.into()),
-        Stop::Link(_) => Err(NotSupported {
+    match OutsideLinks::of(&stop) {
+        OutsideLinks::Node(node) => Ok(node),
+        OutsideLinks::Missing => Err(NodeNotFound.into()),
+        OutsideLinks::Link => Err(NotSupported {
             operation: format!(
                 "Moving or copying a path into, out of or within a link, or a link's mount, at {path}"
             ),
         }
         .into()),
+    }
+}
+
+/// Where a repository-relative path stands in a tree, for a command that acts outside links.
+pub(crate) enum OutsideLinks {
+    /// The node at the path.
+    Node(NodeID),
+    /// The tree holds nothing at the path.
+    Missing,
+    /// The path names a link, its mount or a path inside it, whose node belongs to the linked
+    /// repository's tree rather than this one.
+    Link,
+}
+
+impl OutsideLinks {
+    /// Where a path stands, from `stop`, the place a walk of it from the root stopped at the first
+    /// link it crosses or ends at ([`State::find_to_link`] with `ends_at_links`).
+    pub(crate) fn of(stop: &PathStop) -> Self {
+        match stop.at {
+            Stop::End => Self::Node(stop.node),
+            Stop::Missing => Self::Missing,
+            Stop::Link(_) => Self::Link,
+        }
     }
 }
 

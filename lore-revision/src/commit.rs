@@ -72,6 +72,7 @@ use crate::node::NodeDelta;
 use crate::node::NodeFileMetadata;
 use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeFileMetadataFlags;
+use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
@@ -6394,7 +6395,9 @@ fn gone_file(
 /// than from the working tree: where a merge staged the file and the view excludes the path,
 /// unless a forced stage took the file from the working tree since. A sparse working tree holds no
 /// file at such a path, or a stale one, so the commit neither reads it nor looks for conflict
-/// markers in it.
+/// markers in it. A file staged otherwise is read from the working tree, and recorded as deleted
+/// where the working tree holds none, unless it keeps its committed content
+/// ([`keeps_committed_content`]).
 ///
 /// A forced stage of such a file resolves the merge with the working tree's file: it drops the
 /// node's content hash, taking the working tree's size, keeping the file ID and the merge bits
@@ -6410,28 +6413,98 @@ pub(crate) fn takes_staged_content(
     !(node.address.is_zero() && node.size != 0) && merged_past_the_view(repository, path, node)
 }
 
+/// Whether the commit keeps the content that the revision the staged tree is built on holds for
+/// the staged file `node_id`, whose staged record is `node`, where the working tree holds no file
+/// at `path`: where the view excludes the path and only unmergeability decisions are staged for
+/// the file, which leave it staged as modified alone with that content's address and size. A
+/// sparse working tree holds no file at such a path, so the file keeps its content rather than
+/// being recorded as deleted. A forced stage that takes the file past the view drops its content
+/// hash ([`forced_past_the_view`]), so a file it took from the working tree is recorded as deleted
+/// once the working tree no longer holds it, except a file committed empty that it took empty:
+/// that holds no hash to drop, so its record is the one a decision alone leaves, which is kept.
+///
+/// `Some` where the file keeps its content, holding [`CommittedAs::Changed`] where its decision
+/// differs from the revision's ([`decision_differs`]) and [`CommittedAs::Unchanged`] otherwise,
+/// and `None` where it doesn't keep it. Reads the revision only for a file the view excludes,
+/// staged as modified alone.
+pub(crate) async fn keeps_committed_content(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    node_id: NodeID,
+    path: &RelativePath,
+    node: &Node,
+) -> Result<Option<CommittedAs>, CommitError> {
+    if !is_staged_as_modified_alone(node) || !excluded_by_the_view(repository, path) {
+        return Ok(None);
+    }
+    let base = state
+        .base_file(repository, node_id)
+        .await
+        .forward::<CommitError>("Failed reading the file in the revision staged on")?;
+    Ok(base
+        .filter(|base| base.address == node.address && base.size == node.size)
+        .map(|base| {
+            if decision_differs(&base, node) {
+                CommittedAs::Changed
+            } else {
+                CommittedAs::Unchanged
+            }
+        }))
+}
+
+/// Whether the staged record `node` holds an unmergeability decision other than the one `base`,
+/// the file's record in the revision the staged tree is built on, holds.
+fn decision_differs(base: &Node, node: &Node) -> bool {
+    (base.mode ^ node.mode) & NodeFileMode::UNMERGEABLE != 0
+}
+
+/// Whether a forced stage of the file `node`, with the stage's own `node_flags`, takes it past the
+/// view outside a merge: neither the node nor the stage is a merge's, and `excluded`, asked only
+/// then, answers that the view excludes the file's path. Such a stage drops the node's content
+/// hash, keeping its file ID, so the commit reads the file from the working tree, as it reads any
+/// staged file ([`keeps_committed_content`] keeps only a record holding the committed address, as
+/// that of a file committed empty and taken empty does), and compares what it reads with the
+/// revision the staged tree is built on ([`committed_as`]). A merge's file keeps the content the
+/// merge staged ([`takes_staged_content`]).
+pub(crate) fn forced_past_the_view(
+    node: &Node,
+    node_flags: NodeFlags,
+    excluded: impl FnOnce() -> bool,
+) -> bool {
+    !node.is_staged_merge() && !node_flags.contains(NodeFlags::StagedMerge) && excluded()
+}
+
 /// Whether a merge staged the file `node` at `path` and the view excludes the path, whatever
 /// content the node holds.
-///
-/// The view test must stay identical to the one realize gates disk writes on (`fs/realize.rs`),
-/// because that is what decided whether the file was written.
 pub(crate) fn merged_past_the_view(
     repository: &RepositoryContext,
     path: &RelativePath,
     node: &Node,
 ) -> bool {
-    node.is_staged_merge()
-        && repository
-            .filter
-            .excludes_tree(path, false, FilterMode::View)
+    node.is_staged_merge() && excluded_by_the_view(repository, path)
+}
+
+/// Whether `node` is staged as modified, with no other staged action and no merge.
+fn is_staged_as_modified_alone(node: &Node) -> bool {
+    node.flags & NodeFlags::StagedBits.bits() == NodeFlags::StagedModify.bits()
+}
+
+/// Whether the view excludes the file at `path`.
+///
+/// The test must stay identical to the one realize gates disk writes on (`fs/realize.rs`), because
+/// that is what decided whether the file was written.
+fn excluded_by_the_view(repository: &RepositoryContext, path: &RelativePath) -> bool {
+    repository
+        .filter
+        .excludes_tree(path, false, FilterMode::View)
 }
 
 /// Commits one file node, recording the modified time it read the file at and telling the
-/// operation what it stored ([`InstanceOperation::stored`]). A file whose
-/// content is taken from the staged node ([`takes_staged_content`]) records and tells nothing. A
+/// operation what it stored ([`InstanceOperation::stored`]). A file whose content is taken from the
+/// staged node ([`takes_staged_content`], [`keeps_committed_content`]) records and tells nothing. A
 /// file the working tree no longer holds at its spelling, a directory standing there or nothing,
-/// is answered as gone ([`gone_file`]), for [`commit_gone`], which refuses one held under another
-/// case ([`refuse_case_variants`]).
+/// is otherwise answered as gone ([`gone_file`]), for [`commit_gone`], which refuses one held under
+/// another case ([`refuse_case_variants`]).
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
@@ -6488,9 +6561,10 @@ fn commit_file(
             node.flags
         );
 
-        let (address, content_size, mode, modified_time) = if staged_content {
-            (node.address, node.size, node.mode, None)
-        } else {
+        let (address, content_size, mode, modified_time, kept) = 'content: {
+            if staged_content {
+                break 'content (node.address, node.size, node.mode, None, None);
+            }
             if node.address.context.is_zero() {
                 // TODO(mjansson): Optionally find previous identical file content and deduplicate by using same context
                 node.address.context = uuid::Uuid::now_v7().into();
@@ -6502,6 +6576,12 @@ fn commit_file(
             }
 
             let Some(info) = info_before_fragmenting(&operation, &relative_path).await? else {
+                let kept =
+                    keeps_committed_content(&repository, &state, node_id, &relative_path, &node)
+                        .await?;
+                if kept.is_some() {
+                    break 'content (node.address, node.size, node.mode, None, kept);
+                }
                 return gone_file(node_id, relative_path, missing);
             };
             #[cfg(feature = "test-util")]
@@ -6542,49 +6622,54 @@ fn commit_file(
             let mode = info.mode(node.mode);
             operation.stored(&relative_path, address, size_content, mode, info.mtime());
 
-            (address, size_content, mode, Some(info.mtime()))
+            (address, size_content, mode, Some(info.mtime()), None)
         };
 
-        let modified = util::fs::mode_changed(node.mode, mode)
-            || node.size != content_size
-            || node.address.hash != address.hash;
-
-        if modified
-            || node.is_staged_add()
-            || node.is_staged_move()
-            || node.is_staged_copy()
-            || node.is_staged_merge()
-        {
-            lore_trace!(
-                "Committed modified file node {} {} with address {} (was {}) mode 0o{:o} (was 0o{:o}) flags {:x}",
+        let outcome = if let Some(outcome) = kept {
+            outcome
+        } else {
+            committed_as(
+                &repository,
+                &state,
                 node_id,
-                relative_path.as_str(),
-                address,
-                node.address.hash,
+                &node,
+                &address.hash,
+                content_size,
                 mode,
-                node.mode,
-                node.flags
-            );
-            stats
-                .complete
-                .file_modify_count
-                .fetch_add(1, Ordering::Relaxed);
-            stats.record_file_action(node.flags, content_size);
+            )
+            .await?
+        };
+        match outcome {
+            CommittedAs::Changed => {
+                lore_trace!(
+                    "Committed modified file node {} {} with address {} (was {}) mode 0o{:o} (was 0o{:o}) flags {:x}",
+                    node_id,
+                    relative_path.as_str(),
+                    address,
+                    node.address.hash,
+                    mode,
+                    node.mode,
+                    node.flags
+                );
+                stats
+                    .complete
+                    .file_modify_count
+                    .fetch_add(1, Ordering::Relaxed);
+                stats.record_file_action(node.flags, content_size);
 
-            let flags = node.flags;
-            delta_add(delta, node_id, flags);
+                let flags = node.flags;
+                delta_add(delta, node_id, flags);
 
-            state.node_change_owned(&block, node_id, |held| {
-                if !held.clear_change_flags() {
-                    return false;
-                }
-                held.overwrite_content(address, content_size, mode);
-                held.clear_legacy_mtime();
-                true
-            });
-        } else if node.is_staged() {
-            lore_trace!("Reset staged flag on node {} {}", node_id, relative_path);
-            state.node_clear_own(&block, node_id, OwnFlags::Change);
+                record_committed_content(&state, &block, node_id, address, content_size, mode);
+            }
+            CommittedAs::ContentOnly => {
+                record_committed_content(&state, &block, node_id, address, content_size, mode);
+            }
+            CommittedAs::Unchanged if node.is_staged() => {
+                lore_trace!("Reset staged flag on node {} {}", node_id, relative_path);
+                state.node_clear_own(&block, node_id, OwnFlags::Change);
+            }
+            CommittedAs::Unchanged => {}
         }
 
         if let Some(modified_time) = modified_time {
@@ -6595,6 +6680,99 @@ fn commit_file(
 
         Ok(None)
     }
+}
+
+/// What committing a staged file records ([`committed_as`]).
+#[derive(Clone, Copy)]
+pub(crate) enum CommittedAs {
+    /// A delta entry, and the content the commit takes.
+    Changed,
+    /// The content the commit takes, with no delta entry, in place of the staged record's, which
+    /// holds no content hash: for a file staged as modified alone, the content of the revision the
+    /// staged tree is built on.
+    ContentOnly,
+    /// No delta entry: the staged record holds the content the commit takes.
+    Unchanged,
+}
+
+/// What committing the staged file `node_id`, whose staged record is `node`, records, where
+/// `hash`, `size` and `mode` are the content hash, size and mode the commit takes.
+///
+/// A staged add, move, copy or merge records a delta entry, as does a content hash, size or mode
+/// other than the staged record's, where that holds a content hash. A record holds none in cases
+/// such as these: the committed content is empty, whatever size a stage recorded since, or a
+/// forced stage took the file past the view ([`forced_past_the_view`]). Such a record staged as
+/// modified alone records one where the commit takes a content hash, size or mode other than the
+/// file's record in the revision the staged tree is built on, or that revision holds no file under
+/// the same file ID. A file staged as modified alone also records one for an unmergeability
+/// decision other than the revision's, since the mode the commit takes keeps the staged record's
+/// decision, which a comparison with that record can't see. Reads the revision only for a file
+/// staged as modified alone that the comparison with its staged record leaves unchanged.
+async fn committed_as(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    node_id: NodeID,
+    node: &Node,
+    hash: &Hash,
+    size: u64,
+    mode: u16,
+) -> Result<CommittedAs, CommitError> {
+    let unhashed = node.address.hash.is_zero();
+    if node.is_staged_add()
+        || node.is_staged_move()
+        || node.is_staged_copy()
+        || node.is_staged_merge()
+        || !unhashed && differs_from_committed(node, hash, size, mode)
+    {
+        return Ok(CommittedAs::Changed);
+    }
+    if is_staged_as_modified_alone(node) {
+        let base = state
+            .base_file(repository, node_id)
+            .await
+            .forward::<CommitError>("Failed reading the file in the revision staged on")?;
+        let changed = match base {
+            Some(base) if base.address.context == node.address.context => {
+                decision_differs(&base, node)
+                    || unhashed && differs_from_committed(&base, hash, size, mode)
+            }
+            _ => unhashed,
+        };
+        if changed {
+            return Ok(CommittedAs::Changed);
+        }
+    }
+    Ok(if node.address.hash != *hash || node.size != size {
+        CommittedAs::ContentOnly
+    } else {
+        CommittedAs::Unchanged
+    })
+}
+
+/// Whether `record` holds a content hash, size or mode other than `hash`, `size` and `mode`, the
+/// ones the commit takes.
+fn differs_from_committed(record: &Node, hash: &Hash, size: u64, mode: u16) -> bool {
+    record.address.hash != *hash || record.size != size || util::fs::mode_changed(record.mode, mode)
+}
+
+/// Records `address`, of `size` bytes, and `mode` as the committed content of the file `node_id`
+/// in `block`, clearing its change flags.
+fn record_committed_content(
+    state: &State,
+    block: &Arc<NodeBlock>,
+    node_id: NodeID,
+    address: Address,
+    size: u64,
+    mode: u16,
+) {
+    state.node_change_owned(block, node_id, |held| {
+        if !held.clear_change_flags() {
+            return false;
+        }
+        held.overwrite_content(address, size, mode);
+        held.clear_legacy_mtime();
+        true
+    });
 }
 
 /// Refuses the commit of the link `node_id`, at `relative_path`, whose linked tree holds a staged

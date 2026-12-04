@@ -4,7 +4,7 @@ import os
 import re
 
 import pytest
-from error_types import NotSupportedError
+from error_types import ImproperArgumentsError, NotSupportedError
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
     DEFAULT_LINKED_CONTENT,
@@ -21,6 +21,7 @@ from link_helpers import (
     written_content,
 )
 from lore_ffi import NOT_SUPPORTED
+from lore_parsers import parse_jsonl
 from test_utils import has_staged_anchor
 
 pytestmark = pytest.mark.own_vfs(
@@ -141,4 +142,20 @@ def test_file_history_of_a_path_a_removed_link_held_walks_the_linked_history(
 
     assert file_history_entries(parent_repo, DEFAULT_LINKED_FILE) == [
         (initial_pin, "add")
+    ]
+
+
+@pytest.mark.smoke
+def test_unmergeable_refuses_a_link_and_passes_its_mount_by(new_lore_repo):
+    """`lore file unmergeable` refuses a link's mount and a path inside it, and a directory above
+    the mount stands for its own files alone."""
+    repo, _ = make_parent_with_link(new_lore_repo)
+    for path in (DEFAULT_LINK_MOUNT, DEFAULT_LINKED_FILE):
+        for verb in ("set", "show"):
+            with pytest.raises(ImproperArgumentsError):
+                repo.file_unmergeable(verb, [path], offline=True)
+
+    output = repo.file_unmergeable("set", None, json=True, offline=True)
+    assert [entry["path"] for entry in parse_jsonl(output, "fileUnmergeable")] == [
+        DEFAULT_PARENT_FILE
     ]

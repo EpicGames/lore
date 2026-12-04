@@ -407,6 +407,19 @@ typedef enum lore_link_pin_resolution_t {
   LORE_LINK_PIN_RESOLUTION_THEIRS = 1,
 } lore_link_pin_resolution_t;
 
+// What decided a file's unmergeability.
+typedef enum lore_unmergeable_source_t {
+  // Neither the file nor the extension list: the file is mergeable.
+  LORE_UNMERGEABLE_SOURCE_NEITHER = 0,
+  // The file's own decision.
+  LORE_UNMERGEABLE_SOURCE_FILE = 1,
+  // An entry of the repository's extension list, matched by the file's name.
+  LORE_UNMERGEABLE_SOURCE_EXTENSION_LIST = 2,
+  // The file carries no decision of its own and the repository's extension list could not be
+  // read, so the file's unmergeability is unknown.
+  LORE_UNMERGEABLE_SOURCE_LIST_UNAVAILABLE = 3,
+} lore_unmergeable_source_t;
+
 // Which authentication path a client takes if a server advertises both its
 // gRPC auth service and an OIDC issuer. A path the server does not
 // advertise cannot be taken.
@@ -419,6 +432,17 @@ typedef enum lore_auth_mode_t {
   // The OIDC path, through the advertised OIDC issuer.
   LORE_AUTH_MODE_OIDC = 2,
 } lore_auth_mode_t;
+
+// The unmergeability decision to give a file. There is deliberately no zero value: a
+// zero-initialized field has chosen no decision and must not be passed as one.
+typedef enum lore_unmergeable_decision_t {
+  // The file is unmergeable, whatever the repository's extension list says.
+  LORE_UNMERGEABLE_DECISION_UNMERGEABLE = 1,
+  // The file is mergeable, whatever the repository's extension list says.
+  LORE_UNMERGEABLE_DECISION_MERGEABLE = 2,
+  // The file carries no decision of its own, and the repository's extension list decides.
+  LORE_UNMERGEABLE_DECISION_AUTO = 3,
+} lore_unmergeable_decision_t;
 
 // Virtual File System type for repository operations.
 //
@@ -3999,6 +4023,18 @@ typedef struct lore_notification_repository_renamed_event_data_t {
   struct lore_string_t user_id;
 } lore_notification_repository_renamed_event_data_t;
 
+// One file's unmergeability, and what decided it, in the staged revision: for a file given a
+// decision, the state the call leaves.
+typedef struct lore_file_unmergeable_event_data_t {
+  // The file's path, relative to the repository root.
+  struct lore_string_t path;
+  // Set where the file is unmergeable. Clear where it is mergeable, and where `source` says
+  // the extension list the file is left to can't be read.
+  uint8_t unmergeable;
+  // What decided it.
+  enum lore_unmergeable_source_t source;
+} lore_file_unmergeable_event_data_t;
+
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
 //
@@ -4529,6 +4565,9 @@ enum lore_event_id_t {
   LORE_EVENT_BRANCH_SCOPE,
   // A notification that a repository was renamed.
   LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED,
+  // One file's unmergeability, and what decided it: one a show reports, or one a set gave a
+  // decision, with the state the set leaves.
+  LORE_EVENT_FILE_UNMERGEABLE,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -4796,6 +4835,7 @@ typedef struct lore_event_t {
     struct lore_scope_event_data_t scope_archive;
     struct lore_branch_scope_event_data_t branch_scope;
     struct lore_notification_repository_renamed_event_data_t notification_repository_renamed;
+    struct lore_file_unmergeable_event_data_t file_unmergeable;
   };
 } lore_event_t;
 
@@ -5373,6 +5413,20 @@ typedef struct lore_file_metadata_set_args_t {
   // Pointer to an array of entry counts per path
   struct lore_uint32_array_t entries;
 } lore_file_metadata_set_args_t;
+
+// Arguments for giving files an unmergeability decision.
+typedef struct lore_file_unmergeable_set_args_t {
+  // Paths of the files, or of directories standing for every file below them
+  struct lore_string_array_t paths;
+  // The decision to give each file
+  enum lore_unmergeable_decision_t decision;
+} lore_file_unmergeable_set_args_t;
+
+// Arguments for reporting the unmergeability of files.
+typedef struct lore_file_unmergeable_show_args_t {
+  // Paths of the files, or of directories standing for every file below them
+  struct lore_string_array_t paths;
+} lore_file_unmergeable_show_args_t;
 
 // Arguments for resetting files to a revision, optionally deleting what the revision does not
 // hold.
@@ -9409,6 +9463,128 @@ int32_t lore_file_metadata_set(const struct lore_global_args_t *globals,
 void lore_file_metadata_set_async(const struct lore_global_args_t *globals,
                                   const struct lore_file_metadata_set_args_t *args,
                                   struct lore_event_callback_config_t callback);
+
+// Give each file `paths` names the decision `decision`, a `lore_unmergeable_decision_t`, and stage
+// it. A path naming a directory stands for every file below it in the staged revision, except the
+// files below a link's mount. A file whose decision already is `decision` is left as it is; any
+// other is staged with the decision as an edit of it is staged: as added or moved where it is
+// staged so, as moved where it is marked dirty as moved, and as modified otherwise. Nothing on
+// disk changes. The next commit records the decision with what the working tree holds then, edits
+// not staged yet and a deletion included. Files the view leaves out are reached only where the
+// global `force` argument is set: otherwise a directory passes them by. A file the view leaves
+// out, with no file in the working tree at its path, keeps its committed content where only
+// decisions are staged for it. A path outside the repository, one the staged revision doesn't
+// hold, a deleted one, a file the staged revision doesn't track, one naming a link, its mount or
+// a path inside it, and, without `force`, one the view leaves out fail the call with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before any `LORE_EVENT_FILE_UNMERGEABLE`, and nothing is
+// staged. Each file's event holds the unmergeability the call leaves it with and what decided it,
+// as `lore_file_unmergeable_show` reports them: for `LORE_UNMERGEABLE_DECISION_AUTO`, the
+// repository's extension list, read as `lore_file_unmergeable_show` reads it.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with the unmergeability the call leaves it with and a `lore_unmergeable_source_t` naming what decided it |
+int32_t lore_file_unmergeable_set(const struct lore_global_args_t *globals,
+                                  const struct lore_file_unmergeable_set_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_file_unmergeable_set`.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with the unmergeability the call leaves it with and a `lore_unmergeable_source_t` naming what decided it |
+void lore_file_unmergeable_set_async(const struct lore_global_args_t *globals,
+                                     const struct lore_file_unmergeable_set_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Report whether each file `paths` names is unmergeable, and what decided it, in the staged
+// revision: the file's own decision, or the repository's extension list for a file that carries
+// none. The list is read from the remote, or from the local store for a local or offline call and
+// where the remote can't be reached; where it can't be read, a file that needs it reports
+// `LORE_UNMERGEABLE_SOURCE_LIST_UNAVAILABLE`. A path naming a directory stands for every file
+// below it, the view or not, except the files below a link's mount. A path a forced
+// `lore_file_unmergeable_set` refuses fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+// before any `LORE_EVENT_FILE_UNMERGEABLE`. Changes nothing.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with its unmergeability and a `lore_unmergeable_source_t` naming what decided it |
+int32_t lore_file_unmergeable_show(const struct lore_global_args_t *globals,
+                                   const struct lore_file_unmergeable_show_args_t *args,
+                                   struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_file_unmergeable_show`.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with its unmergeability and a `lore_unmergeable_source_t` naming what decided it |
+void lore_file_unmergeable_show_async(const struct lore_global_args_t *globals,
+                                      const struct lore_file_unmergeable_show_args_t *args,
+                                      struct lore_event_callback_config_t callback);
 
 // Reset files to the state recorded in the current or target revision.
 //

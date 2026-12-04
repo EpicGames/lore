@@ -1662,6 +1662,21 @@ class Lore:
             **kwargs,
         )
 
+    def file_unmergeable(
+        self,
+        verb: str,
+        paths: str | list[str] | Path | list[Path] | None = None,
+        targets: str | None = None,
+        **kwargs: Unpack[GlobalOptions],
+    ):
+        """Runs `lore file unmergeable <verb>`, `verb` one of `set`, `clear`, `auto` and
+        `show`, on `paths`, or on the paths the targets file `targets` lists."""
+        return self.run(
+            ["file", "unmergeable", verb]
+            + (["--targets", targets] if targets else self._fix_paths(paths)),
+            **kwargs,
+        )
+
     def file_stage(
         self,
         paths: str | list[str] | Path | list[Path] | None = None,

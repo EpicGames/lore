@@ -47,8 +47,8 @@ pub const READ_ONLY_KEYS: &[&str] = &[
     repository::CREATED,
 ];
 
-/// All built-in keys. These cannot be removed via clear, but `description` can be overwritten
-/// via set.
+/// All built-in keys. These cannot be removed via clear, but `description` and [`UNMERGEABLE`]
+/// can be overwritten via set.
 pub const BUILT_IN_KEYS: &[&str] = &[
     repository::NAME,
     repository::DESCRIPTION,
@@ -56,6 +56,7 @@ pub const BUILT_IN_KEYS: &[&str] = &[
     repository::DEFAULT_BRANCH_NAME,
     repository::CREATOR,
     repository::CREATED,
+    UNMERGEABLE,
 ];
 
 #[error_set]
@@ -221,6 +222,22 @@ async fn commit_metadata_hash(
     Ok(())
 }
 
+/// The repository's metadata, read as [`fetch_metadata_hash`] finds it, or `None` where the
+/// repository holds none.
+pub(crate) async fn load(
+    repo: Arc<RepositoryContext>,
+    local: bool,
+) -> Result<Option<Metadata>, RepositoryMetadataError> {
+    let hash = fetch_metadata_hash(repo.clone(), local).await?;
+    if hash.is_zero() {
+        return Ok(None);
+    }
+    Metadata::deserialize(repo, hash)
+        .await
+        .forward::<RepositoryMetadataError>("deserializing repository metadata")
+        .map(Some)
+}
+
 /// Retrieve repository metadata. If `key` is provided, emits only that key's value. If `key`
 /// is `None`, emits all metadata entries.
 ///
@@ -230,14 +247,9 @@ pub(crate) async fn get(
     key: Option<&str>,
     local: bool,
 ) -> Result<(), RepositoryMetadataError> {
-    let hash = fetch_metadata_hash(repo.clone(), local).await?;
-    if hash.is_zero() {
+    let Some(metadata) = load(repo, local).await? else {
         return Ok(());
-    }
-
-    let metadata = Metadata::deserialize(repo, hash)
-        .await
-        .forward::<RepositoryMetadataError>("deserializing repository metadata")?;
+    };
 
     if let Some(key) = key {
         event::metadata::send_keyed(&metadata, key);

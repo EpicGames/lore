@@ -29,6 +29,7 @@ mod diff;
 mod diff3_sides;
 mod diff_patches;
 mod fast_forward_merge;
+mod file_unmergeable;
 mod held_before_replacement;
 mod info;
 pub(crate) mod instance;

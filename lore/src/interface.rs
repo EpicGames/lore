@@ -42,6 +42,8 @@ pub type LoreArray<T> = lore_revision::interface::LoreArray<T>;
 pub use lore_revision::auth::AuthMode;
 pub use lore_revision::auth::AuthPath;
 pub use lore_revision::auth::UnknownAuthMode;
+pub use lore_revision::file::unmergeable::LoreUnmergeableDecision;
+pub use lore_revision::file::unmergeable::LoreUnmergeableSource;
 pub use lore_revision::instance::LoreRepositoryInstanceCloneMethod;
 pub use lore_revision::instance::LoreRepositoryInstanceClonePhase;
 pub use lore_revision::instance::LoreRepositoryInstanceMountState;
@@ -2502,6 +2504,152 @@ pub extern "C" fn lore_file_metadata_set(
 pub extern "C" fn lore_file_metadata_set_async(
     globals: &LoreGlobalArgs,
     args: &LoreFileMetadataSetArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
+pub type LoreFileUnmergeableSetArgs = crate::file::LoreFileUnmergeableSetArgs;
+
+/// Give each file `paths` names the decision `decision`, a `lore_unmergeable_decision_t`, and stage
+/// it. A path naming a directory stands for every file below it in the staged revision, except the
+/// files below a link's mount. A file whose decision already is `decision` is left as it is; any
+/// other is staged with the decision as an edit of it is staged: as added or moved where it is
+/// staged so, as moved where it is marked dirty as moved, and as modified otherwise. Nothing on
+/// disk changes. The next commit records the decision with what the working tree holds then, edits
+/// not staged yet and a deletion included. Files the view leaves out are reached only where the
+/// global `force` argument is set: otherwise a directory passes them by. A file the view leaves
+/// out, with no file in the working tree at its path, keeps its committed content where only
+/// decisions are staged for it. A path outside the repository, one the staged revision doesn't
+/// hold, a deleted one, a file the staged revision doesn't track, one naming a link, its mount or
+/// a path inside it, and, without `force`, one the view leaves out fail the call with
+/// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before any `LORE_EVENT_FILE_UNMERGEABLE`, and nothing is
+/// staged. Each file's event holds the unmergeability the call leaves it with and what decided it,
+/// as `lore_file_unmergeable_show` reports them: for `LORE_UNMERGEABLE_DECISION_AUTO`, the
+/// repository's extension list, read as `lore_file_unmergeable_show` reads it.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with the unmergeability the call leaves it with and a `lore_unmergeable_source_t` naming what decided it |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_unmergeable_set(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileUnmergeableSetArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_file_unmergeable_set`.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with the unmergeability the call leaves it with and a `lore_unmergeable_source_t` naming what decided it |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_unmergeable_set_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileUnmergeableSetArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
+pub type LoreFileUnmergeableShowArgs = crate::file::LoreFileUnmergeableShowArgs;
+
+/// Report whether each file `paths` names is unmergeable, and what decided it, in the staged
+/// revision: the file's own decision, or the repository's extension list for a file that carries
+/// none. The list is read from the remote, or from the local store for a local or offline call and
+/// where the remote can't be reached; where it can't be read, a file that needs it reports
+/// `LORE_UNMERGEABLE_SOURCE_LIST_UNAVAILABLE`. A path naming a directory stands for every file
+/// below it, the view or not, except the files below a link's mount. A path a forced
+/// `lore_file_unmergeable_set` refuses fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+/// before any `LORE_EVENT_FILE_UNMERGEABLE`. Changes nothing.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with its unmergeability and a `lore_unmergeable_source_t` naming what decided it |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_unmergeable_show(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileUnmergeableShowArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_file_unmergeable_show`.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with its unmergeability and a `lore_unmergeable_source_t` naming what decided it |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_file_unmergeable_show_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreFileUnmergeableShowArgs,
     callback: LoreEventCallbackConfig,
 ) {
     run_asynchronously(globals, args, callback, dispatch_command);

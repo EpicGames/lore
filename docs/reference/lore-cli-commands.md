@@ -120,6 +120,11 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore file dependency add`↴](#lore-file-dependency-add)
 * [`lore file dependency remove`↴](#lore-file-dependency-remove)
 * [`lore file dependency list`↴](#lore-file-dependency-list)
+* [`lore file unmergeable`↴](#lore-file-unmergeable)
+* [`lore file unmergeable set`↴](#lore-file-unmergeable-set)
+* [`lore file unmergeable clear`↴](#lore-file-unmergeable-clear)
+* [`lore file unmergeable auto`↴](#lore-file-unmergeable-auto)
+* [`lore file unmergeable show`↴](#lore-file-unmergeable-show)
 * [`lore file stage`↴](#lore-file-stage)
 * [`lore file stage move`↴](#lore-file-stage-move)
 * [`lore file stage merge`↴](#lore-file-stage-merge)
@@ -1626,6 +1631,7 @@ File commands
 * `info` — Get info about the given file or directory
 * `metadata` — Manage metadata of a given file or directory
 * `dependency` — Manage file dependencies of files outside links
+* `unmergeable` — Decide whether files are unmergeable, or show what decides it
 * `stage` — Stage changes for commit
 * `dirty` — Mark files as dirty so they show up in `lore status` and get picked up by directory-scoped `lore stage` (no
   content is read or staged)
@@ -1769,6 +1775,108 @@ List dependencies or dependents for files
 
   Default value: `0`
 * `--revision <revision>` — Revision to query (defaults to staged/current)
+
+## `lore file unmergeable`
+
+Decide whether files are unmergeable, or show what decides it
+
+**Usage:** `lore file unmergeable <COMMAND>`
+
+###### **Subcommands:**
+
+* `set` — Make files unmergeable, whatever the repository's extension list says
+* `clear` — Make files mergeable, whatever the repository's extension list says
+* `auto` — Remove files' own decisions, so the repository's extension list decides
+* `show` — Show whether files are unmergeable, and what decided it: the file's own decision, the repository's extension
+  list, or neither
+
+
+
+## `lore file unmergeable set`
+
+Make files unmergeable, whatever the repository's extension list says.
+
+Stages each file with the decision, as any staged file is staged: the next commit records the decision with what the
+working tree holds then, a deletion included, so edits to the file that aren't staged yet go into that commit too. That
+commit reads every file staged, one whose content is unchanged included. Nothing on disk changes. A directory stands for
+every file below it, except the files below a link's mount, and a path naming a link, its mount or a path inside it is
+refused. A file that is unmergeable by its own decision already is left as it is.
+
+Files the view leaves out are reached only with `--force`, as a forced stage reaches them: without it, a directory
+passes them by and a path naming one is refused. A file the view leaves out, with no file in the working tree at its
+path, keeps its committed content where only decisions are staged for it, and `lore --force unstage` takes its decision
+back.
+
+**Usage:** `lore file unmergeable set <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
+
+## `lore file unmergeable clear`
+
+Make files mergeable, whatever the repository's extension list says.
+
+Stages each file with the decision, as `set` does: the next commit records it with what the working tree holds then, a
+deletion included.
+
+**Usage:** `lore file unmergeable clear <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
+
+## `lore file unmergeable auto`
+
+Remove files' own decisions, so the repository's extension list decides.
+
+Stages each file without a decision of its own, as `set` stages one: the next commit records it with what the working
+tree holds then, a deletion included.
+
+**Usage:** `lore file unmergeable auto <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
+
+## `lore file unmergeable show`
+
+Show whether files are unmergeable, and what decided it: the file's own decision, the repository's extension list, or
+neither.
+
+Reads the staged revision, so a decision staged and not committed yet shows. Every file the paths name is shown, those
+the view leaves out included. The extension list is read from the remote, or from the local store with `--local` or
+`--offline` and where the remote can't be reached. Changes nothing.
+
+**Usage:** `lore file unmergeable show <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
 
 ## `lore file stage`
 

@@ -2585,22 +2585,14 @@ async fn stage_level_pin(
 
 /// Stages each whole move a staged climb in `state` promoted, a link's repin or its add among
 /// them, as staging inside the directory does
-/// ([`crate::file::stage::stage_promoted_moves_of_call`]): boxed behind
-/// [`State::holds_promoted_moves`], as only a climb through a directory marked dirty as moved
-/// queues one.
+/// ([`crate::file::stage::stage_queued_promoted_moves`]).
 async fn drain_promoted_moves(
     repository: &Arc<RepositoryContext>,
     state: &State,
 ) -> Result<(), LinkError> {
-    if !state.holds_promoted_moves() {
-        return Ok(());
-    }
-    Box::pin(crate::file::stage::stage_promoted_moves_of_call(
-        repository, state, None,
-    ))
-    .await
-    .forward::<LinkError>("Failed to stage the move of a directory holding a link")
-    .map(drop)
+    crate::file::stage::stage_queued_promoted_moves(repository, state)
+        .await
+        .forward::<LinkError>("Failed to stage the move of a directory holding a link")
 }
 
 /// Reserialize every link modified during a `stage`/`unstage` walk, folding

@@ -1703,6 +1703,21 @@ pub async fn stage_promoted_moves_of_call(
     stage_promoted_moves(repository, state.built_on(), state).await
 }
 
+/// [`stage_promoted_moves_of_call`] where a staged climb in `state` promoted a move: boxed behind
+/// [`State::holds_promoted_moves`], as only a climb through a directory marked dirty as moved
+/// queues one.
+pub(crate) async fn stage_queued_promoted_moves(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+) -> Result<(), StageError> {
+    if !state.holds_promoted_moves() {
+        return Ok(());
+    }
+    Box::pin(stage_promoted_moves_of_call(repository, state, None))
+        .await
+        .map(drop)
+}
+
 /// Stages the move of `directory`, marked dirty as moved, whole: it and each node below it that
 /// moves with it alone, not staged and standing beside its parent where `base` holds it, or where
 /// `base` holds no node of its kind there, take a staged move in place of their dirty one, as

@@ -456,12 +456,16 @@ pub(super) async fn names_along(instance: &Instance, revision: Hash, path: &str)
 /// Keeps `directory` out of the working tree: names it in the view and removes it from disk, as a
 /// sync to the view does.
 pub(super) fn exclude(instance: &mut Instance, directory: &str) {
+    set_view(instance, &format!("/{directory}\n"));
+    std::fs::remove_dir_all(instance.path.join(directory)).expect("Failed to remove the directory");
+}
+
+/// Gives the instance the view filter `view`, its lines, leaving the working tree as it is.
+pub(super) fn set_view(instance: &mut Instance, view: &str) {
     let dot = instance.path.join(repository::DOT_LORE);
-    std::fs::write(dot.join(repository::VIEW_FILTER), format!("/{directory}\n"))
-        .expect("Failed to write the view");
+    std::fs::write(dot.join(repository::VIEW_FILTER), view).expect("Failed to write the view");
     let filter = repository::load_filter(&instance.path).expect("Failed to load the filter");
     instance.repository = Arc::new(instance.repository.to_filter_context(filter));
-    std::fs::remove_dir_all(instance.path.join(directory)).expect("Failed to remove the directory");
 }
 
 /// Cherry-picks `revision` onto the current branch and commits it with `message`, answering the

@@ -5082,10 +5082,16 @@ async fn leaves_out_listed_merge_copy(
 /// a newly staged add has, so the commit reads the file, as it reads a merged file in view. An
 /// empty file leaves a zero hash with size 0, which the commit takes from the node as it stands,
 /// and the file's mode with it. The file ID and the merge bits stay, and a staged add or move, a
-/// merge's included, keeps its action. A file marked dirty as moved and not staged is staged as
-/// moved, whether or not its content changed ([`State::staged_edit_flags`]). A directory marked dirty
-/// as moved and not staged takes a bare staged bit, outside a merge, which the caller stages as the
-/// directory's whole move once its walks are done ([`crate::file::stage::stage_promoted_moves`]).
+/// merge's included, keeps its action. Any other file a forced stage takes past the view
+/// ([`crate::commit::forced_past_the_view`]) has its content hash dropped as well, its content
+/// changed or not, so the commit reads it from the working tree and records it as deleted where
+/// the working tree holds none. A file committed empty and staged empty holds no hash to drop, so
+/// its record is the one a decision alone leaves, and the commit keeps it where the working tree
+/// holds none ([`crate::commit::keeps_committed_content`]). A file marked dirty as moved and not
+/// staged is staged as moved, whether or not its content changed ([`State::staged_edit_flags`]).
+/// A directory marked dirty as moved and not staged takes a bare staged bit, outside a merge,
+/// which the caller stages as the directory's whole move once its walks are done
+/// ([`crate::file::stage::stage_promoted_moves`]).
 ///
 /// A kind change reads the directory for every spelling of `name` and settles them
 /// ([`settle_retyped_spelling`]); a walk, which has settled them already, stages through
@@ -5588,6 +5594,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         // filesystem entry was staged for deletion above, and a new one added.
         let mut write_content = false;
         let mut resolves_merge = false;
+        let mut drops_hash = false;
 
         if !info.is_dir() {
             debug_assert!(node.is_file(), "a file entry over a node of another kind");
@@ -5619,6 +5626,13 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             } else if was_dirty_add || dirty_moved_file {
                 maybe_content_modified = true;
             }
+            drops_hash = force
+                && crate::commit::forced_past_the_view(&node, options.node_flags, || {
+                    repository
+                        .filter
+                        .child_excludes_tree(parent_states, &node_path, false, FilterMode::View)
+                        .1
+                });
         } else if node.mode != 0 {
             debug_assert!(!node.is_file(), "a directory entry over a file node");
             write_content = true;
@@ -5634,7 +5648,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             || options.node_flags.contains(NodeFlags::StagedMerge)
             || node.is_staged_merge_unresolved()
         {
-            if write_content {
+            if write_content || drops_hash {
                 let changed = state.node_change_in_place(
                     &block,
                     node_link.node,
@@ -5649,6 +5663,8 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                                 held.mode
                             };
                             held.set_content(Address::default(), info.size(), mode);
+                        } else if drops_hash {
+                            held.set_content(Address::default(), info.size(), held.mode);
                         } else {
                             held.set_size(info.size());
                         }

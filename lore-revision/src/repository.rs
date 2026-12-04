@@ -5566,9 +5566,10 @@ pub async fn metadata_store_hash(
         .forward::<RepositoryError>("Failed to store repository metadata")
 }
 
-/// The built-in keys of the repository metadata blob `metadata` names. `description` is
-/// optional: absent, or holding bytes that aren't UTF-8, it reads as empty, so a metadata write
-/// that drops it leaves the repository readable. Every other key is required.
+/// The repository's name, description, default branch and creation, read from the repository
+/// metadata blob `metadata` names. `description` is optional: absent, or holding bytes that aren't
+/// UTF-8, it reads as empty, so a metadata write that drops it leaves the repository readable.
+/// Every other key read is required.
 pub async fn metadata(
     repository: Arc<RepositoryContext>,
     metadata: Hash,

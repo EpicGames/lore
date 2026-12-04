@@ -19,15 +19,20 @@ use lore_revision::file::info::InfoOptions;
 use lore_revision::file::obliterate::ObliterateError;
 use lore_revision::file::reset::ResetMergeSide;
 use lore_revision::file::reset::ResetOptions;
+use lore_revision::file::unmergeable::LoreFileUnmergeableEventData;
+use lore_revision::file::unmergeable::LoreUnmergeableDecision;
+use lore_revision::file::unmergeable::LoreUnmergeableSource;
 use lore_revision::file::unstage::UnstageOptions;
 use lore_revision::file::write::WriteAddressOptions;
 use lore_revision::file::write::WriteError;
 use lore_revision::file::write::WriteFileOptions;
 use lore_revision::interface::LoreArray;
+use lore_revision::interface::LoreEvent;
 use lore_revision::interface::LoreEventCallback;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreMetadataType;
 use lore_revision::interface::LoreString;
+use lore_revision::lore::execution_context;
 use lore_revision::metadata;
 use lore_revision::metadata::Metadata;
 use lore_revision::metadata::set::SetError;
@@ -490,6 +495,159 @@ async fn metadata_set_impl(
         entries,
     )
     .await
+}
+
+/// Arguments for giving files an unmergeability decision.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(unmergeable_set_local)]
+pub struct LoreFileUnmergeableSetArgs {
+    /// Paths of the files, or of directories standing for every file below them
+    pub paths: LoreArray<LoreString>,
+    /// The decision to give each file
+    pub decision: LoreUnmergeableDecision,
+}
+
+/// Gives each file the paths name an unmergeability decision, and stages it.
+///
+/// A path naming a directory stands for every file below it in the staged revision, except the
+/// files below a link's mount. A file whose decision already is the one asked for is left as it is.
+/// Otherwise the file is staged with the decision as an edit of it is staged: as added or moved
+/// where it is staged so, as moved where it is marked dirty as moved, and as modified otherwise.
+/// Nothing on disk changes. The next commit records the decision with what the working tree holds
+/// then, edits not staged yet and a deletion included. Every path is resolved before any file is
+/// staged or reported, and nothing is staged unless every path is accepted. Each file is reported
+/// with the unmergeability the call leaves it with, and what decided it, as
+/// [`unmergeable_show`] reports it.
+///
+/// Files the view leaves out are reached only where the global `force` argument is set, as a forced
+/// stage reaches them: otherwise a directory passes them by and a path naming one is refused. A
+/// file the view leaves out, with no file in the working tree at its path, keeps its committed
+/// content where only decisions are staged for it.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::FileUnmergeable`](crate::interface::LoreEvent::FileUnmergeable) | Emitted for each file, with the unmergeability the call leaves it with and what decided it |
+pub fn unmergeable_set(
+    globals: LoreGlobalArgs,
+    args: LoreFileUnmergeableSetArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, unmergeable_set_local)
+}
+
+fn unmergeable_set_local(
+    globals: LoreGlobalArgs,
+    args: LoreFileUnmergeableSetArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    repository_call_write(
+        globals,
+        callback,
+        args,
+        unmergeable_set,
+        |repository, token, args| async move {
+            file::unmergeable::set(
+                repository,
+                &token,
+                args.paths.as_slice(),
+                args.decision,
+                execution_context().globals().offline_or_local(),
+                send_unmergeability,
+            )
+            .await
+        },
+    )
+}
+
+/// Arguments for reporting the unmergeability of files.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(unmergeable_show_local)]
+pub struct LoreFileUnmergeableShowArgs {
+    /// Paths of the files, or of directories standing for every file below them
+    pub paths: LoreArray<LoreString>,
+}
+
+/// Reports whether each file the paths name is unmergeable, and what decided it, in the staged
+/// revision: the file's own decision, or the repository's extension list for a file that carries
+/// none. The list is read from the remote, or from the local store for a local or offline call and
+/// where the remote can't be reached. A path naming a directory stands for every file below it,
+/// the view or not, except the files below a link's mount. Changes nothing.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::FileUnmergeable`](crate::interface::LoreEvent::FileUnmergeable) | Emitted for each file, with its unmergeability and what decided it |
+pub fn unmergeable_show(
+    globals: LoreGlobalArgs,
+    args: LoreFileUnmergeableShowArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, unmergeable_show_local)
+}
+
+fn unmergeable_show_local(
+    globals: LoreGlobalArgs,
+    args: LoreFileUnmergeableShowArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    repository_call_read(
+        globals,
+        callback,
+        args,
+        unmergeable_show,
+        |repository, args| async move {
+            file::unmergeable::show(
+                repository,
+                args.paths.as_slice(),
+                execution_context().globals().offline_or_local(),
+                send_unmergeability,
+            )
+            .await
+        },
+    )
+}
+
+/// Sends the file at `path`'s unmergeability, `unmergeable`, and what decided it, `source`.
+fn send_unmergeability(path: &str, unmergeable: bool, source: LoreUnmergeableSource) {
+    LoreEvent::FileUnmergeable(LoreFileUnmergeableEventData {
+        path: path.into(),
+        unmergeable: u8::from(unmergeable),
+        source,
+    })
+    .send();
 }
 
 /// Arguments for staging one or more files for the next commit.

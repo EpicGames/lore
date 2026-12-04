@@ -141,25 +141,42 @@ pub async fn decide(
     node: &Node,
     extensions: &UnmergeableExtensions,
 ) -> Result<Unmergeability, StateError> {
+    if let Some(decided) = decided_by_record(node, extensions) {
+        return Ok(decided);
+    }
+    let name = state.node_name_ref(repository.clone(), node_id).await?;
+    Ok(decided_by_name(&name, extensions))
+}
+
+/// [`decide`] for the node whose record is `node` and whose name is `name`, for a caller that has
+/// read the name already.
+pub fn decide_named(node: &Node, name: &str, extensions: &UnmergeableExtensions) -> Unmergeability {
+    decided_by_record(node, extensions).unwrap_or_else(|| decided_by_name(name, extensions))
+}
+
+/// What [`decide`] answers for the node whose record is `node` without its name, `None` where the
+/// name decides.
+fn decided_by_record(node: &Node, extensions: &UnmergeableExtensions) -> Option<Unmergeability> {
     if !node.is_file() {
-        return Ok(Unmergeability::UNDECIDED);
+        return Some(Unmergeability::UNDECIDED);
     }
     if let Some(unmergeable) = NodeFileMode::unmergeable(node.mode) {
-        return Ok(Unmergeability {
+        return Some(Unmergeability {
             unmergeable,
             source: UnmergeableSource::File,
         });
     }
-    if extensions.is_empty() {
-        return Ok(Unmergeability::UNDECIDED);
-    }
-    let name = state.node_name_ref(repository.clone(), node_id).await?;
-    if extensions.matches(&name) {
-        Ok(Unmergeability {
+    extensions.is_empty().then_some(Unmergeability::UNDECIDED)
+}
+
+/// What [`decide`] answers for a file left to the extension list whose name is `name`.
+fn decided_by_name(name: &str, extensions: &UnmergeableExtensions) -> Unmergeability {
+    if extensions.matches(name) {
+        Unmergeability {
             unmergeable: true,
             source: UnmergeableSource::ExtensionList,
-        })
+        }
     } else {
-        Ok(Unmergeability::UNDECIDED)
+        Unmergeability::UNDECIDED
     }
 }

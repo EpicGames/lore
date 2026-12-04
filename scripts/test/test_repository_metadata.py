@@ -171,6 +171,38 @@ def test_repository_metadata_clear_rejects_builtin(new_lore_repo):
 
 
 @pytest.mark.smoke
+def test_repository_metadata_clear_all_keeps_unmergeable(new_lore_repo):
+    """Verify that clearing all keys keeps the unmergeable extension list, a built-in key."""
+    repo: Lore = new_lore_repo()
+
+    repo.repository_metadata_set(["unmergeable", "psd,umap", "user-key", "value"])
+    repo.repository_metadata_clear()
+
+    metadata = get_metadata_dict(repo.repository_metadata_get(json=True))
+
+    assert "user-key" not in metadata
+    assert metadata["unmergeable"]["value"]["data"] == "psd,umap"
+
+
+@pytest.mark.smoke
+def test_repository_metadata_clear_rejects_unmergeable(new_lore_repo):
+    """Verify that clearing the unmergeable key by name is rejected, and setting it empty empties it."""
+    repo: Lore = new_lore_repo()
+
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    with pytest.raises(ImproperArgumentsError):
+        repo.repository_metadata_clear(["unmergeable"])
+
+    metadata = get_metadata_dict(repo.repository_metadata_get(json=True))
+    assert metadata["unmergeable"]["value"]["data"] == "psd"
+
+    repo.repository_metadata_set(["unmergeable", ""])
+
+    metadata = get_metadata_dict(repo.repository_metadata_get(json=True))
+    assert metadata["unmergeable"]["value"]["data"] == ""
+
+
+@pytest.mark.smoke
 def test_repository_metadata_get_nonexistent_key(new_lore_repo):
     """Verify that getting a nonexistent key returns no metadata events."""
     repo: Lore = new_lore_repo()

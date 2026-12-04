@@ -201,4 +201,6 @@ pub enum LoreCommand {
     ScopeInfo(crate::scope::LoreScopeInfoArgs),
     ScopeRename(crate::scope::LoreScopeRenameArgs),
     ScopeArchive(crate::scope::LoreScopeArchiveArgs),
+    FileUnmergeableSet(crate::file::LoreFileUnmergeableSetArgs),
+    FileUnmergeableShow(crate::file::LoreFileUnmergeableShowArgs),
 }

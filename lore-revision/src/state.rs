@@ -4231,20 +4231,44 @@ impl State {
         base: Hash,
         id: NodeID,
     ) -> Result<Option<NodeID>, StateError> {
+        let held = self.base_boxed_on_miss(repository, base).await?;
+        Ok(held
+            .node_in_use(repository, id)
+            .await?
+            .and_then(|(node, _)| (!node.is_discarded()).then_some(node.parent)))
+    }
+
+    /// [`Self::base`], boxing only the read of a revision this tree doesn't hold yet, as only it
+    /// loads the revision.
+    async fn base_boxed_on_miss(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        base: Hash,
+    ) -> Result<Arc<State>, StateError> {
         let cached = self
             .base
             .lock()
             .as_ref()
             .filter(|(signature, _)| *signature == base)
             .map(|(_, held)| held.clone());
-        let held = match cached {
-            Some(held) => held,
-            None => Box::pin(self.base(repository, base)).await?,
-        };
-        Ok(held
-            .node_in_use(repository, id)
-            .await?
-            .and_then(|(node, _)| (!node.is_discarded()).then_some(node.parent)))
+        match cached {
+            Some(held) => Ok(held),
+            None => Box::pin(self.base(repository, base)).await,
+        }
+    }
+
+    /// The record the revision this tree is built on ([`Self::built_on`]), which it shares its node
+    /// IDs with, holds for the file at `id`; `None` where it holds no file there. A caller compares
+    /// the record's address context with its own to tell the same file from another at the ID.
+    pub(crate) async fn base_file(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        id: NodeID,
+    ) -> Result<Option<Node>, StateError> {
+        let base = self.built_on();
+        let held = self.base_boxed_on_miss(repository, base).await?;
+        held.held_node(repository, id, crate::interface::LoreNodeType::File)
+            .await
     }
 
     /// Whether this tree tracks the node it holds at `id`, carrying `flags`, as a directory where
