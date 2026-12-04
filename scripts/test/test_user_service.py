@@ -4,7 +4,7 @@
 
 `[environment.endpoint] user_url` defines where clients resolve user
 IDs to display names over `lore.user.v1.UserService`, and where the
-server lists, registers and unregisters repositories over
+server lists, registers, unregisters and renames repositories over
 `lore.user.v1.RepositoryRegistryService`. Without it the client
 speaks the `UrcAuthApi` directory RPCs to `auth_url`, the catalog
 `LookupUserPermissions` and the server the rebac resource RPCs, covered
@@ -17,7 +17,14 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
-from error_types import LoreException
+from error_types import (
+    ALREADY_EXISTS,
+    INTERNAL,
+    NOT_AUTHORIZED,
+    NOT_SUPPORTED,
+    LoreException,
+    NotFound,
+)
 from lore_server import (
     _kill_server_by_pid,
     allocate_free_port,
@@ -37,8 +44,11 @@ from test_auth_online import (
     authz_resources,
     commit_file,
     provision_owner,
+    rename_status,
     script_repository_lifecycle,
+    server_name,
 )
+from test_repository_rename import remote_repository, remote_url_of
 
 logger = logging.getLogger(__name__)
 
@@ -437,3 +447,108 @@ def test_a_repository_registered_under_another_name_fails_the_create(
         conflicting.repository_create(repo_id=conflicting_id, identity=USER1.user_id)
 
     assert conflicting_id not in listing_of(owner, directory, [conflicting_id])
+
+
+@pytest.mark.smoke
+def test_repository_rename_is_recorded_with_the_directory(service_env, make_actor):
+    """Repository rename asks the directory's `RepositoryRename` under the
+    caller's credential with the repository id and the new name, then renames
+    the repository on the server: the new name finds it and the old name finds
+    nothing. The auth service's rebac resource RPCs are not called."""
+    env = service_env
+    directory = env.directory
+    owner = provision_owner(env, make_actor(env), "renamer", USER1)
+    repository_id = owner.resource_id.removeprefix("urc-")
+    new_name = f"{owner.repo.name}-renamed"
+    directory.on("RepositoryRename", id=bytes.fromhex(repository_id)).respond(
+        empty_response()
+    )
+
+    owner.repo.repository_rename(new_name)
+
+    [rename] = directory.requests_for("RepositoryRename")
+    assert rename["id"].hex() == repository_id
+    assert rename["name"] == new_name
+    assert rename["bearer"] == owner.login_token, (
+        "the rename must be recorded under the renaming user's credential"
+    )
+    assert server_name(owner) == new_name
+    renamed = remote_repository(owner.repo, remote_url_of(owner.repo, new_name))
+    assert renamed["id"] == owner.repo.get_id()
+    assert renamed["name"] == new_name
+    with pytest.raises(NotFound):
+        owner.repo.repository_info(owner.repo.remote_path)
+    assert env.mock.calls["CreateResource"] == 0
+    assert env.mock.calls["DeleteResource"] == 0
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("registry_status", "server_status", "exit_code"),
+    [
+        (
+            grpc.StatusCode.PERMISSION_DENIED,
+            grpc.StatusCode.PERMISSION_DENIED,
+            NOT_AUTHORIZED,
+        ),
+        (
+            grpc.StatusCode.ALREADY_EXISTS,
+            grpc.StatusCode.ALREADY_EXISTS,
+            ALREADY_EXISTS,
+        ),
+        (grpc.StatusCode.UNIMPLEMENTED, grpc.StatusCode.UNIMPLEMENTED, NOT_SUPPORTED),
+        (grpc.StatusCode.NOT_FOUND, grpc.StatusCode.FAILED_PRECONDITION, INTERNAL),
+    ],
+    ids=["PERMISSION_DENIED", "ALREADY_EXISTS", "UNIMPLEMENTED", "NOT_FOUND"],
+)
+def test_a_refused_registry_rename_leaves_the_name(
+    service_env, make_actor, registry_status, server_status, exit_code
+):
+    """The directory decides a rename before the server changes anything:
+    refused, the CLI fails with the exit code and the server answers the
+    status the refusal maps to, and the repository keeps its name. The CLI
+    reports `FAILED_PRECONDITION` as an internal error, so the status is read
+    from the server."""
+    env = service_env
+    directory = env.directory
+    owner = provision_owner(env, make_actor(env), "refused-rename", USER1)
+    repository_id = owner.resource_id.removeprefix("urc-")
+    new_name = f"{owner.repo.name}-renamed"
+    directory.on("RepositoryRename", id=bytes.fromhex(repository_id)).deny(
+        registry_status, "refused by test rule"
+    )
+
+    with pytest.raises(LoreException) as refused:
+        owner.repo.repository_rename(new_name)
+    assert refused.value.returncode == exit_code, refused.value
+    assert rename_status(env, owner, new_name) == server_status
+
+    for request in directory.requests_for("RepositoryRename"):
+        assert request["id"].hex() == repository_id
+        assert request["name"] == new_name
+        assert request["bearer"] == owner.login_token
+    assert directory.calls["RepositoryRename"] == 2
+    assert server_name(owner) == owner.repo.name
+    with pytest.raises(NotFound):
+        owner.repo.repository_info(remote_url_of(owner.repo, new_name))
+
+
+@pytest.mark.smoke
+def test_a_repeated_rename_the_directory_accepts_completes(service_env, make_actor):
+    """A directory that holds the new name already answers `OK`, so a rename
+    to the name the server holds is sent to the directory again and
+    completes."""
+    env = service_env
+    directory = env.directory
+    owner = provision_owner(env, make_actor(env), "repeat-rename", USER1)
+    new_name = f"{owner.repo.name}-renamed"
+    directory.on("RepositoryRename").respond(empty_response())
+
+    owner.repo.repository_rename(new_name)
+    owner.repo.repository_rename(new_name)
+
+    assert server_name(owner) == new_name
+    assert [r["name"] for r in directory.requests_for("RepositoryRename")] == [
+        new_name,
+        new_name,
+    ]

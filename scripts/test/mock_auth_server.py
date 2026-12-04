@@ -210,7 +210,7 @@ def repository_list_response(*repository_ids: str) -> list[bytes]:
 
 def empty_response() -> bytes:
     """An empty message: `CreateResource`/`DeleteResource` and
-    `RepositoryRegister`/`RepositoryUnregister` responses, or a
+    `RepositoryRegister`/`RepositoryUnregister`/`RepositoryRename` responses, or a
     `GetAuthSession`/`RefreshAuthSession` answer carrying no token yet."""
     return b""
 
@@ -260,6 +260,7 @@ _REQUEST_FIELDS: dict[str, dict[str, tuple[int, str]]] = {
     "RepositoryList": {},
     "RepositoryRegister": {"id": (1, _BYTES), "name": (2, _STRING)},
     "RepositoryUnregister": {"id": (1, _BYTES)},
+    "RepositoryRename": {"id": (1, _BYTES), "name": (2, _STRING)},
 }
 
 _REBAC_METHODS = ("CreateResource", "DeleteResource")
@@ -268,7 +269,12 @@ _REBAC_METHODS = ("CreateResource", "DeleteResource")
 # answers UNIMPLEMENTED.
 _USER_METHODS = ("UserGet", "UserFind")
 
-_REGISTRY_METHODS = ("RepositoryList", "RepositoryRegister", "RepositoryUnregister")
+_REGISTRY_METHODS = (
+    "RepositoryList",
+    "RepositoryRegister",
+    "RepositoryUnregister",
+    "RepositoryRename",
+)
 
 # Server-streaming RPCs: a rule's response is the list of messages to stream.
 _STREAM_METHODS = ("RepositoryList",)
