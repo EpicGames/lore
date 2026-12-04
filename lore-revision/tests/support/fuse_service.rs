@@ -17,6 +17,7 @@ use std::time::Duration;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_fuse::mount::test_util::PlantedBusyWindow;
 use lore_revision::fs::mount_manager_state::MountManagerState;
+use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::external_dir_for_instance;
 use lore_revision::instance::InstanceMetadata;
 use lore_revision::lore::RepositoryId;
@@ -61,7 +62,7 @@ pub async fn service_execution() -> Arc<lore_revision::interface::ExecutionConte
     MANAGER
         .get_or_init(|| {
             LORE_CONTEXT.scope(execution.clone(), async {
-                MountManagerState::initialize()
+                MountManagerState::initialize(Some(SwfsSettings::default()))
                     .await
                     .expect("mount manager initialises over an empty registry");
             })

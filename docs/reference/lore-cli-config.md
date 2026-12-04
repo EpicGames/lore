@@ -202,6 +202,28 @@ If none of those resolve, starting a service fails and names both places one can
 idle_connection_timeout = 600
 ```
 
+### `[service.swfs]` table
+
+How the service mounts [SWFS](../glossary.md#swfs) instances, on Windows. Every key is optional, and none has a command: edit the file by hand. The service reads the table when it starts, so a change applies to every mount once the service restarts. An integer outside its range is brought to the nearest end of it, and the service logs a warning that names the key. A value of another type makes the file unreadable: the service starts, logs the parse error, and mounts none of the registered SWFS instances, until the file is corrected and the service restarted.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `mount_limit` | integer, 0 to 256 | `64` | The SWFS instances past which `lore clone` and `lore repository create` refuse another. A starting service mounts every registered SWFS instance, even past the limit, and logs a warning when they exceed it. |
+| `num_write_threads` | integer, 1 to 64 | `2` | Threads each mount writes file data with. |
+| `num_callback_threads` | integer, 0 to 64 | `64` | Threads each mount answers SWFS's reads and directory listings on. With `0` they share the write threads, and with `num_write_threads = 1` as well they run on the mount's one work thread, so a slow read holds up the whole mount. |
+| `read_files` | boolean | `true` | Whether SWFS asks for the files it fetches ahead as batches, rather than a file at a time. |
+| `prefetch_mode` | integer, 0 to 2 | `1` | When SWFS fetches a directory's small files ahead of their first read: `0` never, `1` when the first of them is read, `2` also when the directory is listed. |
+| `prefetch_max_jobs` | integer, 0 to 64 | `64` | Directories whose files a mount fetches ahead at once. SWFS takes `0` as 16. |
+| `prefetch_spread` | boolean | `true` | Whether, with `prefetch_mode = 1`, a first read in a second directory of one parent fetches the small files of every listed directory below that parent. |
+
+Each mount keeps its threads and memory in the service whether or not it is in use, so `mount_limit` multiplies the thread counts: 66 threads a mount and 4,224 in all by default, and up to 128 a mount and 32,768 in all at the top of every range. The SWFS driver attaches 256 mounts across the whole machine, and a process that asks for one more hangs, so leave room below 256 for other programs that mount through the driver.
+
+```toml
+[service.swfs]
+mount_limit = 16
+num_callback_threads = 16
+```
+
 Where the external directories of virtual instances live isn't a `config.toml` key. Lore records it in `external-root` in its global data directory, and changes it only through [`lore service set-external-directory`](lore-cli-commands.md#lore-service-set-external-directory), which moves them, or with `--adopt` or `--abandon` points the setting at another external root. See [Move the external directories of virtual instances](../how-to/move-the-external-directories-of-virtual-instances.md).
 
 ### `[auth]` table

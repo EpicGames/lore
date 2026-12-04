@@ -12,6 +12,7 @@ use lore_error_set::error_set;
 use lore_revision::fs::mount_manager_state::MountManagerState;
 use lore_revision::global::DEFAULT_IDLE_CONNECTION_TIMEOUT;
 use lore_revision::global::GlobalConfig;
+use lore_revision::global::SwfsSettings;
 use lore_revision::lore_warn;
 use lore_revision::service_state::ServiceStateImpl;
 use lore_revision::util::config::SaveableConfig;
@@ -125,8 +126,21 @@ pub async fn service_main(
         }
     });
 
+    // What the service takes from the global config, so that the config itself is not held for
+    // as long as the service runs.
+    let (swfs_settings, idle_connection_timeout, configured_executable) = {
+        let config = service_config().await;
+        (
+            swfs_settings(config.as_ref()),
+            config.as_ref().map_or(
+                DEFAULT_IDLE_CONNECTION_TIMEOUT,
+                GlobalConfig::service_idle_connection_timeout,
+            ),
+            service_executable_in(config.as_ref()).ok(),
+        )
+    };
     // Brings up the mount manager and routes its events into the service state.
-    let recovers = initialize_service(globals, Arc::clone(&service_state))
+    let recovers = initialize_service(globals, Arc::clone(&service_state), swfs_settings)
         .await
         .forward::<ServiceMainError>("Failed initializing service")?;
 
@@ -146,14 +160,7 @@ pub async fn service_main(
             background_recovery(Arc::clone(&service_state))
         ));
     }
-    let idle_connection_timeout = {
-        let config = service_config().await;
-        report_build_that_is_not_the_configured_one(config.as_ref());
-        config.as_ref().map_or(
-            DEFAULT_IDLE_CONNECTION_TIMEOUT,
-            GlobalConfig::service_idle_connection_timeout,
-        )
-    };
+    report_build_that_is_not_the_configured_one(configured_executable);
 
     let stop_request = start.stop_request();
 
@@ -233,6 +240,22 @@ async fn service_config() -> Option<GlobalConfig> {
             None
         }
     }
+}
+
+/// The `[service.swfs]` settings of `config`, or none where the config could not be read, which
+/// leaves the registered SWFS instances unmounted. A value outside its range is brought to the
+/// nearest end of it, and its key is logged.
+fn swfs_settings(config: Option<&GlobalConfig>) -> Option<SwfsSettings> {
+    let config = config?;
+    let (settings, out_of_range) = SwfsSettings::from_config(&config.service.swfs);
+    if !out_of_range.is_empty() {
+        lore_warn!(
+            "[service.swfs] sets {} outside its range in the global config; the service uses \
+             {settings:?}",
+            out_of_range.join(", ")
+        );
+    }
+    Some(settings)
 }
 
 /// Runs `close` when the service ends, however it ends: the service closes its SWFS mounts with it.
@@ -361,14 +384,14 @@ async fn refuse_claimed_socket(start: &ServiceStartGuard) -> ServiceMainError {
     ))
 }
 
-/// Reports serving from a build other than the one that would be started
-/// automatically, which is the one `config` names when it names any.
+/// Reports serving from a build other than `configured`, the one that would be started
+/// automatically, which is the one the global config names when it names any.
 ///
 /// Running a service from a chosen build is allowed: whoever ran this command
 /// picked it. What is not wanted is silence about it afterwards, when a service
 /// started long ago from a stale path is serving a machine and nothing says so.
-fn report_build_that_is_not_the_configured_one(config: Option<&GlobalConfig>) {
-    let Ok(configured) = service_executable_in(config) else {
+fn report_build_that_is_not_the_configured_one(configured: Option<std::path::PathBuf>) {
+    let Some(configured) = configured else {
         return;
     };
     let Ok(running) = std::env::current_exe() else {

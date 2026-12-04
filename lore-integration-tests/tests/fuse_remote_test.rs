@@ -37,6 +37,7 @@ mod needs_fuse {
     use lore_revision::fs::mount_manager::MountManager;
     use lore_revision::fs::mount_manager::MountManagerError;
     use lore_revision::fs::mount_manager_state::MountManagerState;
+    use lore_revision::global::SwfsSettings;
     use lore_revision::global::external_dir::external_dir_for_instance;
     use lore_revision::instance::InstanceId;
     use lore_revision::instance::InstanceMetadata;
@@ -571,7 +572,7 @@ mod needs_fuse {
     async fn mount_manager() -> Arc<MountManager> {
         MANAGER
             .get_or_init(|| async {
-                MountManagerState::initialize()
+                MountManagerState::initialize(Some(SwfsSettings::default()))
                     .await
                     .expect("mount manager initialises");
                 MountManagerState::mount_manager().expect("manager is initialised")

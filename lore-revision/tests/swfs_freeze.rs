@@ -23,6 +23,7 @@ use lore_revision::fs::swfs::filesystem::SwfsFilesystem;
 use lore_revision::fs::swfs::mount_resources::MountResources;
 use lore_revision::fs::swfs::mount_resources::SwfsExecutionToken;
 use lore_revision::fs::swfs::paths::MountPath;
+use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::create_external_dir;
 use lore_revision::global::external_dir::resolve::resolve;
 use lore_revision::instance::InstanceId;
@@ -69,7 +70,7 @@ async fn mount_at(
     )
     .await
     .expect("premount resources");
-    SwfsInterface::mount(resources).expect("mount")
+    SwfsInterface::mount(resources, &SwfsSettings::default()).expect("mount")
 }
 
 /// Held by each test for as long as it mounts, so this binary's tests, which run in parallel,

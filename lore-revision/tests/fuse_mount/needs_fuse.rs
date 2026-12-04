@@ -2413,9 +2413,11 @@ async fn initialize_child() {
 
         let data = lore_revision::global::get_global_data_dir().expect("the global data directory");
         let before = reads_in(&data);
-        let restarted = lore_revision::fs::mount_manager::MountManager::initialize()
-            .await
-            .expect("a restarted service initialises");
+        let restarted = lore_revision::fs::mount_manager::MountManager::initialize(
+            lore_revision::global::SwfsSettings::default(),
+        )
+        .await
+        .expect("a restarted service initialises");
         assert!(
             restarted
                 .mounts()
@@ -2470,9 +2472,11 @@ async fn initialize_child() {
         )
         .expect("external dir");
         assert!(external.exists());
-        let cleaned = lore_revision::fs::mount_manager::MountManager::initialize()
-            .await
-            .expect("a service over a deleted mount point initialises");
+        let cleaned = lore_revision::fs::mount_manager::MountManager::initialize(
+            lore_revision::global::SwfsSettings::default(),
+        )
+        .await
+        .expect("a service over a deleted mount point initialises");
         assert!(cleaned.mounts().is_empty(), "{:?}", cleaned.mounts());
         assert!(!path.exists(), "the mount point is not recreated");
         assert!(!external.exists(), "the external directory is removed");

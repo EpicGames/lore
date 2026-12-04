@@ -15,6 +15,7 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
 use lore_revision::event::LoreEvent;
 use lore_revision::fs::mount_manager_state::MountManagerState;
+use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::external_dir_for_instance;
 use lore_revision::instance::InstanceId;
 use lore_revision::instance::LoreRepositoryInstanceMountState;
@@ -60,7 +61,7 @@ async fn install_empty_mount_manager() {
     static INSTALLED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     INSTALLED
         .get_or_init(|| async {
-            MountManagerState::initialize()
+            MountManagerState::initialize(Some(SwfsSettings::default()))
                 .await
                 .expect("an empty mount manager initializes");
         })

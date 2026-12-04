@@ -17,6 +17,7 @@ use crate::fs::swfs::api_interface::WrappedHandle;
 use crate::fs::swfs::api_interface::swfs_api::SWFSHandle;
 use crate::fs::swfs::mount_resources::MountResources;
 use crate::fs::swfs::paths::MountPath;
+use crate::global::SwfsSettings;
 use crate::instance::InstanceId;
 use crate::lore::RepositoryId;
 use crate::repository::DOT_LORE;
@@ -39,41 +40,43 @@ pub(crate) struct SwfsMount {
 pub struct SwfsMountManager {
     mounts: DashMap<MountPath, SwfsMount>,
     handles: DashMap<WrappedHandle, Arc<SwfsInterface>>,
-    /// Held across the check against [`Self::MOUNT_LIMIT`] and the mount that follows it, so two
+    /// Held across the check against the mount limit and the mount that follows it, so two
     /// instances created at once cannot both take the last place.
     creating: tokio::sync::Mutex<()>,
+    /// The instances past which the service refuses another, and what each mount asks of SWFS.
+    settings: SwfsSettings,
 }
 
 impl SwfsMountManager {
-    /// The most SWFS instances a service mounts. Fewer than the 256 mounts the SWFS driver
-    /// attaches, on purpose: each mount keeps threads and memory of its own in the service
-    /// whether or not it is in use (64 callback threads among them), so the limit guards the
-    /// service and the machine until it can be configured. Past the driver's own limit the
-    /// library parks the process that asks for one more, so the client hangs or loses its
-    /// connection with no way back; that limit is machine-wide, which this count of the
-    /// service's own mounts does not see.
-    pub(crate) const MOUNT_LIMIT: usize = 64;
-
-    pub(crate) fn new() -> Self {
+    /// A manager with no mount, which mounts as `settings` say.
+    #[lore_macro::test_pub]
+    pub(crate) fn new(settings: SwfsSettings) -> Self {
         Self {
             mounts: DashMap::new(),
             handles: DashMap::new(),
             creating: tokio::sync::Mutex::new(()),
+            settings,
         }
     }
 
-    /// A manager holding the mounts a start made of its registered instances, `found`, each
-    /// recorded once SWFS is ready. A later registration at a path displaces an earlier one, whose
-    /// mount is dropped unused.
+    /// The instances past which the service refuses another, and what each mount asks of SWFS.
+    pub(crate) fn settings(&self) -> &SwfsSettings {
+        &self.settings
+    }
+
+    /// A manager that mounts as `settings` say, holding the mounts a start made of its registered
+    /// instances, `found`, each recorded once SWFS is ready. A later registration at a path
+    /// displaces an earlier one, whose mount is dropped unused.
     pub(crate) async fn with_mounts(
         found: Vec<(MountPath, SwfsMount)>,
+        settings: SwfsSettings,
     ) -> Result<Self, MountManagerError> {
         let mut unique: Vec<(MountPath, SwfsMount)> = Vec::with_capacity(found.len());
         for mount in found {
             unique.retain(|(mount_path, _)| *mount_path != mount.0);
             unique.push(mount);
         }
-        let manager = Self::new();
+        let manager = Self::new(settings);
         for (mount_path, mount) in unique {
             mount
                 .interface
@@ -94,7 +97,7 @@ impl SwfsMountManager {
         &self,
         found: Vec<(MountPath, SwfsMount)>,
     ) -> Result<(), MountManagerError> {
-        let added = Box::pin(Self::with_mounts(found)).await?;
+        let added = Box::pin(Self::with_mounts(found, self.settings.clone())).await?;
         for (handle, interface) in added.handles {
             self.handles.insert(handle, interface);
         }
@@ -105,30 +108,35 @@ impl SwfsMountManager {
     }
 
     /// Mounts the registered instance `instance_id`, whose external directory is `external_dir`,
-    /// at `mount_path` through SWFS, without waiting for SWFS to be ready or recording the mount.
+    /// at `mount_path` through SWFS as `settings` say, without waiting for SWFS to be ready or
+    /// recording the mount.
     pub(crate) async fn mount_registered(
         instance_id: InstanceId,
         mount_path: MountPath,
         external_dir: &Path,
+        settings: &SwfsSettings,
     ) -> Result<Arc<SwfsInterface>, MountManagerError> {
         SwfsInterface::mount(
             MountResources::premount_instance(instance_id, mount_path, external_dir)
                 .await
                 .forward::<MountManagerError>("Failed gathering premount resources")?,
+            settings,
         )
         .forward::<MountManagerError>("Failed to mount")
     }
 
-    /// Refuses another SWFS instance once this service mounts [`Self::MOUNT_LIMIT`] of them.
+    /// Refuses another SWFS instance once this service mounts its limit of them
+    /// ([`SwfsSettings::mount_limit`]).
     pub fn refuse_past_mount_limit(&self) -> Result<(), NotSupported> {
         let mounted = self.mount_count();
-        if mounted < Self::MOUNT_LIMIT {
+        let limit = self.settings.mount_limit;
+        if mounted < limit {
             return Ok(());
         }
         Err(NotSupported {
             operation: format!(
-                "mounting another SWFS instance: this service already mounts {mounted}, the most \
-                 a Lore service mounts at once"
+                "mounting another SWFS instance: this service mounts {mounted}, and refuses \
+                 another past {limit}, its `[service.swfs] mount_limit`"
             ),
         })
     }
@@ -173,6 +181,7 @@ impl SwfsMountManager {
             )
             .await
             .forward::<MountManagerError>("Failed gathering premount resources")?,
+            &self.settings,
         )
         .forward::<MountManagerError>("Failed to mount")?;
         self.attach(
@@ -290,8 +299,13 @@ impl SwfsMountManager {
         mount_path: MountPath,
         record: Arc<MountRecord>,
     ) -> Result<(), MountManagerError> {
-        let interface =
-            Self::mount_registered(instance_id, mount_path.clone(), &record.external_dir).await?;
+        let interface = Self::mount_registered(
+            instance_id,
+            mount_path.clone(),
+            &record.external_dir,
+            &self.settings,
+        )
+        .await?;
         self.attach(
             mount_path,
             SwfsMount {

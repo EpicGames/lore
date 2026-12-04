@@ -20,8 +20,10 @@ use lore_base::test_util::TempFile;
 use lore_revision::fs::mount_manager::MountManager;
 #[cfg(target_os = "linux")]
 use lore_revision::fs::mount_manager::MountManagerError;
+use lore_revision::fs::swfs::mount_manager::SwfsMountManager;
 #[cfg(target_os = "linux")]
 use lore_revision::fs::swfs::paths::MountPath;
+use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::external_dir_for_instance;
 use lore_revision::instance::InstanceId;
 use lore_revision::instance::register_instance;
@@ -430,6 +432,19 @@ fn a_path_nothing_is_mounted_at_names_no_instance() {
     assert!(manager.mounts().is_empty());
 }
 
+/// A manager that mounts as many SWFS instances as its limit, here none, refuses another, and one
+/// below its limit doesn't.
+#[test]
+fn an_swfs_manager_at_its_mount_limit_refuses_another_instance() {
+    let at_its_limit = SwfsMountManager::new(SwfsSettings {
+        mount_limit: 0,
+        ..SwfsSettings::default()
+    });
+    assert!(at_its_limit.refuse_past_mount_limit().is_err());
+    let below_its_limit = SwfsMountManager::new(SwfsSettings::default());
+    assert!(below_its_limit.refuse_past_mount_limit().is_ok());
+}
+
 /// Checks a mount just made at `path` against the stops, as a create or a remount does.
 #[cfg(target_os = "linux")]
 async fn check_against_the_stops(
@@ -498,7 +513,7 @@ async fn a_stop_that_went_ahead_refuses_mounts_after_one_alongside_it_was_refuse
 async fn closing_a_manager_with_no_mounts_succeeds() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            let manager = MountManager::initialize()
+            let manager = MountManager::initialize(SwfsSettings::default())
                 .await
                 .expect("a manager with no stores registered initializes");
             assert!(manager.mounts().is_empty());
@@ -692,7 +707,7 @@ async fn a_start_with_no_virtual_instance_takes_no_access_to_the_external_root()
                 .expect("registration flushes to disk");
             drop(repository);
 
-            let manager = MountManager::initialize()
+            let manager = MountManager::initialize(SwfsSettings::default())
                 .await
                 .expect("the start succeeds");
 
@@ -741,7 +756,9 @@ async fn a_start_refused_access_to_the_external_root_skips_every_virtual_instanc
                 lore_revision::global::get_global_data_dir().expect("the global data directory");
             assert!(try_exclusive(&data).expect("attempt"));
 
-            let manager = MountManager::initialize().await.expect("the start goes on");
+            let manager = MountManager::initialize(SwfsSettings::default())
+                .await
+                .expect("the start goes on");
             assert!(manager.mounts().is_empty());
             assert!(
                 external.join(DOT_LORE).is_dir(),
@@ -749,7 +766,9 @@ async fn a_start_refused_access_to_the_external_root_skips_every_virtual_instanc
             );
 
             release_exclusive(&data).expect("shared access is taken");
-            MountManager::initialize().await.expect("the start goes on");
+            MountManager::initialize(SwfsSettings::default())
+                .await
+                .expect("the start goes on");
             assert!(
                 !external.exists(),
                 "a start holding shared access removes it"
@@ -774,16 +793,17 @@ async fn an_instance_the_skip_answers_for_is_left_as_it_is() {
     let mut state =
         lore_revision::global::external_dir::resolve::resolve().expect("resolve the external root");
 
-    let (mounted, pending, _, _) =
-        MountManager::mounts_of_entries_skipping(registry.entries(), &mut state, |path| {
-            path == Path::new(mounted_path)
-        })
+    let (mounted, pending, _, _) = MountManager::mounts_of_entries_skipping(
+        registry.entries(),
+        &mut state,
+        |path| path == Path::new(mounted_path),
+        Some(&SwfsSettings::default()),
+    )
+    .await
+    .expect("the instances");
+    let (_, kept, _, _) = MountManager::mounts_of_entries(registry.entries(), &mut state)
         .await
         .expect("the instances");
-    let (_, kept, _, _) =
-        MountManager::mounts_of_entries_skipping(registry.entries(), &mut state, |_| false)
-            .await
-            .expect("the instances");
 
     assert!(mounted.is_empty());
     assert!(pending.is_empty());
@@ -821,10 +841,14 @@ async fn the_registered_mounts_come_with_what_interrupted_clones_left_removed() 
         ));
     std::fs::write(&stray_lock, b"").expect("a lock file no clone holds");
 
-    let (mounted, pending) =
-        MountManager::registered_mounts(registry.entries(), &mut state, |_| false)
-            .await
-            .expect("the mounts");
+    let (mounted, pending) = MountManager::registered_mounts(
+        registry.entries(),
+        &mut state,
+        |_| false,
+        Some(&SwfsSettings::default()),
+    )
+    .await
+    .expect("the mounts");
 
     assert!(mounted.is_empty() && pending.is_empty());
     assert!(
@@ -874,7 +898,7 @@ async fn the_mounting_of_a_root_waiting_for_a_move_opens_no_store() {
 
     let found = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        MountManager::mounts_of_entries_skipping(registry.entries(), &mut state, |_| false),
+        MountManager::mounts_of_entries(registry.entries(), &mut state),
     )
     .await
     .expect("the mounting answers without waiting for the store");

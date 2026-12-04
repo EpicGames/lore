@@ -14,6 +14,7 @@ use lore_base::fs::lock::FSLock;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
 use lore_revision::fs::mount_manager::MountManager;
+use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::marker::Marker;
 use lore_revision::global::external_dir::record::MoveKind;
 use lore_revision::global::external_dir::record::MovePhase;
@@ -146,7 +147,7 @@ async fn a_recovered_root_mounts_its_swfs_instances_into_the_running_manager() {
                 recover_at_start(&global, std::time::Duration::ZERO).await,
                 AtStart::Retry
             );
-            let manager = Box::pin(MountManager::initialize())
+            let manager = Box::pin(MountManager::initialize(SwfsSettings::default()))
                 .await
                 .expect("the manager starts");
             assert!(

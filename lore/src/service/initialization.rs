@@ -11,6 +11,7 @@ use lore_error_set::ForwardAny;
 use lore_error_set::error_set;
 use lore_revision::event::LoreErrorDetail;
 use lore_revision::fs::mount_manager_state::MountManagerState;
+use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::recovery::AtStartFound;
 use lore_revision::global::external_dir::recovery::examine_at_start;
 use lore_revision::global::external_dir::recovery::recover_at_start;
@@ -57,6 +58,7 @@ pub(crate) fn push_service_log(service_state: &ServiceStateImpl, event: &LoreEve
 pub async fn initialize_service(
     globals: LoreGlobalArgs,
     service_state: Arc<ServiceStateImpl>,
+    swfs_settings: Option<SwfsSettings>,
 ) -> Result<bool, ServiceInitializationError> {
     mark_running_as_service();
     lore_revision::store::immutable::set_background_flush_delay(SERVICE_STORE_FLUSH_SECONDS);
@@ -68,7 +70,7 @@ pub async fn initialize_service(
         .scope(execution, async move {
             let background = recover_before_mounting().await;
             let detail = LoreErrorDetail::from_result(
-                &MountManagerState::initialize()
+                &MountManagerState::initialize(swfs_settings)
                     .await
                     .forward_any::<ServiceInitializationError>(
                         "Failed initializing mounted repositories",

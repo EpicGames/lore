@@ -3,6 +3,7 @@ import re
 import sys
 import time
 import typing
+from pathlib import Path
 
 import pytest
 from error_types import (
@@ -166,19 +167,35 @@ def test_swfs_instance_is_refused_inside_another_repository(
         )
 
 
-# The most SWFS instances a service mounts, `MountManager::MOUNT_LIMIT`.
-SWFS_MOUNT_LIMIT = 64
+# The SWFS instances past which the test's service refuses another, in place of the default of
+# 64, so that the test reaches the limit in a few clones.
+SWFS_MOUNT_LIMIT = 4
+
+
+def _start_service_with_swfs_settings(
+    lore_service_runner, global_dir_name, settings: str
+):
+    """Starts the test's service with `settings` as the `[service.swfs]` table of its global
+    config, which a service reads when it starts."""
+    config = Path(global_dir_name) / "config" / "config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(f"[service.swfs]\n{settings}\n", encoding="utf-8")
+    lore_service_runner.start()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
 @pytest.mark.swfs
 @pytest.mark.smoke
 def test_swfs_refuses_an_instance_past_the_mount_limit(
-    new_lore_repo, background_lore_service, global_dir_name
+    new_lore_repo, lore_service_runner, global_dir_name
 ):
     """Each SWFS mount keeps threads and memory of its own in the service, so the service
     refuses another SWFS instance, cloned or created, once it mounts its limit of them, before
-    any of the instance is made."""
+    any of the instance is made. The limit is the `[service.swfs] mount_limit` the service read
+    when it started."""
+    _start_service_with_swfs_settings(
+        lore_service_runner, global_dir_name, f"mount_limit = {SWFS_MOUNT_LIMIT}"
+    )
     # A plain repository, named so even under --all-swfs, so that only the clones count.
     source = new_lore_repo(
         create_repo=False, environment_vars=LORE_SERVICE_ENVIRONMENT.copy()
@@ -327,6 +344,75 @@ def test_swfs_created_instance_actually_mounted(new_lore_repo, lore_service_runn
     _assert_mounted_across_restart(
         lore_service_runner, plain_repo, swfs_repo, file_contents
     )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param("num_callback_threads = 0", id="callbacks-on-the-write-pool"),
+        pytest.param(
+            "num_write_threads = 1\nnum_callback_threads = 0",
+            id="callbacks-on-the-work-thread",
+        ),
+        pytest.param(
+            "read_files = false\nprefetch_mode = 2\nprefetch_max_jobs = 0\n"
+            "prefetch_spread = false",
+            id="a-file-at-a-time-fetched-when-listed",
+        ),
+        pytest.param(
+            "num_write_threads = 64\nnum_callback_threads = 1\nprefetch_mode = 0",
+            id="nothing-fetched-ahead",
+        ),
+    ],
+)
+def test_swfs_mount_serves_its_files_under_other_swfs_settings(
+    new_lore_repo, lore_service_runner, global_dir_name, settings
+):
+    """A mount made with `[service.swfs]` settings other than the defaults serves the files of
+    its instance, when it is cloned and when a restarted service mounts it again."""
+    _start_service_with_swfs_settings(lore_service_runner, global_dir_name, settings)
+
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    file_contents = _random_files()
+    original_repo.write_commit_push("test message", file_contents)
+
+    swfs_repo = _swfs_clone(original_repo)
+
+    _assert_mounted_across_restart(
+        lore_service_runner, original_repo, swfs_repo, file_contents
+    )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_service_mounts_no_instance_while_its_global_config_cannot_be_read(
+    new_lore_repo, lore_service_runner, global_dir_name
+):
+    """A service that cannot read the global config has no `[service.swfs]` settings to mount
+    with, so it starts and leaves the registered SWFS instances unmounted, and mounts them once
+    it starts with a config it can read."""
+    lore_service_runner.start()
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    file_contents = _random_files()
+    original_repo.write_commit_push("test message", file_contents)
+    swfs_repo = _swfs_clone(original_repo)
+    lore_service_runner.terminate()
+
+    config = Path(global_dir_name) / "config" / "config.toml"
+    readable = config.read_text(encoding="utf-8") if config.exists() else ""
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('[service.swfs]\nmount_limit = "four"\n', encoding="utf-8")
+    lore_service_runner.start()
+    assert not os.path.exists(swfs_repo.path)
+    lore_service_runner.terminate()
+
+    config.write_text(readable, encoding="utf-8")
+    lore_service_runner.start()
+    _repositories_match_files(original_repo, swfs_repo, file_contents)
 
 
 def _random_files() -> dict[str, bytes]:

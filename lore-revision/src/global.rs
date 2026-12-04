@@ -4,6 +4,7 @@ pub mod external_dir;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::ffi::c_int;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -98,9 +99,157 @@ pub struct ServiceConfig {
     /// is using it, so that the next command reuses it rather than connecting
     /// again. Unset is [`DEFAULT_IDLE_CONNECTION_TIMEOUT`].
     pub idle_connection_timeout: Option<u64>,
+    /// How the service mounts SWFS instances, under `[service.swfs]`. A table that sets nothing
+    /// isn't written on save.
+    #[serde(skip_serializing_if = "SwfsConfig::is_empty")]
+    pub swfs: SwfsConfig,
     /// Keys this version doesn't know, with their values, written back on save.
     #[serde(flatten)]
     unknown_keys: toml::Table,
+}
+
+/// How the service mounts SWFS instances, under `[service.swfs]`: how many it mounts before it
+/// refuses another, and what each mount asks of SWFS (`SWFSInit` in `swfs.h`). An unset key takes the value
+/// [`SwfsSettings::default`] gives it. The service reads the table when it starts.
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct SwfsConfig {
+    /// The SWFS instances past which the service refuses to clone or create another, at most
+    /// 256. A starting service mounts every registered instance, however many.
+    pub mount_limit: Option<i64>,
+    /// Threads of a mount's pool for data writes, from 1 to 64.
+    pub num_write_threads: Option<i64>,
+    /// Threads of a mount's own for SWFS's callbacks, at most 64. With 0 the callbacks share the
+    /// pool for data writes, and where that pool is one thread they run on SWFS's work thread,
+    /// so a callback that waits holds up the whole mount.
+    pub num_callback_threads: Option<i64>,
+    /// Whether SWFS asks for the files it fetches ahead as batches of reads, rather than a file
+    /// at a time.
+    pub read_files: Option<bool>,
+    /// When SWFS fetches a directory's small files ahead of their first read: 0 never, 1 when
+    /// the first of them is read, 2 also when the directory is listed.
+    pub prefetch_mode: Option<i64>,
+    /// Directories whose files a mount fetches ahead at once, at most 64. SWFS takes 0 as 16.
+    pub prefetch_max_jobs: Option<i64>,
+    /// Whether, with `prefetch_mode` 1, a first read in a second directory of one parent fetches
+    /// the small files of every listed directory below that parent.
+    pub prefetch_spread: Option<bool>,
+    /// Keys this version doesn't know, with their values, written back on save.
+    #[serde(flatten)]
+    unknown_keys: toml::Table,
+}
+
+impl SwfsConfig {
+    /// Whether the table holds no key, known or not.
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The mounts the SWFS driver attaches, machine-wide. Past it the SWFS library parks the process
+/// that asks for one more.
+const SWFS_MAX_MOUNT_LIMIT: i64 = 256;
+/// The most threads SWFS takes for a mount's callbacks, and the most directories it fetches ahead
+/// at once. Lore holds the pool for data writes, which SWFS gives no limit for, to it too.
+const SWFS_MAX_THREADS: i64 = 64;
+/// The highest `SWFSInit::prefetch_mode`.
+const SWFS_MAX_PREFETCH_MODE: i64 = 2;
+
+/// The `[service.swfs]` settings as the SWFS mounts of a service read them, each within the
+/// range SWFS takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwfsSettings {
+    /// The SWFS instances past which the service refuses another.
+    pub mount_limit: usize,
+    /// `SWFSInit::num_write_threads`.
+    pub num_write_threads: c_int,
+    /// `SWFSInit::num_callback_threads`.
+    pub num_callback_threads: c_int,
+    /// Whether a mount gives SWFS `SWFSInit::read_files`.
+    pub read_files: bool,
+    /// `SWFSInit::prefetch_mode`.
+    pub prefetch_mode: c_int,
+    /// `SWFSInit::prefetch_max_jobs`.
+    pub prefetch_max_jobs: c_int,
+    /// `SWFSInit::prefetch_spread`.
+    pub prefetch_spread: bool,
+}
+
+impl SwfsSettings {
+    /// The settings `config` gives, with the default for each key it leaves unset, and the keys
+    /// whose value lay outside its range and was brought to the nearest end of it.
+    pub fn from_config(config: &SwfsConfig) -> (Self, Vec<&'static str>) {
+        let default = Self::default();
+        let mut out_of_range = Vec::new();
+        let mut within = |key, value: Option<i64>, min: i64, max: i64| {
+            let value = value?;
+            let clamped = value.clamp(min, max);
+            if clamped != value {
+                out_of_range.push(key);
+            }
+            Some(clamped)
+        };
+        // Each is within its range, of at most 256, which fits.
+        let or = |value: Option<i64>, default| value.map_or(default, |value| value as c_int);
+        let num_write_threads = within(
+            "num_write_threads",
+            config.num_write_threads,
+            1,
+            SWFS_MAX_THREADS,
+        );
+        let num_callback_threads = within(
+            "num_callback_threads",
+            config.num_callback_threads,
+            0,
+            SWFS_MAX_THREADS,
+        );
+        let prefetch_mode = within(
+            "prefetch_mode",
+            config.prefetch_mode,
+            0,
+            SWFS_MAX_PREFETCH_MODE,
+        );
+        let prefetch_max_jobs = within(
+            "prefetch_max_jobs",
+            config.prefetch_max_jobs,
+            0,
+            SWFS_MAX_THREADS,
+        );
+        let mount_limit = within("mount_limit", config.mount_limit, 0, SWFS_MAX_MOUNT_LIMIT);
+        let settings = Self {
+            mount_limit: mount_limit.map_or(default.mount_limit, |limit| limit as usize),
+            num_write_threads: or(num_write_threads, default.num_write_threads),
+            num_callback_threads: or(num_callback_threads, default.num_callback_threads),
+            read_files: config.read_files.unwrap_or(default.read_files),
+            prefetch_mode: or(prefetch_mode, default.prefetch_mode),
+            prefetch_max_jobs: or(prefetch_max_jobs, default.prefetch_max_jobs),
+            prefetch_spread: config.prefetch_spread.unwrap_or(default.prefetch_spread),
+        };
+        (settings, out_of_range)
+    }
+}
+
+impl Default for SwfsSettings {
+    /// For a remote that is slow to answer. Callbacks run on threads of their own, as many as
+    /// SWFS takes, so one that waits on the remote holds up neither SWFS's work thread nor its
+    /// data writes. SWFS asks for a directory's small files as a batch when the first of them is
+    /// read, with those of the directories beside it once a second directory is read from.
+    ///
+    /// The mount limit is fewer than the 256 mounts the SWFS driver attaches: each mount keeps
+    /// threads and memory of its own in the service whether or not it is in use, its callback
+    /// threads among them, and the driver's limit is machine-wide, which a count of the service's
+    /// own mounts does not see.
+    fn default() -> Self {
+        Self {
+            mount_limit: 64,
+            num_write_threads: 2,
+            num_callback_threads: SWFS_MAX_THREADS as c_int,
+            read_files: true,
+            prefetch_mode: 1,
+            prefetch_max_jobs: SWFS_MAX_THREADS as c_int,
+            prefetch_spread: true,
+        }
+    }
 }
 
 /// Settings for authentication, under `[auth]`.

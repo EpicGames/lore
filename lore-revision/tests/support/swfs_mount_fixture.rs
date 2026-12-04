@@ -34,6 +34,7 @@ use lore_revision::fs::swfs::file::SwfsFileArray;
 use lore_revision::fs::swfs::mount_resources::SwfsExecutionToken;
 use lore_revision::fs::swfs::paths::MountPath;
 use lore_revision::fs::swfs::served_tree::ServedTree;
+use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::canonical_global;
 use lore_revision::global::external_dir::create_external_dir;
 use lore_revision::global::external_dir::resolve::resolve;
@@ -249,7 +250,7 @@ pub async fn with_mount_serving(
         .scope(execution_in(global.path()), async {
             // Mounted by the mount manager, as a service mounts an instance: SWFS's callbacks
             // find their mount through it.
-            MountManagerState::initialize()
+            MountManagerState::initialize(Some(SwfsSettings::default()))
                 .await
                 .expect("the mount manager");
             let manager = MountManagerState::mount_manager().expect("the mount manager");

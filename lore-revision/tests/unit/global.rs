@@ -80,6 +80,39 @@ async fn keys_it_does_not_know_survive_a_save() {
     assert_eq!(saved_table(&path), expected);
 }
 
+/// A save writes no `[service.swfs]` table for a config that sets nothing in it, and writes back
+/// the keys of the table it doesn't know.
+#[tokio::test]
+async fn a_save_writes_the_swfs_table_only_where_it_holds_a_key() {
+    let (_dir, path) = config_file("");
+    let (config, lock) = GlobalConfig::load_locked_from_path(&path)
+        .await
+        .expect("the config must load");
+    config
+        .save_at_path(lock, &path)
+        .await
+        .expect("the config must save");
+    assert_eq!(
+        saved_table(&path)
+            .get("service")
+            .and_then(|service| service.get("swfs")),
+        None
+    );
+
+    let (_dir, path) = config_file("[service.swfs]\nfuture_swfs_setting = 7\n");
+    let (config, lock) = GlobalConfig::load_locked_from_path(&path)
+        .await
+        .expect("the config must load");
+    config
+        .save_at_path(lock, &path)
+        .await
+        .expect("the config must save");
+    assert_eq!(
+        saved_table(&path)["service"]["swfs"]["future_swfs_setting"].as_integer(),
+        Some(7)
+    );
+}
+
 /// A new default path for a remote that already has one keeps that entry's other keys.
 #[tokio::test]
 async fn a_new_default_shared_store_path_keeps_the_keys_it_does_not_know() {
@@ -139,6 +172,14 @@ fn a_fully_populated_config_survives_a_round_trip() {
         .expect("the shared store path must be settable");
     config.service.executable = Some("/opt/lore/1.9/bin/lore".to_string());
     config.service.idle_connection_timeout = Some(42);
+    let swfs = &mut config.service.swfs;
+    swfs.mount_limit = Some(4);
+    swfs.num_write_threads = Some(3);
+    swfs.num_callback_threads = Some(8);
+    swfs.read_files = Some(false);
+    swfs.prefetch_mode = Some(2);
+    swfs.prefetch_max_jobs = Some(5);
+    swfs.prefetch_spread = Some(false);
     config.auth.store = Some(AuthStore::Fallback);
     config.auth.path = Some("tokens".to_string());
 
@@ -150,10 +191,150 @@ fn a_fully_populated_config_survives_a_round_trip() {
         read.service_idle_connection_timeout(),
         Duration::from_secs(42)
     );
+    assert_eq!(
+        SwfsSettings::from_config(&read.service.swfs),
+        (
+            SwfsSettings {
+                mount_limit: 4,
+                num_write_threads: 3,
+                num_callback_threads: 8,
+                read_files: false,
+                prefetch_mode: 2,
+                prefetch_max_jobs: 5,
+                prefetch_spread: false,
+            },
+            Vec::new()
+        )
+    );
     assert!(read.use_shared_store_automatically());
     assert_eq!(read.all_default_shared_stores().count(), 1);
     assert_eq!(read.auth.store, Some(AuthStore::Fallback));
     assert_eq!(read.auth.path.as_deref(), Some("tokens"));
+}
+
+/// The SWFS settings a config whose `[service.swfs]` table is `table` gives, and the keys it
+/// names as out of range.
+fn swfs_settings_of(table: &str) -> (SwfsSettings, Vec<&'static str>) {
+    let config: GlobalConfig =
+        toml::from_str(&format!("[service.swfs]\n{table}")).expect("readable");
+    SwfsSettings::from_config(&config.service.swfs)
+}
+
+#[test]
+fn swfs_settings_take_their_defaults_where_the_config_names_none() {
+    assert_eq!(
+        SwfsSettings::from_config(&GlobalConfig::default().service.swfs),
+        (SwfsSettings::default(), Vec::new())
+    );
+    let partial = swfs_settings_of("mount_limit = 4\n");
+    assert_eq!(
+        partial,
+        (
+            SwfsSettings {
+                mount_limit: 4,
+                ..SwfsSettings::default()
+            },
+            Vec::new()
+        )
+    );
+}
+
+#[test]
+fn swfs_settings_read_every_key_of_the_table() {
+    let (settings, out_of_range) = swfs_settings_of(
+        "mount_limit = 0\nnum_write_threads = 1\nnum_callback_threads = 0\nread_files = false\n\
+         prefetch_mode = 2\nprefetch_max_jobs = 0\nprefetch_spread = false\n",
+    );
+    assert_eq!(
+        settings,
+        SwfsSettings {
+            mount_limit: 0,
+            num_write_threads: 1,
+            num_callback_threads: 0,
+            read_files: false,
+            prefetch_mode: 2,
+            prefetch_max_jobs: 0,
+            prefetch_spread: false,
+        }
+    );
+    assert_eq!(out_of_range, Vec::<&str>::new());
+}
+
+#[test]
+fn swfs_settings_take_the_ends_of_their_ranges() {
+    let (settings, out_of_range) = swfs_settings_of(
+        "mount_limit = 256\nnum_write_threads = 64\nnum_callback_threads = 64\n\
+         prefetch_max_jobs = 64\n",
+    );
+    assert_eq!(
+        settings,
+        SwfsSettings {
+            mount_limit: 256,
+            num_write_threads: 64,
+            num_callback_threads: 64,
+            prefetch_max_jobs: 64,
+            ..SwfsSettings::default()
+        }
+    );
+    assert_eq!(out_of_range, Vec::<&str>::new());
+}
+
+#[test]
+fn swfs_settings_outside_their_range_are_brought_into_it_and_named() {
+    let (settings, out_of_range) = swfs_settings_of(
+        "mount_limit = 257\nnum_write_threads = 0\nnum_callback_threads = 65\n\
+         prefetch_mode = 3\nprefetch_max_jobs = 4294967296\n",
+    );
+    assert_eq!(
+        settings,
+        SwfsSettings {
+            mount_limit: 256,
+            num_write_threads: 1,
+            num_callback_threads: 64,
+            prefetch_mode: 2,
+            prefetch_max_jobs: 64,
+            ..SwfsSettings::default()
+        }
+    );
+    assert_eq!(
+        out_of_range,
+        [
+            "num_write_threads",
+            "num_callback_threads",
+            "prefetch_mode",
+            "prefetch_max_jobs",
+            "mount_limit"
+        ]
+    );
+}
+
+#[test]
+fn negative_swfs_settings_are_brought_to_the_low_end_of_their_range_and_named() {
+    let (settings, out_of_range) = swfs_settings_of(
+        "mount_limit = -1\nnum_write_threads = -1\nnum_callback_threads = -1\n\
+         prefetch_mode = -1\nprefetch_max_jobs = -1\n",
+    );
+    assert_eq!(
+        settings,
+        SwfsSettings {
+            mount_limit: 0,
+            num_write_threads: 1,
+            num_callback_threads: 0,
+            prefetch_mode: 0,
+            prefetch_max_jobs: 0,
+            ..SwfsSettings::default()
+        }
+    );
+    assert_eq!(
+        out_of_range,
+        [
+            "num_write_threads",
+            "num_callback_threads",
+            "prefetch_mode",
+            "prefetch_max_jobs",
+            "mount_limit"
+        ]
+    );
 }
 
 #[test]

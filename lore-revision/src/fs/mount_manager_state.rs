@@ -8,6 +8,7 @@ use parking_lot::RwLock;
 
 use crate::fs::mount_manager::MountManager;
 use crate::fs::mount_manager::MountManagerError;
+use crate::global::SwfsSettings;
 
 static MOUNT_MANAGER_STATE: LazyLock<RwLock<MountManagerState>> =
     LazyLock::new(|| RwLock::new(MountManagerState::make_global()));
@@ -22,8 +23,9 @@ impl MountManagerState {
     }
 
     /// Only meant to be called from a single place during startup so that `MountManager` isn't
-    /// created twice if two threads run this concurrently.
-    pub async fn initialize() -> Result<(), MountManagerError> {
+    /// created twice if two threads run this concurrently. With no `swfs_settings`, where the
+    /// start could not read them, no registered SWFS instance is mounted.
+    pub async fn initialize(swfs_settings: Option<SwfsSettings>) -> Result<(), MountManagerError> {
         {
             let manager = MOUNT_MANAGER_STATE.read();
             if manager.manager.is_some() {
@@ -32,7 +34,10 @@ impl MountManagerState {
                 ));
             }
         }
-        let manager = MountManager::initialize().await?;
+        let manager = match swfs_settings {
+            Some(swfs_settings) => MountManager::initialize(swfs_settings).await?,
+            None => MountManager::initialize_without_swfs_settings().await?,
+        };
         MOUNT_MANAGER_STATE.write().manager = Some(manager);
         Ok(())
     }

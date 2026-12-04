@@ -31,6 +31,7 @@ use crate::fs::swfs::mount_resources::SwfsExecutionToken;
 use crate::fs::swfs::operation_lock::OperationGuard;
 use crate::fs::swfs::operation_lock::OperationLock;
 use crate::fs::swfs::paths::RelativePathKey;
+use crate::global::SwfsSettings;
 use crate::service_state::ServiceStateImpl;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -248,7 +249,10 @@ impl SwfsInterface {
     ) -> Result<OperationGuard, SwfsInterfaceError> {
         Err(Self::no_swfs_error())
     }
-    pub fn mount(_resources: MountResources) -> Result<Arc<Self>, SwfsInterfaceError> {
+    pub fn mount(
+        _resources: MountResources,
+        _settings: &SwfsSettings,
+    ) -> Result<Arc<Self>, SwfsInterfaceError> {
         Err(Self::no_swfs_error())
     }
     pub fn frozen_files(&self) -> Result<Vec<FrozenFile>, SwfsInterfaceError> {
@@ -667,11 +671,34 @@ mod swfs_impl {
             )
         }
 
-        /// Threads SWFS makes its `read_file`, `read_files` and `fill_dir_begin` callbacks on, and
-        /// directories whose files it fetches at once. 64 is the most SWFS takes of either.
-        const SWFS_CALLBACK_THREADS: c_int = 64;
+        /// What a mount asks of SWFS as `settings` say, in an `SWFSInit` whose other fields are
+        /// zero, which leaves each of them off.
+        #[lore_macro::test_pub]
+        fn init_of(settings: &SwfsSettings) -> SWFSInit {
+            SWFSInit {
+                num_write_threads: settings.num_write_threads,
+                num_callback_threads: settings.num_callback_threads,
+                read_files: if settings.read_files {
+                    Some(swfs_c_read_files)
+                } else {
+                    None
+                },
+                prefetch_mode: settings.prefetch_mode,
+                prefetch_max_jobs: settings.prefetch_max_jobs,
+                prefetch_spread: c_int::from(settings.prefetch_spread),
+                // `dir_readahead` stays off. With it SWFS asks for listings nobody opened, and the
+                // mount's record of the listings SWFS holds, which says what a thaw describes,
+                // doesn't match what SWFS keeps: a sync that shrinks a file nobody has listed
+                // leaves the file at its old size (`test_swfs_sync_shrinks_a_file_never_listed`).
+                ..unsafe { std::mem::zeroed::<SWFSInit>() }
+            }
+        }
 
-        pub fn mount(resources: MountResources) -> Result<Arc<Self>, SwfsInterfaceError> {
+        /// Mounts `resources` through SWFS, asking of it what `settings` say.
+        pub fn mount(
+            resources: MountResources,
+            settings: &SwfsSettings,
+        ) -> Result<Arc<Self>, SwfsInterfaceError> {
             let mut init = SWFSInit {
                 name: resources.name_nul_terminated.as_ptr(),
                 write_dir: resources.write_path_nul_terminated.as_ptr(),
@@ -686,25 +713,7 @@ mod swfs_impl {
                     notify_move: Some(swfs_c_notify_move),
                     notify_delete: Some(swfs_c_notify_delete),
                 },
-                // SWFS takes anything below 1 as 1, writing synchronously; 2 was its default before
-                // it said so.
-                num_write_threads: 2,
-                // For a remote that is slow to answer (`swfs.h`). Callbacks run on threads of
-                // their own, so one that waits on the remote holds up neither SWFS's work thread
-                // nor its data writes. SWFS asks for a directory's small files when the first of
-                // them is read (`prefetch_mode`), with those of the directories beside it once a
-                // second directory is read from (`prefetch_spread`).
-                //
-                // `dir_readahead` stays off. With it SWFS asks for listings nobody opened, and the
-                // mount's record of the listings SWFS holds, which says what a thaw describes, no
-                // longer matched what SWFS kept: a sync that shrank a file nobody had listed left
-                // the file at its old size (`test_swfs_sync_shrinks_a_file_never_listed`).
-                num_callback_threads: Self::SWFS_CALLBACK_THREADS,
-                read_files: Some(swfs_c_read_files),
-                prefetch_mode: 1,
-                prefetch_max_jobs: Self::SWFS_CALLBACK_THREADS,
-                prefetch_spread: 1,
-                ..unsafe { std::mem::zeroed::<SWFSInit>() }
+                ..Self::init_of(settings)
             };
 
             unsafe {

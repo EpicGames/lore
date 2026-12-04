@@ -26,6 +26,7 @@ use crate::fs::swfs::filesystem::SwfsFilesystem;
 use crate::fs::swfs::mount_manager::SwfsMount;
 use crate::fs::swfs::mount_manager::SwfsMountManager;
 use crate::fs::swfs::paths::MountPath;
+use crate::global::SwfsSettings;
 use crate::global::external_dir::access::resolve_shared_in;
 use crate::global::external_dir::canonical_global;
 use crate::global::external_dir::resolve::Availability;
@@ -92,17 +93,20 @@ type RegisteredInstances = Option<BTreeSet<InstanceId>>;
 
 pub struct MountManager {
     swfs: SwfsMountManager,
+    /// Whether the service mounts the SWFS instances registered with it: not where its start
+    /// could not read the `[service.swfs]` settings they are mounted with.
+    mounts_registered_swfs: bool,
     #[cfg(target_os = "linux")]
     fuse: FuseMountManager,
 }
 
 impl MountManager {
-    /// Mounts the SWFS instances of every store in `entries` and finds its FUSE instances, which
-    /// are mounted once the manager exists, and the instances registered in them, in the external
-    /// root `state` a start resolved once for them all. A store that cannot be opened or listed, a
-    /// registration that can't be read, and an instance whose external directory is unknown or
-    /// whose config cannot be read, are logged and skipped rather than stopping the rest, and no
-    /// external directory is removed for them.
+    /// Mounts the SWFS instances of every store in `entries`, as `swfs_settings` say, or none of
+    /// them where there are no settings, and finds its FUSE instances, which are mounted once the manager exists, and the instances registered in
+    /// them, in the external root `state` a start resolved once for them all. A store that cannot
+    /// be opened or listed, a registration that can't be read, and an instance whose external
+    /// directory is unknown or whose config cannot be read, are logged and skipped rather than
+    /// stopping the rest, and no external directory is removed for them.
     ///
     /// At the first virtual instance found, `state` is resolved again under shared access, and
     /// whether it was is returned. Where shared access is refused, no virtual instance is mounted,
@@ -114,6 +118,7 @@ impl MountManager {
         entries: &[SharedStoreRegistryEntry],
         state: &mut RootState,
         skip: impl Fn(&Path) -> bool,
+        swfs_settings: Option<&SwfsSettings>,
     ) -> Result<
         (
             FoundSwfsMounts,
@@ -220,6 +225,14 @@ impl MountManager {
                         });
                     }
                     VfsType::Swfs => {
+                        let Some(swfs_settings) = swfs_settings else {
+                            lore_warn!(
+                                "Not mounting the SWFS instance at {}: the global config, \
+                                 which holds the [service.swfs] settings, could not be read",
+                                instance.path
+                            );
+                            continue;
+                        };
                         let mount_path =
                             MountPath::new(Path::new(&instance.path))
                                 .forward::<MountManagerError>("Failed to make mount path")?;
@@ -231,6 +244,7 @@ impl MountManager {
                             instance.instance_id,
                             mount_path.clone(),
                             &record.external_dir,
+                            swfs_settings,
                         )
                         .await?;
                         swfs.push((
@@ -252,36 +266,37 @@ impl MountManager {
         Ok((swfs, pending_fuse, registered, shared))
     }
 
-    /// As [`Self::mounts_of_entries_skipping`], skipping no instance.
+    /// As [`Self::mounts_of_entries_skipping`], skipping no instance and mounting as the default
+    /// SWFS settings say.
     #[cfg(feature = "test-util")]
-    pub fn mounts_of_entries(
+    pub async fn mounts_of_entries(
         entries: &[SharedStoreRegistryEntry],
         state: &mut RootState,
-    ) -> impl Future<
-        Output = Result<
-            (
-                FoundSwfsMounts,
-                Vec<PendingFuseMount>,
-                RegisteredInstances,
-                bool,
-            ),
-            MountManagerError,
-        >,
+    ) -> Result<
+        (
+            FoundSwfsMounts,
+            Vec<PendingFuseMount>,
+            RegisteredInstances,
+            bool,
+        ),
+        MountManagerError,
     > {
-        Self::mounts_of_entries_skipping(entries, state, |_| false)
+        Self::mounts_of_entries_skipping(entries, state, |_| false, Some(&SwfsSettings::default()))
+            .await
     }
 
-    /// The mounts [`Self::mounts_of_entries_skipping`] finds in `entries` with `skip`, in the
-    /// external root `state`, with what interrupted clones left among its external directories
-    /// removed once they are read under shared access.
+    /// The mounts [`Self::mounts_of_entries_skipping`] finds in `entries` with `skip` and
+    /// `swfs_settings`, in the external root `state`, with what interrupted clones left among its
+    /// external directories removed once they are read under shared access.
     #[lore_macro::test_pub]
     async fn registered_mounts(
         entries: &[SharedStoreRegistryEntry],
         state: &mut RootState,
         skip: impl Fn(&Path) -> bool,
+        swfs_settings: Option<&SwfsSettings>,
     ) -> Result<(FoundSwfsMounts, Vec<PendingFuseMount>), MountManagerError> {
         let (swfs, pending_fuse, registered, shared) =
-            Self::mounts_of_entries_skipping(entries, state, skip).await?;
+            Self::mounts_of_entries_skipping(entries, state, skip, swfs_settings).await?;
         #[cfg(target_os = "linux")]
         if shared {
             Box::pin(crate::fs::fuse::mount_manager::remove_interrupted_clones(
@@ -296,19 +311,50 @@ impl MountManager {
     }
 
     /// The manager of a starting service, with every registered instance mounted, as
-    /// [`Self::registered_mounts`] finds them, and what interrupted clones left removed.
-    pub async fn initialize() -> Result<Arc<Self>, MountManagerError> {
+    /// [`Self::registered_mounts`] finds them, and what interrupted clones left removed. Its SWFS
+    /// mounts are made as `swfs_settings` say, and are every registered one, whatever the mount
+    /// limit: the limit refuses new instances only.
+    pub async fn initialize(swfs_settings: SwfsSettings) -> Result<Arc<Self>, MountManagerError> {
+        Self::initialize_with(Some(swfs_settings)).await
+    }
+
+    /// The manager of a starting service that could not read the global config, and so has no
+    /// `[service.swfs]` settings: as [`Self::initialize`] gives, with no registered SWFS instance
+    /// mounted. An SWFS instance made after the start is mounted as the default settings say.
+    pub async fn initialize_without_swfs_settings() -> Result<Arc<Self>, MountManagerError> {
+        Self::initialize_with(None).await
+    }
+
+    async fn initialize_with(
+        swfs_settings: Option<SwfsSettings>,
+    ) -> Result<Arc<Self>, MountManagerError> {
         let registry = SharedStoreRegistry::load()
             .await
             .forward::<MountManagerError>("Unable to load shared store registry")?;
         let mut state = resolve().forward::<MountManagerError>("resolving the external root")?;
-        let (swfs, pending_fuse) =
-            Self::registered_mounts(registry.entries(), &mut state, |_| false).await?;
+        let (swfs, pending_fuse) = Self::registered_mounts(
+            registry.entries(),
+            &mut state,
+            |_| false,
+            swfs_settings.as_ref(),
+        )
+        .await?;
         let manager = Arc::new(MountManager {
-            swfs: SwfsMountManager::with_mounts(swfs).await?,
+            mounts_registered_swfs: swfs_settings.is_some(),
+            swfs: SwfsMountManager::with_mounts(swfs, swfs_settings.unwrap_or_default()).await?,
             #[cfg(target_os = "linux")]
             fuse: FuseMountManager::new(lore_base::runtime::try_lore_context()),
         });
+        let (mounted, limit) = (
+            manager.swfs.mount_count(),
+            manager.swfs.settings().mount_limit,
+        );
+        if mounted > limit {
+            lore_warn!(
+                "The service mounts {mounted} SWFS instances, past its [service.swfs] \
+                 mount_limit of {limit}; it refuses another until it mounts fewer"
+            );
+        }
         #[cfg(target_os = "linux")]
         manager.fuse.remount_instances(pending_fuse).await;
         #[cfg(not(target_os = "linux"))]
@@ -328,8 +374,13 @@ impl MountManager {
             .forward::<MountManagerError>("Unable to load shared store registry")?;
         let mut state = resolve().forward::<MountManagerError>("resolving the external root")?;
         let mounted = |path: &Path| matches!(self.is_mounted(path), Ok(true));
-        let (swfs, pending_fuse) =
-            Self::registered_mounts(registry.entries(), &mut state, mounted).await?;
+        let (swfs, pending_fuse) = Self::registered_mounts(
+            registry.entries(),
+            &mut state,
+            mounted,
+            self.mounts_registered_swfs.then(|| self.swfs.settings()),
+        )
+        .await?;
         self.swfs.add_mounts(swfs).await?;
         #[cfg(target_os = "linux")]
         self.fuse.remount_instances(pending_fuse).await;
@@ -446,7 +497,8 @@ impl MountManager {
 impl MountManager {
     pub fn for_test() -> Arc<Self> {
         Arc::new(MountManager {
-            swfs: SwfsMountManager::new(),
+            swfs: SwfsMountManager::new(SwfsSettings::default()),
+            mounts_registered_swfs: true,
             #[cfg(target_os = "linux")]
             fuse: FuseMountManager::new(None),
         })

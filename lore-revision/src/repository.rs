@@ -2098,8 +2098,8 @@ pub fn merge_copy_owner(name: &str) -> Option<&str> {
         .filter(|owner| !owner.is_empty())
 }
 
-/// Refuses another SWFS instance once the service mounts as many as SWFS supports
-/// ([`SwfsMountManager::MOUNT_LIMIT`](crate::fs::swfs::mount_manager::SwfsMountManager::MOUNT_LIMIT)).
+/// Refuses another SWFS instance once the service mounts its limit of them
+/// ([`SwfsSettings::mount_limit`](crate::global::SwfsSettings::mount_limit)).
 ///
 /// An early check, so a create or clone that would be refused fails before any of the instance is
 /// made rather than after the setup work. It claims nothing: two instances can both pass it, and
