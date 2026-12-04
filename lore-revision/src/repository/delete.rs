@@ -4,11 +4,23 @@ use lore_error_set::prelude::*;
 
 use super::RepositoryError;
 use super::reference::remote_reference;
+use crate::errors::NoRemote;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::protocol;
 
+/// Deletes a repository on a remote. `repository_url` is a full URL, or a bare name or ID on the
+/// remote of the instance at the call's repository path.
+///
+/// A delete needs the remote, so under `--offline` it fails with `NoRemote` before it contacts
+/// the remote.
 pub async fn delete(repository_url: &str, identity: &str) -> Result<(), RepositoryError> {
+    if execution_context().globals().offline() {
+        let mut error = RepositoryError::from(NoRemote);
+        error.push_context("repository delete needs the remote, and --offline is set");
+        return Err(error);
+    }
+
     let (remote_url, reference) = remote_reference(
         repository_url,
         execution_context().globals().repository_path(),

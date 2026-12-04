@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from lore import Lore
 from error_types import (
+    NO_REMOTE,
+    LoreException,
     RepositoryAlreadyExistsError,
     ImproperArgumentsError,
     UninitializedRepositoryError,
@@ -109,6 +111,21 @@ class TestCreate:
         """
         new_repo = new_lore_repo()
         new_repo.repository_delete()
+
+    def test_offline_delete_is_refused_and_leaves_the_repository(self, new_lore_repo):
+        """With `--offline` a delete is refused as having no remote, by URL and
+        by name, and the repository stays on the remote."""
+        repo: Lore = new_lore_repo()
+        listed = f"{repo.name} ({repo.get_id()})"
+
+        for url in [repo.remote_path, repo.name]:
+            with pytest.raises(LoreException) as refused:
+                repo.repository_delete(url, offline=True)
+            assert refused.value.returncode == NO_REMOTE, (url, refused.value)
+
+        assert listed in repo.repository_list().splitlines(), (
+            "an offline delete must leave the repository"
+        )
 
     def test_recreate_by_name(self, new_lore_repo):
         """

@@ -1,51 +1,27 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Coverage for the repository a rename addresses ([`rename_target`]), and for the name check
+//! Coverage for the repository a rename addresses ([`rename_target`]), and for the checks
 //! [`rename`] makes before it reaches the remote.
-use std::str::FromStr;
-
 use lore_base::error::Disconnected;
 use lore_base::error::RepositoryRenameIncomplete;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
-use lore_revision::lore::RepositoryId;
-use lore_revision::repository::CONFIG;
-use lore_revision::repository::DOT_LORE;
-use lore_revision::repository::ID;
+use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::repository::reference::RepositoryReference;
 use lore_revision::repository::rename::RenameError;
 use lore_revision::repository::rename::rename;
 use lore_revision::repository::rename::rename_error;
 use lore_revision::repository::rename::rename_target;
 use lore_transport::RepositoryRenameError;
-use zerocopy::IntoBytes;
 
+use super::test_helpers::ID_TEXT;
+use super::test_helpers::id;
+use super::test_helpers::instance;
+use super::test_helpers::path;
 use crate::helper::setup_test_execution;
+use crate::helper::test_execution_with;
 
 const INSTANCE_REMOTE: &str = "lore://instance-remote:41338";
-const ID_TEXT: &str = "019e3be9efcd761194d2fbcbb44d249f";
-
-fn id() -> RepositoryId {
-    RepositoryId::from_str(ID_TEXT).expect("the ID parses")
-}
-
-/// An instance of the repository [`id`], whose config names `remote_url` when given, in a
-/// directory named for the test with `prefix`.
-#[allow(clippy::disallowed_methods)]
-fn instance(prefix: &str, remote_url: Option<&str>) -> TempDir {
-    let dir = TempDir::new(prefix);
-    let dot_lore = dir.child(DOT_LORE);
-    std::fs::create_dir(&dot_lore).expect("making the Lore directory");
-    std::fs::write(dot_lore.join(ID), id().as_bytes()).expect("writing the ID");
-    let config = remote_url.map_or_else(String::new, |url| format!("remote_url = \"{url}\"\n"));
-    std::fs::write(dot_lore.join(CONFIG), config).expect("writing the config");
-    dir
-}
-
-fn path(dir: &TempDir) -> &str {
-    dir.path().to_str().expect("a UTF-8 path")
-}
-
 /// A URL names its own remote, whatever the instance's is, and a name or ID on it.
 #[test]
 fn a_url_names_its_remote_and_a_name_or_an_id() {
@@ -160,6 +136,39 @@ async fn an_invalid_name_is_invalid_arguments() {
 
                 assert!(error.is_invalid_arguments(), "{name:?}: {error:?}");
             }
+        })
+        .await;
+}
+
+/// With `--offline` a rename is refused as `NoRemote` before it reaches the remote, whether
+/// it names a URL or addresses the instance's repository. An invalid name is refused as
+/// `InvalidArguments` first. The remotes are unreachable, so an
+/// attempt to connect would fail with another error.
+#[tokio::test]
+async fn an_offline_rename_is_refused_before_the_remote() {
+    let dir = instance(
+        "an-offline-rename-is-refused-before-the-remote-",
+        Some("lore://127.0.0.1:1"),
+    );
+    let globals = LoreGlobalArgs {
+        repository_path: path(&dir).into(),
+        offline: 1,
+        ..Default::default()
+    };
+
+    LORE_CONTEXT
+        .scope(test_execution_with(globals), async {
+            for repository_url in [Some("lore://127.0.0.1:1/project"), Some("project"), None] {
+                let error = rename(repository_url, "renamed", "")
+                    .await
+                    .expect_err("an offline rename is refused");
+
+                assert!(error.is_no_remote(), "{repository_url:?}: {error:?}");
+            }
+            let error = rename(None, "repo name", "")
+                .await
+                .expect_err("the name is invalid");
+            assert!(error.is_invalid_arguments(), "{error:?}");
         })
         .await;
 }

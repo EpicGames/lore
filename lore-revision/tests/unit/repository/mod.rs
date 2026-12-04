@@ -4,6 +4,7 @@
 mod clone;
 mod clone_hold;
 mod clone_order;
+mod delete_tests;
 mod dry_run_store_tests;
 mod flush_tests;
 mod metadata_tests;

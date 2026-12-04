@@ -730,7 +730,8 @@ pub struct LoreRepositoryDeleteArgs {
     pub repository_url: LoreString,
 }
 
-/// Deletes a remote repository.
+/// Deletes a remote repository. With `offline` set in `globals`, fails with `NoRemote` before it
+/// contacts the remote.
 ///
 /// # Events
 ///
@@ -780,7 +781,8 @@ pub struct LoreRepositoryRenameArgs {
     pub name: LoreString,
 }
 
-/// Renames a remote repository. Its ID does not change.
+/// Renames a remote repository. Its ID does not change. With `offline` set in `globals`, a rename
+/// to a valid name fails with `NoRemote` before it contacts the remote.
 ///
 /// # Events
 ///

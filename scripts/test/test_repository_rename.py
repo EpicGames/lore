@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from error_types import (
     ALREADY_EXISTS,
+    NO_REMOTE,
     NOT_FOUND,
     REPOSITORY_NOT_FOUND,
     LoreException,
@@ -153,6 +154,18 @@ class TestRepositoryRename:
                 f"{repo.name}-renamed", f"{repo.name}-missing", dry_run=True
             )
         assert refused.value.returncode in NOT_FOUND_CODES, refused.value
+
+    def test_offline_rename_is_refused_and_leaves_the_name(self, new_lore_repo):
+        """With `--offline` a rename is refused as having no remote, whether it
+        addresses the instance's repository or names it, and the name is kept."""
+        repo: Lore = new_lore_repo()
+
+        for url in [None, repo.name]:
+            with pytest.raises(LoreException) as refused:
+                repo.repository_rename(f"{repo.name}-renamed", url, offline=True)
+            assert refused.value.returncode == NO_REMOTE, (url, refused.value)
+
+        assert remote_repository(repo, repo.remote_path)["name"] == repo.name
 
     def test_json_output_reports_completion(self, new_lore_repo):
         """`--json` reports the rename's completion with a success status."""

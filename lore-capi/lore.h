@@ -11188,6 +11188,9 @@ void lore_repository_create_async(const struct lore_global_args_t *globals,
 
 // Delete a Lore repository on the remote server.
 //
+// With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote), and the call
+// does not contact the remote.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11230,6 +11233,9 @@ void lore_repository_delete_async(const struct lore_global_args_t *globals,
 // `repository_url` is a URL, or a repository name or ID on the remote of the repository at
 // `repository_path` in `lore_global_args_t`. An ID is sent as is. When `repository_url` is
 // empty, the call renames the repository of the instance at `repository_path`.
+//
+// With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote) for a valid
+// `name`, and the call does not contact the remote.
 //
 // On failure, `status` is error code 9 (not supported) when the remote cannot rename
 // repositories, and error code 54 (rename incomplete) when the remote can have stopped the
