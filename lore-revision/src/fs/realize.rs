@@ -3284,6 +3284,60 @@ async fn remove_directories_moved_out_of(
     }
 }
 
+/// Stages in `state_stage` the directories above the paths of `conflicts`, so that the node a
+/// conflict stages finds its parent where the current branch deleted it. The view filters them,
+/// but those of a conflict at one path the view excludes: [`realize_file_merge`] stages its
+/// incoming side past the view. A directory above both kinds is staged once in each pass.
+async fn stage_conflict_parents(
+    repository: &Arc<RepositoryContext>,
+    state_stage: &Arc<State>,
+    conflicts: &[(NodeChange, NodeChange)],
+) -> Result<(), SyncError> {
+    let mut parent_paths = Vec::with_capacity(conflicts.len());
+    let mut past_view_parent_paths = Vec::new();
+    for (change_from, change_to) in conflicts {
+        let same_path = change_from.path() == change_to.path();
+        let paths = if same_path
+            && repository
+                .filter
+                .excludes_tree(change_to.path(), false, FilterMode::View)
+        {
+            &mut past_view_parent_paths
+        } else {
+            &mut parent_paths
+        };
+        if change_to.path().parent().is_some() {
+            paths.push(change_to.path().parent_path());
+        }
+        if !same_path && change_from.path().parent().is_some() {
+            parent_paths.push(change_from.path().parent_path());
+        }
+    }
+
+    for (paths, filter_mode) in [
+        (parent_paths, FilterMode::View),
+        (past_view_parent_paths, FilterMode::empty()),
+    ] {
+        for stage_path in expand_path_ancestors(paths) {
+            stage::stage_single_node(
+                repository.clone(),
+                state_stage.clone(),
+                stage_path,
+                Node {
+                    flags: NodeFlags::StagedMerge.bits(),
+                    ..Default::default()
+                },
+                Arc::default(),
+                None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
+                filter_mode,
+            )
+            .await
+            .forward::<SyncError>("Failed to stage change")?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn realize_conflicts(
     repository: Arc<RepositoryContext>,
@@ -3300,46 +3354,7 @@ pub async fn realize_conflicts(
     let ticker = progress_ticker(stats.clone());
 
     if let Some(state_stage) = state_stage.as_ref() {
-        // Collect all the paths we're realizing files into and ensure they exist
-        // They can be removed in case they were deleted but resolved as keep
-        let mut parent_paths: Vec<RelativePath> = Vec::with_capacity(conflicts.len());
-        for (change_from, change_to) in conflicts.iter() {
-            if let Some(parent) = change_to.path().parent() {
-                parent_paths.push(
-                    RelativePath::new_from_initial_path(parent)
-                        .expect("parent is valid from above"),
-                );
-            }
-            // Also ensure parent directories for source change path exist
-            // (needed for divergent move conflicts where paths differ)
-            if change_from.path() != change_to.path()
-                && let Some(parent) = change_from.path().parent()
-            {
-                parent_paths.push(
-                    RelativePath::new_from_initial_path(parent)
-                        .expect("parent is valid from above"),
-                );
-            }
-        }
-
-        // Deduplicate paths to avoid staging the same path twice
-        for stage_path in expand_path_ancestors(parent_paths) {
-            let node = Node {
-                flags: NodeFlags::StagedMerge.bits(),
-                ..Default::default()
-            };
-            stage::stage_single_node(
-                repository.clone(),
-                state_stage.clone(),
-                stage_path,
-                node,
-                Arc::default(),
-                None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
-                FilterMode::View,
-            )
-            .await
-            .forward::<SyncError>("Failed to stage change")?;
-        }
+        stage_conflict_parents(&repository, state_stage, &conflicts).await?;
     }
 
     lore_debug!("Realize {} conflicts", conflicts.len());

@@ -539,6 +539,106 @@ async fn an_incoming_deletion_out_of_view_is_taken() {
     .await;
 }
 
+/// The files of the fixtures of a file in a directory below a directory.
+const NESTED_TREE: [&str; 2] = ["A/B/x.txt", "Top.txt"];
+
+/// Commits an edit of `file` on a feature branch and the deletion of `deleted`, the top directory
+/// above it, on main, excludes `deleted` from the view and merges the feature branch into main
+/// without committing. Answers the feature branch's revision.
+async fn merge_out_of_view_into_deleted(
+    instance: &mut Instance,
+    file: &'static str,
+    deleted: &'static str,
+) -> Hash {
+    create_branch(instance, "feature").await;
+    let feature = commit_edits(instance, &[Edit::Write(file, "feature")], "Feature").await;
+    switch_to(instance, branch::DEFAULT_DEFAULT_NAME).await;
+    commit_edits(instance, &[Edit::Delete(deleted)], "Main").await;
+    let excluded = format!("/{deleted}");
+    instance.repository = Arc::new(
+        instance
+            .repository
+            .to_filter_context(Arc::new(test_filter(&[], &[excluded.as_str()]))),
+    );
+    start_merge(instance, "feature", true)
+        .await
+        .expect("Failed to merge");
+    feature
+}
+
+/// A conflict at a path the view excludes, where the current branch deletes a directory above the
+/// file and the incoming branch changes the file, takes the incoming side: the merge stages the
+/// file with the incoming side taken and the directories above it, the merge revision holds the
+/// incoming file, and the working tree holds nothing the view excludes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_incoming_edit_out_of_view_in_a_directory_deleted_here_is_taken() {
+    for (tree, file, deleted) in [
+        (&TREE, "Dir/x.txt", "Dir"),
+        (&NESTED_TREE, "A/B/x.txt", "A"),
+    ] {
+        run(
+            "an_incoming_edit_out_of_view_in_a_directory_deleted_here_is_taken",
+            tree,
+            move |mut instance| async move {
+                let feature = merge_out_of_view_into_deleted(&mut instance, file, deleted).await;
+
+                let node = staged_node(&instance, file).await;
+                assert!(!node.is_staged_delete(), "{file}: flags {:#x}", node.flags);
+                assert!(
+                    node.is_staged_merge_theirs(),
+                    "{file}: flags {:#x}",
+                    node.flags
+                );
+                assert!(
+                    !node.is_staged_merge_conflict(),
+                    "{file}: flags {:#x}",
+                    node.flags
+                );
+
+                commit(&instance, "Merge")
+                    .await
+                    .expect("The merge revision commits");
+                let merged = node_at(&instance, current(&instance).await, file).await;
+                let incoming = node_at(&instance, feature, file).await;
+                assert_eq!(merged.address, incoming.address, "{file}");
+                assert_eq!(working_tree(&instance.path), without_x(), "{file}");
+            },
+        )
+        .await;
+    }
+}
+
+/// Aborting the merge of an incoming change at a path the view excludes, in a directory the current
+/// branch deleted, leaves the working tree as the current revision holds it and nothing staged.
+#[tokio::test(flavor = "multi_thread")]
+async fn aborting_an_incoming_edit_out_of_view_in_a_directory_deleted_here_stages_nothing() {
+    run(
+        "aborting_an_incoming_edit_out_of_view_in_a_directory_deleted_here_stages_nothing",
+        &TREE,
+        |mut instance| async move {
+            merge_out_of_view_into_deleted(&mut instance, "Dir/x.txt", "Dir").await;
+            branch::merge::branch_merge_abort(
+                instance.repository.clone(),
+                &instance.write_token,
+                None,
+                false,
+            )
+            .await
+            .expect("Failed to abort the merge");
+
+            assert_eq!(working_tree(&instance.path), without_x());
+            assert!(
+                lore_revision::instance::load_staged_revision(&instance.repository)
+                    .await
+                    .expect("Failed to load the staged revision")
+                    .is_none(),
+                "the abort leaves a staged revision"
+            );
+        },
+    )
+    .await;
+}
+
 /// A resolution keeping the deletion of a file in a directory the current revision lacks, taking
 /// our side or marking it resolved with no file there, leaves the directory where the working tree
 /// holds more in it, such as an untracked file or one an ignore rule names, and removes only the
