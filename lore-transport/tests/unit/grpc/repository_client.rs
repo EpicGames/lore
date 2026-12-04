@@ -6,21 +6,36 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use lore_base::error::Disconnected;
+use lore_base::error::NotAuthenticated;
+use lore_base::error::NotAuthorized;
+use lore_base::types::Hash;
 use lore_base::types::RepositoryId;
 use lore_base::types::ScopeId;
 use lore_proto::lore::model::v1 as model;
 use lore_proto::lore::repository::v1 as proto;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryService as RepositoryServiceV1;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryServiceServer;
+use lore_transport::auth::AuthEndpoint;
+use lore_transport::connection::SuppliedCredentials;
+use lore_transport::error::ProtocolError;
 use lore_transport::error::scope_request_error;
 use lore_transport::grpc::AuthzInterceptor;
 use lore_transport::grpc::GRPCAuth;
+use lore_transport::grpc::GRPCConnection;
+use lore_transport::grpc::repository_client;
 use lore_transport::grpc::repository_client::RepositoryService;
+use lore_transport::traits::Repository;
 use lore_transport::types::ScopeQuery;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::service::Routes;
+
+use crate::auth::stub::AUTHN_ONE;
+use crate::auth::stub::AUTHN_TWO;
+use crate::auth::stub::AUTHZ_ONE;
+use crate::auth::stub::StubAuthentication;
 
 /// A server that predates scopes answers `UNIMPLEMENTED`, which is `NotSupported`, and the
 /// remote's refusals keep their kinds: a name or an ID it refuses, and a write the scope's state
@@ -250,4 +265,496 @@ async fn a_scope_response_without_a_scope_fails() {
         looked_up.as_ref().is_err_and(|err| err.is_internal()),
         "{looked_up:?}"
     );
+}
+
+#[derive(Default)]
+struct CountingRepositoryServer {
+    calls: AtomicUsize,
+    authorizations: Mutex<Vec<Option<String>>>,
+}
+
+impl CountingRepositoryServer {
+    fn reject<T, R>(&self, request: &Request<R>) -> Result<Response<T>, Status> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let authorization = request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        self.authorizations.lock().unwrap().push(authorization);
+        Err(Status::unauthenticated("authorization header required"))
+    }
+}
+
+#[tonic::async_trait]
+impl RepositoryServiceV1 for CountingRepositoryServer {
+    async fn repository_create(
+        &self,
+        request: Request<proto::RepositoryCreateRequest>,
+    ) -> Result<Response<proto::RepositoryCreateResponse>, Status> {
+        self.reject(&request)
+    }
+
+    async fn repository_delete(
+        &self,
+        request: Request<proto::RepositoryDeleteRequest>,
+    ) -> Result<Response<proto::RepositoryDeleteResponse>, Status> {
+        self.reject(&request)
+    }
+
+    async fn repository_rename(
+        &self,
+        request: Request<proto::RepositoryRenameRequest>,
+    ) -> Result<Response<proto::RepositoryRenameResponse>, Status> {
+        self.reject(&request)
+    }
+
+    async fn repository_get(
+        &self,
+        request: Request<proto::RepositoryGetRequest>,
+    ) -> Result<Response<proto::RepositoryGetResponse>, Status> {
+        self.reject(&request)
+    }
+
+    type RepositoryListStream =
+        tokio_stream::Iter<std::vec::IntoIter<Result<proto::RepositoryListResponse, Status>>>;
+
+    async fn repository_list(
+        &self,
+        request: Request<proto::RepositoryListRequest>,
+    ) -> Result<Response<Self::RepositoryListStream>, Status> {
+        self.reject(&request)
+    }
+
+    async fn repository_metadata_get(
+        &self,
+        request: Request<proto::RepositoryMetadataGetRequest>,
+    ) -> Result<Response<proto::RepositoryMetadataGetResponse>, Status> {
+        self.reject(&request)
+    }
+
+    async fn repository_metadata_set(
+        &self,
+        request: Request<proto::RepositoryMetadataSetRequest>,
+    ) -> Result<Response<proto::RepositoryMetadataSetResponse>, Status> {
+        self.reject(&request)
+    }
+
+    async fn scope_create(
+        &self,
+        request: Request<proto::ScopeCreateRequest>,
+    ) -> Result<Response<proto::ScopeCreateResponse>, Status> {
+        self.reject(&request)
+    }
+
+    async fn scope_get(
+        &self,
+        request: Request<proto::ScopeGetRequest>,
+    ) -> Result<Response<proto::ScopeGetResponse>, Status> {
+        self.reject(&request)
+    }
+
+    async fn scope_rename(
+        &self,
+        request: Request<proto::ScopeRenameRequest>,
+    ) -> Result<Response<proto::ScopeRenameResponse>, Status> {
+        self.reject(&request)
+    }
+
+    async fn scope_archive(
+        &self,
+        request: Request<proto::ScopeArchiveRequest>,
+    ) -> Result<Response<proto::ScopeArchiveResponse>, Status> {
+        self.reject(&request)
+    }
+}
+
+struct CountingFixture {
+    server: Arc<CountingRepositoryServer>,
+    connection: Arc<GRPCConnection>,
+    repository: Arc<dyn Repository>,
+    auth_endpoint: AuthEndpoint,
+    credentials: Arc<SuppliedCredentials>,
+}
+
+async fn counting_fixture(
+    auth_endpoint: AuthEndpoint,
+    identity: &str,
+    credentials: SuppliedCredentials,
+) -> CountingFixture {
+    let server = Arc::new(CountingRepositoryServer::default());
+    let (address, channel) = super::serve_logged(Routes::new(RepositoryServiceServer::from_arc(
+        server.clone(),
+    )))
+    .await;
+    // Domain-shaped URL so `verify_jwt_usage_for_remote` matches the stub tokens' `example.com`
+    // audience when an exchange succeeds.
+    let remote_url = if auth_endpoint.is_none() {
+        format!("http://{address}")
+    } else {
+        "lore://example.com:41337".to_string()
+    };
+    let connection = Arc::new(GRPCConnection::for_test(
+        remote_url.parse().expect("valid url"),
+        channel,
+    ));
+    let credentials = Arc::new(credentials);
+    let repository = repository_client(connection.clone(), &auth_endpoint, identity, &credentials)
+        .await
+        .expect("repository client");
+    CountingFixture {
+        server,
+        connection,
+        repository,
+        auth_endpoint,
+        credentials,
+    }
+}
+
+#[tokio::test]
+async fn oidc_repository_calls_report_not_authorized_when_exchange_is_refused() {
+    let stub = StubAuthentication::failing_exchanges(|| ProtocolError::from(NotAuthorized));
+    let fixture = counting_fixture(
+        AuthEndpoint::new(
+            "oidc+https://auth.example.com/oidc-refused-partition-test".to_string(),
+            stub.clone(),
+        ),
+        "alice",
+        SuppliedCredentials::new(AUTHN_ONE, ""),
+    )
+    .await;
+    let repo_id = RepositoryId::from([0x42; 16]);
+    let scope_id = ScopeId::from([0x43; 16]);
+
+    assert!(
+        fixture
+            .repository
+            .rename(repo_id, "org/renamed")
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert!(
+        fixture
+            .repository
+            .delete(repo_id)
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert!(
+        fixture
+            .repository
+            .metadata_get(repo_id)
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert!(
+        fixture
+            .repository
+            .metadata_set(repo_id, Hash::default(), Hash::default())
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert!(
+        fixture
+            .repository
+            .scope_create(repo_id, scope_id, "release")
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert!(
+        fixture
+            .repository
+            .scope_get(repo_id, ScopeQuery::Name("release"))
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert!(
+        fixture
+            .repository
+            .scope_rename(repo_id, scope_id, "release-2")
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert!(
+        fixture
+            .repository
+            .scope_archive(repo_id, scope_id)
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+
+    assert_eq!(
+        fixture.server.calls.load(Ordering::SeqCst),
+        0,
+        "an unexchanged call must not be sent without an authorization header"
+    );
+    assert_eq!(
+        stub.exchanges(),
+        8,
+        "a refused exchange must not be cached on the connection"
+    );
+}
+
+#[tokio::test]
+async fn oidc_exchange_not_authenticated_surfaces_as_not_authenticated() {
+    let stub = StubAuthentication::failing_exchanges(|| ProtocolError::from(NotAuthenticated));
+    let fixture = counting_fixture(
+        AuthEndpoint::new(
+            "oidc+https://auth.example.com/oidc-unauth-exchange-test".to_string(),
+            stub.clone(),
+        ),
+        "alice",
+        SuppliedCredentials::new(AUTHN_ONE, ""),
+    )
+    .await;
+    let repo_id = RepositoryId::from([0x46; 16]);
+
+    assert!(
+        fixture
+            .repository
+            .rename(repo_id, "org/renamed")
+            .await
+            .is_err_and(|err| err.is_not_authenticated())
+    );
+    assert_eq!(fixture.server.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.exchanges(), 1);
+}
+
+#[tokio::test]
+async fn cached_empty_authz_from_infallible_path_does_not_mask_exchange_refusal() {
+    let stub = StubAuthentication::failing_exchanges(|| ProtocolError::from(NotAuthorized));
+    let fixture = counting_fixture(
+        AuthEndpoint::new(
+            "oidc+https://auth.example.com/oidc-poisoned-cache-test".to_string(),
+            stub.clone(),
+        ),
+        "alice",
+        SuppliedCredentials::new(AUTHN_ONE, ""),
+    )
+    .await;
+    let repo_id = RepositoryId::from([0x47; 16]);
+
+    // Simulate another service on the same connection caching an empty authorization token after
+    // a refused exchange.
+    let cached = fixture
+        .connection
+        .repository_authz(
+            &fixture.auth_endpoint,
+            "alice",
+            repo_id,
+            &fixture.credentials,
+        )
+        .await;
+    assert!(cached.read().authorization_token.is_empty());
+
+    assert!(
+        fixture
+            .repository
+            .rename(repo_id, "org/renamed")
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert_eq!(fixture.server.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.exchanges(), 2);
+}
+
+#[tokio::test]
+async fn refused_refresh_after_credential_rotation_still_reports_not_authorized() {
+    let stub = StubAuthentication::with_exchange(
+        |authn_token, _| {
+            if authn_token == AUTHN_ONE {
+                Ok(AUTHZ_ONE.to_string())
+            } else {
+                Err(ProtocolError::from(NotAuthorized))
+            }
+        },
+        None,
+    );
+    let fixture = counting_fixture(
+        AuthEndpoint::new(
+            "oidc+https://auth.example.com/oidc-refresher-rotation-test".to_string(),
+            stub.clone(),
+        ),
+        "alice",
+        SuppliedCredentials::new(AUTHN_ONE, ""),
+    )
+    .await;
+    let repo_id = RepositoryId::from([0x48; 16]);
+
+    let cached = fixture
+        .connection
+        .try_repository_authz(
+            &fixture.auth_endpoint,
+            "alice",
+            repo_id,
+            &fixture.credentials,
+        )
+        .await
+        .expect("initial exchange succeeds");
+    assert_eq!(cached.read().authorization_token, AUTHZ_ONE);
+
+    let reused = fixture
+        .connection
+        .try_repository_authz(
+            &fixture.auth_endpoint,
+            "alice",
+            repo_id,
+            &fixture.credentials,
+        )
+        .await
+        .expect("cache hit succeeds");
+    assert!(Arc::ptr_eq(&cached, &reused));
+    assert_eq!(stub.exchanges(), 1);
+
+    fixture.credentials.update(AUTHN_TWO, "");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !cached.read().authorization_token.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("refresher should process credential rotation");
+
+    assert!(
+        fixture
+            .repository
+            .rename(repo_id, "org/renamed")
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert_eq!(fixture.server.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn grpc_auth_path_exchanges_for_scopes_and_keeps_login_token_for_rename() {
+    let stub = StubAuthentication::failing_exchanges(|| ProtocolError::from(NotAuthorized));
+    let fixture = counting_fixture(
+        AuthEndpoint::new(
+            "ucs-auth://auth.example.com/grpc-path-scope-vs-rename-test".to_string(),
+            stub.clone(),
+        ),
+        "alice",
+        SuppliedCredentials::new(AUTHN_ONE, ""),
+    )
+    .await;
+    let repo_id = RepositoryId::from([0x49; 16]);
+
+    assert!(
+        fixture
+            .repository
+            .scope_get(repo_id, ScopeQuery::Name("release"))
+            .await
+            .is_err_and(|err| err.is_not_authorized())
+    );
+    assert_eq!(fixture.server.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(stub.exchanges(), 1);
+
+    let rename_err = fixture
+        .repository
+        .rename(repo_id, "org/renamed")
+        .await
+        .expect_err("counting server rejects with Unauthenticated");
+    assert!(rename_err.is_not_authenticated());
+    assert_eq!(fixture.server.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(stub.exchanges(), 1);
+    assert_eq!(
+        *fixture.server.authorizations.lock().unwrap(),
+        vec![Some(format!("Bearer {AUTHN_ONE}"))]
+    );
+}
+
+#[tokio::test]
+async fn unauthenticated_server_still_allows_scope_calls_with_or_without_identity_token() {
+    let repo_id = RepositoryId::from([0x43; 16]);
+
+    let anonymous =
+        counting_fixture(AuthEndpoint::none(), "", SuppliedCredentials::default()).await;
+    assert!(
+        anonymous
+            .repository
+            .scope_get(repo_id, ScopeQuery::Name("release"))
+            .await
+            .is_err_and(|err| err.is_not_authenticated())
+    );
+    assert_eq!(anonymous.server.calls.load(Ordering::SeqCst), 1);
+
+    let with_token = counting_fixture(
+        AuthEndpoint::none(),
+        "alice",
+        SuppliedCredentials::new(AUTHN_ONE, ""),
+    )
+    .await;
+    assert!(
+        with_token
+            .repository
+            .scope_get(repo_id, ScopeQuery::Name("release"))
+            .await
+            .is_err_and(|err| err.is_not_authenticated())
+    );
+    assert_eq!(with_token.server.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn disconnected_exchange_does_not_reconnect_the_repository_channel() {
+    let server = Arc::new(CountingRepositoryServer::default());
+    let (address, channel) = super::serve_logged(Routes::new(RepositoryServiceServer::from_arc(
+        server.clone(),
+    )))
+    .await;
+    // Point at the live loopback address so a mistaken reconnect attempt would succeed and bump
+    // `reconnect_epoch()` (and re-run the exchange) instead of failing DNS/TCP first.
+    let connection = Arc::new(GRPCConnection::for_test(
+        format!("http://{address}").parse().expect("valid url"),
+        channel,
+    ));
+    let stub = StubAuthentication::failing_exchanges(|| ProtocolError::from(Disconnected));
+    let auth_endpoint = AuthEndpoint::new(
+        "oidc+https://auth.example.com/oidc-disconnected-exchange-test".to_string(),
+        stub.clone(),
+    );
+    let credentials = Arc::new(SuppliedCredentials::new(AUTHN_ONE, ""));
+    let repository = repository_client(connection.clone(), &auth_endpoint, "alice", &credentials)
+        .await
+        .expect("repository client");
+    let repo_id = RepositoryId::from([0x44; 16]);
+    let epoch_before = connection.reconnect_epoch();
+
+    let rename_err = repository
+        .rename(repo_id, "org/renamed")
+        .await
+        .expect_err("rename with unreachable issuer must fail");
+    assert!(
+        rename_err.is_disconnected(),
+        "expected Disconnected, got {rename_err:?}"
+    );
+    assert_eq!(connection.reconnect_epoch(), epoch_before);
+    assert_eq!(stub.exchanges(), 1);
+    assert_eq!(server.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn supplied_access_token_without_identity_reaches_server() {
+    let stub = StubAuthentication::failing_exchanges(|| ProtocolError::from(NotAuthorized));
+    let fixture = counting_fixture(
+        AuthEndpoint::new(
+            "oidc+https://auth.example.com/oidc-supplied-access-token-test".to_string(),
+            stub.clone(),
+        ),
+        "",
+        SuppliedCredentials::new("", "supplied-access-token"),
+    )
+    .await;
+    let repo_id = RepositoryId::from([0x45; 16]);
+
+    let _ = fixture.repository.rename(repo_id, "org/renamed").await;
+    assert_eq!(
+        fixture.server.calls.load(Ordering::SeqCst),
+        1,
+        "a supplied access token must bypass the exchange and reach the server"
+    );
+    assert_eq!(
+        *fixture.server.authorizations.lock().unwrap(),
+        vec![Some("Bearer supplied-access-token".to_string())]
+    );
+    assert_eq!(stub.exchanges(), 0);
 }

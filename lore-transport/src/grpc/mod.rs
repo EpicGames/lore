@@ -60,6 +60,7 @@ use url::Url;
 use crate::auth::AuthEndpoint;
 use crate::auth::exchange::auth_exchange;
 use crate::auth::exchange::auth_exchange_custom_resource;
+use crate::auth::exchange::try_auth_exchange;
 use crate::connection::Connection;
 use crate::connection::RECONNECT_MAX_ATTEMPTS;
 use crate::connection::RECONNECT_MAX_DELAY;
@@ -105,29 +106,14 @@ pub struct GRPCAuth {
 }
 
 impl GRPCAuth {
-    async fn new(
+    fn from_tokens(
         auth_endpoint: &AuthEndpoint,
-        remote_domain: &str,
-        identity: &str,
+        remote_domain: String,
+        (authentication_token, authorization_token, resolved_identity): (String, String, String),
         repository: RepositoryId,
         credentials: &Arc<SuppliedCredentials>,
+        rotated: tokio::sync::watch::Receiver<u64>,
     ) -> Arc<parking_lot::RwLock<Self>> {
-        let remote_domain = remote_domain.to_string();
-        // Read the credentials and take the rotation signal in one step: a
-        // rotation landing during the exchange below has to stay pending, or the
-        // tokens derived here would stand until the next scheduled refresh.
-        let ((identity_token, access_token), rotated) = credentials.tokens_and_signal();
-
-        let (authentication_token, authorization_token, resolved_identity) = auth_exchange(
-            auth_endpoint,
-            &remote_domain,
-            identity,
-            repository,
-            &identity_token,
-            &access_token,
-        )
-        .await;
-
         let auth = Arc::new(parking_lot::RwLock::new(GRPCAuth {
             remote_domain: remote_domain.clone(),
             authentication_token,
@@ -152,6 +138,70 @@ impl GRPCAuth {
         }
 
         auth
+    }
+
+    async fn new(
+        auth_endpoint: &AuthEndpoint,
+        remote_domain: &str,
+        identity: &str,
+        repository: RepositoryId,
+        credentials: &Arc<SuppliedCredentials>,
+    ) -> Arc<parking_lot::RwLock<Self>> {
+        let remote_domain = remote_domain.to_string();
+        // Read the credentials and take the rotation signal in one step: a
+        // rotation landing during the exchange below has to stay pending, or the
+        // tokens derived here would stand until the next scheduled refresh.
+        let ((identity_token, access_token), rotated) = credentials.tokens_and_signal();
+
+        let tokens = auth_exchange(
+            auth_endpoint,
+            &remote_domain,
+            identity,
+            repository,
+            &identity_token,
+            &access_token,
+        )
+        .await;
+
+        Self::from_tokens(
+            auth_endpoint,
+            remote_domain,
+            tokens,
+            repository,
+            credentials,
+            rotated,
+        )
+    }
+
+    async fn try_new(
+        auth_endpoint: &AuthEndpoint,
+        remote_domain: &str,
+        identity: &str,
+        repository: RepositoryId,
+        credentials: &Arc<SuppliedCredentials>,
+    ) -> Result<Arc<parking_lot::RwLock<Self>>, ProtocolError> {
+        let remote_domain = remote_domain.to_string();
+        let ((identity_token, access_token), rotated) = credentials.tokens_and_signal();
+
+        let tokens = try_auth_exchange(
+            auth_endpoint,
+            &remote_domain,
+            identity,
+            repository,
+            &identity_token,
+            &access_token,
+        )
+        .await
+        .forward::<ProtocolError>("exchanging repository authorization")?;
+
+        Ok(Self::from_tokens(
+            auth_endpoint,
+            remote_domain,
+            tokens,
+            repository,
+            credentials,
+            rotated,
+        ))
     }
 
     /// Builds a `GRPCAuth` whose authorization token is scoped to an arbitrary
@@ -471,21 +521,20 @@ type ResourceId = String;
 /// and vice versa. See `lore_transport::connection::FromSuppliedCredentials`.
 type FromSuppliedCredentials = bool;
 
+type AuthCacheKey = (
+    AuthUrl,
+    UserIdentity,
+    ResourceId,
+    FromSuppliedCredentials,
+    crate::connection::CredentialStore,
+);
+
 #[lore_macro::test_pub]
 pub struct GRPCConnection {
     connection: Weak<Connection>,
     remote_url: Url,
     channel: parking_lot::RwLock<Channel>,
-    auth: DashMap<
-        (
-            AuthUrl,
-            UserIdentity,
-            ResourceId,
-            FromSuppliedCredentials,
-            crate::connection::CredentialStore,
-        ),
-        GRPCAuthRef,
-    >,
+    auth: DashMap<AuthCacheKey, GRPCAuthRef>,
     reconnect: AtomicU32,
     reconnector: Semaphore,
 }
@@ -505,8 +554,64 @@ impl GRPCConnection {
         }
     }
 
+    #[cfg(feature = "test-util")]
+    pub fn reconnect_epoch(&self) -> u32 {
+        self.reconnect.load(Ordering::Relaxed)
+    }
+
     pub fn channel(&self) -> Channel {
         self.channel.read().clone()
+    }
+
+    fn auth_cache_key(
+        auth_endpoint: &AuthEndpoint,
+        identity: &str,
+        resource: String,
+        credentials: &SuppliedCredentials,
+    ) -> AuthCacheKey {
+        (
+            auth_endpoint.url.clone(),
+            identity.to_string(),
+            resource,
+            credentials.from_supplied_credentials(),
+            crate::connection::credential_store(),
+        )
+    }
+
+    /// Obtains authorization for `repository`, returning the exchange failure rather than caching
+    /// an empty token.
+    ///
+    /// A cached entry with an empty authorization token on an authenticated endpoint is treated as
+    /// a miss and exchanged again.
+    pub async fn try_repository_authz(
+        &self,
+        auth_endpoint: &AuthEndpoint,
+        identity: &str,
+        repository: RepositoryId,
+        credentials: &Arc<SuppliedCredentials>,
+    ) -> Result<GRPCAuthRef, ProtocolError> {
+        let key =
+            Self::auth_cache_key(auth_endpoint, identity, repository.to_string(), credentials);
+
+        if let Some(auth) = self.auth.get(&key) {
+            let needs_authz = !auth_endpoint.is_none() && !repository.is_zero();
+            let has_authz = !auth.read().authorization_token.is_empty();
+            if !needs_authz || has_authz {
+                return Ok(auth.clone());
+            }
+        }
+
+        let auth = GRPCAuth::try_new(
+            auth_endpoint,
+            self.remote_url.host_str().unwrap_or_default(),
+            identity,
+            repository,
+            credentials,
+        )
+        .await?;
+
+        self.auth.insert(key, auth.clone());
+        Ok(auth)
     }
 
     pub async fn repository_authz(
@@ -516,13 +621,8 @@ impl GRPCConnection {
         repository: RepositoryId,
         credentials: &Arc<SuppliedCredentials>,
     ) -> GRPCAuthRef {
-        let key = (
-            auth_endpoint.url.clone(),
-            identity.to_string(),
-            repository.to_string(),
-            credentials.from_supplied_credentials(),
-            crate::connection::credential_store(),
-        );
+        let key =
+            Self::auth_cache_key(auth_endpoint, identity, repository.to_string(), credentials);
 
         if let Some(auth) = self.auth.get(&key) {
             return auth.clone();
@@ -552,13 +652,7 @@ impl GRPCConnection {
         resource: &str,
         credentials: &Arc<SuppliedCredentials>,
     ) -> GRPCAuthRef {
-        let key = (
-            auth_endpoint.url.clone(),
-            identity.to_string(),
-            resource.to_string(),
-            credentials.from_supplied_credentials(),
-            crate::connection::credential_store(),
-        );
+        let key = Self::auth_cache_key(auth_endpoint, identity, resource.to_string(), credentials);
 
         if let Some(auth) = self.auth.get(&key) {
             return auth.clone();
@@ -1681,43 +1775,46 @@ impl GRPCRepository {
         Ok(())
     }
 
-    /// A client for the calls about `repository` on the OIDC path: they carry the
-    /// partition's authorization token, as the partition services do, since a Tier 2
-    /// server authorizes them from its partition grant. `None` on the gRPC path, where the login token is
-    /// checked online and these calls keep it.
-    async fn partition_client(
+    /// The partition's authorization for calls about `repository` on the OIDC path: they carry it,
+    /// as the partition services do, since a Tier 2 server authorizes them from its partition grant.
+    /// `None` on the gRPC path, where the login token is checked online and these calls keep it.
+    async fn partition_authz(
         &self,
         repository: RepositoryId,
-    ) -> Option<repository_client::RepositoryService<AuthzInterceptor>> {
+    ) -> Result<Option<GRPCAuthRef>, ProtocolError> {
         if !self
             .auth_endpoint
             .url
             .starts_with(crate::auth::oidc::SCHEME_PREFIX)
         {
-            return None;
+            return Ok(None);
         }
-        Some(self.authorized_client(repository).await)
+        Ok(Some(self.repository_authz(repository).await?))
     }
 
-    /// A client for the calls about `repository` that name the repository in their metadata and
-    /// carry its authorization token, as the revision service's calls do.
-    async fn authorized_client(
+    async fn repository_authz(
         &self,
         repository: RepositoryId,
-    ) -> repository_client::RepositoryService<AuthzInterceptor> {
-        let auth = self
-            .connection
-            .repository_authz(
+    ) -> Result<GRPCAuthRef, ProtocolError> {
+        self.connection
+            .try_repository_authz(
                 &self.auth_endpoint,
                 self.identity.as_str(),
                 repository,
                 &self.credentials,
             )
-            .await;
+            .await
+    }
+
+    fn authorized_client(
+        &self,
+        repository: RepositoryId,
+        auth: &GRPCAuthRef,
+    ) -> repository_client::RepositoryService<AuthzInterceptor> {
         repository_client::RepositoryService::for_partition(
             self.connection.channel(),
             repository,
-            auth,
+            auth.clone(),
         )
     }
 }
@@ -1758,11 +1855,12 @@ impl Repository for GRPCRepository {
     }
 
     async fn delete(&self, id: RepositoryId) -> Result<(), ProtocolError> {
+        let auth = self.partition_authz(id).await?;
         with_reconnect(
             &self.connection,
             || async {
-                match self.partition_client(id).await {
-                    Some(client) => client.delete(id).await,
+                match &auth {
+                    Some(auth) => self.authorized_client(id, auth).delete(id).await,
                     None => self.client.read().await.delete(id).await,
                 }
             },
@@ -1772,11 +1870,12 @@ impl Repository for GRPCRepository {
     }
 
     async fn rename(&self, id: RepositoryId, name: &str) -> Result<(), RepositoryRenameError> {
+        let auth = self.partition_authz(id).await?;
         with_reconnect(
             &self.connection,
             || async {
-                match self.partition_client(id).await {
-                    Some(client) => client.rename(id, name).await,
+                match &auth {
+                    Some(auth) => self.authorized_client(id, auth).rename(id, name).await,
                     None => self.client.read().await.rename(id, name).await,
                 }
             },
@@ -1808,11 +1907,12 @@ impl Repository for GRPCRepository {
     }
 
     async fn metadata_get(&self, id: RepositoryId) -> Result<Hash, ProtocolError> {
+        let auth = self.partition_authz(id).await?;
         with_reconnect(
             &self.connection,
             || async {
-                match self.partition_client(id).await {
-                    Some(client) => client.metadata_get(id).await,
+                match &auth {
+                    Some(auth) => self.authorized_client(id, auth).metadata_get(id).await,
                     None => self.client.read().await.metadata_get(id).await,
                 }
             },
@@ -1827,11 +1927,16 @@ impl Repository for GRPCRepository {
         expected: Hash,
         new: Hash,
     ) -> Result<MetadataSetResult, ProtocolError> {
+        let auth = self.partition_authz(id).await?;
         with_reconnect(
             &self.connection,
             || async {
-                match self.partition_client(id).await {
-                    Some(client) => client.metadata_set(id, expected, new).await,
+                match &auth {
+                    Some(auth) => {
+                        self.authorized_client(id, auth)
+                            .metadata_set(id, expected, new)
+                            .await
+                    }
                     None => {
                         self.client
                             .read()
@@ -1852,11 +1957,11 @@ impl Repository for GRPCRepository {
         id: ScopeId,
         name: &str,
     ) -> Result<Scope, ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
         with_reconnect(
             &self.connection,
             || async {
-                self.authorized_client(repository)
-                    .await
+                self.authorized_client(repository, &auth)
                     .scope_create(id, name)
                     .await
             },
@@ -1870,11 +1975,11 @@ impl Repository for GRPCRepository {
         repository: RepositoryId,
         query: ScopeQuery<'_>,
     ) -> Result<Scope, ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
         with_reconnect(
             &self.connection,
             || async {
-                self.authorized_client(repository)
-                    .await
+                self.authorized_client(repository, &auth)
                     .scope_get(query)
                     .await
             },
@@ -1889,11 +1994,11 @@ impl Repository for GRPCRepository {
         id: ScopeId,
         name: &str,
     ) -> Result<Scope, ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
         with_reconnect(
             &self.connection,
             || async {
-                self.authorized_client(repository)
-                    .await
+                self.authorized_client(repository, &auth)
                     .scope_rename(id, name)
                     .await
             },
@@ -1907,11 +2012,11 @@ impl Repository for GRPCRepository {
         repository: RepositoryId,
         id: ScopeId,
     ) -> Result<Scope, ScopeRequestError> {
+        let auth = self.repository_authz(repository).await?;
         with_reconnect(
             &self.connection,
             || async {
-                self.authorized_client(repository)
-                    .await
+                self.authorized_client(repository, &auth)
                     .scope_archive(id)
                     .await
             },

@@ -661,31 +661,40 @@ pub(crate) fn unsigned_identity_tokens(
     Some((token.clone(), token, identity.to_string()))
 }
 
-/// Resolves an identity and obtains authentication/authorization tokens.
+/// Shared core of [`auth_exchange`] and [`try_auth_exchange`]: returns the resolved tokens together
+/// with any failure that prevented an authorization exchange.
 ///
-/// Returned tuple: (`authentication_token`, `authorization_token`, `resolved_identity`)
-///
-/// If `identity` is empty, iterates over available identities for the given
-/// `auth_endpoint` and tries to find one that can authenticate (and optionally
-/// authorize for the given repository).
-///
-/// `identity_token` and `access_token` are the caller-supplied credentials.
-pub async fn auth_exchange(
+/// When `auth_endpoint.is_none()` there is no issuer to trade tokens with, so supplied credentials
+/// pass through as given (and an identity without supplied credentials receives an unsigned
+/// identity token). When `access_token` is supplied without an `identity`, it authorizes directly
+/// without scanning the token store.
+async fn resolve_auth_exchange(
     auth_endpoint: &AuthEndpoint,
     remote_domain: &str,
     identity: &str,
     repository: RepositoryId,
     identity_token: &str,
     access_token: &str,
-) -> (String, String, String) {
+) -> ((String, String, String), Option<ExchangeError>) {
     if let Some(tokens) =
         unsigned_identity_tokens(auth_endpoint, identity, identity_token, access_token)
     {
-        return tokens;
+        return (tokens, None);
     }
 
-    if !identity.is_empty() {
-        let (tokens, _) = auth_exchange_for_identity(
+    if auth_endpoint.is_none() {
+        return (
+            (
+                identity_token.to_string(),
+                access_token.to_string(),
+                identity.to_string(),
+            ),
+            None,
+        );
+    }
+
+    if !identity.is_empty() || !access_token.is_empty() {
+        return auth_exchange_for_identity(
             auth_endpoint,
             remote_domain,
             identity,
@@ -694,12 +703,65 @@ pub async fn auth_exchange(
             access_token,
         )
         .await;
-        return tokens;
     }
 
-    auth_exchange_for_stored_identity(auth_endpoint, remote_domain, "", repository)
-        .await
-        .unwrap_or_default()
+    match auth_exchange_for_stored_identity(auth_endpoint, remote_domain, "", repository).await {
+        Ok(tokens) => (tokens, None),
+        Err(err) => ((String::new(), String::new(), String::new()), Some(err)),
+    }
+}
+
+/// Resolves an identity and obtains authentication/authorization tokens, returning empty tokens for
+/// any slot whose exchange failed.
+///
+/// Returned tuple: (`authentication_token`, `authorization_token`, `resolved_identity`).
+///
+/// If `identity` and `access_token` are empty, iterates over available stored identities for
+/// `auth_endpoint` and uses the first one that authenticates (and, with a repository, authorizes).
+pub async fn auth_exchange(
+    auth_endpoint: &AuthEndpoint,
+    remote_domain: &str,
+    identity: &str,
+    repository: RepositoryId,
+    identity_token: &str,
+    access_token: &str,
+) -> (String, String, String) {
+    resolve_auth_exchange(
+        auth_endpoint,
+        remote_domain,
+        identity,
+        repository,
+        identity_token,
+        access_token,
+    )
+    .await
+    .0
+}
+
+/// Resolves an identity and obtains authentication/authorization tokens, surfacing any exchange
+/// failure instead of returning an empty token. See [`resolve_auth_exchange`] for unauthenticated
+/// server and supplied-token handling.
+pub async fn try_auth_exchange(
+    auth_endpoint: &AuthEndpoint,
+    remote_domain: &str,
+    identity: &str,
+    repository: RepositoryId,
+    identity_token: &str,
+    access_token: &str,
+) -> Result<(String, String, String), ExchangeError> {
+    let (tokens, failure) = resolve_auth_exchange(
+        auth_endpoint,
+        remote_domain,
+        identity,
+        repository,
+        identity_token,
+        access_token,
+    )
+    .await;
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(tokens),
+    }
 }
 
 /// The tokens and identity of the first identity stored for `auth_endpoint` that authenticates
