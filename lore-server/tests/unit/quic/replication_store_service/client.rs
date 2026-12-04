@@ -347,7 +347,7 @@ mod integration {
             ))
             .expect("valid settings");
 
-            let client = replicated_client_factory(&settings)
+            let client = replicated_client_factory(&settings, 0)
                 .make_client(None)
                 .await
                 .expect("a client of the replicated store");
@@ -356,6 +356,51 @@ mod integration {
                 client.quic().running_congestion_algorithm().await,
                 Some(CongestionAlgorithm::Bbr)
             );
+        }))
+        .await
+        .expect("Test task failed");
+    }
+
+    struct IgnoredResponses;
+
+    impl lore_transport::quic::response_observer::ResponseObserver for IgnoredResponses {
+        fn observe(
+            &self,
+            _response: &lore_transport::quic::response_observer::ObservedResponse,
+            _connection: &quinn::Connection,
+        ) {
+        }
+    }
+
+    /// A replicated store's client reports its responses from the moment it connects. A
+    /// connection takes one observer, so a second one is refused.
+    #[tokio::test]
+    async fn a_replicated_stores_client_observes_its_responses() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create store");
+
+        lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
+            let (server_addr, _server, _contexts) =
+                start_test_server(immutable_store, mutable_store);
+            let settings: ReplicatedStoreSettings = toml::from_str(&format!(
+                r#"
+                    remote_url = "quic://{server_addr}"
+                    periodic_client_refresh_secs = 300
+
+                    [regenerate_retry]
+                    initial_backoff_ms = 250
+                    max_backoff_ms = 10_000
+                    max_attempts = 5
+                "#
+            ))
+            .expect("valid settings");
+
+            let client = replicated_client_factory(&settings, 1)
+                .make_client(None)
+                .await
+                .expect("a client of the replicated store");
+
+            assert!(!client.observe_responses(std::sync::Arc::new(IgnoredResponses)));
         }))
         .await
         .expect("Test task failed");

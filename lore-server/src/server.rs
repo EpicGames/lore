@@ -131,6 +131,7 @@ use crate::settings::ReplicationMode;
 use crate::settings::Settings;
 use crate::settings::default_authorization_timeout_seconds;
 use crate::store::replica_factory::ReplicationStoreTargetFactory;
+use crate::store::replicated_store::ReplicatedResponseObserver;
 use crate::store::replicated_store::ReplicatedStore;
 use crate::store::resolve_plugin_config_with_fallback;
 use crate::telemetry::OtelTokioRuntimeMetrics;
@@ -1542,11 +1543,12 @@ fn configure_remote_immutable_store(
     ))
 }
 
-/// The factory of a replicated store's clients, each connecting to the remote as `settings`
-/// configure it.
+/// The factory of a replicated store's clients in `slot`, each connecting to the remote as
+/// `settings` configure it.
 #[lore_macro::test_pub]
 fn replicated_client_factory(
     settings: &ReplicatedStoreSettings,
+    slot: usize,
 ) -> client_container::QuicClientFactory {
     let certs = if let Some(setting_certs) = &settings.certs {
         let setting_certs = setting_certs.clone();
@@ -1582,6 +1584,12 @@ fn replicated_client_factory(
     factory.transport_config.initial_cwnd = Some(settings.initial_cwnd_bytes.get());
     factory.transport_config.congestion_algorithm = settings.congestion_algorithm;
     factory.user_agent = Some(user_agent_with_component("replicated-immutable-store"));
+    factory.response_observer = Some(Arc::new(ReplicatedResponseObserver::new(
+        slot,
+        settings
+            .slow_response_threshold_ms
+            .map(Duration::from_millis),
+    )));
     factory
 }
 
@@ -1594,15 +1602,13 @@ async fn configure_replicated_immutable_store(
         "Wiring up replicated immutable store"
     );
 
-    let factory = replicated_client_factory(settings);
-
     let container_config = ClientContainerConfig {
         regenerate_retry_policy: (&settings.regenerate_retry).into(),
         connection_lost_sleep: Duration::from_secs(1),
     };
 
     let store = ReplicatedStore::new(
-        Arc::new(factory),
+        |slot| Arc::new(replicated_client_factory(settings, slot)),
         container_config,
         settings.num_clients,
         Duration::from_secs(settings.periodic_client_refresh_secs.get()),

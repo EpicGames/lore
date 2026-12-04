@@ -661,11 +661,12 @@ remote_url = "lores://lore.example.com:41337"
 
 ### Replicated store mode
 
-The `replicated` mode forwards the immutable store's operations to another Lore server, the peer, which the server reaches on the peer's internal QUIC endpoint, `[server.quic_internal]` (see [QUIC endpoints](#quic-endpoints)). `[immutable_store] mode = "replicated"` reads `[immutable_store.replicated]`, and a composite store's tier in `replicated` mode reads the `replicated` table of that tier, such as `[immutable_store.composite.durable.replicated]`. The server refuses to start in `replicated` mode without the table. Only the table's `congestion_algorithm` field is covered here.
+The `replicated` mode forwards the immutable store's operations to another Lore server, the peer, which the server reaches on the peer's internal QUIC endpoint, `[server.quic_internal]` (see [QUIC endpoints](#quic-endpoints)). `[immutable_store] mode = "replicated"` reads `[immutable_store.replicated]`, and a composite store's tier in `replicated` mode reads the `replicated` table of that tier, such as `[immutable_store.composite.durable.replicated]`. The server refuses to start in `replicated` mode without the table. Only the table's `congestion_algorithm` and `slow_response_threshold_ms` fields are covered here.
 
 | Field | Default | Description |
 | --- | --- | --- |
 | `congestion_algorithm` | `cubic` | Congestion controller of each connection the store establishes to the peer's internal QUIC endpoint, which paces what the server sends there, such as the content it stores at the peer: `bbr` or `cubic`. It applies to every connection the store establishes, including those that replace a connection at a periodic refresh or after a failure. A connection already established is reused as it is, with the controller it was established with. What the peer sends back follows the `congestion_algorithm` of the peer's `[server.quic_internal]`. Any other value fails startup. `LORE_QUIC_CONGESTION_ALGORITHM` doesn't apply to it. |
+| `slow_response_threshold_ms` | unset | How long, in milliseconds, a request to the peer may wait to be written, its response may take to start arriving after it, or the response may take to arrive once started, before the response is logged as slow. The time to start arriving includes the peer's handling and the round trip. The log names the client slot, opcode and status, and the connection's congestion window, round-trip time and lost packets, and is rate limited across the process. Unset, no response is logged. The `urc.store.replicated.request.queue_to_written`, `urc.store.replicated.response.time_to_header` and `urc.store.replicated.response.header_to_last_byte` metrics record every response either way. |
 
 ```toml
 [immutable_store]
@@ -674,6 +675,7 @@ mode = "replicated"
 [immutable_store.replicated]
 # remote_url and the store's other settings, not covered here
 congestion_algorithm = "bbr"
+slow_response_threshold_ms = 1000
 ```
 
 ## Topology settings

@@ -6,7 +6,8 @@ use std::time::Instant;
 use lore_server::quic::replication_store_service::Command;
 use lore_server::quic::replication_store_service::ReplicationServiceErrorCode;
 use lore_server::quic::replication_store_service::peer_responses::*;
-use lore_transport::quic::QuicServiceError;
+use lore_server::quic::replication_store_service::response_timing::OPCODE_LABEL_KEY;
+use lore_server::quic::replication_store_service::response_timing::RESPONSE_STATUS_LABEL_KEY;
 use lore_transport::quic::response_observer::ObservedResponse;
 use opentelemetry::KeyValue;
 use opentelemetry::Value;
@@ -106,27 +107,6 @@ mod response_labels {
             label(&labels, RESPONSE_STATUS_LABEL_KEY),
             Value::from("payload_not_found")
         );
-    }
-}
-
-mod response_status_label {
-    use super::*;
-
-    #[test]
-    fn a_refusal_any_service_answers_is_labelled_by_its_error() {
-        assert_eq!(
-            response_status_label(Some(QuicServiceError::SlowDown as u32)),
-            "slow_down"
-        );
-        assert_eq!(
-            response_status_label(Some(QuicServiceError::NotFound as u32)),
-            "not_found"
-        );
-    }
-
-    #[test]
-    fn a_status_no_service_defines_is_another_error() {
-        assert_eq!(response_status_label(Some(299)), "other_error");
     }
 }
 

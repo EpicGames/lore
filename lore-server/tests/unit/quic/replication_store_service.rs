@@ -3,6 +3,7 @@
 mod client;
 mod client_container;
 mod peer_responses;
+mod response_timing;
 mod server;
 
 use lore_base::error::AddressNotFound;

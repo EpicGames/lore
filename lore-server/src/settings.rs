@@ -1167,6 +1167,11 @@ pub struct ReplicatedStoreSettings {
     /// it drained.
     #[serde(default = "default_replicated_store_congestion_algorithm")]
     pub congestion_algorithm: CongestionAlgorithm,
+    /// How long a response from the remote may take to start arriving after its request, which
+    /// includes the remote's handling and the round trip, or to arrive once started, or a request
+    /// may wait to be written, before the response is logged as slow. Unset, no response is
+    /// logged. The log is rate limited; the response metrics record every response either way.
+    pub slow_response_threshold_ms: Option<u64>,
 }
 
 fn default_replicated_store_congestion_algorithm() -> CongestionAlgorithm {

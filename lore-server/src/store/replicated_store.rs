@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -28,6 +29,9 @@ use lore_telemetry::InstrumentProvider;
 use lore_telemetry::LabelArray;
 use lore_telemetry::observe::Observe;
 use lore_transport::ProtocolError;
+use lore_transport::quic::response_observer::ObservedResponse;
+use lore_transport::quic::response_observer::ResponseObserver;
+use lore_transport::quic::slow_response::ReportRateLimit;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Gauge;
 use opentelemetry::metrics::Histogram;
@@ -67,6 +71,11 @@ use crate::quic::replication_store_service::client_container::lease_least_loaded
 use crate::quic::replication_store_service::client_container::observe_regenerate;
 use crate::quic::replication_store_service::client_container::observe_slot_stats;
 use crate::quic::replication_store_service::client_container::record_slot_inflight;
+use crate::quic::replication_store_service::response_timing::ResponseTimingInstruments;
+use crate::quic::replication_store_service::response_timing::exceeds_threshold;
+use crate::quic::replication_store_service::response_timing::opcode_and_status_labels;
+use crate::quic::replication_store_service::response_timing::opcode_label;
+use crate::quic::replication_store_service::response_timing::response_status_label;
 
 /// An [`ImmutableStore`] implementation that forwards all operations to a remote Lore Server,
 /// rather than e.g. accessing storage resources directly from a suboptimal geographic location.
@@ -103,9 +112,9 @@ where
     ClientType: StoreClient,
 {
     /// Connects all `num_clients` clients before returning, and fails if any of them cannot
-    /// connect.
+    /// connect. Each slot's clients come from the factory `client_factory` returns for the slot.
     pub async fn new(
-        client_factory: Arc<dyn ClientFactory<Output = ClientType>>,
+        client_factory: impl Fn(usize) -> Arc<dyn ClientFactory<Output = ClientType>>,
         client_container_config: ClientContainerConfig,
         num_clients: NonZeroUsize,
         periodic_client_refresh: Duration,
@@ -113,10 +122,13 @@ where
     ) -> Result<Arc<Self>, ProtocolError> {
         let instruments = ReplicatedStoreInstruments::new(ReplicatedStoreProvider {});
 
-        let containers: Box<[_]> = try_join_all((0..num_clients.get()).map(|_| async {
-            ClientContainer::new(client_factory.clone(), client_container_config.clone())
-                .await
-                .map(Arc::new)
+        let containers: Box<[_]> = try_join_all((0..num_clients.get()).map(|slot| {
+            let slot_factory = client_factory(slot);
+            async {
+                ClientContainer::new(slot_factory, client_container_config.clone())
+                    .await
+                    .map(Arc::new)
+            }
         }))
         .await?
         .into();
@@ -661,6 +673,74 @@ fn operation_labels(kind: RequestKind, slot: usize) -> LabelArray {
     let mut labels = ReplicatedStoreProvider.get_labels_for_operation_context(kind.as_str());
     labels.push(client_slot_label(slot));
     labels
+}
+
+/// Records how the responses on one slot's connections to the remote arrive, and logs those slow
+/// to arrive.
+pub struct ReplicatedResponseObserver {
+    slot: usize,
+    /// Wait for a request to be written, for its response's header, or for the rest of the
+    /// response, above which the response is logged. Unset, no response is logged.
+    slow_response_threshold: Option<Duration>,
+}
+
+impl ReplicatedResponseObserver {
+    pub fn new(slot: usize, slow_response_threshold: Option<Duration>) -> Self {
+        Self {
+            slot,
+            slow_response_threshold,
+        }
+    }
+
+    /// The labels a response is recorded under: the slot's, then the response's opcode and
+    /// status.
+    #[lore_macro::test_pub]
+    fn response_labels(&self, response: &ObservedResponse) -> [KeyValue; 3] {
+        let [opcode, response_status] = opcode_and_status_labels(response);
+        [client_slot_label(self.slot), opcode, response_status]
+    }
+
+    /// Whether waiting for the request to be written, for the header, or for the rest of the
+    /// response, took longer than the threshold. Without a threshold no response is slow.
+    #[lore_macro::test_pub]
+    fn is_slow(&self, response: &ObservedResponse) -> bool {
+        exceeds_threshold(response, self.slow_response_threshold)
+    }
+}
+
+impl ResponseObserver for ReplicatedResponseObserver {
+    fn observe(&self, response: &ObservedResponse, connection: &quinn::Connection) {
+        response_instruments().record(response, &self.response_labels(response));
+
+        if !self.is_slow(response) || !SLOW_REPLICATED_RESPONSE_REPORTS.admit() {
+            return;
+        }
+        let stats = connection.stats();
+        warn!(
+            client_slot = self.slot,
+            opcode = opcode_label(response.opcode),
+            response_status = response_status_label(response.error_status),
+            payload_bytes = response.payload_bytes,
+            stream_index = response.stream_index,
+            queue_to_written_ms = response.queue_to_written.as_secs_f64() * 1_000.,
+            to_header_ms = response.to_header.as_secs_f64() * 1_000.,
+            header_to_last_byte_ms = response.header_to_last_byte.as_secs_f64() * 1_000.,
+            cwnd = stats.path.cwnd,
+            rtt_ms = stats.path.rtt.as_secs_f64() * 1_000.,
+            lost_packets = stats.path.lost_packets,
+            data_blocked_received = stats.frame_rx.data_blocked,
+            stream_data_blocked_received = stats.frame_rx.stream_data_blocked,
+            "Slow replicated store response"
+        );
+    }
+}
+
+/// Slow responses logged across every replicated store this process holds.
+static SLOW_REPLICATED_RESPONSE_REPORTS: ReportRateLimit = ReportRateLimit::new();
+
+fn response_instruments() -> &'static ResponseTimingInstruments {
+    static INSTANCE: OnceLock<ResponseTimingInstruments> = OnceLock::new();
+    INSTANCE.get_or_init(|| ResponseTimingInstruments::new(&ReplicatedStoreProvider))
 }
 
 #[derive(Clone)]
