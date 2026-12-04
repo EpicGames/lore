@@ -1952,19 +1952,32 @@ fn times_of(path: &Path) -> (i64, i64, i64, i64) {
     )
 }
 
-/// Sets the access and modification times of `path`, a link not followed, to odd nanoseconds.
+/// Sets the access and modification times of `path`, a link not followed, to odd nanoseconds: a
+/// regular file's access time after its modification time, and any other entry's before it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn set_odd_times(path: &Path, seed: i64) {
     use std::os::unix::ffi::OsStrExt;
 
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path");
+    let (earlier, later) = (1_600_000_000 + seed, 1_700_000_000 + seed);
+    let is_file = std::fs::symlink_metadata(path).expect("stat").is_file();
+    // macOS moves the access time of a file that is read to now when it is no later than the
+    // modification time, and a scanner such as Spotlight or an endpoint security agent reads each
+    // new file soon after it is closed, so a copied file with the earlier access time can lose it
+    // before the test looks. A directory or link keeps the earlier access time, so the copy's own
+    // listing or read of the source moves it, and a copy that took the time after that shows it.
+    let (accessed, modified) = if is_file {
+        (later, earlier)
+    } else {
+        (earlier, later)
+    };
     let times = [
         libc::timespec {
-            tv_sec: 1_600_000_000 + seed,
+            tv_sec: accessed,
             tv_nsec: 123_456_789,
         },
         libc::timespec {
-            tv_sec: 1_700_000_000 + seed,
+            tv_sec: modified,
             tv_nsec: 987_654_321,
         },
     ];
