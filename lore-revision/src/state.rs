@@ -13471,7 +13471,9 @@ async fn collect_new_node_metadata_fragments(
 /// The fragments a revision's own metadata names.
 ///
 /// The blob holding the metadata travels with the rest of the state. This is
-/// what that blob points at, which the state does not cover.
+/// what that blob points at, which the state does not cover. Metadata that
+/// [`Metadata::check_unique_keys`] refuses is refused with its error, so a
+/// revision whose metadata holds a key more than once is never collected.
 async fn collect_new_revision_metadata_fragments(
     repository: Arc<RepositoryContext>,
     metadata_hash: Hash,
@@ -13485,6 +13487,9 @@ async fn collect_new_revision_metadata_fragments(
     let metadata = Metadata::deserialize(repository.clone(), metadata_hash)
         .await
         .forward::<StateError>("Failed to deserialize revision metadata")?;
+    metadata
+        .check_unique_keys()
+        .forward::<StateError>("Checking the keys of revision metadata")?;
 
     let mut metadata_refs = vec![];
     collect_metadata_address_refs(&metadata, &mut metadata_refs)?;

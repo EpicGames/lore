@@ -1289,6 +1289,9 @@ A metadata blob is a serialized typed key-value array. The format is binary: a s
 length, a value type tag, and the key and value bytes. The value type is one of *address*,
 *boolean*, *context*, *hash*, *numeric*, *string*, or arbitrary *binary*. There is no string
 parsing, no escape characters, and no recursive structure - just typed fields concatenated.
+The server refuses repository and branch metadata, and the metadata of a revision a push offers,
+that holds a key more than once. A client refuses to upload a revision whose metadata holds a key
+more than once.
 
 The blob size is capped at 1 MiB. Applications that need to attach larger artifacts - binary
 blobs, large structured documents - should store the artifact as its own immutable fragment

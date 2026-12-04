@@ -448,31 +448,28 @@ async fn a_stored_value_that_is_no_text_leaves_the_other_keys_writable() {
     }
 }
 
-/// `metadata` with one more entry under the unmergeable key, holding `list`, after its others: a
-/// blob that holds the key twice, which no setter of [`Metadata`] writes.
-fn with_second_list(mut metadata: Metadata, list: &str) -> Metadata {
-    for field in [
-        UNMERGEABLE.len() as u32,
-        list.len() as u32,
-        MetadataType::String as u32,
-    ] {
-        metadata.buffer.extend_from_slice(&field.to_ne_bytes());
-    }
-    metadata.buffer.extend_from_slice(UNMERGEABLE.as_bytes());
-    metadata.buffer.extend_from_slice(list.as_bytes());
+/// `metadata` with a second entry of `key` holding `value` under the type tag `tag` after its
+/// others.
+fn with_second_entry(mut metadata: Metadata, key: &str, value: &str, tag: u32) -> Metadata {
+    metadata.append_raw_entry(key.as_bytes(), value.as_bytes(), tag);
     metadata
 }
 
-/// A second entry of the unmergeable key is a change of the key, whichever entry a read takes, so
-/// a write-only caller is refused writing one beside the stored list.
+/// A write that leaves the unmergeable key held more than once is refused as an invalid argument,
+/// from a caller who may change the key and from a write-only one, and changes nothing.
 #[tokio::test]
-async fn a_second_entry_of_the_list_takes_repository_administration() {
+async fn the_list_held_twice_is_refused() {
     for surface in SURFACES {
-        for writer in WRITERS {
+        for caller in std::iter::once(None).chain(WRITERS.map(Some)) {
             with_fixture(metadata("a", Some("psd")), async |fixture| {
-                let planted = with_second_list(metadata("a", Some("psd")), "");
+                let twice = with_second_entry(
+                    metadata("a", Some("psd")),
+                    UNMERGEABLE,
+                    "fbx",
+                    MetadataType::String as u32,
+                );
                 fixture
-                    .refused(surface, Some(writer), &planted, Code::PermissionDenied)
+                    .refused(surface, caller, &twice, Code::InvalidArgument)
                     .await;
             })
             .await;
@@ -480,38 +477,58 @@ async fn a_second_entry_of_the_list_takes_repository_administration() {
     }
 }
 
-/// A write that leaves the unmergeable key held more than once is refused as an invalid argument,
-/// even from a caller who may change the key, and changes nothing.
+/// A write that holds any key more than once, under a known type tag or one no build knows, is
+/// refused as an invalid argument and changes nothing, whatever the key's entries hold.
 #[tokio::test]
-async fn the_list_held_twice_is_refused() {
+async fn a_key_held_twice_is_refused() {
     for surface in SURFACES {
-        with_fixture(metadata("a", Some("psd")), async |fixture| {
-            let twice = with_second_list(metadata("a", Some("psd")), "fbx");
-            fixture
-                .refused(surface, None, &twice, Code::InvalidArgument)
+        for key in [repository::NAME, repository::DESCRIPTION, "custom"] {
+            for tag in [MetadataType::String as u32, 99] {
+                with_fixture(metadata("a", Some("psd")), async |fixture| {
+                    let mut proposed = metadata("a", Some("psd"));
+                    proposed
+                        .set_string("custom", "a")
+                        .expect("the custom key sets");
+                    let twice = with_second_entry(proposed, key, "a", tag);
+                    fixture
+                        .refused(surface, None, &twice, Code::InvalidArgument)
+                        .await;
+                })
                 .await;
-        })
-        .await;
+            }
+        }
     }
 }
 
-/// A list held twice, stored without the handlers' checks, is carried over by a write of another
-/// key, which a write-only caller makes: only a write that changes the key is refused for holding
-/// it twice.
+/// Stored metadata that holds a key twice, stored without the handlers' checks, takes a write
+/// that holds the key once with the value of its first entry, from a write-only caller as well,
+/// and refuses one that still holds it twice.
 #[tokio::test]
-async fn a_stored_list_held_twice_leaves_the_other_keys_writable() {
+async fn a_stored_key_held_twice_takes_a_write_that_holds_it_once() {
+    let string = MetadataType::String as u32;
     for surface in SURFACES {
-        for writer in WRITERS {
-            with_fixture(metadata("a", None), async |fixture| {
-                let twice =
-                    |description| with_second_list(metadata(description, Some("psd")), "fbx");
-                store_repository_metadata(&fixture.context(), &twice("a")).await;
-                fixture
-                    .write(surface, Some(writer), &twice("b"))
-                    .await
-                    .unwrap_or_else(|err| panic!("{surface:?} {writer:?}: {err}"));
-            })
-            .await;
+        for key in [UNMERGEABLE, repository::NAME, repository::DESCRIPTION] {
+            for caller in std::iter::once(None).chain(WRITERS.map(Some)) {
+                with_fixture(metadata("a", Some("psd")), async |fixture| {
+                    let twice = |description| {
+                        with_second_entry(
+                            metadata(description, Some("psd")),
+                            key,
+                            "planted",
+                            string,
+                        )
+                    };
+                    store_repository_metadata(&fixture.context(), &twice("a")).await;
+                    fixture
+                        .refused(surface, caller, &twice("b"), Code::InvalidArgument)
+                        .await;
+                    fixture
+                        .write(surface, caller, &metadata("a", Some("psd")))
+                        .await
+                        .unwrap_or_else(|err| panic!("{surface:?} {caller:?} `{key}`: {err}"));
+                })
+                .await;
+            }
         }
     }
 }
@@ -645,11 +662,11 @@ async fn a_check_that_fails_fails_the_write() {
     }
 }
 
-/// A write changes the unmergeable key where an entry of the key differs, compared in stored
-/// order apart from the other keys, so a write that moves other keys around the list, as
-/// `Metadata::set` moves a key whose value changes length to the end, leaves it unchanged.
+/// A write changes the unmergeable key where its entry differs, apart from the other keys, so a
+/// write that moves other keys around the list, as `Metadata::set` moves a key whose value changes
+/// length to the end, leaves it unchanged.
 #[test]
-fn a_write_changes_the_list_where_its_entries_differ() {
+fn a_write_changes_the_list_where_its_entry_differs() {
     let mut binary = metadata("a", None);
     binary
         .set_typed(UNMERGEABLE, b"psd", MetadataType::Binary)
@@ -688,11 +705,6 @@ fn a_write_changes_the_list_where_its_entries_differ() {
         (metadata("a", Some("psd")), metadata("a", Some("fbx")), true),
         (metadata("a", Some("psd")), metadata("a", None), true),
         (metadata("a", Some("psd")), binary, true),
-        (
-            metadata("a", Some("psd")),
-            with_second_list(metadata("a", Some("psd")), ""),
-            true,
-        ),
         (
             metadata("a", Some("psd")),
             metadata("b", Some("psd")),

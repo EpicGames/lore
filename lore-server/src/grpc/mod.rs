@@ -662,6 +662,36 @@ pub async fn read_repository_metadata(
         })
 }
 
+/// The metadata blob `hash` names in `repository`, which a metadata write proposes to store,
+/// refused with `invalid_argument` where it doesn't read as metadata or [`refuse_doubled_keys`]
+/// refuses it.
+///
+/// Returns the read's future with the checks mapped onto its output, so it holds nothing beside
+/// the read.
+#[inline]
+pub fn read_proposed_metadata(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+    hash: Hash,
+) -> impl Future<Output = Result<lore_revision::metadata::Metadata, Status>> {
+    lore_revision::metadata::Metadata::deserialize(repository, hash).map(|read| {
+        let metadata = read.filter_slow_down()?.map_err(|err| {
+            warn_error_to_status(&err, |err| {
+                Status::invalid_argument(format!("failed to deserialize proposed metadata: {err}"))
+            })
+        })?;
+        refuse_doubled_keys(&metadata)?;
+        Ok(metadata)
+    })
+}
+
+/// Refuses `metadata`, which a client offers to be stored, with `invalid_argument` where it holds
+/// a key more than once.
+pub fn refuse_doubled_keys(metadata: &lore_revision::metadata::Metadata) -> Result<(), Status> {
+    metadata
+        .check_unique_keys()
+        .map_err(|err| Status::invalid_argument(err.to_string()))
+}
+
 /// The creator recorded in `repository`'s metadata, read as [`read_repository_metadata`] reads.
 pub async fn repository_creator(
     repository: Arc<lore_revision::repository::RepositoryContext>,

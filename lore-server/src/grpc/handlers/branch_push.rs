@@ -1360,8 +1360,9 @@ fn decide_head_move(
     Ok(Some(HeadMove::Merge))
 }
 
-/// Decides how the head moves to `latest`, verifying the fragments of the incoming revision
-/// when it moves at all.
+/// Decides whether and how the branch's latest revision moves to the incoming revision `latest`.
+/// When it moves, verifies its fragments, which refuses an incoming revision whose metadata holds
+/// a key more than once.
 async fn prepare_push(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
@@ -1845,6 +1846,11 @@ async fn collect_new_addresses(
                             "Failed to collect new fragments for verification. Missing address '{converted_error}'"
                         ),
                     );
+                }
+                if err.is_invalid_arguments() {
+                    return Status::invalid_argument(format!(
+                        "Failed to collect new fragments for verification: {err}"
+                    ));
                 }
 
                 Status::internal(format!(

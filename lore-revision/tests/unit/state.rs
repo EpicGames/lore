@@ -5370,3 +5370,68 @@ async fn a_staged_save_refuses_mounts_of_a_repository_on_different_branches_or_f
         })
         .await;
 }
+
+/// A fragment collection refuses a revision whose metadata holds a key twice, under a known type
+/// tag or one no build knows, whether it keeps every fragment or only those not stored durably,
+/// and collects the revision once the metadata holds each key once.
+#[tokio::test]
+async fn a_collection_refuses_revision_metadata_holding_a_key_twice() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            use lore_revision::metadata::Metadata;
+            use lore_revision::metadata::MetadataType;
+            use lore_revision::util::request_tracker::StoreRequestTracker;
+
+            use crate::helper::in_memory;
+
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let parent = State::new();
+            parent
+                .serialize(repository.clone(), &in_memory::token())
+                .await
+                .expect("saving the parent");
+            let collect = async |metadata: &Metadata, ignore_durably_stored: bool| {
+                let state = State::new();
+                state.set_metadata_hash(
+                    metadata
+                        .serialize(repository.clone())
+                        .await
+                        .expect("saving the metadata"),
+                );
+                state
+                    .serialize(repository.clone(), &in_memory::token())
+                    .await
+                    .expect("saving the revision");
+                collect_new_fragments(
+                    repository.clone(),
+                    parent.clone(),
+                    state,
+                    ignore_durably_stored,
+                    Arc::new(StoreRequestTracker::default()),
+                )
+                .await
+            };
+
+            let mut single = Metadata::new();
+            single.set_string("custom", "a").expect("setting the key");
+            for ignore_durably_stored in [false, true] {
+                collect(&single, ignore_durably_stored)
+                    .await
+                    .expect("metadata holding each key once is collected");
+                for tag in [MetadataType::String as u32, 99] {
+                    let mut doubled = single.clone();
+                    doubled.append_raw_entry(b"custom", b"b", tag);
+                    let refused = collect(&doubled, ignore_durably_stored)
+                        .await
+                        .expect_err("metadata holding a key twice is refused");
+                    assert!(
+                        refused.is_invalid_arguments(),
+                        "tag {tag}, ignoring stored {ignore_durably_stored}: {refused:?}"
+                    );
+                }
+            }
+        })
+        .await;
+}

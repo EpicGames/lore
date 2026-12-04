@@ -29,16 +29,6 @@ fn capture(level: LoreLogLevel, location: &str, _message: &str) {
     }
 }
 
-/// Appends an entry with type tag `tag`, which no setter can write, to `metadata`, which must
-/// already hold an entry so its header is written.
-fn append_raw_entry(metadata: &mut Metadata, key: &[u8], value: &[u8], tag: u32) {
-    for field in [key.len() as u32, value.len() as u32, tag] {
-        metadata.buffer.extend_from_slice(&field.to_ne_bytes());
-    }
-    metadata.buffer.extend_from_slice(key);
-    metadata.buffer.extend_from_slice(value);
-}
-
 /// The warnings logged by one call over `metadata`, for the entry with `key` where it's `Some`.
 fn warnings_of(metadata: &Metadata, key: Option<&str>) -> usize {
     emit_branch_metadata(
@@ -72,7 +62,7 @@ async fn one_warning_for_a_call_that_leaves_entries_out() {
     unreadable
         .set(b"short", &[1; 31], MetadataType::Hash)
         .expect("sets the entry");
-    append_raw_entry(&mut unreadable, b"unknown", b"value", 9);
+    unreadable.append_raw_entry(b"unknown", b"value", 9);
     unreadable
         .set_string("last", "two")
         .expect("sets the entry");

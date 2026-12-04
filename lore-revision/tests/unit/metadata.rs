@@ -108,6 +108,163 @@ fn a_buffer_whose_entries_leave_it_is_refused() {
     );
 }
 
+/// A key held twice is refused as an invalid argument wherever its entries stand, whatever their
+/// values and type tags, a tag no build knows included. Keys that differ only in length, or of
+/// which one is empty, are distinct.
+#[test]
+fn a_key_held_twice_is_refused() {
+    let entries = [("a", "1"), ("ab", "2"), ("", "3"), ("b", "4")];
+    let sound = metadata_of(&entries);
+    sound
+        .check_unique_keys()
+        .expect("distinct keys, empty and prefixed ones included, must pass");
+
+    let string = MetadataType::String as u32;
+    let binary = MetadataType::Binary as u32;
+    for (key, _) in entries {
+        for (value, tag) in [("1", string), ("other", binary), ("1", 99)] {
+            let mut doubled = sound.clone();
+            doubled.append_raw_entry(key.as_bytes(), value.as_bytes(), tag);
+            let refused = doubled.check_unique_keys();
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|err| err.is_invalid_arguments()),
+                "`{key}` held twice under tag {tag} must be refused, got {refused:?}"
+            );
+        }
+    }
+
+    let mut unknown = metadata_of(&entries);
+    plant_unknown_tag(&mut unknown, &entries, 0);
+    unknown
+        .check_unique_keys()
+        .expect("an entry under a tag no build knows is one key like any other");
+    unknown.append_raw_entry(b"a", b"1", 99);
+    assert!(
+        unknown
+            .check_unique_keys()
+            .is_err_and(|err| err.is_invalid_arguments()),
+        "a key held twice under a tag no build knows must be refused"
+    );
+}
+
+/// The refusal of a key held twice names a bounded part of the key, so a key as large as the
+/// metadata allows doesn't make a message as large.
+#[test]
+fn the_refusal_of_a_large_key_held_twice_stays_short() {
+    let key = vec![b'k'; METADATA_MAX_SIZE / 4];
+    let mut doubled = Metadata::new();
+    doubled
+        .set(&key, b"", MetadataType::String)
+        .expect("sets the key");
+    doubled.append_raw_entry(&key, b"", MetadataType::String as u32);
+    let refused = doubled
+        .check_unique_keys()
+        .expect_err("a key held twice must be refused");
+    assert!(refused.is_invalid_arguments(), "{refused:?}");
+    assert!(
+        refused.to_string().len() < 1024,
+        "the refusal holds {} bytes",
+        refused.to_string().len()
+    );
+}
+
+/// The `index`-th key in order of length, then of bytes: the empty key, then every key of one
+/// byte, then every key of two bytes, and so on.
+fn short_key(mut index: usize) -> Vec<u8> {
+    let mut length = 0;
+    while index >= 1 << (8 * length) {
+        index -= 1 << (8 * length);
+        length += 1;
+    }
+    (0..length)
+        .rev()
+        .map(|byte| (index >> (8 * byte)) as u8)
+        .collect()
+}
+
+/// Metadata of the first `count` keys of [`short_key`], each with an empty value.
+fn metadata_of_short_keys(count: usize) -> Metadata {
+    let mut metadata = Metadata::new();
+    metadata
+        .set_typed("", b"", MetadataType::String)
+        .expect("sets the empty key");
+    for index in 1..count {
+        metadata.append_raw_entry(&short_key(index), b"", MetadataType::String as u32);
+    }
+    metadata
+}
+
+/// The most entries of distinct keys metadata holds, its shortest keys with empty values, pass,
+/// and the same metadata with its last key replaced by its first is refused. Metadata over
+/// [`METADATA_MAX_SIZE`] is refused as oversized.
+#[test]
+fn the_largest_metadata_is_checked_whole() {
+    const MOST_DISTINCT: usize = 74_307;
+    let largest = metadata_of_short_keys(MOST_DISTINCT);
+    assert!(largest.buffer.len() <= METADATA_MAX_SIZE);
+    assert!(
+        largest.buffer.len() + Metadata::ITEM_SIZE + short_key(MOST_DISTINCT).len()
+            > METADATA_MAX_SIZE,
+        "no further entry of a distinct key fits"
+    );
+    largest
+        .check_unique_keys()
+        .expect("distinct keys up to the size limit must pass");
+
+    let mut doubled = metadata_of_short_keys(MOST_DISTINCT - 1);
+    doubled.append_raw_entry(b"", b"\0\0\0", MetadataType::String as u32);
+    assert_eq!(doubled.buffer.len(), largest.buffer.len());
+    assert!(
+        doubled
+            .check_unique_keys()
+            .is_err_and(|err| err.is_invalid_arguments()),
+        "the first key held again as the last must be refused"
+    );
+
+    let mut oversized = largest;
+    oversized.append_raw_entry(&short_key(MOST_DISTINCT), b"", MetadataType::String as u32);
+    assert!(
+        oversized
+            .check_unique_keys()
+            .is_err_and(|err| err.is_oversized()),
+        "metadata over the size limit must be refused"
+    );
+}
+
+/// A stored blob that holds a key twice reads, and a lookup of the key takes its first entry.
+#[tokio::test]
+async fn a_stored_key_held_twice_reads_as_its_first_entry() {
+    let (immutable, mutable, execution) = crate::helper::test_store_create()
+        .await
+        .expect("creating the stores");
+    let repository = std::sync::Arc::new(
+        lore_revision::repository::RepositoryContext::new_server_context(
+            immutable,
+            mutable,
+            Context::from(uuid::Uuid::now_v7()).into(),
+            lore_revision::state::no_link_traversal(),
+        ),
+    );
+    Box::pin(
+        lore_base::runtime::LORE_CONTEXT.scope(execution, async move {
+            let mut doubled = metadata_of(&[("name", "first"), ("other", "value")]);
+            doubled.append_raw_entry(b"name", b"second", MetadataType::String as u32);
+            let hash = doubled
+                .serialize(repository.clone())
+                .await
+                .expect("storing the metadata");
+            let read = Metadata::deserialize(repository.clone(), hash)
+                .await
+                .expect("a key held twice reads");
+            assert_eq!(read.buffer.as_ref(), doubled.buffer.as_ref());
+            assert_eq!(read.get_string("name").expect("reads the key"), "first");
+        }),
+    )
+    .await;
+}
+
 /// An entry bigger than the whole metadata buffer may hold can never be
 /// committed, so it is refused where it is written rather than recorded and
 /// failed later. It also cannot be stored honestly: the per-entry header

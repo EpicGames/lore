@@ -724,16 +724,6 @@ async fn emit_location_complete_reports_records_and_the_error_code() {
     assert!(!failed.error.message.is_empty());
 }
 
-/// Appends an entry with type tag `tag`, which no setter can write, to `metadata`, which must
-/// already hold an entry so its header is written.
-fn append_raw_entry(metadata: &mut Metadata, key: &[u8], value: &[u8], tag: u32) {
-    for field in [key.len() as u32, value.len() as u32, tag] {
-        metadata.buffer.extend_from_slice(&field.to_ne_bytes());
-    }
-    metadata.buffer.extend_from_slice(key);
-    metadata.buffer.extend_from_slice(value);
-}
-
 /// The branch metadata records in `events`, which must hold nothing else but log lines and the
 /// drain's `End`, in order.
 fn metadata_records(events: &[LoreEvent]) -> Vec<&LoreRevisionGraphBranchMetadataEventData> {
@@ -863,7 +853,7 @@ async fn entries_that_cannot_be_reported_are_skipped() {
     metadata
         .set(b"short", &[1; 31], MetadataType::Hash)
         .expect("sets the entry");
-    append_raw_entry(&mut metadata, b"unknown", b"value", 9);
+    metadata.append_raw_entry(b"unknown", b"value", 9);
     metadata.set_string("last", "two").expect("sets the entry");
     metadata
         .check_buffer()

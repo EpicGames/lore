@@ -891,6 +891,33 @@ pub async fn store_repository_metadata(
         .expect("the metadata pointer stores");
 }
 
+/// Stores `metadata` as the metadata of `branch` in `repository`, in place of `current`, without
+/// the checks a metadata write handler makes, answering its hash.
+pub async fn store_branch_metadata(
+    repository: &Arc<lore_revision::repository::RepositoryContext>,
+    branch: lore_revision::lore::BranchId,
+    current: lore_storage::Hash,
+    metadata: &lore_revision::metadata::Metadata,
+) -> lore_storage::Hash {
+    let hash = metadata
+        .serialize(repository.clone())
+        .await
+        .expect("the metadata stores");
+    let (key, key_type) = lore_revision::branch::mutable_key(
+        lore_revision::repository::SALT_LORE,
+        lore_revision::branch::METADATA,
+        repository.id,
+        branch,
+    );
+    let previous = repository
+        .write_mutable_store(&lore_server::grpc::get_write_token())
+        .compare_and_swap(repository.id, key, current, hash, key_type)
+        .await
+        .expect("the metadata pointer stores");
+    assert_eq!(previous, current, "the metadata pointer swaps");
+    hash
+}
+
 /// A [`lore_storage::MutableStore`] in which another writer stores a value of `racing` under the
 /// key of a repository name mapping, or of a repository metadata pointer, just before a caller
 /// writes it, as a write that races the caller's would: the first value before the caller's first

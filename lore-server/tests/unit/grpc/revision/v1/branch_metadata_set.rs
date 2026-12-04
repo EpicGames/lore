@@ -20,6 +20,7 @@ use lore_transport::grpc::REPOSITORY_ID_KEY;
 use rand::random;
 use tonic::Request;
 
+use crate::store::test_support::store_branch_metadata;
 use crate::store::test_support::test_store_create;
 
 fn make_request(
@@ -709,4 +710,108 @@ async fn rejects_missing_repository_id() {
     .await
     .expect_err("missing repository must fail");
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}
+
+/// A write whose metadata holds a key twice, a read-only one or another, under a known type tag
+/// or one no build knows, is refused as an invalid argument and leaves the metadata pointer as it
+/// was.
+#[tokio::test]
+async fn rejects_a_key_held_twice() {
+    let string = lore_revision::metadata::MetadataType::String as u32;
+    for (key, tag) in [
+        (branch::NAME, string),
+        ("custom-key", string),
+        ("custom-key", 99),
+    ] {
+        let repository_id = random::<RepositoryId>();
+        let branch_id = BranchId::from(uuid::Uuid::now_v7());
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository_id,
+                allow_all_repositories(),
+            ));
+            let current = create_branch(repository.clone(), branch_id).await;
+
+            let mut twice = Metadata::deserialize(repository.clone(), current)
+                .await
+                .expect("deserialize current");
+            twice
+                .set_string("custom-key", "custom-value")
+                .expect("set custom key");
+            twice.append_raw_entry(key.as_bytes(), b"planted", tag);
+            let updated = serialize(repository.clone(), &twice).await;
+
+            let refused = handler(
+                make_request(repository_id, branch_id, current, updated),
+                &crate::util::test_support::allow_all_authorizer(),
+                immutable_store,
+                mutable_store,
+            )
+            .await;
+            assert_eq!(
+                refused.map(drop).map_err(|status| status.code()),
+                Err(tonic::Code::InvalidArgument),
+                "`{key}` held twice under tag {tag}"
+            );
+            assert_eq!(
+                branch::metadata_hash(repository, branch_id)
+                    .await
+                    .expect("Failed to load metadata hash"),
+                current,
+                "a refused write changes nothing"
+            );
+        }))
+        .await;
+    }
+}
+
+/// Stored metadata that holds a custom key twice, stored without the handler's checks, takes a
+/// write that clears the key.
+#[tokio::test]
+async fn a_stored_key_held_twice_is_cleared() {
+    let repository_id = random::<RepositoryId>();
+    let branch_id = BranchId::from(uuid::Uuid::now_v7());
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let repository = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository_id,
+            allow_all_repositories(),
+        ));
+        let created = create_branch(repository.clone(), branch_id).await;
+
+        let cleared = Metadata::deserialize(repository.clone(), created)
+            .await
+            .expect("deserialize current");
+        let mut twice = cleared.clone();
+        twice
+            .set_string("custom-key", "custom-value")
+            .expect("set custom key");
+        twice.append_raw_entry(
+            b"custom-key",
+            b"planted",
+            lore_revision::metadata::MetadataType::String as u32,
+        );
+        let current = store_branch_metadata(&repository, branch_id, created, &twice).await;
+        let updated = serialize(repository.clone(), &cleared).await;
+
+        let response = handler(
+            make_request(repository_id, branch_id, current, updated),
+            &crate::util::test_support::allow_all_authorizer(),
+            immutable_store,
+            mutable_store,
+        )
+        .await
+        .expect("a write clearing the key is taken");
+        assert_eq!(Hash::from(response.into_inner().metadata), updated);
+    }))
+    .await;
 }

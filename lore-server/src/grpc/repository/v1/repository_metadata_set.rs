@@ -28,6 +28,7 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
+use crate::grpc::read_proposed_metadata;
 use crate::grpc::repository_metadata::authorize_unmergeable;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
@@ -36,12 +37,12 @@ use crate::util::setup_execution;
 ///
 /// Compare-and-swap update of the repository metadata pointer.
 /// Refuses a caller without `write` before reading anything, then validates
-/// that the proposed metadata blob (a) preserves all read-only fields, that
-/// (b) where it changes the unmergeable key, the caller administers the
-/// repository and the key is held once and as text
-/// ([`authorize_unmergeable`]), and that (c) it references only existing
-/// immutable blobs for any Address-typed entries, then performs a CAS on the
-/// mutable store.
+/// that the proposed metadata blob (a) holds no key more than once
+/// ([`read_proposed_metadata`]), that (b) it preserves all read-only fields,
+/// that (c) where it changes the unmergeable key, the caller administers the
+/// repository and the key holds text ([`authorize_unmergeable`]), and that
+/// (d) it references only existing immutable blobs for any Address-typed
+/// entries, then performs a CAS on the mutable store.
 ///
 /// A refused write answers its own status. A CAS miss answers `Ok` with
 /// the stored pointer, so a caller tells a hit from a miss by comparing
@@ -99,16 +100,7 @@ pub async fn handler(
                 Metadata::new()
             };
 
-            let proposed_metadata = Metadata::deserialize(repository.clone(), updated)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn_error_to_status(&err, |err| {
-                        Status::invalid_argument(format!(
-                            "failed to deserialize proposed metadata: {err}"
-                        ))
-                    })
-                })?;
+            let proposed_metadata = read_proposed_metadata(repository.clone(), updated).await?;
 
             validate_read_only_fields(&current_metadata, &proposed_metadata)?;
             authorize_unmergeable(

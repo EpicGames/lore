@@ -27,6 +27,7 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
+use crate::grpc::read_proposed_metadata;
 use crate::grpc::require_action;
 use crate::grpc::require_branch_protection_administration;
 use crate::grpc::warn_error_to_status;
@@ -155,16 +156,7 @@ pub async fn handler(
                 Metadata::new()
             };
 
-            let proposed_metadata = Metadata::deserialize(repository.clone(), new_hash)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn_error_to_status(&err, |err| {
-                        Status::invalid_argument(format!(
-                            "failed to deserialize proposed metadata: {err}"
-                        ))
-                    })
-                })?;
+            let proposed_metadata = read_proposed_metadata(repository.clone(), new_hash).await?;
 
             // Validate read-only fields are unchanged
             validate_read_only_fields(&current_metadata, &proposed_metadata)?;
