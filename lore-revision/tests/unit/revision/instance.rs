@@ -41,6 +41,7 @@ use lore_revision::revision::sync::SyncOptions;
 use lore_revision::stage::StageCaseChange;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
+use lore_revision::state::StateError;
 
 use crate::helper::create_branch_on_instance;
 use crate::helper::test_file_write;
@@ -358,6 +359,19 @@ pub(super) async fn node_at(instance: &Instance, revision: Hash, path: &str) -> 
         .node(instance.repository.clone(), node)
         .await
         .expect("Failed to read the node")
+}
+
+/// The ID of the node `revision` holds at `path`.
+pub(super) async fn node_id_at(
+    instance: &Instance,
+    revision: Hash,
+    path: &str,
+) -> Result<NodeID, StateError> {
+    revision_state(instance, revision)
+        .await
+        .find_node_link(instance.repository.clone(), path)
+        .await
+        .map(|link| link.node)
 }
 
 /// Merges branch `name` into the current one, answering whether the merge committed.

@@ -59,6 +59,7 @@ use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
+use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
 use crate::runtime::CancellationCheck;
 use crate::runtime::check_cancelled;
@@ -592,6 +593,7 @@ pub async fn diff3_with_source_cap(
             target_moves,
             renamed_alike,
             &mut joined_conflicts,
+            (&repository, &state_target),
             include_same,
         )
         .await?;
@@ -2072,12 +2074,17 @@ async fn settle_moved(
 ///   it names it ([`DirectoryRenames`]).
 /// - A change put at another path is checked against the other side's change at that path,
 ///   spelled as that side's tree spells it, as the join checks the two sides' changes at one path.
+///
+/// `target` is the target revision's tree and its repository, in which
+/// [`MovePairing::take_directory_deletes_from_target`] looks up the node of each directory delete
+/// it takes from the target.
 async fn pair_moved_nodes(
     sources: &mut Vec<NodeChange>,
     targets: &mut Vec<NodeChange>,
     target_moves: Vec<NodeChange>,
     renamed_alike: Vec<NodeChange>,
     conflicts: &mut Vec<(NodeChange, NodeChange)>,
+    target: (&Arc<RepositoryContext>, &Arc<State>),
     include_same: bool,
 ) -> Result<(), StateError> {
     if target_moves.is_empty()
@@ -2099,7 +2106,7 @@ async fn pair_moved_nodes(
     pairing.pair_source_moves();
     pairing.carry_target_changes().await?;
     let mut retargeted = pairing.pair_target_moves();
-    pairing.take_directory_deletes_from_target();
+    pairing.take_directory_deletes_from_target(target).await?;
     pairing.follow_target_directory_moves(&mut retargeted);
     pairing.check_retargeted(retargeted).await?;
     pairing.finish();
@@ -2454,26 +2461,59 @@ impl<'a> MovePairing<'a> {
         )
     }
 
-    /// Takes the `from` side of each directory the source deletes from the target's tree, which
-    /// the working tree holds, where a pairing used up a target change below it, such as an edit
-    /// of a file the source moves out of it.
-    fn take_directory_deletes_from_target(&mut self) {
-        for index in 0..self.sources.len() {
-            let source = &self.sources[index];
-            if source.action != FileAction::Delete
-                || !source.from.flags.is_directory()
-                || self.source_gone[index]
-            {
-                continue;
-            }
-            if let Some(other) = indices_below(self.targets, source.path().as_str())
-                .find(|&other| self.target_gone[other])
-            {
+    /// Takes the `from` side of each directory the source deletes from `target`, the target's
+    /// tree, which the working tree holds, where a pairing used up a target change below it, such
+    /// as an edit of a file the source moves out of it. The side names the node `target` holds at
+    /// the directory's path, in the revision that numbers it, as a directory the target deletes and
+    /// adds again is another node. A directory `target` does not hold keeps its side. The pass of
+    /// lookups is boxed once it finds such a delete, a cold path: few diffs hold one, and the rest
+    /// allocate nothing.
+    async fn take_directory_deletes_from_target(
+        &mut self,
+        (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
+    ) -> Result<(), StateError> {
+        let Some(first) =
+            (0..self.sources.len()).find(|&index| self.takes_delete_from_target(index))
+        else {
+            return Ok(());
+        };
+        Box::pin(async move {
+            for index in first..self.sources.len() {
+                if !self.takes_delete_from_target(index) {
+                    continue;
+                }
+                let Some(held) = state
+                    .locate_held_node_below_if_present(
+                        repository.clone(),
+                        ROOT_NODE,
+                        self.sources[index].path().as_str(),
+                    )
+                    .await?
+                else {
+                    continue;
+                };
                 let source = &mut self.sources[index];
-                source.from.mapping.state = self.targets[other].to.mapping.state.clone();
+                let (node, (held_repository, held_state)) = held.into_parts();
+                source.from.mapping.repository = held_repository;
+                source.from.mapping.state = held_state;
+                source.from.mapping.node = node;
                 source.flags |= change::Flags::FromTarget;
             }
-        }
+            Ok::<(), StateError>(())
+        })
+        .await
+    }
+
+    /// Whether the source change at `index` is a directory delete whose `from` side
+    /// [`Self::take_directory_deletes_from_target`] takes from the target: one a pairing has not
+    /// used up, with a target change below it a pairing has.
+    fn takes_delete_from_target(&self, index: usize) -> bool {
+        let source = &self.sources[index];
+        source.action == FileAction::Delete
+            && source.from.flags.is_directory()
+            && !self.source_gone[index]
+            && indices_below(self.targets, source.path().as_str())
+                .any(|other| self.target_gone[other])
     }
 
     /// Spells both sides of each source change through both sides' renames of directories, where

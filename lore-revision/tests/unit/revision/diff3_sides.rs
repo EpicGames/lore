@@ -6,6 +6,7 @@
 
 use lore_base::types::Hash;
 use lore_revision::branch;
+use lore_revision::change::FileAction;
 use lore_revision::change::Flags;
 use lore_revision::change::NodeChange;
 use lore_revision::change::NodeChangeState;
@@ -18,6 +19,7 @@ use super::instance::Edit;
 use super::instance::Instance;
 use super::instance::commit_edits;
 use super::instance::create_branch;
+use super::instance::node_id_at;
 use super::instance::run;
 use super::instance::switch_to;
 
@@ -26,12 +28,12 @@ const FIRST_EDITED: &str = "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n8\nnine\nte
 const LAST_EDITED: &str = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n8\nnine\nTEN\n";
 
 /// The 3-way diff of the branch `feature` into the main branch, with auto-resolve where
-/// `auto_resolve` says, of `feature_edits` and `main_edits` made on a base holding `a.txt` and
-/// `d/a.txt`.
+/// `auto_resolve` says, of `feature_edits` and `main_commits`, each committed in turn, made on a
+/// base holding `a.txt` and `d/a.txt`.
 async fn diff(
     instance: &Instance,
     feature_edits: &[Edit],
-    main_edits: &[Edit],
+    main_commits: &[&[Edit]],
     auto_resolve: bool,
 ) -> DiffResult {
     commit_edits(
@@ -43,7 +45,10 @@ async fn diff(
     create_branch(instance, "feature").await;
     let feature = commit_edits(instance, feature_edits, "Feature").await;
     switch_to(instance, branch::DEFAULT_DEFAULT_NAME).await;
-    let main = commit_edits(instance, main_edits, "Main").await;
+    let mut main = Hash::default();
+    for edits in main_commits {
+        main = commit_edits(instance, edits, "Main").await;
+    }
     let id = async |name: &str| {
         branch::resolve(instance.repository.clone(), name)
             .await
@@ -62,15 +67,16 @@ async fn diff(
     )
     .await
     .expect("the branch diff");
-    assert_sides_in_their_revisions(&diff);
+    assert_sides_in_their_revisions(&diff).await;
     diff
 }
 
 /// Asserts that each side of each change and conflict of `diff` that holds a node holds it in the
 /// revision its change's flags name: a `from` side in the target revision where `FromTarget`
 /// marks it and in the base otherwise, a `to` side in the target revision where `ToTarget` marks
-/// it and in the source otherwise.
-fn assert_sides_in_their_revisions(diff: &DiffResult) {
+/// it and in the source otherwise. A directory delete whose `from` side `FromTarget` marks names
+/// the node the target revision holds at the directory's path.
+async fn assert_sides_in_their_revisions(diff: &DiffResult) {
     let in_revision = |side: &NodeChangeState, revision: Hash, change: &NodeChange| {
         assert!(
             side.mapping.node == INVALID_NODE || side.mapping.state.revision() == revision,
@@ -100,6 +106,18 @@ fn assert_sides_in_their_revisions(diff: &DiffResult) {
             marked(Flags::ToTarget, diff.target, diff.source),
             change,
         );
+        if change.action == FileAction::Delete
+            && change.from.flags.is_directory()
+            && change.flags.contains(Flags::FromTarget)
+        {
+            let from = &change.from.mapping;
+            let held = from
+                .state
+                .find_node_link(from.repository.clone(), from.path.as_str())
+                .await
+                .expect("the deleted directory");
+            assert_eq!(held.node, from.node, "{change:#?}");
+        }
     }
 }
 
@@ -121,7 +139,7 @@ async fn each_branch_s_own_change_stands_on_its_revisions() {
         let diff = diff(
             &instance,
             &[Edit::Write("a.txt", FIRST_EDITED)],
-            &[Edit::Write("d/a.txt", FIRST_EDITED)],
+            &[&[Edit::Write("d/a.txt", FIRST_EDITED)]],
             false,
         )
         .await;
@@ -186,7 +204,7 @@ async fn an_edit_following_a_move_stands_on_the_target_s_node() {
             let diff = diff(
                 &instance,
                 feature_edits,
-                &[Edit::Move("a.txt", "b.txt")],
+                &[&[Edit::Move("a.txt", "b.txt")]],
                 false,
             )
             .await;
@@ -207,7 +225,7 @@ async fn a_delete_of_a_moved_file_conflicts_on_the_target_s_node() {
             let diff = diff(
                 &instance,
                 &[Edit::Delete("a.txt")],
-                &[Edit::Move("a.txt", "b.txt")],
+                &[&[Edit::Move("a.txt", "b.txt")]],
                 true,
             )
             .await;
@@ -232,7 +250,7 @@ async fn a_move_of_a_file_the_target_edits_stands_on_the_target_s_node() {
             let diff = diff(
                 &instance,
                 &[Edit::Move("a.txt", "b.txt")],
-                &[Edit::Write("a.txt", FIRST_EDITED)],
+                &[&[Edit::Write("a.txt", FIRST_EDITED)]],
                 false,
             )
             .await;
@@ -254,7 +272,7 @@ async fn a_mode_change_of_a_file_the_target_edits_stands_on_the_target_s_node() 
         let diff = diff(
             &instance,
             &[Edit::Chmod("a.txt", true)],
-            &[Edit::Write("a.txt", FIRST_EDITED)],
+            &[&[Edit::Write("a.txt", FIRST_EDITED)]],
             false,
         )
         .await;
@@ -278,7 +296,7 @@ async fn a_conflict_s_target_side_stands_on_its_revision_resolved_or_not() {
             let diff = diff(
                 &instance,
                 &[Edit::Write("a.txt", feature_edit)],
-                &[Edit::Write("a.txt", main_edit)],
+                &[&[Edit::Write("a.txt", main_edit)]],
                 auto_resolve,
             )
             .await;
@@ -308,10 +326,51 @@ async fn a_directory_delete_takes_its_from_side_from_the_target() {
             let diff = diff(
                 &instance,
                 &[Edit::Move("d/a.txt", "moved.txt"), Edit::Delete("d")],
-                &[Edit::Write("d/a.txt", FIRST_EDITED)],
+                &[&[Edit::Write("d/a.txt", FIRST_EDITED)]],
                 false,
             )
             .await;
+            assert_eq!(sides_of(&diff, "d"), Flags::FromTarget);
+        },
+    )
+    .await;
+}
+
+/// A directory the source branch deletes after moving its file out, where the target branch edits
+/// the file after deleting the directory and making it again, is deleted from the target's tree,
+/// as the node the target's tree holds at its path, where the base's node ID names another file in
+/// the target's tree.
+#[tokio::test]
+async fn a_directory_delete_from_the_target_names_the_target_s_node() {
+    run(
+        "diff3_sides_directory_made_again",
+        &["seed.txt"],
+        async |instance| {
+            let diff = diff(
+                &instance,
+                &[Edit::Move("d/a.txt", "moved.txt"), Edit::Delete("d")],
+                &[
+                    &[
+                        Edit::Write("x/keep.txt", LINES),
+                        Edit::Move("d/a.txt", "x/a.txt"),
+                        Edit::Delete("d"),
+                    ],
+                    &[Edit::Write("f.txt", LINES)],
+                    &[
+                        Edit::Move("x", "d"),
+                        Edit::Delete("d/keep.txt"),
+                        Edit::Write("d/a.txt", FIRST_EDITED),
+                    ],
+                ],
+                false,
+            )
+            .await;
+            let at = async |revision: Hash, path: &str| {
+                node_id_at(&instance, revision, path)
+                    .await
+                    .expect("the path")
+            };
+            assert_eq!(at(diff.base, "d").await, at(diff.target, "f.txt").await);
             assert_eq!(sides_of(&diff, "d"), Flags::FromTarget);
         },
     )

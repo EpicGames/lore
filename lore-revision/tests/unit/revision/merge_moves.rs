@@ -27,11 +27,13 @@ use lore_revision::state::diff_collect;
 use super::instance::Edit;
 use super::instance::Instance;
 use super::instance::RENAMES_BELOW;
+use super::instance::cherry_pick;
 use super::instance::commit_edits;
 use super::instance::create_branch;
 use super::instance::current;
 use super::instance::merge_branch;
 use super::instance::names_along;
+use super::instance::node_id_at;
 use super::instance::renamed;
 use super::instance::renamed_all;
 use super::instance::revision_state;
@@ -95,6 +97,12 @@ async fn staged(instance: &Instance) -> (Vec<String>, Vec<String>) {
         .await
         .expect("Failed to load the staged revision")
         .expect("A merge left a staged revision");
+    held(instance, revision).await
+}
+
+/// The paths `revision` marks as in conflict, a deletion's included, and the paths of the files it
+/// holds.
+async fn held(instance: &Instance, revision: Hash) -> (Vec<String>, Vec<String>) {
     let state = revision_state(instance, revision).await;
     let (mut conflicts, mut files) = (Vec::new(), Vec::new());
     let mut pending = vec![(ROOT_NODE, String::new())];
@@ -1089,6 +1097,198 @@ async fn a_directory_delete_against_a_case_only_rename_keeps_its_files() {
         )
         .await;
     }
+}
+
+/// A directory one branch deletes after moving its file out merges, and cherry-picks, onto the
+/// other branch's edit of the file, where that branch moved the directory's files out, deleted it,
+/// added a file that takes the directory's node ID in the tree, and moved the files back: the working
+/// tree and the revision committed hold the edited file where the move put it and the other
+/// branch's added file, and the directory goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_delete_reaches_the_directory_the_other_branch_holds_again() {
+    for pick in [false, true] {
+        run(
+            "a_directory_delete_reaches_the_directory_the_other_branch_holds_again",
+            &["Dir/a.txt", "Dir/b.txt", "Top.txt"],
+            move |instance| async move {
+                let base = current(&instance).await;
+                create_branch(&instance, "feature").await;
+                let feature = commit_edits(
+                    &instance,
+                    &[Edit::Move("Dir/a.txt", "a.txt"), Edit::Delete("Dir")],
+                    "Feature",
+                )
+                .await;
+                switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+                let main: [&[Edit]; 3] = [
+                    &[
+                        Edit::Write("Out/keep.txt", "keep"),
+                        Edit::Move("Dir/a.txt", "Out/a.txt"),
+                        Edit::Move("Dir/b.txt", "Out/b.txt"),
+                        Edit::Delete("Dir"),
+                    ],
+                    &[Edit::Write("New.txt", "New.txt")],
+                    &[
+                        Edit::Move("Out", "Dir"),
+                        Edit::Delete("Dir/keep.txt"),
+                        Edit::Write("Dir/a.txt", "edited"),
+                    ],
+                ];
+                let mut latest = base;
+                for edits in main {
+                    latest = commit_edits(&instance, edits, "Main").await;
+                }
+                let node =
+                    async |revision: Hash, path: &str| node_id_at(&instance, revision, path).await;
+                assert_eq!(
+                    node(base, "Dir").await.expect("the directory"),
+                    node(latest, "New.txt").await.expect("the added file")
+                );
+                if pick {
+                    cherry_pick(&instance, feature, "Cherry-pick").await;
+                } else {
+                    assert!(merge_branch(&instance, "feature").await);
+                }
+                let committed = current(&instance).await;
+                let files = ["New.txt", "Top.txt", "a.txt"];
+                assert_eq!(
+                    held(&instance, committed).await,
+                    (Vec::new(), files.map(String::from).to_vec())
+                );
+                assert!(node(committed, "Dir").await.is_err());
+                assert!(!instance.path.join("Dir").exists());
+                assert_eq!(
+                    working_tree(&instance.path),
+                    BTreeMap::from([
+                        ("New.txt".to_string(), b"New.txt".to_vec()),
+                        ("Top.txt".to_string(), b"Top.txt".to_vec()),
+                        ("a.txt".to_string(), b"edited".to_vec()),
+                    ])
+                );
+            },
+        )
+        .await;
+    }
+}
+
+/// A revert of a revision that moved a file into a new directory reaches the directory where the
+/// branch later moved the directory's files out, deleted it, added a file that takes the
+/// directory's node ID in the tree, moved the files back and edited the moved file: the working
+/// tree and the revision committed hold the edited file where it stood before the revision and
+/// the added file, and the directory goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revert_reaches_the_directory_the_branch_holds_again() {
+    run(
+        "a_revert_reaches_the_directory_the_branch_holds_again",
+        &["a.txt", "Top.txt"],
+        |instance| async move {
+            let reverted = commit_edits(
+                &instance,
+                &[
+                    Edit::Write("Dir/k.txt", "k"),
+                    Edit::Move("a.txt", "Dir/a.txt"),
+                    Edit::Delete("Dir/k.txt"),
+                ],
+                "Move in",
+            )
+            .await;
+            let main: [&[Edit]; 3] = [
+                &[
+                    Edit::Write("Out/keep.txt", "keep"),
+                    Edit::Move("Dir/a.txt", "Out/a.txt"),
+                    Edit::Delete("Dir"),
+                ],
+                &[Edit::Write("New.txt", "New.txt")],
+                &[
+                    Edit::Move("Out", "Dir"),
+                    Edit::Delete("Dir/keep.txt"),
+                    Edit::Write("Dir/a.txt", "edited"),
+                ],
+            ];
+            let mut latest = reverted;
+            for edits in main {
+                latest = commit_edits(&instance, edits, "Main").await;
+            }
+            assert_eq!(
+                node_id_at(&instance, reverted, "Dir")
+                    .await
+                    .expect("the directory"),
+                node_id_at(&instance, latest, "New.txt")
+                    .await
+                    .expect("the added file")
+            );
+            revert_boxed(
+                instance.repository.clone(),
+                &instance.write_token,
+                reverted,
+                RevertOptions {
+                    message: "Revert".to_string(),
+                    no_commit: false,
+                },
+            )
+            .await
+            .expect("Failed to revert");
+            let committed = current(&instance).await;
+            let files = ["New.txt", "Top.txt", "a.txt"];
+            assert_eq!(
+                held(&instance, committed).await,
+                (Vec::new(), files.map(String::from).to_vec())
+            );
+            assert!(node_id_at(&instance, committed, "Dir").await.is_err());
+            assert!(!instance.path.join("Dir").exists());
+            assert_eq!(
+                working_tree(&instance.path),
+                BTreeMap::from([
+                    ("New.txt".to_string(), b"New.txt".to_vec()),
+                    ("Top.txt".to_string(), b"Top.txt".to_vec()),
+                    ("a.txt".to_string(), b"edited".to_vec()),
+                ])
+            );
+        },
+    )
+    .await;
+}
+
+/// A directory a revision deletes after moving its file out cherry-picks onto a revision that
+/// deleted the directory and gave its node ID to a file in another directory: the other directory and
+/// its files stay in the working tree and in the revision committed, and the deleted directory is
+/// in neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_delete_cherry_picks_onto_a_revision_without_the_directory() {
+    run(
+        "a_directory_delete_cherry_picks_onto_a_revision_without_the_directory",
+        &["Dir/a.txt", "Dir/b.txt", "Top.txt"],
+        |instance| async move {
+            let base = current(&instance).await;
+            create_branch(&instance, "feature").await;
+            let picked = commit_edits(
+                &instance,
+                &[Edit::Move("Dir/a.txt", "a.txt"), Edit::Delete("Dir")],
+                "Feature",
+            )
+            .await;
+            switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+            commit_edits(&instance, &[Edit::Delete("Dir")], "Main").await;
+            commit_edits(&instance, &[Edit::Write("New/x.txt", "x")], "Main").await;
+            let latest = commit_edits(&instance, &[Edit::Write("New/y.txt", "y")], "Main").await;
+            let node =
+                async |revision: Hash, path: &str| node_id_at(&instance, revision, path).await;
+            assert_eq!(
+                node(base, "Dir").await.expect("the directory"),
+                node(latest, "New/y.txt").await.expect("the added file")
+            );
+            cherry_pick(&instance, picked, "Cherry-pick").await;
+            let committed = current(&instance).await;
+            assert!(node(committed, "New/x.txt").await.is_ok());
+            assert!(node(committed, "New/y.txt").await.is_ok());
+            assert!(node(committed, "Dir").await.is_err());
+            let tree = working_tree(&instance.path);
+            assert_eq!(tree.get("New/x.txt").map(Vec::as_slice), Some(&b"x"[..]));
+            assert_eq!(tree.get("New/y.txt").map(Vec::as_slice), Some(&b"y"[..]));
+            assert!(!instance.path.join("Dir").exists());
+        },
+    )
+    .await;
 }
 
 /// A move or a delete of a file, and a rename only in case of a directory, below a directory both
