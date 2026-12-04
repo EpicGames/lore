@@ -240,6 +240,13 @@ impl SwfsMountManager {
             .map(|mount| mount.interface.clone())
     }
 
+    /// Whether a mount serves the instance `instance_id`.
+    pub(crate) fn serves(&self, instance_id: InstanceId) -> bool {
+        self.mounts
+            .iter()
+            .any(|entry| entry.instance_id == instance_id)
+    }
+
     /// Every mount, by path, with the instance it serves.
     pub fn mounts(&self) -> Vec<(PathBuf, InstanceId)> {
         self.mounts

@@ -23,6 +23,8 @@ use lore::interface::LoreRepositoryGcArgs;
 use lore::interface::LoreRepositoryInfoArgs;
 use lore::interface::LoreRepositoryInstanceCloneMethod;
 use lore::interface::LoreRepositoryInstanceClonePhase;
+use lore::interface::LoreRepositoryInstanceMountState;
+use lore::interface::LoreRepositoryInstanceVfs;
 use lore::interface::LoreRepositoryListArgs;
 use lore::interface::LoreRepositoryMetadataClearArgs;
 use lore::interface::LoreRepositoryMetadataGetArgs;
@@ -458,7 +460,11 @@ pub struct RepositoryInstanceArgs {
 
 #[derive(Subcommand)]
 pub enum RepositoryInstanceCommands {
-    /// List the registered instances of this repository that the local store can read
+    /// List the registered instances of this repository that the local store can read. A virtual
+    /// instance is listed with its VFS, `swfs` or `fuse`. If the Lore service runs the command,
+    /// the listing also says whether the instance is mounted. Otherwise the mount state is
+    /// unknown. An instance whose VFS can't be read is listed with `(vfs unreadable)`, and a
+    /// warning gives the reason
     List,
     /// Remove stale instance registrations: paths that no longer exist, paths that hold no
     /// revision, paths that now hold a different instance, and registrations whose data is missing
@@ -1903,6 +1909,38 @@ fn instance_stale_suffix(stale: u8) -> &'static str {
     }
 }
 
+/// Suffix for the `vfs_type` value of a `RepositoryInstance` event: the VFS of a virtual
+/// instance, and a mark on an instance whose VFS can't be read. An ordinary instance gets none,
+/// and neither does an instance whose VFS is unknown.
+fn instance_vfs_suffix(vfs: LoreRepositoryInstanceVfs) -> &'static str {
+    match vfs {
+        LoreRepositoryInstanceVfs::Unknown | LoreRepositoryInstanceVfs::None => "",
+        LoreRepositoryInstanceVfs::Swfs => " swfs",
+        LoreRepositoryInstanceVfs::Fuse => " fuse",
+        LoreRepositoryInstanceVfs::Unreadable => " (vfs unreadable)",
+    }
+}
+
+/// Suffix for the `mount_state` value of a `RepositoryInstance` event whose `vfs_type` is `vfs`.
+/// Only a virtual instance gets one: an ordinary instance has no mount, and an instance whose
+/// VFS is unknown or can't be read may be ordinary.
+fn instance_mount_suffix(
+    vfs: LoreRepositoryInstanceVfs,
+    mount_state: LoreRepositoryInstanceMountState,
+) -> &'static str {
+    match (vfs, mount_state) {
+        (
+            LoreRepositoryInstanceVfs::None
+            | LoreRepositoryInstanceVfs::Unknown
+            | LoreRepositoryInstanceVfs::Unreadable,
+            _,
+        ) => "",
+        (_, LoreRepositoryInstanceMountState::Mounted) => " (mounted)",
+        (_, LoreRepositoryInstanceMountState::NotMounted) => " (not mounted)",
+        (_, LoreRepositoryInstanceMountState::Unknown) => " (mount unknown)",
+    }
+}
+
 fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
     let args = lore::repository::LoreRepositoryInstanceListArgs {};
 
@@ -1911,11 +1949,13 @@ fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
             LoreEvent::Complete(_) => {}
             LoreEvent::RepositoryInstance(data) => {
                 println!(
-                    "{} {} {} {}{}",
+                    "{} {} {} {}{}{}{}",
                     data.instance_id,
                     data.path,
                     data.branch_name,
                     data.revision,
+                    instance_vfs_suffix(data.vfs_type),
+                    instance_mount_suffix(data.vfs_type, data.mount_state),
                     instance_stale_suffix(data.stale)
                 );
             }

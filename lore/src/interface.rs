@@ -44,6 +44,8 @@ pub use lore_revision::auth::AuthPath;
 pub use lore_revision::auth::UnknownAuthMode;
 pub use lore_revision::instance::LoreRepositoryInstanceCloneMethod;
 pub use lore_revision::instance::LoreRepositoryInstanceClonePhase;
+pub use lore_revision::instance::LoreRepositoryInstanceMountState;
+pub use lore_revision::instance::LoreRepositoryInstanceVfs;
 pub use lore_revision::repository::LoreSharedStoreMode;
 
 use crate::call_delegation::dispatch_command;
@@ -8548,9 +8550,24 @@ pub extern "C" fn lore_repository_metadata_clear_async(
 pub type LoreRepositoryInstanceListArgs = crate::repository::LoreRepositoryInstanceListArgs;
 
 /// List the registered instances of the repository, each through a
-/// `LORE_EVENT_REPOSITORY_INSTANCE` event. A registration whose data is missing
-/// from the local store, malformed, or can't be read is left out, and a
-/// `LORE_EVENT_LOG` warning counts those left out of each kind.
+/// `LORE_EVENT_REPOSITORY_INSTANCE` event.
+///
+/// The event's `vfs_type` field gives the instance's VFS. An ordinary instance
+/// reports `LORE_REPOSITORY_INSTANCE_VFS_NONE`. An instance whose VFS can't be
+/// read reports `LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE`, and a
+/// `LORE_EVENT_LOG` warning gives the reason. The call sends one warning for
+/// each such instance. When the reason applies to the whole external root, for
+/// example while the root is unavailable, the call sends one warning that
+/// gives the count of those instances.
+///
+/// The event's `mount_state` field says whether the instance is mounted. Only
+/// the Lore service knows which instances are mounted. When another process
+/// runs the call, a virtual instance reports
+/// `LORE_REPOSITORY_INSTANCE_MOUNT_STATE_UNKNOWN`.
+///
+/// A registration whose data is missing from the local store, malformed, or
+/// can't be read is left out, and a `LORE_EVENT_LOG` warning counts those left
+/// out of each kind.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_list(
     globals: &LoreGlobalArgs,
@@ -8576,7 +8593,10 @@ pub type LoreRepositoryInstancePruneArgs = crate::repository::LoreRepositoryInst
 /// exists, those whose path holds no checkout, and those whose path now holds
 /// a repository naming a different current instance. Each removed instance is
 /// reported through a `LORE_EVENT_REPOSITORY_INSTANCE` event whose `stale` field
-/// gives the reason. Also removes each registration whose data is missing from
+/// gives the reason. A removed instance whose VFS can't be read reports
+/// `LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE`, and a `LORE_EVENT_LOG` warning
+/// says why. `lore_repository_instance_list` describes these warnings. Also
+/// removes each registration whose data is missing from
 /// the local store or malformed, reported with `stale` 4, and, where it finds any,
 /// then registers the current instance again where it has no registration. Under
 /// `globals.dry_run`

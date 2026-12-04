@@ -14,6 +14,7 @@ import time
 import pytest
 from lore import Lore
 from error_types import INVALID_ARGUMENTS, LoreException
+from lore_parsers import assert_instance_listed
 from service_util import LORE_SERVICE_ENVIRONMENT
 
 NOT_SUPPORTED = 9
@@ -28,6 +29,11 @@ def _clone_swfs_instance(
 
     Callers are marked `swfs`: they need the epicvfs driver, which the harness can't
     see or start.
+
+    `Lore.clone` gives the new instance its origin's environment. This function
+    replaces it with a copy of the service environment for the new instance alone:
+    the service owns the mount, so the service has to carry out the new instance's
+    commands.
     """
     lore_service_runner.start()
 
@@ -40,9 +46,6 @@ def _clone_swfs_instance(
     origin.shared_store_create(origin.remote)
 
     swfs_repo: Lore = origin.clone(vfs="swfs", use_shared_store=True)
-
-    # A clone does not inherit its origin's environment; instance commands have
-    # to be carried out by the service, which owns the mount.
     swfs_repo.environment_vars = LORE_SERVICE_ENVIRONMENT.copy()
     return swfs_repo, contents
 
@@ -61,6 +64,62 @@ class TestInstanceList:
         assert repo.path in output or repo.path.replace("\\", "/") in output, (
             f"Instance list should include current repo path. Output: {output}"
         )
+
+    def test_instance_list_reports_the_vfs_of_an_instance(self, new_lore_repo):
+        """The line of an ordinary instance ends at its revision, and its JSON entry
+        reads `none` and `notMounted`. Where `LORE_TEST_VFS` makes the repository
+        virtual, the instance is listed with the run's VFS and as mounted, in text
+        and in JSON. For `default`, the VFS is FUSE on Linux and SWFS elsewhere."""
+        repo: Lore = new_lore_repo()
+        vfs = repo.vfs
+
+        text = repo.repository_instance_list()
+        listed = repo.repository_instance_list(json=True)
+        if vfs in (None, "none"):
+            assert_instance_listed(text, listed, repo.path, "none", "notMounted")
+        else:
+            served = "fuse" if sys.platform == "linux" else "swfs"
+            assert_instance_listed(
+                text, listed, repo.path, served if vfs == "default" else vfs, "mounted"
+            )
+
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="swfs is only available on Windows"
+    )
+    @pytest.mark.swfs
+    def test_instance_list_reports_an_swfs_instance_beside_an_ordinary_one(
+        self, new_lore_repo, lore_service_runner
+    ):
+        """The service lists an SWFS instance as mounted, and the line of an ordinary
+        instance over the same store ends at its revision. Once the service has
+        stopped, a command in its own process still lists the SWFS instance, not
+        stale, with an unknown mount state: only a service holds the mounts.
+
+        The service is stopped before that listing: while it serves the mount it
+        holds the shared store, and a command in another process waits for it. An
+        instance that `Lore.clone` returns shares its origin's environment, so the
+        ordinary instance gets an environment of its own, which keeps its commands
+        in their own process."""
+        swfs_repo, _ = _clone_swfs_instance(new_lore_repo, lore_service_runner)
+        ordinary: Lore = swfs_repo.clone(use_shared_store=True)
+
+        text = swfs_repo.repository_instance_list()
+        relayed = swfs_repo.repository_instance_list(json=True)
+        assert_instance_listed(text, relayed, swfs_repo.path, "swfs", "mounted")
+        assert_instance_listed(text, relayed, ordinary.path, "none", "notMounted")
+
+        swfs_repo.service_stop()
+        ordinary.environment_vars = {
+            **ordinary.environment_vars,
+            "LORE_USE_SERVICE": "0",
+        }
+        text = ordinary.repository_instance_list()
+        in_process = ordinary.repository_instance_list(json=True)
+        entry = assert_instance_listed(
+            text, in_process, swfs_repo.path, "swfs", "unknown"
+        )
+        assert entry["stale"] == 0, entry
+        assert_instance_listed(text, in_process, ordinary.path, "none", "notMounted")
 
 
 @pytest.mark.smoke

@@ -634,7 +634,10 @@ Instance management
 
 ###### **Subcommands:**
 
-* `list` — List the registered instances of this repository that the local store can read
+* `list` — List the registered instances of this repository that the local store can read. A virtual instance is
+  listed with its VFS, `swfs` or `fuse`. If the Lore service runs the command, the listing also says whether the
+  instance is mounted. Otherwise the mount state is unknown. An instance whose VFS can't be read is listed with
+  `(vfs unreadable)`, and a warning gives the reason
 * `prune` — Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now
   hold a different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance
   is kept while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose
@@ -654,7 +657,10 @@ Instance management
 
 ## `lore repository instance list`
 
-List the registered instances of this repository that the local store can read
+List the registered instances of this repository that the local store can read. A virtual instance is listed with its
+VFS, `swfs` or `fuse`. If the Lore service runs the command, the listing also says whether the instance is mounted.
+Otherwise the mount state is unknown. An instance whose VFS can't be read is listed with `(vfs unreadable)`, and a
+warning gives the reason
 
 **Usage:** `lore repository instance list`
 

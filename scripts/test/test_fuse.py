@@ -21,7 +21,7 @@ from time import monotonic, sleep
 
 import pytest
 from error_types import MountsBusyError, RepositoryAlreadyExistsError, RevisionNotFound
-from lore_parsers import parse_status_json
+from lore_parsers import assert_instance_listed, parse_status_json
 from service_util import (
     LORE_NO_SERVICE_MESSAGE,
     LORE_SERVICE_CLAIM_REFUSED_MESSAGE,
@@ -1081,6 +1081,46 @@ def test_instance_delete_unmounts_and_removes_a_fuse_instance(
     assert fuse.path not in listed, "it is no longer registered"
     assert survivor.path in listed, "the other instance still is"
     assert is_mounted(survivor.path), "and stays mounted"
+
+
+@pytest.mark.smoke
+def test_instance_list_reports_a_fuse_instance_beside_an_ordinary_one(
+    new_lore_repo, fuse_mounts
+):
+    """The service lists a FUSE instance as mounted, and the line of an ordinary
+    instance over the same store ends at its revision. Once the service has
+    stopped, a command in its own process still lists the FUSE instance, not
+    stale, with an unknown mount state: only a service holds the mounts.
+
+    The service is stopped before that listing: while it serves the mount it holds
+    the shared store, and a command in another process waits for it. The stop
+    detaches the mount and keeps its mount point. The FUSE instance's path still
+    exists, so its registration isn't listed as stale. An instance that
+    `Lore.clone` returns shares its origin's environment, so the ordinary instance
+    gets an environment of its own, which keeps its commands in their own
+    process."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    repo.write_commit_push("initial", {"readme.txt": b"hello\n"})
+    fuse = fuse_clone(repo, fuse_mounts)
+    ordinary: Lore = repo.clone(use_shared_store=True)
+
+    text = fuse.repository_instance_list()
+    relayed = fuse.repository_instance_list(json=True)
+    assert_instance_listed(text, relayed, fuse.path, "fuse", "mounted")
+    assert_instance_listed(text, relayed, ordinary.path, "none", "notMounted")
+
+    repo.service_stop()
+    assert not is_mounted(fuse.path), "the stopped service detaches the mount"
+    assert os.path.isdir(fuse.path), "the mount point outlives the mount"
+    ordinary.environment_vars = {
+        **ordinary.environment_vars,
+        "LORE_USE_SERVICE": "0",
+    }
+    text = ordinary.repository_instance_list()
+    in_process = ordinary.repository_instance_list(json=True)
+    entry = assert_instance_listed(text, in_process, fuse.path, "fuse", "unknown")
+    assert entry["stale"] == 0, entry
+    assert_instance_listed(text, in_process, ordinary.path, "none", "notMounted")
 
 
 @pytest.mark.smoke

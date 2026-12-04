@@ -254,6 +254,56 @@ def parse_push_stats_json(output: str) -> dict | None:
     return entries[-1] if entries else None
 
 
+def parse_instance_list_json(output: str) -> list[dict]:
+    """Parse `lore repository instance list --json` output into a list of instance
+    entry dicts."""
+    return parse_jsonl(output, "repositoryInstance")
+
+
+def listed_instance_line(output: str, path: str | Path) -> str:
+    """The line of `lore repository instance list` output for the instance at
+    `path`."""
+    [line] = [
+        line.rstrip()
+        for line in output.splitlines()
+        if f" {to_posix(path)} " in to_posix(line)
+    ]
+    return line
+
+
+def listed_instance_entry(output: str, path: str | Path) -> dict:
+    """The entry of `lore repository instance list --json` output for the instance
+    at `path`."""
+    [entry] = [
+        entry
+        for entry in parse_instance_list_json(output)
+        if to_posix(entry["path"]) == to_posix(path)
+    ]
+    return entry
+
+
+def assert_instance_listed(
+    text: str, json_output: str, path: str | Path, vfs_type: str, mount_state: str
+) -> dict:
+    """Check the instance at `path` in both outputs of `lore repository instance
+    list`, and return its JSON entry. The entry must read `vfs_type` and
+    `mount_state`. The text line of a virtual instance must end with its VFS and
+    its mount state. Any other line must end at its revision."""
+    entry = listed_instance_entry(json_output, path)
+    assert (entry["vfsType"], entry["mountState"]) == (vfs_type, mount_state), entry
+    if vfs_type in ("swfs", "fuse"):
+        mount = {
+            "mounted": "(mounted)",
+            "notMounted": "(not mounted)",
+            "unknown": "(mount unknown)",
+        }[mount_state]
+        ending = f" {vfs_type} {mount}"
+    else:
+        ending = f" {entry['revision']}"
+    assert listed_instance_line(text, path).endswith(ending), text
+    return entry
+
+
 def parse_layer_list_json(output: str) -> list[dict]:
     """Parse `lore layer list --json` output into a list of layer entry dicts."""
     return parse_jsonl(output, "layerEntry")

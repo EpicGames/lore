@@ -45,12 +45,14 @@ use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::InstanceCloneError;
 use crate::fs::filesystem_provider::clone_io_failure;
 use crate::fs::filesystem_provider::lore_directory_within;
+use crate::fs::mount_manager::MountManager;
 use crate::fs::mount_manager_state::MountManagerState;
 use crate::fs::walk::CloneStats;
 use crate::global::external_dir::access::resolve_shared;
 use crate::global::external_dir::external_dir_for_instance;
 use crate::global::external_dir::resolve::Lookup;
 use crate::global::external_dir::resolve::RootState;
+use crate::global::external_dir::resolve::Unknown;
 use crate::global::external_dir::resolve::resolve;
 use crate::hash;
 use crate::immutable::ImmutableError;
@@ -60,10 +62,12 @@ use crate::lore_debug;
 use crate::lore_warn;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataError;
+use crate::repository::RepositoryConfig;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryContextCreationArgs;
 use crate::repository::VfsType;
 use crate::store::ReadConsistency;
+use crate::util::config::LoadError;
 use crate::util::in_use::is_free;
 use crate::util::in_use::is_in_use;
 use crate::util::in_use::rename_is_retryable;
@@ -267,23 +271,16 @@ fn others_at_path(
 
 /// Refuses an instance at `normalized_path` with `InvalidArguments` while one of `others`
 /// registered there is a virtual instance, judged in the external root `state`: its external
-/// directory is present and its config names a virtual filesystem or can't be read, or its lookup
-/// is unknown. Registering there would retire it, though its empty mount point only waits for its
-/// service or its root.
+/// directory is present and its config names a VFS or can't be read, or its lookup is unknown.
+/// Registering there would retire it, though its empty mount point only waits for its service or
+/// its root.
 async fn refuse_virtual_instance_among(
     state: &RootState,
     others: &[InstanceId],
     normalized_path: &str,
 ) -> Result<(), InstanceRegistryError> {
     for &other in others {
-        let is_virtual = match state.lookup(other) {
-            Lookup::Absent => false,
-            Lookup::Unknown(_) => true,
-            Lookup::Present(dot_lore) => {
-                !matches!(external_vfs(&dot_lore).await, Some(VfsType::None))
-            }
-        };
-        if is_virtual {
+        if !matches!(registered_vfs(state, other).await, Ok(VfsType::None)) {
             return Err(InvalidArguments {
                 reason: format!(
                     "{normalized_path}: virtual instance {other} is registered there; remove \
@@ -449,10 +446,26 @@ async fn remove_lost_registrations(
     Some((removed, failed))
 }
 
+/// Whether classifying a registration read its instance's VFS, and what the read answered.
+enum VfsRead {
+    /// No VFS was read: the registration was not classified, or its classification needed no
+    /// read.
+    NotRead,
+    /// What [`registered_vfs`] answered.
+    Read(Result<VfsType, UnreadableVfs>),
+}
+
+/// A registration that describes a live checkout.
+struct LiveInstance {
+    metadata: InstanceMetadata,
+    vfs: VfsRead,
+}
+
 /// A registration that no longer describes a live checkout.
 struct StaleInstance {
     metadata: InstanceMetadata,
     staleness: InstanceStaleness,
+    vfs: VfsRead,
     /// The anchor state read before retirement, absent while the registration
     /// is left in place and its own anchors still answer.
     retired_anchors: Option<(BranchId, String, Hash)>,
@@ -469,6 +482,7 @@ impl StaleInstance {
                 created: 0,
             },
             staleness: InstanceStaleness::Lost,
+            vfs: VfsRead::NotRead,
             retired_anchors: Some((BranchId::default(), String::new(), Hash::default())),
         }
     }
@@ -496,7 +510,8 @@ enum StaleReport {
 }
 
 /// The registrations describing a live checkout, and the stale ones `report`
-/// asks for, retiring those `policy` covers.
+/// asks for, retiring those `policy` covers. Classification uses the external
+/// root `state`. Each registration carries its [`VfsRead`].
 ///
 /// Neither the current instance nor a registration without a usable ID is
 /// classified: a checkout cannot conclude that it is itself gone, and an ID that
@@ -512,10 +527,10 @@ enum StaleReport {
 /// removal.
 async fn reconcile_instances(
     repository: &Arc<RepositoryContext>,
+    state: &RootState,
     policy: RetirePolicy,
     report: StaleReport,
-) -> Result<(Vec<InstanceMetadata>, Vec<StaleInstance>), InstanceError> {
-    let state = resolve().forward::<InstanceError>("resolving the external root")?;
+) -> Result<(Vec<LiveInstance>, Vec<StaleInstance>), InstanceError> {
     let mut stale = Vec::new();
     let (instances, mut retired_any) = {
         let Registrations {
@@ -540,12 +555,19 @@ async fn reconcile_instances(
     let mut live = Vec::with_capacity(instances.len());
     for instance in instances {
         if instance.instance_id == repository.instance_id || instance.instance_id.is_zero() {
-            live.push(instance);
+            live.push(LiveInstance {
+                metadata: instance,
+                vfs: VfsRead::NotRead,
+            });
             continue;
         }
-        let staleness = instance_staleness(&state, &instance.path, instance.instance_id).await;
+        let (staleness, vfs) =
+            classified_registration(state, &instance.path, instance.instance_id).await;
         if !staleness.is_stale() {
-            live.push(instance);
+            live.push(LiveInstance {
+                metadata: instance,
+                vfs,
+            });
             continue;
         }
 
@@ -570,6 +592,7 @@ async fn reconcile_instances(
             stale.push(StaleInstance {
                 metadata: instance,
                 staleness,
+                vfs,
                 retired_anchors,
             });
         }
@@ -747,12 +770,21 @@ pub async fn instances_on_branch(
     repository: &Arc<RepositoryContext>,
     target_branch: crate::lore::BranchId,
 ) -> Result<Vec<InstanceMetadata>, InstanceError> {
-    let (live, _stale) =
-        reconcile_instances(repository, RetirePolicy::Contradicted, StaleReport::Discard).await?;
+    let state = resolve().forward::<InstanceError>("resolving the external root")?;
+    let (live, _stale) = reconcile_instances(
+        repository,
+        &state,
+        RetirePolicy::Contradicted,
+        StaleReport::Discard,
+    )
+    .await?;
     let self_id = repository.instance_id;
 
     let mut matches = Vec::new();
-    for instance in live {
+    for LiveInstance {
+        metadata: instance, ..
+    } in live
+    {
         if instance.instance_id == self_id {
             continue;
         }
@@ -1403,34 +1435,44 @@ fn names_unreachable_volume(_error: &io::Error) -> bool {
 /// An external `.lore` whose config is there but cannot be read or parsed is
 /// no evidence the instance is gone, whichever VFS it was, so it keeps the
 /// registration too.
-///
-/// Not an `async fn`, which would hold a second copy of its arguments.
-#[allow(clippy::manual_async_fn)]
 pub fn instance_staleness<'a>(
     state: &'a RootState,
     path: &'a str,
     instance_id: InstanceId,
 ) -> impl Future<Output = InstanceStaleness> + 'a {
+    use futures::FutureExt;
+
+    classified_registration(state, path, instance_id).map(|(staleness, _vfs)| staleness)
+}
+
+/// Classifies the registration of `instance_id` at `path` by the rules that
+/// [`instance_staleness`] documents. Also answers the [`VfsRead`] of the classification. It
+/// calls [`registered_vfs`] only where the path or the checkout is gone.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn classified_registration<'a>(
+    state: &'a RootState,
+    path: &'a str,
+    instance_id: InstanceId,
+) -> impl Future<Output = (InstanceStaleness, VfsRead)> + 'a {
     async move {
         let staleness = path_staleness(state, path, instance_id).await;
         if !matches!(
             staleness,
             InstanceStaleness::PathMissing | InstanceStaleness::CheckoutMissing
         ) {
-            return staleness;
+            return (staleness, VfsRead::NotRead);
         }
-        let external = match state.lookup(instance_id) {
-            Lookup::Present(external) => external,
-            Lookup::Absent => return staleness,
-            Lookup::Unknown(_) => return InstanceStaleness::Active,
-        };
-        match external_vfs(&external).await {
-            None | Some(VfsType::Swfs) => InstanceStaleness::Active,
-            Some(VfsType::Fuse) if staleness == InstanceStaleness::CheckoutMissing => {
+        let vfs = registered_vfs(state, instance_id).await;
+        let staleness = match vfs {
+            Err(_) | Ok(VfsType::Swfs) => InstanceStaleness::Active,
+            Ok(VfsType::Fuse) if staleness == InstanceStaleness::CheckoutMissing => {
                 InstanceStaleness::Active
             }
-            Some(_) => staleness,
-        }
+            Ok(_) => staleness,
+        };
+        (staleness, VfsRead::Read(vfs))
     }
 }
 
@@ -1478,16 +1520,72 @@ fn path_staleness<'a>(
     }
 }
 
-/// The VFS the config in the external `.lore` directory at `dot_lore` names: [`VfsType::None`]
-/// where it names none or there is no config, and nothing where a config is there but cannot be
-/// read or parsed.
-async fn external_vfs(dot_lore: &Path) -> Option<VfsType> {
-    crate::util::config::load::<crate::repository::RepositoryConfig>(
-        dot_lore.join(crate::repository::CONFIG),
-    )
-    .await
-    .ok()
-    .map(|config| config.vfs_type())
+/// What [`external_config`] finds in the external directory of a registered instance.
+pub(crate) enum ExternalConfig {
+    /// The instance has no external directory.
+    Absent,
+    /// The instance's external `.lore` directory, and the config in it: the default config where
+    /// the directory holds none.
+    Present(PathBuf, RepositoryConfig),
+    /// Whether the instance has an external directory can't be told, for this reason.
+    Unknown(Unknown),
+    /// The instance's external `.lore` directory holds a config that can't be read or parsed.
+    Unreadable(LoadError),
+}
+
+/// Reads the config in the external `.lore` directory that the `lookup` of a registered instance
+/// found.
+pub(crate) async fn external_config(lookup: Lookup) -> ExternalConfig {
+    let dot_lore = match lookup {
+        Lookup::Present(dot_lore) => dot_lore,
+        Lookup::Absent => return ExternalConfig::Absent,
+        Lookup::Unknown(unknown) => return ExternalConfig::Unknown(unknown),
+    };
+    match crate::util::config::load(dot_lore.join(crate::repository::CONFIG)).await {
+        Ok(config) => ExternalConfig::Present(dot_lore, config),
+        Err(error) => ExternalConfig::Unreadable(error),
+    }
+}
+
+/// Why [`registered_vfs`] can't read the VFS of a registered instance.
+#[derive(Debug)]
+pub enum UnreadableVfs {
+    /// Whether the instance has an external directory can't be told, for this reason.
+    Lookup(Unknown),
+    /// The config in the instance's external `.lore` directory can't be read or parsed.
+    Config(LoadError),
+}
+
+impl fmt::Display for UnreadableVfs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lookup(unknown) => unknown.fmt(f),
+            Self::Config(error) => write!(
+                f,
+                "the config in its external directory can't be loaded: {error}"
+            ),
+        }
+    }
+}
+
+/// The VFS of the registered instance `instance_id`, read from the config in its external
+/// directory in the external root `state`. Answers [`VfsType::None`] where the instance has no
+/// external directory, or where the config there names no VFS. Fails where the lookup of the
+/// external directory is unknown, or where a config is there but can't be read or parsed. The
+/// lookup blocks, and runs before this function returns its future.
+pub fn registered_vfs(
+    state: &RootState,
+    instance_id: InstanceId,
+) -> impl Future<Output = Result<VfsType, UnreadableVfs>> + use<> {
+    let lookup = state.lookup(instance_id);
+    async move {
+        match external_config(lookup).await {
+            ExternalConfig::Absent => Ok(VfsType::None),
+            ExternalConfig::Present(_, config) => Ok(config.vfs_type()),
+            ExternalConfig::Unknown(unknown) => Err(UnreadableVfs::Lookup(unknown)),
+            ExternalConfig::Unreadable(error) => Err(UnreadableVfs::Config(error)),
+        }
+    }
 }
 
 /// The branch (ID and name) and revision an instance has checked out, read
@@ -1546,6 +1644,86 @@ pub struct LoreRepositoryInstanceEventData {
     /// `.lore/instance` at all, 4 when the registration's data is missing from
     /// the local store or malformed, which leaves every other field zero or empty
     pub stale: u8,
+    /// The VFS that serves the instance's working tree
+    pub vfs_type: LoreRepositoryInstanceVfs,
+    /// Whether the instance is mounted
+    pub mount_state: LoreRepositoryInstanceMountState,
+}
+
+/// The VFS that serves the working tree of a registered instance. Its values aren't those of
+/// `lore_vfs_type_t`. Here 0 is unknown and 1 is none. In `lore_vfs_type_t`, 0 is none.
+/// cbindgen:prefix-with-name
+/// cbindgen:rename-all=ScreamingSnakeCase
+#[repr(C)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum LoreRepositoryInstanceVfs {
+    /// The VFS isn't known, and no read failed. One of these holds:
+    /// - The registration names no instance. The event's `instance_id` is zero.
+    /// - The instance's path no longer exists, and nothing names a VFS for the instance. The
+    ///   instance may have been an ordinary instance or a virtual instance.
+    Unknown = 0,
+    /// No VFS: an ordinary instance, whose working tree is a directory on disk
+    None = 1,
+    /// SWFS
+    Swfs = 2,
+    /// FUSE
+    Fuse = 3,
+    /// The VFS can't be read. A `LORE_EVENT_LOG` warning gives the reason. One of these holds:
+    /// - Lore can't tell whether the instance has an external directory. For example, the
+    ///   external root is unavailable, or a move of it is under way or interrupted.
+    /// - The config in the instance's external directory can't be read or parsed.
+    Unreadable = 4,
+}
+
+impl From<VfsType> for LoreRepositoryInstanceVfs {
+    fn from(vfs: VfsType) -> Self {
+        match vfs {
+            VfsType::None => Self::None,
+            VfsType::Swfs => Self::Swfs,
+            VfsType::Fuse => Self::Fuse,
+        }
+    }
+}
+
+/// Whether a registered instance is mounted.
+/// cbindgen:prefix-with-name
+/// cbindgen:rename-all=ScreamingSnakeCase
+#[repr(C)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum LoreRepositoryInstanceMountState {
+    /// Lore can't tell whether the instance is mounted. One of these holds:
+    /// - The registration names no instance. The event's `instance_id` is zero.
+    /// - The process that ran the call keeps no record of mounts, and the instance's VFS is
+    ///   SWFS, FUSE, unknown or unreadable. Only the Lore service keeps a record of mounts. A
+    ///   Lore service whose start failed to set up that record keeps none.
+    Unknown = 0,
+    /// The Lore service that ran the call records a mount of the instance
+    Mounted = 1,
+    /// The Lore service that ran the call records no mount of the instance, or the instance is
+    /// an ordinary instance, which has no mount
+    NotMounted = 2,
 }
 
 /// Event data for the start of an instance delete operation.
@@ -1749,13 +1927,177 @@ pub struct LoreRepositoryInstanceCloneCompleteEventData {
     pub copied_file_count: u64,
 }
 
-/// Emit a `RepositoryInstance` event describing one registration.
+/// What the mount manager of the process records of an instance's mount.
+#[lore_macro::test_pub]
+#[derive(Clone, Copy, Debug)]
+enum RecordedMount {
+    /// The process has no mount manager. Only the Lore service has one.
+    NoManager,
+    /// The mount manager holds no mount of the instance.
+    NotMounted,
+    /// The mount manager holds a mount of the instance, served by this VFS.
+    Mounted(VfsType),
+}
+
+/// The VFS and the mount state that a `RepositoryInstance` event reports for the registration
+/// of `instance_id`. The inputs:
+///
+/// - `staleness`: the registration's staleness. With [`InstanceStaleness::PathMissing`], its
+///   path no longer exists.
+/// - `mount`: what the mount manager records of the instance's mount.
+/// - `registered`: the VFS that [`registered_vfs`] read, or `None` where that read failed.
+///   Unused where the instance is mounted.
+///
+/// A registration with a zero `instance_id` names no instance, and reports both as unknown.
+///
+/// A mounted instance reports the VFS of its mount. Any other instance reports `registered`,
+/// or [`LoreRepositoryInstanceVfs::Unreadable`] where `registered` is `None`. One case differs:
+/// where `registered` is [`VfsType::None`] and the path is gone, the instance reports
+/// [`LoreRepositoryInstanceVfs::Unknown`]. A service start removes the external directory of a
+/// virtual instance whose mount point was deleted. So with the path gone, a missing external
+/// directory doesn't show that the instance was ordinary.
+///
+/// An ordinary instance has no mount, and reports
+/// [`LoreRepositoryInstanceMountState::NotMounted`]. Any other instance reports that state
+/// where the mount manager holds no mount of it. In a process with no mount manager it reports
+/// [`LoreRepositoryInstanceMountState::Unknown`], because only the service holds the mounts.
+#[lore_macro::test_pub]
+fn reported_vfs(
+    instance_id: InstanceId,
+    staleness: InstanceStaleness,
+    mount: RecordedMount,
+    registered: Option<VfsType>,
+) -> (LoreRepositoryInstanceVfs, LoreRepositoryInstanceMountState) {
+    if instance_id.is_zero() {
+        return (
+            LoreRepositoryInstanceVfs::Unknown,
+            LoreRepositoryInstanceMountState::Unknown,
+        );
+    }
+    if let RecordedMount::Mounted(vfs) = mount {
+        return (vfs.into(), LoreRepositoryInstanceMountState::Mounted);
+    }
+    let vfs = match registered {
+        Some(VfsType::None) if staleness == InstanceStaleness::PathMissing => {
+            LoreRepositoryInstanceVfs::Unknown
+        }
+        Some(vfs) => vfs.into(),
+        None => LoreRepositoryInstanceVfs::Unreadable,
+    };
+    let mount_state = match mount {
+        RecordedMount::NoManager if vfs != LoreRepositoryInstanceVfs::None => {
+            LoreRepositoryInstanceMountState::Unknown
+        }
+        _ => LoreRepositoryInstanceMountState::NotMounted,
+    };
+    (vfs, mount_state)
+}
+
+/// The sources that [`vfs_report`] reads the VFS and the mount state of a registration from.
+struct VfsSources<'a> {
+    /// The external root, resolved once for every registration.
+    state: &'a RootState,
+    /// The mount manager of the process. `None` in a process with none: only the Lore service
+    /// has one.
+    manager: Option<Arc<MountManager>>,
+}
+
+impl VfsSources<'_> {
+    /// What the mount manager records of the mount of the instance `instance_id`.
+    fn recorded_mount(&self, instance_id: InstanceId) -> RecordedMount {
+        match &self.manager {
+            None => RecordedMount::NoManager,
+            Some(manager) => manager
+                .mounted_vfs(instance_id)
+                .map_or(RecordedMount::NotMounted, RecordedMount::Mounted),
+        }
+    }
+}
+
+/// The sources for registrations judged in the external root `state`.
+fn vfs_sources(state: &RootState) -> VfsSources<'_> {
+    VfsSources {
+        state,
+        manager: MountManagerState::mount_manager(),
+    }
+}
+
+/// Counts the registrations whose VFS can't be read for a reason that applies to the whole
+/// external root. Holds that reason and the count, so that [`UnreadableInRoot::warn`] sends one
+/// warning for all of them.
+#[derive(Default)]
+struct UnreadableInRoot(Option<(Unknown, usize)>);
+
+impl UnreadableInRoot {
+    /// Warns that the VFS of the registration `instance` can't be read for `reason`. If the
+    /// reason applies to the whole external root, counts the registration for [`Self::warn`]
+    /// and sends no warning here. Two reasons do: the root is unavailable, or a move of it is
+    /// recorded.
+    fn note(&mut self, instance: &InstanceMetadata, reason: &UnreadableVfs) {
+        if let UnreadableVfs::Lookup(unknown @ (Unknown::Interrupted | Unknown::Unavailable(_))) =
+            reason
+        {
+            let counted = self.0.map_or(0, |(_reason, count)| count);
+            self.0 = Some((*unknown, counted + 1));
+            return;
+        }
+        lore_warn!(
+            "Unable to read the VFS of instance {} at {}: {reason}",
+            instance.instance_id,
+            instance.path
+        );
+    }
+
+    /// Warns once of the registrations counted, with their count and the reason.
+    fn warn(&self) {
+        if let Some((reason, count)) = self.0 {
+            lore_warn!("Unable to read the VFS of {count} instance(s): {reason}");
+        }
+    }
+}
+
+/// The VFS and the mount state that [`reported_vfs`] gives the registration `instance`, whose
+/// staleness is `staleness`. `read` is the [`VfsRead`] of the registration's classification.
+/// This function calls [`registered_vfs`] only where `read` holds no VFS and the mount manager
+/// holds no mount of the instance. It passes a VFS that can't be read to `unreadable`, which
+/// sends the warning.
+async fn vfs_report(
+    sources: &VfsSources<'_>,
+    unreadable: &mut UnreadableInRoot,
+    instance: &InstanceMetadata,
+    staleness: InstanceStaleness,
+    read: &VfsRead,
+) -> (LoreRepositoryInstanceVfs, LoreRepositoryInstanceMountState) {
+    let mount = sources.recorded_mount(instance.instance_id);
+    let registered = if matches!(mount, RecordedMount::Mounted(_)) || instance.instance_id.is_zero()
+    {
+        None
+    } else {
+        let fresh;
+        let vfs = match read {
+            VfsRead::Read(vfs) => vfs,
+            VfsRead::NotRead => {
+                fresh = registered_vfs(sources.state, instance.instance_id).await;
+                &fresh
+            }
+        };
+        vfs.as_ref()
+            .inspect_err(|reason| unreadable.note(instance, reason))
+            .ok()
+            .copied()
+    };
+    reported_vfs(instance.instance_id, staleness, mount, registered)
+}
+
+/// Emit a `RepositoryInstance` event describing one registration, with the VFS and the mount
+/// state given.
 fn send_instance_event(
     instance: &InstanceMetadata,
     staleness: InstanceStaleness,
     branch: BranchId,
     branch_name: &str,
     revision: Hash,
+    (vfs_type, mount_state): (LoreRepositoryInstanceVfs, LoreRepositoryInstanceMountState),
 ) {
     LoreEvent::RepositoryInstance(LoreRepositoryInstanceEventData {
         instance_id: instance.instance_id,
@@ -1764,13 +2106,28 @@ fn send_instance_event(
         branch,
         revision,
         stale: staleness.as_event_flag(),
+        vfs_type,
+        mount_state,
     })
     .send();
 }
 
 /// Emit a `RepositoryInstance` event for a stale registration, reading the
 /// anchors it still holds when they were not captured before retirement.
-async fn send_stale_instance_event(repository: &Arc<RepositoryContext>, entry: &StaleInstance) {
+async fn send_stale_instance_event(
+    repository: &Arc<RepositoryContext>,
+    sources: &VfsSources<'_>,
+    unreadable: &mut UnreadableInRoot,
+    entry: &StaleInstance,
+) {
+    let report = vfs_report(
+        sources,
+        unreadable,
+        &entry.metadata,
+        entry.staleness,
+        &entry.vfs,
+    )
+    .await;
     let read;
     let (branch, branch_name, revision) =
         if let Some((branch, branch_name, revision)) = entry.retired_anchors.as_ref() {
@@ -1785,16 +2142,38 @@ async fn send_stale_instance_event(repository: &Arc<RepositoryContext>, entry: &
         branch,
         branch_name,
         revision,
+        report,
     );
 }
 
 /// List the registered instances whose registration the local store reads, emitting
-/// an event for each. The stale ones are reported with their `stale` flag; being a
-/// read-only command, this leaves removing them to [`instance_prune`].
+/// an event for each, with the VFS and the mount state [`reported_vfs`] gives it. The
+/// stale ones are reported with their `stale` flag; being a read-only command, this
+/// leaves removing them to [`instance_prune`]. An instance whose VFS can't be read is
+/// still listed, and a warning gives the reason. Each such instance gets its own
+/// warning. If the reason applies to the whole external root, one warning counts the
+/// instances.
 pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), InstanceError> {
-    let (live, stale) =
-        reconcile_instances(&repository, RetirePolicy::Contradicted, StaleReport::Return).await?;
-    for instance in &live {
+    let state = resolve().forward::<InstanceError>("resolving the external root")?;
+    let (live, stale) = reconcile_instances(
+        &repository,
+        &state,
+        RetirePolicy::Contradicted,
+        StaleReport::Return,
+    )
+    .await?;
+    let sources = vfs_sources(&state);
+    let mut unreadable = UnreadableInRoot::default();
+    for entry in &live {
+        let instance = &entry.metadata;
+        let report = vfs_report(
+            &sources,
+            &mut unreadable,
+            instance,
+            InstanceStaleness::Active,
+            &entry.vfs,
+        )
+        .await;
         let (branch, branch_name, revision) =
             instance_anchor_state(&repository, instance.instance_id).await;
         send_instance_event(
@@ -1803,11 +2182,13 @@ pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), Ins
             branch,
             &branch_name,
             revision,
+            report,
         );
     }
     for entry in &stale {
-        send_stale_instance_event(&repository, entry).await;
+        send_stale_instance_event(&repository, &sources, &mut unreadable, entry).await;
     }
+    unreadable.warn();
     Ok(())
 }
 
@@ -1819,16 +2200,29 @@ pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), Ins
 /// malformed, and, where it finds any, then registers the current instance again
 /// where it has no registration. Emits a `RepositoryInstance` event for each
 /// registration it removes, [`InstanceStaleness::Lost`] for one whose data is
-/// missing or malformed, and answers their count.
+/// missing or malformed, and answers their count. For a removed instance whose VFS
+/// can't be read, sends the same warnings as [`instance_list`].
 pub async fn instance_prune(repository: Arc<RepositoryContext>) -> Result<u32, InstanceError> {
     if repository.try_write_token().is_none() {
         return Err(WriteRequired.into());
     }
-    let (_live, stale) =
-        reconcile_instances(&repository, RetirePolicy::Stale, StaleReport::Return).await?;
-    for entry in &stale {
-        send_stale_instance_event(&repository, entry).await;
+    let state = resolve().forward::<InstanceError>("resolving the external root")?;
+    let (_live, stale) = reconcile_instances(
+        &repository,
+        &state,
+        RetirePolicy::Stale,
+        StaleReport::Return,
+    )
+    .await?;
+    if stale.is_empty() {
+        return Ok(0);
     }
+    let sources = vfs_sources(&state);
+    let mut unreadable = UnreadableInRoot::default();
+    for entry in &stale {
+        send_stale_instance_event(&repository, &sources, &mut unreadable, entry).await;
+    }
+    unreadable.warn();
     Ok(u32::try_from(stale.len()).unwrap_or(u32::MAX))
 }
 

@@ -22,6 +22,8 @@ from lore_parsers import (
     SharedStoreList,
     SharedStoreListEntry,
     SpecificSharedStoreInfo,
+    listed_instance_entry,
+    listed_instance_line,
     parse_jsonl,
 )
 from test_repository_info import get_instance_id
@@ -1345,6 +1347,29 @@ def test_instance_prune_removes_instance_with_non_swfs_external_dir(
     pruned = parse_jsonl(output, "repositoryInstance")
     assert len(pruned) == 1, f"Expected 1 pruned instance, got {pruned}"
     assert to_posix(pruned[0]["path"]) == to_posix(repo_b.path)
+
+
+@pytest.mark.own_vfs("plants an instance's external directory, which a virtual instance's own external directory holds")
+@pytest.mark.smoke
+def test_instance_list_marks_an_instance_whose_vfs_cannot_be_read(
+    new_lore_repo, global_dir_name
+):
+    """An instance whose external config can't be parsed is still listed, and not
+    as stale: its line ends with `(vfs unreadable)`, its JSON entry reads
+    `unreadable`, and a log event names the instance."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    plant_external_instance(global_dir_name, repo_b, "this is not toml = = =")
+
+    text = repo_a.repository_instance_list()
+    line = listed_instance_line(text, repo_b.path)
+    assert line.endswith(" (vfs unreadable)"), text
+
+    listed = repo_a.repository_instance_list(json=True)
+    entry = listed_instance_entry(listed, repo_b.path)
+    assert (entry["vfsType"], entry["stale"]) == ("unreadable", 0), entry
+    instance_id = line.split()[0]
+    logged = [event["message"] for event in parse_jsonl(listed, "log")]
+    assert [message for message in logged if instance_id in message], logged
 
 
 @pytest.mark.smoke

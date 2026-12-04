@@ -144,6 +144,42 @@ typedef enum lore_link_staged_state_t {
   LORE_LINK_STAGED_STATE_MODIFIED = 3,
 } lore_link_staged_state_t;
 
+// The VFS that serves the working tree of a registered instance. Its values aren't those of
+// `lore_vfs_type_t`. Here 0 is unknown and 1 is none. In `lore_vfs_type_t`, 0 is none.
+typedef enum lore_repository_instance_vfs_t {
+  // The VFS isn't known, and no read failed. One of these holds:
+  // - The registration names no instance. The event's `instance_id` is zero.
+  // - The instance's path no longer exists, and nothing names a VFS for the instance. The
+  //   instance may have been an ordinary instance or a virtual instance.
+  LORE_REPOSITORY_INSTANCE_VFS_UNKNOWN = 0,
+  // No VFS: an ordinary instance, whose working tree is a directory on disk
+  LORE_REPOSITORY_INSTANCE_VFS_NONE = 1,
+  // SWFS
+  LORE_REPOSITORY_INSTANCE_VFS_SWFS = 2,
+  // FUSE
+  LORE_REPOSITORY_INSTANCE_VFS_FUSE = 3,
+  // The VFS can't be read. A `LORE_EVENT_LOG` warning gives the reason. One of these holds:
+  // - Lore can't tell whether the instance has an external directory. For example, the
+  //   external root is unavailable, or a move of it is under way or interrupted.
+  // - The config in the instance's external directory can't be read or parsed.
+  LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE = 4,
+} lore_repository_instance_vfs_t;
+
+// Whether a registered instance is mounted.
+typedef enum lore_repository_instance_mount_state_t {
+  // Lore can't tell whether the instance is mounted. One of these holds:
+  // - The registration names no instance. The event's `instance_id` is zero.
+  // - The process that ran the call keeps no record of mounts, and the instance's VFS is
+  //   SWFS, FUSE, unknown or unreadable. Only the Lore service keeps a record of mounts. A
+  //   Lore service whose start failed to set up that record keeps none.
+  LORE_REPOSITORY_INSTANCE_MOUNT_STATE_UNKNOWN = 0,
+  // The Lore service that ran the call records a mount of the instance
+  LORE_REPOSITORY_INSTANCE_MOUNT_STATE_MOUNTED = 1,
+  // The Lore service that ran the call records no mount of the instance, or the instance is
+  // an ordinary instance, which has no mount
+  LORE_REPOSITORY_INSTANCE_MOUNT_STATE_NOT_MOUNTED = 2,
+} lore_repository_instance_mount_state_t;
+
 // The kind of a tracked node.
 typedef enum lore_node_type_t {
   // A directory.
@@ -2196,6 +2232,10 @@ typedef struct lore_repository_instance_event_data_t {
   // `.lore/instance` at all, 4 when the registration's data is missing from
   // the local store or malformed, which leaves every other field zero or empty
   uint8_t stale;
+  // The VFS that serves the instance's working tree
+  enum lore_repository_instance_vfs_t vfs_type;
+  // Whether the instance is mounted
+  enum lore_repository_instance_mount_state_t mount_state;
 } lore_repository_instance_event_data_t;
 
 // Data for the event emitted when state verification starts.
@@ -14125,9 +14165,24 @@ void lore_repository_metadata_clear_async(const struct lore_global_args_t *globa
                                           struct lore_event_callback_config_t callback);
 
 // List the registered instances of the repository, each through a
-// `LORE_EVENT_REPOSITORY_INSTANCE` event. A registration whose data is missing
-// from the local store, malformed, or can't be read is left out, and a
-// `LORE_EVENT_LOG` warning counts those left out of each kind.
+// `LORE_EVENT_REPOSITORY_INSTANCE` event.
+//
+// The event's `vfs_type` field gives the instance's VFS. An ordinary instance
+// reports `LORE_REPOSITORY_INSTANCE_VFS_NONE`. An instance whose VFS can't be
+// read reports `LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE`, and a
+// `LORE_EVENT_LOG` warning gives the reason. The call sends one warning for
+// each such instance. When the reason applies to the whole external root, for
+// example while the root is unavailable, the call sends one warning that
+// gives the count of those instances.
+//
+// The event's `mount_state` field says whether the instance is mounted. Only
+// the Lore service knows which instances are mounted. When another process
+// runs the call, a virtual instance reports
+// `LORE_REPOSITORY_INSTANCE_MOUNT_STATE_UNKNOWN`.
+//
+// A registration whose data is missing from the local store, malformed, or
+// can't be read is left out, and a `LORE_EVENT_LOG` warning counts those left
+// out of each kind.
 int32_t lore_repository_instance_list(const struct lore_global_args_t *globals,
                                       const struct lore_repository_instance_list_args_t *args,
                                       struct lore_event_callback_config_t callback);
@@ -14141,7 +14196,10 @@ void lore_repository_instance_list_async(const struct lore_global_args_t *global
 // exists, those whose path holds no checkout, and those whose path now holds
 // a repository naming a different current instance. Each removed instance is
 // reported through a `LORE_EVENT_REPOSITORY_INSTANCE` event whose `stale` field
-// gives the reason. Also removes each registration whose data is missing from
+// gives the reason. A removed instance whose VFS can't be read reports
+// `LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE`, and a `LORE_EVENT_LOG` warning
+// says why. `lore_repository_instance_list` describes these warnings. Also
+// removes each registration whose data is missing from
 // the local store or malformed, reported with `stale` 4, and, where it finds any,
 // then registers the current instance again where it has no registration. Under
 // `globals.dry_run`

@@ -33,10 +33,12 @@ use crate::global::external_dir::resolve::Lookup;
 use crate::global::external_dir::resolve::RootState;
 use crate::global::external_dir::resolve::Unknown;
 use crate::global::external_dir::resolve::resolve;
+use crate::instance::ExternalConfig;
 use crate::instance::InstanceId;
 #[cfg(target_os = "linux")]
 use crate::instance::InstanceMetadata;
 use crate::instance::Registrations;
+use crate::instance::external_config;
 use crate::instance::registrations;
 use crate::instance::warn_left_out;
 use crate::lore_warn;
@@ -46,7 +48,6 @@ use crate::repository::RepositoryConfig;
 #[cfg(target_os = "linux")]
 use crate::repository::RepositoryContext;
 use crate::repository::VfsType;
-use crate::repository::load_repository_config_from_dot_dir;
 use crate::shared_store::registry::SharedStoreRegistry;
 use crate::shared_store::registry::SharedStoreRegistryEntry;
 use crate::util::config::SaveableConfig;
@@ -182,20 +183,17 @@ impl MountManager {
                         return Ok((Vec::new(), Vec::new(), None, false));
                     }
                 };
-                let dot_lore = match lookup {
-                    Lookup::Present(dot_lore) => dot_lore,
-                    Lookup::Absent => continue,
-                    Lookup::Unknown(unknown) => {
+                let (dot_lore, config) = match external_config(lookup).await {
+                    ExternalConfig::Present(dot_lore, config) => (dot_lore, config),
+                    ExternalConfig::Absent => continue,
+                    ExternalConfig::Unknown(unknown) => {
                         lore_warn!(
                             "Not mounting the virtual instance at {}: {unknown}",
                             instance.path
                         );
                         continue;
                     }
-                };
-                let config = match load_repository_config_from_dot_dir(&dot_lore) {
-                    Ok(config) => config,
-                    Err(error) => {
+                    ExternalConfig::Unreadable(error) => {
                         lore_warn!(
                             "Unable to load the repository config of instance at {}: {error}",
                             instance.path
@@ -418,6 +416,15 @@ impl MountManager {
             .swfs
             .instance_at(&mount_path)
             .map(|instance_id| (instance_id, VfsType::Swfs)))
+    }
+
+    /// The VFS of the mount that serves the instance `instance_id`, if one does.
+    pub fn mounted_vfs(&self, instance_id: InstanceId) -> Option<VfsType> {
+        #[cfg(target_os = "linux")]
+        if self.fuse.serves(instance_id) {
+            return Some(VfsType::Fuse);
+        }
+        self.swfs.serves(instance_id).then_some(VfsType::Swfs)
     }
 
     /// Every mount, by path, with the instance it serves and the VFS mounting it.

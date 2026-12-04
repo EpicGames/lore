@@ -612,6 +612,14 @@ A mode in which commands work only with what's on the machine, without contactin
 
 Also see: remote URL.
 
+### Ordinary instance
+
+A repository instance whose working tree is a plain directory on disk, with the Lore directory inside it. It's what `lore clone` makes by default (`--vfs none`).
+
+Compare to: virtual instance.
+
+Also see: repository instance, working tree.
+
 ## P
 
 ### Partition
@@ -896,6 +904,14 @@ A per-instance list of path patterns (`.lore/view`) that decides which of the re
 Compare to: ignore file.
 
 Also see: sparse working tree.
+
+### Virtual instance
+
+A repository instance whose working tree is a mount that a VFS presents, SWFS on Windows or FUSE on Linux, in place of files written to disk (`--vfs`). The service process holds the mount. The instance's Lore directory is in its external directory, outside the working tree. While the instance isn't mounted, its path is empty or missing.
+
+Compare to: ordinary instance.
+
+Also see: VFS, SWFS, service process, repository instance, Lore directory.
 
 ## W
 
