@@ -241,8 +241,9 @@ mod tests {
                             if block.node(node_index).flags & NodeFlags::Discarded != 0 {
                                 continue;
                             }
-                            let node_name =
-                                block.node_name_ref(node_index).expect("Invalid node name");
+                            let node_name = block
+                                .node_name_ref(NodeBlock::node_id(0, node_index))
+                                .expect("Invalid node name");
                             let (indexstr, _) = node_name
                                 .split_once('_')
                                 .expect("Node name had unexpected format");
@@ -558,17 +559,17 @@ mod tests {
                 idx
             };
             let cloned = block
-                .node_name_clone(node_index)
+                .node_name_clone(NodeBlock::node_id(0, node_index))
                 .unwrap_or_else(|_| panic!("node_name_clone should accept name: {name:?}"));
             assert_eq!(cloned, *name);
 
             let locked = block
-                .node_name_ref(node_index)
+                .node_name_ref(NodeBlock::node_id(0, node_index))
                 .unwrap_or_else(|_| panic!("node_name_ref should accept name: {name:?}"));
             assert_eq!(&*locked, *name);
             drop(locked);
 
-            let (node, locked) = block.node_and_name_ref(node_index);
+            let (node, locked) = block.node_and_name_ref(NodeBlock::node_id(0, node_index));
             let locked =
                 locked.unwrap_or_else(|_| panic!("node_and_name_ref should accept name: {name:?}"));
             assert_eq!(&*locked, *name);
@@ -592,15 +593,22 @@ mod tests {
             idx
         };
         assert!(
-            block.node_name_clone(node_index).is_err(),
+            block
+                .node_name_clone(NodeBlock::node_id(0, node_index))
+                .is_err(),
             "node_name_clone should reject out-of-bounds name"
         );
         assert!(
-            block.node_name_ref(node_index).is_err(),
+            block
+                .node_name_ref(NodeBlock::node_id(0, node_index))
+                .is_err(),
             "node_name_ref should reject out-of-bounds name"
         );
         assert!(
-            block.node_and_name_ref(node_index).1.is_err(),
+            block
+                .node_and_name_ref(NodeBlock::node_id(0, node_index))
+                .1
+                .is_err(),
             "node_and_name_ref should reject out-of-bounds name"
         );
     }
@@ -1005,7 +1013,9 @@ mod tests {
         let kept = [0, 1, 3, 5];
         for at in kept {
             assert_eq!(
-                block.node_name_clone(indices[at]).expect("the name reads"),
+                block
+                    .node_name_clone(NodeBlock::node_id(1, indices[at]))
+                    .expect("the name reads"),
                 names[at],
                 "slot {at} keeps its name"
             );
@@ -1042,7 +1052,9 @@ mod tests {
         }
         for at in [0, 2] {
             assert_eq!(
-                block.node_name_clone(indices[at]).expect("the name reads"),
+                block
+                    .node_name_clone(NodeBlock::node_id(1, indices[at]))
+                    .expect("the name reads"),
                 names[at],
                 "slot {at} keeps its name"
             );

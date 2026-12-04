@@ -535,6 +535,8 @@ fn a_path_that_leaves_the_root_on_any_platform_has_no_absolute_path() {
         &["sub", "LORE~1"],
         &["sub.", "x"],
         &["a", "name "],
+        &["a", "b\0c"],
+        &["\0a"],
     ] {
         let path = joined(components);
         assert!(

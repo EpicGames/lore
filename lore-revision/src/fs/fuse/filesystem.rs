@@ -2041,7 +2041,7 @@ impl FuseFilesystem {
         };
         let name_hash = hash_string(name);
         let read = block.as_deref().and_then(|block| {
-            block.read_node_and_name(Node::index(child), |node, held| {
+            block.read_node_and_name(child, |node, held| {
                 holds_name(node, dir, name_hash)
                     .then(|| (*node, held.map(|held| spelled_as(Some(held), name))))
             })
@@ -2746,7 +2746,7 @@ impl FuseFilesystem {
     ) -> Result<Added, ReadFault> {
         let index = Node::index(node_id);
         let name_hash = hash_string(requested);
-        let read = block.read_node_and_name(index, |node, name| {
+        let read = block.read_node_and_name(node_id, |node, name| {
             if !holds_name(node, dir, name_hash) {
                 return Read::Stale;
             }
@@ -2817,7 +2817,7 @@ impl FuseFilesystem {
             hook(LookupStep::Missing { dir, node: node_id }).await;
         }
         // Read again to copy: a rename since the first read leaves the name asked for absent.
-        let name = block.read_node_and_name(index, |node, name| match name {
+        let name = block.read_node_and_name(node_id, |node, name| match name {
             Ok(name) if holds_name(node, dir, name_hash) && fold_eq(name, requested) => {
                 Ok(Some(Name::from_slice(name.as_bytes())))
             }

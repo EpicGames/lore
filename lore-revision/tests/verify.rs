@@ -345,7 +345,7 @@ mod tests {
                     let (offset, length) = (node.name_offset, node.name_length);
                     node.name_hash = hash_string(".urc");
                     let (offset, length) = writer
-                        .node_name_store_unchecked(".urc", offset, length)
+                        .node_name_store_unchecked(b".urc", offset, length)
                         .expect("the unchecked store must accept the name");
                     let node = writer.node(Node::index(node_id));
                     node.name_offset = offset;

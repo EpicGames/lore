@@ -2252,13 +2252,12 @@ pub async fn get_node_match(
     parent: &RelativePath,
 ) -> Result<Option<NodeMatch>, StateError> {
     let block_index = NodeBlock::index(node_id);
-    let node_index = Node::index(node_id);
     let block = nodes
         .state
         .block_with_nametable(nodes.repository.clone(), block_index)
         .await?;
-    let node = block.node(node_index);
-    let node_name = match block.node_name_ref(node_index) {
+    let node = block.node(Node::index(node_id));
+    let node_name = match block.node_name_ref(node_id) {
         Ok(node_name) => node_name,
         Err(err) => {
             lore_warn!("Skipping node {} with invalid name: {err}", node_id);
@@ -2276,13 +2275,12 @@ async fn get_node_and_path(
     path: &RelativePath,
 ) -> Result<Option<NodeSearchResult>, StateError> {
     let block_index = NodeBlock::index(node_id);
-    let node_index = Node::index(node_id);
     let block = nodes
         .state
         .block_with_nametable(nodes.repository.clone(), block_index)
         .await?;
-    let node = block.node(node_index);
-    let name = match block.node_name_ref(node_index) {
+    let node = block.node(Node::index(node_id));
+    let name = match block.node_name_ref(node_id) {
         Ok(name) => name,
         Err(err) => {
             lore_warn!("Skipping node {} with invalid name: {err}", node_id);

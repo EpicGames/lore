@@ -34,6 +34,7 @@ mod discard;
 mod dump;
 mod found;
 mod hierarchy_walk;
+mod introduced_names;
 mod link_target;
 mod lookup_index;
 mod namespace;
@@ -1921,6 +1922,21 @@ async fn add_dirty_node(
         .expect("adding a node to the walked tree")
 }
 
+/// Adds `parent`'s child as [`add_dirty_node`] does, then names it empty in place, past the store
+/// rules, as a name table written before they refused an empty name holds it.
+async fn add_unnamed_dirty_node(
+    state: &State,
+    repository: Arc<RepositoryContext>,
+    parent: NodeID,
+    flags: NodeFlags,
+) -> NodeID {
+    let added = add_dirty_node(state, repository.clone(), parent, "unnamed", flags).await;
+    state
+        .plant_node_name_for_tests(repository, added, b"")
+        .await;
+    added
+}
+
 /// The dirty paths of the whole tree, sorted, so the assertions do not depend
 /// on the order the sibling chain happens to hold.
 async fn walk_dirty_paths(
@@ -1933,14 +1949,11 @@ async fn walk_dirty_paths(
     collected
 }
 
-/// An empty name on a directory, which is descended, so the name is taken off
-/// where its level ends rather than where the loop body does.
-///
-/// The directory appended nothing, so its level must take nothing off. A level
-/// that popped unconditionally would remove its parent's own last component,
-/// and the sibling walked next would be named against the wrong parent.
+/// A dirty directory whose stored name is empty, holding a dirty file, is skipped with what it
+/// holds, as the read path refuses the name, and the sibling walked after it is named under their
+/// parent.
 #[tokio::test]
-async fn an_empty_directory_name_leaves_its_parent_on_the_path() {
+async fn a_dirty_walk_skips_a_directory_with_an_empty_name() {
     let repository = null_repository().await;
     let state = State::new();
 
@@ -1955,13 +1968,13 @@ async fn an_empty_directory_name_leaves_its_parent_on_the_path() {
     .await;
     // Added first so the prepending chain walks it last, after the empty name.
     add_dirty_node(&state, repository.clone(), outer, "after.txt", file).await;
-    let unnamed = add_dirty_node(&state, repository.clone(), outer, "", NodeFlags::Dirty).await;
+    let unnamed = add_unnamed_dirty_node(&state, repository.clone(), outer, NodeFlags::Dirty).await;
     add_dirty_node(&state, repository.clone(), unnamed, "inner.txt", file).await;
 
     assert_eq!(
         walk_dirty_paths_in_order(state, repository, DirtyWalkOptions::default()).await,
-        vec!["outer/inner.txt", "outer/after.txt"],
-        "the sibling after an empty-named directory keeps its parent's prefix"
+        vec!["outer/after.txt"],
+        "nothing below the empty name is recorded, and the sibling keeps its parent's prefix"
     );
 }
 
@@ -2907,12 +2920,10 @@ async fn siblings_after_a_filtered_node_keep_their_own_prefix() {
     );
 }
 
-/// A node whose name is empty names its parent, since
-/// [`RelativePathBuf::push`] ignores an empty component. The sibling after it
-/// is still named against the parent, so nothing was taken off for a
-/// component that was never appended.
+/// A dirty file whose stored name is empty is skipped, as the read path refuses the name, and is
+/// not recorded as its parent's path; its sibling is recorded.
 #[tokio::test]
-async fn an_empty_node_name_names_its_parent() {
+async fn a_dirty_walk_skips_a_file_with_an_empty_name() {
     let repository = null_repository().await;
     let state = State::new();
 
@@ -2926,11 +2937,11 @@ async fn an_empty_node_name_names_its_parent() {
     )
     .await;
     add_dirty_node(&state, repository.clone(), outer, "x.txt", file).await;
-    add_dirty_node(&state, repository.clone(), outer, "", file).await;
+    add_unnamed_dirty_node(&state, repository.clone(), outer, file).await;
 
     assert_eq!(
         walk_dirty_paths(state, repository, DirtyWalkOptions::default()).await,
-        vec!["outer", "outer/x.txt"],
+        vec!["outer/x.txt"],
     );
 }
 
@@ -3740,7 +3751,7 @@ async fn a_hierarchy_leaves_out_a_child_whose_name_the_read_path_refuses() {
         let mut writer = block.write_for_tests();
         let node = *writer.node(Node::index(planted));
         let (offset, length) = writer
-            .node_name_store_unchecked(".URC", node.name_offset, node.name_length)
+            .node_name_store_unchecked(b".URC", node.name_offset, node.name_length)
             .expect("the unchecked store takes the name");
         let node = writer.node(Node::index(planted));
         node.name_hash = hash::hash_string(".URC");
@@ -3764,9 +3775,9 @@ async fn a_hierarchy_leaves_out_a_child_whose_name_the_read_path_refuses() {
     }
 }
 
-/// A child the filter excludes, and a directory with an empty name, leave the walk's path as
-/// their parent's, so the siblings after them are named under it. The unnamed directory is
-/// named as its parent, which it appends nothing to.
+/// A child the filter excludes, and a directory whose stored name is empty, which the read path
+/// refuses, are left out with everything below them, and leave the walk's path as their parent's,
+/// so the siblings after them are named under it.
 #[tokio::test]
 async fn siblings_after_an_excluded_or_unnamed_child_are_named_under_their_parent() {
     let repository = null_repository_excluding(&["skipped"]).await;
@@ -3775,7 +3786,7 @@ async fn siblings_after_an_excluded_or_unnamed_child_are_named_under_their_paren
 
     let top = add_dirty_node(&tree, repository.clone(), ROOT_NODE, "top", directory).await;
     add_dirty_node(&tree, repository.clone(), top, "last.txt", NodeFlags::File).await;
-    let unnamed = add_dirty_node(&tree, repository.clone(), top, "", directory).await;
+    let unnamed = add_unnamed_dirty_node(&tree, repository.clone(), top, directory).await;
     add_dirty_node(
         &tree,
         repository.clone(),
@@ -3802,16 +3813,10 @@ async fn siblings_after_an_excluded_or_unnamed_child_are_named_under_their_paren
     )
     .await;
 
-    let expected: Vec<_> = [
-        "top",
-        "top/middle.txt",
-        "top",
-        "top/inner.txt",
-        "top/last.txt",
-    ]
-    .iter()
-    .map(|path| (FileAction::Add, path.to_string()))
-    .collect();
+    let expected: Vec<_> = ["top", "top/middle.txt", "top/last.txt"]
+        .iter()
+        .map(|path| (FileAction::Add, path.to_string()))
+        .collect();
     assert_emitted_parents_first(
         diff_in_order(repository, State::new(), tree).await,
         &expected,

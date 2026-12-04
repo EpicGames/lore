@@ -916,7 +916,7 @@ async fn apply_plan(
 /// leaving the tree untouched. The reason names the entry's batch index, since
 /// `entry_id` may be `0` on several entries at once. Rejected are a name that is
 /// empty or that the node name table would refuse — one holding `/` or `\`,
-/// exactly `..`, a leading NUL, or over a thousand bytes; an unsupported `kind`;
+/// exactly `..`, a NUL, or over a thousand bytes; an unsupported `kind`;
 /// a parent that is unknown, deleted, a link, not a directory, or not an earlier
 /// entry; a name already taken under the parent, whether by an existing child or
 /// another entry (case-insensitive); and a non-zero `entry_id` used by another

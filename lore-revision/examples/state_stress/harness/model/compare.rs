@@ -129,7 +129,7 @@ impl StateModel {
                 // A name a record told; a slot never published was told none.
                 if let Some(name) = slot.name.as_ref().filter(|_| names) {
                     // Compared where it is stored; copied only to name a difference.
-                    let differs = block.read_node_and_name(slot_index, |_, stored| match stored {
+                    let differs = block.read_node_and_name(node, |_, stored| match stored {
                         Ok(stored) if stored.as_bytes() == name.as_bytes() => None,
                         Ok(stored) => Some(format!("'{stored}'")),
                         Err(error) => Some(format!("unreadable ({error:?})")),

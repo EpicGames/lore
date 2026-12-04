@@ -1217,7 +1217,7 @@ fn resolved_from_block(
     name: &str,
 ) -> Result<Option<Resolved>, Errno> {
     block
-        .read_node_and_name(Node::index(node_id), |node, held| {
+        .read_node_and_name(node_id, |node, held| {
             if !holds_name(node, dir, hash_string(name)) {
                 return Ok(None);
             }
@@ -3575,7 +3575,7 @@ impl FuseFilesystem {
             let Some((_, block)) = &current else {
                 return Err(ReadFault::WouldFetch);
             };
-            let (child, name) = block.node_and_name_ref(Node::index(child_id));
+            let (child, name) = block.node_and_name_ref(child_id);
             if child.parent != node {
                 return Err(ReadFault::WouldFetch);
             }

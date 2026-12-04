@@ -140,9 +140,10 @@ impl Snapshot {
                 let mut read = BlockSnapshot::of(&block, true);
                 if block.is_nametable_deserialized() {
                     for slot in read.used_slots() {
-                        read.names[slot] = block.read_node_and_name(slot, |_, name| {
-                            name.ok().map(|name| Name::new(name.as_bytes()))
-                        });
+                        read.names[slot] = block
+                            .read_node_and_name(NodeBlock::node_id(index, slot), |_, name| {
+                                name.ok().map(|name| Name::new(name.as_bytes()))
+                            });
                     }
                 } else {
                     let twin = twin_of(&mut twin, state, repository).await;
@@ -263,7 +264,7 @@ async fn read_names(
         .await
         .expect("the twin's block and its names load");
     for slot in read.used_slots() {
-        read.names[slot] = block.read_node_and_name(slot, |_, name| {
+        read.names[slot] = block.read_node_and_name(NodeBlock::node_id(index, slot), |_, name| {
             name.ok().map(|name| Name::new(name.as_bytes()))
         });
     }

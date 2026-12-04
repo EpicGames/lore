@@ -256,7 +256,7 @@ impl Listing {
             let listed = &self.entries[index];
             let block = &self.blocks[listed.block as usize];
             let node = self.node_ids[index];
-            let seen = block.read_node_and_name(Node::index(node), |record, held| {
+            let seen = block.read_node_and_name(node, |record, held| {
                 if !describes(listed, record, self.dir) {
                     return Seen::Left;
                 }

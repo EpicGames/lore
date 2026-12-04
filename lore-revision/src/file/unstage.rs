@@ -1767,7 +1767,7 @@ fn demote_subnodes_to_dirty<'a>(
             let next_child_sibling = child_node.sibling();
 
             let Some(child_name) = child_block
-                .node_name_ref_or_skip(child_node_index, child_node_id)
+                .node_name_ref_or_skip(child_node_id)
                 .forward::<UnstageError>("Failed to read node name")?
             else {
                 child_node_iter = next_child_sibling;

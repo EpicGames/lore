@@ -4812,8 +4812,8 @@ pub(crate) async fn unify_case(
         })
 }
 
-/// Stages the deletion of the node `replaced` of `state`, a child of `directory`, whose node is at
-/// `node_index` of `block`, which the file system holds as the other kind under `name`, before
+/// Stages the deletion of the node `replaced` of `state`, a child of `directory`, held in `block`,
+/// which the file system holds as the other kind under `name`, before
 /// the node of that kind is added in its place: under the spelling the stage takes for it
 /// ([`settle_retyped_spelling`]), which `name` is set to.
 ///
@@ -4822,7 +4822,6 @@ pub(crate) async fn unify_case(
 async fn stage_retyped<const WALKED: bool>(
     operation: &InstanceOperationImpl,
     block: &NodeBlock,
-    node_index: usize,
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     replaced: NodeID,
@@ -4832,12 +4831,12 @@ async fn stage_retyped<const WALKED: bool>(
     stats: Arc<StageStats>,
     link_tracker: Option<Arc<crate::link::LinkTracker>>,
 ) -> Result<(), StageError> {
-    let node = block.node(node_index);
+    let node = block.node(Node::index(replaced));
     let link = node.is_link().then(|| node.address.context.into());
     if let Some(taken) = settle_retyped_spelling::<WALKED>(
         operation,
         block,
-        node_index,
+        replaced,
         directory,
         name,
         options.case_change,
@@ -4860,7 +4859,7 @@ async fn stage_retyped<const WALKED: bool>(
     .await
 }
 
-/// The spelling a stage takes for the node at `node_index` of `block`, a child of `directory`
+/// The spelling a stage takes for the node `node` of `block`, a child of `directory`
 /// that the file system holds as the other kind, a file for a directory or a directory for a
 /// file, under `observed`: `None` where it is `observed`. Where the file system holds spellings of
 /// the name other than `observed`, the tree's among them or not, that are not of the kind it holds
@@ -4877,13 +4876,13 @@ async fn stage_retyped<const WALKED: bool>(
 async fn settle_retyped_spelling<const WALKED: bool>(
     operation: &InstanceOperationImpl,
     block: &NodeBlock,
-    node_index: usize,
+    node: NodeID,
     directory: &RelativePath,
     observed: &str,
     case_change: StageCaseChange,
 ) -> Result<Option<String>, StageError> {
     let tracked = block
-        .node_name_ref(node_index)
+        .node_name_ref(node)
         .forward::<StageError>("Failed to resolve node name")?
         .to_string();
     let mut spellings = if WALKED {
@@ -5321,7 +5320,6 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                 Box::pin(stage_retyped::<WALKED>(
                     operation,
                     &block,
-                    node_index,
                     repository.clone(),
                     state.clone(),
                     found_node_id,
@@ -5483,7 +5481,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
     // avoid deadlocking on the RwLock.
     let case_mismatch = {
         let node_name = block
-            .node_name_ref(node_index)
+            .node_name_ref(node_link.node)
             .forward::<StageError>("Failed to resolve node name")?;
         if *name != *node_name {
             Some(node_name.to_string())

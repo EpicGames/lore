@@ -328,7 +328,6 @@ impl State {
             .forward::<StateError>("destination name is not storable")?;
 
         // The checks read copies in scopes no await crosses, so the future holds none of them.
-        let node_index = Node::index(node_id);
         let block = self
             .block_with_nametable(repository.clone(), NodeBlock::index(node_id))
             .await?;
@@ -337,9 +336,9 @@ impl State {
             // one guard. The hash is case-insensitive, so only a matching hash needs the stored
             // name read back to tell a rename that changes the case from one that changes
             // nothing.
-            let (node, renamed, fits) = block.read_node_names(node_index, |node, names| {
+            let (node, renamed, fits) = block.read_node_names(node_id, |node, names| {
                 let renamed = if node.name_hash == name_hash {
-                    names.name_of(node).map(|name| name != dst_name)
+                    names.name_of().map(|name| name != dst_name)
                 } else {
                     Ok(true)
                 };

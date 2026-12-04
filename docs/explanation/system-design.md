@@ -1987,10 +1987,11 @@ concurrent writers and atomic transitions.
 
 The server's atomicity guarantee depends on validating every push end-to-end before
 advancing the latest pointer: graph integrity (the revision's immediate parents resolve),
-partition membership (every referenced fragment is present in the session's partition), and
-revision-state consistency (all tree fragments resolve). If validation fails, the fragments may
-already be in the immutable store but the latest pointer is not advanced; the new revision is not
-visible to anyone.
+partition membership (every referenced fragment is present in the session's partition),
+revision-state consistency (all tree fragments resolve), and node names (each name the revision
+introduces against its first parent passes the rules a client applies when it stores a name). If
+validation fails, the fragments may already be in the immutable store but the latest pointer is
+not advanced; the new revision is not visible to anyone.
 
 Clients depend on this. Hash validation of fetched fragments is end-to-end and free (the
 content address proves the bytes), but graph-level validation is what the server has

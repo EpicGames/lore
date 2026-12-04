@@ -506,11 +506,11 @@ async fn chain_attempts_run_out_at_the_bound_their_state_sets() {
     .await;
 }
 
-/// The nodes of the probes' tree an accessor reads: a directory and a file in it.
+/// The nodes of the probes' tree an accessor reads: a directory, by its slot, and a file in it.
 #[derive(Clone, Copy)]
 struct Nodes {
     dir: usize,
-    file: usize,
+    file: NodeID,
 }
 
 /// A block of `d/f` with its names, a State made before the tree's so that the tree's names its
@@ -529,7 +529,7 @@ fn probed_block(runtime: &tokio::runtime::Runtime) -> (Tree, Arc<NodeBlock>, Nod
         assert_eq!(NodeBlock::index(tree.id("d/f")), 0);
         let nodes = Nodes {
             dir: Node::index(tree.id("d")),
-            file: Node::index(tree.id("d/f")),
+            file: tree.id("d/f"),
         };
         (tree, block, nodes)
     })
@@ -599,7 +599,7 @@ fn each_accessor_touches_its_block_as_it_takes_its_lock() {
         (
             "node",
             |block, nodes| {
-                let _ = block.node(nodes.file);
+                let _ = block.node(Node::index(nodes.file));
             },
             &[false],
         ),
@@ -1065,7 +1065,7 @@ fn a_task_finding_a_block_held_fails_the_run() {
                 .block_with_nametable(tree.repository.clone(), NodeBlock::index(f))
                 .await
                 .expect("the block with its names");
-            let name = block.node_name_ref(Node::index(f)).expect("the name");
+            let name = block.node_name_ref(f).expect("the name");
             // Yields, which is no scheduling point, until the writer has begun.
             for _ in 0..1_000_000 {
                 if context.writing.load(Ordering::Relaxed) {

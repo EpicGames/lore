@@ -540,18 +540,16 @@ async fn copy_name(spelled: ClearAgainst<'_>, name: &mut Vec<u8>) -> Result<bool
         .state
         .block_with_nametable(spelled.repository.clone(), NodeBlock::index(spelled.node))
         .await?;
-    Ok(
-        block.read_node_and_name(Node::index(spelled.node), |node, held| {
-            name.clear();
-            match held {
-                Ok(held) if !node.is_discarded() => {
-                    name.extend_from_slice(held.as_bytes());
-                    true
-                }
-                _ => false,
+    Ok(block.read_node_and_name(spelled.node, |node, held| {
+        name.clear();
+        match held {
+            Ok(held) if !node.is_discarded() => {
+                name.extend_from_slice(held.as_bytes());
+                true
             }
-        }),
-    )
+            _ => false,
+        }
+    }))
 }
 
 impl Drop for PendingClear<'_> {

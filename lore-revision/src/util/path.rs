@@ -26,10 +26,10 @@ pub fn starts_with_drive(text: &str) -> bool {
 }
 
 /// Whether a filesystem on some platform resolves `name` to somewhere other than an entry of its
-/// own: across a separator; to a drive, where it opens with a character and a colon; or, on
-/// Windows, to another entry, where it ends in a dot or a space, which Windows drops, or in a
-/// colon, or names a `$` stream type, as `a.` and `a::$DATA` name the file `a` and `...` the
-/// directory holding it.
+/// own: across a separator; at a NUL, where a C string ends, as `a\0b` names `a`; to a drive,
+/// where it opens with a character and a colon; or, on Windows, to another entry, where it ends in
+/// a dot or a space, which Windows drops, or in a colon, or names a `$` stream type, as `a.` and
+/// `a::$DATA` name the file `a` and `...` the directory holding it.
 ///
 /// Any other colon opens a named stream of a file beside it on NTFS, or a name NTFS refuses.
 pub fn resolves_elsewhere(name: &str) -> bool {
@@ -75,9 +75,9 @@ struct NameScan {
 
 impl NameScan {
     /// Takes the name's next byte, and answers whether that byte makes the name resolve
-    /// elsewhere: a separator, or a `$` after a colon.
+    /// elsewhere: a separator, a NUL, or a `$` after a colon.
     fn refuses(&mut self, byte: u8) -> bool {
-        let refused = byte == b'/' || byte == b'\\' || (self.after_colon && byte == b'$');
+        let refused = matches!(byte, b'/' | b'\\' | 0) || (self.after_colon && byte == b'$');
         self.after_colon = byte == b':';
         refused
     }

@@ -970,8 +970,9 @@ mod tests {
                     )
                     .await
                     .expect("Failed to deserialize block");
-                let node_index = node::Node::index(node_link.node);
-                let node_name = block.node_name_ref(node_index).expect("Invalid node name");
+                let node_name = block
+                    .node_name_ref(node_link.node)
+                    .expect("Invalid node name");
 
                 assert_eq!(&*node_name, updated_name.as_str());
             }))
@@ -1132,7 +1133,7 @@ mod tests {
                     let index = node::Node::index(node);
                     children.push(
                         block
-                            .node_name_clone(index)
+                            .node_name_clone(node)
                             .expect("Failed to read a node name"),
                     );
                     child = block.node(index).sibling();
@@ -1865,7 +1866,7 @@ mod tests {
             .await
             .expect("read name table");
         let index = node::Node::index(node);
-        let name = block.node_name_clone(index).expect("read node name");
+        let name = block.node_name_clone(node).expect("read node name");
         let path = format!("{prefix}{name}");
         let entry = block.node(index);
         if entry.is_directory() {
@@ -3685,7 +3686,7 @@ mod tests {
                     .await
                     .expect("read name table");
                 let index = node::Node::index(node);
-                let name = block.node_name_clone(index).expect("read node name");
+                let name = block.node_name_clone(node).expect("read node name");
                 let entry = block.node(index);
                 let action = if entry.is_staged_delete() {
                     "D"

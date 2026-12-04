@@ -8,6 +8,7 @@ mod diff;
 pub mod diff;
 pub mod dump;
 mod found;
+pub mod introduced_names;
 #[cfg(not(feature = "test-util"))]
 mod lookup_index;
 #[cfg(feature = "test-util")]
@@ -1035,7 +1036,7 @@ impl StateNodeChildrenWithNameIterator {
             }
 
             let block = self.current_block.as_ref().unwrap();
-            let (node, name) = block.node_and_name_ref(Node::index(node_id));
+            let (node, name) = block.node_and_name_ref(node_id);
             steps.step();
             match self.walk.step(node_id, &node)? {
                 ChainStep::Restart => {
@@ -4734,7 +4735,7 @@ impl State {
         };
         block.deserialize_nametable(repository.clone()).await?;
         block
-            .read_node_and_name(Node::index(id), |_, stored| {
+            .read_node_and_name(id, |_, stored| {
                 name.clear();
                 stored.map(|stored| name.push_str(stored))
             })
@@ -5459,7 +5460,7 @@ impl State {
             .block_with_nametable(repository.clone(), NodeBlock::index(node))
             .await?;
         block
-            .read_node_and_name(Node::index(node), |_, stored| {
+            .read_node_and_name(node, |_, stored| {
                 #[cfg(feature = "state-hooks")]
                 if let Ok(stored) = stored {
                     block.hook_named(node, stored);
@@ -5481,7 +5482,7 @@ impl State {
             .block_with_nametable(repository, NodeBlock::index(node))
             .await?;
         block
-            .read_node_and_name(Node::index(node), |_, stored| {
+            .read_node_and_name(node, |_, stored| {
                 #[cfg(feature = "state-hooks")]
                 if let Ok(stored) = stored {
                     block.hook_named(node, stored);
@@ -5506,7 +5507,7 @@ impl State {
             .block_with_nametable(repository.clone(), NodeBlock::index(node))
             .await?;
         let name = block
-            .node_name_ref(Node::index(node))
+            .node_name_ref(node)
             .forward::<StateError>("Node name")?;
         #[cfg(feature = "state-hooks")]
         block.hook_named(node, &name);
@@ -5530,7 +5531,7 @@ impl State {
             .block_with_nametable(repository, NodeBlock::index(node))
             .await?;
         let name = block
-            .node_name_ref_or_skip(Node::index(node), node)
+            .node_name_ref_or_skip(node)
             .forward::<StateError>("Node name")?;
         #[cfg(feature = "state-hooks")]
         if let Some(name) = &name {
@@ -5554,10 +5555,9 @@ impl State {
         let block = self
             .block_with_nametable(repository, NodeBlock::index(node))
             .await?;
-        let index = Node::index(node);
-        let read = block.node(index);
+        let read = block.node(Node::index(node));
         Ok(block
-            .node_name_ref_or_skip(index, node)
+            .node_name_ref_or_skip(node)
             .forward::<StateError>("Node name")?
             .map(|name| (read, name)))
     }
@@ -7921,36 +7921,31 @@ impl BlockCursor {
     }
 }
 
-/// Appends the name of `child_id` to `path`, reporting whether anything was added, or
-/// `None` for a node whose name the read path refuses, which appends nothing and is
-/// the caller's to pass over: a dirty flag can predate the rule that refuses the name.
+/// Appends the name of `child_id` to `path`, reporting whether it did: not for a node whose
+/// name the read path refuses, which is the caller's to pass over, as a dirty flag can predate
+/// the rule that refuses the name.
 ///
 /// The name is a read lock on the block holding it, released as this returns and
 /// so before the caller descends. A walk that took a second shared lock on that
 /// block would deadlock behind a queued writer.
-///
-/// An empty name appends nothing, which [`RelativePathBuf::push`] already does and
-/// which the caller must not undo: a pop would take the parent's own last
-/// component off instead.
 async fn push_dirty_child_name(
     state: &State,
     repository: Arc<RepositoryContext>,
     path: &mut RelativePathBuf,
     child_id: NodeID,
-) -> Result<Option<bool>, StateError> {
+) -> Result<bool, StateError> {
     let Some(child_name) = state.node_name_ref_or_skip(repository, child_id).await? else {
-        return Ok(None);
+        return Ok(false);
     };
-    let named = !child_name.is_empty();
     path.push(child_name);
-    Ok(Some(named))
+    Ok(true)
 }
 
 /// One directory on the way down, and where the walk left off in its children.
 ///
 /// `appended` says whether this level's own name is on the path buffer, so the
-/// buffer is restored to its parent's path when the level is done. A level opened
-/// for a node with an empty name appended nothing and must take nothing off.
+/// buffer is restored to its parent's path when the level is done. The level the
+/// walk starts at appended nothing and must take nothing off.
 ///
 /// Each level carries its own [`BlockCursor`], because a level resumes its chain
 /// after its children are walked and the levels below will have moved their own
@@ -8084,11 +8079,9 @@ async fn collect_dirty_paths_linked<S: DirtyPathSink>(
             continue;
         }
 
-        let Some(appended) =
-            push_dirty_child_name(&state, repository.clone(), parent_path, child_id).await?
-        else {
+        if !push_dirty_child_name(&state, repository.clone(), parent_path, child_id).await? {
             continue;
-        };
+        }
 
         // Don't carry forward dirty paths that the view/ignore filter
         // excludes — they cannot be re-applied against a checkout that
@@ -8128,7 +8121,7 @@ async fn collect_dirty_paths_linked<S: DirtyPathSink>(
 
             if descends {
                 let opened =
-                    dirty_walk_level(&state, &repository, child_id, appended, child_states).await?;
+                    dirty_walk_level(&state, &repository, child_id, true, child_states).await?;
                 descended = opened.is_some();
                 levels.extend(opened);
             } else if crosses {
@@ -8148,7 +8141,7 @@ async fn collect_dirty_paths_linked<S: DirtyPathSink>(
             }
         }
 
-        if appended && !descended {
+        if !descended {
             parent_path.pop();
         }
     }
@@ -8593,7 +8586,7 @@ async fn gather_tree_paths_node(
 
     let node_path = {
         let Some(node_name) = block
-            .node_name_ref_or_skip(node_index, node_id)
+            .node_name_ref_or_skip(node_id)
             .forward::<StateError>("Node name")?
         else {
             return Ok(node.sibling());
@@ -13797,8 +13790,7 @@ async fn load_node_for_change(
 /// is on the walk's path buffer, and the filter's verdict for the directory, which each child
 /// steps from.
 ///
-/// `appended` is false for the walk's top directory, whose path the buffer starts as, and for a
-/// directory with an empty name, which appends nothing and so must take nothing off.
+/// `appended` is false for the walk's top directory, whose path the buffer starts as.
 struct HierarchyLevel {
     children: LevelChildren,
     appended: bool,
@@ -13912,11 +13904,7 @@ impl CollectedChildren {
                         .await?
                 }
             };
-            let (node, name) = self
-                .block
-                .insert((index, block))
-                .1
-                .node_and_name_ref(Node::index(child));
+            let (node, name) = self.block.insert((index, block)).1.node_and_name_ref(child);
             if node.is_discarded() || node.parent != self.node || node.name_hash != name_hash {
                 side.mapping
                     .state
@@ -14096,7 +14084,6 @@ async fn walk_hierarchy(
         if versioned_only && !diff::versioned_on_a_working_tree(&child_node) {
             continue;
         }
-        let appended = !child_name.is_empty();
         path.push(child_name);
         let filter = &side.mapping.repository.filter;
         let (child_states, reason) = filter
@@ -14174,17 +14161,15 @@ async fn walk_hierarchy(
                         permit
                     ))
                 );
-                if appended {
-                    path.pop();
-                }
+                path.pop();
             } else {
                 levels.push(
-                    HierarchyLevel::open(side, child_id, appended, child_states, versioned_only)
+                    HierarchyLevel::open(side, child_id, true, child_states, versioned_only)
                         .await?,
                 );
                 path.reserve(1 + RelativePath::COMPONENT_ROOM);
             }
-        } else if appended {
+        } else {
             path.pop();
         }
         while let Some(joined) = tasks.try_join_next() {
@@ -14276,6 +14261,34 @@ pub mod test_util {
         /// [`Self::block_modified`], for tests that write a block's records or names directly, or
         /// register a block no write changed.
         pub fn block_modified_for_tests(&self, block: Arc<NodeBlock>, index: usize) {
+            self.block_modified(block, index);
+        }
+
+        /// Names `node` by the bytes `name` in place, past the store rules, as a name table
+        /// written before a rule existed, or by a client that skips them, holds it. The node's
+        /// name hash is left as it is. For tests.
+        pub async fn plant_node_name_for_tests(
+            &self,
+            repository: Arc<RepositoryContext>,
+            node: NodeID,
+            name: &[u8],
+        ) {
+            let index = NodeBlock::index(node);
+            let block = self
+                .block_with_nametable(repository, index)
+                .await
+                .expect("the node's block");
+            {
+                let mut writer = block.write_for_tests();
+                let record = *writer.node(Node::index(node));
+                let (offset, length) = writer
+                    .node_name_store_unchecked(name, record.name_offset, record.name_length)
+                    .expect("the unchecked store takes the name");
+                let record = writer.node(Node::index(node));
+                record.name_offset = offset;
+                record.name_length = length;
+                writer.mark_dirty();
+            }
             self.block_modified(block, index);
         }
 

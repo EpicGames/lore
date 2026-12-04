@@ -1361,7 +1361,7 @@ async fn a_clone_skips_a_node_named_for_a_drive() {
                 let (offset, length) = (node.name_offset, node.name_length);
                 node.name_hash = hash_string("C:");
                 let (offset, length) = writer
-                    .node_name_store_unchecked("C:", offset, length)
+                    .node_name_store_unchecked(b"C:", offset, length)
                     .expect("the unchecked store accepts the name");
                 let node = writer.node(Node::index(planted));
                 node.name_offset = offset;
@@ -2221,6 +2221,114 @@ async fn a_clone_without_direct_file_write_writes_a_fragment_list_with_no_tempor
                 0,
                 "the directory at the temporary path is left as it was"
             );
+        })
+        .await;
+}
+
+/// Every path below `root`, its components joined by `/` on every platform, sorted, entering no
+/// `.lore` directory.
+fn every_path(root: &Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).expect("list") {
+            let entry = entry.expect("an entry");
+            let path = entry.path();
+            let relative = path.strip_prefix(root).expect("below the root");
+            let components: Vec<_> = relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect();
+            paths.push(components.join("/"));
+            if entry.file_type().expect("a type").is_dir() && entry.file_name() != ".lore" {
+                pending.push(path);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
+/// Names the read path refuses, as the bytes a name table holds: no name, names a filesystem
+/// resolves elsewhere, one holding a NUL, the repository's own directory, and bytes that are not
+/// UTF-8.
+const REFUSED_ON_READ: [&[u8]; 14] = [
+    b"", b"C:", b".", b"..", b"a/b", b"a\\b", b"/", b"a.", b"a ", b"a:", b"a:$DATA", b"a\0b",
+    b".lore", b"\xff",
+];
+
+/// A revision holding `dir/keep.txt` beside a file, or a directory holding a file, under each name
+/// the read path refuses clones the rest: the planted node is skipped, and nothing is written for
+/// it inside the working tree or beside it.
+#[tokio::test]
+async fn a_clone_skips_a_node_under_any_name_the_read_path_refuses() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            for planted_directory in [false, true] {
+                for name in REFUSED_ON_READ {
+                    let scratch = TempDir::new("lore-clone-refused-name-");
+                    let tree = scratch.path().join("wt");
+                    std::fs::create_dir(&tree).expect("make the working tree");
+                    let repository = working_tree_repository(&tree).await;
+                    let empty_file = Node {
+                        address: Default::default(),
+                        ..file_node(b"")
+                    };
+                    let state = State::new();
+                    let mut layout = vec![
+                        ("alpha", empty_file),
+                        ("dir", empty_directory_node()),
+                        ("dir/keep.txt", empty_file),
+                    ];
+                    if planted_directory {
+                        layout.push(("dir/planted", empty_directory_node()));
+                        layout.push(("dir/planted/inside.txt", empty_file));
+                    } else {
+                        layout.push(("dir/planted", empty_file));
+                    }
+                    for (path, node) in layout {
+                        stage_single_node(
+                            repository.clone(),
+                            state.clone(),
+                            relative_path(path),
+                            node,
+                            Arc::default(),
+                            None,
+                            FilterMode::Full,
+                        )
+                        .await
+                        .expect("stage the node");
+                    }
+                    let planted = state
+                        .find_node_link(repository.clone(), "dir/planted")
+                        .await
+                        .expect("the placeholder resolves")
+                        .node;
+                    state
+                        .plant_node_name_for_tests(repository.clone(), planted, name)
+                        .await;
+                    let ctx = CloneContext {
+                        operation: repository
+                            .file_system()
+                            .begin_operation()
+                            .await
+                            .expect("an operation"),
+                        repository,
+                        state,
+                        options: Arc::default(),
+                        stats: Arc::default(),
+                        modified_times: Arc::default(),
+                    };
+                    clone_in_path(ctx)
+                        .await
+                        .unwrap_or_else(|err| panic!("{name:?}: {err}"));
+                    assert_eq!(
+                        every_path(scratch.path()),
+                        ["wt", "wt/alpha", "wt/dir", "wt/dir/keep.txt"],
+                        "{name:?}"
+                    );
+                }
+            }
         })
         .await;
 }

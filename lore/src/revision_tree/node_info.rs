@@ -135,6 +135,11 @@ async fn node_info_impl(
                 return Err(invalid("node id is unknown"));
             };
 
+            if node_id != ROOT_NODE && node.name_length == 0 {
+                emit_node_info_error(id, LoreErrorCode::InvalidArguments);
+                return Err(invalid("node id does not resolve to a named node"));
+            }
+
             let name = if node_id == ROOT_NODE {
                 String::new()
             } else {
@@ -152,11 +157,6 @@ async fn node_info_impl(
                     }
                 }
             };
-
-            if node_id != ROOT_NODE && name.is_empty() {
-                emit_node_info_error(id, LoreErrorCode::InvalidArguments);
-                return Err(invalid("node id does not resolve to a named node"));
-            }
 
             // A discarded node reads as a freed slot does, whatever it was: one a delete left
             // for the commit to free keeps its kind and its staging for that commit alone.

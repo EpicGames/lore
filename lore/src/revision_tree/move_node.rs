@@ -673,7 +673,7 @@ async fn apply_plan(
 /// slot holding no node, that has been deleted, that is staged for deletion, or that is
 /// the root; a destination parent that is unknown, deleted, staged for deletion, a
 /// link, or not a directory; a name that is empty or that the node name table would
-/// refuse — one holding `/` or `\`, exactly `..`, a leading NUL, or over a thousand
+/// refuse — one holding `/` or `\`, exactly `..`, a NUL, or over a thousand
 /// bytes; a destination the node already sits under by the name it already has; a node
 /// id another entry in the same batch also moves; and a non-zero `entry_id` used by
 /// another entry — `0` means "not correlating this entry" and may repeat.

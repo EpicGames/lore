@@ -275,7 +275,7 @@ async fn verify_node_name_hash(
         .block_with_nametable(repository, NodeBlock::index(node_id))
         .await
         .forward::<RepositoryError>("Failed to deserialize repository state")?;
-    let node_name = match block.node_name_ref(Node::index(node_id)) {
+    let node_name = match block.node_name_ref(node_id) {
         Ok(node_name) => node_name,
         Err(err) => {
             return Err(RepositoryError::internal(format!(
@@ -490,7 +490,7 @@ async fn verify_node_single(
 
     if node_id != ROOT_NODE {
         let node_name = block
-            .node_name_ref(node_index)
+            .node_name_ref(node_id)
             .forward::<RepositoryError>("Failed to get node name")?;
         let name_hash = hash::hash_string(&node_name);
         if node.name_hash != name_hash {

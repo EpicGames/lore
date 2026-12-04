@@ -1407,7 +1407,7 @@ async fn a_scan_chain_below_a_held_unstorable_name_adds_below_it() {
                 let mut writer = block.write_for_tests();
                 let node = *writer.node(Node::index(held));
                 let (offset, length) = writer
-                    .node_name_store_unchecked(name, node.name_offset, node.name_length)
+                    .node_name_store_unchecked(name.as_bytes(), node.name_offset, node.name_length)
                     .expect("the unchecked store takes the name");
                 let node = writer.node(Node::index(held));
                 node.name_hash = hash_string(name);

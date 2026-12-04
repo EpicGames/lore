@@ -66,7 +66,7 @@ async fn commit_with_refused_name(
         node.name_hash = hash_string(".URC");
         node.address.hash = Hash::from_u64(content);
         let (offset, length) = writer
-            .node_name_store_unchecked(".URC", offset, length)
+            .node_name_store_unchecked(b".URC", offset, length)
             .expect("Failed to store the name");
         let node = writer.node(Node::index(legacy));
         node.name_offset = offset;

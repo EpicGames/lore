@@ -2648,3 +2648,308 @@ mod push_protected_action {
         }
     }
 }
+
+mod refused_names {
+    use lore_revision::node::MAX_NODE_NAME_LEN;
+
+    use super::*;
+
+    /// Names the store rules refuse, as the bytes a name table holds.
+    const REFUSED: [&[u8]; 11] = [
+        b"\xff",
+        b"a\0b",
+        b"",
+        b".",
+        b"..",
+        b"a/b",
+        b"a\\b",
+        b"\0a",
+        b"C:",
+        b".lore",
+        &[b'n'; MAX_NODE_NAME_LEN + 1],
+    ];
+
+    /// Runs `body` against a server repository over fresh stores, with a branch on it.
+    async fn with_branch<F, Fut>(body: F)
+    where
+        F: FnOnce(Arc<RepositoryContext>, BranchId) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&repository).await;
+            body(repository, branch).await;
+        }))
+        .await;
+    }
+
+    /// A revision of `branch` on `parent`, and on `other` where it is not zero, that adds the files
+    /// `added` at the root, then names each node `planted` lists, by its name, with the bytes
+    /// beside it.
+    async fn revision(
+        repository: &Arc<RepositoryContext>,
+        branch: BranchId,
+        parent: Hash,
+        other: Hash,
+        added: &[&str],
+        planted: &[(&str, &[u8])],
+    ) -> Hash {
+        let state = if parent.is_zero() {
+            new_revision(repository, branch, parent, other, 1).await
+        } else {
+            let state = State::deserialize(repository.clone(), parent)
+                .await
+                .expect("load the parent");
+            state.set_parent_self(parent);
+            if !other.is_zero() {
+                state.set_parent_other(other);
+            }
+            state.set_revision_number(state.revision_number() + 1);
+            state
+        };
+        for name in added {
+            state
+                .node_add(
+                    repository.clone(),
+                    ROOT_NODE,
+                    Node {
+                        flags: NodeFlags::File.bits(),
+                        name_hash: lore_storage::hash::hash_string(name),
+                        ..Default::default()
+                    },
+                    name,
+                )
+                .await
+                .expect("add the file");
+        }
+        for (name, bytes) in planted {
+            let node = node_at(repository, &state, name).await;
+            state
+                .plant_node_name_for_tests(repository.clone(), node, bytes)
+                .await;
+        }
+        state
+            .serialize(repository.clone(), &get_write_token())
+            .await
+            .expect("serialize the revision")
+    }
+
+    async fn push_revision(
+        repository: &Arc<RepositoryContext>,
+        branch: BranchId,
+        revision: Hash,
+    ) -> Result<PushResult, tonic::Status> {
+        push(
+            repository.clone(),
+            None,
+            branch,
+            revision,
+            crate::util::test_support::PUSH_ANY,
+            false,
+            false,
+            DEFAULT_HISTORY_STEP_SIZE,
+            RevisionListAcceleration::default(),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
+        )
+        .await
+    }
+
+    /// The status a push of `revision` to `branch` fails with.
+    async fn push_refused(
+        repository: &Arc<RepositoryContext>,
+        branch: BranchId,
+        revision: Hash,
+    ) -> tonic::Status {
+        let Err(status) = push_revision(repository, branch, revision).await else {
+            panic!("the push must fail");
+        };
+        status
+    }
+
+    async fn latest(repository: &Arc<RepositoryContext>, branch: BranchId) -> Hash {
+        branch::load_latest(repository.clone(), branch)
+            .await
+            .expect("load the latest revision")
+    }
+
+    /// The latest holds `keep.txt`; a push of a revision adding `new.txt` under each refused name
+    /// fails as an invalid argument, and the latest stays where it was. Under a valid name the
+    /// push succeeds.
+    #[tokio::test]
+    async fn a_push_introducing_a_refused_name_fails_and_leaves_the_latest() {
+        with_branch(|repository, branch| async move {
+            let base = revision(
+                &repository,
+                branch,
+                Hash::default(),
+                Hash::default(),
+                &["keep.txt"],
+                &[],
+            )
+            .await;
+            let base = push_revision(&repository, branch, base)
+                .await
+                .expect("the first push")
+                .revision;
+            for name in REFUSED {
+                let next = revision(
+                    &repository,
+                    branch,
+                    base,
+                    Hash::default(),
+                    &["new.txt"],
+                    &[("new.txt", name)],
+                )
+                .await;
+                let status = push_refused(&repository, branch, next).await;
+                assert_eq!(status.code(), Code::InvalidArgument, "{name:?}");
+                assert_eq!(latest(&repository, branch).await, base, "{name:?}");
+            }
+            let next = revision(
+                &repository,
+                branch,
+                base,
+                Hash::default(),
+                &["new.txt"],
+                &[],
+            )
+            .await;
+            push_revision(&repository, branch, next)
+                .await
+                .expect("a valid name is pushed");
+        })
+        .await;
+    }
+
+    /// A first push, to a branch with no latest, of a revision holding a refused name fails.
+    #[tokio::test]
+    async fn a_first_push_holding_a_refused_name_fails() {
+        with_branch(|repository, branch| async move {
+            let first = revision(
+                &repository,
+                branch,
+                Hash::default(),
+                Hash::default(),
+                &["a.txt"],
+                &[("a.txt", b"a/b")],
+            )
+            .await;
+            let status = push_refused(&repository, branch, first).await;
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(latest(&repository, branch).await.is_zero());
+        })
+        .await;
+    }
+
+    /// A push renaming a file of the latest in place to a refused name fails.
+    #[tokio::test]
+    async fn a_push_renaming_a_file_to_a_refused_name_fails() {
+        with_branch(|repository, branch| async move {
+            let base = revision(
+                &repository,
+                branch,
+                Hash::default(),
+                Hash::default(),
+                &["a.txt"],
+                &[],
+            )
+            .await;
+            let base = push_revision(&repository, branch, base)
+                .await
+                .expect("the first push")
+                .revision;
+            let next = revision(
+                &repository,
+                branch,
+                base,
+                Hash::default(),
+                &[],
+                &[("a.txt", b"..")],
+            )
+            .await;
+            let status = push_refused(&repository, branch, next).await;
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(latest(&repository, branch).await, base);
+        })
+        .await;
+    }
+
+    /// The latest holds `a/b`, stored before the check: a push adding a file beside it succeeds.
+    #[tokio::test]
+    async fn a_refused_name_the_latest_holds_does_not_block_a_push() {
+        with_branch(|repository, branch| async move {
+            let base = revision(
+                &repository,
+                branch,
+                Hash::default(),
+                Hash::default(),
+                &["a.txt"],
+                &[("a.txt", b"a/b")],
+            )
+            .await;
+            try_store_latest(repository.clone(), branch, Hash::default(), base)
+                .await
+                .expect("store the latest");
+            let next = revision(&repository, branch, base, Hash::default(), &["c.txt"], &[]).await;
+            let pushed = push_revision(&repository, branch, next)
+                .await
+                .expect("a push beside a held name succeeds");
+            assert_eq!(latest(&repository, branch).await, pushed.revision);
+        })
+        .await;
+    }
+
+    /// A merge on the latest and another line that introduces a refused name fails, as any push
+    /// does.
+    #[tokio::test]
+    async fn a_merge_introducing_a_refused_name_fails() {
+        with_branch(|repository, branch| async move {
+            let base = revision(
+                &repository,
+                branch,
+                Hash::default(),
+                Hash::default(),
+                &["a.txt"],
+                &[],
+            )
+            .await;
+            let base = push_revision(&repository, branch, base)
+                .await
+                .expect("the first push")
+                .revision;
+            let other = revision(
+                &repository,
+                branch,
+                Hash::default(),
+                Hash::default(),
+                &["b.txt"],
+                &[],
+            )
+            .await;
+            let merge = revision(
+                &repository,
+                branch,
+                base,
+                other,
+                &["b.txt"],
+                &[("b.txt", b"\xff")],
+            )
+            .await;
+            let status = push_refused(&repository, branch, merge).await;
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(latest(&repository, branch).await, base);
+        })
+        .await;
+    }
+}

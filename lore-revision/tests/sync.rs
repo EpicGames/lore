@@ -2061,4 +2061,97 @@ mod tests {
             }
         }
     }
+
+    /// A revision adding a file, or a directory holding a file, below `dir` under each name the
+    /// read path refuses syncs as one without it: the node is skipped and nothing is written for
+    /// it. The same revision under a valid name writes it.
+    #[test]
+    fn a_sync_skips_a_node_under_any_name_the_read_path_refuses() {
+        runtime().block_on(LORE_CONTEXT.scope(setup_test_execution(), async {
+            let names: [&[u8]; 15] = [
+                b"fine", b"", b"C:", b".", b"..", b"a/b", b"a\\b", b"/", b"a.", b"a ", b"a:",
+                b"a:$DATA", b"a\0b", b".lore", b"\xff",
+            ];
+            for planted_directory in [false, true] {
+                for name in &names {
+                    let (immutable_store, mutable_store, _execution) =
+                        test_store_create().await.expect("stores");
+                    let instance = test_repository_create(
+                        immutable_store,
+                        mutable_store,
+                        RepositoryId::from(uuid::Uuid::now_v7()),
+                    )
+                    .await;
+                    fs::create_dir(instance.path.join("dir")).expect("the fixture");
+                    test_file_write(&instance.path.join("alpha"), b"alpha");
+                    test_file_write(&instance.path.join("dir/keep.txt"), b"keep");
+                    test_file_write(&instance.path.join("dir/planted.txt"), b"planted");
+                    let first = test_commit_tree(&instance, "First").await;
+                    let repository = instance.repository.clone();
+                    let added_path = if planted_directory {
+                        fs::create_dir(instance.path.join("dir/newdir")).expect("the fixture");
+                        test_file_write(&instance.path.join("dir/newdir/inside.txt"), b"inside");
+                        "dir/newdir"
+                    } else {
+                        test_file_write(&instance.path.join("dir/new.txt"), b"new");
+                        "dir/new.txt"
+                    };
+                    let second = test_commit_tree(&instance, "Second").await;
+                    let next = lore_revision::state::State::deserialize(
+                        repository.clone(),
+                        second.revision(),
+                    )
+                    .await
+                    .expect("the fixture");
+                    let added = next
+                        .find_node_link(repository.clone(), added_path)
+                        .await
+                        .expect("the fixture")
+                        .node;
+                    next.plant_node_name_for_tests(repository.clone(), added, name)
+                        .await;
+                    sync::sync_boxed(
+                        repository.clone(),
+                        &instance.write_token,
+                        SyncOptions {
+                            revision: Some(first.revision().to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("back to the first");
+                    let revision = next
+                        .serialize(repository.clone(), &instance.write_token)
+                        .await
+                        .expect("the fixture");
+                    sync::sync_boxed(
+                        repository.clone(),
+                        &instance.write_token,
+                        SyncOptions {
+                            revision: Some(revision.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|err| panic!("{name:?}: {err}"));
+                    let mut expected = vec!["alpha", "dir", "dir/keep.txt", "dir/planted.txt"];
+                    if *name == b"fine" {
+                        expected.push("dir/fine");
+                        if planted_directory {
+                            expected.push("dir/fine/inside.txt");
+                        }
+                        expected.sort_unstable();
+                    }
+                    assert_eq!(
+                        working_tree(&instance.path)
+                            .keys()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>(),
+                        expected,
+                        "{name:?}"
+                    );
+                }
+            }
+        }));
+    }
 }

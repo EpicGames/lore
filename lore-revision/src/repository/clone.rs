@@ -930,7 +930,7 @@ async fn process_block_item(
         let reads_name = matches!(dispatcher.walk, Walk::Clone(_)) || node.is_directory();
         if reads_name
             && let Some(node_name) = block
-                .node_name_ref_or_skip(node_index, current_node_id)
+                .node_name_ref_or_skip(current_node_id)
                 .forward::<CloneError>("Failed to deserialize node name")?
         {
             let node_name = node_name.freeze();
