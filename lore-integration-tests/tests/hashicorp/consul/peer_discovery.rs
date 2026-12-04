@@ -18,7 +18,6 @@ mod peer_discovery_tests {
     // Locally there is only 1 node running a `consul` service.
     // This tests that we can fetch only the node running that service
     // and then we can also filter it out by address
-    #[ignore]
     #[tokio::test]
     async fn peers() -> Result<(), ConsulError> {
         let nodes_for_consul_service = make_compose_client()

@@ -3,7 +3,7 @@
 // Sanity checks API calls and responses.
 // Run `docker compose up` or set env variable to point to consul running in our cluster.
 // When testing remotely, you might want to see the DBG output as well:
-// `cargo test --package lore-integration-tests -- --no-capture`
+// `cargo test --package lore-integration-tests --features integration_tests -- --no-capture`
 
 #[cfg(all(test, feature = "integration_tests"))]
 mod rs_consul_client_interactions {
@@ -18,7 +18,6 @@ mod rs_consul_client_interactions {
     use rs_consul::GetServiceNodesRequest;
 
     #[allow(clippy::dbg_macro)]
-    #[ignore]
     #[tokio::test]
     async fn service_nodes() -> Result<(), ConsulError> {
         let (is_local, consul_address) = if let Ok(raw_address) = env::var("CONSUL_REMOTE_ADDRESS")
