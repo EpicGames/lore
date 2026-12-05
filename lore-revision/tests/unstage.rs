@@ -478,4 +478,94 @@ mod tests {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn unstaging_a_move_leaves_it_out_of_a_commit_with_another_staged_change() {
+        in_execution(async {
+            let (repository, tempdir) =
+                committed_repository("", &["old.txt".to_string(), "b.txt".to_string()]).await;
+            let root = tempdir.to_path_buf();
+            let base = next_tree(&repository).await;
+            let base_b = base
+                .find_node_link(repository.clone(), "b.txt")
+                .await
+                .expect("b.txt")
+                .node;
+            let base_b = base.node(repository.clone(), base_b).await.expect("b.txt");
+
+            std::fs::rename(root.join("old.txt"), root.join("renamed.txt"))
+                .expect("Rename old.txt");
+            let token = repository
+                .try_write_token()
+                .expect("The repository was opened for writing");
+            file::stage::stage_move(
+                repository.clone(),
+                token,
+                root.join("old.txt").to_string_lossy().into_owned(),
+                root.join("renamed.txt").to_string_lossy().into_owned(),
+                StageOptions::default(),
+            )
+            .await
+            .expect("Stage the move");
+
+            test_file_write(root.join("b.txt").as_path(), b"modified");
+            stage_paths(&repository, &root, &["b.txt"], true, false).await;
+            unstage::unstage(
+                repository.clone(),
+                token,
+                path_arguments(&root, &["renamed.txt"]),
+                UnstageOptions::default(),
+            )
+            .await
+            .expect("Unstage the move");
+
+            assert!(next_node(&repository, "b.txt").await.is_staged_modify());
+            let moved = next_node(&repository, "renamed.txt").await;
+            assert!(!moved.is_staged());
+            assert!(moved.is_dirty_move());
+
+            commit::commit_boxed(
+                repository.clone(),
+                token,
+                CommitOptions::new("Only b".to_string()),
+            )
+            .await
+            .expect("Commit the staged change");
+            let (revision, _) = lore_revision::instance::load_current_anchor_boxed(&repository)
+                .await
+                .expect("Load current anchor");
+            let committed = state::State::deserialize(repository.clone(), revision)
+                .await
+                .expect("Load committed state");
+            assert!(holds(&repository, &committed, "old.txt").await);
+            assert!(!holds(&repository, &committed, "renamed.txt").await);
+            let (_, staged, _) = state::State::deserialize_current_and_staged(repository.clone())
+                .await
+                .expect("Load staged state");
+            let staged = staged.expect("The working tree move remains tracked");
+            let moved = staged
+                .find_node_link(repository.clone(), "renamed.txt")
+                .await
+                .expect("renamed.txt")
+                .node;
+            let moved = staged
+                .node(repository.clone(), moved)
+                .await
+                .expect("renamed.txt");
+            assert!(moved.is_dirty_move());
+            assert!(!moved.is_staged());
+            assert!(root.join("renamed.txt").exists());
+            let committed_b = committed
+                .find_node_link(repository.clone(), "b.txt")
+                .await
+                .expect("b.txt")
+                .node;
+            let committed_b = committed
+                .node(repository.clone(), committed_b)
+                .await
+                .expect("b.txt");
+            assert_ne!(base_b.address.hash, committed_b.address.hash);
+        })
+        .await;
+    }
 }

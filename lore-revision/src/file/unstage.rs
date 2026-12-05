@@ -1290,9 +1290,11 @@ async fn unstage_node(
             });
         }
 
-        // After clearing Staged, re-check filesystem: clear Dirty if file matches current
-        // revision. If still differs, preserve Dirty.
+        // With Staged cleared, a file that matches the current revision is clean, so its dirty
+        // flags go too. A moved file keeps them whatever its content: clearing them drops the
+        // move action, and the next commit would then take the move the caller unstaged.
         if node.is_dirty()
+            && !node.is_dirty_move()
             && node.is_file()
             && let Ok(info) = operation.file_info(&node_path).await
             && info.is_file()
