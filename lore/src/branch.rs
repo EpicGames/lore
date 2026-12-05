@@ -1732,7 +1732,9 @@ pub struct LoreBranchMetadataSetArgs {
     pub branch: LoreString,
     /// Metadata keys to set (parallel with `values`/`formats`)
     pub keys: LoreArray<LoreString>,
-    /// Values to set, one per key (decoded per the matching `formats` entry)
+    /// Values to set, one per key (decoded per the matching `formats` entry). A value with the format
+    /// `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+    /// records its address as a `LORE_METADATA_TYPE_ADDRESS` value
     pub values: LoreArray<LoreString>,
     /// Value type for each key, one per key
     pub formats: LoreArray<LoreMetadataType>,

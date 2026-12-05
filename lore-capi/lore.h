@@ -90,7 +90,7 @@ typedef enum lore_metadata_type_t {
   LORE_METADATA_TYPE_NUMERIC = 5,
   // Text: UTF-8 bytes, not terminated.
   LORE_METADATA_TYPE_STRING = 6,
-  // Raw bytes, stored exactly as supplied and of any length.
+  // Raw bytes of any length.
   LORE_METADATA_TYPE_BINARY = 255,
 } lore_metadata_type_t;
 
@@ -878,7 +878,7 @@ typedef struct lore_branch_list_entry_event_data_t {
   struct lore_branch_point_array_t stack;
   // Identifier of the user who created the branch.
   struct lore_string_t creator;
-  // Creation time of the branch as a timestamp.
+  // Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t created;
   // Set when this branch is the current branch.
   uint8_t is_current;
@@ -926,7 +926,7 @@ typedef struct lore_branch_info_event_data_t {
   struct lore_hash_t branch_point;
   // Identifier of the user who created the branch.
   struct lore_string_t creator;
-  // Creation time of the branch as a timestamp.
+  // Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t created;
   // Stack of branch points this branch was created from.
   struct lore_branch_point_array_t stack;
@@ -2047,7 +2047,7 @@ typedef struct lore_lock_file_status_event_data_t {
   struct lore_string_t path;
   // Identifier of the user that holds the lock.
   struct lore_string_t owner;
-  // Timestamp recorded when the lock was acquired.
+  // Lock acquisition time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t locked_at;
 } lore_lock_file_status_event_data_t;
 
@@ -2065,7 +2065,7 @@ typedef struct lore_lock_file_query_event_data_t {
   struct lore_string_t path;
   // Identifier of the user that holds the lock.
   struct lore_string_t owner;
-  // Timestamp recorded when the lock was acquired.
+  // Lock acquisition time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t locked_at;
 } lore_lock_file_query_event_data_t;
 
@@ -5279,7 +5279,9 @@ typedef struct lore_branch_metadata_set_args_t {
   struct lore_string_t branch;
   // Metadata keys to set (parallel with `values`/`formats`)
   struct lore_string_array_t keys;
-  // Values to set, one per key (decoded per the matching `formats` entry)
+  // Values to set, one per key (decoded per the matching `formats` entry). A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Value type for each key, one per key
   struct lore_metadata_type_array_t formats;
@@ -5406,7 +5408,9 @@ typedef struct lore_file_metadata_set_args_t {
   struct lore_string_array_t paths;
   // An array of keys
   struct lore_string_array_t keys;
-  // An array of values
+  // An array of values. A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Pointer to an array of formats
   struct lore_metadata_type_array_t formats;
@@ -6017,7 +6021,9 @@ typedef struct lore_revision_metadata_list_args_t {
 typedef struct lore_revision_metadata_set_args_t {
   // Metadata keys (parallel with `values` and `formats`)
   struct lore_string_array_t keys;
-  // Metadata values, decoded per the matching format
+  // Metadata values, decoded per the matching format. A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Value type for each entry
   struct lore_metadata_type_array_t formats;
@@ -6963,7 +6969,9 @@ typedef struct lore_repository_metadata_get_args_t {
 typedef struct lore_repository_metadata_set_args_t {
   // Metadata keys to set, positionally aligned with `values` and `formats`
   struct lore_string_array_t keys;
-  // Values to set, one per key, encoded per the matching `formats` entry
+  // Values to set, one per key, encoded per the matching `formats` entry. A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Value format/type for each key-value pair
   struct lore_metadata_type_array_t formats;
@@ -10427,8 +10435,11 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Emitted for each file for which a lock was successfully acquired |
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE_IGNORE` | `lore_lock_file_acquire_ignore_event_data_t` | Emitted for each file for which a lock was ignored (already owned) |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
+//
+// If some batches succeed and others fail, Lore can emit `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN`
+// and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to release locks.
 int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
                                const struct lore_lock_file_acquire_args_t *args,
                                struct lore_event_callback_config_t callback);
@@ -10453,8 +10464,11 @@ int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Emitted for each file for which a lock was successfully acquired |
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE_IGNORE` | `lore_lock_file_acquire_ignore_event_data_t` | Emitted for each file for which a lock was ignored (already owned) |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
+//
+// If some batches succeed and others fail, Lore can emit `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN`
+// and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to release locks.
 void lore_lock_file_acquire_async(const struct lore_global_args_t *globals,
                                   const struct lore_lock_file_acquire_args_t *args,
                                   struct lore_event_callback_config_t callback);
@@ -10587,8 +10601,8 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Emitted for each file lock successfully released |
-// | `LORE_EVENT_LOCK_FILE_RELEASE_NOT_FOUND` | `lore_lock_file_release_not_found_event_data_t` | Emitted for each file whose lock was not found |
+// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
+// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
 int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
                                const struct lore_lock_file_release_args_t *args,
                                struct lore_event_callback_config_t callback);
@@ -10613,8 +10627,8 @@ int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Emitted for each file lock successfully released |
-// | `LORE_EVENT_LOCK_FILE_RELEASE_NOT_FOUND` | `lore_lock_file_release_not_found_event_data_t` | Emitted for each file whose lock was not found |
+// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
+// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
 void lore_lock_file_release_async(const struct lore_global_args_t *globals,
                                   const struct lore_lock_file_release_args_t *args,
                                   struct lore_event_callback_config_t callback);

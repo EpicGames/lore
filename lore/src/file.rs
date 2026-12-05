@@ -400,7 +400,9 @@ pub struct LoreFileMetadataSetArgs {
     pub paths: LoreArray<LoreString>,
     /// An array of keys
     pub keys: LoreArray<LoreString>,
-    /// An array of values
+    /// An array of values. A value with the format
+    /// `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+    /// records its address as a `LORE_METADATA_TYPE_ADDRESS` value
     pub values: LoreArray<LoreString>,
     /// Pointer to an array of formats
     pub formats: LoreArray<LoreMetadataType>,

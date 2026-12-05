@@ -1443,7 +1443,9 @@ fn metadata_get_local(
 pub struct LoreRepositoryMetadataSetArgs {
     /// Metadata keys to set, positionally aligned with `values` and `formats`
     pub keys: LoreArray<LoreString>,
-    /// Values to set, one per key, encoded per the matching `formats` entry
+    /// Values to set, one per key, encoded per the matching `formats` entry. A value with the format
+    /// `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+    /// records its address as a `LORE_METADATA_TYPE_ADDRESS` value
     pub values: LoreArray<LoreString>,
     /// Value format/type for each key-value pair
     pub formats: LoreArray<LoreMetadataType>,

@@ -504,7 +504,9 @@ fn metadata_list_local(
 pub struct LoreRevisionMetadataSetArgs {
     /// Metadata keys (parallel with `values` and `formats`)
     pub keys: LoreArray<LoreString>,
-    /// Metadata values, decoded per the matching format
+    /// Metadata values, decoded per the matching format. A value with the format
+    /// `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+    /// records its address as a `LORE_METADATA_TYPE_ADDRESS` value
     pub values: LoreArray<LoreString>,
     /// Value type for each entry
     pub formats: LoreArray<LoreMetadataType>,

@@ -149,7 +149,7 @@ pub struct LoreBranchListEntryEventData {
     pub stack: LoreArray<LoreBranchPoint>,
     /// Identifier of the user who created the branch.
     pub creator: LoreString,
-    /// Creation time of the branch as a timestamp.
+    /// Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
     pub created: u64,
     /// Set when this branch is the current branch.
     #[serde(with = "u8_as_bool")]

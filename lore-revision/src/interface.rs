@@ -1357,7 +1357,7 @@ pub enum LoreMetadataType {
     Numeric = 5,
     /// Text: UTF-8 bytes, not terminated.
     String = 6,
-    /// Raw bytes, stored exactly as supplied and of any length.
+    /// Raw bytes of any length.
     Binary = 255,
 }
 
