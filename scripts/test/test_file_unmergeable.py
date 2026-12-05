@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """`lore file unmergeable set|clear|auto|show` through the CLI."""
 
+import os
 import pytest
 from error_types import INVALID_ARGUMENTS, ImproperArgumentsError
 from lore_parsers import parse_jsonl, parse_status_json
@@ -92,7 +93,7 @@ def test_a_targets_file_names_the_paths(new_lore_repo, scratch_dir):
     repo: Lore = new_lore_repo()
     repo.write_commit_push("Initial commit", {"a.txt": "a\n", "b.txt": "b\n", "c.txt": "c\n"})
     targets = scratch_dir("targets", create=True) / "paths.txt"
-    targets.write_text("a.txt\nb.txt\n")
+    targets.write_text("\n".join(os.path.relpath(os.path.join(repo.path, name), targets.parent) for name in ("a.txt", "b.txt")) + "\n")
 
     for verb in ("set", "show"):
         output = repo.file_unmergeable(verb, targets=str(targets), json=True, offline=True)

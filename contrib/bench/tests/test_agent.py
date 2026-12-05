@@ -11,8 +11,22 @@ from bench import agent as agentmod
 from bench import calibrate, corpus, util
 from bench.adapters.lore import Lore
 from bench.agent import Agent, changed_class, executable, progressed, verified, verify_tree
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def test_lore_import_targets_resolve_from_external_manifest(tmp_path):
+    root = tmp_path / "corpus"
+    root.mkdir()
+    manifest = tmp_path / "filelist.txt"
+    manifest.write_text("asset/file.txt\n")
+    ctx = SimpleNamespace(settings={}, client_bins={"lore": "lore"}, server_data=str(tmp_path),
+                          server_ip="127.0.0.1", corpus={"root": str(root), "filelist": str(manifest)},
+                          run_dir=str(tmp_path))
+    adapter = Lore(ctx)
+    targets = adapter.import_steps()[0][1][-1]
+    assert open(targets).read().splitlines() == [str(root / "asset/file.txt")]
 BUSY = "import time\nt = time.time()\nwhile time.time() - t < {}: pass"
 
 
@@ -48,8 +62,8 @@ def test_the_watchdog_stops_a_step_that_makes_no_progress(tmp_path, make_agent):
 
 
 def test_the_watchdog_leaves_a_working_step_alone(tmp_path, make_agent):
-    agent = make_agent(stall_s=1)
-    res = agent.step(str(tmp_path), "busy", [sys.executable, "-c", BUSY.format(3)], str(tmp_path), dict(os.environ))
+    agent = make_agent(stall_s=2)
+    res = agent.step(str(tmp_path), "busy", [sys.executable, "-c", BUSY.format(5)], str(tmp_path), dict(os.environ))
     assert "stalled" not in res and res["exit"] == 0
 
 

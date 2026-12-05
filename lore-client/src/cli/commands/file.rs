@@ -49,7 +49,8 @@ pub struct FilePathsTargetsArgs {
     #[clap(value_name = "paths", num_args = 1.., )]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file containing all the paths to all files
+    /// Path to a targets file containing all the paths to all files.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -61,7 +62,8 @@ pub struct FileOptionalPathsTargetsArgs {
     #[clap(value_name = "paths", num_args = 1.., )]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file containing all the paths to all files
+    /// Path to a targets file containing all the paths to all files.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -72,7 +74,8 @@ pub struct FileHashArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -435,7 +438,8 @@ pub struct FileUnstageArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -599,7 +603,8 @@ pub struct FileDirtyPathsArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file containing all the paths to all files
+    /// Path to a targets file containing all the paths to all files.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 
