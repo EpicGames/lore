@@ -32,6 +32,7 @@ test-util = []
 
 [dev-dependencies]
 lore-client = { path = ".", features = ["test-util"] }
+lore-base = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
 winresource = "0.1.23"

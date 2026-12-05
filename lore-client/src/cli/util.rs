@@ -133,20 +133,33 @@ pub fn cwd_relativizer(globals: &LoreGlobalArgs) -> impl Fn(&str) -> String + 's
 pub fn read_targets_file(path: &String) -> Vec<String> {
     let targets_file = std::fs::File::open(path).unwrap();
     let reader = std::io::BufReader::new(targets_file);
+    let base_path = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
 
     reader
         .lines()
         .map(|line| {
             if let Ok(line) = line {
-                // TODO(mjansson): If this is a relative path it should be made absolute
-                // using the target_file path as the base path
-                line
+                if line.is_empty() {
+                    line
+                } else {
+                    resolve_targets_file_path(base_path, &line)
+                }
             } else {
                 "".to_owned()
             }
         })
         .filter(|path| !path.is_empty())
         .collect()
+}
+
+#[lore_macro::test_pub]
+fn resolve_targets_file_path(base_path: &Path, target: &str) -> String {
+    let target_path = Path::new(target);
+    if target_path.is_absolute() {
+        target.to_owned()
+    } else {
+        base_path.join(target_path).to_string_lossy().into_owned()
+    }
 }
 
 pub fn convert_to_lore_string_vec(paths: &[String]) -> Vec<LoreString> {

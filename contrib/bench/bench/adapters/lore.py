@@ -39,7 +39,11 @@ class Lore:
 
     def import_steps(self):
         root = self.ctx.corpus["root"]
-        return [("lore-stage", [self.lore, "stage", "--targets", self.ctx.corpus["filelist"]], root, self.env),
+        targets = os.path.join(self.ctx.run_dir, "lore-targets.txt")
+        with open(self.ctx.corpus["filelist"], encoding="utf-8", errors="surrogateescape") as source, open(targets, "w", encoding="utf-8", errors="surrogateescape") as output:
+            for line in source:
+                output.write(os.path.join(root, line.rstrip("\n")) + "\n")
+        return [("lore-stage", [self.lore, "stage", "--targets", targets], root, self.env),
                 ("lore-commit", [self.lore, "commit", "New files"], root, self.env),
                 ("lore-push", [self.lore, "push"], root, self.env)]
 
