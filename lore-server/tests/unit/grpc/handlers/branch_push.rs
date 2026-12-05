@@ -244,6 +244,8 @@ enum Change {
     Delete(&'static str),
     /// Moves the file at the first path to the second, in a directory that exists.
     Move(&'static str, &'static str),
+    /// Adds a file at the root whose content was never uploaded.
+    AddUnuploaded(&'static str),
 }
 
 /// The node at `path` of `state`, which exists.
@@ -313,6 +315,17 @@ async fn commit_files(
     for change in changes {
         match *change {
             Change::Add(path) => add_file(repository, &state, path).await,
+            Change::AddUnuploaded(name) => {
+                let node = Node {
+                    flags: NodeFlags::File.bits(),
+                    mode: 0o644,
+                    size: 7,
+                    address: Address::zero_context_hash(Hash::from([0xcd; 32])),
+                    name_hash: lore_storage::hash::hash_string(name),
+                    ..Default::default()
+                };
+                add_staged(repository, &state, ROOT_NODE, node, name).await;
+            }
             Change::Delete(path) => {
                 let node = node_at(repository, &state, path).await;
                 state
@@ -1779,6 +1792,684 @@ mod push {
         .await;
     }
 
+    /// A branch force-pushed behind its recorded branch point is merged from where the histories
+    /// meet. Merging from the branch point would drop the changes between the two.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_lacking_its_branch_point_keeps_the_latests_changes() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let r1 =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            let r2 = commit_files(&repository, main, r1, &[Change::Add("b.txt")]).await;
+            let feature = branch::create(
+                repository.clone(),
+                &get_write_token(),
+                BranchId::from(uuid::Uuid::now_v7()),
+                "feature",
+                branch::personal_category(),
+                "creator",
+                1,
+                vec![lore_base::types::BranchPoint {
+                    branch: main,
+                    revision: r2,
+                }],
+                false,
+                false,
+            )
+            .await
+            .expect("Failed to create the feature branch");
+            // A server merge, so the base is searched for through merges.
+            let other = commit_unpushed(&repository, main, r1, &[Change::Add("c.txt")]).await;
+            assert!(
+                push_merging(&repository, main, other)
+                    .await
+                    .fast_forward_merged
+            );
+            let r3 = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            let rewound = commit_unpushed(&repository, feature, r1, &[Change::Add("f.txt")]).await;
+
+            assert!(
+                push_merging(&repository, main, rewound)
+                    .await
+                    .fast_forward_merged
+            );
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            let merged = State::deserialize(repository.clone(), latest)
+                .await
+                .expect("the latest must read back");
+            assert_eq!((merged.parent_self(), merged.parent_other()), (r3, rewound));
+            assert_eq!(
+                stored_paths(&repository, latest).await,
+                ["a.txt", "b.txt", "c.txt", "f.txt"]
+                    .map(String::from)
+                    .into_iter()
+                    .collect(),
+            );
+        }))
+        .await;
+    }
+
+    /// Merged from where the histories meet, so no revision's changes are lost.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_of_several_revisions_onto_a_moved_latest_keeps_them_all() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let r1 =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            let r2 = commit_files(&repository, main, r1, &[Change::Add("b.txt")]).await;
+            let r3 = commit_files(&repository, main, r2, &[Change::Add("c.txt")]).await;
+            let first = commit_unpushed(&repository, main, r1, &[Change::Add("first.txt")]).await;
+            let second =
+                commit_unpushed(&repository, main, first, &[Change::Add("second.txt")]).await;
+
+            assert!(
+                push_merging(&repository, main, second)
+                    .await
+                    .fast_forward_merged
+            );
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            let merged = State::deserialize(repository.clone(), latest)
+                .await
+                .expect("the latest must read back");
+            assert_eq!((merged.parent_self(), merged.parent_other()), (r3, second));
+            assert_eq!(
+                stored_paths(&repository, latest).await,
+                ["a.txt", "b.txt", "c.txt", "first.txt", "second.txt"]
+                    .map(String::from)
+                    .into_iter()
+                    .collect(),
+            );
+        }))
+        .await;
+    }
+
+    /// A retry of a merged push is merged from the revision itself, so a file the latest removed
+    /// since stays removed.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_of_a_revision_merged_before_keeps_a_later_removal() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let r1 =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            let r2 = commit_files(&repository, main, r1, &[Change::Add("b.txt")]).await;
+            let pushed = commit_unpushed(&repository, main, r1, &[Change::Add("p.txt")]).await;
+            assert!(
+                push_merging(&repository, main, pushed)
+                    .await
+                    .fast_forward_merged
+            );
+            let merged = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            assert_ne!(merged, r2);
+            commit_files(&repository, main, merged, &[Change::Delete("p.txt")]).await;
+
+            push_merging(&repository, main, pushed).await;
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            assert_eq!(
+                stored_paths(&repository, latest).await,
+                ["a.txt", "b.txt"].map(String::from).into_iter().collect(),
+            );
+        }))
+        .await;
+    }
+
+    /// As above, where the server stored the revision as it is.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_of_a_revision_stored_before_keeps_a_later_removal() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let r1 =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            let pushed = commit_files(&repository, main, r1, &[Change::Add("p.txt")]).await;
+            let removed = commit_files(&repository, main, pushed, &[Change::Delete("p.txt")]).await;
+            commit_files(&repository, main, removed, &[Change::Add("b.txt")]).await;
+
+            push_merging(&repository, main, pushed).await;
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            assert_eq!(
+                stored_paths(&repository, latest).await,
+                ["a.txt", "b.txt"].map(String::from).into_iter().collect(),
+            );
+        }))
+        .await;
+    }
+
+    /// The latest merged the same two revisions, then removed a file of the first. The file stays
+    /// removed, though the second is numbered higher.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_of_a_merge_made_twice_is_merged_from_its_first_parent() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let r1 =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            let r2 = commit_files(&repository, main, r1, &[Change::Add("b.txt")]).await;
+            let first = commit_unpushed(&repository, main, r1, &[Change::Add("first.txt")]).await;
+            let second =
+                commit_unpushed(&repository, main, first, &[Change::Add("second.txt")]).await;
+            assert!(
+                push_merging(&repository, main, second)
+                    .await
+                    .fast_forward_merged
+            );
+            let merged = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            let removed = commit_files(&repository, main, merged, &[Change::Delete("b.txt")]).await;
+
+            try_store_latest(repository.clone(), main, removed, r2)
+                .await
+                .expect("move the latest revision to the merge's first parent");
+            let state = State::deserialize(repository.clone(), merged)
+                .await
+                .expect("load the tree of the merge");
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata.set_branch(main).expect("set branch");
+            let again = commit_in_memory_revision(
+                repository.clone(),
+                &get_write_token(),
+                state,
+                metadata,
+                r2,
+                second,
+                main,
+            )
+            .await
+            .expect("commit the merge again");
+            assert_ne!(again, merged);
+            try_store_latest(repository.clone(), main, again, removed)
+                .await
+                .expect("move the latest revision back");
+
+            assert!(
+                push_merging(&repository, main, again)
+                    .await
+                    .fast_forward_merged
+            );
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            assert_eq!(
+                stored_paths(&repository, latest).await,
+                ["a.txt", "first.txt", "second.txt"]
+                    .map(String::from)
+                    .into_iter()
+                    .collect(),
+            );
+        }))
+        .await;
+    }
+
+    /// The latest lacks the merge's first parent, so it is merged from its second.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_of_a_merge_keeps_its_first_parents_changes() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let r1 =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            let r2 = commit_files(&repository, main, r1, &[Change::Add("b.txt")]).await;
+            let first = commit_unpushed(&repository, main, r1, &[Change::Add("first.txt")]).await;
+            assert!(
+                push_merging(&repository, main, first)
+                    .await
+                    .fast_forward_merged
+            );
+            let merged = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            // The tree of a merge of `first` and r2, on a branch that never merged `first`
+            try_store_latest(repository.clone(), main, merged, first)
+                .await
+                .expect("move the latest revision to the merge's first parent");
+            let state = State::deserialize(repository.clone(), merged)
+                .await
+                .expect("load the tree of the merge");
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata.set_branch(main).expect("set branch");
+            let pushed = commit_in_memory_revision(
+                repository.clone(),
+                &get_write_token(),
+                state,
+                metadata,
+                first,
+                r2,
+                main,
+            )
+            .await
+            .expect("commit the merge");
+            try_store_latest(repository.clone(), main, pushed, r2)
+                .await
+                .expect("move the latest revision back");
+            commit_files(&repository, main, r2, &[Change::Add("c.txt")]).await;
+
+            assert!(
+                push_merging(&repository, main, pushed)
+                    .await
+                    .fast_forward_merged
+            );
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            assert_eq!(
+                stored_paths(&repository, latest).await,
+                ["a.txt", "b.txt", "c.txt", "first.txt"]
+                    .map(String::from)
+                    .into_iter()
+                    .collect(),
+            );
+        }))
+        .await;
+    }
+
+    /// A merge made twice, as above, of two revisions that share no history.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_of_a_merge_of_unrelated_history_is_merged_from_its_first_parent()
+     {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let first = commit_unpushed(
+                &repository,
+                main,
+                Hash::default(),
+                &[Change::Add("first.txt")],
+            )
+            .await;
+            let r1 =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            let r2 = commit_files(&repository, main, r1, &[Change::Add("b.txt")]).await;
+            assert!(
+                push_merging(&repository, main, first)
+                    .await
+                    .fast_forward_merged
+            );
+            let merged = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            let removed =
+                commit_files(&repository, main, merged, &[Change::Delete("first.txt")]).await;
+
+            try_store_latest(repository.clone(), main, removed, first)
+                .await
+                .expect("move the latest revision to the merge's first parent");
+            let state = State::deserialize(repository.clone(), merged)
+                .await
+                .expect("load the tree of the merge");
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata.set_branch(main).expect("set branch");
+            let pushed = commit_in_memory_revision(
+                repository.clone(),
+                &get_write_token(),
+                state,
+                metadata,
+                first,
+                r2,
+                main,
+            )
+            .await
+            .expect("commit the merge");
+            try_store_latest(repository.clone(), main, pushed, removed)
+                .await
+                .expect("move the latest revision back");
+
+            assert!(
+                push_merging(&repository, main, pushed)
+                    .await
+                    .fast_forward_merged
+            );
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            assert_eq!(
+                stored_paths(&repository, latest).await,
+                ["a.txt", "b.txt"].map(String::from).into_iter().collect(),
+            );
+        }))
+        .await;
+    }
+
+    /// A first revision has no history to lose, so it is merged from the empty tree.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_of_a_first_revision_keeps_both() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let pushed =
+                commit_unpushed(&repository, main, Hash::default(), &[Change::Add("o.txt")]).await;
+            let r1 =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            assert_ne!(r1, pushed);
+
+            assert!(
+                push_merging(&repository, main, pushed)
+                    .await
+                    .fast_forward_merged
+            );
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            assert_eq!(
+                stored_paths(&repository, latest).await,
+                ["a.txt", "o.txt"].map(String::from).into_iter().collect(),
+            );
+
+            // Pushed again, it is in the latest's history, so the removal stands.
+            commit_files(&repository, main, latest, &[Change::Delete("o.txt")]).await;
+            push_merging(&repository, main, pushed).await;
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            assert_eq!(
+                stored_paths(&repository, latest).await,
+                ["a.txt"].map(String::from).into_iter().collect(),
+            );
+        }))
+        .await;
+    }
+
+    /// Pushes a revision two ahead, and moves the latest as the push is about to store it: to the
+    /// revision between where `to_first`, else to its sibling. Gives the latest's paths, and
+    /// whether the server merged.
+    async fn pushed_two_ahead_while_the_latest_moves(
+        to_first: bool,
+    ) -> (std::collections::BTreeSet<String>, bool) {
+        use lore_server::test_util::PushStep;
+        use lore_server::test_util::step_push;
+
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let r1 =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            let first = commit_unpushed(&repository, main, r1, &[Change::Add("first.txt")]).await;
+            let second =
+                commit_unpushed(&repository, main, first, &[Change::Add("second.txt")]).await;
+            let moved = if to_first {
+                first
+            } else {
+                commit_unpushed(&repository, main, r1, &[Change::Add("b.txt")]).await
+            };
+
+            let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let pushing = step_push(
+                reached_tx,
+                resume.clone(),
+                push_merging(&repository, main, second),
+            );
+            let moving = async {
+                assert_eq!(reached.recv().await, Some(PushStep::StoringLatest));
+                try_store_latest(repository.clone(), main, r1, moved)
+                    .await
+                    .expect("move the latest revision");
+                resume.notify_one();
+                // Don't hold the push at a later step.
+                while reached.recv().await.is_some() {
+                    resume.notify_one();
+                }
+            };
+            let (result, ()) = tokio::join!(pushing, moving);
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            (
+                stored_paths(&repository, latest).await,
+                result.fast_forward_merged,
+            )
+        }))
+        .await
+    }
+
+    /// Decided again, and merged from where the histories meet.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_losing_the_swap_is_merged_with_all_its_revisions() {
+        assert_eq!(
+            pushed_two_ahead_while_the_latest_moves(false).await,
+            (
+                ["a.txt", "b.txt", "first.txt", "second.txt"]
+                    .map(String::from)
+                    .into_iter()
+                    .collect(),
+                true
+            ),
+        );
+    }
+
+    /// Decided again, and stored as it is.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_losing_the_swap_to_its_own_history_is_stored() {
+        assert_eq!(
+            pushed_two_ahead_while_the_latest_moves(true).await,
+            (
+                ["a.txt", "first.txt", "second.txt"]
+                    .map(String::from)
+                    .into_iter()
+                    .collect(),
+                false
+            ),
+        );
+    }
+
+    /// A merge numbered too low to stop the walk of the latest's line is still not merged from its
+    /// first parent, which would bring back a file the latest removed.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_of_a_merge_numbered_low_keeps_a_later_removal() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let r1 =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            let r2 = commit_files(&repository, main, r1, &[Change::Add("f.txt")]).await;
+            let side = commit_unpushed(&repository, main, r2, &[Change::Add("x.txt")]).await;
+            let removed = commit_files(&repository, main, r2, &[Change::Delete("f.txt")]).await;
+            try_store_latest(repository.clone(), main, removed, r1)
+                .await
+                .expect("move the latest revision to the merge's first parent");
+            let state = State::deserialize(repository.clone(), side)
+                .await
+                .expect("load the other side");
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata.set_branch(main).expect("set branch");
+            let merge = commit_in_memory_revision(
+                repository.clone(),
+                &get_write_token(),
+                state,
+                metadata,
+                r1,
+                side,
+                main,
+            )
+            .await
+            .expect("commit the merge");
+            try_store_latest(repository.clone(), main, merge, removed)
+                .await
+                .expect("move the latest revision back");
+            let low = State::deserialize(repository.clone(), merge)
+                .await
+                .expect("load the merge");
+            low.set_revision_number(2);
+            let low = low
+                .serialize(repository.clone(), &get_write_token())
+                .await
+                .expect("store the merge numbered low");
+
+            assert!(
+                push_merging(&repository, main, low)
+                    .await
+                    .fast_forward_merged
+            );
+            let latest = branch::load_latest(repository.clone(), main)
+                .await
+                .expect("the branch tip must read back");
+            assert_eq!(
+                stored_paths(&repository, latest).await,
+                ["a.txt", "x.txt"].map(String::from).into_iter().collect(),
+            );
+        }))
+        .await;
+    }
+
+    /// Checks a push of a revision on one whose file was never uploaded is refused, onto a latest
+    /// that is that one's parent or, where `moved`, has moved on.
+    async fn refuses_a_revision_on_one_never_uploaded(moved: bool) {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let main = create_test_branch(&repository).await;
+            let mut latest =
+                commit_files(&repository, main, Hash::default(), &[Change::Add("a.txt")]).await;
+            let between = commit_unpushed(
+                &repository,
+                main,
+                latest,
+                &[Change::AddUnuploaded("gone.txt")],
+            )
+            .await;
+            let tip = commit_unpushed(&repository, main, between, &[Change::Add("t.txt")]).await;
+            if moved {
+                latest = commit_files(&repository, main, latest, &[Change::Add("b.txt")]).await;
+            }
+
+            let Err(status) = push(
+                repository.clone(),
+                None,
+                main,
+                tip,
+                crate::util::test_support::PUSH_ANY,
+                false,
+                true,
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+                &mut PushReport::new(PushHandler::Legacy, Default::default(), lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT),
+            )
+            .await
+            else {
+                panic!("a revision on one missing its fragments cannot be pushed");
+            };
+            assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
+            assert_eq!(
+                branch::load_latest(repository.clone(), main)
+                    .await
+                    .expect("the branch tip must read back"),
+                latest,
+            );
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_storing_a_revision_never_uploaded_is_refused() {
+        refuses_a_revision_on_one_never_uploaded(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_merging_a_revision_never_uploaded_is_refused() {
+        refuses_a_revision_on_one_never_uploaded(true).await;
+    }
+
     #[tokio::test]
     async fn a_push_onto_a_moved_head_without_a_merge_is_declined() {
         let (immutable_store, mutable_store, execution) =
@@ -2951,5 +3642,100 @@ mod refused_names {
             assert_eq!(latest(&repository, branch).await, base);
         })
         .await;
+    }
+
+    /// A fast-forward merge push of a revision two ahead, whose first revision introduces a refused
+    /// name, fails both onto an unmoved latest, where it is stored, and onto a moved one, where it
+    /// is merged. The latest stays where it was.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_of_a_refused_name_below_the_pushed_revision_fails() {
+        with_branch(|repository, branch| async move {
+            let base = revision(
+                &repository,
+                branch,
+                Hash::default(),
+                Hash::default(),
+                &["keep.txt"],
+                &[],
+            )
+            .await;
+            let base = push_revision(&repository, branch, base)
+                .await
+                .expect("the first push")
+                .revision;
+            let moved = revision(
+                &repository,
+                branch,
+                base,
+                Hash::default(),
+                &["other.txt"],
+                &[],
+            )
+            .await;
+            for move_latest in [false, true] {
+                if move_latest {
+                    push_revision(&repository, branch, moved)
+                        .await
+                        .expect("move the latest");
+                }
+                let held = latest(&repository, branch).await;
+                let first = revision(
+                    &repository,
+                    branch,
+                    base,
+                    Hash::default(),
+                    &["new.txt"],
+                    &[("new.txt", b"a/b")],
+                )
+                .await;
+                let tip = revision(
+                    &repository,
+                    branch,
+                    first,
+                    Hash::default(),
+                    &["tip.txt"],
+                    &[],
+                )
+                .await;
+                let Err(status) = push_fast_forward_merge(&repository, branch, tip).await else {
+                    panic!("the push must fail, latest moved: {move_latest}");
+                };
+                assert_eq!(
+                    status.code(),
+                    Code::InvalidArgument,
+                    "latest moved: {move_latest}"
+                );
+                assert_eq!(
+                    latest(&repository, branch).await,
+                    held,
+                    "latest moved: {move_latest}"
+                );
+            }
+        })
+        .await;
+    }
+
+    async fn push_fast_forward_merge(
+        repository: &Arc<RepositoryContext>,
+        branch: BranchId,
+        revision: Hash,
+    ) -> Result<PushResult, tonic::Status> {
+        push(
+            repository.clone(),
+            None,
+            branch,
+            revision,
+            crate::util::test_support::PUSH_ANY,
+            false,
+            true,
+            DEFAULT_HISTORY_STEP_SIZE,
+            RevisionListAcceleration::default(),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
+        )
+        .await
     }
 }
