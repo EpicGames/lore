@@ -190,6 +190,9 @@ pub(crate) fn entry(root: &Path, record: &WIN32_FIND_DATAW) -> Option<DirEntry> 
         file_name,
         metadata,
         is_symlink,
+        link_target: is_symlink
+            .then(|| std::fs::read_link(root.join(&name)).ok())
+            .flatten(),
     })
 }
 

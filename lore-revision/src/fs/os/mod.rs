@@ -49,6 +49,7 @@ use crate::fs::walk::CloneStats;
 use crate::hash::hash_string;
 use crate::immutable;
 use crate::lore_debug;
+use crate::lore_warn;
 use crate::node::Node;
 use crate::node::NodeFileMode;
 use crate::repository::RepositoryContext;
@@ -181,6 +182,51 @@ impl UnmovedPaths {
 }
 
 impl OsOperation {
+    #[lore_macro::test_pub]
+    pub(crate) async fn preflight_symlinks(
+        &self,
+        file_links: bool,
+        directory_links: bool,
+    ) -> Result<(), FsError> {
+        let driver = lore_io::IoDriver::global();
+        for target_is_dir in [false, true] {
+            if !(target_is_dir && directory_links || !target_is_dir && file_links) {
+                continue;
+            }
+            let suffix = uuid::Uuid::now_v7();
+            let target = self
+                .filesystem_root
+                .join(format!(".lore-symlink-probe-{suffix}-target"));
+            let link = self
+                .filesystem_root
+                .join(format!(".lore-symlink-probe-{suffix}-link"));
+            if target_is_dir {
+                driver.create_dir_all(target.clone()).await?;
+            }
+            if let Err(error) = driver
+                .create_symlink(target.clone(), link.clone(), target_is_dir)
+                .await
+            {
+                if target_is_dir {
+                    let _ = driver.remove_dir(target).await;
+                }
+                return Err(error.into());
+            }
+            #[cfg(windows)]
+            if target_is_dir {
+                driver.remove_dir(link).await?;
+            } else {
+                driver.remove_file(link).await?;
+            }
+            #[cfg(not(windows))]
+            driver.remove_file(link).await?;
+            if target_is_dir {
+                driver.remove_dir(target).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Where `path` is on disk, under the root the operation was opened on -- the top-level
     /// repository every link and layer in it shares. In a dry run that answered for a move to
     /// `path` or above it without making it, where the file system holds what the move would
@@ -352,10 +398,374 @@ impl OsOperation {
     }
 }
 
+#[lore_macro::test_pub]
+fn normalized_link_target(root: &Path, link: &Path) -> std::io::Result<(String, bool)> {
+    let root = std::fs::canonicalize(root)?;
+    let raw = std::fs::read_link(link)?;
+    let parent = std::fs::canonicalize(link.parent().unwrap_or(&root))?;
+    if !parent.starts_with(&root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic link is outside repository",
+        ));
+    }
+    let root = owning_repository_root(&root, &parent)?;
+    let absolute = raw.is_absolute();
+    let components = if absolute {
+        raw.strip_prefix(&root)
+            .map_err(|_error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symbolic link leaves repository",
+                )
+            })?
+            .components()
+            .collect::<Vec<_>>()
+    } else {
+        raw.components().collect::<Vec<_>>()
+    };
+    let mut resolved = if absolute {
+        root.clone()
+    } else {
+        parent.clone()
+    };
+    let mut spelling = Vec::<String>::new();
+    for component in components {
+        match component {
+            std::path::Component::Normal(component) => {
+                let component = component.to_str().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid link target")
+                })?;
+                if component.eq_ignore_ascii_case(".lore") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link targets the repository metadata directory",
+                    ));
+                }
+                let actual =
+                    resolve_directory_component(&resolved, component)?.ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "link target is missing")
+                    })?;
+                resolved.push(&actual);
+                resolved = std::fs::canonicalize(&resolved)?;
+                if !resolved.starts_with(&root) || is_nested_repository_root(&root, &resolved) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link target resolves outside repository",
+                    ));
+                }
+                if resolved.strip_prefix(&root).ok().is_some_and(|path| {
+                    path.components().any(|component| {
+                        component
+                            .as_os_str()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(".lore")
+                    })
+                }) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link resolves into repository metadata",
+                    ));
+                }
+                spelling.push(actual);
+            }
+            std::path::Component::ParentDir => {
+                if !resolved.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotADirectory,
+                        "symbolic link target traverses a file",
+                    ));
+                }
+                if resolved == root {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link leaves repository",
+                    ));
+                }
+                resolved.pop();
+                spelling.push("..".to_owned());
+            }
+            std::path::Component::CurDir | std::path::Component::RootDir => {}
+            std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symbolic link leaves repository",
+                ));
+            }
+        }
+    }
+    let target_parts = if absolute {
+        let parent_parts: Vec<String> = parent
+            .strip_prefix(&root)
+            .unwrap_or_else(|_| Path::new(""))
+            .components()
+            .filter_map(|component| component.as_os_str().to_str().map(str::to_owned))
+            .collect();
+        let resolved_parts: Vec<String> = resolved
+            .strip_prefix(&root)
+            .unwrap_or_else(|_| Path::new(""))
+            .components()
+            .filter_map(|component| component.as_os_str().to_str().map(str::to_owned))
+            .collect();
+        let common = parent_parts
+            .iter()
+            .zip(&resolved_parts)
+            .take_while(|(left, right)| left.eq_ignore_ascii_case(right))
+            .count();
+        let mut relative = vec!["..".to_owned(); parent_parts.len() - common];
+        relative.extend(resolved_parts[common..].iter().cloned());
+        relative
+    } else {
+        spelling
+    };
+    let target_text = if target_parts.is_empty() {
+        ".".to_owned()
+    } else {
+        target_parts.join("/")
+    };
+    Ok((target_text, resolved.is_dir()))
+}
+
+/// Resolves an exact directory entry without enumerating its siblings, falling back to the
+/// repository's case-insensitive path semantics only when the exact spelling is absent.
+fn resolve_directory_component(
+    directory: &Path,
+    component: &str,
+) -> std::io::Result<Option<String>> {
+    match std::fs::symlink_metadata(directory.join(component)) {
+        Ok(_) => return Ok(Some(component.to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let folded = component.to_lowercase();
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut actual = None;
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name.to_lowercase() == folded {
+            if actual.is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "directory entry is ambiguous",
+                ));
+            }
+            actual = Some(name);
+        }
+    }
+    Ok(actual)
+}
+
+#[lore_macro::test_pub]
+pub(crate) fn validate_stored_link_target(
+    root: &Path,
+    link_parent: &Path,
+    target: &str,
+) -> std::io::Result<()> {
+    let relative_parent = link_parent.strip_prefix(root).map_err(|_error| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic link is outside repository",
+        )
+    })?;
+    let root = std::fs::canonicalize(root)?;
+    let link_parent = resolve_link_path(&root, &root.join(relative_parent))?;
+    let root = owning_repository_root(&root, &link_parent)?;
+    let target = Path::new(target);
+    if target.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic link target is absolute",
+        ));
+    }
+    let components = target.components().collect::<Vec<_>>();
+    let mut resolved = link_parent;
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            std::path::Component::Normal(component) => {
+                let component = component.to_str().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid link target")
+                })?;
+                if component.eq_ignore_ascii_case(".lore") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link targets the repository metadata directory",
+                    ));
+                }
+                let actual = resolve_directory_component(&resolved, component)?;
+                let Some(actual) = actual else {
+                    validate_missing_target_tail(&root, &mut resolved, &components[index + 1..])?;
+                    return Ok(());
+                };
+                resolved.push(actual);
+                resolved = std::fs::canonicalize(resolved)?;
+                if !resolved.starts_with(&root)
+                    || is_nested_repository_root(&root, &resolved)
+                    || resolved.strip_prefix(&root).ok().is_some_and(|path| {
+                        path.components().any(|component| {
+                            component
+                                .as_os_str()
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(".lore")
+                        })
+                    })
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link target resolves outside repository",
+                    ));
+                }
+            }
+            std::path::Component::ParentDir => {
+                if resolved == root {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link leaves repository",
+                    ));
+                }
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symbolic link target is absolute",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_missing_target_tail(
+    root: &Path,
+    resolved: &mut PathBuf,
+    components: &[std::path::Component<'_>],
+) -> std::io::Result<()> {
+    for component in components {
+        match component {
+            std::path::Component::Normal(component) => {
+                if component.to_string_lossy().eq_ignore_ascii_case(".lore") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link targets the repository metadata directory",
+                    ));
+                }
+                resolved.push(component);
+            }
+            std::path::Component::ParentDir => {
+                if resolved == root {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link leaves repository",
+                    ));
+                }
+                resolved.pop();
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symbolic link target is absolute",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn owning_repository_root(root: &Path, directory: &Path) -> std::io::Result<PathBuf> {
+    let relative = directory.strip_prefix(root).map_err(|_error| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic link is outside repository",
+        )
+    })?;
+    let mut owner = root.to_path_buf();
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        if current.join(".lore").is_dir() {
+            owner.clone_from(&current);
+        }
+    }
+    Ok(owner)
+}
+
+fn is_nested_repository_root(owner: &Path, path: &Path) -> bool {
+    path != owner && path.starts_with(owner) && path.join(".lore").is_dir()
+}
+
+fn resolve_link_path(root: &Path, path: &Path) -> std::io::Result<PathBuf> {
+    let relative = path.strip_prefix(root).map_err(|_error| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "symbolic link is outside repository",
+        )
+    })?;
+    let mut resolved = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(component) => {
+                let component_text = component.to_str().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid link path")
+                })?;
+                if component_text.eq_ignore_ascii_case(".lore") {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link is inside repository metadata",
+                    ));
+                }
+                let actual =
+                    resolve_directory_component(&resolved, component_text)?.ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "symbolic link parent is missing",
+                        )
+                    })?;
+                resolved.push(actual);
+                resolved = std::fs::canonicalize(resolved)?;
+                if !resolved.starts_with(root) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link parent resolves outside repository",
+                    ));
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if resolved == root {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "symbolic link parent leaves repository",
+                    ));
+                }
+                resolved.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symbolic link parent is absolute",
+                ));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// A directory read from the OS file system, one chunk of entries and their metadata per
 /// dispatch to the io driver.
 pub struct OsDirectoryListing {
     entries: lore_io::DirStream,
+    root: Arc<Path>,
+    directory: PathBuf,
     /// The children a dry run answered for moving here without moving them
     /// ([`UnmovedPaths::children_of`]), listed after the directory's own.
     unmoved: Vec<DirectoryEntry>,
@@ -379,14 +789,51 @@ impl OsDirectoryListing {
     pub(crate) async fn next_with_untracked(&mut self) -> Option<Result<ListedEntry, FsError>> {
         while let Some(entry) = self.entries.next().await {
             if let Ok(found) = &entry
-                && (found.is_symlink
-                    || found
-                        .metadata
-                        .as_ref()
-                        .is_some_and(|metadata| metadata.kind == StatKind::Other))
+                && found.is_symlink
+                && found.file_name.to_str().is_none()
+            {
+                continue;
+            }
+            if let Ok(found) = &entry
+                && (found
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.kind == StatKind::Other))
             {
                 if let Ok(name) = entry_name(found.file_name.clone()) {
                     return Some(Ok(ListedEntry::Untracked(name)));
+                }
+                continue;
+            }
+            let link_target = if let Ok(found) = &entry
+                && found.is_symlink
+            {
+                let link_path = self.directory.join(&found.file_name);
+                let root = self.root.clone();
+                let normalized = lore_base::lore_spawn_blocking!(move || {
+                    normalized_link_target(&root, &link_path)
+                })
+                .await
+                .internal("resolving a listed symbolic link");
+                Some(match normalized {
+                    Ok(normalized) => normalized,
+                    Err(error) => return Some(Err(error.into())),
+                })
+            } else {
+                None
+            };
+            if let Some(Err(error)) = &link_target
+                && error.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                if let Ok(found) = &entry {
+                    lore_warn!(
+                        "Skipping symbolic link '{}': {}",
+                        self.directory.join(&found.file_name).display(),
+                        error
+                    );
+                    if let Ok(name) = entry_name(found.file_name.clone()) {
+                        return Some(Ok(ListedEntry::Untracked(name)));
+                    }
                 }
                 continue;
             }
@@ -394,9 +841,18 @@ impl OsDirectoryListing {
                 .forward_any::<FsError>("A directory entry names what is not text")
             {
                 Ok(Some(item)) => {
+                    let mut info = item.info;
+                    if let Some(Ok((target, target_is_dir))) = link_target {
+                        info = FileInfo::Symlink {
+                            target_is_dir,
+                            target_exists: true,
+                            size: target.len() as u64,
+                            mtime: info.mtime(),
+                        };
+                    }
                     return Some(Ok(ListedEntry::Tracked(DirectoryEntry {
                         name: item.name,
-                        info: item.info,
+                        info,
                         name_hash: item.name_hash,
                     })));
                 }
@@ -426,6 +882,41 @@ impl InstanceOperation for OsOperation {
     /// non-existent path.
     async fn file_info(&self, path: &RelativePath) -> Result<FileInfo, FsError> {
         let path = self.absolute(path)?;
+        if let Ok(link) = lore_io::IoDriver::global().symlink_stat(path.clone()).await
+            && (link.reparse_point || link.kind == StatKind::Other)
+        {
+            match lore_io::IoDriver::global().read_link(path.clone()).await {
+                Ok(raw_target) => {
+                    let root = self.filesystem_root.clone();
+                    let link_path = path.clone();
+                    let normalized = lore_base::lore_spawn_blocking!(move || {
+                        normalized_link_target(&root, &link_path)
+                    })
+                    .await
+                    .internal("resolving a symbolic link target")?;
+                    let (target, target_is_dir, target_exists) = match normalized {
+                        Ok((target, target_is_dir)) => (target, target_is_dir, true),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                            raw_target.to_string_lossy().into_owned(),
+                            link.kind == StatKind::Directory,
+                            false,
+                        ),
+                        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                            (raw_target.to_string_lossy().into_owned(), false, false)
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    return Ok(FileInfo::Symlink {
+                        target_is_dir,
+                        target_exists,
+                        size: target.len() as u64,
+                        mtime: 0,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         match lore_io::IoDriver::global().stat(path).await {
             Ok(stat) => Ok(FileInfo::from_stat(&stat)),
             Err(e)
@@ -515,8 +1006,9 @@ impl InstanceOperation for OsOperation {
     /// have left in the directory are listed with its own, read on the cold path
     /// [`Self::unmoved_children`] is boxed as.
     async fn read_directory(&self, path: &RelativePath) -> Result<DirectoryListing, FsError> {
+        let directory = self.absolute(path)?;
         let entries = lore_io::IoDriver::global()
-            .read_dir(self.absolute(path)?)
+            .read_dir(directory.clone())
             .await
             .map_err(|error| listing_failure(error, path))?;
         let unmoved = if self.unmoved.any.load(Ordering::Acquire) {
@@ -525,7 +1017,12 @@ impl InstanceOperation for OsOperation {
             Vec::new()
         };
         Ok(DirectoryListing::new(StaticDispatchDirectoryListing::Os(
-            Box::new(OsDirectoryListing { entries, unmoved }),
+            Box::new(OsDirectoryListing {
+                entries,
+                root: self.filesystem_root.clone(),
+                directory,
+                unmoved,
+            }),
         )))
     }
 
@@ -533,9 +1030,40 @@ impl InstanceOperation for OsOperation {
         &self,
         path: &RelativePath,
     ) -> Result<lore_storage::ContentSource<'static>, FsError> {
-        Ok(lore_storage::ContentSource::owned_file(
-            self.absolute(path)?,
-        ))
+        let absolute = self.absolute(path)?;
+        if let Ok(link) = lore_io::IoDriver::global()
+            .symlink_stat(absolute.clone())
+            .await
+            && (link.reparse_point || link.kind == StatKind::Other)
+        {
+            match lore_io::IoDriver::global()
+                .read_link(absolute.clone())
+                .await
+            {
+                Ok(raw_target) => {
+                    let root = self.filesystem_root.clone();
+                    let link_path = absolute.clone();
+                    let normalized = lore_base::lore_spawn_blocking!(move || {
+                        normalized_link_target(&root, &link_path)
+                    })
+                    .await
+                    .internal("resolving a symbolic link target")?;
+                    let target = match normalized {
+                        Ok((target, _)) => target,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            raw_target.to_string_lossy().into_owned()
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    return Ok(lore_storage::ContentSource::memory(Bytes::copy_from_slice(
+                        target.as_bytes(),
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(lore_storage::ContentSource::owned_file(absolute))
     }
 
     /// Measures the file the operation's root holds at `path` against the stored object's own
@@ -557,7 +1085,7 @@ impl InstanceOperation for OsOperation {
         previous_size: u64,
         established: &lore_storage::ContentHashes,
     ) -> Result<NodeComparison, FsError> {
-        let source = lore_storage::ContentSource::owned_file(self.absolute(path)?);
+        let source = self.content_source(path).await?;
         let matched = crate::immutable::file_matches(
             repository,
             previous,
@@ -656,7 +1184,64 @@ impl InstanceOperation for OsOperation {
         node: &Node,
         path: &RelativePath,
     ) -> Result<FileInfo, FsError> {
+        let relative_path = path.clone();
         let path = self.absolute(path)?;
+        if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
+            let target = immutable::read(
+                repository.clone(),
+                node.address,
+                None,
+                immutable::read_options_from_repository(&repository),
+            )
+            .await
+            .forward_any::<FsError>("reading symbolic link target")?;
+            let target = std::str::from_utf8(&target).map_err(|error| {
+                FsError::internal_with_context(error, "decoding symbolic link target")
+            })?;
+            let validation_root = self.filesystem_root.to_path_buf();
+            let validation_parent = path.parent().unwrap_or(&self.filesystem_root).to_path_buf();
+            let validation_target = target.to_owned();
+            let validation = lore_base::lore_spawn_blocking!(move || {
+                validate_stored_link_target(
+                    &validation_root,
+                    &validation_parent,
+                    &validation_target,
+                )
+            })
+            .await
+            .internal("validating symbolic link target")?;
+            if let Err(error) = validation {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    lore_warn!("Skipping symbolic link '{}': {}", path.display(), error);
+                    return Ok(FileInfo::NotExist);
+                }
+                return Err(error.into());
+            }
+            let target_path = PathBuf::from(target);
+            let target_is_dir = node.mode & NodeFileMode::SYMBOLIC_LINK_DIRECTORY != 0;
+            let driver = lore_io::IoDriver::global();
+            if let Some(parent) = path.parent() {
+                driver.create_dir_all(parent.to_path_buf()).await?;
+            }
+            if let Ok(existing) = driver.symlink_stat(path.clone()).await {
+                if existing.kind == StatKind::Directory {
+                    driver.remove_dir(path.clone()).await?;
+                } else {
+                    driver.remove_file(path.clone()).await?;
+                }
+            }
+            #[cfg(target_family = "windows")]
+            let target_path = if target_is_dir {
+                let parent = path.parent().unwrap_or(&self.filesystem_root);
+                absolute_lexical(&parent.join(&target_path))?
+            } else {
+                target_path
+            };
+            driver
+                .create_symlink(target_path, path.clone(), target_is_dir)
+                .await?;
+            return self.file_info(&relative_path).await;
+        }
         {
             let options = immutable::read_options_from_repository(&repository).creating_parent();
             let (_, written) =
@@ -697,6 +1282,22 @@ impl InstanceOperation for OsOperation {
     }
 }
 
+#[cfg(target_family = "windows")]
+fn absolute_lexical(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            component => normalized.push(component.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
 /// Represents a single filesystem item.
 /// Used for directory children enumeration and single file metadata.
 pub struct FileListItem {
@@ -711,7 +1312,11 @@ pub struct FileListItem {
 /// The entries of a directory a walk takes one at a time: read from the file system, or held by an
 /// operation that answers for the directory itself.
 pub enum EntryListing {
-    Os(Box<lore_io::DirStream>),
+    Os {
+        entries: Box<lore_io::DirStream>,
+        root: PathBuf,
+        directory: PathBuf,
+    },
     Items(std::vec::IntoIter<FileListItem>),
 }
 
@@ -720,7 +1325,14 @@ impl EntryListing {
     /// directory is exhausted. See [`file_list_item`].
     pub async fn next(&mut self) -> Option<Result<Option<FileListItem>, PathError>> {
         match self {
-            EntryListing::Os(entries) => entries.next().await.map(file_list_item),
+            EntryListing::Os {
+                entries,
+                root,
+                directory,
+            } => {
+                let entry = entries.next().await?;
+                Some(file_list_item_in_root(entry, root, directory).await)
+            }
             EntryListing::Items(items) => items.next().map(|item| Ok(Some(item))),
         }
     }
@@ -732,14 +1344,63 @@ impl EntryListing {
         mut passes_over: impl FnMut(&std::io::Result<lore_io::DirEntry>) -> bool,
     ) -> Option<Result<Option<FileListItem>, PathError>> {
         match self {
-            EntryListing::Os(entries) => loop {
+            EntryListing::Os {
+                entries,
+                root,
+                directory,
+            } => loop {
                 let entry = entries.next().await?;
                 if !passes_over(&entry) {
-                    return Some(file_list_item(entry));
+                    return Some(file_list_item_in_root(entry, root, directory).await);
                 }
             },
             EntryListing::Items(items) => items.next().map(|item| Ok(Some(item))),
         }
+    }
+}
+
+async fn file_list_item_in_root(
+    entry: std::io::Result<lore_io::DirEntry>,
+    root: &Path,
+    directory: &Path,
+) -> Result<Option<FileListItem>, PathError> {
+    let Ok(found) = &entry else {
+        return file_list_item(entry);
+    };
+    if !found.is_symlink {
+        return file_list_item(entry);
+    }
+    let path = directory.join(&found.file_name);
+    let root = root.to_path_buf();
+    let link_path = path.clone();
+    let normalized =
+        lore_base::lore_spawn_blocking!(move || { normalized_link_target(&root, &link_path) })
+            .await
+            .map_err(|_error| InvalidPath {
+                path: directory.display().to_string(),
+            })?;
+    match normalized {
+        Ok((target, target_is_dir)) => {
+            let mut item = file_list_item(entry)?;
+            if let Some(item) = &mut item {
+                item.info = FileInfo::Symlink {
+                    target_is_dir,
+                    target_exists: true,
+                    size: target.len() as u64,
+                    mtime: item.info.mtime(),
+                };
+            }
+            Ok(item)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => file_list_item(entry),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            lore_warn!("Skipping symbolic link '{}': {}", path.display(), error);
+            Ok(None)
+        }
+        Err(error) => Err(InvalidPath {
+            path: format!("{} ({error})", path.display()),
+        }
+        .into()),
     }
 }
 
@@ -752,15 +1413,17 @@ pub enum PathListingResult {
     /// filename, not the full path). [`file_list_item`] turns one into a [`FileListItem`].
     Directory { listing: EntryListing },
 
-    /// The path was a regular file.
+    /// The path was a file or symbolic link.
     ///
     /// The `item.name` is the filename component of the path that was queried.
     /// For example, querying `/foo/bar/file.txt` yields `item.name = "file.txt"`.
     File { item: FileListItem },
 
+    /// The path names a symbolic link whose target escapes the repository.
+    Skipped,
+
     /// The path did not exist, was not accessible, or was a special file type (device, socket)
-    /// that we don't handle. A link is stat'd through to what it points at, so one naming a file
-    /// or a directory answers as that rather than as a kind we hold nothing for.
+    /// that the repository does not track.
     NotFound,
 
     /// The path was a directory that could not be listed, so what it holds is unknown.
@@ -786,12 +1449,10 @@ impl PathListingResult {
 
 /// Describes one listing entry.
 ///
-/// `Ok(None)` is an entry the walk carries nothing for: a name it could not read, or one whose
-/// metadata would not resolve — a broken link, or a name unlinked while the walk was running —
-/// and one the repository does not track, which is a link and anything the file system holds as
-/// neither a file nor a directory. A link is answered for by what it is rather than by what it
-/// points at, so one naming a file is skipped as the link it is. A caller enumerating what is
-/// present skips all of those; one unreadable name says nothing about the rest of the directory.
+/// `Ok(None)` is an entry the repository does not track, such as a special file, or one whose
+/// metadata could not be read. A symbolic link is reported by its own name and target text,
+/// including one whose target is missing. One unreadable name says nothing about the rest of the
+/// directory.
 ///
 /// An error is a name that is not text. Nothing can be done with such a name that is not a
 /// guess: it hashes to a node the tree does not hold, and staging it would record a name no
@@ -802,6 +1463,30 @@ pub fn file_list_item(
     let Ok(entry) = entry else {
         return Ok(None);
     };
+    if entry.is_symlink {
+        let name = entry_name(entry.file_name)?;
+        let name_hash = hash_string(name.as_str());
+        let target = entry
+            .link_target
+            .as_ref()
+            .map(|target| target.as_os_str().to_string_lossy());
+        return Ok(Some(FileListItem {
+            info: FileInfo::Symlink {
+                target_is_dir: entry
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.kind == lore_io::StatKind::Directory),
+                target_exists: entry.link_target.is_some() && entry.metadata.is_some(),
+                size: target.map_or(0, |target| target.len() as u64),
+                mtime: entry
+                    .metadata
+                    .as_ref()
+                    .map_or(0, |metadata| util::fs::modified_millis(metadata.modified)),
+            },
+            name,
+            name_hash,
+        }));
+    }
     let Some(metadata) = listed_metadata(&entry) else {
         return Ok(None);
     };
@@ -858,10 +1543,94 @@ pub fn entry_name(name: std::ffi::OsString) -> Result<String, PathError> {
 /// with a directory almost every time — the walk recurses into those and compares files in place.
 pub async fn list_path(path: PathBuf) -> Result<PathListingResult, PathError> {
     let driver = lore_io::IoDriver::global();
+    let root = if let Ok(link) = driver.symlink_stat(path.clone()).await
+        && (link.reparse_point || link.kind == lore_io::StatKind::Other)
+    {
+        path.parent().unwrap_or(&path).to_path_buf()
+    } else if driver
+        .stat(path.clone())
+        .await
+        .is_ok_and(|stat| stat.kind == lore_io::StatKind::Directory)
+    {
+        path.clone()
+    } else {
+        path.parent().unwrap_or(&path).to_path_buf()
+    };
+    list_path_in_root(path, root).await
+}
+
+pub(crate) async fn list_path_in_root(
+    path: PathBuf,
+    root: PathBuf,
+) -> Result<PathListingResult, PathError> {
+    let driver = lore_io::IoDriver::global();
+
+    if let Ok(link) = driver.symlink_stat(path.clone()).await
+        && (link.reparse_point || link.kind == lore_io::StatKind::Other)
+    {
+        match driver.read_link(path.clone()).await {
+            Ok(raw_target) => {
+                let link_path = path.clone();
+                let normalized = lore_base::lore_spawn_blocking!(move || {
+                    normalized_link_target(&root, &link_path)
+                })
+                .await
+                .map_err(|_error| InvalidPath {
+                    path: path.display().to_string(),
+                })?;
+                let (target, target_is_dir, target_exists) = match normalized {
+                    Ok((target, target_is_dir)) => (target, target_is_dir, true),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                        raw_target.to_string_lossy().into_owned(),
+                        link.kind == lore_io::StatKind::Directory,
+                        false,
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        lore_warn!("Skipping symbolic link '{}': {}", path.display(), error);
+                        return Ok(PathListingResult::Skipped);
+                    }
+                    Err(error) => {
+                        return Err(InvalidPath {
+                            path: format!("{} ({error})", path.display()),
+                        }
+                        .into());
+                    }
+                };
+                let file_name = match path.file_name() {
+                    Some(name) => entry_name(name.to_os_string())?,
+                    None => String::new(),
+                };
+                let name_hash = hash_string(&file_name);
+                return Ok(PathListingResult::File {
+                    item: FileListItem {
+                        name: file_name,
+                        info: FileInfo::Symlink {
+                            target_is_dir,
+                            target_exists,
+                            size: target.len() as u64,
+                            mtime: 0,
+                        },
+                        name_hash,
+                    },
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {}
+            Err(error) => {
+                return Err(InvalidPath {
+                    path: format!("{} ({error})", path.display()),
+                }
+                .into());
+            }
+        }
+    }
 
     if let Ok(listing) = driver.read_dir(path.as_path()).await {
         return Ok(PathListingResult::Directory {
-            listing: EntryListing::Os(Box::new(listing)),
+            listing: EntryListing::Os {
+                entries: Box::new(listing),
+                root,
+                directory: path,
+            },
         });
     }
 

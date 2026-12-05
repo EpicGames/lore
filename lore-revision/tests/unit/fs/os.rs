@@ -99,15 +99,20 @@ async fn list_path_yields_a_directory_listing() {
     assert_eq!(names, vec!["child".to_string()]);
 }
 
-/// A link is not a kind the repository tracks, and the listing describes what a name holds
-/// rather than what it points at, so one naming a file is skipped as the link it is.
+/// A directory listing describes each symbolic link itself, including links whose targets do not
+/// exist, rather than following or skipping the link.
 #[cfg(target_family = "unix")]
 #[tokio::test]
-async fn a_listing_skips_a_link_to_a_file_it_would_otherwise_track() {
+async fn a_listing_yields_links_by_their_own_names() {
     let dir = temp_dir();
     std::fs::write(dir.path().join("target"), b"data").expect("write target");
+    std::fs::create_dir(dir.path().join("target_dir")).expect("create target directory");
     std::os::unix::fs::symlink(dir.path().join("target"), dir.path().join("link"))
         .expect("link the target");
+    std::os::unix::fs::symlink(dir.path().join("target_dir"), dir.path().join("dir_link"))
+        .expect("link the target directory");
+    std::os::unix::fs::symlink("missing", dir.path().join("dangling"))
+        .expect("make a dangling link");
 
     let PathListingResult::Directory { mut listing } =
         list_path(dir.path().to_path_buf()).await.expect("listing")
@@ -120,7 +125,184 @@ async fn a_listing_skips_a_link_to_a_file_it_would_otherwise_track() {
             names.push(item.name);
         }
     }
-    assert_eq!(names, vec!["target".to_string()]);
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "dangling".to_string(),
+            "dir_link".to_string(),
+            "link".to_string(),
+            "target".to_string(),
+            "target_dir".to_string(),
+        ]
+    );
+
+    let PathListingResult::File { item } = list_path(dir.path().join("dir_link"))
+        .await
+        .expect("listing a directory link")
+    else {
+        panic!("a directory link must be listed as a link entry");
+    };
+    assert!(matches!(
+        item.info,
+        FileInfo::Symlink {
+            target_is_dir: true,
+            target_exists: true,
+            ..
+        }
+    ));
+}
+
+#[cfg(target_family = "unix")]
+#[tokio::test]
+async fn file_info_of_a_link_outside_the_repository_does_not_follow_it() {
+    let root = temp_dir();
+    let outside = temp_dir();
+    std::fs::create_dir(outside.path().join("target")).expect("create external target");
+    std::os::unix::fs::symlink(outside.path().join("target"), root.path().join("link"))
+        .expect("link outside the repository");
+
+    let operation = os_operation(root.path()).await;
+
+    assert!(matches!(
+        operation
+            .file_info(&relative("link"))
+            .await
+            .expect("link info"),
+        FileInfo::Symlink {
+            target_exists: false,
+            ..
+        }
+    ));
+}
+
+#[cfg(target_family = "unix")]
+#[tokio::test]
+async fn preflight_checks_file_and_directory_symbolic_links_without_leaving_entries() {
+    let dir = temp_dir();
+    OsFilesystem::new(dir.path())
+        .begin_operation()
+        .preflight_symlinks(true, true)
+        .await
+        .expect("the filesystem holds both symlink kinds");
+    assert_eq!(
+        std::fs::read_dir(dir.path())
+            .expect("list the probe directory")
+            .count(),
+        0
+    );
+}
+
+#[cfg(target_family = "unix")]
+#[test]
+fn stored_link_targets_must_stay_inside_the_repository() {
+    let dir = temp_dir();
+    let root = dir.path();
+    std::fs::create_dir(root.join("nested")).expect("create nested directory");
+    let child_repository = root.join("vendor");
+    std::fs::create_dir_all(child_repository.join(".lore")).expect("make nested repository");
+    std::fs::create_dir(child_repository.join("dir")).expect("create child directory");
+    std::fs::write(child_repository.join("target"), b"nested").expect("write nested target");
+    std::fs::create_dir(root.join(".lore")).expect("create metadata directory");
+    std::fs::write(root.join("target"), b"content").expect("write target");
+    std::os::unix::fs::symlink("../..", root.join("nested").join("up"))
+        .expect("make a link outside the repository");
+
+    assert!(validate_stored_link_target(root, &root.join("nested"), "../target").is_ok());
+    assert!(validate_stored_link_target(root, &root.join("nested"), "missing").is_ok());
+    assert!(validate_stored_link_target(root, &root.join("nested"), "missing/child").is_ok());
+    assert!(validate_stored_link_target(root, root, "TARGET").is_ok());
+    assert_eq!(
+        validate_stored_link_target(root, &root.join("nested"), "missing/../../outside")
+            .expect_err("a dangling link cannot escape the repository")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        validate_stored_link_target(root, &root.join("nested"), "missing/.lore/child")
+            .expect_err("a dangling link cannot enter repository metadata")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(validate_stored_link_target(root, &child_repository.join("dir"), "../target").is_ok());
+    assert_eq!(
+        validate_stored_link_target(root, root, "vendor/target")
+            .expect_err("a parent link cannot enter a nested repository")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        validate_stored_link_target(root, &child_repository.join("dir"), "../../target")
+            .expect_err("a nested link cannot leave its own repository")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        validate_stored_link_target(root, &root.join("nested"), "../../outside")
+            .expect_err("a parent traversal leaves the repository")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        validate_stored_link_target(root, root, ".lore/private")
+            .expect_err("metadata targets are refused")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        validate_stored_link_target(root, &root.join("nested"), "up/target")
+            .expect_err("a symlink chain leaves the repository")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    std::fs::write(root.join("Target"), b"case variant").expect("write case variant");
+    let matching_names = std::fs::read_dir(root)
+        .expect("read repository root")
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.eq_ignore_ascii_case("target"))
+        .count();
+    if matching_names > 1 {
+        assert_eq!(
+            validate_stored_link_target(root, root, "TARGET")
+                .expect_err("case-variant targets are ambiguous")
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[cfg(target_family = "unix")]
+#[test]
+fn listed_link_targets_must_stay_inside_the_owning_repository() {
+    let dir = temp_dir();
+    let root = dir.path();
+    let nested = root.join("vendor");
+    std::fs::create_dir_all(nested.join(".lore")).expect("make nested repository");
+    std::fs::create_dir(nested.join("dir")).expect("create nested directory");
+    std::fs::write(root.join("target"), b"parent").expect("write parent target");
+    std::fs::write(nested.join("target"), b"nested").expect("write nested target");
+    std::os::unix::fs::symlink("../target", nested.join("dir").join("inside"))
+        .expect("make a link inside nested repository");
+    std::os::unix::fs::symlink("../../target", nested.join("dir").join("outside"))
+        .expect("make a link into parent repository");
+    std::os::unix::fs::symlink("vendor/target", root.join("crossing"))
+        .expect("make a parent link into nested repository");
+
+    assert!(normalized_link_target(root, &nested.join("dir").join("inside")).is_ok());
+    assert_eq!(
+        normalized_link_target(root, &nested.join("dir").join("outside"))
+            .expect_err("nested link leaves its repository")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        normalized_link_target(root, &root.join("crossing"))
+            .expect_err("parent link enters a nested repository")
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
 }
 
 /// A name a listing can yield that has no text spelling: bytes that are not UTF-8 on unix, an
@@ -161,6 +343,7 @@ fn a_listed_name_that_is_not_text_is_reported() {
         file_name: name_that_is_not_text(),
         metadata: Some(lore_io::Stat::from(&metadata)),
         is_symlink: false,
+        link_target: None,
     }));
 
     let Err(error) = listed else {

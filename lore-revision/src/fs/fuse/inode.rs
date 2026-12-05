@@ -62,8 +62,13 @@ pub enum InodeKind {
         /// repository's context reads a linked file's content.
         source: u32,
     },
-    /// A symbolic link under `write/`.
-    Symlink,
+    /// A symbolic link, local under `write/` or served from the immutable store.
+    Symlink {
+        address: Address,
+        size: u64,
+        local: bool,
+        source: u32,
+    },
 }
 
 // `source` fits in the room the variants leave. The size is pinned so that a new field cannot grow
@@ -89,7 +94,7 @@ impl InodeKind {
         match self {
             Self::Dir { .. } => IdentityKind::Dir,
             Self::File { .. } => IdentityKind::File,
-            Self::Symlink => IdentityKind::Symlink,
+            Self::Symlink { .. } => IdentityKind::Symlink,
         }
     }
 
@@ -111,14 +116,15 @@ impl InodeKind {
     /// The State this is read from, as [`Self::Dir`]'s `source` numbers it; 0 for a symlink.
     pub fn source(&self) -> u32 {
         match self {
-            Self::Dir { source, .. } | Self::File { source, .. } => *source,
-            Self::Symlink => 0,
+            Self::Dir { source, .. } | Self::File { source, .. } | Self::Symlink { source, .. } => {
+                *source
+            }
         }
     }
 
     /// Whether no write changes this: a link, or what a link serves.
     pub fn is_read_only(&self) -> bool {
-        self.is_link() || self.source() != 0
+        self.is_link() || self.source() != 0 || matches!(self, Self::Symlink { local: false, .. })
     }
 }
 
@@ -766,6 +772,20 @@ fn same_content(held: &InodeKind, wanted: &InodeKind) -> bool {
                 ..
             },
         ) => address == wanted_address && executable == wanted_executable,
+        (
+            InodeKind::Symlink {
+                address,
+                source,
+                local: false,
+                ..
+            },
+            InodeKind::Symlink {
+                address: wanted_address,
+                source: wanted_source,
+                local: false,
+                ..
+            },
+        ) => address == wanted_address && source == wanted_source,
         _ => false,
     }
 }

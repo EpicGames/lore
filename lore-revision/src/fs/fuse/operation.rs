@@ -6,6 +6,7 @@
 //! provider's own request handlers, as the same request through the kernel would, then drops
 //! what the kernel cached of the names and files it changed.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -82,6 +83,8 @@ use crate::state::SerializedBlocks;
 use crate::state::State;
 use crate::state::Stop;
 use crate::util::path::RelativePath;
+
+const MAX_HOST_SYMLINK_DEPTH: usize = 40;
 
 /// The most an instance write hands one WRITE handler call.
 const WRITE_CHUNK: usize = 1 << 20;
@@ -597,15 +600,18 @@ struct Located {
 }
 
 impl FuseOperation {
-    /// What the file at `path` holds, measured from `node`, the record a diff walk read of it:
-    /// a local-content node's host file under `write/`, read through a symbolic link as a path
-    /// named on its own is, and a tracked node's record. Nothing is resolved through a listing.
+    /// What the file at `path` holds, measured from `node`, the record a diff walk read of it: a
+    /// local file's host file under `write/`, a local symlink's entry, or a tracked node's record.
+    /// Nothing is resolved through a listing.
     pub(crate) async fn measure(
         &self,
         path: &RelativePath,
         node: &Node,
     ) -> Result<FileInfo, FsError> {
         if node.ext_flags().contains(NodeExtFlags::LocalContent) {
+            if node.ext_flags().contains(NodeExtFlags::Symlink) {
+                return self.info_at(path, false).await;
+            }
             let Some(host) = self.filesystem.host_file_path(path) else {
                 return Ok(FileInfo::NotExist);
             };
@@ -643,6 +649,70 @@ fn host_error(path: impl std::fmt::Display, error: &std::io::Error) -> FsError {
     FsError::internal(format!("reading '{path}' from write/: {error}"))
 }
 
+fn local_link_target_path(link: &RelativePath, target: &str) -> Result<RelativePath, FsError> {
+    if Path::new(target).is_absolute() || target.contains('\\') {
+        return Err(FsError::internal(format!(
+            "symbolic link '{link}' has an absolute or invalid target"
+        )));
+    }
+    let parent = link.parent_path();
+    let mut parts = parent
+        .as_str()
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    for component in target.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(FsError::internal(format!(
+                        "symbolic link '{link}' leaves its repository"
+                    )));
+                }
+            }
+            component if component.eq_ignore_ascii_case(".lore") => {
+                return Err(FsError::internal(format!(
+                    "symbolic link '{link}' targets repository metadata"
+                )));
+            }
+            component => parts.push(component.to_owned()),
+        }
+    }
+    let resolved = parts.join("/");
+    if resolved.is_empty() {
+        return Ok(RelativePath::new());
+    }
+    RelativePath::new_from_initial_path(resolved)
+        .map_err(|error| FsError::internal_with_context(error, "resolving a symbolic link target"))
+}
+
+fn relative_link_target(parent: &RelativePath, target: &RelativePath) -> String {
+    let parent = parent
+        .as_str()
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let target = target
+        .as_str()
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>();
+    let common = parent
+        .iter()
+        .zip(&target)
+        .take_while(|(left, right)| left.eq_ignore_ascii_case(right))
+        .count();
+    let mut components = vec![".."; parent.len() - common];
+    components.extend(target[common..].iter().copied());
+    if components.is_empty() {
+        ".".to_owned()
+    } else {
+        components.join("/")
+    }
+}
+
 /// Refuses `action` on a provider without `write/`.
 fn read_only<T>(action: &str) -> Result<T, FsError> {
     Err(NotSupported {
@@ -665,6 +735,13 @@ fn is_dir(entry: &ListingEntry) -> bool {
 fn file_info_of(entry: &ListingEntry, mtime: u64) -> FileInfo {
     if is_dir(entry) {
         FileInfo::Directory
+    } else if entry.flags & entry_flags::SYMLINK != 0 {
+        FileInfo::Symlink {
+            target_is_dir: entry.mode & NodeFileMode::SYMBOLIC_LINK_DIRECTORY != 0,
+            target_exists: true,
+            size: entry.size,
+            mtime,
+        }
     } else {
         FileInfo::File {
             executable: Some(entry.mode & NodeFileMode::Executable == NodeFileMode::Executable),
@@ -1549,23 +1626,123 @@ fn io_errno(error: &std::io::Error) -> Errno {
 }
 
 impl FuseOperation {
+    async fn local_symlink_target(
+        &self,
+        link_path: &RelativePath,
+        found: &SpelledEntry,
+    ) -> Result<(String, bool, bool), FsError> {
+        let host = self
+            .filesystem
+            .host_file_path(&found.spelled)
+            .ok_or_else(|| FileNotFound {
+                resource: link_path.to_string(),
+            })?;
+        let target = lore_io::IoDriver::global()
+            .read_link(host)
+            .await
+            .map_err(|error| host_error(link_path, &error))?;
+        let target = target.to_str().ok_or_else(|| {
+            FsError::internal(format!("symbolic link '{link_path}' has a non-text target"))
+        })?;
+        let target_path = local_link_target_path(&found.spelled, target)?;
+        let served = self.filesystem.served();
+        let target_entry = self
+            .filesystem
+            .spelled_entry_at_path(&served, &target_path)
+            .await
+            .map_err(|errno| errno_error(errno, &target_path))?;
+        let Some(target_entry) = target_entry else {
+            return Ok((target.to_owned(), false, false));
+        };
+        let normalized = relative_link_target(&found.spelled.parent_path(), &target_entry.spelled);
+        let mut chain_entry = target_entry;
+        let mut followed = HashSet::from([found.spelled.as_str().to_lowercase()]);
+        let target_is_dir = loop {
+            if chain_entry.entry.flags & entry_flags::SYMLINK == 0 {
+                break is_dir(&chain_entry.entry);
+            }
+            if chain_entry.entry.flags & entry_flags::LOCAL == 0 {
+                break chain_entry.entry.mode & NodeFileMode::SYMBOLIC_LINK_DIRECTORY != 0;
+            }
+            if followed.len() >= MAX_HOST_SYMLINK_DEPTH
+                || !followed.insert(chain_entry.spelled.as_str().to_lowercase())
+            {
+                return Err(FsError::internal(format!(
+                    "symbolic link '{link_path}' has a cyclic target"
+                )));
+            }
+            let host = self
+                .filesystem
+                .host_file_path(&chain_entry.spelled)
+                .ok_or_else(|| FileNotFound {
+                    resource: chain_entry.spelled.to_string(),
+                })?;
+            let chain_target = lore_io::IoDriver::global()
+                .read_link(host)
+                .await
+                .map_err(|error| host_error(link_path, &error))?;
+            let chain_target = chain_target.to_str().ok_or_else(|| {
+                FsError::internal(format!(
+                    "symbolic link '{}' has a non-text target",
+                    chain_entry.spelled
+                ))
+            })?;
+            let chain_path = local_link_target_path(&chain_entry.spelled, chain_target)?;
+            let Some(next) = self
+                .filesystem
+                .spelled_entry_at_path(&served, &chain_path)
+                .await
+                .map_err(|errno| errno_error(errno, &chain_path))?
+            else {
+                return Ok((target.to_owned(), false, false));
+            };
+            chain_entry = next;
+        };
+        Ok((normalized, target_is_dir, true))
+    }
+
     /// What the file at `path` is, as [`InstanceOperation::file_info`] reports it; nothing there
     /// where `as_spelled` asks for `path`'s spelling and the State spells it otherwise.
     async fn info_at(&self, path: &RelativePath, as_spelled: bool) -> Result<FileInfo, FsError> {
         if path.is_empty() {
             return Ok(FileInfo::Directory);
         }
-        let Some(located) = self
-            .located(path)
+        let Some(found) = self
+            .entry_at(path)
             .await?
-            .filter(|located| !as_spelled || located.spelled.as_str() == path.as_str())
+            .filter(|found| !as_spelled || found.spelled.as_str() == path.as_str())
         else {
             return Ok(FileInfo::NotExist);
         };
-        let entry = located.entry;
+        let entry = found.entry;
         if is_dir(&entry) {
             return Ok(FileInfo::Directory);
         }
+        if entry.flags & entry_flags::SYMLINK != 0 {
+            if entry.flags & entry_flags::LOCAL != 0 {
+                let (target, target_is_dir, target_exists) =
+                    self.local_symlink_target(path, &found).await?;
+                return Ok(FileInfo::Symlink {
+                    target_is_dir,
+                    target_exists,
+                    size: target.len() as u64,
+                    mtime: 0,
+                });
+            }
+            let served = self.filesystem.served();
+            let mtime = self
+                .filesystem
+                .scoped(self.filesystem.recorded_times().mtime_for(
+                    &served.repository,
+                    path,
+                    self.filesystem.base_time(),
+                ))
+                .await;
+            return Ok(file_info_of(&entry, mtime));
+        }
+        let located = self.located(path).await?.ok_or_else(|| FileNotFound {
+            resource: path.to_string(),
+        })?;
         if let Some(host) = located.host {
             return host_info(&host)
                 .await
@@ -1756,6 +1933,8 @@ impl InstanceOperation for FuseOperation {
                 listing,
                 index: 0,
                 host,
+                filesystem: self.filesystem.clone(),
+                path: path.clone(),
                 base_time,
                 mtimes,
             },
@@ -1770,6 +1949,26 @@ impl InstanceOperation for FuseOperation {
         self.reading
             .get_or_init(|| self.filesystem.begin_commit_read());
         let held = self.held_inode(path);
+        if let Some(found) = self.entry_at(path).await?
+            && found.entry.flags & entry_flags::SYMLINK != 0
+        {
+            if found.entry.flags & entry_flags::LOCAL != 0 {
+                let (target, _, _) = self.local_symlink_target(path, &found).await?;
+                let found = Located {
+                    entry: found.entry,
+                    node: found.node,
+                    dir: found.dir,
+                    spelled: found.spelled,
+                    host: None,
+                };
+                self.served.record(path, ServedFile::found(found, held));
+                return Ok(ContentSource::memory(Bytes::from(target.into_bytes())));
+            }
+            return Ok(ContentSource::virtual_immutable(
+                found.entry.address,
+                found.entry.size,
+            ));
+        }
         let Some(mut located) = self
             .located(path)
             .await?
@@ -2162,6 +2361,8 @@ pub struct FuseDirectoryListing {
     index: usize,
     /// Where the directory lives on the host, which local entries are read from.
     host: Option<PathBuf>,
+    filesystem: Arc<FuseFilesystem>,
+    path: RelativePath,
     base_time: u64,
     /// Each file's time by listing index; `None` while no path has a recorded time.
     mtimes: Option<Box<[u64]>>,
@@ -2170,7 +2371,6 @@ pub struct FuseDirectoryListing {
 impl FuseDirectoryListing {
     pub(crate) async fn next(&mut self) -> Option<Result<DirectoryEntry, FsError>> {
         loop {
-            // An ordinary clone's listing skips a symlink too (`crate::fs::os::file_list_item`).
             match self.next_with_untracked().await? {
                 Ok(ListedEntry::Tracked(entry)) => return Some(Ok(entry)),
                 Ok(ListedEntry::Untracked(_)) => {}
@@ -2194,7 +2394,37 @@ impl FuseDirectoryListing {
                 continue;
             };
             if entry.flags & entry_flags::SYMLINK != 0 {
-                return Some(Ok(ListedEntry::Untracked(name.to_string())));
+                let info = if entry.flags & entry_flags::LOCAL != 0 {
+                    let path = self.path.join(name);
+                    let operation = FuseOperation::new(self.filesystem.clone());
+                    let found = match operation.entry_at(&path).await {
+                        Ok(Some(found)) => found,
+                        Ok(None) => continue,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let (target, target_is_dir, target_exists) =
+                        match operation.local_symlink_target(&path, &found).await {
+                            Ok(target) => target,
+                            Err(error) => return Some(Err(error)),
+                        };
+                    FileInfo::Symlink {
+                        target_is_dir,
+                        target_exists,
+                        size: target.len() as u64,
+                        mtime: 0,
+                    }
+                } else {
+                    let mtime = self
+                        .mtimes
+                        .as_ref()
+                        .map_or(self.base_time, |mtimes| mtimes[index]);
+                    file_info_of(&entry, mtime)
+                };
+                return Some(Ok(ListedEntry::Tracked(DirectoryEntry {
+                    name: name.to_string(),
+                    info,
+                    name_hash: entry.name_hash,
+                })));
             }
             let info = if entry.flags & entry_flags::LOCAL != 0 && !is_dir(&entry) {
                 let Some(host) = &self.host else {

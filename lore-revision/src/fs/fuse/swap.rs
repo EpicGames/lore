@@ -218,7 +218,7 @@ fn plan_path(
     };
     let (stale, content_changed) = match (&entry.kind, after) {
         // Local content wins over whatever the target revision holds here.
-        (InodeKind::File { local: true, .. } | InodeKind::Symlink, _) => (false, false),
+        (InodeKind::File { local: true, .. } | InodeKind::Symlink { .. }, _) => (false, false),
         // A link a change reaches was placed again, and what it served goes with it: a lookup
         // enters the link the target holds afresh.
         (kind, _) if kind.is_read_only() => (true, false),
@@ -283,7 +283,7 @@ fn plan_view_change(plan: &mut SwapPlan, fs: &FuseFilesystem, repository: &Repos
             Some(entry)
                 if matches!(
                     entry.kind,
-                    InodeKind::File { local: true, .. } | InodeKind::Symlink
+                    InodeKind::File { local: true, .. } | InodeKind::Symlink { .. }
                 ) =>
             {
                 continue;
@@ -838,7 +838,7 @@ async fn kept_directories(
             // A link and what it serves are read from no node of the served State.
             ref kind if kind.is_read_only() => None,
             InodeKind::Dir { node, .. } => Some(node),
-            InodeKind::File { .. } | InodeKind::Symlink => None,
+            InodeKind::File { .. } | InodeKind::Symlink { .. } => None,
         }) {
             Some(Some(node)) => node,
             _ => continue,

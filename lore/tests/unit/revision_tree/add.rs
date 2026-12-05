@@ -822,15 +822,15 @@ fn an_entry_below_a_failed_entry_fails_as_its_parent_did() {
     assert_eq!(lost.strongest, EntryFailure::INTERNAL, "a task that died");
 }
 
-/// An entry's mode is stored and reported as given in bits 0 to 12, the caller's, and an entry
-/// setting any of bits 13 to 15, which Lore reserves, rejects the batch as an invalid argument,
+/// An entry's mode is stored and reported as given in bits 0 to 11, the caller's, and an entry
+/// setting any of bits 12 to 15, which Lore reserves, rejects the batch as an invalid argument,
 /// naming the entry and adding nothing.
 #[tokio::test]
 async fn add_stores_the_callers_mode_and_refuses_the_bits_lore_reserves() {
     let partition = Partition::from([0x89u8; 16]);
     let (handle, store_handle_id) = load_handle("add-mode-bits", partition).await;
 
-    for (index, mode) in [0o644u16, 0o755, 0x1FFF].into_iter().enumerate() {
+    for (index, mode) in [0o644u16, 0o755, 0x0FFF].into_iter().enumerate() {
         let id = 10 + index as u64;
         let name = format!("kept{index}.bin");
         let (status, events) = run_add(
@@ -850,7 +850,7 @@ async fn add_stores_the_callers_mode_and_refuses_the_bits_lore_reserves() {
         assert_eq!(node_info_event(&info).expect("node info").mode, mode);
     }
 
-    for (index, bit) in [0x2000u16, 0x4000, 0x8000].into_iter().enumerate() {
+    for (index, bit) in [0x1000u16, 0x2000, 0x4000, 0x8000].into_iter().enumerate() {
         let id = 50 + index as u64;
         let name = format!("refused{index}.bin");
         let (status, events) = run_add(

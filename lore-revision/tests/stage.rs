@@ -4196,6 +4196,7 @@ mod tests {
                 layout_of(&[
                     ("Dir_Net/A.txt", "-"),
                     ("Dir_Net/C.txt", "A"),
+                    ("Dir_Net/L", "A"),
                     ("Other.txt", "-")
                 ]),
                 "{label}"
@@ -9468,13 +9469,11 @@ mod tests {
 
     /// A tracked file the working tree holds as a symbolic link to a file, beside an untracked
     /// directory spelled apart from it that the ignore file excludes: under every case option a
-    /// stage of the root, and a dry run, stage the file's deletion, as they do without the
-    /// directory, and change nothing on disk. The link is not the file: it is never followed.
+    /// stage of the root, and a dry run, stage the link over the file, and change nothing on disk.
     #[cfg(unix)]
     #[tokio::test]
     #[allow(clippy::large_futures)]
-    async fn stage_of_a_tracked_file_held_as_a_link_beside_an_ignored_directory_stages_its_deletion()
-     {
+    async fn stage_of_a_tracked_file_held_as_a_link_beside_an_ignored_directory_stages_the_link() {
         if !spellings_coexist() {
             return;
         }
@@ -9507,9 +9506,9 @@ mod tests {
                             },
                         )
                         .await;
-                        let deleted =
-                            layout_of(&[(".loreignore", "-"), ("build", "D"), ("t.txt", "-")]);
-                        if !stage.staged || stage.tree != deleted || stage.before != stage.after {
+                        let linked =
+                            layout_of(&[(".loreignore", "-"), ("build", "M"), ("t.txt", "-")]);
+                        if !stage.staged || stage.tree != linked || stage.before != stage.after {
                             wrong.push(format!(
                                 "{} entries, {case_change:?}, dry run {}: staged {} {:?}, \
                                  error {:?}, disk changed {}",

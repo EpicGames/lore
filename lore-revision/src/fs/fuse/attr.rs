@@ -72,7 +72,7 @@ pub fn attr_for(entry: &InodeEntry, ctx: &AttrContext) -> Attr {
             size,
             u32::from(!entry.orphaned),
         ),
-        InodeKind::Symlink => (libc::S_IFLNK | 0o777, 0, 1),
+        InodeKind::Symlink { size, .. } => (libc::S_IFLNK | 0o777, size, 1),
     };
     let millis = recorded_or_base(entry.mtime, ctx.base_time);
     let (time, nanos) = (millis / 1000, (millis % 1000) as u32 * 1_000_000);
