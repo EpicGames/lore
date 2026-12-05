@@ -180,7 +180,10 @@ pub fn file_is_executable(metadata: &Metadata) -> bool {
 /// listing is read once and then served from the record to every walk that reaches the parent
 /// later; walks that reach it at the same time before it is recorded read it at most once each.
 /// Each directory is settled under the case option once per stage, by a walk holding the record's
-/// merge lock ([`Self::merging`]). Its own lock is held only to look an entry up or record it.
+/// merge lock ([`Self::merging`]), or by the staging of a path whose descent unified the directory
+/// with the tree's spelling, which records it without that lock
+/// ([`Self::record_settled_directory`]). Its own lock is held only to look an entry up or record
+/// it.
 #[derive(Default)]
 pub struct ResolvedPrefixes {
     prefixes: std::collections::HashMap<String, String>,
@@ -259,6 +262,22 @@ impl ResolvedPrefixes {
             .insert(path.to_owned(), spelling);
     }
 
+    /// Records that the directory at `directory`, as the tree spells it, settled under the case
+    /// option at `settled`, its path on disk ([`DirectorySpelling::Settled`]), every other spelling
+    /// of its name dropped from the listing recorded for its parent ([`Self::record_settled`]).
+    /// Answers what it recorded.
+    pub(crate) fn record_settled_directory(
+        &self,
+        directory: &str,
+        settled: &str,
+    ) -> DirectorySpelling {
+        let (parent, name) = settled.rsplit_once('/').unwrap_or(("", settled));
+        self.record_settled(parent, crate::hash::hash_string(name), name);
+        let spelling = DirectorySpelling::Settled(settled.to_owned());
+        self.record_directory_spelling(directory, spelling.clone());
+        spelling
+    }
+
     /// The spellings of the directory name folding to `fold` the directory at `parent` on disk
     /// holds, where the stage has read it ([`Self::record_listing`]).
     pub(crate) fn listed_spellings(&self, parent: &str, fold: u64) -> Option<Vec<String>> {
@@ -286,14 +305,18 @@ impl ResolvedPrefixes {
             .or_insert(listing);
     }
 
-    /// Drops every spelling of the directory name folding to `fold` other than `settled` from the
-    /// listing recorded for `parent`, once they were merged into it.
+    /// Leaves `settled` the one spelling of the directory name folding to `fold` in the listing
+    /// recorded for `parent`, once every other was merged into it or renamed to it.
     pub(crate) fn record_settled(&self, parent: &str, fold: u64, settled: &str) {
         let mut respellings = self.respellings.lock();
         let Some(listing) = respellings.listings.get_mut(parent) else {
             return;
         };
         listing.retain(|(listed, name)| *listed != fold || name == settled);
+        let at = listing.partition_point(|(listed, _)| *listed < fold);
+        if listing.get(at).is_none_or(|(listed, _)| *listed != fold) {
+            listing.insert(at, (fold, settled.to_owned()));
+        }
     }
 
     /// Whether the stage has settled every directory on the way to `path` that a lookup for

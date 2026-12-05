@@ -3791,6 +3791,22 @@ mod tests {
         files
     }
 
+    /// Whether `tree`, a staged layout, holds every path and every directory on the way to one
+    /// under one spelling, so no directory holds two nodes whose names fold to one.
+    fn one_spelling_per_folded_path(tree: &[(String, &'static str)]) -> bool {
+        let mut spelled = std::collections::BTreeMap::new();
+        for (path, _) in tree {
+            let path = path.trim_end_matches('/');
+            for (end, _) in path.match_indices('/').chain([(path.len(), "")]) {
+                let held = &path[..end];
+                if *spelled.entry(held.to_lowercase()).or_insert(held) != held {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// The tree `committed` builds: each path with `-`.
     fn unchanged(committed: Layout<'_>) -> Vec<(String, &'static str)> {
         let mut tree: Vec<(String, &'static str)> = committed
@@ -8010,6 +8026,298 @@ mod tests {
                             globals.force, scan.tree
                         ));
                     }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        })
+        .await;
+    }
+
+    /// A forced stage with a scan of targets that spell one tracked directory in two cases, beside
+    /// another tracked directory the working tree holds only under another spelling, or under
+    /// both, with a target below it the working tree does not hold: each directory takes the
+    /// spelling the case option takes ([`stage::StageCaseChange::Keep`] the tree's,
+    /// [`stage::StageCaseChange::Rename`] the one that differs from it), any other spelling merged
+    /// into it, the files given are staged below it and the absent target is staged deleted.
+    /// The layouts place the directory the stage unifies directly below the directory read for
+    /// another spelling, below it when that directory lies deeper, two levels below it, and above
+    /// another directory it unifies, and leave the absent target alone below it or replace it by a
+    /// file the working tree holds. Each stage succeeds, holds one node per name folded to lower
+    /// case, and loses no file.
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn stage_of_an_absent_target_below_a_directory_the_stage_respelled_stages_its_deletion() {
+        if !spellings_coexist() {
+            return;
+        }
+        in_execution(async {
+            /// A case option, the layout committed, the layout on disk, the targets, the tree the
+            /// stage stages and the files it leaves on disk.
+            type RespelledLayout<'a> = (
+                stage::StageCaseChange,
+                Layout<'a>,
+                Layout<'a>,
+                &'a [&'a str],
+                Vec<(String, &'static str)>,
+                Layout<'a>,
+            );
+            use stage::StageCaseChange::Keep;
+            use stage::StageCaseChange::Rename;
+            let committed: Layout<'_> = &[
+                ("c/snobro/a.txt", "a"),
+                ("c/snobro/b.txt", "b"),
+                ("c/tubeman/a.txt", "t"),
+                ("c/tubeman/gone.txt", "g"),
+            ];
+            let nested: Layout<'_> = &[
+                ("c/x/snobro/a.txt", "a"),
+                ("c/x/snobro/b.txt", "b"),
+                ("c/x/tubeman/a.txt", "t"),
+                ("c/x/tubeman/gone.txt", "g"),
+            ];
+            let below: Layout<'_> = &[
+                ("c/snobro/a.txt", "a"),
+                ("c/snobro/b.txt", "b"),
+                ("c/x/tubeman/a.txt", "t"),
+                ("c/x/tubeman/gone.txt", "g"),
+            ];
+            let inner: Layout<'_> = &[
+                ("c/snobro/a.txt", "a"),
+                ("c/snobro/b.txt", "b"),
+                ("c/tubeman/sub/a.txt", "t"),
+                ("c/tubeman/sub/gone.txt", "g"),
+            ];
+            let with_other: Layout<'_> = &[
+                ("c/snobro/a.txt", "a"),
+                ("c/snobro/b.txt", "b"),
+                ("c/tubeman/a.txt", "t"),
+                ("c/tubeman/gone.txt", "g"),
+                ("c/tubeman/other.txt", "o"),
+            ];
+            let layouts: [RespelledLayout<'_>; 8] = [
+                (
+                    Keep,
+                    committed,
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/Snobro/b.txt", "b"),
+                        ("c/Tubeman/a.txt", "t"),
+                    ],
+                    &[
+                        "c/snobro/a.txt",
+                        "c/Snobro/b.txt",
+                        "c/Tubeman/a.txt",
+                        "c/Tubeman/gone.txt",
+                    ],
+                    layout_of(&[
+                        ("c/snobro/a.txt", "M"),
+                        ("c/snobro/b.txt", "M"),
+                        ("c/tubeman/a.txt", "M"),
+                        ("c/tubeman/gone.txt", "D"),
+                    ]),
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/snobro/b.txt", "b"),
+                        ("c/tubeman/a.txt", "t"),
+                    ],
+                ),
+                (
+                    Keep,
+                    with_other,
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/Snobro/b.txt", "b"),
+                        ("c/Tubeman/a.txt", "t"),
+                        ("c/Tubeman/other.txt", "o"),
+                    ],
+                    &[
+                        "c/snobro/a.txt",
+                        "c/Snobro/b.txt",
+                        "c/Tubeman/a.txt",
+                        "c/Tubeman/other.txt",
+                    ],
+                    layout_of(&[
+                        ("c/snobro/a.txt", "M"),
+                        ("c/snobro/b.txt", "M"),
+                        ("c/tubeman/a.txt", "M"),
+                        ("c/tubeman/gone.txt", "-"),
+                        ("c/tubeman/other.txt", "M"),
+                    ]),
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/snobro/b.txt", "b"),
+                        ("c/tubeman/a.txt", "t"),
+                        ("c/tubeman/other.txt", "o"),
+                    ],
+                ),
+                (
+                    Keep,
+                    committed,
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/Snobro/b.txt", "b"),
+                        ("c/Tubeman/a.txt", "t"),
+                    ],
+                    &["c/snobro/a.txt", "c/Snobro/b.txt", "c/Tubeman/gone.txt"],
+                    layout_of(&[
+                        ("c/snobro/a.txt", "M"),
+                        ("c/snobro/b.txt", "M"),
+                        ("c/tubeman/a.txt", "-"),
+                        ("c/tubeman/gone.txt", "D"),
+                    ]),
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/snobro/b.txt", "b"),
+                        ("c/tubeman/a.txt", "t"),
+                    ],
+                ),
+                (
+                    Keep,
+                    nested,
+                    &[
+                        ("c/x/snobro/a.txt", "a"),
+                        ("c/x/Snobro/b.txt", "b"),
+                        ("c/x/Tubeman/a.txt", "t"),
+                    ],
+                    &[
+                        "c/x/snobro/a.txt",
+                        "c/x/Snobro/b.txt",
+                        "c/x/Tubeman/a.txt",
+                        "c/x/Tubeman/gone.txt",
+                    ],
+                    layout_of(&[
+                        ("c/x/snobro/a.txt", "M"),
+                        ("c/x/snobro/b.txt", "M"),
+                        ("c/x/tubeman/a.txt", "M"),
+                        ("c/x/tubeman/gone.txt", "D"),
+                    ]),
+                    &[
+                        ("c/x/snobro/a.txt", "a"),
+                        ("c/x/snobro/b.txt", "b"),
+                        ("c/x/tubeman/a.txt", "t"),
+                    ],
+                ),
+                (
+                    Keep,
+                    below,
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/Snobro/b.txt", "b"),
+                        ("c/x/Tubeman/a.txt", "t"),
+                    ],
+                    &[
+                        "c/snobro/a.txt",
+                        "c/Snobro/b.txt",
+                        "c/x/Tubeman/a.txt",
+                        "c/x/Tubeman/gone.txt",
+                    ],
+                    layout_of(&[
+                        ("c/snobro/a.txt", "M"),
+                        ("c/snobro/b.txt", "M"),
+                        ("c/x/tubeman/a.txt", "M"),
+                        ("c/x/tubeman/gone.txt", "D"),
+                    ]),
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/snobro/b.txt", "b"),
+                        ("c/x/tubeman/a.txt", "t"),
+                    ],
+                ),
+                (
+                    Keep,
+                    inner,
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/Snobro/b.txt", "b"),
+                        ("c/Tubeman/Sub/a.txt", "t"),
+                    ],
+                    &[
+                        "c/snobro/a.txt",
+                        "c/Snobro/b.txt",
+                        "c/Tubeman/Sub/a.txt",
+                        "c/Tubeman/Sub/gone.txt",
+                    ],
+                    layout_of(&[
+                        ("c/snobro/a.txt", "M"),
+                        ("c/snobro/b.txt", "M"),
+                        ("c/tubeman/sub/a.txt", "M"),
+                        ("c/tubeman/sub/gone.txt", "D"),
+                    ]),
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/snobro/b.txt", "b"),
+                        ("c/tubeman/sub/a.txt", "t"),
+                    ],
+                ),
+                (
+                    Keep,
+                    committed,
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/Snobro/b.txt", "b"),
+                        ("c/Tubeman/a.txt", "t"),
+                        ("c/tubeman/x.txt", "x"),
+                    ],
+                    &[
+                        "c/snobro/a.txt",
+                        "c/Snobro/b.txt",
+                        "c/Tubeman/a.txt",
+                        "c/Tubeman/gone.txt",
+                    ],
+                    layout_of(&[
+                        ("c/snobro/a.txt", "M"),
+                        ("c/snobro/b.txt", "M"),
+                        ("c/tubeman/a.txt", "M"),
+                        ("c/tubeman/gone.txt", "D"),
+                    ]),
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/snobro/b.txt", "b"),
+                        ("c/tubeman/a.txt", "t"),
+                        ("c/tubeman/x.txt", "x"),
+                    ],
+                ),
+                (
+                    Rename,
+                    committed,
+                    &[
+                        ("c/snobro/a.txt", "a"),
+                        ("c/Snobro/b.txt", "b"),
+                        ("c/Tubeman/a.txt", "t"),
+                        ("c/tubeman/x.txt", "x"),
+                    ],
+                    &[
+                        "c/snobro/a.txt",
+                        "c/Snobro/b.txt",
+                        "c/Tubeman/a.txt",
+                        "c/Tubeman/gone.txt",
+                    ],
+                    layout_of(&[
+                        ("c/Snobro/a.txt", "M"),
+                        ("c/Snobro/b.txt", "M"),
+                        ("c/Tubeman/a.txt", "M"),
+                        ("c/Tubeman/gone.txt", "D"),
+                    ]),
+                    &[
+                        ("c/Snobro/a.txt", "a"),
+                        ("c/Snobro/b.txt", "b"),
+                        ("c/Tubeman/a.txt", "t"),
+                        ("c/Tubeman/x.txt", "x"),
+                    ],
+                ),
+            ];
+            let mut wrong = Vec::new();
+            for (row, (case_change, committed, on_disk, given, tree, disk)) in
+                layouts.into_iter().enumerate()
+            {
+                let stage =
+                    stage_layout(committed, on_disk, given, case_change, true, forced()).await;
+                if !stage.staged
+                    || stage.tree != tree
+                    || !one_spelling_per_folded_path(&stage.tree)
+                    || files_on_disk(&stage) != expected_on_disk(disk)
+                {
+                    wrong.push(format!("{row}, {case_change:?} {given:?}: {stage:?}"));
                 }
             }
             assert!(wrong.is_empty(), "{wrong:#?}");

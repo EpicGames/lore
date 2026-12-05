@@ -781,6 +781,7 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
                     options,
                     &stats,
                     link_tracker.as_ref(),
+                    prefixes.as_deref(),
                 )
                 .await?
             {
@@ -1903,10 +1904,7 @@ async fn recorded_directory_spelling(
         return Ok(spelling);
     }
     let settled = settle_spellings(operation, parent, &spellings, Some(name), case_change).await?;
-    checked.record_settled(parent.as_str(), hash::hash_string(name), &settled);
-    let spelling = util::fs::DirectorySpelling::Settled(parent.join(&settled).as_str().to_owned());
-    checked.record_directory_spelling(directory, spelling.clone());
-    Ok(spelling)
+    Ok(checked.record_settled_directory(directory, parent.join(&settled).as_str()))
 }
 
 /// The spellings of the directory `name` the directory `parent` on disk holds, from its listing as
@@ -2227,6 +2225,11 @@ impl StageDescent {
     /// either side is left to the commit, which takes the deletion of a node marked dirty as
     /// deleted beside a staged one of its name.
     ///
+    /// A directory the case option unified with the tree's spelling on disk is recorded as settled
+    /// at the path it then stands at in `checked`, the stage's record, where given
+    /// ([`util::fs::ResolvedPrefixes::record_settled_directory`]), so no later lookup of the stage
+    /// settles it again from a listing read before.
+    ///
     /// Its own future: inline, what a step holds across its awaits would be reserved in the
     /// directory walk's state of [`stage_filesystem_path_reaching`].
     #[allow(clippy::too_many_arguments)]
@@ -2239,6 +2242,7 @@ impl StageDescent {
         options: StageOptions,
         stats: &Arc<StageStats>,
         link_tracker: Option<&Arc<crate::link::LinkTracker>>,
+        checked: Option<&util::fs::ResolvedPrefixes>,
     ) -> Result<Option<NodeLink>, StageError> {
         while !remainder_path.is_empty() {
             let is_final_component = remainder_path.parent().is_none();
@@ -2302,6 +2306,7 @@ impl StageDescent {
                 added,
                 prepended: _,
                 marked_added,
+                unified,
             } = stage_node_from_metadata(
                 operation,
                 NodeMapping {
@@ -2345,6 +2350,15 @@ impl StageDescent {
                     .forward::<StageError>("Failed to resolve node name")?;
                 self.absolute_path.push(&*final_name);
                 self.relative_path.push(&final_name);
+            }
+            if unified
+                && current_info.is_dir()
+                && let Some(checked) = checked
+            {
+                checked.record_settled_directory(
+                    self.relative_path.as_str(),
+                    self.relative_path.as_str(),
+                );
             }
 
             let parent = (self.node, self.states);
@@ -4780,6 +4794,10 @@ pub(crate) struct StagedChild {
     /// Whether the stage found the child's node marked dirty as added and not staged, as a dirty
     /// mark of a type change leaves the node it adds beside the node it replaces.
     pub marked_added: bool,
+    /// Whether the stage unified the spelling the file system holds the child under with the
+    /// tree's, as the case option asks: renamed or merged into the tree's under `Keep`, or the
+    /// tree's merged into it under `Rename`.
+    pub unified: bool,
 }
 
 impl StagedChild {
@@ -4791,6 +4809,7 @@ impl StagedChild {
             prepended: false,
             added: false,
             marked_added: false,
+            unified: false,
         }
     }
 }
@@ -5180,6 +5199,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             prepended: false,
             added: false,
             marked_added: false,
+            unified: false,
         });
     }
 
@@ -5434,6 +5454,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             prepended: true,
             added: info.is_dir(),
             marked_added: false,
+            unified: false,
         });
     }
 
@@ -5490,6 +5511,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         }
     };
 
+    let mut unified = false;
     if let Some(node_name) = case_mismatch {
         match options.case_change {
             StageCaseChange::Keep => {
@@ -5505,6 +5527,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                 let to_path = relative_path.join(&name);
 
                 unify_case(operation, &from_path, &to_path).await?;
+                unified = true;
             }
             StageCaseChange::Rename => {
                 // Stage a rename operation, updating the repository to match the file system
@@ -5528,6 +5551,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                         "Case rename: old path {old_path} still exists alongside {new_path}, unifying file system"
                     );
                     unify_case(operation, &old_path, &new_path).await?;
+                    unified = true;
                 }
 
                 from_path = Some(relative_path.join(&node_name).to_string());
@@ -5735,6 +5759,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         prepended: false,
         added,
         marked_added: node.is_dirty_add() && !node.is_staged(),
+        unified,
     })
 }
 
