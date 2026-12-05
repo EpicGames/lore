@@ -1993,7 +1993,8 @@ The server's atomicity guarantee depends on validating every push end-to-end bef
 advancing the latest pointer: graph integrity (the revision's immediate parents resolve),
 partition membership (every referenced fragment is present in the session's partition),
 revision-state consistency (all tree fragments resolve), and node names (each name the revision
-introduces against its first parent passes the rules a client applies when it stores a name). If
+introduces against its first parent, or for a fast-forward merge against the revision the move
+starts from, passes the rules a client applies when it stores a name). If
 validation fails, the fragments may already be in the immutable store but the latest pointer is
 not advanced; the new revision is not visible to anyone.
 

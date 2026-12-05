@@ -1598,7 +1598,8 @@ async fn prepare_push(
 
     check_request_cancelled()?;
     // Verified against the revision the move starts from, as any revisions between reach the latest
-    // too. Without this check a client could reference fragments that were never fully uploaded.
+    // too. Without this check a client could reference fragments that were never fully uploaded, or
+    // bring in a node name the store rules refuse.
     let from_own_parent = {
         let from = match head_move {
             HeadMove::Store if !force => loaded.head,
@@ -1636,7 +1637,7 @@ async fn prepare_push(
 }
 
 /// Loads the parent states of `state` and, where `verify`, verifies that every fragment it
-/// introduces against them exists. Then refuses a node name it introduces against its first parent
+/// introduces against them exists, then refuses a node name it introduces against its first parent
 /// that the store rules refuse ([`refuse_introduced_names`]).
 async fn verify_incoming_fragments(
     repository: Arc<RepositoryContext>,
@@ -1652,8 +1653,8 @@ async fn verify_incoming_fragments(
 
     let other = load_other_parent_state(repository.clone(), &state).await?;
 
-    let verified = if verify {
-        verify_fragments(
+    if verify {
+        let verified = verify_fragments(
             repository.clone(),
             local_tier,
             parent.clone(),
@@ -1661,29 +1662,27 @@ async fn verify_incoming_fragments(
             state.clone(),
             report,
         )
-        .await
-    } else {
-        Ok(())
-    };
-    let verified = match verified {
-        Ok(()) => refuse_introduced_names(&repository, &state, &parent).await,
-        failed => failed,
-    };
-    record_verification(report, verified)?;
+        .await;
+        let verified = match verified {
+            Ok(()) => refuse_introduced_names(&repository, &state, &parent).await,
+            failed => failed,
+        };
+        record_verification(report, verified)?;
+    }
 
     Ok(VerifiedParents { parent, other })
 }
 
-/// Fails as `INVALID_ARGUMENT`, naming the entry, where `state` introduces against `parent`, its
-/// first parent, a node name the store rules refuse
+/// Fails as `INVALID_ARGUMENT`, naming the entry, where `state` introduces against `from`, the
+/// revision its fragments are verified against, a node name the store rules refuse
 /// ([`introduced_names::first_refused_introduced_name`]). Runs once every fragment of `state` is
 /// known to be stored, so a missing fragment is reported as missing.
 async fn refuse_introduced_names(
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
-    parent: &Arc<State>,
+    from: &Arc<State>,
 ) -> Result<(), Status> {
-    let refused = introduced_names::first_refused_introduced_name(repository, state, parent)
+    let refused = introduced_names::first_refused_introduced_name(repository, state, from)
         .await
         .filter_cancelled()?
         .filter_slow_down()?
@@ -1711,7 +1710,8 @@ fn record_verification(
     verified
 }
 
-/// Verifies that every fragment `state` introduces against the revision `against` exists.
+/// Verifies that every fragment `state` introduces against the revision `against` exists, then
+/// refuses a node name it introduces against it that the store rules refuse.
 ///
 /// Boxed by its caller as a cold path.
 async fn verify_fragments_against(
@@ -1727,7 +1727,16 @@ async fn verify_fragments_against(
         .warn_map_err(|err| {
             Status::internal(format!("Failed to load the state to verify against: {err}"))
         })?;
-    verify_fragments(repository, local_tier, from, None, state, report).await
+    verify_fragments(
+        repository.clone(),
+        local_tier,
+        from.clone(),
+        None,
+        state.clone(),
+        report,
+    )
+    .await?;
+    refuse_introduced_names(&repository, &state, &from).await
 }
 
 /// Stores the verified incoming revision as the latest revision of `branch`, retrying while

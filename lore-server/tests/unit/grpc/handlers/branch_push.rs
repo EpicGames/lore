@@ -3643,4 +3643,99 @@ mod refused_names {
         })
         .await;
     }
+
+    /// A fast-forward merge push of a revision two ahead, whose first revision introduces a refused
+    /// name, fails both onto an unmoved latest, where it is stored, and onto a moved one, where it
+    /// is merged. The latest stays where it was.
+    #[tokio::test]
+    async fn a_fast_forward_merge_push_of_a_refused_name_below_the_pushed_revision_fails() {
+        with_branch(|repository, branch| async move {
+            let base = revision(
+                &repository,
+                branch,
+                Hash::default(),
+                Hash::default(),
+                &["keep.txt"],
+                &[],
+            )
+            .await;
+            let base = push_revision(&repository, branch, base)
+                .await
+                .expect("the first push")
+                .revision;
+            let moved = revision(
+                &repository,
+                branch,
+                base,
+                Hash::default(),
+                &["other.txt"],
+                &[],
+            )
+            .await;
+            for move_latest in [false, true] {
+                if move_latest {
+                    push_revision(&repository, branch, moved)
+                        .await
+                        .expect("move the latest");
+                }
+                let held = latest(&repository, branch).await;
+                let first = revision(
+                    &repository,
+                    branch,
+                    base,
+                    Hash::default(),
+                    &["new.txt"],
+                    &[("new.txt", b"a/b")],
+                )
+                .await;
+                let tip = revision(
+                    &repository,
+                    branch,
+                    first,
+                    Hash::default(),
+                    &["tip.txt"],
+                    &[],
+                )
+                .await;
+                let Err(status) = push_fast_forward_merge(&repository, branch, tip).await else {
+                    panic!("the push must fail, latest moved: {move_latest}");
+                };
+                assert_eq!(
+                    status.code(),
+                    Code::InvalidArgument,
+                    "latest moved: {move_latest}"
+                );
+                assert_eq!(
+                    latest(&repository, branch).await,
+                    held,
+                    "latest moved: {move_latest}"
+                );
+            }
+        })
+        .await;
+    }
+
+    async fn push_fast_forward_merge(
+        repository: &Arc<RepositoryContext>,
+        branch: BranchId,
+        revision: Hash,
+    ) -> Result<PushResult, tonic::Status> {
+        push(
+            repository.clone(),
+            None,
+            branch,
+            revision,
+            crate::util::test_support::PUSH_ANY,
+            false,
+            true,
+            DEFAULT_HISTORY_STEP_SIZE,
+            RevisionListAcceleration::default(),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
+        )
+        .await
+    }
 }
