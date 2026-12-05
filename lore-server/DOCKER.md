@@ -100,6 +100,20 @@ docker run \
   loreserver
 ```
 
+### Docker Compose
+
+A minimal [`compose.example.yaml`](./compose.example.yaml) is included for local filesystem storage.
+From the repository root, start it with:
+
+```sh
+docker compose -f lore-server/compose.example.yaml up -d
+```
+
+The example publishes the gRPC, QUIC, and HTTP ports and stores `/data` in the `lore-data` named
+volume. Stop the container with `docker compose -f lore-server/compose.example.yaml down`; add `-v`
+only when you intend to delete the stored data. The same authorization, certificate, and image
+platform caveats described above apply.
+
 ## Ports
 
 | Port  | Protocol | Service        |
