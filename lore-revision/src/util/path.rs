@@ -1503,6 +1503,15 @@ impl RelativePathBuf {
         self.path_lower.reserve(additional);
     }
 
+    /// Holds `path`, copying both of its views into the strings this buffer already has, so a
+    /// buffer reused for path after path grows only for a longer one.
+    pub fn assign(&mut self, path: &RelativePath) {
+        self.path.clear();
+        self.path.push_str(path.as_str());
+        self.path_lower.clear();
+        self.path_lower.push_str(path.as_lowercase_str());
+    }
+
     /// Reset both `path` and `path_lower` to empty.
     pub fn clear(&mut self) {
         self.path.clear();

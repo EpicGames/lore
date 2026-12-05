@@ -1205,13 +1205,13 @@ warm-up also logs one debug line of its own; the cache runs inside the warm-ups 
     it, and otherwise under a cache get permit, fetched and stored; its name table address is read
     from its content, so it is expanded once. A fetch that fails is counted, and a failed node
     block's name table is not fetched.
-  - `<n>`: the discovery walk of cloning with the view filter (`BlockDiscoverDispatcher`,
-    `repository/clone.rs`), entering directories down to `n` levels below the root, so that
-    every directory above that depth lists locally. The walk follows every node's sibling link, so
-    every block holding an entry of a directory it enters loads, and reads and filters the names
-    of directories alone. Blocks load through `block_with_nametable`, as a listing loads them, at
-    most 64 at a time (`warm_tree`, `repository/clone.rs`). `all` walks the whole view; `0`
-    turns the tree part off.
+  - `<n>`: the per-block walk that cloning with root files walks its dependencies with
+    (`BlockDiscoverDispatcher`, `repository/clone.rs`), here with the view filter, entering
+    directories down to `n` levels below the root, so that every directory above that depth lists
+    locally. The walk follows every node's sibling link, so every block holding an entry of a
+    directory it enters loads, and reads and filters the names of directories alone. Blocks load
+    through `block_with_nametable`, as a listing loads them, at most 64 at a time (`warm_tree`,
+    `repository/clone.rs`). `all` walks the whole view; `0` turns the tree part off.
   - Once a swap supersedes the revision the prefetch started on, `blocks` starts no further block
     and the walk no further load (`prefetch_tree`, `prefetch.rs`; `StopWhen`,
     `repository/prefetch.rs`).

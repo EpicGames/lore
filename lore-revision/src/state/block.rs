@@ -3298,14 +3298,7 @@ impl NodeBlock {
         &self,
         node_id: NodeID,
     ) -> Result<Option<NodeNameLock>, NodeNameError> {
-        match self.node_name_ref(node_id) {
-            Ok(name) => Ok(Some(name)),
-            Err(err) if err.is_invalid_arguments() => {
-                lore_warn!("Skipping node {node_id} with invalid name: {err}");
-                Ok(None)
-            }
-            Err(err) => Err(err),
-        }
+        skip_refused_name(self.node_name_ref(node_id), node_id)
     }
 
     /// The address of the block's name table fragment, for prefetching it in bulk.
@@ -3924,6 +3917,48 @@ impl NodeNames<'_> {
     }
 }
 
+/// The name `read` answered for the node `node_id`, or `None` where the read path refuses the
+/// name, logged as the node being skipped. Called once the block's guard is released, so the
+/// warning is logged without it, as [`NodeBlock::node_name_ref_or_skip`] logs it.
+pub(crate) fn skip_refused_name<T>(
+    read: Result<T, NodeNameError>,
+    node_id: NodeID,
+) -> Result<Option<T>, NodeNameError> {
+    match read {
+        Ok(name) => Ok(Some(name)),
+        Err(err) if err.is_invalid_arguments() => {
+            #[cfg(feature = "test-util")]
+            skipped_names::record(node_id);
+            lore_warn!("Skipping node {node_id} with invalid name: {err}");
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// A test point: passes the node of each name [`skip_refused_name`] skips, as it logs the warning,
+/// to the function a test set. Built only for tests.
+#[cfg(feature = "test-util")]
+pub mod skipped_names {
+    use std::sync::Mutex;
+
+    use super::NodeID;
+
+    static WATCHER: Mutex<Option<fn(NodeID)>> = Mutex::new(None);
+
+    /// Sets the function each skipped name's node is passed to, or none.
+    pub fn watch(watcher: Option<fn(NodeID)>) {
+        *WATCHER.lock().expect("the watcher") = watcher;
+    }
+
+    /// Passes `node_id` to the function set, if any.
+    pub(super) fn record(node_id: NodeID) {
+        if let Some(watcher) = *WATCHER.lock().expect("the watcher") {
+            watcher(node_id);
+        }
+    }
+}
+
 impl NodeBlockRuntimeData {
     /// Whether a name of `length` bytes stores over the name the table holds at `offset`, of
     /// `held` bytes.
@@ -4439,6 +4474,11 @@ mod test_util {
         /// Whether the block is registered for the State's next save. For tests.
         pub fn is_registered(&self) -> bool {
             self.registered.load(Ordering::Acquire)
+        }
+
+        /// Whether a guard of the block's data is held, to read or to write. For tests.
+        pub fn is_locked_for_tests(&self) -> bool {
+            self.data.is_locked()
         }
 
         /// A read lock that can be held across an await. See [`NodeBlockOwnedReader`].

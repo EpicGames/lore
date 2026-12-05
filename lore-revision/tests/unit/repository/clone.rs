@@ -38,6 +38,8 @@ use lore_revision::repository::clone::*;
 use lore_revision::repository::prefetch::StopWhen;
 use lore_revision::stage::stage_single_node;
 use lore_revision::state::State;
+use lore_revision::test_util::DiscoveryStep;
+use lore_revision::test_util::step_discovery;
 use lore_revision::util::path::RelativePath;
 use lore_storage::StoreError;
 use lore_storage::hash::hash_string;
@@ -405,9 +407,9 @@ fn empty_directory_node() -> Node {
 }
 
 /// A state holding at its root `count` empty directories and as many files whose content no store
-/// holds, named so that directories and files alternate in any order of names. Discovery creates
-/// each empty directory as it reaches it, which keeps it walking the tree while writing the files
-/// fails.
+/// holds, named so that directories and files alternate in any order of names. The walk hands out
+/// each empty directory to create among the files, so it goes on walking and writing while
+/// writing the files fails.
 async fn state_of_unwritable_files(
     repository: &Arc<RepositoryContext>,
     count: usize,
@@ -438,8 +440,8 @@ async fn state_of_unwritable_files(
     state
 }
 
-/// A clone with unavailable content reports the missing address even when discovery spans
-/// many blocks and more files than the work channel can hold.
+/// Cloning with unavailable content reports the missing address even when the walk spans many
+/// blocks and more files than a walker posts at once.
 #[tokio::test]
 async fn a_clone_reports_missing_content_across_many_blocks() {
     LORE_CONTEXT
@@ -472,13 +474,15 @@ async fn a_clone_reports_missing_content_across_many_blocks() {
         .await;
 }
 
-/// A clone whose root file the revision does not hold reports the file as not found.
+/// Cloning with a root file the revision does not hold reports the file as not found, and marks
+/// discovery complete.
 #[tokio::test]
 async fn a_clone_reports_a_missing_root_file_as_not_found() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             let temp = TempDir::new("lore-clone-missing-root-file-");
             let repository = working_tree_repository(temp.path()).await;
+            let stats = Arc::<CloneStats>::default();
             let ctx = CloneContext {
                 operation: repository
                     .file_system()
@@ -491,7 +495,7 @@ async fn a_clone_reports_a_missing_root_file_as_not_found() {
                     root_files: vec!["missing.txt".to_string()],
                     ..Default::default()
                 }),
-                stats: Arc::default(),
+                stats: stats.clone(),
                 modified_times: Arc::default(),
             };
 
@@ -500,6 +504,81 @@ async fn a_clone_reports_a_missing_root_file_as_not_found() {
                 .expect_err("the root file is missing");
 
             assert!(error.is_file_not_found(), "{error:?}");
+            assert!(stats.discovery.complete.load(Ordering::Relaxed));
+        })
+        .await;
+}
+
+/// The work channel of cloning with root files stays open until discovery is marked complete:
+/// parked after its walk and before it marks itself complete, discovery still holds the
+/// channel's sender.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_file_discovery_is_complete_before_its_work_channel_closes() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let temp = TempDir::new("lore-clone-root-files-complete-");
+            let repository = working_tree_repository(temp.path()).await;
+            let state = State::new();
+            stage_single_node(
+                repository.clone(),
+                state.clone(),
+                relative_path("root.txt"),
+                file_node(b"root"),
+                Arc::default(),
+                None,
+                FilterMode::Full,
+            )
+            .await
+            .expect("stage the root file");
+            let ctx = CloneContext {
+                operation: repository
+                    .file_system()
+                    .begin_operation()
+                    .await
+                    .expect("Starting test operation"),
+                repository,
+                state,
+                options: Arc::new(CloneOptions {
+                    root_files: vec!["root.txt".to_string()],
+                    ..Default::default()
+                }),
+                stats: Arc::default(),
+                modified_times: Arc::default(),
+            };
+            let stats = ctx.stats.clone();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<CloneWorkItem>(4);
+            let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel();
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let discovery =
+                step_discovery(reached_tx, resume.clone(), discover_dependencies(ctx, tx));
+            let check = async {
+                let step = reached.recv().await;
+                let open_while_parked = !rx.is_closed();
+                let complete_while_parked = stats.discovery.complete.load(Ordering::Relaxed);
+                resume.notify_one();
+                let mut received = 0;
+                while rx.recv().await.is_some() {
+                    received += 1;
+                }
+                (step, open_while_parked, complete_while_parked, received)
+            };
+
+            let (walked, (step, open_while_parked, complete_while_parked, received)) =
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    tokio::join!(discovery, check)
+                })
+                .await
+                .expect("discovery finishes");
+
+            walked.expect("discovery succeeds");
+            assert_eq!(step, Some(DiscoveryStep::Walked));
+            assert!(!complete_while_parked);
+            assert!(
+                open_while_parked,
+                "the channel closed before discovery was complete"
+            );
+            assert_eq!(received, 1);
+            assert!(stats.discovery.complete.load(Ordering::Relaxed));
         })
         .await;
 }
@@ -2444,9 +2523,9 @@ mod priorities {
     /// A revision of the empty files and the directories `entries` name, stored in an in-memory
     /// store, with the dependency of each `(file, dependency)` of `dependencies` recorded, and read
     /// back through a store that records the scope each get it answers runs in. Answers the
-    /// repository, its working tree, the state read back and the scopes recorded since. The files
-    /// have no content, so every get the state's walks make loads a node block, a name table or
-    /// file metadata.
+    /// repository, its working tree, the state read back, the scopes recorded since and the
+    /// revision. The files have no content, so every get the state's walks make loads a node
+    /// block, a name table or file metadata.
     async fn revision_recording_scopes(
         entries: impl IntoIterator<Item = String>,
         dependencies: &[(&str, &str)],
@@ -2455,6 +2534,7 @@ mod priorities {
         TempDir,
         Arc<State>,
         Arc<parking_lot::Mutex<Vec<Priority>>>,
+        Hash,
     ) {
         let immutable = lore_storage::local::immutable_store::create(
             None::<&str>,
@@ -2549,7 +2629,7 @@ mod priorities {
             .await
             .expect("read the revision");
         scopes.lock().clear();
-        (repository, tree, state, scopes)
+        (repository, tree, state, scopes, revision)
     }
 
     /// `entries` as owned names.
@@ -2598,7 +2678,7 @@ mod priorities {
     async fn the_walk_loads_its_blocks_at_top_priority() {
         LORE_CONTEXT
             .scope(setup_test_execution(), async {
-                let (repository, tree, state, scopes) =
+                let (repository, tree, state, scopes, _) =
                     revision_recording_scopes(names(&["a", "d/", "d/b", "d/c"]), &[]).await;
 
                 clone_with(repository, state, CloneOptions::default()).await;
@@ -2609,6 +2689,66 @@ mod priorities {
                 assert!(
                     scopes.iter().all(|scope| *scope == Priority::Top),
                     "a get of the walk ran below top priority: {scopes:?}"
+                );
+            })
+            .await;
+    }
+
+    /// Cloning a revision whose tree spans several node blocks loads every block the walkers
+    /// reach inside a top-priority scope: those of the root's chain, which leaves its first block,
+    /// those of a directory whose chain fills a block of its own, and those of the directories
+    /// past them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_walkers_load_every_block_at_top_priority() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let wide = (0..BLOCK_NODE_COUNT).map(|index| format!("wide/w{index:04}"));
+                let fillers = (0..BLOCK_NODE_COUNT).map(|index| format!("f{index:04}"));
+                let entries = names(&["wide/"])
+                    .into_iter()
+                    .chain(wide)
+                    .chain(fillers)
+                    .chain(names(&["late/", "late/inner/", "late/inner/x"]));
+                let (repository, tree, state, scopes, _) =
+                    revision_recording_scopes(entries, &[]).await;
+
+                clone_with(repository, state.clone(), CloneOptions::default()).await;
+
+                assert!(state.block_count() > 2, "{} blocks", state.block_count());
+
+                assert!(tree.path().join("late/inner/x").exists());
+                assert!(tree.path().join("wide/w0511").exists());
+                let scopes = scopes.lock();
+                assert!(!scopes.is_empty(), "the walk loaded no block");
+                assert!(
+                    scopes.iter().all(|scope| *scope == Priority::Top),
+                    "a get of the walk ran below top priority: {scopes:?}"
+                );
+            })
+            .await;
+    }
+
+    /// Loading a linked tree for the walkers, its revision's state and the root its link mounts,
+    /// runs every get at top priority, though the caller runs outside every scope.
+    #[tokio::test]
+    async fn a_linked_tree_loads_at_top_priority() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let (repository, _tree, _state, scopes, revision) =
+                    revision_recording_scopes(names(&["a", "d/", "d/b"]), &[]).await;
+                let (state, root) = lore_revision::repository::clone::walkers::load_linked_tree(
+                    repository, revision, ROOT_NODE,
+                )
+                .await
+                .expect("load the linked tree");
+
+                assert!(root.child().is_some(), "the root holds the tree");
+                assert!(state.block_count() > 0);
+                let scopes = scopes.lock();
+                assert!(!scopes.is_empty(), "the load made no get");
+                assert!(
+                    scopes.iter().all(|scope| *scope == Priority::Top),
+                    "a get of the load ran below top priority: {scopes:?}"
                 );
             })
             .await;
@@ -2627,7 +2767,7 @@ mod priorities {
                     .into_iter()
                     .chain(fillers)
                     .chain(names(&["deps/", "deps/dep.txt"]));
-                let (repository, tree, state, scopes) =
+                let (repository, tree, state, scopes, _) =
                     revision_recording_scopes(entries, &[("root.txt", "deps/dep.txt")]).await;
 
                 clone_with(
@@ -2658,7 +2798,7 @@ mod priorities {
     async fn a_tree_warm_up_loads_at_the_default_priorities() {
         LORE_CONTEXT
             .scope(setup_test_execution(), async {
-                let (repository, _tree, state, scopes) =
+                let (repository, _tree, state, scopes, _) =
                     revision_recording_scopes(names(&["a", "d/", "d/b", "e/", "e/f"]), &[]).await;
 
                 let warmed = warm_tree(repository, state, u32::MAX, never())

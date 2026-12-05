@@ -72,6 +72,10 @@ hyper's default DNS resolver all call `spawn_blocking`, and clippy can't see tho
 
 ## Parallel tasks
 
+Join every task a function spawns before the function returns, on every return path. A task that nothing joins, waited
+for through a counter or a notification instead, is a defect. Only a task spawned to keep running in the background
+outlives the function that spawned it, and that is rare.
+
 Prefer `JoinSet` over storing individual `JoinHandle`s for multi-task coordination. Use `lore_drain_tasks!` for simple
 parallel operations with first-error semantics. When you need to process individual results, drain the JoinSet manually
 with `join_next().await`.
@@ -85,14 +89,18 @@ dropped.
 When its owner is dropped, detach rather than abort a task that must not stop part way, such as a request that isn't
 cancel safe. A dropped `JoinHandle` detaches its task, so one such task needs no wrapper. Where an owner can await more
 than one such task, spawn them into a `DetachingJoinSet` (from `lore_base::runtime`), which detaches its tasks when
-dropped.
+dropped. The owner still joins them before it returns: they are detached only where the owner is dropped first. Other
+tasks go in a `JoinSet`, which aborts them when dropped.
+
+A panic aborts the process: the release profile, which the shipped build inherits, sets `panic = "abort"`. So no task
+carries a guard against a panic, and no test checks what a panic that unwinds leaves.
 
 Stop request work through the request's cancellation rather than by aborting its tasks. A spawned task inherits the
 cancellation with `LORE_CONTEXT`. See [Cancellation](async-futures.md#9-cancellation).
 
 ## Error handling
 
-Map `JoinError` (task panics/cancellations) to your error type via `.internal("...")` — it is a foreign error. Use `lore_drain_tasks!` as shorthand
+Map `JoinError`, the error of a task aborted, to your error type via `.internal("...")` — it is a foreign error. Use `lore_drain_tasks!` as shorthand
 for collecting the first error from a JoinSet while allowing all tasks to complete.
 
 ## Crate-specific patterns

@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use std::collections::BinaryHeap;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -85,15 +84,9 @@ use crate::util::path::RelativePath;
 use crate::util::serde::u8_as_bool;
 
 #[cfg(not(feature = "test-util"))]
-mod order;
+mod walkers;
 #[cfg(feature = "test-util")]
-pub mod order;
-
-use order::Order;
-use order::OrderCounts;
-use order::OrderKey;
-use order::OrderLimits;
-use order::Release;
+pub mod walkers;
 
 #[error_set(clone)]
 pub enum CloneError {
@@ -419,19 +412,17 @@ struct BlockDiscoverItem {
     /// Used to validate parent-back-pointers as the walk descends.
     expected_parent: NodeID,
     /// Filesystem-relative path from the clone root (dispatcher `repository.path`).
-    /// In tree walk mode: the parent directory's path.
+    /// In a warm-up: the parent directory's path.
     /// In dependency mode: the file's own path.
     repository_path: RelativePath,
     /// The view filter's verdict for `repository_path`, which each node reached
     /// from this item steps from rather than folding its whole path.
     /// Unused in dependency mode, where each path arrives whole.
     states: FilterStates,
-    /// The item's place in a tree-walk clone's order; none in any other walk.
-    key: OrderKey,
     /// Whether this item should have its dependencies loaded. Always true for
     /// root items. For non-root items, true only when recursive is enabled.
     follow_deps: bool,
-    /// In tree walk mode, the level below the walk's root of the nodes this item reaches (1 for the
+    /// In a warm-up, the level below the walk's root of the nodes this item reaches (1 for the
     /// root's children). In dependency mode, the dependency hops from a root file.
     depth: u32,
     /// Cycle detector state, carried across block boundaries.
@@ -440,22 +431,19 @@ struct BlockDiscoverItem {
 
 impl BlockDiscoverItem {
     /// The item walking the children of directory `parent` from `first_child`, at `path`, with the
-    /// view filter's verdict `states` for it, one level below `depth`, at `key` in the walk's
-    /// order.
+    /// view filter's verdict `states` for it, one level below `depth`.
     fn children(
         first_child: NodeID,
         parent: NodeID,
         path: RelativePath,
         states: FilterStates,
         depth: u32,
-        key: OrderKey,
     ) -> Self {
         Self {
             node_id: first_child,
             expected_parent: parent,
             repository_path: path,
             states,
-            key,
             follow_deps: false,
             depth: depth.saturating_add(1),
             cycle: SiblingCycleGuard::new(parent),
@@ -463,57 +451,12 @@ impl BlockDiscoverItem {
     }
 }
 
-/// Capacity of the work channel of a tree-walk clone. It holds enough files for the writers'
-/// cap to reach [`CLONE_FILE_MAX`], which [`clone_execute`] raises to the channel's depth plus
-/// [`CLONE_FILE_DISCOVERY`]; with the [`order::CAP`] files its order holds, files discovered and
-/// not yet written stay near [`DEFAULT_WORK_CHANNEL_CAPACITY`].
-const ORDERED_WORK_CHANNEL_CAPACITY: usize = 50_000;
-
-/// How often the emitter of a tree-walk clone checks, while it waits, whether the work channel has
-/// drained below [`order::LOW_WATER`] ([`emit_in_order`]). Short next to the time the writers take
-/// to drain that mark.
-const EMIT_CHECK_INTERVAL: time::Duration = time::Duration::from_millis(5);
-
-/// An item in a block task's queue, which the task takes smallest first: by order key, then by
-/// dispatch, so a walk without an order takes its items first in, first out.
-struct QueuedItem {
-    item: BlockDiscoverItem,
-    sequence: u64,
-}
-
-impl QueuedItem {
-    fn rank(&self) -> (&OrderKey, u64) {
-        (&self.item.key, self.sequence)
-    }
-}
-
-impl PartialEq for QueuedItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.rank() == other.rank()
-    }
-}
-
-impl Eq for QueuedItem {}
-
-impl PartialOrd for QueuedItem {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-/// Reversed, so a [`BinaryHeap`] yields the smallest item first.
-impl Ord for QueuedItem {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        other.rank().cmp(&self.rank())
-    }
-}
-
-/// The items dispatched to one block's task, and what wakes the task.
+/// The items dispatched to one block's task, in the order they were dispatched, and what wakes
+/// the task.
 struct BlockQueue {
-    items: parking_lot::Mutex<BinaryHeap<QueuedItem>>,
-    /// Wakes the task: an item ahead of its first, the walk's end, and in a tree-walk clone the
-    /// changes [`Order`] wakes it for.
-    wake: Arc<Notify>,
+    items: parking_lot::Mutex<VecDeque<BlockDiscoverItem>>,
+    /// Wakes the task: an item dispatched to its empty queue, and the walk's end.
+    wake: Notify,
     /// Set as the walk ends, after which the task takes no item.
     closed: AtomicBool,
 }
@@ -521,10 +464,10 @@ struct BlockQueue {
 struct BlockDiscoverInner {
     pending: AtomicUsize,
     queues: DashMap<usize, Arc<BlockQueue>>,
-    /// Numbers items as they are dispatched ([`QueuedItem`]).
-    dispatched: AtomicU64,
     done: Notify,
-    stop: Arc<WalkStop>,
+    stopped: AtomicBool,
+    /// The error that stopped the walk, the first one.
+    error: parking_lot::Mutex<Option<CloneError>>,
 }
 
 impl BlockDiscoverInner {
@@ -537,31 +480,10 @@ impl BlockDiscoverInner {
         self.queues.clear();
         self.done.notify_one();
     }
-}
 
-/// Stops a discovery walk, together with the walks of the links it enters, and holds the error
-/// that stopped it, the first one.
-struct WalkStop {
-    stopped: AtomicBool,
-    error: parking_lot::Mutex<Option<CloneError>>,
-    /// The walk and the walks of its links.
-    walks: parking_lot::Mutex<Vec<Weak<BlockDiscoverInner>>>,
-    /// The order of a tree-walk clone, stopped with the walk.
-    order: Option<Arc<Order>>,
-}
-
-impl WalkStop {
-    fn new(order: Option<Arc<Order>>) -> Arc<Self> {
-        Arc::new(Self {
-            stopped: AtomicBool::new(false),
-            error: parking_lot::Mutex::new(None),
-            walks: parking_lot::Mutex::new(Vec::new()),
-            order,
-        })
-    }
-
-    /// Stops every walk with `error`, unless one stopped already. The error is in place before the
-    /// walk reads as stopped, so [`BlockDiscoverDispatcher::join`] never answers a stop without it.
+    /// Stops the walk with `error`, unless it stopped already, and closes it. The error is in
+    /// place before the walk reads as stopped, so [`BlockDiscoverDispatcher::join`] never answers a
+    /// stop without it.
     fn stop(&self, error: Option<CloneError>) {
         {
             let mut stopped_with = self.error.lock();
@@ -570,20 +492,12 @@ impl WalkStop {
             }
             *stopped_with = error;
         }
-        if let Some(order) = &self.order {
-            order.stop();
-        }
-        for walk in self.walks.lock().iter().filter_map(Weak::upgrade) {
-            walk.close();
-        }
+        self.close();
     }
 }
 
-/// What a discovery walk is for.
+/// What a per-block discovery walk is for.
 enum Walk {
-    /// A tree-walk clone's: the walk discovers the files the view keeps for it, in tree order but
-    /// for those handed ahead while the writers run low on work ([`order::LOW_WATER`]).
-    Clone(CloneSink),
     /// A dependency clone's: the walk discovers the files its root files depend on.
     Dependency(DependencySink),
     /// A tree warm-up's: the walk loads the blocks it reaches and discovers nothing. It follows
@@ -592,35 +506,12 @@ enum Walk {
     Warm(Arc<WarmUp>),
 }
 
-/// Where a tree-walk clone's discovery walk hands what the view keeps: the order it releases files
-/// to the writers in.
-struct CloneSink {
-    options: Arc<CloneOptions>,
-    operation: Arc<InstanceOperationImpl>,
-    stats: Arc<CloneStats>,
-    order: Arc<Order>,
-}
-
 /// Where a dependency clone's discovery walk sends the files it reaches.
 struct DependencySink {
     operation: Arc<InstanceOperationImpl>,
     stats: Arc<CloneStats>,
     file_tx: mpsc::Sender<CloneWorkItem>,
     context: Arc<DependencyDiscoverContext>,
-}
-
-/// The place a tree-walk clone's order holds for a link from when the walk reaches it until its
-/// tree is dispatched ([`Order::hold_link`]), released when dropped.
-struct LinkSlot {
-    order: Arc<Order>,
-    stop: Arc<WalkStop>,
-    key: OrderKey,
-}
-
-impl Drop for LinkSlot {
-    fn drop(&mut self) {
-        self.order.release_link(&self.key);
-    }
 }
 
 /// Block loads a warm-up walk keeps in flight.
@@ -651,10 +542,10 @@ impl Drop for ShutDownOnDrop {
     }
 }
 
-/// Coordinates per-block discovery tasks for clone operations and tree warm-ups. Each block index
-/// gets a dedicated task that loads the block once and walks every item dispatched to it from its
-/// [`BlockQueue`], smallest first ([`QueuedItem`]). A tree-walk clone's task starts an item only
-/// once the clone's [`Order`] lets it, and the order releases the files walked to the writers.
+/// Coordinates per-block discovery tasks for cloning with root files, walking the files they
+/// depend on, and for tree warm-ups. Each block index gets a dedicated task that loads the block
+/// once and walks every item dispatched to it from its [`BlockQueue`], in the order they were
+/// dispatched.
 struct BlockDiscoverDispatcher {
     inner: Arc<BlockDiscoverInner>,
     repository: Arc<RepositoryContext>,
@@ -663,39 +554,14 @@ struct BlockDiscoverDispatcher {
 }
 
 impl BlockDiscoverDispatcher {
-    /// The dispatcher of a tree-walk clone of `ctx`'s state, or of a link it enters, handing files
-    /// to `order` and stopped by `stop`.
-    fn new(ctx: CloneContext, order: Arc<Order>, stop: Arc<WalkStop>) -> Self {
-        Self::walking(
-            ctx.repository,
-            ctx.state,
-            Walk::Clone(CloneSink {
-                options: ctx.options,
-                operation: ctx.operation,
-                stats: ctx.stats,
-                order,
-            }),
-            stop,
-        )
-    }
-
-    fn walking(
-        repository: Arc<RepositoryContext>,
-        state: Arc<State>,
-        walk: Walk,
-        stop: Arc<WalkStop>,
-    ) -> Self {
+    fn new(repository: Arc<RepositoryContext>, state: Arc<State>, walk: Walk) -> Self {
         let inner = Arc::new(BlockDiscoverInner {
             pending: AtomicUsize::new(0),
             queues: DashMap::new(),
-            dispatched: AtomicU64::new(0),
             done: Notify::new(),
-            stop,
+            stopped: AtomicBool::new(false),
+            error: parking_lot::Mutex::new(None),
         });
-        let mut walks = inner.stop.walks.lock();
-        walks.retain(|walk| walk.strong_count() > 0);
-        walks.push(Arc::downgrade(&inner));
-        drop(walks);
         Self {
             inner,
             repository,
@@ -711,17 +577,10 @@ impl BlockDiscoverDispatcher {
         self.inner.pending.fetch_add(1, Ordering::AcqRel);
 
         let queue = self.queue(NodeBlock::index(item.node_id));
-        let item = QueuedItem {
-            item,
-            sequence: self.inner.dispatched.fetch_add(1, Ordering::Relaxed),
-        };
         let first = {
             let mut items = queue.items.lock();
-            let first = items.peek().is_none_or(|queued| item > *queued);
-            if let Walk::Clone(clone) = &self.walk {
-                clone.order.insert(item.item.key.clone(), &queue.wake);
-            }
-            items.push(item);
+            let first = items.is_empty();
+            items.push_back(item);
             first
         };
         if first {
@@ -737,8 +596,8 @@ impl BlockDiscoverDispatcher {
             Entry::Occupied(entry) => (entry.get().clone(), false),
             Entry::Vacant(entry) => {
                 let queue = Arc::new(BlockQueue {
-                    items: parking_lot::Mutex::new(BinaryHeap::new()),
-                    wake: Arc::new(Notify::new()),
+                    items: parking_lot::Mutex::new(VecDeque::new()),
+                    wake: Notify::new(),
                     closed: AtomicBool::new(false),
                 });
                 entry.insert(queue.clone());
@@ -764,18 +623,18 @@ impl BlockDiscoverDispatcher {
     }
 
     fn set_error(&self, error: CloneError) {
-        self.inner.stop.stop(Some(error));
+        self.inner.stop(Some(error));
     }
 
     fn is_shutdown(&self) -> bool {
-        self.inner.stop.stopped.load(Ordering::Acquire)
+        self.inner.stopped.load(Ordering::Acquire)
     }
 
     /// Stops the walk: nothing more is dispatched, no queued item is processed, no block task
     /// waiting for a load permit loads its block, and [`Self::join`] returns. Loads that hold a
     /// permit and the item in hand complete.
     fn shut_down(&self) {
-        self.inner.stop.stop(None);
+        self.inner.stop(None);
         if let Walk::Warm(warm) = &self.walk {
             warm.loads.close();
         }
@@ -794,7 +653,7 @@ impl BlockDiscoverDispatcher {
         loop {
             let notified = self.inner.done.notified();
             if self.is_shutdown() {
-                let error = self.inner.stop.error.lock();
+                let error = self.inner.error.lock();
                 return match &*error {
                     Some(err) => Err(err.clone()),
                     None => Ok(()),
@@ -809,10 +668,10 @@ impl BlockDiscoverDispatcher {
 }
 
 /// Loads block `block_index` for the walk of `dispatcher` and processes the items of `queue` it
-/// holds. When cloning walks the tree, or the dependencies it follows, every file operation of the
-/// load takes the syscall pool's top priority ([`lore_io::top_priority`]): its reads, a store write
-/// it makes itself, and the tasks it spawns that carry its priority, such as the read of a payload
-/// stored as a fragment list. So its loads do not wait behind the writes of the files the walk has
+/// holds. When cloning walks the dependencies it follows, every file operation of the load takes
+/// the syscall pool's top priority ([`lore_io::top_priority`]): its reads, a store write it makes
+/// itself, and the tasks it spawns that carry its priority, such as the read of a payload stored
+/// as a fragment list. So its loads do not wait behind the writes of the files the walk has
 /// already handed out. A warm walk's load, which runs in the background, takes the default
 /// priorities.
 async fn block_discover_task(
@@ -823,7 +682,7 @@ async fn block_discover_task(
     let loaded = {
         let _permit = match &dispatcher.walk {
             Walk::Warm(warm) => warm.loads.acquire().await.ok(),
-            Walk::Clone(_) | Walk::Dependency(_) => None,
+            Walk::Dependency(_) => None,
         };
         if dispatcher.is_shutdown() || dispatcher.stopped() {
             return;
@@ -832,7 +691,7 @@ async fn block_discover_task(
             .state
             .block_with_nametable(dispatcher.repository.clone(), block_index);
         match &dispatcher.walk {
-            Walk::Clone(_) | Walk::Dependency(_) => lore_io::top_priority(load).await,
+            Walk::Dependency(_) => lore_io::top_priority(load).await,
             Walk::Warm(_) => load.await,
         }
     };
@@ -849,76 +708,53 @@ async fn block_discover_task(
     }
 
     loop {
-        let Some((item, reserved)) = next_block_item(&dispatcher, &queue).await else {
+        let Some(item) = next_block_item(&dispatcher, &queue).await else {
             return;
         };
-        if let Err(err) = process_block_item(&dispatcher, &block, block_index, item, reserved).await
-        {
+        if let Err(err) = process_block_item(&dispatcher, &block, block_index, item).await {
             dispatcher.set_error(err);
             return;
         }
     }
 }
 
-/// The smallest item `queue` holds, once the walk lets its task start it, with the files a
-/// tree-walk clone's [`Order::start`] reserved for it; `None` once the walk ends or stops.
+/// The first item `queue` holds; `None` once the walk ends or stops.
 async fn next_block_item(
     dispatcher: &BlockDiscoverDispatcher,
     queue: &BlockQueue,
-) -> Option<(BlockDiscoverItem, usize)> {
+) -> Option<BlockDiscoverItem> {
     loop {
         let woken = queue.wake.notified();
         if queue.closed.load(Ordering::Acquire) || dispatcher.is_shutdown() {
             return None;
         }
-        {
-            let mut items = queue.items.lock();
-            let reserved = match (&dispatcher.walk, items.peek()) {
-                (_, None) => None,
-                (Walk::Clone(clone), Some(first)) => {
-                    clone.order.start(&first.item.key, &queue.wake)
-                }
-                (Walk::Dependency(_) | Walk::Warm(_), Some(_)) => Some(0),
-            };
-            if let Some(reserved) = reserved
-                && let Some(first) = items.pop()
-            {
-                return Some((first.item, reserved));
-            }
+        if let Some(item) = queue.items.lock().pop_front() {
+            return Some(item);
         }
         woken.await;
     }
 }
 
-/// Walks the nodes of `block` from `item`, collecting each file the view keeps and dispatching
-/// each directory and link it enters, then hands the files to the clone's order with the
-/// `reserved` files [`Order::start`] reserved for them. Positions in the chain are counted from
-/// the item's own ([`OrderKey`]), every node stepped over included.
-///
-/// The walk creates a directory for itself only where the view keeps it, and the revision holds it
-/// empty or the view names it ([`filter::Filter::creates_directory`]), as it reaches it. Any other
-/// directory is created only as an ancestor of what the clone creates below it, by the writer of
-/// the first file below it, which creates the file's parent and each directory above it before
-/// writing it. So a chain of directories is created in one call, with the first file written below
-/// it, which NTFS logs together with the file, and a directory holding nothing the view keeps or
-/// names is not created.
-#[allow(clippy::too_many_arguments)]
+/// Walks the nodes of `block` from `item` for the walk of `dispatcher`: an item of a dependency
+/// walk as [`process_block_item_dependency`] does, and an item of a warm-up by dispatching each
+/// directory the view keeps fewer than its levels below the root. A chain that leaves the block is
+/// dispatched to the task of the block it continues in.
 async fn process_block_item(
     dispatcher: &Arc<BlockDiscoverDispatcher>,
     block: &Arc<NodeBlock>,
     block_index: usize,
     item: BlockDiscoverItem,
-    reserved: usize,
 ) -> Result<(), CloneError> {
-    if let Walk::Dependency(sink) = &dispatcher.walk {
-        return process_block_item_dependency(dispatcher, sink, block, item).await;
-    }
+    let warm = match &dispatcher.walk {
+        Walk::Dependency(sink) => {
+            return process_block_item_dependency(dispatcher, sink, block, item).await;
+        }
+        Walk::Warm(warm) => warm,
+    };
 
     let mut current_node_id = item.node_id;
     let expected_parent = item.expected_parent;
     let mut cycle = item.cycle;
-    let mut position = item.key.segment_start();
-    let mut files = Vec::new();
 
     loop {
         let node_index = Node::index(current_node_id);
@@ -927,8 +763,7 @@ async fn process_block_item(
         node.walk_step(current_node_id, expected_parent, &mut cycle)
             .forward::<CloneError>("invalid node hierarchy in revision state")?;
 
-        let reads_name = matches!(dispatcher.walk, Walk::Clone(_)) || node.is_directory();
-        if reads_name
+        if node.is_directory()
             && let Some(node_name) = block
                 .node_name_ref_or_skip(current_node_id)
                 .forward::<CloneError>("Failed to deserialize node name")?
@@ -943,121 +778,36 @@ async fn process_block_item(
             let (node_states, excluded) = dispatcher.repository.filter.child_emit_excludes(
                 item.states,
                 &node_path,
-                node.is_directory(),
+                true,
                 FilterMode::View,
             );
             if !excluded {
-                match &dispatcher.walk {
-                    Walk::Warm(warm) => {
-                        warm.directories.fetch_add(1, Ordering::Relaxed);
-                        if item.depth < warm.levels
-                            && let Some(first_child) = node.child()
-                        {
-                            dispatcher.dispatch(BlockDiscoverItem::children(
-                                first_child,
-                                current_node_id,
-                                node_path,
-                                node_states,
-                                item.depth,
-                                OrderKey::default(),
-                            ));
-                        }
-                    }
-                    Walk::Clone(clone) if node.is_file() => {
-                        clone
-                            .stats
-                            .discovery
-                            .total_files
-                            .fetch_add(1, Ordering::Relaxed);
-                        clone
-                            .stats
-                            .discovery
-                            .total_bytes
-                            .fetch_add(node.size, Ordering::Relaxed);
-                        files.push(CloneWorkItem {
-                            repository: dispatcher.repository.clone(),
-                            node,
-                            repository_path: node_path,
-                        });
-                    }
-                    Walk::Clone(clone) if node.is_link() => {
-                        if dispatcher.is_shutdown() {
-                            dispatcher.item_complete();
-                            return Ok(());
-                        }
-                        dispatcher.inner.pending.fetch_add(1, Ordering::AcqRel);
-
-                        let d = Arc::clone(dispatcher);
-                        let link_node = node;
-                        let link_ctx = CloneContext {
-                            repository: dispatcher.repository.clone(),
-                            state: dispatcher.state.clone(),
-                            operation: clone.operation.clone(),
-                            options: clone.options.clone(),
-                            stats: clone.stats.clone(),
-                            modified_times: Arc::new(state::RecordedModifiedTimes::default()),
-                        };
-                        let slot = LinkSlot {
-                            order: clone.order.clone(),
-                            stop: dispatcher.inner.stop.clone(),
-                            key: item.key.subtree(position),
-                        };
-                        clone.order.hold_link(slot.key.clone());
-                        lore_spawn!(async move {
-                            let result =
-                                clone_discover_link(link_ctx, link_node, node_path, slot).await;
-                            if let Err(err) = result {
-                                d.set_error(err);
-                            }
-                            d.item_complete();
-                        });
-                    }
-                    Walk::Clone(clone) if node.is_directory() => {
-                        if dispatcher.repository.filter.creates_child_directory(
-                            item.states,
-                            node_states,
-                            &node_path,
-                            node.child().is_none(),
-                        ) {
-                            ensure_directory(
-                                &node_path,
-                                &clone.operation,
-                                &clone.stats,
-                                execution_context().globals().dry_run(),
-                            )
-                            .await?;
-                        }
-                        if let Some(first_child) = node.child() {
-                            dispatcher.dispatch(BlockDiscoverItem::children(
-                                first_child,
-                                current_node_id,
-                                node_path,
-                                node_states,
-                                item.depth,
-                                item.key.child_segment(position),
-                            ));
-                        }
-                    }
-                    Walk::Clone(_) | Walk::Dependency(_) => {}
+                warm.directories.fetch_add(1, Ordering::Relaxed);
+                if item.depth < warm.levels
+                    && let Some(first_child) = node.child()
+                {
+                    dispatcher.dispatch(BlockDiscoverItem::children(
+                        first_child,
+                        current_node_id,
+                        node_path,
+                        node_states,
+                        item.depth,
+                    ));
                 }
             }
         }
 
-        position = position.saturating_add(1);
-        // Follow sibling chain
         match node.sibling() {
             Some(sibling_id) if NodeBlock::index(sibling_id) == block_index => {
                 current_node_id = sibling_id;
             }
             Some(sibling_id) => {
-                // Different block -- dispatch and stop this walk
                 dispatcher.dispatch(BlockDiscoverItem {
                     node_id: sibling_id,
                     expected_parent,
                     repository_path: item.repository_path,
                     // Siblings share the parent this item walks under.
                     states: item.states,
-                    key: item.key.continuation(position),
                     follow_deps: false,
                     depth: item.depth,
                     cycle,
@@ -1068,9 +818,6 @@ async fn process_block_item(
         }
     }
 
-    if let Walk::Clone(clone) = &dispatcher.walk {
-        clone.order.walked(&item.key, files, reserved);
-    }
     dispatcher.item_complete();
     Ok(())
 }
@@ -1190,7 +937,6 @@ async fn process_block_item_dependency(
                 repository_path: dep_path,
                 // Dependency mode asks about a whole path, not a walk step.
                 states: FilterStates::ROOT,
-                key: OrderKey::default(),
                 follow_deps: dep_ctx.recursive,
                 depth: item.depth + 1,
                 cycle: SiblingCycleGuard::new(INVALID_NODE),
@@ -1882,6 +1628,27 @@ pub struct CloneContext {
     pub modified_times: Arc<state::RecordedModifiedTimes>,
 }
 
+/// What every file write of a clone shares ([`clone_file`]): the working tree's operation, the
+/// options and the statistics, behind one pointer, so a write takes one reference rather than one
+/// to each.
+#[lore_macro::test_pub]
+struct FileWriteContext {
+    operation: Arc<InstanceOperationImpl>,
+    options: Arc<CloneOptions>,
+    stats: Arc<CloneStats>,
+}
+
+impl FileWriteContext {
+    /// The write context of `ctx`.
+    fn of(ctx: &CloneContext) -> Arc<Self> {
+        Arc::new(Self {
+            operation: ctx.operation.clone(),
+            options: ctx.options.clone(),
+            stats: ctx.stats.clone(),
+        })
+    }
+}
+
 /// Refuses a clone of `revision` restricted to a dependency set onto a provider that holds its
 /// state in a `State` ([`FilesystemProvider::holds_state`](crate::fs::filesystem_provider::FilesystemProvider::holds_state)),
 /// which holds whole revisions. A bare clone, or one of an empty repository, writes no tree, so it
@@ -2050,20 +1817,19 @@ async fn clone_materialize(
     clone_result.and(anchor_result)
 }
 
-/// Writes the files of `ctx.state` to the working tree, discovering them in one task and writing
-/// them in another.
+/// Writes the files of `ctx.state` to the working tree: the whole tree the view keeps with the
+/// directory walkers ([`walkers::clone_walking`]), or, when cloning with root files, the files
+/// they depend on, discovering them in one task and writing them in another.
 ///
 /// File writes continue after an individual failure. The first write failure takes precedence
 /// over a discovery failure; structural metadata errors still stop discovery.
 #[lore_macro::test_pub]
 async fn clone_in_path(ctx: CloneContext) -> Result<(), CloneError> {
-    let capacity = if ctx.options.root_files.is_empty() {
-        ORDERED_WORK_CHANNEL_CAPACITY
-    } else {
-        DEFAULT_WORK_CHANNEL_CAPACITY
-    };
-    let (file_tx, file_rx) = mpsc::channel(capacity);
-    let producer = lore_spawn!(discover(ctx.clone(), OrderLimits::CLONE, file_tx));
+    if ctx.options.root_files.is_empty() {
+        return walkers::clone_walking(ctx).await;
+    }
+    let (file_tx, file_rx) = mpsc::channel(DEFAULT_WORK_CHANNEL_CAPACITY);
+    let producer = lore_spawn!(discover_dependencies(ctx.clone(), file_tx));
     let consumer = lore_spawn!(clone_execute(file_rx, ctx));
 
     let (producer_result, consumer_result) = tokio::join!(producer, consumer);
@@ -2075,25 +1841,17 @@ async fn clone_in_path(ctx: CloneContext) -> Result<(), CloneError> {
     Ok(())
 }
 
-/// Discovers the files of `ctx.state` and sends them to `file_tx`: by a tree walk, in the order of
-/// an [`Order`] within `limits` ([`discover_tree`]), or from `ctx.options.root_files` by their
-/// dependencies. Marks discovery complete in `ctx.stats` once the walk ends and only then drops
-/// `file_tx`, so the writers see discovery complete before the channel closes. Answers what the
-/// tree walk's order counted.
+/// Discovers the files `ctx.options.root_files` depend on, and sends them to `file_tx`
+/// ([`walk_dependencies`]). Marks discovery complete in `ctx.stats` once that ends, however it
+/// ends, and only then drops `file_tx`, so the writers see discovery complete before the channel
+/// closes.
 #[lore_macro::test_pub]
-async fn discover(
+async fn discover_dependencies(
     ctx: CloneContext,
-    limits: OrderLimits,
     file_tx: mpsc::Sender<CloneWorkItem>,
-) -> Result<OrderCounts, CloneError> {
+) -> Result<(), CloneError> {
     let stats = ctx.stats.clone();
-    let result = if ctx.options.root_files.is_empty() {
-        discover_tree(ctx, limits, &file_tx).await
-    } else {
-        discover_dependencies(ctx, file_tx.clone())
-            .await
-            .map(|()| OrderCounts::default())
-    };
+    let walked = walk_dependencies(ctx, file_tx.clone()).await;
     #[cfg(feature = "test-util")]
     crate::test_util::discovery_step(crate::test_util::DiscoveryStep::Walked).await;
     stats.discovery.complete.store(true, Ordering::Relaxed);
@@ -2101,91 +1859,13 @@ async fn discover(
     // ensuring at least one progress event has discoveryComplete=true
     stats.send_progress();
     drop(file_tx);
-    result
+    walked
 }
 
-/// Walks the tree of `ctx.state` from its root, handing the files the view keeps to an [`Order`]
-/// within `limits`, and sends them to `file_tx` in the order it releases them ([`emit_in_order`]).
-/// Answers what the order counted, which it logs. Loads the root at the syscall pool's top
-/// priority, as the walk loads every block ([`block_discover_task`]).
-async fn discover_tree(
-    ctx: CloneContext,
-    limits: OrderLimits,
-    file_tx: &mpsc::Sender<CloneWorkItem>,
-) -> Result<OrderCounts, CloneError> {
-    let order = Arc::new(Order::new(limits));
-    let root = lore_io::top_priority(ctx.state.node(ctx.repository.clone(), ROOT_NODE))
-        .await
-        .forward::<CloneError>("Failed to deserialize revision state node block")?;
-    let dispatcher = Arc::new(BlockDiscoverDispatcher::new(
-        ctx,
-        order.clone(),
-        WalkStop::new(Some(order.clone())),
-    ));
-    if let Some(first_child) = root.child() {
-        dispatcher.dispatch(BlockDiscoverItem::children(
-            first_child,
-            ROOT_NODE,
-            RelativePath::new(),
-            FilterStates::ROOT,
-            0,
-            OrderKey::root(),
-        ));
-    }
-
-    let walk = async {
-        let walked = dispatcher.join().await;
-        if walked.is_ok() {
-            order.finish();
-        }
-        walked
-    };
-    let (walked, ()) = tokio::join!(walk, emit_in_order(&dispatcher, &order, file_tx));
-    let counts = order.counts();
-    lore_debug!(
-        "Discovery released {} batches of files, {} of them out of tree order, holding at most {} files",
-        counts.batches,
-        counts.out_of_order,
-        counts.most_reserved
-    );
-    walked.map(|()| counts)
-}
-
-/// Sends the files `order` releases to `file_tx`, one at a time, until every walked file is sent or
-/// the walk stops, which a closed channel stops. Waits for the order to change, and checks the
-/// channel's depth at least every [`EMIT_CHECK_INTERVAL`].
-async fn emit_in_order(
-    dispatcher: &BlockDiscoverDispatcher,
-    order: &Order,
-    file_tx: &mpsc::Sender<CloneWorkItem>,
-) {
-    loop {
-        let queued = file_tx.max_capacity() - file_tx.capacity();
-        let files = match order.next(queued) {
-            Release::Files(files) => files,
-            Release::Wait => {
-                let _ = time::timeout(EMIT_CHECK_INTERVAL, order.changed()).await;
-                continue;
-            }
-            Release::Drained | Release::Stopped => return,
-        };
-        for file in files {
-            if dispatcher.is_shutdown() {
-                return;
-            }
-            let Ok(permit) = file_tx.reserve().await else {
-                dispatcher.set_error(CloneError::internal("Recursion task failed"));
-                return;
-            };
-            permit.send(file);
-        }
-    }
-}
-
-/// Discovers the files `ctx.options.root_files` depend on, and sends them to `file_tx`. Resolves
-/// the root files at the syscall pool's top priority, as the walk loads every block
-/// ([`block_discover_task`]).
-async fn discover_dependencies(
+/// Walks the dependencies of `ctx.options.root_files`, sending each file the view keeps to
+/// `file_tx`. Resolves the root files at the syscall pool's top priority, as the walk loads every
+/// block ([`block_discover_task`]).
+async fn walk_dependencies(
     ctx: CloneContext,
     file_tx: mpsc::Sender<CloneWorkItem>,
 ) -> Result<(), CloneError> {
@@ -2215,7 +1895,7 @@ async fn discover_dependencies(
         depth_limit: options.dependency_depth_limit,
         visited: DashSet::new(),
     });
-    let dispatcher = Arc::new(BlockDiscoverDispatcher::walking(
+    let dispatcher = Arc::new(BlockDiscoverDispatcher::new(
         ctx.repository,
         ctx.state,
         Walk::Dependency(DependencySink {
@@ -2224,7 +1904,6 @@ async fn discover_dependencies(
             file_tx,
             context: context.clone(),
         }),
-        WalkStop::new(None),
     ));
     for (node_id, repository_path) in roots {
         context.visited.insert(node_id);
@@ -2234,7 +1913,6 @@ async fn discover_dependencies(
             repository_path,
             // Dependency mode asks about a whole path, not a walk step.
             states: FilterStates::ROOT,
-            key: OrderKey::default(),
             follow_deps: true,
             depth: 0,
             cycle: SiblingCycleGuard::new(INVALID_NODE),
@@ -2261,10 +1939,10 @@ pub struct WarmedTree {
 /// Loads, with its name table and through the block loads a listing makes, every node block holding
 /// entries of a directory the view keeps fewer than `levels` levels below the root, the root
 /// included; linked trees are not entered. `u32::MAX` walks the whole view and zero loads nothing.
-/// The clone's discovery walk does the walking, one task per block and at most [`WARM_BLOCK_LOADS`]
-/// blocks loading at a time. Its loads are a listing's: at demand priority, and each block taken
-/// into the state's ring of recently loaded blocks, where a warm-up of more blocks than the ring
-/// holds displaces blocks demand reads loaded. The walk shuts down once `stop` answers true,
+/// The per-block discovery walk does the walking, one task per block and at most
+/// [`WARM_BLOCK_LOADS`] blocks loading at a time. Its loads are a listing's: at demand priority,
+/// and each block taken into the state's ring of recently loaded blocks, where a warm-up of more
+/// blocks than the ring holds displaces blocks demand reads loaded. The walk shuts down once `stop` answers true,
 /// reading nothing where it does at the start, and when its future is dropped
 /// ([`BlockDiscoverDispatcher::shut_down`]).
 pub async fn warm_tree(
@@ -2280,11 +1958,10 @@ pub async fn warm_tree(
         blocks: AtomicU64::new(0),
         directories: AtomicU64::new(0),
     });
-    let dispatcher = Arc::new(BlockDiscoverDispatcher::walking(
+    let dispatcher = Arc::new(BlockDiscoverDispatcher::new(
         repository.clone(),
         state.clone(),
         Walk::Warm(warm.clone()),
-        WalkStop::new(None),
     ));
     let _shut_down = ShutDownOnDrop(dispatcher.clone());
     if levels > 0 && !dispatcher.stopped() {
@@ -2299,7 +1976,6 @@ pub async fn warm_tree(
                 RelativePath::new(),
                 FilterStates::ROOT,
                 0,
-                OrderKey::default(),
             ));
         }
     }
@@ -2308,78 +1984,6 @@ pub async fn warm_tree(
         directories: warm.directories.load(Ordering::Relaxed),
         blocks: warm.blocks.load(Ordering::Relaxed),
     })
-}
-
-/// Walks the tree the link `node` at `link_path` mounts, where its remote can be reached, handing
-/// its files to the order `slot` holds the link's place in. The place is released once the linked
-/// tree's first item is dispatched, or once the walk gives up on the link. Loads the linked
-/// revision's state and the root of its tree at the syscall pool's top priority, as the walk loads
-/// every block ([`block_discover_task`]).
-async fn clone_discover_link(
-    ctx: CloneContext,
-    node: Node,
-    link_path: RelativePath,
-    slot: LinkSlot,
-) -> Result<(), CloneError> {
-    let link = node.linked_node();
-    let linked_repository_id = link.repository;
-    let signature = link.revision;
-    let link_node = link.node;
-
-    lore_debug!("Resolve link {linked_repository_id} node {link_node}");
-    let linked_repository = ctx.repository.to_link_context(linked_repository_id).await;
-    if let Ok(link_remote) = linked_repository.remote().await {
-        let correlation_id = execution_context().globals().correlation_id.to_string();
-        if link_remote
-            .session(linked_repository.id, &correlation_id)
-            .await
-            .is_ok()
-        {
-            let link_state =
-                lore_io::top_priority(State::deserialize(linked_repository.clone(), signature))
-                    .await
-                    .forward::<CloneError>("Failed to load revision state")?;
-
-            lore_info!("Clone link {} in {}", linked_repository.id, link_path);
-            let dry_run = execution_context().globals().dry_run();
-            ensure_directory(&link_path, &ctx.operation, &ctx.stats, dry_run).await?;
-
-            // Use a link-scoped dispatcher for the link's own state/repository
-            let link_dispatcher = Arc::new(BlockDiscoverDispatcher::new(
-                CloneContext {
-                    repository: linked_repository.clone(),
-                    state: link_state.clone(),
-                    ..ctx
-                },
-                slot.order.clone(),
-                slot.stop.clone(),
-            ));
-
-            let root_node =
-                lore_io::top_priority(link_state.node(linked_repository.clone(), link_node))
-                    .await
-                    .forward::<CloneError>("Failed to deserialize revision state node block")?;
-
-            if let Some(first_child) = root_node.child() {
-                let link_states = linked_repository.filter.mount_states(&link_path);
-                link_dispatcher.dispatch(BlockDiscoverItem::children(
-                    first_child,
-                    link_node,
-                    link_path,
-                    link_states,
-                    0,
-                    slot.key.first_segment(),
-                ));
-            }
-            drop(slot);
-
-            link_dispatcher.join().await?;
-        } else {
-            lore_debug!("Failed connecting to link remote storage, assume no access rights");
-        }
-    }
-
-    Ok(())
 }
 
 pub async fn clone_execute(
@@ -2397,6 +2001,7 @@ pub async fn clone_execute(
     // Each `clone_file` returns its modified-time entry, where it has one, and they are collected
     // as the JoinSet drains.
     let modified_times = ctx.modified_times.clone();
+    let writes = FileWriteContext::of(&ctx);
 
     while let Some(item) = rx.recv().await {
         // Target = queue backlog + headroom so the next recv never stalls on acquire; jump to max once discovery is done and no more items will arrive.
@@ -2419,48 +2024,24 @@ pub async fn clone_execute(
             .await
             .expect("file_inflight semaphore closed unexpectedly");
 
-        let item_ctx = CloneContext {
-            repository: item.repository,
-            ..ctx.clone()
-        };
         lore_spawn!(
             tasks,
-            clone_file(item_ctx, item.node, item.repository_path, permit)
+            clone_file(
+                writes.clone(),
+                item.repository,
+                item.node,
+                item.repository_path,
+                permit
+            )
         );
 
         while let Some(result) = tasks.try_join_next() {
-            match result
-                .map_err(|e| CloneError::internal_with_context(e, "Recursion task failed"))
-                .and_then(|r| r)
-            {
-                Ok(Some(entry)) => modified_times.push(entry),
-                Ok(None) => {}
-                Err(err) => {
-                    lore_warn!(
-                        "Cloning could not materialize content: {err}\n{}",
-                        err.trace()
-                    );
-                    failure = failure.or(Some(err));
-                }
-            }
+            record_write(result, &modified_times, &mut failure);
         }
     }
 
     while let Some(result) = tasks.join_next().await {
-        match result
-            .map_err(|e| CloneError::internal_with_context(e, "Recursion task failed"))
-            .and_then(|r| r)
-        {
-            Ok(Some(entry)) => modified_times.push(entry),
-            Ok(None) => {}
-            Err(err) => {
-                lore_warn!(
-                    "Cloning could not materialize content: {err}\n{}",
-                    err.trace()
-                );
-                failure = failure.or(Some(err));
-            }
-        }
+        record_write(result, &modified_times, &mut failure);
     }
 
     modified_times.store(repository.clone()).await;
@@ -2469,6 +2050,30 @@ pub async fn clone_execute(
         Err(err)
     } else {
         Ok(())
+    }
+}
+
+/// Records the outcome of a write task: its modified-time entry in `modified_times`, or its
+/// failure, logged and kept in `failure` where none came first. A task that panicked or was
+/// cancelled fails with an internal error.
+fn record_write(
+    joined: Result<Result<Option<state::ModifiedTimeEntry>, CloneError>, tokio::task::JoinError>,
+    modified_times: &state::RecordedModifiedTimes,
+    failure: &mut Option<CloneError>,
+) {
+    match joined
+        .map_err(|err| CloneError::internal_with_context(err, "A write task failed"))
+        .and_then(|written| written)
+    {
+        Ok(Some(entry)) => modified_times.push(entry),
+        Ok(None) => {}
+        Err(err) => {
+            lore_warn!(
+                "Cloning could not materialize content: {err}\n{}",
+                err.trace()
+            );
+            failure.get_or_insert(err);
+        }
     }
 }
 
@@ -2491,6 +2096,7 @@ pub(crate) async fn clone_node(
     // first failure for the terminal result while reporting each failed attempt.
     let mut failure = None;
     let mut tasks = JoinSet::new();
+    let mut writes = None;
 
     let mut children =
         StateNodeChildrenWithNameIterator::new(state.clone(), repository.clone(), node)
@@ -2516,7 +2122,17 @@ pub(crate) async fn clone_node(
         );
         if !excluded {
             if child_node.is_file() {
-                spawn_clone_file(&mut tasks, ctx.clone(), child_node, child_repository_path).await;
+                spawn_clone_file(
+                    &mut tasks,
+                    writes
+                        .get_or_insert_with(|| FileWriteContext::of(&ctx))
+                        .clone(),
+                    repository.clone(),
+                    ctx.modified_times.clone(),
+                    child_node,
+                    child_repository_path,
+                )
+                .await;
             } else if child_node.is_link() {
                 spawn_clone_link(&mut tasks, ctx.clone(), child_node, child_repository_path);
             } else if child_node.is_directory() {
@@ -2697,44 +2313,51 @@ fn list_directories(directory: &RelativePath, stats: &CloneStats) {
     }
 }
 
-/// Whether the file `node` is large: its content is larger than
-/// [`lore_base::types::FRAGMENT_SIZE_THRESHOLD`], so it is stored as more than one fragment.
-fn is_large(node: &Node) -> bool {
+/// Whether the file `node` is stored as more than one fragment: its content is larger than
+/// [`lore_base::types::FRAGMENT_SIZE_THRESHOLD`].
+fn spans_fragments(node: &Node) -> bool {
     node.size > lore_base::types::FRAGMENT_SIZE_THRESHOLD as u64
 }
 
-/// Writes `node` to `repository_path`, or retains the file there when it holds the node.
+/// Writes `node` to `repository_path` of `repository`, or retains the file there when it holds the
+/// node, with what every write of the clone shares, `writes`.
 ///
 /// Returns the modified time entry of a file written, or retained with a time older than the
 /// operation's clock floor ([`InstanceOperationImpl::clock_floor`]), which a comparison reads before
 /// reading the file; `None`
 /// for any other retained file, one a dry run would write, or one `ignore_existing` leaves in
-/// place. Counts the file as in flight, and holds `permit`, until it is done. The write of a large
-/// file ([`is_large`]), from its create through its reads from the store, its writes and the stat
-/// after them, to the setting of its executable bit, takes at least the syscall pool's high
-/// priority ([`lore_io::high_priority`]), which lifts its writes. Its checks of the file already at
-/// the path, and [`ensure_directory`]'s creation of the directory it goes in, which other files
-/// share, keep the default priorities. Not an `async fn`, which would hold a second copy of its
-/// arguments.
+/// place. Counts the file as in flight, and holds `permit`, until it is done. The write of a file
+/// stored as more than one fragment ([`spans_fragments`]), from its create through its reads from
+/// the store, its writes and the stat after them, to the setting of its executable bit, takes at
+/// least the syscall pool's high priority ([`lore_io::high_priority`]), which lifts its writes. Its
+/// checks of the file already at the path, and [`ensure_directory`]'s creation of the directory it
+/// goes in, which other files share, keep the default priorities. Not an `async fn`, which would
+/// hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn clone_file(
-    ctx: CloneContext,
+    writes: Arc<FileWriteContext>,
+    repository: Arc<RepositoryContext>,
     node: Node,
     repository_path: RelativePath,
     permit: OwnedSemaphorePermit,
 ) -> impl Future<Output = Result<Option<state::ModifiedTimeEntry>, CloneError>> {
-    let CloneContext {
-        repository,
-        operation,
-        options,
-        stats,
-        ..
-    } = ctx;
-    stats.complete.file_count.fetch_add(1, Ordering::Relaxed);
-    stats.file_inflight_count.fetch_add(1, Ordering::Relaxed);
-    let inflight = stats.clone();
+    writes
+        .stats
+        .complete
+        .file_count
+        .fetch_add(1, Ordering::Relaxed);
+    writes
+        .stats
+        .file_inflight_count
+        .fetch_add(1, Ordering::Relaxed);
+    let inflight = writes.clone();
 
     async move {
+        let FileWriteContext {
+            operation,
+            options,
+            stats,
+        } = &*writes;
         let context = execution_context();
         let call = context.globals();
         let force = call.force();
@@ -2758,7 +2381,7 @@ fn clone_file(
                     file_info.size(),
                     &repository_path,
                     force,
-                    &operation,
+                    operation,
                     &lore_storage::ContentHashes::default(),
                 )
                 .await,
@@ -2766,13 +2389,8 @@ fn clone_file(
             );
             if matches_node {
                 // Existing file is identical, just use it
-                match_node_executable::<CloneError>(
-                    &operation,
-                    &repository_path,
-                    &node,
-                    &file_info,
-                )
-                .await?;
+                match_node_executable::<CloneError>(operation, &repository_path, &node, &file_info)
+                    .await?;
 
                 lore_trace!("Retain {}", repository_path);
                 stats.complete.file_retain.fetch_add(1, Ordering::Relaxed);
@@ -2821,19 +2439,19 @@ fn clone_file(
 
         ensure_directory(
             &repository_path.parent_path(),
-            &operation,
-            &stats,
+            operation,
+            stats,
             call.dry_run(),
         )
         .await?;
         if !call.dry_run() {
             let write = set_file_to_node::<CloneError>(
-                &operation,
+                operation,
                 repository.clone(),
                 &node,
                 &repository_path,
             );
-            let (fragment, file_info) = if is_large(&node) {
+            let (fragment, file_info) = if spans_fragments(&node) {
                 lore_io::high_priority(write).await?
             } else {
                 write.await?
@@ -2859,32 +2477,36 @@ fn clone_file(
         Ok(None)
     }
     .map(move |result| {
-        inflight.file_inflight_count.fetch_sub(1, Ordering::Relaxed);
+        inflight
+            .stats
+            .file_inflight_count
+            .fetch_sub(1, Ordering::Relaxed);
         drop(permit);
         result
     })
 }
 
 /// Spawns [`clone_file`] once a file permit is free. The task records the file's modified time
-/// itself, as the tasks of `clone_node` return none.
+/// in `modified_times` itself, as the tasks of `clone_node` return none.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn spawn_clone_file(
     tasks: &mut JoinSet<Result<(), CloneError>>,
-    ctx: CloneContext,
+    writes: Arc<FileWriteContext>,
+    repository: Arc<RepositoryContext>,
+    modified_times: Arc<state::RecordedModifiedTimes>,
     node: Node,
     repository_path: RelativePath,
 ) -> impl Future<Output = ()> + '_ {
     async move {
-        let permit = Arc::clone(&ctx.stats.file_inflight)
+        let permit = Arc::clone(&writes.stats.file_inflight)
             .acquire_owned()
             .await
             .expect("file_inflight semaphore closed unexpectedly");
-        let modified_times = ctx.modified_times.clone();
         lore_spawn!(
             tasks,
-            clone_file(ctx, node, repository_path, permit).map(move |result| {
+            clone_file(writes, repository, node, repository_path, permit).map(move |result| {
                 match result {
                     Ok(Some(entry)) => {
                         modified_times.push(entry);
@@ -2906,48 +2528,70 @@ fn spawn_clone_link(
 ) {
     lore_spawn!(tasks, async move {
         let link = node.linked_node();
-        let linked_repository_id = link.repository;
-        let signature = link.revision;
-        let link_node = link.node;
-
-        lore_debug!("Resolve link {linked_repository_id} node {link_node}");
-        let linked_repository = ctx.repository.to_link_context(linked_repository_id).await;
-        if let Ok(link_remote) = linked_repository.remote().await {
-            let correlation_id = execution_context().globals().correlation_id.to_string();
-            if let Ok(link_storage) = link_remote
-                .session(linked_repository.id, &correlation_id)
-                .await
-            {
-                let link_state = State::deserialize(linked_repository.clone(), signature)
-                    .await
-                    .forward::<CloneError>("Failed to load revision state")?;
-
-                lore_info!("Clone link {} in {}", linked_repository.id, repository_path);
-                let dry_run = execution_context().globals().dry_run();
-                ensure_directory(&repository_path, &ctx.operation, &ctx.stats, dry_run).await?;
-
-                let link_states = linked_repository.filter.mount_states(&repository_path);
-
-                clone_child_node(
-                    CloneContext {
-                        repository: linked_repository,
-                        state: link_state,
-                        ..ctx
-                    },
-                    link_storage,
-                    repository_path,
-                    link_node,
-                    link_states,
-                )
-                .await?;
-            } else {
-                // TODO(mjansson): Differentiate between not authorized and other connection failures
-                lore_debug!("Failed connecting to link remote storage, assume no access rights");
-            }
-        }
-
-        Ok(())
+        let Some((linked_repository, link_storage)) = connect_link(&ctx.repository, &link).await
+        else {
+            return Ok(());
+        };
+        let link_state = State::deserialize(linked_repository.clone(), link.revision)
+            .await
+            .forward::<CloneError>("Failed to load revision state")?;
+        let link_states = mount_link(
+            &linked_repository,
+            &repository_path,
+            &ctx.operation,
+            &ctx.stats,
+        )
+        .await?;
+        clone_child_node(
+            CloneContext {
+                repository: linked_repository,
+                state: link_state,
+                ..ctx
+            },
+            link_storage,
+            repository_path,
+            link.node,
+            link_states,
+        )
+        .await
     });
+}
+
+/// The repository the link `link` of a tree of `repository` names, with a session of its remote,
+/// where the remote can be reached and opens a session for it; `None` where it cannot, which
+/// reads as having no access to the linked repository.
+async fn connect_link(
+    repository: &RepositoryContext,
+    link: &NodeLink,
+) -> Option<(Arc<RepositoryContext>, Arc<lore_transport::StorageSession>)> {
+    lore_debug!("Resolve link {} node {}", link.repository, link.node);
+    let linked_repository = repository.to_link_context(link.repository).await;
+    let link_remote = linked_repository.remote().await.ok()?;
+    let correlation_id = execution_context().globals().correlation_id.to_string();
+    let Ok(session) = link_remote
+        .session(linked_repository.id, &correlation_id)
+        .await
+    else {
+        // TODO(mjansson): Differentiate between not authorized and other connection failures
+        lore_debug!("Failed connecting to link remote storage, assume no access rights");
+        return None;
+    };
+    Some((linked_repository, session))
+}
+
+/// Creates the directory at `link_path` that the linked repository `linked_repository` mounts at,
+/// as [`ensure_directory`] does, and answers the view filter's verdict for it, which the walk of
+/// the linked tree steps from.
+async fn mount_link(
+    linked_repository: &RepositoryContext,
+    link_path: &RelativePath,
+    operation: &Arc<InstanceOperationImpl>,
+    stats: &CloneStats,
+) -> Result<FilterStates, CloneError> {
+    lore_info!("Clone link {} in {}", linked_repository.id, link_path);
+    let dry_run = execution_context().globals().dry_run();
+    ensure_directory(link_path, operation, stats, dry_run).await?;
+    Ok(linked_repository.filter.mount_states(link_path))
 }
 
 /// Clones the directory `node` at `repository_path`, whose view verdict is `states`, as
