@@ -38,6 +38,7 @@ use crate::dirty_move_fixture::staged_move;
 use crate::dirty_move_fixture::staged_moved;
 use crate::dirty_move_fixture::staged_tree;
 use crate::dirty_move_fixture::status_and_marks;
+use crate::dirty_move_fixture::statused;
 use crate::dirty_move_fixture::with_instance;
 use crate::dirty_move_fixture::written;
 use crate::helper::TestRepository;
@@ -1740,6 +1741,75 @@ async fn a_staged_move_onto_the_root_is_invalid() {
             matches!(refused, Err(StageError::InvalidArguments(_))),
             "the move onto the root was not refused as invalid: {refused:?}"
         );
+    })
+    .await;
+}
+
+/// A `stage move` of a path a status scan listed as untracked is refused as a path the
+/// repository does not hold, as it is where no scan has listed the path: the scan's dirty
+/// mark does not make the untracked path a move's source.
+#[tokio::test]
+async fn a_stage_move_of_a_scanned_untracked_directory_is_refused() {
+    with_instance(|instance| async move {
+        committed(&instance, &["B/keep.txt"]).await;
+        written(&instance, &["U/u1.txt", "U/u2.txt"]);
+
+        statused(
+            &instance,
+            lore_revision::repository::status::StatusOptions {
+                staged: false,
+                scan: true,
+                check_dirty: false,
+                reset: false,
+                sync_point: false,
+                revision_only: false,
+                count: false,
+            },
+        )
+        .await;
+
+        let (_, staged, _) = State::deserialize_current_and_staged(instance.repository.clone())
+            .await
+            .expect("Deserialize failed");
+        let staged = staged.expect("The scan persists the node it created");
+        let untracked = staged
+            .find_node_link(instance.repository.clone(), "U")
+            .await
+            .expect("The scan listed U")
+            .node;
+        let node = staged
+            .node(instance.repository.clone(), untracked)
+            .await
+            .expect("Failed to read the scanned node");
+        assert!(
+            node.is_dirty_add() && !node.is_staged(),
+            "the scan left U a dirty add, unstaged"
+        );
+
+        rename(&instance, "U", "B/U");
+
+        let error = lore_revision::file::stage::stage_move(
+            instance.repository.clone(),
+            &instance.write_token,
+            instance.path.join("U").to_string_lossy().into_owned(),
+            instance.path.join("B/U").to_string_lossy().into_owned(),
+            StageOptions::default(),
+        )
+        .await
+        .expect_err("Stage move of a scanned untracked directory succeeded");
+        assert!(
+            error.is_node_not_found(),
+            "stage move of a scanned untracked directory failed as {error:?}, not NodeNotFound"
+        );
+        let (_, staged, _) = State::deserialize_current_and_staged(instance.repository.clone())
+            .await
+            .expect("Deserialize failed");
+        if let Some(staged) = staged {
+            assert!(
+                !holds(&instance, &staged, "B/U").await,
+                "the refused move left B/U staged"
+            );
+        }
     })
     .await;
 }
