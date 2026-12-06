@@ -198,6 +198,17 @@ jobs:
           --features lore-server/failure_generator
           --bin lore --bin loreserver
 
+      # The FUSE smoke tests mount through fusermount3, which needs the fuse
+      # kernel module loaded. The runner image ships the /dev/fuse node without
+      # the module, so fusermount3 failed every mount here. Load the module and
+      # restore fusermount3's setuid bit so the tests run instead of skipping.
+      - name: Enable FUSE mounts
+        if: runner.os == 'Linux'
+        run: |
+          sudo modprobe fuse
+          sudo chmod u+s "$(command -v fusermount3)"
+          ls -l /dev/fuse "$(command -v fusermount3)"
+
       # The suite writes about 10 GB of server stores and per-test repositories,
       # and pytest keeps all of it for the session. Holding that on tmpfs instead
       # of the runner disk speeds up these I/O-bound tests. /dev/shm defaults to
