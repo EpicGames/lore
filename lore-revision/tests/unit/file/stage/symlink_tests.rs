@@ -231,3 +231,29 @@ async fn staging_a_link_into_the_lore_directory_fails() {
 
     assert!(result.is_err(), "a link into .lore is refused");
 }
+
+/// Push validation accepts a revision whose symbolic links are valid or broken: valid text that
+/// names no node is broken, not invalid.
+#[tokio::test]
+async fn push_validation_accepts_valid_and_broken_links() {
+    let (instance, execution) = test_instance().await;
+    LORE_CONTEXT
+        .scope(execution, async {
+            std::fs::write(instance.path.join("base.txt"), b"base").expect("write base file");
+            let base = test_commit_tree(&instance, "Base").await;
+            std::fs::write(instance.path.join("target.txt"), b"x").expect("write target");
+            std::os::unix::fs::symlink("target.txt", instance.path.join("alias"))
+                .expect("make a link");
+            std::os::unix::fs::symlink("missing", instance.path.join("broken"))
+                .expect("make a dangling link");
+            let head = test_commit_tree(&instance, "Add links").await;
+            lore_revision::diff::validate_symbolic_links_between(
+                instance.repository.clone(),
+                base,
+                head,
+            )
+            .await
+            .expect("valid and broken links pass push validation");
+        })
+        .await;
+}

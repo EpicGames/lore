@@ -279,8 +279,11 @@ fn listed_link_targets_are_read_lexically_without_following() {
     );
     // From depth 2, climbing exactly to the boundary is valid: `../../target` names the
     // boundary's own `target`.
-    std::os::unix::fs::symlink("../../target", root.join("nested").join("dir").join("to_root"))
-        .expect("make a link to the boundary root's target");
+    std::os::unix::fs::symlink(
+        "../../target",
+        root.join("nested").join("dir").join("to_root"),
+    )
+    .expect("make a link to the boundary root's target");
     assert_eq!(
         read_stored_link_text(root, &root.join("nested").join("dir").join("to_root"))
             .expect("a link that climbs exactly to the boundary is valid"),

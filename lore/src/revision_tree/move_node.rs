@@ -29,6 +29,7 @@ use lore_revision::event::revision_tree::LoreRevisionTreeMoveCompleteEventData;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreString;
 use lore_revision::node::INVALID_NODE;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::NodeIDExt;
 use lore_revision::node::NodeNameError;
@@ -40,6 +41,11 @@ use lore_revision::state::MovesPermit;
 use lore_revision::state::State;
 use lore_revision::state::StateError;
 use lore_revision::state::StateNodeChildrenIterator;
+use lore_revision::util::path::RelativePath;
+use lore_revision::util::symlink::MAX_SYMLINK_TEXT_BYTES;
+use lore_revision::util::symlink::is_root_ignore_file_path;
+use lore_revision::util::symlink::link_depth;
+use lore_revision::util::symlink::validate_link_text;
 use lore_storage::hash::hash_string;
 
 use crate::call_delegation::dispatch_call;
@@ -420,6 +426,53 @@ async fn plan_entries(
         let destination_parent_id = entry.destination_parent_id;
         if destinations.insert(destination_parent_id) {
             check_destination(state, context, destination_parent_id, entry_id, index).await?;
+        }
+
+        // A moved symbolic link node is checked at its destination: text that is valid at the
+        // source path can climb past the boundary at the destination's depth.
+        if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
+            let parent_path = state
+                .node_path(context.clone(), destination_parent_id)
+                .await
+                .unwrap_or_default();
+            let destination = if parent_path.is_empty() {
+                name.parse::<RelativePath>()
+            } else {
+                format!("{parent_path}/{name}").parse::<RelativePath>()
+            }
+            .unwrap_or_else(|_| RelativePath::new().join(name));
+            if is_root_ignore_file_path(&destination) {
+                return Err(reject(
+                    entry_id,
+                    index,
+                    "a symbolic link cannot sit at the root ignore file's path",
+                ));
+            }
+            let text = lore_revision::immutable::read(
+                context.clone(),
+                node.address,
+                Some(0..MAX_SYMLINK_TEXT_BYTES + 1),
+                lore_revision::immutable::read_options_from_repository(context),
+            )
+            .await;
+            let valid = match text {
+                Ok(text)
+                    if text.len() <= MAX_SYMLINK_TEXT_BYTES && text.len() as u64 == node.size =>
+                {
+                    match std::str::from_utf8(&text) {
+                        Ok(text) => validate_link_text(text, link_depth(&destination)).is_ok(),
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(reject(
+                    entry_id,
+                    index,
+                    "the moved symbolic link's target text is invalid at its destination",
+                ));
+            }
         }
 
         let name_hash = hash_string(name);
