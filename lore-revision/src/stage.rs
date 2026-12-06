@@ -735,6 +735,10 @@ fn stage_filesystem_path_reaching_as<'a>(
 
         let force = execution_context().globals().force();
         if let Some(info) = staged_info {
+            // Naming a symbolic link whose text is invalid — outside the boundary, `..` after a
+            // name, a reserved or device name — fails the stage and names the path. A link whose
+            // valid text names no node is broken, not invalid: it stages and commits, and dangles
+            // until its target appears.
             if matches!(
                 info,
                 FileInfo::Symlink {
@@ -742,9 +746,12 @@ fn stage_filesystem_path_reaching_as<'a>(
                     ..
                 }
             ) {
-                return Err(StageError::internal(format!(
-                    "Cannot stage symbolic link {full_relative_path}: its target does not exist"
-                )));
+                return Err(InvalidArguments {
+                    reason: format!(
+                        "Cannot stage symbolic link {full_relative_path}: its target text is invalid"
+                    ),
+                }
+                .into());
             }
             // The tree is searched only for a path the filter would drop, since a path the tree
             // tracks as the kind the working tree holds is past the ignore slot.
