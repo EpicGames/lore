@@ -3086,13 +3086,14 @@ Perforce's role seriously and rebuilds the substrate underneath.
 - *MD5 vs BLAKE3.* Perforce uses MD5 for integrity. Lore uses BLAKE3, a modern
   cryptographic hash (§7.2). The difference matters for integrity guarantees in
   adversarial settings.
-- *Closed system vs open source and open spec.* Perforce is closed end to end: the
-  server is closed-source, the wire protocol is proprietary, the on-disk storage
-  formats are proprietary, and there is no third-party server implementation. Lore is
-  MIT-licensed end to end (§3.1) - client, server, language bindings, storage backends
-  - and every data format and wire protocol is publicly specified and versioned
-  (§6.4). Anyone can read, implement, or audit the formats; anyone can build a
-  server, a client, or a tool against the spec without permission.
+- *Closed system vs open source and open spec.* Perforce is closed end to end:
+  the server is closed-source, the wire protocol is proprietary, the on-disk
+  storage formats are proprietary, and there is no third-party server
+  implementation. Lore is MIT-licensed end to end (§3.1) - client, server,
+  language bindings, storage backends - and every data format and wire protocol
+  is publicly specified and versioned (§6.4). Anyone can read, implement, or
+  audit the formats; anyone can build a server, a client, or a tool against the
+  spec without permission.
 - *Reconciliation vs filesystem-as-truth.* Perforce requires `p4 reconcile` to make
   out-of-band file changes visible. Lore reads the filesystem directly (§15.1). A
   developer can use any tool to edit files, and Lore picks up the changes the moment
