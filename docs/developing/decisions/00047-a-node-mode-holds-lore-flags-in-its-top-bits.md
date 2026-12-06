@@ -1,5 +1,5 @@
 ---
-status: superseded by [ADR-00048](00048-committed-symbolic-links-use-node-mode-and-state-format.md)
+status: accepted
 date: 2026-11-29
 ---
 

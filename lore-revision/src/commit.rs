@@ -6625,6 +6625,70 @@ fn commit_file(
             (address, size_content, mode, Some(info.mtime()), None)
         };
 
+        // A symbolic link node's text is checked when the commit processes it, against the
+        // repository's own root: text that breaks a lexical rule at the link's path, or a link at
+        // the root ignore file's path, refuses the commit naming the path. Valid text that names
+        // no node is broken, not invalid, and commits. The text is stored in the tree's spelling:
+        // each name that resolves is respelled as the tree spells it.
+        let (address, content_size) = if mode & crate::node::NodeFileMode::SYMBOLIC_LINK != 0 {
+            let depth = crate::util::symlink::link_depth(&relative_path);
+            let text_bytes = immutable::read(
+                repository.clone(),
+                address,
+                Some(0..crate::util::symlink::MAX_SYMLINK_TEXT_BYTES + 1),
+                immutable::read_options_from_repository(&repository),
+            )
+            .await
+            .forward::<CommitError>("reading a symbolic link's text")?;
+            let invalid_text = |reason: &str| {
+                CommitError::from(InvalidArguments {
+                    reason: format!(
+                        "Cannot commit symbolic link {}: {}",
+                        relative_path.as_str(),
+                        reason
+                    ),
+                })
+            };
+            let text = match std::str::from_utf8(&text_bytes) {
+                Ok(text) => text,
+                Err(_error) => return Err(invalid_text("its target text is not UTF-8")),
+            };
+            if text.len() > crate::util::symlink::MAX_SYMLINK_TEXT_BYTES {
+                return Err(invalid_text("its target text is over the length limit"));
+            }
+            if let Err(error) = crate::util::symlink::validate_link_text(text, depth) {
+                return Err(invalid_text(&error.to_string()));
+            }
+            if crate::util::symlink::is_root_ignore_file_path(&relative_path) {
+                return Err(invalid_text(
+                    "a symbolic link at the root ignore file's path",
+                ));
+            }
+            let respelled = crate::util::symlink::respell_in_tree(
+                &state,
+                repository.clone(),
+                &relative_path,
+                text,
+            )
+            .await
+            .forward::<CommitError>("respelling a symbolic link's target text")?;
+            if respelled == text {
+                (address, content_size)
+            } else {
+                let written = immutable::write(
+                    repository.clone(),
+                    node.address.context,
+                    Bytes::copy_from_slice(respelled.as_bytes()),
+                    immutable::write_options_from_repository(repository.clone()),
+                )
+                .await
+                .forward::<CommitError>("writing a symbolic link's respelled target text")?;
+                (written, respelled.len() as u64)
+            }
+        } else {
+            (address, content_size)
+        };
+
         let outcome = if let Some(outcome) = kept {
             outcome
         } else {

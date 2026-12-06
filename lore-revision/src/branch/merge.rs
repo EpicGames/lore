@@ -3665,7 +3665,7 @@ async fn plan_incoming_merge(
             } else {
                 (None, Vec::new())
             };
-            let mut nested = plan_nested_link_merges(
+            let mut nested = Box::pin(plan_nested_link_merges(
                 NestedRepository {
                     link_context: &link_context,
                     link_state: &link_state,
@@ -3679,7 +3679,7 @@ async fn plan_incoming_merge(
                 holders,
                 reached,
                 check,
-            )
+            ))
             .await?;
             if let Some(link_path) = nested.unheld.first() {
                 return Err(unheld_link_conflict(&shown_path, link_path));

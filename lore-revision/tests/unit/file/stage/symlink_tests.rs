@@ -76,7 +76,10 @@ async fn staging_a_link_records_the_link_target() {
 
             assert_eq!(node.size, b"Pool/images".len() as u64);
             assert_eq!(node.mode & 0x2000, 0x2000);
-            assert_eq!(state.format(), 4);
+            assert_eq!(node.mode & 0x1000, 0, "no target-kind bit is stored");
+            // The state format does not change for symbolic links: an older client reads a
+            // link node as a small text file.
+            assert_eq!(state.format(), 2);
             let target = lore_revision::immutable::read(
                 instance.repository.clone(),
                 node.address,
@@ -113,7 +116,7 @@ async fn staging_a_link_records_the_link_target() {
 }
 
 #[tokio::test]
-async fn staging_a_link_to_a_directory_records_its_target_kind() {
+async fn staging_a_link_to_a_directory_records_the_link() {
     let (instance, execution) = test_instance().await;
     std::fs::create_dir(instance.path.join("target_dir")).expect("create target directory");
     std::os::unix::fs::symlink("target_dir", instance.path.join("alias"))
@@ -132,8 +135,11 @@ async fn staging_a_link_to_a_directory_records_its_target_kind() {
                 .expect("the staged link node");
 
             assert_eq!(node.size, b"target_dir".len() as u64);
-            assert_eq!(node.mode & 0x3000, 0x3000);
-            assert_eq!(state.format(), 4);
+            // One mode bit marks the link: whether it is written as a directory or a file link
+            // is decided from what its target resolves to when it is written.
+            assert_eq!(node.mode & 0x2000, 0x2000);
+            assert_eq!(node.mode & 0x1000, 0);
+            assert_eq!(state.format(), 2);
             let target = lore_revision::immutable::read(
                 instance.repository.clone(),
                 node.address,
@@ -148,21 +154,20 @@ async fn staging_a_link_to_a_directory_records_its_target_kind() {
 }
 
 #[tokio::test]
-async fn staging_a_link_with_a_missing_target_fails() {
+async fn staging_a_link_with_a_missing_target_records_a_broken_link() {
     let (instance, execution) = test_instance().await;
     let alias = instance.path.join("alias");
     std::os::unix::fs::symlink("missing", &alias).expect("make a dangling link");
 
+    // Valid text that names no node is broken, not invalid: the link stages and commits, and
+    // dangles until its target appears.
     let result = LORE_CONTEXT
         .scope(execution, async {
             stage_path(instance.repository.clone(), &instance.write_token, &alias).await
         })
         .await;
 
-    assert!(
-        result.is_err(),
-        "a dangling link has no target kind to record"
-    );
+    assert!(result.is_ok(), "a broken link stages: {result:?}");
 }
 
 #[tokio::test]
@@ -185,13 +190,13 @@ async fn staging_a_link_that_leaves_the_repository_fails() {
 }
 
 #[tokio::test]
-async fn staging_a_link_whose_chain_leaves_the_repository_fails() {
+async fn staging_a_link_with_a_parent_dir_after_a_name_fails() {
     let (instance, execution) = test_instance().await;
     let nested = instance.path.join("a").join("b");
     std::fs::create_dir_all(&nested).expect("create nested target directory");
     std::os::unix::fs::symlink("../..", nested.join("up")).expect("make a link to repository root");
     std::os::unix::fs::symlink("up/..", nested.join("alias"))
-        .expect("make a chained link outside the repository");
+        .expect("make a chained link with '..' after a name");
 
     let result = LORE_CONTEXT
         .scope(execution, async {
@@ -206,7 +211,7 @@ async fn staging_a_link_whose_chain_leaves_the_repository_fails() {
 
     assert!(
         result.is_err(),
-        "a symlink chain outside the repository is refused"
+        "text with '..' after a name is refused: no lexical pass can resolve it to the place the OS resolves it"
     );
 }
 

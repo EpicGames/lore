@@ -4812,21 +4812,21 @@ fn link_merge_state_written_by_an_earlier_build_reads_as_rollback_rows() {
     );
 }
 
-/// A state holding symbolic links is written in a format earlier clients refuse, including while a
-/// link merge is in progress.
+/// Symbolic links ride in ordinary node blocks, so the state format does not change for them:
+/// an older client reads a link node as a small text file.
 #[test]
-fn link_merge_state_uses_a_format_that_also_refuses_older_symbolic_link_clients() {
+fn symbolic_links_do_not_change_the_state_format() {
     use lore_revision::state::StateData;
     use lore_revision::state::StateFormat;
 
     let committed = StateData::default();
     assert_eq!(
         committed.format_to_write(),
-        StateFormat::SymbolicLinks as u32
+        StateFormat::LowerCaseHash as u32
     );
 
     let staged = StateData::default().with_link_merge_hash(Hash::from([1u8; 32]));
-    assert_eq!(staged.format_to_write(), 5);
+    assert_eq!(staged.format_to_write(), StateFormat::LinkMergeState as u32);
 }
 
 /// Writing no link merge rows clears the link merge state, so the state holds no merge rather than

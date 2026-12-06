@@ -146,7 +146,6 @@ async fn a_listing_yields_links_by_their_own_names() {
     assert!(matches!(
         item.info,
         FileInfo::Symlink {
-            target_is_dir: true,
             target_exists: true,
             ..
         }
@@ -193,113 +192,114 @@ async fn preflight_checks_file_and_directory_symbolic_links_without_leaving_entr
     );
 }
 
+/// Stored target text is validated purely lexically, never by following the disk: relative,
+/// `/`-separated, every `..` ahead of every name and no more `..` than the link's depth, and no
+/// reserved or device name. Valid text that names no node is accepted, as a broken link.
 #[cfg(target_family = "unix")]
 #[test]
-fn stored_link_targets_must_stay_inside_the_repository() {
+fn stored_link_targets_are_validated_lexically() {
+    use lore_revision::util::symlink::validate_stored_text;
+
     let dir = temp_dir();
     let root = dir.path();
     std::fs::create_dir(root.join("nested")).expect("create nested directory");
-    let child_repository = root.join("vendor");
-    std::fs::create_dir_all(child_repository.join(".lore")).expect("make nested repository");
-    std::fs::create_dir(child_repository.join("dir")).expect("create child directory");
-    std::fs::write(child_repository.join("target"), b"nested").expect("write nested target");
-    std::fs::create_dir(root.join(".lore")).expect("create metadata directory");
-    std::fs::write(root.join("target"), b"content").expect("write target");
-    std::os::unix::fs::symlink("../..", root.join("nested").join("up"))
-        .expect("make a link outside the repository");
 
-    assert!(validate_stored_link_target(root, &root.join("nested"), "../target").is_ok());
-    assert!(validate_stored_link_target(root, &root.join("nested"), "missing").is_ok());
-    assert!(validate_stored_link_target(root, &root.join("nested"), "missing/child").is_ok());
-    assert!(validate_stored_link_target(root, root, "TARGET").is_ok());
-    assert_eq!(
-        validate_stored_link_target(root, &root.join("nested"), "missing/../../outside")
-            .expect_err("a dangling link cannot escape the repository")
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        validate_stored_link_target(root, &root.join("nested"), "missing/.lore/child")
-            .expect_err("a dangling link cannot enter repository metadata")
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    assert!(validate_stored_link_target(root, &child_repository.join("dir"), "../target").is_ok());
-    assert_eq!(
-        validate_stored_link_target(root, root, "vendor/target")
-            .expect_err("a parent link cannot enter a nested repository")
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        validate_stored_link_target(root, &child_repository.join("dir"), "../../target")
-            .expect_err("a nested link cannot leave its own repository")
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        validate_stored_link_target(root, &root.join("nested"), "../../outside")
-            .expect_err("a parent traversal leaves the repository")
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        validate_stored_link_target(root, root, ".lore/private")
-            .expect_err("metadata targets are refused")
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(
-        validate_stored_link_target(root, &root.join("nested"), "up/target")
-            .expect_err("a symlink chain leaves the repository")
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
+    // A link directly below the root has depth 0, one in `nested` has depth 1.
+    assert!(validate_stored_text(root, &root.join("alias"), "target").is_ok());
+    assert!(validate_stored_text(root, &root.join("alias"), ".").is_ok());
+    assert!(validate_stored_text(root, &root.join("nested").join("up"), "../target").is_ok());
+    assert!(validate_stored_text(root, &root.join("nested").join("up"), "..").is_ok());
+    assert!(validate_stored_text(root, &root.join("nested").join("up"), "missing").is_ok());
+    assert!(validate_stored_text(root, &root.join("nested").join("up"), "missing/child").is_ok());
+    assert!(validate_stored_text(root, &root.join("alias"), "TARGET").is_ok());
+    assert!(
+        validate_stored_text(
+            root,
+            &root.join("vendor").join("dir").join("x"),
+            "../../target"
+        )
+        .is_ok()
     );
 
-    std::fs::write(root.join("Target"), b"case variant").expect("write case variant");
-    let matching_names = std::fs::read_dir(root)
-        .expect("read repository root")
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.eq_ignore_ascii_case("target"))
-        .count();
-    if matching_names > 1 {
+    let refused = |link: &std::path::Path, text: &str| {
         assert_eq!(
-            validate_stored_link_target(root, root, "TARGET")
-                .expect_err("case-variant targets are ambiguous")
+            validate_stored_text(root, link, text)
+                .expect_err("invalid text is refused")
                 .kind(),
-            std::io::ErrorKind::InvalidInput
+            std::io::ErrorKind::PermissionDenied
         );
-    }
+    };
+    refused(&root.join("alias"), "/absolute/target");
+    refused(&root.join("alias"), "../outside");
+    refused(&root.join("nested").join("up"), "../../outside");
+    refused(&root.join("nested").join("up"), "missing/../../outside");
+    refused(&root.join("nested").join("up"), "up/..");
+    refused(&root.join("alias"), "missing/.lore/child");
+    refused(&root.join("alias"), ".lore/private");
+    refused(&root.join("alias"), ".urc/private");
+    refused(&root.join("alias"), "a//b");
+    refused(&root.join("alias"), "a/");
+    refused(&root.join("alias"), "a/./b");
+    refused(&root.join("alias"), "CON");
+    refused(&root.join("alias"), "com1.txt");
+    refused(&root.join("alias"), "LPT9");
+    refused(&root.join("alias"), "a\\b");
+    refused(&root.join("alias"), "C:/target");
+    refused(&root.join("alias"), "trail.");
+    refused(&root.join("alias"), "with\nnewline");
+    refused(&root.join("alias"), &"x".repeat(1024));
 }
 
+/// A link read from disk contributes its text without being followed: relative text as written,
+/// absolute text below the instance root turned relative, and text from anywhere else refused.
 #[cfg(target_family = "unix")]
 #[test]
-fn listed_link_targets_must_stay_inside_the_owning_repository() {
+fn listed_link_targets_are_read_lexically_without_following() {
     let dir = temp_dir();
     let root = dir.path();
-    let nested = root.join("vendor");
-    std::fs::create_dir_all(nested.join(".lore")).expect("make nested repository");
-    std::fs::create_dir(nested.join("dir")).expect("create nested directory");
+    std::fs::create_dir_all(root.join("nested").join("dir")).expect("create nested directory");
     std::fs::write(root.join("target"), b"parent").expect("write parent target");
-    std::fs::write(nested.join("target"), b"nested").expect("write nested target");
-    std::os::unix::fs::symlink("../target", nested.join("dir").join("inside"))
-        .expect("make a link inside nested repository");
-    std::os::unix::fs::symlink("../../target", nested.join("dir").join("outside"))
-        .expect("make a link into parent repository");
-    std::os::unix::fs::symlink("vendor/target", root.join("crossing"))
-        .expect("make a parent link into nested repository");
+    std::os::unix::fs::symlink("../target", root.join("nested").join("dir").join("inside"))
+        .expect("make a relative link");
+    std::os::unix::fs::symlink(
+        "../../../outside",
+        root.join("nested").join("dir").join("outside"),
+    )
+    .expect("make a link that climbs past the boundary");
+    std::os::unix::fs::symlink(root.join("target"), root.join("absolute"))
+        .expect("make an absolute link inside the instance");
+    let outside = temp_dir();
+    std::os::unix::fs::symlink(outside.path().join("target"), root.join("crossing"))
+        .expect("make a link outside the instance");
 
-    assert!(normalized_link_target(root, &nested.join("dir").join("inside")).is_ok());
     assert_eq!(
-        normalized_link_target(root, &nested.join("dir").join("outside"))
-            .expect_err("nested link leaves its repository")
+        read_stored_link_text(root, &root.join("nested").join("dir").join("inside"))
+            .expect("a relative link reads its text"),
+        "../target"
+    );
+    // From depth 2, climbing exactly to the boundary is valid: `../../target` names the
+    // boundary's own `target`.
+    std::os::unix::fs::symlink("../../target", root.join("nested").join("dir").join("to_root"))
+        .expect("make a link to the boundary root's target");
+    assert_eq!(
+        read_stored_link_text(root, &root.join("nested").join("dir").join("to_root"))
+            .expect("a link that climbs exactly to the boundary is valid"),
+        "../../target"
+    );
+    assert_eq!(
+        read_stored_link_text(root, &root.join("absolute"))
+            .expect("an absolute link inside the instance"),
+        "target"
+    );
+    assert_eq!(
+        read_stored_link_text(root, &root.join("nested").join("dir").join("outside"))
+            .expect_err("a link that climbs past its boundary is refused")
             .kind(),
         std::io::ErrorKind::PermissionDenied
     );
     assert_eq!(
-        normalized_link_target(root, &root.join("crossing"))
-            .expect_err("parent link enters a nested repository")
+        read_stored_link_text(root, &root.join("crossing"))
+            .expect_err("a link outside the instance is refused")
             .kind(),
         std::io::ErrorKind::PermissionDenied
     );

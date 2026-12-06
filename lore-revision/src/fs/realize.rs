@@ -3118,16 +3118,13 @@ pub(crate) fn realize_changes<'a>(
             ));
         }
         if !dry_run {
-            let file_links = changes.iter().any(|change| {
-                change.to.mode & NodeFileMode::SYMBOLIC_LINK != 0
-                    && change.to.mode & NodeFileMode::SYMBOLIC_LINK_DIRECTORY == 0
-            });
-            let directory_links = changes.iter().any(|change| {
-                change.to.mode & NodeFileMode::SYMBOLIC_LINK_MASK
-                    == NodeFileMode::SYMBOLIC_LINK_MASK
-            });
+            // The node's mode carries a single symbolic link flag, with no target-kind bit, so
+            // one probe of each form covers every link about to be written.
+            let any_links = changes
+                .iter()
+                .any(|change| change.to.mode & NodeFileMode::SYMBOLIC_LINK != 0);
             operation
-                .preflight_symlinks(file_links, directory_links)
+                .preflight_symlinks(any_links, any_links)
                 .await
                 .forward_any::<SyncError>("checking symbolic-link support before realization")?;
         }

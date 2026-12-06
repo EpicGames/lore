@@ -1519,8 +1519,11 @@ fn create_symlink_impl(
     path: &std::path::Path,
     target_is_dir: bool,
 ) -> std::io::Result<()> {
+    // Lore writes no junctions: a junction stores an absolute path, which leads into another
+    // instance after a copy or a move. A directory target gets a directory symbolic link, which
+    // stores relative text like any other.
     if target_is_dir {
-        crate::junction::create_junction(target, path)
+        std::os::windows::fs::symlink_directory(target, path)
     } else {
         std::os::windows::fs::symlink_file(target, path)
     }

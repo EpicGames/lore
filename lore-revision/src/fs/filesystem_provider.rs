@@ -135,7 +135,9 @@ impl FileInfo {
     pub fn from_node_and_mtime(node: &Node, mtime: u64) -> Self {
         if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
             return FileInfo::Symlink {
-                target_is_dir: node.mode & NodeFileMode::SYMBOLIC_LINK_DIRECTORY != 0,
+                // The node's mode records no target kind: whether the link is written as a
+                // directory or a file link is decided when it is written.
+                target_is_dir: false,
                 target_exists: true,
                 size: node.size,
                 mtime,
@@ -192,14 +194,12 @@ impl FileInfo {
     pub fn mode(&self, previous: u16) -> u16 {
         let mode = crate::util::fs::mode_from_observed(self.is_file(), self.executable(), previous);
         match self {
-            FileInfo::Symlink { target_is_dir, .. } => {
-                (mode & !NodeFileMode::SYMBOLIC_LINK_MASK)
+            // A symbolic link node never carries the executable bit, and no target-kind bit:
+            // the flag alone marks the node, and the mode is never rebuilt from a link's own
+            // permission bits.
+            FileInfo::Symlink { .. } => {
+                (mode & !NodeFileMode::SYMBOLIC_LINK_MASK & !NodeFileMode::Executable.bits())
                     | NodeFileMode::SYMBOLIC_LINK
-                    | if *target_is_dir {
-                        NodeFileMode::SYMBOLIC_LINK_DIRECTORY
-                    } else {
-                        0
-                    }
             }
             _ => mode & !NodeFileMode::SYMBOLIC_LINK_MASK,
         }

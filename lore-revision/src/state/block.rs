@@ -330,21 +330,20 @@ impl NodeFileMode {
 
     /// The flags of a node's mode that Lore reads, each a property of the file in a revision. The
     /// disk holds `Executable`; rebuilding a mode from the disk keeps the others.
-    pub const SUPPORTED: u16 =
-        Self::Executable.bits() | Self::UNMERGEABLE | Self::SYMBOLIC_LINK_MASK;
+    pub const SUPPORTED: u16 = Self::Executable.bits() | Self::UNMERGEABLE | Self::SYMBOLIC_LINK;
 
-    /// The bit of a node's mode reserved for a symbolic link flag.
-    /// The node names a symbolic link.
+    /// The bit of a node's mode reserved for the symbolic link flag: the node names a symbolic
+    /// link, and its content is the link's relative target text. Whether the link is written as
+    /// a directory or a file link is decided from what its target resolves to when the link is
+    /// written, so no second bit records the target's kind.
     pub const SYMBOLIC_LINK: u16 = 0x2000;
-    /// The symbolic link's target was a directory when staged.
-    pub const SYMBOLIC_LINK_DIRECTORY: u16 = 0x1000;
-    /// The bits that describe a symbolic link and its target kind.
-    pub const SYMBOLIC_LINK_MASK: u16 = Self::SYMBOLIC_LINK | Self::SYMBOLIC_LINK_DIRECTORY;
+    /// The bits that describe a symbolic link.
+    pub const SYMBOLIC_LINK_MASK: u16 = Self::SYMBOLIC_LINK;
 
     /// The bits of a node's mode reserved for Lore's flags. The other bits are a caller's, and
     /// Lore reads only `Executable` of them. No caller of the revision tree API writes these bits
     /// or reads them back ([`Self::caller_bits`]), and an edit or restore keeps them.
-    pub const RESERVED: u16 = Self::UNMERGEABLE | Self::SYMBOLIC_LINK_MASK;
+    pub const RESERVED: u16 = Self::UNMERGEABLE | Self::SYMBOLIC_LINK;
 
     /// The bits of `mode` that belong to a caller, as Lore reports a node's mode: all but
     /// [`Self::RESERVED`].
