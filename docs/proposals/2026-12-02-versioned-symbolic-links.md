@@ -3,13 +3,18 @@ lep: 2026-12-02-versioned-symbolic-links
 title: Version symbolic links in Lore revisions
 authors:
   - Alessio Attilio
-status: Draft
+status: Superseded by the accepted LEP `2026-11-11-versioned-symbolic-links` (public as PR #305)
 created: 2026-12-02
 updated: 2026-12-02
 discussion: https://github.com/EpicGames/lore/issues/291
 ---
 
 # Version symbolic links in Lore revisions
+
+> Superseded: the accepted design is the LEP `2026-11-11-versioned-symbolic-links` (PR #305).
+> This draft's state format change, second mode bit and junction-based Windows directory links
+> are not part of it: the state and node block formats stay unchanged, one mode bit marks a
+> link, and Lore writes no junctions.
 
 ## Summary
 

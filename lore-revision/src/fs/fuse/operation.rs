@@ -737,7 +737,9 @@ fn file_info_of(entry: &ListingEntry, mtime: u64) -> FileInfo {
         FileInfo::Directory
     } else if entry.flags & entry_flags::SYMLINK != 0 {
         FileInfo::Symlink {
-            target_is_dir: entry.mode & NodeFileMode::SYMBOLIC_LINK_DIRECTORY != 0,
+            // No target-kind bit is stored: the kind is decided from what the target resolves
+            // to when the link is written.
+            target_is_dir: false,
             target_exists: true,
             size: entry.size,
             mtime,
@@ -1662,7 +1664,39 @@ impl FuseOperation {
                 break is_dir(&chain_entry.entry);
             }
             if chain_entry.entry.flags & entry_flags::LOCAL == 0 {
-                break chain_entry.entry.mode & NodeFileMode::SYMBOLIC_LINK_DIRECTORY != 0;
+                // A versioned symbolic link in the chain: resolve its own text against the
+                // served tree, under its own boundary, rather than reading a stored target kind.
+                let text = crate::immutable::read(
+                    served.repository.clone(),
+                    chain_entry.entry.address,
+                    Some(0..crate::util::symlink::MAX_SYMLINK_TEXT_BYTES + 1),
+                    crate::immutable::read_options_from_repository(&served.repository),
+                )
+                .await
+                .map_err(|error| {
+                    FsError::internal(format!("reading a symbolic link's text: {error}"))
+                })?;
+                let Ok(text) = std::str::from_utf8(&text) else {
+                    return Ok((target.to_owned(), false, false));
+                };
+                break match crate::util::symlink::resolve_in_tree(
+                    &served.state,
+                    served.repository.clone(),
+                    &chain_entry.spelled,
+                    text,
+                )
+                .await
+                {
+                    Ok(crate::util::symlink::LinkResolution::Directory) => true,
+                    Ok(crate::util::symlink::LinkResolution::File) => false,
+                    // A chain through an invalid or broken link is broken.
+                    Ok(_) => return Ok((target.to_owned(), false, false)),
+                    Err(error) => {
+                        return Err(FsError::internal(format!(
+                            "resolving a symbolic link in the tree: {error}"
+                        )));
+                    }
+                };
             }
             if followed.len() >= MAX_HOST_SYMLINK_DEPTH
                 || !followed.insert(chain_entry.spelled.as_str().to_lowercase())
