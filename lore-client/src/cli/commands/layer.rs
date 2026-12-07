@@ -214,7 +214,9 @@ pub fn handle_layer_list(globals: LoreGlobalArgs) -> u8 {
 
     let have_layers = Arc::new(AtomicBool::new(false));
     let have_layers_flag = have_layers.clone();
-    let callback = output_formatter().unwrap_or(Some(
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| {
             if let LoreEvent::LayerEntry(data) = event {
                 if !have_layers_flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -247,7 +249,7 @@ pub fn handle_layer_list(globals: LoreGlobalArgs) -> u8 {
 
     let status = run_command(globals, layer_args.into(), callback) as u8;
 
-    if status == 0 && !have_layers.load(std::sync::atomic::Ordering::Relaxed) {
+    if status == 0 && !formatted && !have_layers.load(std::sync::atomic::Ordering::Relaxed) {
         println!("No layers");
     }
 

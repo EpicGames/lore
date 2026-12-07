@@ -387,8 +387,8 @@ impl TerminationSignals {
     pub async fn recv(&mut self) {
         #[cfg(unix)]
         tokio::select! {
-            _ = self.interrupt.recv() => { println!(); },
-            _ = self.terminate.recv() => { println!("SIGTERM received"); },
+            _ = self.interrupt.recv() => { crate::eprint!("\n"); },
+            _ = self.terminate.recv() => { eprintln!("SIGTERM received"); },
         }
 
         #[cfg(windows)]
@@ -397,7 +397,7 @@ impl TerminationSignals {
                 _ = self.ctrl_c.recv() => {},
                 _ = self.ctrl_break.recv() => {},
             }
-            println!();
+            crate::eprint!("\n");
         }
 
         // Unreachable, since `register` yields nothing to wait on here. Pending

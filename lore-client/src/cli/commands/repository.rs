@@ -43,6 +43,7 @@ use parking_lot::Mutex;
 use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
+use crate::eprintln;
 use crate::println;
 use crate::progress_bar::ProgressBar;
 use crate::styling::BranchStyles;
@@ -1163,7 +1164,7 @@ fn format_clone_retain_replace(retain: u64, replace: u64) -> String {
 pub fn handle_repository_clone(globals: LoreGlobalArgs, args: &RepositoryCloneArgs) -> u8 {
     // Cloning fetches from a server, so the URL has to carry the host.
     if !args.url.contains('/') {
-        println!("Repository URL must include a host name");
+        eprintln!("Repository URL must include a host name");
         return 1;
     }
     let repository_url = LoreString::from(args.url.clone());
@@ -1174,7 +1175,7 @@ pub fn handle_repository_clone(globals: LoreGlobalArgs, args: &RepositoryCloneAr
     } else if let Some((_, name)) = repository_url.as_str().rsplit_once('/') {
         globals.repository_path = LoreString::from(name);
     } else {
-        println!("No path given and unable to parse repository URL");
+        eprintln!("No path given and unable to parse repository URL");
         return 1;
     };
 
@@ -1777,7 +1778,7 @@ pub fn handle_repository_metadata_set(
 
     let elements = convert_paths_and_targets(&args.pairs, &None);
     if !elements.as_slice().len().is_multiple_of(2) {
-        println!(
+        eprintln!(
             "error: metadata set requires <key> <value> pairs; each key must be followed by a value"
         );
         return 1;

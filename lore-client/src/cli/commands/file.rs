@@ -22,6 +22,7 @@ use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
 use crate::commands::auth;
+use crate::eprintln;
 use crate::pager::Pager;
 use crate::print;
 use crate::println;
@@ -1183,7 +1184,7 @@ pub fn handle_file_metadata_set(globals: LoreGlobalArgs, args: &FileMetadataSetA
 
     let elements = convert_paths_and_targets(&args.pairs, &None);
     if !elements.as_slice().len().is_multiple_of(2) {
-        println!(
+        eprintln!(
             "error: metadata set requires <key> <value> pairs; each key must be followed by a value"
         );
         return 1;
@@ -1369,7 +1370,7 @@ pub fn handle_file_dirty(globals: LoreGlobalArgs, args: &FileDirtyArgs) -> u8 {
     if args.dirty.subcommand.is_none() {
         let paths = convert_paths_and_targets(&args.paths.paths, &args.paths.targets);
         if paths.is_empty() {
-            println!("error: paths or --targets required for dirty command");
+            eprintln!("error: paths or --targets required for dirty command");
             return 1;
         }
 

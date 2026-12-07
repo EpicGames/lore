@@ -7,6 +7,7 @@ use lore::log::log_level;
 
 use crate::cli::LoreCli;
 use crate::cli::LoreCliError;
+use crate::config::config;
 use crate::eprintln;
 use crate::println;
 use crate::styling::LogStyles;
@@ -50,14 +51,22 @@ pub fn handle_log_event(event: &LoreLogEventData) {
     handle_log_event_with(event);
 }
 
+/// Writes a log event at or above the log level as text. Errors go to stderr, and so does every
+/// level while JSON output is on, which keeps stdout for JSON lines; the rest go to stdout.
 pub fn handle_log_event_with(event: &LoreLogEventData) {
     if event.level < log_level() {
         return;
     }
 
+    let to_stderr = event.level == LoreLogLevel::Error || config().json;
+
     // Info messages that currently are output don't need a level
     if event.level == LoreLogLevel::Info {
-        println!("{}", event.message.as_str());
+        if to_stderr {
+            eprintln!("{}", event.message.as_str());
+        } else {
+            println!("{}", event.message.as_str());
+        }
         return;
     }
 
@@ -65,7 +74,7 @@ pub fn handle_log_event_with(event: &LoreLogEventData) {
 
     let color = LogStyles::from_level(event.level);
 
-    if event.level == LoreLogLevel::Error {
+    if to_stderr {
         eprintln!("{}{}{}", color, log_message.as_str(), anstyle::Reset);
     } else {
         println!("{}{}{}", color, log_message.as_str(), anstyle::Reset);

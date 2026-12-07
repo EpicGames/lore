@@ -52,6 +52,7 @@ use crate::commands::auth;
 use crate::commands::file::FileDiffPatchArgs;
 use crate::commands::file::print_file_diff;
 use crate::commands::scope;
+use crate::eprintln;
 use crate::pager::Pager;
 use crate::println;
 use crate::progress_bar::ProgressBar;
@@ -151,7 +152,7 @@ impl From<&BranchSourceSpecifier> for LoreString {
             return name.into();
         }
 
-        println!(
+        eprintln!(
             "Use of --branch-id is deprecated, the branch name argument can now take an ID directly"
         );
         value.id.unwrap_or_default().to_string().into()
@@ -2015,7 +2016,7 @@ pub fn handle_branch_metadata_set(globals: LoreGlobalArgs, args: &BranchMetadata
 
     let elements = convert_paths_and_targets(&args.pairs, &None);
     if !elements.as_slice().len().is_multiple_of(2) {
-        println!(
+        eprintln!(
             "error: metadata set requires <key> <value> pairs; each key must be followed by a value"
         );
         return 1;

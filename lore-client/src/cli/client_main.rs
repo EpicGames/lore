@@ -72,7 +72,7 @@ pub fn client_main() -> ExitCode {
 
     let Some(cli_command) = &cli.command else {
         let mut cmd = LoreCli::command();
-        let _ = cmd.print_help();
+        crate::eprint!("{}", cmd.render_help().ansi());
         return ExitCode::from(2);
     };
 
@@ -145,7 +145,7 @@ pub fn client_main() -> ExitCode {
     }
 
     if cli.time {
-        crate::println!("Executed in {:.2}s", time_start.elapsed().as_secs_f32());
+        crate::eprintln!("Executed in {:.2}s", time_start.elapsed().as_secs_f32());
     }
 
     return ExitCode::from(result);

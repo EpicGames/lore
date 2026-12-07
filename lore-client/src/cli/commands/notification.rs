@@ -41,7 +41,9 @@ fn handle_notification_subscribe(globals: LoreGlobalArgs, args: &SubscribeArgs) 
 
     let args = LoreNotificationSubscribeArgs {};
 
-    let callback = output_formatter().unwrap_or(Some(
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::NotificationSubscribed(data) => {
                 println!("Subscribed to events from repository {}", data.repository);
@@ -86,17 +88,21 @@ fn handle_notification_subscribe(globals: LoreGlobalArgs, args: &SubscribeArgs) 
             .with_defaults(),
     ));
 
-    println!("Subscribing to notifications...");
+    if !formatted {
+        println!("Subscribing to notifications...");
+    }
 
     let result = run_command(globals.clone(), args.into(), callback) as u8;
     if result != 0 {
         return result;
     }
 
-    if let Some(timeout) = timeout {
-        println!("Listening for notifications for {timeout}s, press Ctrl+C to quit");
-    } else {
-        println!("Listening for notifications, press Ctrl+C to quit");
+    if !formatted {
+        if let Some(timeout) = timeout {
+            println!("Listening for notifications for {timeout}s, press Ctrl+C to quit");
+        } else {
+            println!("Listening for notifications, press Ctrl+C to quit");
+        }
     }
 
     let _ = runtime().block_on(util::listen_for_termination(

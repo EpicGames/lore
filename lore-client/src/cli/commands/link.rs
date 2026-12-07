@@ -406,7 +406,9 @@ fn handle_link_list(globals: LoreGlobalArgs, args: &LinkListArgs) -> u8 {
     // another interface call, which cannot run while this one is in flight.
     let entries = Arc::new(Mutex::new(Vec::new()));
     let entries_cb = entries.clone();
-    let callback = output_formatter().unwrap_or(Some(
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::LinkEntry(data) => {
                 entries_cb.lock().push(data.clone());
@@ -423,6 +425,9 @@ fn handle_link_list(globals: LoreGlobalArgs, args: &LinkListArgs) -> u8 {
     ));
 
     let status = run_command(globals.clone(), list_args.into(), callback) as u8;
+    if formatted {
+        return status;
+    }
 
     let entries = entries.lock().split_off(0);
     if entries.is_empty() {
@@ -436,11 +441,11 @@ fn handle_link_list(globals: LoreGlobalArgs, args: &LinkListArgs) -> u8 {
 }
 
 fn handle_link_list_staged(globals: LoreGlobalArgs) -> u8 {
-    use lore::interface::LoreEventCallback;
-
     let discovered_links: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::default()));
     let discovered_links_clone = discovered_links.clone();
-    let callback: LoreEventCallback = Some(
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| {
             if let LoreEvent::LinkStagedEntry(data) = event {
                 discovered_links_clone
@@ -449,10 +454,10 @@ fn handle_link_list_staged(globals: LoreGlobalArgs) -> u8 {
             }
         }) as EventCallbackFn)
             .with_defaults(),
-    );
+    ));
 
     let status = run_command(globals, LoreLinkListStagedArgs {}.into(), callback) as u8;
-    if status != 0 {
+    if status != 0 || formatted {
         return status;
     }
 

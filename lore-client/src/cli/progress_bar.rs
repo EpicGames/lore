@@ -51,7 +51,7 @@ pub struct ProgressBarData {
     pub max_progress: u64,
     pub suspend_token: ProgressBarSuspendToken,
     pub options: ProgressBarOptions,
-    pub is_terminal: bool,
+    pub draws_on_terminal: bool,
     pub terminal_width: u16,
     pub message: String,
     pub is_growing: bool,
@@ -107,7 +107,7 @@ impl ProgressBar {
                 max_progress: 0,
                 suspend_token: Default::default(),
                 options: Default::default(),
-                is_terminal: std::io::stdout().is_terminal(),
+                draws_on_terminal: draws_on_terminal(),
                 terminal_width: terminal_width().unwrap_or_default(),
                 message: message.into(),
                 is_growing: false,
@@ -129,7 +129,7 @@ impl ProgressBar {
                 max_progress,
                 suspend_token: Default::default(),
                 options,
-                is_terminal: std::io::stdout().is_terminal(),
+                draws_on_terminal: draws_on_terminal(),
                 terminal_width: terminal_width().unwrap_or_default(),
                 message: String::new(),
                 is_growing: false,
@@ -145,14 +145,18 @@ impl ProgressBar {
     }
 
     /// The thread holds a `Weak` so it exits cleanly once the last strong ref
-    /// is dropped, without `Drop` ever having to join.
+    /// is dropped, without `Drop` ever having to join. With JSON output on, no thread
+    /// starts and the bar writes nothing.
     fn spawn_render_thread(&self) {
+        if config().json {
+            return;
+        }
         let weak = Arc::downgrade(&self.data);
         // Where stdout is not a terminal the bar draws nothing and prints its progress as a plain
         // line this often instead, so redirected output of a long operation shows it is moving.
         // Whether stdout is a terminal does not change while the bar runs, so this is fixed here
         // and kept in the thread rather than in the shared data. Zero prints none.
-        let plain_interval = if self.data.lock().is_terminal {
+        let plain_interval = if self.data.lock().draws_on_terminal {
             Duration::ZERO
         } else {
             plain_line_interval()
@@ -257,7 +261,7 @@ impl ProgressBar {
 
 impl ProgressBarData {
     fn is_visible(&self) -> bool {
-        self.is_terminal
+        self.draws_on_terminal
             && self.suspend_token.token.load(Ordering::SeqCst) == 0
             && self.terminal_width >= MIN_TERM_WIDTH
             && !self.stop
@@ -295,7 +299,7 @@ impl Drop for ProgressBar {
         data.stop = true;
         // Clear the line synchronously so the indicator disappears immediately,
         // without waiting for the render thread to observe `stop` on its next tick.
-        if data.is_terminal {
+        if data.draws_on_terminal {
             progress_bar_internal_print!("\x1b[2K\r");
             let _ = std::io::stdout().flush();
         }
@@ -330,6 +334,11 @@ impl WeakProgressBar {
 #[must_use]
 pub fn suspend_current_progress_bar() -> Option<ProgressBarSuspendToken> {
     CURRENT_PROGRESS_BAR.read().upgrade().map(|pb| pb.suspend())
+}
+
+/// Whether a bar draws on the terminal: stdout is a terminal and JSON output is off.
+fn draws_on_terminal() -> bool {
+    !config().json && std::io::stdout().is_terminal()
 }
 
 /// The interval between plain progress lines: `LORE_PROGRESS_INTERVAL` in seconds, 0 for none.

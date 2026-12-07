@@ -58,7 +58,8 @@ pub struct LoreCli {
     pub dry_run: bool,
 
     /// Write the command's events as JSON instead of formatted text: one object per line, with
-    /// the event's name in `tagName` and its fields in `data`. Turns off pagination
+    /// the event's name in `tagName` and its fields in `data`. Turns off pagination. `lore
+    /// completions` and `lore logfile info` always write text
     #[clap(global = true, long, short, action)]
     pub json: bool,
 
