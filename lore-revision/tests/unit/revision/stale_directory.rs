@@ -295,6 +295,7 @@ async fn a_merge_does_not_graft_over_a_target_matching_a_stale_base_directory() 
                         DiffItem::Conflict(pair) | DiffItem::Resolved(pair) => {
                             panic!("A conflict: {pair:?}")
                         }
+                        DiffItem::CarriedFolder(carried) => panic!("A carried folder: {carried:?}"),
                     }
                 }
                 changes

@@ -635,7 +635,7 @@ pub(crate) async fn incoming_following_links(
         .forward::<LinkError>("Failed to list links")?;
     let incoming = try_join_links(
         rows.into_iter()
-            .filter(|row| row.branch.is_zero() && row.flags & LinkFlags::DisableAutoFollow == 0)
+            .filter(LinkReference::follows_parent)
             .map(async |link_reference| {
                 let (link_path, node) = tokio::try_join!(
                     state_source.node_path(repository.clone(), link_reference.local_node),
@@ -3541,6 +3541,11 @@ impl Mount {
     /// subtree.
     pub(crate) fn spell(&self, path: &RelativePath) -> Option<RelativePath> {
         path.below(&self.source).map(|below| self.path.join(below))
+    }
+
+    /// The path of the repository the working tree holds at `path`, or `None` outside the mount.
+    pub(crate) fn source_of(&self, path: &RelativePath) -> Option<RelativePath> {
+        path.below(&self.path).map(|below| self.source.join(below))
     }
 
     /// [`Self::spell`] of `path`, a path of the repository as stored.

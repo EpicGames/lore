@@ -199,6 +199,23 @@ pub struct DiffResult {
     pub changes: Vec<NodeChange>,
     /// Set of conflicts, first element is source change, second element is target change
     pub conflicts: Vec<(NodeChange, NodeChange)>,
+    /// The folders whose changes a merge carries into the link that replaced them.
+    pub carried_folders: Vec<CarriedFolder>,
+}
+
+/// A folder one side of a 3-way diff replaced with a link and the other changed only files below,
+/// which [`LinkSettlement::CarryingFolders`] leaves to the merge to carry into the linked
+/// repository, in place of a conflict at the mount. The diff holds no change at or below the
+/// mount.
+#[derive(Debug, Clone)]
+pub struct CarriedFolder {
+    pub mount: RelativePath,
+    /// Whether the source holds the link and the target the folder, rather than the other way.
+    pub link_on_source: bool,
+    /// The folder side's changes below the mount, each from the base.
+    pub changes: Vec<NodeChange>,
+    /// The conflict at the mount, which stands where the merge cannot carry the changes.
+    pub conflict: (NodeChange, NodeChange),
 }
 
 /// One item emitted on the sender by a streaming 3-way diff: a single per-path
@@ -218,6 +235,7 @@ pub struct DiffResult {
 pub enum DiffItem {
     Change(NodeChange),
     Conflict(Box<(NodeChange, NodeChange)>),
+    CarriedFolder(Box<CarriedFolder>),
     Resolved(Box<(NodeChange, NodeChange)>),
 }
 
@@ -383,6 +401,16 @@ pub enum LinkSettlement {
     /// difference in pin, branch or flags to the row, and a mount both sides replaced so conflicts
     /// only where a conflict stands at or below it.
     Rows,
+    /// [`Self::Rows`], and a folder one side replaced with a link, below which the other side
+    /// only changed files, is a [`CarriedFolder`] rather than a conflict at the mount, as a branch
+    /// merge of the repository the working tree holds carries such changes into the link.
+    CarryingFolders,
+}
+
+impl LinkSettlement {
+    fn settles_rows(self) -> bool {
+        self != Self::Tree
+    }
 }
 
 /// Default in-flight count for the history-walk parallel pass when
@@ -550,7 +578,7 @@ pub async fn diff3_with_source_cap(
     });
 
     // The parts of the join end with this block, so the awaits after it hold none of them.
-    let (mut joined_changes, joined_conflicts) = {
+    let (mut joined_changes, joined_conflicts, below_source_mounts) = {
         let Joined {
             changes: mut joined_changes,
             conflicts: mut joined_conflicts,
@@ -562,6 +590,7 @@ pub async fn diff3_with_source_cap(
             source_consumed,
             churn_met: _,
             link_settlement: _,
+            below_source_mounts,
         } = Box::pin(join_target_walk(
             target_walk,
             &source_changes,
@@ -625,7 +654,7 @@ pub async fn diff3_with_source_cap(
             conflicting_mounts.retain(|mount| relinked.binary_search(&mount.as_str()).is_err());
             joined_changes.retain(|change| !covered_by_any(&relinked, change.path().as_str()));
         }
-        (joined_changes, joined_conflicts)
+        (joined_changes, joined_conflicts, below_source_mounts)
     };
 
     if !joined_conflicts.is_empty() {
@@ -704,25 +733,34 @@ pub async fn diff3_with_source_cap(
             push_unique_path(&mut conflicting_mounts, &mount);
         }
     }
+    let mut carried_folders = Vec::new();
     for mount in conflicting_mounts.iter() {
-        lore_debug!("{mount} was replaced on one side and changed on the other, conflict there");
-        joined_changes.retain(|change| {
-            !mount.covers(change.path())
-                && !(is_directory_delete(change) && change.path().covers(mount))
-        });
-        final_conflicts.retain(|(source_conflict, target_conflict)| {
-            !mount.covers(source_conflict.path()) && !mount.covers(target_conflict.path())
-        });
-        final_conflicts.push(
-            replacement_conflict(
-                &repository,
-                &state_base,
-                &state_source,
-                &state_target,
-                mount,
-            )
-            .await,
-        );
+        let conflict = replacement_conflict(
+            &repository,
+            &state_base,
+            &state_source,
+            &state_target,
+            mount,
+        )
+        .await;
+        let carried = (link_settlement == LinkSettlement::CarryingFolders)
+            .then(|| carried_changes(mount, &conflict, &source_changes, &below_source_mounts))
+            .flatten();
+        clear_mount(&mut joined_changes, &mut final_conflicts, mount);
+        if let Some((link_on_source, changes)) = carried {
+            lore_debug!("{mount} was replaced with a link, the merge carries the folder's changes");
+            carried_folders.push(CarriedFolder {
+                mount: mount.clone(),
+                link_on_source,
+                changes,
+                conflict,
+            });
+        } else {
+            lore_debug!(
+                "{mount} was replaced on one side and changed on the other, conflict there"
+            );
+            final_conflicts.push(conflict);
+        }
     }
 
     if !final_conflicts.is_empty() {
@@ -751,6 +789,13 @@ pub async fn diff3_with_source_cap(
             source_change,
             target_change,
         )))));
+    }
+    for carried in carried_folders {
+        let permit = tx
+            .reserve()
+            .await
+            .map_err(|_closed| StateError::internal("3-way diff receiver dropped"))?;
+        permit.send(Ok(DiffItem::CarriedFolder(Box::new(carried))));
     }
     Ok(summary)
 }
@@ -928,6 +973,73 @@ fn push_unique_path(paths: &mut Vec<RelativePath>, path: &RelativePath) {
     if !paths.contains(path) {
         paths.push(path.clone());
     }
+}
+
+/// Drops what `changes` and `conflicts` hold at or below `mount`, and a directory delete covering
+/// it, which a conflict at the mount or a [`CarriedFolder`] stands for.
+fn clear_mount(
+    changes: &mut Vec<NodeChange>,
+    conflicts: &mut Vec<(NodeChange, NodeChange)>,
+    mount: &RelativePath,
+) {
+    changes.retain(|change| {
+        !mount.covers(change.path())
+            && !(is_directory_delete(change) && change.path().covers(mount))
+    });
+    conflicts.retain(|(source_conflict, target_conflict)| {
+        !mount.covers(source_conflict.path()) && !mount.covers(target_conflict.path())
+    });
+}
+
+/// The folder at `mount` a merge can carry into a link: whether the source holds the link, and the
+/// folder's changes below the mount.
+///
+/// `conflict`, the conflict at the mount, must find a directory in the base. One side replaced it
+/// with a link and the other kept it, changing only files below it: nothing at the mount, no move
+/// into or out of it, and no node of another type. The folder's changes are among
+/// `source_changes`, or `target_changes` where the source holds the link.
+fn carried_changes(
+    mount: &RelativePath,
+    (source, target): &(NodeChange, NodeChange),
+    source_changes: &[NodeChange],
+    target_changes: &[NodeChange],
+) -> Option<(bool, Vec<NodeChange>)> {
+    if !source.from.is_directory() {
+        return None;
+    }
+    let link_on_source = match (source.to.is_link(), target.to.is_link()) {
+        (true, false) if target.to.is_directory() => true,
+        (false, true) if source.to.is_directory() => false,
+        _ => return None,
+    };
+    let folder_changes = if link_on_source {
+        target_changes
+    } else {
+        source_changes
+    };
+    let changes: Vec<NodeChange> = folder_changes
+        .iter()
+        .filter(|change| reaches_into(mount, change))
+        .cloned()
+        .collect();
+    let carries = !changes.is_empty()
+        && changes.iter().all(|change| {
+            is_below(mount, change.path())
+                && change.relocated_from().is_none()
+                && !change.from.is_link()
+                && !change.to.is_link()
+                && change::file_directory_replacement(change).is_none()
+                && !is_directory_delete(change)
+        });
+    carries.then_some((link_on_source, changes))
+}
+
+/// Whether `change` stands at or below `mount`, or moves a node from there.
+fn reaches_into(mount: &RelativePath, change: &NodeChange) -> bool {
+    mount.covers(change.path())
+        || change
+            .relocated_from()
+            .is_some_and(|from| mount.covers(from))
 }
 
 /// A replacement is walked as a delete of the old node and an add of the new one, so both changes
@@ -1110,9 +1222,7 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
                 continue;
             }
             if change::is_link_replacement(&target_change) {
-                if link_settlement == LinkSettlement::Rows
-                    && links_alike(source_changes, &target_change)
-                {
+                if link_settlement.settles_rows() && links_alike(source_changes, &target_change) {
                     joined.relinked_alike.push(target_change.path().clone());
                 }
                 push_unique_path(target_mounts, target_change.path());
@@ -1121,6 +1231,13 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
                 joined
                     .target_replacements
                     .push((target_change.path().clone(), to_type));
+            }
+            if link_settlement == LinkSettlement::CarryingFolders
+                && source_mounts
+                    .iter()
+                    .any(|mount| reaches_into(mount, &target_change))
+            {
+                joined.below_source_mounts.push(target_change.clone());
             }
             if let Some(mount) = source_mounts
                 .iter()
@@ -1919,6 +2036,9 @@ struct Joined {
     churn_met: Vec<(NodeChange, usize)>,
     /// What settles two links both sides put at one path.
     link_settlement: LinkSettlement,
+    /// The target's changes at, below or out of the source's mounts, which
+    /// [`LinkSettlement::CarryingFolders`] reads to carry a folder into a link.
+    below_source_mounts: Vec<NodeChange>,
 }
 
 impl Joined {
@@ -1935,6 +2055,7 @@ impl Joined {
             source_consumed: vec![false; source_count],
             churn_met: Vec::new(),
             link_settlement,
+            below_source_mounts: Vec::new(),
         }
     }
 
@@ -1996,7 +2117,7 @@ impl Joined {
             if renames_directory(&target_change) {
                 self.renamed_alike.push(target_change);
             }
-        } else if self.link_settlement == LinkSettlement::Rows
+        } else if self.link_settlement.settles_rows()
             && puts_links_alike(source_change, &target_change)
         {
             // The link's row settles what differs between the two.
@@ -2658,13 +2779,13 @@ pub(crate) fn diff_result_from_summary_and_items(
         base: summary.base,
         source: summary.source,
         target: summary.target,
-        changes: Vec::new(),
-        conflicts: Vec::new(),
+        ..DiffResult::default()
     };
     for item in items {
         match item {
             DiffItem::Change(c) => diff.changes.push(c),
             DiffItem::Conflict(pair) => diff.conflicts.push(*pair),
+            DiffItem::CarriedFolder(carried) => diff.carried_folders.push(*carried),
             DiffItem::Resolved(pair) => {
                 let (source, resolved) = *pair;
                 resolved_sources.extend(Some(source));

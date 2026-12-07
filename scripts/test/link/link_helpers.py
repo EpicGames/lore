@@ -9,7 +9,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import pytest
-from error_types import OverlappingLinkError, UnresolvedConflictError
+from error_types import (
+    BranchAlreadyExistsError,
+    OverlappingLinkError,
+    UnresolvedConflictError,
+)
 from lore_parsers import parse_jsonl, parse_status_json, parse_status_summary_json
 from test_utils import (
     assert_verifies,
@@ -387,20 +391,88 @@ def fail_unless_holds(repo: Lore, path: str, content: str):
         pytest.fail(f"{path} must hold {content!r}, got {held!r}")
 
 
-def folder_replaced_by_a_link(new_lore_repo, **link_add_options) -> tuple[Lore, Lore]:
-    """Parent on `main` holding `SHARED_FOLDER`, plus a `feature` branch where a link
+def folder_replaced_by_a_link(
+    new_lore_repo,
+    folder: dict[str, str] = SHARED_FOLDER,
+    linked_files: dict[str, str] | None = None,
+    **link_add_options,
+) -> tuple[Lore, Lore]:
+    """Parent on `main` holding `folder`, plus a `feature` branch where a link
     replaced that folder with a repository of its own, with `feature` checked out.
 
-    The linked copy is byte-identical to the folder it replaces, which is what
-    moving a folder out into its own repository leaves behind.
+    The linked copy holds `linked_files`, byte-identical to the folder it replaces by
+    default, which is what moving a folder out into its own repository leaves behind.
     """
-    parent = make_repo(new_lore_repo, {"root.txt": "root\n", **SHARED_FOLDER})
-    source = make_repo(new_lore_repo, in_the_shared_mount(SHARED_FOLDER))
+    parent = make_repo(new_lore_repo, {"root.txt": "root\n", **folder})
+    source = make_repo(new_lore_repo, linked_files or in_the_shared_mount(folder))
 
     parent.branch_create("feature")
     replace_folder_with_a_link(parent, source, **link_add_options)
 
     return parent, source
+
+
+def folder_changed_beside_its_link(
+    new_lore_repo,
+    on: str = "main",
+    in_the_link: dict[str, str] | None = None,
+    changed_on: str = "main",
+    change: Callable[[Lore], dict[str, str]] | None = None,
+    **replaced,
+) -> tuple[Lore, Lore, dict[str, str]]:
+    """Returns (parent, source, folder) once `folder_replaced_by_a_link`, given `replaced`,
+    commits `in_the_link` inside the link on `feature`, where given, and `change` commits a change
+    inside the folder on `changed_on`, made from `main` where it isn't `main`, after which `shared/`
+    holds `folder`: `change_inside_the_folder` by default. Leaves `on` checked out."""
+    parent, source = folder_replaced_by_a_link(new_lore_repo, **replaced)
+    if in_the_link:
+        parent.write_commit_push("Change files inside the link", in_the_link)
+    parent.branch_switch("main")
+    if changed_on != "main":
+        parent.branch_create(changed_on)
+    folder = (change or change_inside_the_folder)(parent)
+    if on != changed_on:
+        parent.branch_switch(on)
+    return parent, source, folder
+
+
+def folder_beside_a_link_nesting_its_repository(
+    new_lore_repo, outer_on_main: bool
+) -> tuple[Lore, Lore]:
+    """Returns (parent, linked) with the parent's `main` checked out, where `main` replaced
+    `shared/` with a following link to `linked`, and `feature` changed `shared/a.txt` in the
+    folder. The parent links `outer/` to a repository holding a following link to `linked` at
+    `x/`, at the revision `shared/` pins on `main`: on both branches where `outer_on_main`, on
+    `feature` only otherwise. Both branches of `linked` and of the repository at `outer/` move
+    on, so merging `feature` merges `linked` through `outer/x/`."""
+    linked = make_repo(new_lore_repo, in_the_shared_mount(SHARED_FOLDER))
+    outer = make_repo(new_lore_repo, {"o.txt": "o\n"})
+    add_a_link(outer, linked, link_path="x")
+    parent = make_repo(new_lore_repo, {"root.txt": "root\n", **SHARED_FOLDER})
+    if outer_on_main:
+        add_a_link(parent, outer, link_path="outer")
+    parent.branch_create("feature")
+    feature = parent.branch_info("feature").id
+    for repo in (outer, linked):
+        try:
+            repo.branch_create("feature", id=feature)
+        except BranchAlreadyExistsError:
+            repo.branch_switch("feature")
+    if outer_on_main:
+        parent.write_commit_push("Change outer/x/ on feature", {"outer/x/f.txt": "f\n"})
+        parent.branch_switch("main")
+        parent.write_commit_push("Change outer/x/ on main", {"outer/x/m.txt": "m\n"})
+        parent.branch_switch("feature")
+    else:
+        linked.write_commit_push("Change on feature", {"f.txt": "f\n"})
+        outer.write_commit_push("Change on feature", {"o.txt": "o on feature\n"})
+        outer.branch_switch("main")
+        outer.write_commit_push("Change on main", {"m.txt": "m\n"})
+        add_a_link(parent, outer, link_path="outer")
+    parent.write_commit_push("Change shared/ on feature", {"shared/a.txt": "a on feature\n"})
+    parent.branch_switch("main")
+    replace_folder_with_a_link(parent, linked)
+    return parent, linked
 
 
 def replace_folder_with_a_link(
@@ -461,20 +533,30 @@ def change_inside_the_folder(repo: Lore) -> dict[str, str]:
     return {**SHARED_FOLDER, **changes}
 
 
-def add_inside_the_folder(repo: Lore) -> dict[str, str]:
-    """Commits a file added under `shared/`, and returns what `shared/` holds."""
-    added = {"shared/c.txt": "c\n"}
-    repo.write_commit_push("Add a file under shared/", added)
-    return {**SHARED_FOLDER, **added}
+REWORK = {
+    "shared/a.txt": "a changed on main\n",
+    "shared/c.txt": "c added on main\n",
+    "shared/new/d.txt": "d added on main\n",
+}
 
 
-def delete_inside_the_folder(repo: Lore) -> dict[str, str]:
-    """Commits a file deleted under `shared/`, and returns what `shared/` holds."""
+def rework_inside_the_folder(repo: Lore, changes: dict[str, str] = REWORK) -> dict[str, str]:
+    """Commits `changes` inside `shared/` with `shared/b.txt` deleted, by default a file modified,
+    one deleted and two added, one in a new folder, and returns what `shared/` holds."""
+    repo.write_files(changes)
     repo.remove_file("shared/b.txt")
-    repo.stage("shared/b.txt")
-    repo.commit("Delete a file under shared/")
+    repo.stage("shared", scan=True)
+    repo.commit("Rework shared/")
     repo.push()
-    return {"shared/a.txt": SHARED_FOLDER["shared/a.txt"]}
+    return changes
+
+
+def assert_link_carries(repo: Lore, source: Lore, folder: dict[str, str]):
+    """`shared/` is the one link, to `source`, and serves `folder`."""
+    assert registered_links(repo) == {"shared": source.get_id()}
+    held = {p: text for p, text in repo.read_files().items() if p.startswith("shared/")}
+    assert held == folder, f"shared/ must serve the folder, got {held}"
+    assert unstaged_entries(repo) == [], "the file system must match the revision"
 
 
 def delete_the_folder(repo: Lore) -> dict[str, str]:
@@ -506,6 +588,11 @@ def assert_holds_link(repo: Lore, source: Lore, pin: str | None = None):
         "the mount must serve the linked repository's content"
     )
     assert unstaged_entries(repo) == [], "the file system must match the revision"
+
+
+def assert_merge_settled_carrying(repo: Lore, source: Lore, merged: str, folder: dict[str, str]):
+    """`assert_merge_settled` where `shared/` is the one link, to `source`, serving `folder`."""
+    assert_merge_settled(repo, merged, lambda held: assert_link_carries(held, source, folder))
 
 
 def assert_merge_settled(repo: Lore, merged: str, assert_holds: Callable[[Lore], None]):
@@ -1755,7 +1842,8 @@ def mount_conflict(new_lore_repo, layout: str, into: str):
     mount.
 
     `layout` names what the branches did: `folder_changed` and `folder_deleted` replace the
-    folder with a link on one branch and change or delete the folder on the other;
+    folder with a link on one branch and change or delete the folder on the other, the link
+    fixed where the folder is changed, as a following one carries the changes into the link;
     `link_changed` replaces the link with its folder on one branch and edits inside the link on
     the other. `sides` maps `mine` and `theirs` to what that side holds at the mount, as
     `assert_holds_side` reads it.
@@ -1768,7 +1856,9 @@ def mount_conflict(new_lore_repo, layout: str, into: str):
         parent.write_commit_push("Change a file inside the link", edited)
         link = ("link", {**SHARED_FOLDER, **edited})
     else:
-        parent, source = folder_replaced_by_a_link(new_lore_repo)
+        parent, source = folder_replaced_by_a_link(
+            new_lore_repo, disable_branching=layout == "folder_changed"
+        )
         link_branch, folder_branch = "feature", "main"
         link = ("link", SHARED_FOLDER)
         parent.branch_switch("main")

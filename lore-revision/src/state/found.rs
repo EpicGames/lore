@@ -10,6 +10,7 @@ use super::NodeNotFound;
 use super::State;
 use super::StateError;
 use crate::link::LinkedState;
+use crate::node::NodeIDExt;
 use crate::repository::RepositoryContext;
 use crate::util::path::RelativePath;
 
@@ -154,5 +155,23 @@ impl State {
             Some((repository, state)) => state.node(repository.clone(), found.link.node).await,
             None => self.node(repository, found.link.node).await,
         }
+    }
+
+    /// The node this state of `repository` holds at `path`, with its id, `None` where it holds
+    /// none there or reaches one only through a link.
+    pub(crate) async fn own_node_at(
+        &self,
+        repository: Arc<RepositoryContext>,
+        path: &str,
+    ) -> Result<Option<(NodeID, Node)>, StateError> {
+        let found = match self.locate_node(repository.clone(), path).await {
+            Ok(found) => found,
+            Err(err) if err.is_node_not_found() => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let Some(id) = found.own_node().filter(NodeIDExt::is_valid_node_id) else {
+            return Ok(None);
+        };
+        Ok(Some((id, self.node(repository, id).await?)))
     }
 }

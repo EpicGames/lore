@@ -6182,6 +6182,28 @@ impl ResolveRefusal {
         (!target.is_file()).then(|| self.inside_link_conflict(path))
     }
 
+    /// The state of the side a resolve to `merge_parent` restores, where it holds a folder at
+    /// `mount`, which the link there replaced, the merge carrying the folder's changes into it.
+    async fn folder_restored_at(
+        &self,
+        merge_parent: MergeParent,
+        mount: &RelativePath,
+    ) -> Result<Option<Arc<State>>, StageError> {
+        let restored = &self
+            .sides()
+            .await?
+            .restored_and_replaced(merge_parent)
+            .0
+            .state;
+        let node = restored
+            .own_node_at(self.merge.repository.clone(), mount.as_str())
+            .await
+            .forward::<StageError>("Failed to read the node at a link mount")?;
+        Ok(node
+            .is_some_and(|(_, node)| node.is_directory())
+            .then(|| restored.clone()))
+    }
+
     fn inside_mount_conflict(&self, mount: &RelativePath) -> NotSupported {
         NotSupported {
             operation: format!(
@@ -6628,7 +6650,7 @@ async fn staged_nodes_at(
 
 /// The changes from `from` to `to` at and below `mount`, sorted by path, a link node among them
 /// rather than the files of the repository it links.
-async fn mount_changes(
+pub(crate) async fn mount_changes(
     repository: &Arc<RepositoryContext>,
     from: &Arc<State>,
     to: &Arc<State>,
@@ -7536,8 +7558,11 @@ struct LinkFile {
     below_mount: RelativePath,
     /// The path in the link's own states, which each number their nodes as they please.
     in_link: RelativePath,
-    /// The node the target holds at `in_link`.
+    /// The node the target holds at `in_link`, or at `user` where `from_folder`.
     target: NodeID,
+    /// Whether the file is restored from the folder the mount's link replaced, as
+    /// [`restores_from_folder`] decides.
+    from_folder: bool,
 }
 
 /// The files a resolve restores inside one linked repository, which every mount pinning its merge
@@ -7552,6 +7577,65 @@ struct LinkGroup {
     link_branch: BranchId,
 }
 
+impl LinkGroup {
+    /// The repository and state a resolve restores the file of its mount at `index` from.
+    fn target_of(
+        &self,
+        index: usize,
+        from_folder: bool,
+        repository: &Arc<RepositoryContext>,
+    ) -> (Arc<RepositoryContext>, Arc<State>) {
+        match &self.mounts[index].folder {
+            Some(folder) if from_folder => (repository.clone(), folder.clone()),
+            _ => (self.link_context.clone(), self.link_state_target.clone()),
+        }
+    }
+}
+
+/// The file `state` holds at `path`, `None` where it holds none or stages its delete.
+async fn resolved_file_at(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    path: &RelativePath,
+) -> Result<Option<Node>, StageError> {
+    let node = state
+        .own_node_at(repository.clone(), path.as_str())
+        .await
+        .forward::<StageError>("Failed to read a resolved file")?;
+    Ok(node
+        .map(|(_, node)| node)
+        .filter(|node| node.is_file() && !node.is_staged_delete()))
+}
+
+/// Whether a resolve to `merge_parent` of the file at `user` in the working tree and `in_link` in
+/// `group`'s link restores it from `folder`, the folder the link replaced on the restored side:
+/// where the merge carried the folder's changes into the link, it is that file's side.
+///
+/// A link the merge staged without a merge of its repository holds no conflict but those the
+/// carry left. In one whose repository it merged, the carry staged this branch's side, the
+/// folder's, at each file it left in conflict, so the file the link stages differs from the
+/// folder's at a conflict of the repository's own merge. Where the two hold the same file, either
+/// restores it.
+async fn restores_from_folder(
+    group: &LinkGroup,
+    folder: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    merge_parent: MergeParent,
+    (user, in_link): (&RelativePath, &RelativePath),
+) -> Result<bool, StageError> {
+    if group.link_state_staged.parent_other().is_zero() {
+        return Ok(true);
+    }
+    if merge_parent != MergeParent::Mine {
+        return Ok(false);
+    }
+    let (staged, restored) = tokio::try_join!(
+        resolved_file_at(&group.link_context, &group.link_state_staged, in_link),
+        resolved_file_at(repository, folder, user)
+    )?;
+    Ok(Node::alike(staged.as_ref(), restored.as_ref()))
+}
+
 /// A mount of a [`LinkGroup`]'s linked repository.
 struct LinkGroupMount {
     local_node: NodeID,
@@ -7559,6 +7643,9 @@ struct LinkGroupMount {
     /// The node of the group's staged state mounted at `link_path_rel`.
     mounted: NodeID,
     source_path: RelativePath,
+    /// The state of the side the resolve restores, where it holds the folder the link replaced,
+    /// whose files the resolve restores in place of the link's.
+    folder: Option<Arc<State>>,
 }
 
 /// Whether the link mounted at `mount` inside `group`'s link, which `group_mount` mounts, mounting
@@ -7702,11 +7789,15 @@ async fn collect_link_groups(
             // source branch head ("theirs"). Non-conflicting nodes have no
             // merge flags so we stage their existing content; conflicted
             // nodes restore from the chosen parent.
+            // A link the merge staged without a merge of its repository has no second parent:
+            // its pin is its one side.
             let target_hash = match merge_parent {
-                MergeParent::Mine => link_state_staged.parent_self(),
-                MergeParent::CherryPick | MergeParent::Revert | MergeParent::Theirs => {
+                MergeParent::CherryPick | MergeParent::Revert | MergeParent::Theirs
+                    if !link_state_staged.parent_other().is_zero() =>
+                {
                     link_state_staged.parent_other()
                 }
+                _ => link_state_staged.parent_self(),
             };
             // `link_state_current` is approximated by `parent_self` — only
             // used for `determine_merge_action` so a precise distinction
@@ -7754,11 +7845,14 @@ async fn collect_link_groups(
             )
             .await
             .forward::<StageError>("Failed to resolve the link source path")?;
+            // Boxed: it reads a whole side of the merge, once per mount.
+            let folder = Box::pin(refusal.folder_restored_at(merge_parent, mount)).await?;
             group.mounts.push(LinkGroupMount {
                 local_node: link_ref.local_node,
                 link_path_rel: mount.clone(),
                 mounted,
                 source_path,
+                folder,
             });
             group.mounts.len() - 1
         };
@@ -7820,9 +7914,18 @@ async fn collect_link_groups(
             collected.files.into_iter().filter_map(in_group).collect()
         };
         for (user, below_mount, in_link) in files {
-            let target = match group
-                .link_state_target
-                .locate_node(group.link_context.clone(), in_link.as_str())
+            let from_folder = match &group.mounts[mount_index].folder {
+                Some(folder) => {
+                    restores_from_folder(group, folder, repository, merge_parent, (&user, &in_link))
+                        .await?
+                }
+                None => false,
+            };
+            let (target_context, target_state) =
+                group.target_of(mount_index, from_folder, repository);
+            let target_path = if from_folder { &user } else { &in_link };
+            let target = match target_state
+                .locate_node(target_context.clone(), target_path.as_str())
                 .await
             {
                 Ok(found) => match found.own_node() {
@@ -7835,9 +7938,8 @@ async fn collect_link_groups(
                 }
             };
             if target.is_valid_node_id() {
-                let target_node = group
-                    .link_state_target
-                    .node(group.link_context.clone(), target)
+                let target_node = target_state
+                    .node(target_context.clone(), target)
                     .await
                     .forward::<StageError>("Failed to read the link target node")?;
                 if let Some(refused) = refusal.restoring_file_inside_link(&target_node, &user) {
@@ -7850,6 +7952,7 @@ async fn collect_link_groups(
                 below_mount,
                 in_link,
                 target,
+                from_folder,
             });
         }
     }
@@ -7887,6 +7990,7 @@ async fn stage_link_groups(
             below_mount,
             in_link: link_relative,
             target,
+            from_folder,
         } in &group.files
         {
             let Some(staged_id) = group
@@ -7928,9 +8032,9 @@ async fn stage_link_groups(
                 .locate_node(group.link_context.clone(), link_relative.as_str())
                 .await
                 .unwrap_or_default();
-            let target_node = group
-                .link_state_target
-                .node(group.link_context.clone(), *target)
+            let (target_context, target_state) = group.target_of(*mount, *from_folder, &repository);
+            let target_node = target_state
+                .try_node(target_context.clone(), *target)
                 .await
                 .unwrap_or_default();
             let current_node = group
@@ -7985,9 +8089,8 @@ async fn stage_link_groups(
                 continue;
             }
 
-            let target_block = group
-                .link_state_target
-                .block(group.link_context.clone(), NodeBlock::index(*target))
+            let target_block = target_state
+                .block(target_context.clone(), NodeBlock::index(*target))
                 .await
                 .forward::<StageError>("Failed deserializing link target state node block")?;
             let node_t = target_block.node(Node::index(*target));
@@ -7999,7 +8102,7 @@ async fn stage_link_groups(
                 let node_t = with_merged_mode(node_t, &node_staged);
                 let mode = node_t.mode;
                 crate::fs::realize::realize_file(
-                    group.link_context.clone(),
+                    target_context,
                     operation.clone(),
                     mount_path.clone(),
                     node_t,

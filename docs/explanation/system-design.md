@@ -2722,7 +2722,31 @@ merged branch removes is removed, and its repository is not merged, unless this 
 it: outside a linked repository, a link one branch removes and the other changes conflicts at
 the mount, as does a link against a folder, a file or a link to another repository. `theirs`
 takes the merged branch's side whole, landing a link as a merge brings one in; `mine` keeps
-this branch's. The repository of an
+this branch's.
+
+One branch may replace a folder with an auto-following link while the other branch only changes,
+adds or deletes files in that folder, or adds folders to it. The merge then carries those changes
+into the link instead of conflicting at the mount, provided that:
+
+- the link is the merge's only link to its repository, and no other merge of that repository is
+  planned;
+- the revision the link lands at can be read, and holds a file or nothing at each changed file;
+- where the merge also merges the linked repository, that merge keeps the merged branch's version
+  of each changed file.
+
+Otherwise the conflict stays at the mount.
+
+The link stays, and the folder's changes are three-way merged into the linked repository at the
+revision the link lands at, below the subtree the link mounts, against the folder at the merge base.
+They are staged there and committed with the merge. A file both changed apart is a conflict inside
+the link, with this branch's side as `mine` and markers where it is text. It is resolved to a side,
+or edited and resolved. A file the view excludes takes the merged branch's side. A resolve to the
+folder's side takes the file from that side's revision of the repository holding the link, as the
+linked repository holds no revision of the folder. A deleted or moved folder, a file moved into or
+out of it, a deleted folder below it, a link with auto-follow off, a pin this branch holds that
+can't be read, a cherry-pick and a revert keep the conflict at the mount.
+
+The repository of an
 auto-following link the merged branch adds is merged into the linked branch the link lands
 on, and the link pins the result: the pin it was given names a revision of the merged
 branch's counterpart, which the target's need not hold. A link with an explicit branch keeps

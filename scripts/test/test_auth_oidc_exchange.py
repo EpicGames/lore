@@ -800,6 +800,55 @@ def test_a_reset_in_a_clone_that_lost_access_skips_a_link_staged_at_a_pin_it_can
 
 
 @pytest.mark.smoke
+@pytest.mark.parametrize("merged_branch", ["main", "feature"])
+def test_a_merge_of_a_folder_changed_where_a_link_the_clone_cannot_read_replaced_it_conflicts_at_the_mount(
+    exchange_env, make_repo, new_lore_repo, scratch_dir, merged_branch
+):
+    """A merge in a clone without access to a linked repository, of a folder
+    changed on one branch that a link to it replaced on the other, carries
+    nothing into the link it cannot read: into the branch holding the link it
+    conflicts at the mount, which aborting undoes, and into the branch holding
+    the folder it is refused, as bringing in a link it cannot read is, leaving
+    the branch as it was."""
+    provider = exchange_env.provider
+    linked, linked_id = created_repository(exchange_env, make_repo)
+    folder = {"a.txt": "a\n", "b.txt": "b\n"}
+    linked.write_commit_push("seed", folder)
+    parent, _ = created_repository(exchange_env, make_repo)
+    parent.write_commit_push(
+        "seed", {f"shared/{name}": text for name, text in folder.items()}
+    )
+    parent.branch_create("feature")
+    parent.rmtree("shared")
+    parent.stage("shared", scan=True)
+    parent.link_add("shared", linked_id, "/")
+    parent.commit("Link shared/")
+    parent.push()
+    parent.branch_switch("main")
+    parent.write_commit_push("Change shared/", {"shared/a.txt": "a changed\n"})
+    del provider.grants[linked_id]
+    denied = client_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store"
+    )
+    Path(denied.path).mkdir()
+    denied.run(["repository", "clone", parent.remote_path, denied.path])
+    if merged_branch == "main":
+        denied.branch_switch("feature")
+    head = denied.branch_info().local_latest
+
+    if merged_branch == "main":
+        denied.branch_merge_start(merged_branch, message="Merge", check=False)
+        assert denied.unresolved_paths() == {"shared"}
+        denied.branch_merge_abort()
+    else:
+        with pytest.raises(LoreException) as refused:
+            denied.branch_merge_start(merged_branch, message="Merge")
+        assert refused.value.returncode in (16, 17), str(refused.value)
+
+    assert denied.branch_info().local_latest == head
+
+
+@pytest.mark.smoke
 def test_a_switch_in_a_clone_that_lost_access_leaves_a_folder_link_pinned_where_it_cannot_read(
     exchange_env, make_repo, new_lore_repo, scratch_dir
 ):

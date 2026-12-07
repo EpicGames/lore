@@ -38,7 +38,6 @@ use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
 use crate::fs::realize;
-use crate::immutable;
 use crate::infer::ConflictMarkers;
 use crate::interface::LoreArray;
 use crate::interface::LoreEvent;
@@ -74,6 +73,7 @@ use crate::node::ROOT_NODE;
 use crate::path::emit_path_ignore;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
+use crate::revision::CarriedFolder;
 use crate::revision::DiffResult;
 use crate::revision::LinkSettlement;
 use crate::revision::cherry_pick::LoreCherryPickAbortBeginEventData;
@@ -106,6 +106,8 @@ use crate::util::path::RelativePath;
 use crate::util::path::RelativePathBuf;
 use crate::util::request_tracker::StoreRequestTracker;
 use crate::util::serde::u8_as_bool;
+
+mod carry;
 
 /// Data for the event sent when a branch merge starts.
 #[repr(C)]
@@ -783,31 +785,16 @@ async fn check_merge(
     let Some(current) = current else {
         return Ok(merge);
     };
-    with_operation(repository.file_system(), async |operation| {
-        let PreparedDiff {
-            changes, conflicts, ..
-        } = &mut merge.diff;
-        verify_diff_against_filesystem(
-            &operation,
-            repository,
-            &current,
-            merge.resumed.as_ref(),
-            changes,
-            conflicts,
-        )
-        .await?;
-        // Applying checks again where it writes; clearing what this check found lets that check
-        // settle it afresh.
-        for change in changes
-            .iter_mut()
-            .chain(conflicts.iter_mut().map(|(_, change_to)| change_to))
-        {
-            change
-                .flags
-                .remove(change::Flags::LocalMode | change::Flags::HoldsContent);
-        }
-        Ok::<_, MergeError>(())
-    })
+    let PreparedDiff {
+        changes, conflicts, ..
+    } = &mut merge.diff;
+    verify_working_tree(
+        repository,
+        &current,
+        merge.resumed.as_ref(),
+        changes,
+        conflicts,
+    )
     .await?;
     merge.current = Some(current);
     Ok(merge)
@@ -1835,6 +1822,44 @@ async fn enumerate_eligible_links(
     Ok(eligible_links)
 }
 
+/// Reports `path`, in the working tree, as a file a branch merge left in conflict.
+fn report_conflict_file(path: &str) {
+    event::LoreEvent::BranchMergeConflictFile(LoreBranchMergeConflictFileEventData {
+        path: LoreString::from(path),
+    })
+    .send();
+}
+
+/// Stores `entries`, the rows of the link merges written so far, on the revision `base` of the
+/// staged state, staged on `current`, and anchors it, so that a failure before the merge stores its
+/// staged state leaves `branch merge abort` the rows to roll the links back through. The state is
+/// read afresh, so the merge's own staged state takes none of this; the merge's next store
+/// overwrites it.
+async fn store_checkpoint(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    base: Hash,
+    current: Hash,
+    entries: &[LinkMergeEntry],
+) -> Result<(), MergeError> {
+    let checkpoint = state::State::deserialize(repository.clone(), base)
+        .await
+        .forward::<MergeError>("deserializing checkpoint state")?;
+    checkpoint.reparent_onto(current);
+    checkpoint
+        .serialize_link_merge_state(repository.clone(), entries)
+        .await
+        .forward::<MergeError>("serializing checkpoint link merge state")?;
+    checkpoint.set_merge_conflict();
+    let signature = checkpoint
+        .serialize(repository.clone(), token)
+        .await
+        .forward::<MergeError>("serializing checkpoint state")?;
+    crate::instance::store_staged_anchor(repository, signature)
+        .await
+        .forward::<MergeError>("storing checkpoint anchor")
+}
+
 /// Pre-populate `MergedLink`s for entries already in the staged
 /// `LinkMergeState` (from an earlier pass) so the conflict / main-merge
 /// tail re-applies their pins instead of regressing them to `state_current`'s
@@ -1955,10 +1980,7 @@ async fn report_unresolved_link_conflicts(
         .files;
         any |= !files.is_empty() || !level.unresolved.is_empty();
         for path in files {
-            event::LoreEvent::BranchMergeConflictFile(LoreBranchMergeConflictFileEventData {
-                path: LoreString::from(path.as_str()),
-            })
-            .send();
+            report_conflict_file(path.as_str());
         }
         send_link_pin_conflicts(&level.link_context, level.branch, &level.unresolved).await;
     }
@@ -2157,14 +2179,14 @@ async fn merge_start_all(
     // The main repository's merge starts from `state_current` whatever the links' merges
     // write, so it is checked here, before any of theirs is written, and its diff decides which
     // links the merge removes and which it brings in.
-    let main_merge = check_merge(
+    let mut main_merge = check_merge(
         &repository,
         branch,
         current_branch,
         state_current.revision(),
         Some(NodeMapping::root(repository.clone(), state_current.clone())),
         state_staged_opt.clone(),
-        LinkSettlement::Rows,
+        LinkSettlement::CarryingFolders,
     )
     .await?;
     let removed_links = links_the_merge_removes(&main_merge, &eligible_links);
@@ -2215,6 +2237,14 @@ async fn merge_start_all(
         Some(&Mount::root()),
         &mut reached,
         LinkCheck::WorkingTree,
+    )
+    .await?;
+    let carried = carry::carried_folders(
+        &repository,
+        &mut main_merge.diff,
+        (&state_current, &state_source),
+        (&incoming_links, &reached),
+        dry_run,
     )
     .await?;
 
@@ -2280,39 +2310,18 @@ async fn merge_start_all(
                 missing_branches,
             });
 
-            // Atomicity checkpoint: persist `link_merge_entries` onto a
-            // parent staged state so a mid-loop failure (network, panic)
-            // leaves an abortable trail. Without this, the entries live
-            // only in this function's local Vec, and a partial run leaves
-            // the link's own staged anchors orphaned with no way for
-            // `branch_merge_abort` to find them.
-            //
-            // Deserialize fresh (rather than reuse `state_current`'s Arc)
-            // so checkpoint mutations don't bleed into the parent merge's
-            // input state. The next phase overwrites this checkpoint. A
-            // resumed merge builds on its staged state, which keeps the pins
-            // an earlier pass realized.
-            let checkpoint = state::State::deserialize(
-                repository.clone(),
+            // A resumed merge builds on its staged state, which keeps the pins an earlier pass
+            // realized.
+            store_checkpoint(
+                &repository,
+                token,
                 state_staged_opt
                     .as_ref()
                     .map_or(state_current.revision(), |staged| staged.revision()),
+                state_current.revision(),
+                &link_merge_entries,
             )
-            .await
-            .forward::<MergeError>("deserializing checkpoint state")?;
-            checkpoint.reparent_onto(state_current.revision());
-            checkpoint
-                .serialize_link_merge_state(repository.clone(), &link_merge_entries)
-                .await
-                .forward::<MergeError>("serializing checkpoint link merge state")?;
-            checkpoint.set_merge_conflict();
-            let checkpoint_sig = checkpoint
-                .serialize(repository.clone(), token)
-                .await
-                .forward::<MergeError>("serializing checkpoint state")?;
-            crate::instance::store_staged_anchor(&repository, checkpoint_sig)
-                .await
-                .forward::<MergeError>("storing checkpoint anchor")?;
+            .await?;
         }
     }
     // If any link merge produced file conflicts, finalise the parent state as
@@ -2348,6 +2357,7 @@ async fn merge_start_all(
         merged_links,
         &link_merge_entries,
         incoming_links,
+        carried,
         nested,
         &mut reached,
         &state_base,
@@ -3665,7 +3675,9 @@ async fn plan_incoming_merge(
             } else {
                 (None, Vec::new())
             };
-            let mut nested = plan_nested_link_merges(
+            // Boxed: a linked repository holding links is the cold path, and its plan nests this
+            // future in itself.
+            let mut nested = Box::pin(plan_nested_link_merges(
                 NestedRepository {
                     link_context: &link_context,
                     link_state: &link_state,
@@ -3679,7 +3691,7 @@ async fn plan_incoming_merge(
                 holders,
                 reached,
                 check,
-            )
+            ))
             .await?;
             if let Some(link_path) = nested.unheld.first() {
                 return Err(unheld_link_conflict(&shown_path, link_path));
@@ -4308,10 +4320,7 @@ async fn realize_link_conflicts(pending: &PendingConflictRealize) -> Result<(), 
     .forward::<MergeError>("realizing link conflicts")?;
 
     for (from, _to) in conflicts.iter() {
-        event::LoreEvent::BranchMergeConflictFile(LoreBranchMergeConflictFileEventData {
-            path: LoreString::from(from.path().as_str()),
-        })
-        .send();
+        report_conflict_file(from.path().as_str());
     }
     Ok(())
 }
@@ -4402,7 +4411,9 @@ async fn conflicts_at_every_mount(
 ///
 /// The repository of each following link the merge brings in is merged into the branch the link
 /// lands on, with the links it holds, and the link staged at the result, with its conflicts
-/// realized in the mount. `nested` is what the merges of the links merged above leave.
+/// realized in the mount. The changes of each folder of `carried` are carried into the link that
+/// replaced it ([`carry::carry_into_link`]). `nested` is what the merges of the links merged above
+/// leave.
 #[allow(clippy::too_many_arguments)]
 async fn finalize_main_merge(
     repository: Arc<RepositoryContext>,
@@ -4414,6 +4425,7 @@ async fn finalize_main_merge(
     merged_links: Vec<MergedLink>,
     link_merge_entries: &[LinkMergeEntry],
     incoming_links: Vec<IncomingLinks>,
+    carried: Vec<carry::Carry>,
     mut nested: LinkMergeOutcome,
     reached: &mut FirstReaches,
     state_base: &Arc<State>,
@@ -4512,6 +4524,23 @@ async fn finalize_main_merge(
         missing_branches.extend(landed.missing_branch);
         has_conflicts |= landed.outcome.has_conflicts;
         nested.absorb(landed.outcome);
+    }
+    for carry in carried {
+        let carried = carry::carry_into_link(
+            &repository,
+            token,
+            &state_staged,
+            carry,
+            &mut link_merge_entries,
+            dry_run,
+        )
+        .await?;
+        if let Some(node) = carried.node
+            && !merged_nodes.contains(&node)
+        {
+            merged_nodes.push(node);
+        }
+        has_conflicts |= carried.conflicted;
     }
     if has_conflicts && !dry_run {
         for pending in conflicts_at_every_mount(
@@ -5104,6 +5133,41 @@ async fn apply_graft_copy(
     Ok(counts.touched())
 }
 
+/// Refuses a branch merge where the working tree of `repository` holds a local modification
+/// `changes` or `conflicts`, of the repository `current` maps, would overwrite, as
+/// [`verify_diff_against_filesystem`] checks them. Applying checks again where it writes; clearing
+/// what this check found lets that check settle it afresh.
+///
+/// Not an `async fn`, which would hold the operation's future beside its own state.
+fn verify_working_tree<'a>(
+    repository: &Arc<RepositoryContext>,
+    current: &'a NodeMapping,
+    resumed: Option<&'a Arc<State>>,
+    changes: &'a mut [NodeChange],
+    conflicts: &'a mut [(NodeChange, NodeChange)],
+) -> impl Future<Output = Result<(), MergeError>> + 'a {
+    with_operation(repository.file_system(), async move |operation| {
+        verify_diff_against_filesystem(
+            &operation,
+            &current.repository,
+            current,
+            resumed,
+            changes,
+            conflicts,
+        )
+        .await?;
+        for change in changes
+            .iter_mut()
+            .chain(conflicts.iter_mut().map(|(_, change_to)| change_to))
+        {
+            change
+                .flags
+                .remove(change::Flags::LocalMode | change::Flags::HoldsContent);
+        }
+        Ok(())
+    })
+}
+
 /// Check every path the diff touches against the working copy, refusing the merge where a
 /// local modification would be overwritten.
 ///
@@ -5508,6 +5572,8 @@ struct PreparedDiff {
     grafts: Vec<NodeChange>,
     /// Whether the diff changes a linked repository, which is left to that repository's merge.
     changes_links: bool,
+    /// The folders whose changes the merge carries into the link that replaced them.
+    carried_folders: Vec<CarriedFolder>,
 }
 
 impl PreparedDiff {
@@ -5557,6 +5623,7 @@ fn prepare_diff(repository: &RepositoryContext, mut diff: DiffResult) -> Prepare
         conflicts: diff.conflicts,
         grafts,
         changes_links,
+        carried_folders: diff.carried_folders,
     }
 }
 
@@ -5609,8 +5676,12 @@ async fn apply_prepared_diff(
         mut changes,
         mut conflicts,
         grafts,
+        carried_folders,
         ..
     } = diff;
+    // A branch merge carries these before it applies the diff. Dropped here, they aren't held
+    // across the awaits below.
+    drop(carried_folders);
 
     let state_from = state::State::deserialize(repository.clone(), source)
         .await
@@ -5960,12 +6031,7 @@ pub async fn emit_conflict_events(
                 )
                 .send();
             }
-            MergeType::BranchMerge => {
-                event::LoreEvent::BranchMergeConflictFile(LoreBranchMergeConflictFileEventData {
-                    path: conflict.0.path().clone().into(),
-                })
-                .send();
-            }
+            MergeType::BranchMerge => report_conflict_file(conflict.0.path().as_str()),
             MergeType::Revert => {
                 event::LoreEvent::RevertConflictFile(LoreRevertConflictFileEventData {
                     path: conflict.0.path().clone().into(),
@@ -8237,10 +8303,7 @@ pub async fn merge_conflicts_list(repository: Arc<RepositoryContext>) -> Result<
     });
     while let Some(change) = changes.next().await {
         if change.flags.is_conflict_unresolved() {
-            event::LoreEvent::BranchMergeConflictFile(LoreBranchMergeConflictFileEventData {
-                path: LoreString::from(change.path().as_str()),
-            })
-            .send();
+            report_conflict_file(change.path().as_str());
         }
     }
     changes
@@ -9449,7 +9512,7 @@ async fn stage_merged_text(
     else {
         return Ok(false);
     };
-    let mut node = realize::merged_file_node(
+    let node = realize::merged_file_node(
         conflict.mine,
         conflict.source,
         conflict.target,
@@ -9457,16 +9520,10 @@ async fn stage_merged_text(
         false,
         true,
     );
-    node.size = text.len() as u64;
     // Pushed with the linked merge, so another link refusing its merge leaves the remote as it was.
-    node.address = immutable::write(
-        repository.clone(),
-        node.address.context,
-        bytes::Bytes::from(text),
-        immutable::write_options_from_repository(repository.clone()).no_remote_write(),
-    )
-    .await
-    .forward::<MergeError>("storing a merged file")?;
+    let node = crate::merge::store_text(repository, node, text)
+        .await
+        .forward::<MergeError>("storing a merged file")?;
     stage::stage_single_node(
         repository.clone(),
         state.clone(),

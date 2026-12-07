@@ -501,6 +501,20 @@ impl Node {
         (self.flags & NodeFlags::StagedCopy) == NodeFlags::StagedCopy.bits()
     }
 
+    /// Whether `self` and `other` hold the same file: the same content, no mode change apart.
+    pub fn same_file(&self, other: &Node) -> bool {
+        self.address.hash == other.address.hash
+            && !crate::util::fs::mode_changed(self.mode, other.mode)
+    }
+
+    /// [`Self::same_file`] of two files either of which may be none, two nones alike.
+    pub fn alike(one: Option<&Node>, other: Option<&Node>) -> bool {
+        match (one, other) {
+            (Some(one), Some(other)) => one.same_file(other),
+            (one, other) => one.is_none() && other.is_none(),
+        }
+    }
+
     /// Check if node is part of a merge
     pub fn is_staged_merge(&self) -> bool {
         (self.flags & NodeFlags::StagedMerge) == NodeFlags::StagedMerge.bits()

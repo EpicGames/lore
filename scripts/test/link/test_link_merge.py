@@ -23,7 +23,6 @@ from link_helpers import (
     OTHER_FILE_EDITS,
     SHARED_FOLDER,
     add_a_link,
-    add_inside_the_folder,
     assert_conflict_marked,
     assert_crr_clean,
     assert_holds_folder,
@@ -33,25 +32,28 @@ from link_helpers import (
     assert_link_on_branch,
     assert_mains_hold_the_merge,
     assert_merge_settled,
+    assert_merge_settled_carrying,
     assert_merge_settled_on_side,
     assert_mount_conflict,
     assert_mount_exposes,
     assert_mount_source,
     assert_nothing_staged,
     assert_pinned_at_linked_main,
+    assert_link_carries,
     assert_warns_once,
     change_actions,
     change_inside_the_folder,
     committed_link_pin,
     conflicted_count,
     delete_commit_push,
-    delete_inside_the_folder,
-    delete_the_folder,
     diverge,
     diverge_link_pins,
     fail_unless_holds,
     fixed_link_pinned_on_main,
+    folder_beside_a_link_nesting_its_repository,
+    folder_changed_beside_its_link,
     folder_replaced_by_a_link,
+    in_the_shared_mount,
     link_added_on_branch_and_main_moved,
     link_added_on_feature_branch,
     link_edited_on_both_sides,
@@ -80,6 +82,7 @@ from link_helpers import (
     remove_link,
     replace_folder_with_a_link,
     replace_link_with_folder,
+    rework_inside_the_folder,
     shared_link_row,
     sorted_by_name,
     update_link,
@@ -1659,7 +1662,7 @@ def test_link_pin_conflict_stays_unsettled_when_the_resolve_is_refused(new_lore_
     repo.link_update("linked/repo", pin=revision_three)
     repo.rmtree("shared")
     repo.stage("shared", scan=True)
-    repo.link_add("shared", folder_repo.get_id(), "/")
+    repo.link_add("shared", folder_repo.get_id(), "/", disable_branching=True)
     repo.commit("Repin the link and replace shared/ with a link")
     repo.push()
 
@@ -2059,33 +2062,369 @@ def test_merge_of_a_folder_replacing_a_link_lands_the_folder(new_lore_repo):
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("merged_branch", ["main", "feature"])
 @pytest.mark.parametrize(
-    "change_folder",
-    [add_inside_the_folder, delete_inside_the_folder, delete_the_folder],
-    ids=["add", "delete", "delete_folder"],
+    ("merged_branch", "into"),
+    [("main", "feature"), ("feature", "main"), ("feature", "release")],
 )
-def test_merge_of_a_lone_add_or_delete_under_a_replaced_folder_conflicts(
-    new_lore_repo, change_folder, merged_branch
+def test_merge_carries_changes_inside_a_folder_into_the_link_replacing_it(
+    new_lore_repo, merged_branch, into
 ):
-    """A file only added or only deleted under the folder a link replaced, or
-    the whole folder deleted, conflicts at the mount in both directions, and
-    aborting keeps each branch's side."""
-    parent, source = folder_replaced_by_a_link(new_lore_repo)
-    pin = link_pin(parent, source.get_id())
+    """Files changed, deleted and added inside the folder one branch replaced with a following
+    link merge into the linked repository at the link, in both directions and into a branch the
+    linked repository lacks: the link stays the one row at the mount, the changes are staged
+    inside it where this branch holds the link, and the commit lands a revision of the linked
+    repository on the link's pin holding them, on the branch merged into."""
+    parent, source, folder = folder_changed_beside_its_link(
+        new_lore_repo,
+        on=into,
+        changed_on="main" if merged_branch == "main" else into,
+        change=rework_inside_the_folder,
+    )
+    # The link pins the linked repository's latest.
+    pin = source.branch_info().local_latest
 
+    output = parent.branch_merge_start(merged_branch, no_commit=True, json=True)
+
+    assert conflicted_count(output) == 0, f"the merge must not conflict:\n{output}"
+    assert_link_carries(parent, source, folder)
+    staged = {e["path"] for e in parse_status_json(parent.status(json=True))}
+    carried = (
+        {"shared/a.txt", "shared/b.txt", "shared/c.txt", "shared/new/d.txt"}
+        if merged_branch == "main"
+        else {"shared"}
+    )
+    assert carried <= staged, f"the changes must be staged in the link, got {staged}"
+    parent.commit(f"Merge {merged_branch}")
+    assert parent.revision_info().merge, (
+        "the merge must commit a revision of two parents"
+    )
+    assert_merge_settled_carrying(parent, source, merged_branch, folder)
+    carried_into = link_pin(parent, source.get_id())
+    assert source.revision_info(carried_into, remote=True).parent == pin, (
+        "the linked repository must take a revision on the link's pin"
+    )
+    linked = source.clone(revision=carried_into)
+    assert linked.read_files() == in_the_shared_mount(folder)
+    assert source.branch_info(into).remote_latest == carried_into, (
+        "the commit must land the revision on the branch merged into"
+    )
+
+@pytest.mark.smoke
+def test_merge_carries_only_the_new_folder_changes_into_the_link_again(new_lore_repo):
+    """A folder change merged into the link once is not merged again: a later merge carries
+    only what the folder changed since, keeping what the link changed since."""
+    parent, source, folder = folder_changed_beside_its_link(new_lore_repo, on="feature")
+    parent.branch_merge_start("main", message="Merge main")
+    parent.push()
+    in_the_link = {"shared/a.txt": "a changed in the link\n"}
+    parent.write_commit_push("Change a file inside the link", in_the_link)
     parent.branch_switch("main")
-    folder = change_folder(parent)
-    if merged_branch == "main":
-        parent.branch_switch("feature")
+    again = {"shared/b.txt": "b changed on main\n"}
+    parent.write_commit_push("Change shared/ again", again)
+    parent.branch_switch("feature")
 
-    assert_mount_conflict(parent, merged_branch, f"Merge {merged_branch}")
+    parent.branch_merge_start("main", message="Merge main again")
 
+    assert_merge_settled_carrying(parent, source, "main", folder | in_the_link | again)
+
+@pytest.mark.smoke
+def test_merge_carries_folder_changes_into_the_subfolder_a_link_mounts(new_lore_repo):
+    """A folder replaced with a link mounting a subfolder of the linked repository takes the
+    folder's changes in that subfolder."""
+    linked_files = {
+        "sub/a.txt": SHARED_FOLDER["shared/a.txt"],
+        "sub/b.txt": SHARED_FOLDER["shared/b.txt"],
+        "outside.txt": "outside\n",
+    }
+    parent, source, folder = folder_changed_beside_its_link(
+        new_lore_repo, on="feature", linked_files=linked_files, source_path="/sub"
+    )
+
+    parent.branch_merge_start("main", message="Merge main")
+
+    assert_merge_settled_carrying(parent, source, "main", folder)
+    linked = source.clone(revision=link_pin(parent, source.get_id()))
+    assert linked.read_files() == {
+        **linked_files,
+        "sub/a.txt": folder["shared/a.txt"],
+        "sub/c.txt": folder["shared/c.txt"],
+    }, "the changes must land in the subfolder the link mounts"
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("merged_branch", ["main", "feature"])
+def test_merge_of_a_file_changed_in_a_folder_and_in_the_link_replacing_it_conflicts_there(
+    new_lore_repo, merged_branch
+):
+    """Files the folder and the link that replaced it changed apart conflict inside the link,
+    which a dry run reports too: text both changed with markers, a file one deleted, and a binary
+    file both added, with this branch's side as mine beside each. Each resolves to mine or
+    theirs, the folder's side taken from the folder, or to an edit, and the commit lands them in
+    the linked repository."""
+    names = ("a", "b", "c")
+    in_the_link = {
+        f"shared/{name}.txt": f"{name} changed in the link\n" for name in names
+    } | {"shared/e.bin": "GIF89a e added in the link\n"}
+    in_the_folder = {
+        "shared/a.txt": "a changed on main\n",
+        "shared/c.txt": "c changed on main\n",
+        "shared/e.bin": "GIF89a e added on main\n",
+    }
+    parent, source, _ = folder_changed_beside_its_link(
+        new_lore_repo,
+        on="feature" if merged_branch == "main" else "main",
+        in_the_link=in_the_link,
+        change=lambda repo: rework_inside_the_folder(repo, in_the_folder),
+    )
+    mine, theirs = (
+        (in_the_link, in_the_folder)
+        if merged_branch == "main"
+        else (in_the_folder, in_the_link)
+    )
+    dry_run = parent.branch_merge_start(
+        merged_branch, message=f"Merge {merged_branch}", dry_run=True, check=False
+    )
+    assert "shared/a.txt" in dry_run.splitlines(), (
+        f"the dry run must report the conflict:\n{dry_run}"
+    )
+    assert_nothing_staged(parent, "a dry run stages nothing")
+
+    parent.branch_merge_start(
+        merged_branch, message=f"Merge {merged_branch}", check=False
+    )
+
+    # `status` lists no conflict inside a link the merge brings in.
     if merged_branch == "main":
-        assert_holds_link(parent, source, pin)
-    else:
-        assert_holds_folder(parent, folder)
-        assert registered_links(parent) == {}, "the branch must hold no link"
+        assert parent.unresolved_paths() == set(in_the_link)
+    assert_conflict_marked(parent, "shared/a.txt")
+    assert read_text(parent, "shared/e.bin") == mine["shared/e.bin"], (
+        "a binary conflict must hold this branch's side"
+    )
+    assert parent.path_exists("shared/b.txt") == ("shared/b.txt" in mine), (
+        "a conflict where this branch deleted the file must leave none"
+    )
+    assert {
+        side: read_text(parent, f"shared/a.txt~{side}")
+        for side in ("base", "mine", "theirs")
+    } == {
+        "base": SHARED_FOLDER["shared/a.txt"],
+        "mine": mine["shared/a.txt"],
+        "theirs": theirs["shared/a.txt"],
+    }
+    assert registered_links(parent) == {"shared": source.get_id()}
+    with pytest.raises(UnresolvedConflictError):
+        parent.commit(f"Merge {merged_branch}")
+    parent.branch_merge_resolve_mine(["shared/a.txt", "shared/e.bin"])
+    parent.branch_merge_resolve_theirs("shared/b.txt")
+    parent.write_files({"shared/c.txt": "c resolved\n"})
+    parent.branch_merge_resolve("shared/c.txt")
+    parent.commit(f"Merge {merged_branch}")
+    resolved = {
+        "shared/a.txt": mine["shared/a.txt"],
+        "shared/c.txt": "c resolved\n",
+        "shared/e.bin": mine["shared/e.bin"],
+    } | {path: text for path, text in theirs.items() if path == "shared/b.txt"}
+    assert_merge_settled_carrying(parent, source, merged_branch, resolved)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("merged_branch", ["main", "feature"])
+def test_merge_carries_a_folder_change_the_view_excludes_as_the_merged_side(
+    new_lore_repo, scratch_dir, merged_branch
+):
+    """A file the folder and the link changed apart, which the view excludes, takes the merged
+    branch's side in the link with no conflict, as the working tree holds no file to resolve."""
+    in_the_link = {"shared/a.txt": "a changed in the link\n"}
+    parent, source, folder = folder_changed_beside_its_link(
+        new_lore_repo,
+        on="feature" if merged_branch == "main" else "main",
+        in_the_link=in_the_link,
+    )
+    parent.sync(view=view_file(scratch_dir, "narrow", ["/shared/a.txt"]))
+    assert not parent.path_exists("shared/a.txt"), "the view must keep the file out"
+
+    output = parent.branch_merge_start(
+        merged_branch, message=f"Merge {merged_branch}", json=True
+    )
+
+    assert conflicted_count(output) == 0, f"the merge must not conflict:\n{output}"
+    parent.push()
+    linked = source.clone(revision=link_pin(parent, source.get_id()))
+    merged_side = folder if merged_branch == "main" else folder | in_the_link
+    assert linked.read_files() == in_the_shared_mount(merged_side)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("merged_branch", ["main", "feature"])
+def test_aborting_a_merge_carrying_folder_changes_into_a_link_restores_the_branch(
+    new_lore_repo, merged_branch
+):
+    """Aborting a merge that carried folder changes into the link, one merged in and one left in
+    conflict, puts back what the branch held, with nothing staged, and leaves the merged branch
+    as it was."""
+    in_the_link = {**SHARED_FOLDER, "shared/a.txt": "a changed in the link\n"}
+    parent, source, folder = folder_changed_beside_its_link(
+        new_lore_repo,
+        on="feature" if merged_branch == "main" else "main",
+        in_the_link=in_the_link,
+    )
+    link, folder = ("link", in_the_link), ("folder", folder)
+    mine, theirs = (link, folder) if merged_branch == "main" else (folder, link)
+    pin = link_pin(parent, source.get_id()) if merged_branch == "main" else None
+    parent.branch_merge_start(merged_branch, no_commit=True, check=False)
+
+    parent.branch_merge_abort()
+
+    assert_holds_side(parent, source, mine)
+    if pin:
+        assert link_pin(parent, source.get_id()) == pin
+    assert_nothing_staged(parent)
+    parent.branch_switch(merged_branch)
+    assert_holds_side(parent, source, theirs)
+
+@pytest.mark.smoke
+def test_merge_of_a_folder_replaced_by_a_link_to_a_repository_linked_elsewhere_conflicts_at_the_mount(
+    new_lore_repo,
+):
+    """A folder changed where the merged branch replaced it with a link to a repository this
+    branch links elsewhere conflicts at the mount, as the repository's links share one pin."""
+    parent, source, _ = folder_changed_beside_its_link(new_lore_repo)
+    add_a_link(parent, source, link_path="elsewhere")
+
+    assert_mount_conflict(parent, "feature", "Merge feature")
+
+
+@pytest.mark.smoke
+def test_merge_of_a_folder_change_where_the_linked_repository_merge_keeps_the_other_side_conflicts_at_the_mount(
+    new_lore_repo,
+):
+    """A folder changed where the merged branch replaced it with a link conflicts at the mount
+    where the merge also merges the linked repository, and that merge keeps the side of the branch
+    it lands on at a file the folder changes, as a resolve to the link's side would restore the
+    merged branch's file the carry did not merge with."""
+    parent, source, _ = folder_changed_beside_its_link(
+        new_lore_repo, in_the_link={"shared/b.txt": "b changed in the link\n"}
+    )
+    source.write_commit_push(
+        "Change a file on linked main", {"a.txt": "a changed on linked main\n"}
+    )
+
+    assert_mount_conflict(parent, "feature", "Merge feature")
+
+
+@pytest.mark.smoke
+def test_merge_carries_folder_changes_into_a_link_whose_repository_it_merges(new_lore_repo):
+    """The merge carries the folder's changes into the link the merged branch put in place of the
+    folder where it also merges the linked repository, whose merge takes the merged branch's side
+    at each file the folder changes: both branches of it changed other files."""
+    in_the_link = {"shared/b.txt": "b changed in the link\n"}
+    parent, source, folder = folder_changed_beside_its_link(new_lore_repo, in_the_link=in_the_link)
+    linked = {"shared/x.txt": "x added on linked main\n"}
+    source.write_commit_push("Add a file on linked main", in_the_shared_mount(linked))
+
+    parent.branch_merge_start("feature", message="Merge feature")
+
+    assert_merge_settled_carrying(parent, source, "feature", folder | in_the_link | linked)
+
+
+@pytest.mark.smoke
+def test_merge_carries_folder_changes_onto_the_revision_a_link_brought_in_lands_at(
+    new_lore_repo,
+):
+    """Where the link the merged branch put in place of the folder lands at a later revision of
+    the linked repository than its pin, the folder's changes merge against that revision: a file
+    both changed conflicts, and resolves to the linked side."""
+    parent, source, folder = folder_changed_beside_its_link(new_lore_repo)
+    linked = {"shared/a.txt": "a changed on linked main\n"}
+    source.write_commit_push("Change a file on linked main", in_the_shared_mount(linked))
+    landed = source.branch_info().local_latest
+
+    parent.branch_merge_start("feature", message="Merge feature", check=False)
+    assert read_text(parent, "shared/a.txt~theirs") == linked["shared/a.txt"]
+    parent.branch_merge_resolve_theirs("shared/a.txt")
+    parent.commit("Merge feature")
+
+    assert_merge_settled_carrying(parent, source, "feature", folder | linked)
+    carried_into = link_pin(parent, source.get_id())
+    assert source.revision_info(carried_into, remote=True).parent == landed, (
+        "the linked repository must take a revision on the one the link lands at"
+    )
+
+
+@pytest.mark.smoke
+def test_resolving_to_mine_a_conflict_of_a_linked_merge_in_a_link_replacing_an_unchanged_folder_takes_the_linked_side(
+    new_lore_repo,
+):
+    """A conflict of the linked repository's own merge, in a link the merged branch put in place
+    of a folder this branch left as it was, resolves to mine from the linked repository rather
+    than from the folder, as the merge carried nothing into the link."""
+    parent, source = folder_replaced_by_a_link(new_lore_repo)
+    parent.write_commit_push(
+        "Change a file inside the link", {"shared/a.txt": "a changed in the link\n"}
+    )
+    linked = {"shared/a.txt": "a changed on linked main\n"}
+    source.write_commit_push("Change a file on linked main", in_the_shared_mount(linked))
+    parent.branch_switch("main")
+    parent.branch_merge_start("feature", message="Merge feature", check=False)
+    assert_conflict_marked(parent, "shared/a.txt")
+
+    parent.branch_merge_resolve_mine("shared/a.txt")
+    parent.commit("Merge feature")
+
+    assert_merge_settled_carrying(parent, source, "feature", SHARED_FOLDER | linked)
+
+
+@pytest.mark.smoke
+def test_merge_carrying_folder_changes_is_refused_before_writing_where_the_working_tree_changed_a_file_it_writes(
+    new_lore_repo,
+):
+    """A merge carrying folder changes into the link this branch holds is refused before it writes
+    anything where the working tree holds a local change to a file of the link the merge
+    writes."""
+    parent, _source, _ = folder_changed_beside_its_link(new_lore_repo)
+    parent.write_commit_push("Add a file on main", {"main.txt": "main\n"})
+    parent.branch_switch("feature")
+    parent.write_files({"shared/a.txt": "edited locally\n"})
+    head = parent.branch_info().local_latest
+
+    with pytest.raises(LocalChanges):
+        parent.branch_merge_start("main", message="Merge main")
+
+    assert read_text(parent, "shared/a.txt") == "edited locally\n"
+    assert not parent.path_exists("main.txt"), "the merge must write nothing"
+    assert parent.branch_info().local_latest == head
+    assert_nothing_staged(parent, "the merge must stage nothing")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("outer_on_main", [True, False], ids=["merged", "brought-in"])
+def test_merge_of_a_folder_replaced_by_a_link_to_a_repository_a_nested_link_merges_conflicts_at_the_mount(
+    new_lore_repo, outer_on_main
+):
+    """A folder changed where this branch replaced it with a link conflicts at the mount where
+    the merge merges the linked repository through a link nested in another, which the merge
+    merges or the merged branch brings in."""
+    parent, _linked = folder_beside_a_link_nesting_its_repository(new_lore_repo, outer_on_main)
+
+    assert_mount_conflict(parent, "feature", "Merge feature")
+
+
+@pytest.mark.smoke
+def test_merge_of_a_folder_change_below_a_link_the_linked_repository_holds_conflicts_at_the_mount(
+    new_lore_repo,
+):
+    """A file the folder adds below a folder that the repository the merged branch linked in its
+    place replaced with a link of its own conflicts at the mount, as the carry writes no file
+    through a nested link."""
+    folder = {**SHARED_FOLDER, "shared/n/y.txt": "y\n"}
+    parent, source = folder_replaced_by_a_link(new_lore_repo, folder=folder)
+    nested = make_repo(new_lore_repo, {"y.txt": "y\n"})
+    source.rmtree("n")
+    source.stage("n", scan=True)
+    add_a_link(source, nested, link_path="n")
+    parent.branch_switch("main")
+    parent.write_commit_push("Add a file below shared/n/", {"shared/n/z.txt": "z\n"})
+
+    assert_mount_conflict(parent, "feature", "Merge feature")
 
 
 @pytest.mark.smoke

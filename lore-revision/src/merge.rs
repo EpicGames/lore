@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use futures::FutureExt;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::ContentSource;
@@ -209,24 +210,64 @@ pub(crate) async fn text_conflict<'a>(
 /// The text merge of `conflict` by its rules, `None` where it is left a conflict: a side of it is
 /// not text the rules merge, or the text conflicts.
 ///
-/// Read from the store and merged in memory. A binary side is refused from its first bytes, before
-/// any side is read whole.
-pub(crate) async fn merge_conflict_as_text(
-    conflict: &TextConflict<'_>,
-) -> Result<Option<String>, ImmutableError> {
+/// Not an `async fn`, which would hold [`merge3_stored`]'s future beside its own state.
+pub(crate) fn merge_conflict_as_text<'a>(
+    conflict: &'a TextConflict<'_>,
+) -> impl Future<Output = Result<Option<String>, ImmutableError>> + 'a {
     let repository = &conflict.target.to.mapping.repository;
-    let exact = conflict.rules == TextRules::Exact;
-    let base = conflict
-        .base
-        .as_ref()
-        .filter(|base| exact && base.size > 0)
-        .map(|base| immutable::stored_content(repository, base));
-    let mine = exact.then(|| immutable::stored_content(repository, &conflict.mine));
-    let theirs = immutable::stored_content(repository, &conflict.theirs);
+    merge3_stored(
+        conflict.base.as_ref().map(|base| (repository, base)),
+        (repository, &conflict.mine),
+        (repository, &conflict.theirs),
+        conflict.rules,
+    )
+    .map(|merged| Ok(merged?.and_then(Result::ok)))
+}
+
+/// `node` holding `text`, stored in `repository` and left for the merge's push to send.
+///
+/// Not an `async fn`, which would hold the write's future beside its own state.
+pub(crate) fn store_text(
+    repository: &Arc<RepositoryContext>,
+    mut node: Node,
+    text: String,
+) -> impl Future<Output = Result<Node, ImmutableError>> + use<> {
+    node.size = text.len() as u64;
+    immutable::write(
+        repository.clone(),
+        node.address.context,
+        bytes::Bytes::from(text),
+        immutable::write_options_from_repository(repository.clone()).no_remote_write(),
+    )
+    .map(move |address| {
+        node.address = address?;
+        Ok(node)
+    })
+}
+
+/// A side of a three-way merge, a file with the repository whose store holds it.
+pub(crate) type StoredSide<'a> = (&'a Arc<RepositoryContext>, &'a Node);
+
+/// The text merge of three files by `rules`, with markers where the text conflicts, `None` where a
+/// side is not text the rules merge.
+///
+/// Read from the stores and merged in memory. A binary side is refused from its first bytes,
+/// before any side is read whole.
+pub(crate) async fn merge3_stored(
+    base: Option<StoredSide<'_>>,
+    mine: StoredSide<'_>,
+    theirs: StoredSide<'_>,
+    rules: TextRules,
+) -> Result<Option<Result<String, String>>, ImmutableError> {
+    let exact = rules == TextRules::Exact;
+    let content = |(repository, node): StoredSide<'_>| immutable::stored_content(repository, node);
+    let base_content = base.filter(|(_, base)| exact && base.size > 0).map(content);
+    let mine_content = exact.then(|| content(mine));
+    let theirs_content = content(theirs);
     let diffable = tokio::try_join!(
-        is_text(base.as_ref()),
-        is_text(mine.as_ref()),
-        infer_is_diffable(&theirs)
+        is_text(base_content.as_ref()),
+        is_text(mine_content.as_ref()),
+        infer_is_diffable(&theirs_content)
     )
     .internal("reading the first bytes of a file's merge")?;
     if diffable != (true, true, true) {
@@ -234,11 +275,11 @@ pub(crate) async fn merge_conflict_as_text(
     }
 
     let (base, mine, theirs) = tokio::try_join!(
-        read_side(repository, conflict.base.as_ref()),
-        read_side(repository, Some(&conflict.mine)),
-        read_side(repository, Some(&conflict.theirs))
+        read_side(base),
+        read_side(Some(mine)),
+        read_side(Some(theirs))
     )?;
-    Ok(merge_sides(&base, &mine, &theirs, conflict.rules))
+    Ok(merge_sides(&base, &mine, &theirs, rules))
 }
 
 /// Whether `side` is text by its first bytes, `true` where no side is checked.
@@ -249,24 +290,26 @@ async fn is_text(side: Option<&ContentSource<'static>>) -> std::io::Result<bool>
     }
 }
 
-/// The clean merge of three sides by `rules`, `None` where the text conflicts or, by
+/// The merge of three sides by `rules`, with markers where the text conflicts, `None` where, by
 /// [`TextRules::Exact`], a side is not UTF-8 text.
 #[lore_macro::test_pub]
-fn merge_sides(base: &[u8], mine: &[u8], theirs: &[u8], rules: TextRules) -> Option<String> {
+fn merge_sides(
+    base: &[u8],
+    mine: &[u8],
+    theirs: &[u8],
+    rules: TextRules,
+) -> Option<Result<String, String>> {
     if rules == TextRules::Lossy {
         let [base, mine, theirs] = [base, mine, theirs].map(String::from_utf8_lossy);
-        return merge3_text(&base, &mine, &theirs, None, None, None).ok();
+        return Some(merge3_text(&base, &mine, &theirs, None, None, None));
     }
     let [base, mine, theirs] = [base, mine, theirs].map(|side| std::str::from_utf8(side).ok());
-    merge3_text(base?, mine?, theirs?, None, None, None).ok()
+    Some(merge3_text(base?, mine?, theirs?, None, None, None))
 }
 
-/// The content of `node`, empty where there is none.
-async fn read_side(
-    repository: &Arc<RepositoryContext>,
-    node: Option<&Node>,
-) -> Result<bytes::Bytes, ImmutableError> {
-    let Some(node) = node.filter(|node| node.size > 0) else {
+/// The content of `side`, empty where there is none.
+async fn read_side(side: Option<StoredSide<'_>>) -> Result<bytes::Bytes, ImmutableError> {
+    let Some((repository, node)) = side.filter(|(_, node)| node.size > 0) else {
         return Ok(bytes::Bytes::new());
     };
     let options = immutable::read_options_from_repository(repository);

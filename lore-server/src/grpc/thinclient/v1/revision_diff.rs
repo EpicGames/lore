@@ -605,6 +605,8 @@ async fn run_three_way(
                 };
                 Payload::Conflict(diff_conflict_from_pair(&pair, index_from, index_to).await)
             }
+            // Only a diff carrying folders, which this one's `LinkSettlement::Tree` isn't, yields one.
+            DiffItem::CarriedFolder(_) => continue,
         };
         match send_payload(tx, payload).await {
             SendOutcome::Sent => {}

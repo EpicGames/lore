@@ -1557,6 +1557,11 @@ impl LinkReference {
         self.flags & LinkFlags::DisableAutoFollow == 0
     }
 
+    /// Whether the link is on its parent's branch and follows it onto the branches made from it.
+    pub fn follows_parent(&self) -> bool {
+        self.is_tracking() && self.auto_follows()
+    }
+
     /// The branch to store for this link to resolve to `branch` under a parent on
     /// `parent_branch`.
     ///
