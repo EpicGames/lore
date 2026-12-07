@@ -74,7 +74,7 @@ Flag:
 - Independent IO or server calls run in sequence that could run concurrently.
 - A value recomputed in a hot path, such as a hash, parse, or path join, that could be computed once.
 
-## Simplicity, re-use, and modularity
+## Simplicity, reuse, and modularity
 
 Check that the change uses existing code and is built from reusable parts.
 

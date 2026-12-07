@@ -679,7 +679,7 @@ pub struct QuicSettings {
     /// server sends on it: `bbr` or `cubic`. When unset, the public endpoint uses BBR and the
     /// internal endpoint Cubic.
     pub congestion_algorithm: Option<CongestionAlgorithm>,
-    /// Keep below a threshold for whatever Load Balancer sits infront of the server
+    /// Keep below a threshold for whatever Load Balancer sits in front of the server
     /// or is expecting responses. If request handlers exceed this reasonable threshold
     /// then assume something has gone wrong and return a timeout response so we can get metrics
     /// and clients don't hang forever
