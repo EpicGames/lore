@@ -1,0 +1,48 @@
+[codespell]
+# Ref: https://github.com/codespell-project/codespell#using-a-config-file
+# Single source of codespell settings for every runner (plain `codespell`,
+# pre-commit, CI).
+#
+# Path patterns are prefixed with `*` so they match both the paths found while
+# walking the tree (`./vendor/...`) and the paths pre-commit passes explicitly
+# (`vendor/...`), so no separate pre-commit `exclude:` is needed.
+skip =
+  .git,
+  .git-meta,
+  # generated / lock files
+  Cargo.*,
+  # vendored third-party code
+  *vendor/*,
+  # Vale style rules match deliberate word fragments
+  *vale/styles/*,
+  *.github/*,
+  # build outputs and local caches, as listed in .gitignore
+  target,
+  .*cache,
+  .venv,
+  .tox,
+  __pycache__,
+  *.egg-info,
+  .claude-worktrees,
+  .local-review,
+  ctrf
+check-hidden = true
+ignore-words-list =
+  # Unreal Engine
+  ue,
+  # Rust keyword (`crate::`)
+  crate,
+  # numerator abbreviation
+  numer,
+  # serde serializer module / abbreviation
+  ser,
+  # Rust TUI library (https://ratatui.rs)
+  ratatui,
+  ect,
+  # "Oh noes" in a test error message
+  noes,
+  # HTTP keep-alive, plural
+  keep-alives,
+  fo,
+  # FUSE `OpenIn` request struct
+  openin

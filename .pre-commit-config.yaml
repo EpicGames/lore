@@ -92,11 +92,10 @@ repos:
         exclude: ".envrc$"
 
   - repo: https://github.com/codespell-project/codespell
-    rev: v2.2.4
+    # Configuration (skip, ignore-words-list, ...) lives in .codespellrc
+    rev: v2.4.3
     hooks:
       - id: codespell
-        args: [ "-L", "ue,crate,numer,ser,ratatui,ect,noes,keep-alives,fo,openin", "-S", "Cargo.*,vendor/*" ]
-        exclude: ^(docs/developing/doc-standards/tools/vale/styles/|\.github/)
 
   - repo: https://github.com/rhysd/actionlint
     rev: v1.7.1
