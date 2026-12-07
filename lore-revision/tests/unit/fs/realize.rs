@@ -31,6 +31,7 @@ use lore_revision::state;
 use lore_revision::state::Mark;
 use lore_revision::state::NodeMapping;
 use lore_revision::state::State;
+#[cfg(target_family = "unix")]
 use lore_revision::util;
 use lore_revision::util::path::RelativePath;
 use lore_revision::util::path::RelativePathBuf;

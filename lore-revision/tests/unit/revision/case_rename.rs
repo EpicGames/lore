@@ -13,6 +13,7 @@ use lore_revision::branch::BranchLatestStatus;
 use lore_revision::filter::FilterMode;
 use lore_revision::state;
 
+#[cfg(unix)]
 use super::instance::Edit;
 use super::instance::Instance;
 use super::instance::RENAMES_BELOW;
