@@ -1002,6 +1002,8 @@ pub async fn merge_start(
     branch: BranchId,
     options: MergeStartOptions,
 ) -> Result<Hash, MergeError> {
+    options.metadata.validate()?;
+
     let (state_current, state_staged_opt, current_branch) =
         State::deserialize_current_and_staged(repository.clone())
             .await

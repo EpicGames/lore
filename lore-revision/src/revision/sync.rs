@@ -553,6 +553,7 @@ pub(crate) async fn sync(
     token: &RepositoryWriteToken,
     options: SyncOptions,
 ) -> Result<(), SyncError> {
+    options.metadata.validate()?;
     if repository.file_system().holds_state() && !options.root_files.is_empty() {
         return Err(hold::refused("restrict a sync to a dependency set").into());
     }

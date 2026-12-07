@@ -528,6 +528,34 @@ pub struct CommitMetadata {
     pub formats: LoreArray<LoreMetadataType>,
 }
 
+impl CommitMetadata {
+    /// Refuses a triple whose arrays differ in length. Each key takes the value
+    /// and the format at its own index, so an operation that commits on the
+    /// caller's behalf checks this before it changes anything.
+    pub fn validate(&self) -> Result<(), InvalidArguments> {
+        matching_metadata_lengths(
+            self.keys.as_slice().len(),
+            self.values.as_slice().len(),
+            self.formats.as_slice().len(),
+        )
+    }
+}
+
+fn matching_metadata_lengths(
+    keys: usize,
+    values: usize,
+    formats: usize,
+) -> Result<(), InvalidArguments> {
+    if keys == values && keys == formats {
+        return Ok(());
+    }
+    Err(InvalidArguments {
+        reason: format!(
+            "metadata requires matching keys, values, and formats (got {keys} keys, {values} values, {formats} formats)"
+        ),
+    })
+}
+
 impl CommitOptions {
     pub fn new(message: String) -> Self {
         Self {
@@ -8372,6 +8400,7 @@ pub async fn prepare_commit_metadata(
     }
 
     if let (Some(keys), Some(values), Some(formats)) = (keys, values, formats) {
+        matching_metadata_lengths(keys.len(), values.len(), formats.len())?;
         // Set any additional metadata
         for index in 0..keys.len() {
             let key = &keys.as_slice()[index];

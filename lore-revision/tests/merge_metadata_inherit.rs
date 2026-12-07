@@ -332,6 +332,107 @@ mod tests {
             .expect("test task panicked");
     }
 
+    /// Caller metadata laid out as a C caller could get it wrong: one key, with
+    /// neither a value nor a format.
+    fn mismatched_metadata() -> lore_revision::commit::CommitMetadata {
+        lore_revision::commit::CommitMetadata {
+            keys: LoreArray::from_vec(vec![LoreString::from(metadata::CREATED_BY)]),
+            values: LoreArray::from_vec(Vec::new()),
+            formats: LoreArray::from_vec(Vec::new()),
+        }
+    }
+
+    /// A merge given caller metadata whose arrays differ in length is refused
+    /// as invalid arguments before it changes anything, so the same merge
+    /// goes through once its metadata is valid.
+    #[tokio::test]
+    async fn a_merge_refuses_metadata_whose_arrays_differ_in_length() {
+        let execution = offline_execution().await;
+
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let fixture = Fixture::new().await;
+                fixture.write_file("base.txt", b"base\n");
+                let base_revision = fixture.stage_and_commit("base").await;
+                let feature_branch = fixture.create_branch("feature").await;
+                fixture.write_file("feature.txt", b"feature\n");
+                fixture.stage_and_commit("feature work").await;
+                fixture
+                    .switch_to(fixture.main_branch_id, base_revision)
+                    .await;
+                fixture.delete_file("feature.txt");
+
+                let options = |metadata: lore_revision::commit::CommitMetadata| {
+                    branch::merge::MergeStartOptions {
+                        message: MERGE_MESSAGE.to_string(),
+                        link_messages: std::collections::HashMap::new(),
+                        no_commit: false,
+                        scope: branch::merge::MergeScope::MainOnly,
+                        inherit_metadata: MetadataInherit::default(),
+                        metadata,
+                    }
+                };
+
+                let refused = Box::pin(branch::merge::merge_start(
+                    fixture.repository.clone(),
+                    &fixture.write_token,
+                    feature_branch,
+                    options(mismatched_metadata()),
+                ))
+                .await;
+                assert!(
+                    matches!(refused, Err(branch::merge::MergeError::InvalidArguments(_))),
+                    "the merge is refused as invalid arguments, got {refused:?}"
+                );
+
+                let merged = Box::pin(branch::merge::merge_start(
+                    fixture.repository.clone(),
+                    &fixture.write_token,
+                    feature_branch,
+                    options(Default::default()),
+                ))
+                .await
+                .expect("the refused merge left nothing in the way of the same merge");
+                assert_ne!(merged, base_revision, "the merge committed a revision");
+            }))
+            .await
+            .expect("test task panicked");
+    }
+
+    /// A commit given metadata whose arrays differ in length is refused as
+    /// invalid arguments rather than reading past the shorter arrays, and the
+    /// staged change is still there to commit.
+    #[tokio::test]
+    async fn a_commit_refuses_metadata_whose_arrays_differ_in_length() {
+        let execution = offline_execution().await;
+
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let fixture = Fixture::new().await;
+                fixture.write_file("base.txt", b"base\n");
+                fixture.stage_all().await;
+
+                let mismatched = mismatched_metadata();
+                let refused = commit::commit_with_metadata_boxed(
+                    fixture.repository.clone(),
+                    &fixture.write_token,
+                    CommitOptions::new("refused".to_string()),
+                    mismatched.keys,
+                    mismatched.values,
+                    mismatched.formats,
+                )
+                .await;
+                assert!(
+                    matches!(refused, Err(commit::CommitError::InvalidArguments(_))),
+                    "the commit is refused as invalid arguments, got {refused:?}"
+                );
+
+                fixture.commit("committed").await;
+            }))
+            .await
+            .expect("test task panicked");
+    }
+
     /// An inherit list naming nothing carries nothing, so none of the source
     /// revision's provenance reaches the merge revision.
     #[tokio::test]
