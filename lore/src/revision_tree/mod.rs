@@ -28,6 +28,8 @@ pub mod move_node;
 pub mod node_info;
 pub mod node_path;
 pub mod resolve_path;
+pub mod symbolic_link_get;
+pub mod symbolic_link_set;
 
 use std::sync::Arc;
 use std::time::Duration;

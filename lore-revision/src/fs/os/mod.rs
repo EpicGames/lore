@@ -56,6 +56,7 @@ use crate::repository::RepositoryContext;
 use crate::state::ChangeStream;
 use crate::state::FilesystemDiffStats;
 use crate::state::NodeComparison;
+use crate::state::State;
 use crate::util;
 use crate::util::path::PathError;
 use crate::util::path::RelativePath;
@@ -78,6 +79,7 @@ impl OsFilesystem {
         OsOperation {
             filesystem_root: self.filesystem_root.clone(),
             unmoved: UnmovedPaths::default(),
+            symlink_state: RwLock::new(None),
         }
     }
 }
@@ -120,6 +122,10 @@ pub struct OsOperation {
     filesystem_root: Arc<Path>,
     /// The moves a dry run answered for without making them.
     unmoved: UnmovedPaths,
+    /// The state symbolic link nodes are resolved against when they are written, set by the
+    /// realize that writes them. `None` where no destination tree is at hand, and the write then
+    /// validates the text lexically alone.
+    symlink_state: RwLock<Option<Arc<State>>>,
 }
 
 /// The moves a dry run answered for without making them ([`OsOperation::respell_unmoved`]): each
@@ -182,6 +188,36 @@ impl UnmovedPaths {
 }
 
 impl OsOperation {
+    /// Sets the state symbolic link nodes are resolved against when written.
+    pub(crate) fn set_symlink_state(&self, state: Arc<State>) {
+        *self.symlink_state.write() = Some(state);
+    }
+
+    /// The state symbolic link nodes are resolved against when written, if one was set.
+    fn symlink_state(&self) -> Option<Arc<State>> {
+        self.symlink_state.read().clone()
+    }
+
+    /// Writes `content` as the whole sentinel file at `path`, replacing whatever entry is there,
+    /// and reports what the file looks like once written.
+    async fn write_sentinel(&self, path: &Path, content: String) -> Result<FileInfo, FsError> {
+        let driver = lore_io::IoDriver::global();
+        if let Some(parent) = path.parent() {
+            driver.create_dir_all(parent.to_path_buf()).await?;
+        }
+        if let Ok(existing) = driver.symlink_stat(path.to_path_buf()).await {
+            if existing.kind == StatKind::Directory {
+                driver.remove_dir(path.to_path_buf()).await?;
+            } else {
+                driver.remove_file(path.to_path_buf()).await?;
+            }
+        }
+        driver
+            .write_file_bytes(path.to_path_buf(), Bytes::from(content), false)
+            .await?;
+        Ok(FileInfo::from_stat(&driver.stat(path.to_path_buf()).await?))
+    }
+
     #[lore_macro::test_pub]
     pub(crate) async fn preflight_symlinks(
         &self,
@@ -244,6 +280,36 @@ impl OsOperation {
     fn placed(&self, path: &RelativePath) -> Result<PathBuf, FsError> {
         path.to_absolute_path(&self.filesystem_root)
             .forward::<FsError>("placing a path below the filesystem root")
+    }
+
+    /// Refuses where any directory component of `path` below the filesystem root is a symbolic
+    /// link or junction: no operation reaches its path through one. The final component is left
+    /// alone, so the operation may act on the entry itself. A component that does not exist yet
+    /// is created by the operation, and holds no link.
+    async fn refuse_through_symlink(&self, path: &Path) -> Result<(), FsError> {
+        let root: &Path = &self.filesystem_root;
+        let Some(relative) = path.strip_prefix(root).ok() else {
+            return Err(FsError::from(InvalidPath {
+                path: path.display().to_string(),
+            }));
+        };
+        let components: Vec<_> = relative.components().collect();
+        let driver = lore_io::IoDriver::global();
+        let mut prefix = root.to_path_buf();
+        for component in &components[..components.len().saturating_sub(1)] {
+            prefix.push(component);
+            match driver.symlink_stat(prefix.clone()).await {
+                Ok(stat) if stat.kind == StatKind::Other || stat.reparse_point => {
+                    return Err(FsError::from(InvalidPath {
+                        path: prefix.display().to_string(),
+                    }));
+                }
+                Ok(_) => {}
+                // A missing intermediate is made by the operation itself; nothing to follow.
+                Err(_) => return Ok(()),
+            }
+        }
+        Ok(())
     }
 
     /// The entries a listing of `path` adds for the children a dry run answered for moving there
@@ -393,7 +459,9 @@ impl OsOperation {
         &self,
         path: &RelativePath,
     ) -> Result<(), FsError> {
-        util::fs::unlink_recursive_keeping_repositories(&self.absolute(path)?).await?;
+        let path = self.absolute(path)?;
+        self.refuse_through_symlink(&path).await?;
+        util::fs::unlink_recursive_keeping_repositories(&path).await?;
         Ok(())
     }
 }
@@ -678,6 +746,7 @@ impl InstanceOperation for OsOperation {
         path: &RelativePath,
     ) -> Result<lore_storage::ContentSource<'static>, FsError> {
         let absolute = self.absolute(path)?;
+        self.refuse_through_symlink(&absolute).await?;
         if let Ok(link) = lore_io::IoDriver::global()
             .symlink_stat(absolute.clone())
             .await
@@ -755,6 +824,7 @@ impl InstanceOperation for OsOperation {
 
     async fn write_file(&self, path: &RelativePath, contents: Bytes) -> Result<(), FsError> {
         let path = self.absolute(path)?;
+        self.refuse_through_symlink(&path).await?;
         lore_io::IoDriver::global()
             .write_file_bytes(path, contents, false)
             .await?;
@@ -768,6 +838,8 @@ impl InstanceOperation for OsOperation {
         let respelled =
             from.as_str() != to.as_str() && from.as_lowercase_str() == to.as_lowercase_str();
         let (from, to) = (self.absolute(from)?, self.absolute(to)?);
+        self.refuse_through_symlink(&from).await?;
+        self.refuse_through_symlink(&to).await?;
         if respelled && Box::pin(held_duplicate_dropped(&from, &to)).await? {
             return Ok(());
         }
@@ -794,6 +866,7 @@ impl InstanceOperation for OsOperation {
     }
 
     async fn remove_recursive(&self, path: &RelativePath) -> Result<(), FsError> {
+        self.refuse_through_symlink(&self.absolute(path)?).await?;
         let path = self.absolute(path)?;
         util::fs::unlink_recursive(path).await?;
         Ok(())
@@ -829,6 +902,7 @@ impl InstanceOperation for OsOperation {
     ) -> Result<FileInfo, FsError> {
         let relative_path = path.clone();
         let path = self.absolute(path)?;
+        self.refuse_through_symlink(&path).await?;
         if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
             let target = immutable::read(
                 repository.clone(),
@@ -842,35 +916,76 @@ impl InstanceOperation for OsOperation {
                 FsError::internal_with_context(error, "decoding symbolic link target")
             })?;
             // Every write validates the text first, purely lexically, never by following the
-            // disk: a node that is invalid at its path, or that sits at the root ignore file's
-            // path, is not written.
-            let invalid = crate::util::symlink::is_root_ignore_file_path(&relative_path) || {
-                let validation_root = self.filesystem_root.to_path_buf();
-                let validation_link = path.clone();
-                let validation_target = target.to_owned();
-                lore_base::lore_spawn_blocking!(move || {
-                    crate::util::symlink::validate_stored_text(
-                        &validation_root,
-                        &validation_link,
-                        &validation_target,
-                    )
-                })
-                .await
-                .internal("validating symbolic link target")?
-                .is_err()
+            // disk: a node whose text is over the length limit or not exactly its stated size,
+            // that is invalid at its path, or that sits at the root ignore file's path, gets a
+            // sentinel, not a link.
+            let invalid = crate::util::symlink::is_root_ignore_file_path(&relative_path)
+                || target.len() > crate::util::symlink::MAX_SYMLINK_TEXT_BYTES
+                || node.size > crate::util::symlink::MAX_SYMLINK_TEXT_BYTES as u64
+                || node.size as usize != target.len()
+                || {
+                    let validation_root = self.filesystem_root.to_path_buf();
+                    let validation_link = path.clone();
+                    let validation_target = target.to_owned();
+                    lore_base::lore_spawn_blocking!(move || {
+                        crate::util::symlink::validate_stored_text(
+                            &validation_root,
+                            &validation_link,
+                            &validation_target,
+                        )
+                    })
+                    .await
+                    .internal("validating symbolic link target")?
+                    .is_err()
+                };
+            let resolution = if invalid {
+                Some(crate::util::symlink::LinkResolution::Invalid)
+            } else {
+                match self.symlink_state() {
+                    Some(state) => {
+                        match crate::util::symlink::resolve_in_tree(
+                            &state,
+                            repository.clone(),
+                            &relative_path,
+                            target,
+                        )
+                        .await
+                        {
+                            Ok(resolution) => Some(resolution),
+                            Err(_) => Some(crate::util::symlink::LinkResolution::Broken),
+                        }
+                    }
+                    None => None,
+                }
             };
-            if invalid {
+            let reason = match resolution {
+                Some(crate::util::symlink::LinkResolution::Invalid) => {
+                    Some(crate::util::symlink::SentinelReason::Invalid)
+                }
+                Some(crate::util::symlink::LinkResolution::Broken) => {
+                    Some(crate::util::symlink::SentinelReason::Broken)
+                }
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                let second_line =
+                    crate::util::symlink::sentinel_second_line(Some(target), &node.address);
+                let content = crate::util::symlink::sentinel_content(reason, &second_line);
                 lore_warn!(
-                    "Skipping symbolic link '{}': its target text is invalid at its path",
-                    path.display()
+                    "Writing a sentinel at '{}' instead of the symbolic link: {}",
+                    path.display(),
+                    reason.as_str()
                 );
-                return Ok(FileInfo::NotExist);
+                return self.write_sentinel(&path, content).await;
             }
             let target_path = PathBuf::from(target);
             // Whether the link is written as a directory or a file link is decided from what its
             // target resolves to when it is written, not stored in the node's mode. On Linux and
             // macOS the flag plays no part in creating a symbolic link.
-            let target_is_dir = false;
+            let target_is_dir = matches!(
+                resolution,
+                Some(crate::util::symlink::LinkResolution::Directory)
+            );
             let driver = lore_io::IoDriver::global();
             if let Some(parent) = path.parent() {
                 driver.create_dir_all(parent.to_path_buf()).await?;
@@ -882,9 +997,25 @@ impl InstanceOperation for OsOperation {
                     driver.remove_file(path.clone()).await?;
                 }
             }
-            driver
+            if let Err(error) = driver
                 .create_symlink(target_path, path.clone(), target_is_dir)
-                .await?;
+                .await
+            {
+                // A file system or process that can't hold the link gets a sentinel naming it,
+                // and the operation warns, rather than failing the whole write.
+                let second_line =
+                    crate::util::symlink::sentinel_second_line(Some(target), &node.address);
+                let content = crate::util::symlink::sentinel_content(
+                    crate::util::symlink::SentinelReason::Unsupported,
+                    &second_line,
+                );
+                lore_warn!(
+                    "Writing a sentinel at '{}' instead of the symbolic link: {}",
+                    path.display(),
+                    error
+                );
+                return self.write_sentinel(&path, content).await;
+            }
             return self.file_info(&relative_path).await;
         }
         {

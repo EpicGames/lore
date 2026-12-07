@@ -498,7 +498,14 @@ pub fn merged_mode(source: &NodeChange, target: &NodeChange) -> Option<u16> {
         target
     };
     let decision = NodeFileMode::UNMERGEABLE;
-    Some((executable.to.mode & !decision) | (decision_side(source, target).to.mode & decision))
+    // The symbolic link flag never merges by the executable-bit rule: a change of type is a
+    // conflict, so where this runs both sides carry the same flag, taken from the target.
+    let symlink = NodeFileMode::SYMBOLIC_LINK_MASK;
+    Some(
+        (executable.to.mode & !(decision | symlink))
+            | (decision_side(source, target).to.mode & decision)
+            | (target.to.mode & symlink),
+    )
 }
 
 /// The side whose unmergeability decision a merge takes: the side that changes it, the target

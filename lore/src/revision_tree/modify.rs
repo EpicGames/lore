@@ -29,6 +29,11 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::state::Content;
 use lore_revision::state::State;
 use lore_revision::subtask;
+use lore_revision::util::path::RelativePath;
+use lore_revision::util::symlink::MAX_SYMLINK_TEXT_BYTES;
+use lore_revision::util::symlink::is_root_ignore_file_path;
+use lore_revision::util::symlink::link_depth;
+use lore_revision::util::symlink::validate_link_text;
 use tokio::task::JoinSet;
 
 use crate::call_delegation::dispatch_call;
@@ -210,11 +215,57 @@ async fn plan_entries(
             ));
         }
 
+        // A symbolic link node keeps its flag: the caller's mode bits cover only bits 0 to 12,
+        // and the entry's size and address repoint the link, which is checked at the node's
+        // path the same way an add checks it.
+        let mut mode = entry.mode;
+        if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
+            let node_path: RelativePath = state
+                .node_path(context.clone(), entry.node_id)
+                .await
+                .unwrap_or_default()
+                .parse()
+                .unwrap_or_default();
+            if is_root_ignore_file_path(&node_path) {
+                return Err(reject(
+                    entry_id,
+                    index,
+                    "a symbolic link cannot sit at the root ignore file's path",
+                ));
+            }
+            let text = lore_revision::immutable::read(
+                context.clone(),
+                entry.address,
+                Some(0..MAX_SYMLINK_TEXT_BYTES + 1),
+                lore_revision::immutable::read_options_from_repository(context),
+            )
+            .await;
+            let valid = match text {
+                Ok(text)
+                    if text.len() <= MAX_SYMLINK_TEXT_BYTES && text.len() as u64 == entry.size =>
+                {
+                    match std::str::from_utf8(&text) {
+                        Ok(text) => validate_link_text(text, link_depth(&node_path)).is_ok(),
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err(reject(
+                    entry_id,
+                    index,
+                    "the symbolic link's target text is invalid at its path",
+                ));
+            }
+            mode |= NodeFileMode::SYMBOLIC_LINK;
+        }
+
         planned.push(Planned {
             entry_id,
             node_id: entry.node_id,
             content: Content {
-                mode: entry.mode,
+                mode,
                 size: entry.size,
                 address: entry.address,
             },

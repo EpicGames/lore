@@ -3158,6 +3158,9 @@ pub(crate) fn realize_changes<'a>(
 
         if let Some(state_stage) = state_stage.as_ref() {
             stage_destination_ancestors(&repository, state_stage, &changes, is_merge).await?;
+            // Symbolic link nodes written below are resolved against the destination tree, so a
+            // broken one gets a sentinel instead of a link.
+            operation.set_symlink_state(state_stage.clone());
         }
 
         // Channel pipeline for add/modify changes
@@ -4364,7 +4367,10 @@ impl StayingDirectories {
 fn keeps_write(filter: &Filter, write: &NodeChange) -> bool {
     let path = write.path();
     match write.to.flags.node_type() {
-        LoreNodeType::File => !filter.excludes(path, false, FilterMode::View),
+        // A versioned symbolic link is a file node, kept and placed like one.
+        LoreNodeType::File | LoreNodeType::SymbolicLink => {
+            !filter.excludes(path, false, FilterMode::View)
+        }
         LoreNodeType::Link => !filter.excludes_tree(path, true, FilterMode::View),
         LoreNodeType::Directory => false,
     }

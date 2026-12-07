@@ -384,3 +384,103 @@ pub async fn respell_in_tree(
         out.join("/")
     })
 }
+
+/// The format tag, with its version, that a sentinel file's first line opens with: Lore wrote a
+/// small regular file at a symbolic link node's path instead of the link itself.
+pub const SENTINEL_TAG: &str = "lore-symbolic-link";
+
+/// Why Lore wrote a sentinel where a symbolic link node sits, instead of the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentinelReason {
+    /// The node's text is invalid at its depth, or the node sits at the root ignore file's path.
+    Invalid,
+    /// The text is valid but names no node, needs more than [`MAX_SYMLINK_HOPS`] hops, passes
+    /// through a link that is invalid or broken, or was obliterated.
+    Broken,
+    /// The text can't be resolved in this session: offline, or without access to a linked
+    /// repository.
+    Unresolved,
+    /// The file system or the process can't hold a symbolic link.
+    Unsupported,
+}
+
+impl SentinelReason {
+    /// The reason's word on a sentinel's first line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::Broken => "broken",
+            Self::Unresolved => "unresolved",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    /// The line a sentinel carries to explain the reason to a person.
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::Invalid => "Lore did not create this symbolic link: its target text is invalid.",
+            Self::Broken => {
+                "Lore did not create this symbolic link: its target is not in the tree."
+            }
+            Self::Unresolved => {
+                "Lore did not create this symbolic link: it cannot be resolved in this session."
+            }
+            Self::Unsupported => {
+                "Lore did not create this symbolic link: this file system or process cannot hold one."
+            }
+        }
+    }
+}
+
+/// The second line of a sentinel for a symbolic link node: the node's text when Lore holds it,
+/// it fits in [`MAX_SYMLINK_TEXT_BYTES`] bytes and holds no control character, and otherwise the
+/// content address of the text.
+pub fn sentinel_second_line(text: Option<&str>, address: &crate::lore::Address) -> String {
+    match text {
+        Some(text)
+            if text.len() <= MAX_SYMLINK_TEXT_BYTES
+                && !text.bytes().any(|byte| byte <= 0x1F || byte == 0x7F) =>
+        {
+            text.to_owned()
+        }
+        _ => address.to_string(),
+    }
+}
+
+/// The whole content of the sentinel file written for `reason`: the tag and version with the
+/// reason on the first line, the node's text or its address on the second, and the explanation
+/// after.
+pub fn sentinel_content(reason: SentinelReason, second_line: &str) -> String {
+    format!(
+        "{SENTINEL_TAG}/1 {}\n{second_line}\n{}\n",
+        reason.as_str(),
+        reason.explanation()
+    )
+}
+
+/// Whether `content` is a sentinel that matches the symbolic link node whose text is `text`
+/// (`None` where the stored text is not UTF-8) and whose address is `address`: the tag on the
+/// first line at any version, and the node's text or the address of its text on the second. A
+/// sentinel at any other path, or one that doesn't match its node, is an ordinary file.
+pub fn sentinel_matches(content: &str, text: Option<&str>, address: &crate::lore::Address) -> bool {
+    let mut lines = content.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let Some(tag) = first.split(' ').next() else {
+        return false;
+    };
+    let Some(version) = tag.strip_prefix(SENTINEL_TAG) else {
+        return false;
+    };
+    if !version.starts_with('/')
+        || version[1..].is_empty()
+        || !version[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Some(second) = lines.next() else {
+        return false;
+    };
+    text.is_some_and(|text| second == text) || second == address.to_string()
+}

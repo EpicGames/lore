@@ -168,7 +168,11 @@ async fn node_info_impl(
                 )
             } else {
                 let kind = if node.is_file() {
-                    LoreNodeType::File
+                    if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
+                        LoreNodeType::SymbolicLink
+                    } else {
+                        LoreNodeType::File
+                    }
                 } else if node.is_link() {
                     LoreNodeType::Link
                 } else {

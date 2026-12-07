@@ -9518,6 +9518,73 @@ pub extern "C" fn lore_revision_tree_metadata_get_async(
     run_asynchronously(globals, args, callback, dispatch_command);
 }
 
+pub type LoreRevisionTreeSymbolicLinkSetArgs =
+    crate::revision_tree::symbolic_link_set::LoreRevisionTreeSymbolicLinkSetArgs;
+
+/// Create or repoint a batch of symbolic link nodes in a loaded revision tree, from target
+/// text. An entry with the invalid-node sentinel as `node_id` creates a link under
+/// `parent_node_id` with `name`; any other `node_id` repoints that existing symbolic link node.
+/// Each entry's `target` is validated at the node's path at the call — relative, `/`-separated,
+/// within the link's boundary, no reserved or device name, no control character, at most 1023
+/// bytes — and an invalid one fails the entry with `LORE_ERROR_CODE_INVALID_ARGUMENTS`. Valid
+/// text is stored as the node's content, so the link rides the same fragment path any file
+/// content takes.
+///
+/// | Terminal event                                              | Payload                                                           | Notes                                                      |
+/// |-------------------------------------------------------------|-------------------------------------------------------------------|------------------------------------------------------------|
+/// | `LORE_EVENT_REVISION_TREE_SYMBOLIC_LINK_SET_COMPLETE`       | `lore_revision_tree_symbolic_link_set_complete_event_data_t`     | One per entry, carrying its `entry_id`                     |
+/// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE`                   | `lore_revision_tree_batch_complete_event_data_t`                  | Exactly one, carrying the `batch_id` and the call's outcome |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_revision_tree_symbolic_link_set(
+    globals: &LoreGlobalArgs,
+    args: &LoreRevisionTreeSymbolicLinkSetArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Create or repoint a batch of symbolic link nodes in a loaded revision tree (async variant).
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_revision_tree_symbolic_link_set_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreRevisionTreeSymbolicLinkSetArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
+pub type LoreRevisionTreeSymbolicLinkGetArgs =
+    crate::revision_tree::symbolic_link_get::LoreRevisionTreeSymbolicLinkGetArgs;
+
+/// Read a batch of symbolic link nodes from a loaded revision tree: each node's stored target
+/// text and what it resolves to in this tree (`file`, `directory`, `invalid`, `broken` or
+/// `unresolved`), resolved against the root of the repository whose tree the handle reads. This
+/// verb is not all-or-nothing: an entry naming no symbolic link node reports
+/// `LORE_ERROR_CODE_INVALID_ARGUMENTS` on its own event and the rest still answer.
+///
+/// | Terminal event                                              | Payload                                                           | Notes                                                      |
+/// |-------------------------------------------------------------|-------------------------------------------------------------------|------------------------------------------------------------|
+/// | `LORE_EVENT_REVISION_TREE_SYMBOLIC_LINK_GET_COMPLETE`       | `lore_revision_tree_symbolic_link_get_complete_event_data_t`     | One per entry, carrying its `entry_id`                     |
+/// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE`                   | `lore_revision_tree_batch_complete_event_data_t`                  | Exactly one, carrying the `batch_id` and the call's outcome |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_revision_tree_symbolic_link_get(
+    globals: &LoreGlobalArgs,
+    args: &LoreRevisionTreeSymbolicLinkGetArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Read a batch of symbolic link nodes from a loaded revision tree (async variant).
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_revision_tree_symbolic_link_get_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreRevisionTreeSymbolicLinkGetArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
 pub type LoreRevisionTreeMetadataClearArgs =
     crate::revision_tree::metadata_clear::LoreRevisionTreeMetadataClearArgs;
 

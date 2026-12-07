@@ -1431,9 +1431,17 @@ async fn verify_pushed_symbolic_links(
                 "Failed to load the branch's latest revision: {err}"
             ))
         })?;
-    match lore_revision::diff::validate_symbolic_links_between(repository, latest_state, incoming)
-        .await
-    {
+    verify_symbolic_links_between(repository, latest_state, incoming).await
+}
+
+/// Refuses the push when `incoming` adds or modifies a symbolic link node whose target text is
+/// invalid at its path, relative to the branch's latest revision `latest`.
+async fn verify_symbolic_links_between(
+    repository: Arc<RepositoryContext>,
+    latest: Arc<State>,
+    incoming: Arc<State>,
+) -> Result<(), Status> {
+    match lore_revision::diff::validate_symbolic_links_between(repository, latest, incoming).await {
         Ok(()) => Ok(()),
         Err(err @ lore_revision::diff::SymlinkValidationError::Invalid { .. }) => {
             Err(Status::invalid_argument(format!("Refusing push: {err}")))
@@ -1731,6 +1739,16 @@ async fn try_fast_forward_merge(
             .warn_map_err(|err| {
                 Status::internal(format!("Failed to load current head state: {err}"))
             })?;
+
+        // A revision the server makes itself, by a fast-forward merge, is checked like an offered
+        // one: the push is refused if the merge adds or modifies a symbolic link node whose text
+        // is invalid at its path, relative to the branch's latest revision.
+        verify_symbolic_links_between(
+            repository.clone(),
+            parent_state.clone(),
+            state_current.clone(),
+        )
+        .await?;
 
         let revision_number = state_current.revision_number();
 

@@ -109,6 +109,8 @@ use crate::event::revision_tree::LoreRevisionTreeMoveCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeNodeInfoEventData;
 use crate::event::revision_tree::LoreRevisionTreeNodePathEventData;
 use crate::event::revision_tree::LoreRevisionTreeResolvePathCompleteEventData;
+use crate::event::revision_tree::LoreRevisionTreeSymbolicLinkGetCompleteEventData;
+use crate::event::revision_tree::LoreRevisionTreeSymbolicLinkSetCompleteEventData;
 use crate::file::audit::LoreFileAuditEventData;
 use crate::file::diff::LoreFileDiffEventData;
 use crate::file::dump::LoreFileDumpEventData;
@@ -1407,6 +1409,10 @@ pub enum LoreEvent {
     /// One file's unmergeability, and what decided it: one a show reports, or one a set gave a
     /// decision, with the state the set leaves.
     FileUnmergeable(LoreFileUnmergeableEventData),
+    /// A symbolic-link-set entry completed.
+    RevisionTreeSymbolicLinkSetComplete(LoreRevisionTreeSymbolicLinkSetCompleteEventData),
+    /// A symbolic-link-get entry completed.
+    RevisionTreeSymbolicLinkGetComplete(LoreRevisionTreeSymbolicLinkGetCompleteEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

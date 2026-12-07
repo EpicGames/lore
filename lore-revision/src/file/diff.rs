@@ -838,12 +838,52 @@ pub(crate) async fn emit_unified_diffs(
             emit_binary_diff(change.path(), action);
             continue;
         }
+        let either_is_link = change.from.mode & crate::node::NodeFileMode::SYMBOLIC_LINK != 0
+            || change.to.mode & crate::node::NodeFileMode::SYMBOLIC_LINK != 0;
         let (from_label, to_label) = match action {
-            LoreFileAction::Delete => (diff_label(change.path(), source), "/dev/null".to_string()),
-            LoreFileAction::Add => ("/dev/null".to_string(), change.path().to_string()),
+            LoreFileAction::Delete => (
+                format!(
+                    "{}{}",
+                    diff_label(change.path(), source),
+                    if either_is_link {
+                        diff_kind_suffix(change.from.mode)
+                    } else {
+                        ""
+                    }
+                ),
+                "/dev/null".to_string(),
+            ),
+            LoreFileAction::Add => (
+                "/dev/null".to_string(),
+                format!(
+                    "{}{}",
+                    change.path().as_str(),
+                    if either_is_link {
+                        diff_kind_suffix(change.to.mode)
+                    } else {
+                        ""
+                    }
+                ),
+            ),
             _ => (
-                diff_label(change.path(), source),
-                diff_label(change.path(), target),
+                format!(
+                    "{}{}",
+                    diff_label(change.path(), source),
+                    if either_is_link {
+                        diff_kind_suffix(change.from.mode)
+                    } else {
+                        ""
+                    }
+                ),
+                format!(
+                    "{}{}",
+                    diff_label(change.path(), target),
+                    if either_is_link {
+                        diff_kind_suffix(change.to.mode)
+                    } else {
+                        ""
+                    }
+                ),
             ),
         };
         emit_diff_event(
@@ -874,6 +914,17 @@ fn diff_label(path: &RelativePath, side: DiffSide<'_>) -> String {
     match side.revision() {
         Some(state) => format!("{}@{}", path.as_str(), state.revision_number()),
         None => path.as_str().to_string(),
+    }
+}
+
+/// The kind a diff header names for a side whose node `mode` is given: `(symbolic link)` for a
+/// symbolic link node, `(file)` for a file. Headers carry it where either side is a symbolic
+/// link, so a change of type reads as one.
+fn diff_kind_suffix(mode: u16) -> &'static str {
+    if mode & crate::node::NodeFileMode::SYMBOLIC_LINK != 0 {
+        " (symbolic link)"
+    } else {
+        " (file)"
     }
 }
 
@@ -999,8 +1050,26 @@ async fn emit_move_diff(
             header
         }
     } else {
-        let from_label = diff_label(from_path, source);
-        let to_label = diff_label(to_path, target);
+        let either_is_link = change.from.mode & crate::node::NodeFileMode::SYMBOLIC_LINK != 0
+            || change.to.mode & crate::node::NodeFileMode::SYMBOLIC_LINK != 0;
+        let from_label = format!(
+            "{}{}",
+            diff_label(from_path, source),
+            if either_is_link {
+                diff_kind_suffix(change.from.mode)
+            } else {
+                ""
+            }
+        );
+        let to_label = format!(
+            "{}{}",
+            diff_label(to_path, target),
+            if either_is_link {
+                diff_kind_suffix(change.to.mode)
+            } else {
+                ""
+            }
+        );
         match build_unified_patch(
             source_content.text(),
             target_content.text(),

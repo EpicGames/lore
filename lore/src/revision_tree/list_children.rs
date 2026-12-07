@@ -65,7 +65,11 @@ enum ListChildrenError {
 /// Emit one child entry. `kind` is derived from the node's flags.
 fn emit_child(id: u64, node_id: NodeID, name: &str, parent_id: NodeID, node: &Node) {
     let kind = if node.is_file() {
-        LoreNodeType::File as u32
+        if node.mode & NodeFileMode::SYMBOLIC_LINK != 0 {
+            LoreNodeType::SymbolicLink as u32
+        } else {
+            LoreNodeType::File as u32
+        }
     } else if node.is_link() {
         LoreNodeType::Link as u32
     } else {

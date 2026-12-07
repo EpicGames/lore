@@ -759,6 +759,14 @@ pub fn handle_repository_status(globals: LoreGlobalArgs, args: &RepositoryStatus
             node_type,
         )
     };
+    // A symbolic link node is marked after its path, before any merge mark.
+    let type_marker = |node_type: LoreNodeType| {
+        if node_type == LoreNodeType::SymbolicLink {
+            " (symbolic link)"
+        } else {
+            ""
+        }
+    };
 
     let files_staged = staged.lock();
     if !files_staged.is_empty() {
@@ -772,21 +780,23 @@ pub fn handle_repository_status(globals: LoreGlobalArgs, args: &RepositoryStatus
             let color_code = FileActionStyle::from_action_bg(file.action);
             if file.action == LoreFileAction::Move || file.action == LoreFileAction::Copy {
                 println!(
-                    "{}{}{} {} -> {} {}",
+                    "{}{}{} {} -> {}{} {}",
                     color_code,
                     file.action_as_string_short(),
                     anstyle::Reset,
                     display_path(file.from_path.as_str(), file.r#type),
                     display_path(file.path.as_str(), file.r#type),
+                    type_marker(file.r#type),
                     file.merged_as_string_short(),
                 );
             } else {
                 println!(
-                    "{}{}{} {} {}",
+                    "{}{}{} {}{} {}",
                     color_code,
                     file.action_as_string_short(),
                     anstyle::Reset,
                     display_path(file.path.as_str(), file.r#type),
+                    type_marker(file.r#type),
                     file.merged_as_string_short(),
                 );
             }
@@ -803,11 +813,12 @@ pub fn handle_repository_status(globals: LoreGlobalArgs, args: &RepositoryStatus
 
         for file in files_unmerged.iter() {
             println!(
-                "{}{} {} {} {}{}{}{}",
+                "{}{} {} {}{} {}{}{}{}",
                 FileActionStyle::from_action_bg(file.action),
                 file.action_as_string_short(),
                 anstyle::Reset,
                 display_path(file.path.as_str(), file.r#type),
+                type_marker(file.r#type),
                 FileActionStyle::CONFLICT,
                 file.merged_as_string_short(),
                 file.conflict_as_string_short(),
@@ -837,20 +848,22 @@ pub fn handle_repository_status(globals: LoreGlobalArgs, args: &RepositoryStatus
 
             if file.action == LoreFileAction::Move || file.action == LoreFileAction::Copy {
                 println!(
-                    "{}{}{} {} -> {}",
+                    "{}{}{} {} -> {}{}",
                     color_code,
                     file.action_as_string_short(),
                     anstyle::Reset,
                     display_path(file.from_path.as_str(), file.r#type),
                     display_path(file.path.as_str(), file.r#type),
+                    type_marker(file.r#type),
                 );
             } else {
                 println!(
-                    "{}{}{} {}",
+                    "{}{}{} {}{}",
                     color_code,
                     file.action_as_string_short(),
                     anstyle::Reset,
                     display_path(file.path.as_str(), file.r#type),
+                    type_marker(file.r#type),
                 );
             }
         }
@@ -871,11 +884,12 @@ pub fn handle_repository_status(globals: LoreGlobalArgs, args: &RepositoryStatus
             }
 
             println!(
-                "{}{}{} {}",
+                "{}{}{} {}{}",
                 FileActionStyle::from_action(file.action),
                 file.action_as_string_short(),
                 anstyle::Reset,
-                display_path(file.path.as_str(), file.r#type)
+                display_path(file.path.as_str(), file.r#type),
+                type_marker(file.r#type)
             );
         }
     }

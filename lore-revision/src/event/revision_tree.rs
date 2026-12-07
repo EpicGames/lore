@@ -500,3 +500,80 @@ pub struct LoreRevisionTreeListChildrenBeginEventData {
     /// `Complete` reports the verb's own code.
     pub error_code: LoreErrorCode,
 }
+
+/// Terminal per-entry event for `symbolic_link_set`. On success `node_id` echoes the created or
+/// repointed symbolic link node; on failure it is the invalid-node sentinel, since nothing was
+/// written. The call as a whole reports separately on `RevisionTreeBatchComplete`.
+#[repr(C)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    PartialEq,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreRevisionTreeSymbolicLinkSetCompleteEventData {
+    /// Correlation id of the entry this reports, not of the call.
+    pub entry_id: u64,
+    /// The created or repointed symbolic link node.
+    pub node_id: NodeID,
+    /// The outcome: on a failure of the State, any code of the State's error set, while
+    /// `Complete` reports the verb's own code.
+    pub error_code: LoreErrorCode,
+}
+
+/// How a symbolic link resolved in `symbolic_link_get`, as the versioned symbolic links proposal
+/// fixes the outcomes.
+#[repr(C)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Serialize,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum LoreSymbolicLinkResolution {
+    /// The text resolves to a file node.
+    #[default]
+    File = 0,
+    /// The text resolves to a directory node.
+    Directory = 1,
+    /// The text breaks a rule at the link's depth, or the node sits at the root ignore file's path.
+    Invalid = 2,
+    /// The text is valid but names no node, needs too many hops, or passes through a link that
+    /// is invalid or broken.
+    Broken = 3,
+    /// The text can't be resolved in this session.
+    Unresolved = 4,
+}
+
+/// Terminal per-entry event for `symbolic_link_get`: the node's stored target text and its
+/// resolution in the tree the handle reads. The call as a whole reports separately on
+/// `RevisionTreeBatchComplete`.
+#[repr(C)]
+#[derive(
+    Clone, Debug, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreRevisionTreeSymbolicLinkGetCompleteEventData {
+    /// Correlation id of the entry this reports, not of the call.
+    pub entry_id: u64,
+    /// The symbolic link node asked about.
+    pub node_id: NodeID,
+    /// The node's stored target text, as committed.
+    pub target: LoreString,
+    /// What the text resolves to in this tree.
+    pub resolution: LoreSymbolicLinkResolution,
+    /// The outcome: on a failure of the State, any code of the State's error set, while
+    /// `Complete` reports the verb's own code.
+    pub error_code: LoreErrorCode,
+}
