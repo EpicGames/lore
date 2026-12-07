@@ -291,8 +291,10 @@ it receives to the other servers, so a fragment written through one is already c
 rest, and a cache miss asks the other servers before S3. The chart lists every data pod by its
 headless DNS name (`<release>-N.<release>-headless.<namespace>.svc.cluster.local`) as a `fixed`
 peer, adds any `replication.topology.fixed.peers` (servers in other clusters, say), and each pod
-leaves out its own entry with `[topology.fixed] self_address`. That key needs a **loreserver
-newer than v0.14.0**; an older server ignores it and also replicates to itself.
+leaves out its own entry. The chart names the pod to the server with `[topology] self_address`,
+and with `[topology.fixed] self_address` for v0.15.0, which reads only that key. This needs a
+**loreserver newer than v0.14.0**; an older server ignores both keys and also replicates to
+itself.
 
 Peering runs over mutual TLS on the replication port, and each server uses the replication cert
 as its client cert too. Servers dial each other by name, so the cert must be valid for

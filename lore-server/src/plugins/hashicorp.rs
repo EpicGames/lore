@@ -21,6 +21,7 @@ use tracing::info;
 
 use crate::plugins::PluginError;
 use crate::plugins::PluginRegistry;
+use crate::plugins::TopologyPluginContext;
 use crate::plugins::TopologyPluginFactory;
 
 /// Configuration for the Consul topology plugin.
@@ -32,10 +33,6 @@ pub struct ConsulTopologyPluginConfig {
 
     /// Service name to discover peers for.
     pub service_name: String,
-
-    /// Optional address to ignore (typically self) when discovering peers.
-    #[serde(default)]
-    pub ignore_address: Option<String>,
 
     /// Optional poll interval in seconds for refreshing the peer list.
     #[serde(default)]
@@ -64,7 +61,11 @@ impl TopologyPluginFactory for ConsulTopologyPluginFactory {
         Ok(())
     }
 
-    fn create(&self, config: &toml::Value) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
+    fn create(
+        &self,
+        config: &toml::Value,
+        context: &TopologyPluginContext,
+    ) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
         let plugin_name = self.name();
 
         let plugin_config: ConsulTopologyPluginConfig = config.clone().try_into().map_err(|e| {
@@ -78,7 +79,7 @@ impl TopologyPluginFactory for ConsulTopologyPluginFactory {
             plugin_name = plugin_name,
             client_config = ?plugin_config.client_config.as_ref().map(|c| c.address.clone()),
             service_name = %plugin_config.service_name,
-            ignore_address = ?plugin_config.ignore_address,
+            self_address = %context.self_address,
             poll_interval_secs = ?plugin_config.poll_interval_secs,
             "Creating Consul topology"
         );
@@ -93,11 +94,8 @@ impl TopologyPluginFactory for ConsulTopologyPluginFactory {
         let rs_consul: RsConsul = consul_client.into();
 
         let mut builder =
-            ServicePeerDiscoveryBuilder::new(Box::new(rs_consul), plugin_config.service_name);
-
-        if let Some(addr) = plugin_config.ignore_address {
-            builder = builder.with_ignore_address(addr);
-        }
+            ServicePeerDiscoveryBuilder::new(Box::new(rs_consul), plugin_config.service_name)
+                .with_self_address(context.self_address.clone());
 
         if let Some(interval_secs) = plugin_config.poll_interval_secs {
             builder = builder.with_poll_interval(Duration::from_secs(interval_secs));

@@ -14,6 +14,7 @@ mod branch;
 mod branch_races;
 mod case_folding;
 mod change;
+mod cluster;
 mod commit;
 mod dependency;
 /// The fixtures of the move tests, shared with the process-isolated tests of a commit's dirty

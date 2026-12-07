@@ -725,6 +725,18 @@ pod through the headless Service. Root context.
 {{- end -}}
 
 {{/*
+How a data pod names itself in [topology] self_address, which the server requires for
+the fixed and consul topologies: "name" (its headless DNS name) for fixed and statefulset,
+"ip" (its pod IP) for consul, empty when the server has no topology. Root context.
+*/}}
+{{- define "lore.selfAddressBy" -}}
+{{- $provider := .Values.replication.topology.provider -}}
+{{- if .Values.replication.enabled -}}
+{{- if has $provider (list "fixed" "statefulset") -}}name{{- else if eq $provider "consul" -}}ip{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 True when the data pods find each other through the StatefulSet's own DNS names
 (replication.topology.provider=statefulset). Root context.
 */}}
@@ -752,7 +764,7 @@ connection to its upstream. Root context.
 {{/*
 The [topology.fixed] peer list as a TOML array. With provider=statefulset it lists
 every data pod by its headless DNS name, then any fixed.peers; each pod drops its
-own entry through LORE__TOPOLOGY__FIXED__SELF_ADDRESS (see data-statefulset.yaml),
+own entry through LORE__TOPOLOGY__SELF_ADDRESS (see data-statefulset.yaml),
 so one list serves every pod. Root context.
 */}}
 {{- define "lore.fixedPeersToml" -}}

@@ -692,6 +692,25 @@ slow_response_threshold_ms = 1000
 
 When `[topology]` is omitted entirely, the server runs in single-node mode, the same as `provider = "none"`.
 
+### This server's address
+
+`[topology] self_address` names the internal address this server is reached at by its peers, so that a topology can leave the server out of its own peer list. The `fixed` and `consul` topologies require it, also as a source of a `composite` topology: without it the server stops at startup with a `PluginConfigError` that names `[topology] self_address`. Every server in a group can then share one topology configuration and set only its own `self_address`, for example through `LORE__TOPOLOGY__SELF_ADDRESS`.
+
+It is always `address:port`. The address is an IPv4 address, an IPv6 address in brackets, or a host name, and the port is a number from 1 to 65535: `10.0.0.5:41340`, `[fd00::1]:41340`, `lore-0.lore-headless:41340`. A value without a port, with an invalid port or with an IPv6 address outside brackets stops the server at startup with a `PluginConfigError` that names `[topology] self_address` and the value. Host names compare without regard to case, and IP addresses compare by value.
+
+```toml
+[topology]
+provider = "fixed"
+self_address = "lore-0.lore-headless:41340"
+```
+
+| `provider` | Use of `self_address` |
+| --- | --- |
+| `fixed` | Required. Leaves out the peer whose `address` and `port` equal it. A peer at the same address on another port stays. |
+| `consul` | Required. Leaves out the discovered service instance whose address and port equal it. The address matched is the service address, or the Consul node address when the service registers none. |
+| `composite` | Required when a source is `fixed` or `consul`. Passes the value to each of its sources. A `self_address` set inside a source is ignored, with a warning. |
+| `rotating_id_fixed` | Not used: its entries are endpoints such as other regions' load balancers, never this server. |
+
 ### Fixed topology
 
 `[topology.fixed]` holds a static `peers` array. Each peer is a table with `address`, `port`, and `locality` — all three are required.
@@ -699,6 +718,7 @@ When `[topology]` is omitted entirely, the server runs in single-node mode, the 
 ```toml
 [topology]
 provider = "fixed"
+self_address = "192.168.1.11:41340"
 
 [topology.fixed]
 peers = [{ address = "192.168.1.10", port = 41340, locality = "SameRegion" }]
@@ -710,15 +730,18 @@ peers = [{ address = "192.168.1.10", port = 41340, locality = "SameRegion" }]
 | `port` | Peer port. |
 | `locality` | Peer locality relative to this server: either `SameRegion` or `OtherRegion`. |
 
-`[topology.fixed]` also takes an optional `self_address`. The server leaves out any peer whose `address` is exactly equal to it. Set it to the server's own address so that every server in a group can share one `peers` list without replicating to itself. As a scalar it can come from the environment, for example `LORE__TOPOLOGY__FIXED__SELF_ADDRESS`, which lets each server name itself while the list stays in a shared file.
+Set [`[topology] self_address`](#this-servers-address) to the server's own address and port so that every server in a group can share one `peers` list without replicating to itself. As a scalar it can come from the environment, for example `LORE__TOPOLOGY__SELF_ADDRESS`, which lets each server name itself while the list stays in a shared file.
 
 ```toml
+[topology]
+provider = "fixed"
+self_address = "lore-0.lore-headless:41340"
+
 [topology.fixed]
 peers = [
     { address = "lore-0.lore-headless", port = 41340, locality = "SameRegion" },
     { address = "lore-1.lore-headless", port = 41340, locality = "SameRegion" },
 ]
-self_address = "lore-0.lore-headless"
 ```
 
 ### Rotating-ID fixed topology
@@ -741,6 +764,7 @@ peers = [{ address = "192.168.1.10", port = 41340, locality = "SameRegion" }]
 ```toml
 [topology]
 provider = "composite"
+self_address = "192.168.1.11:41340"
 
 [[topology.composite.sources]]
 provider = "fixed"
@@ -776,7 +800,7 @@ When a selector names a plugin rather than a built-in, the server hands that plu
 This repository ships two reference plugin implementations as source. Both require a derived server binary that registers them; neither is compiled into `loreserver`.
 
 - **`lore-aws`** backs the immutable store with Amazon S3 and DynamoDB, and the mutable and lock stores with DynamoDB. AWS credentials do not come from the config file. They resolve from, in order: the `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` environment variables, container credentials (ECS and EKS Pod Identity), web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`, as EKS IRSA sets them), the EC2 instance metadata service, and static keys in `~/.aws/credentials`, or `AWS_SHARED_CREDENTIALS_FILE`, for the profile `AWS_PROFILE` names (`default` when unset). `~/.aws/config` is not read, and a profile that takes its credentials from `role_arn`, SSO or `credential_process` does not resolve. Each store takes its region from its region setting, `AWS_REGION` or `AWS_DEFAULT_REGION`, and otherwise from the EC2 instance metadata service, unless `AWS_EC2_METADATA_DISABLED` is `true`. A store that finds no region fails to start.
-- **`lore-hashicorp`** provides a Consul topology that discovers peers from a service catalog. It only *reads* the catalog — each server must be registered in Consul externally (by your orchestrator or a Consul agent) — returns only passing or healthy nodes, and re-polls on a fixed interval.
+- **`lore-hashicorp`** provides a Consul topology that discovers peers from a service catalog. It only *reads* the catalog — each server must be registered in Consul externally (by your orchestrator or a Consul agent) — returns only passing or healthy nodes, and re-polls on a fixed interval. It leaves this server out of the peers it discovers by [`[topology] self_address`](#this-servers-address), which it requires.
 
 > [!NOTE]
 > Per-field configuration for these plugins depends on the binary that registers them and is out of scope for this page. A dedicated Server plugins guide — covering the plugin registry, the factory traits, and how to build a server binary with plugins compiled in — is planned.

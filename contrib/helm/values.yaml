@@ -322,13 +322,17 @@ replication:
     # provider: how a server finds the peers it replicates to. Peers only take part
     # with backend.type=aws or edge, where /data is a composite store with replicas.
     #   none        no peers.
-    #   fixed       the static list under fixed.peers.
+    #   fixed       the static list under fixed.peers. Each pod names itself to the
+    #               server by its headless DNS name and replication.port.
     #   statefulset every other data pod of this release, by its headless DNS name,
     #               plus any fixed.peers (e.g. servers in other clusters). Each pod
-    #               leaves itself out with [topology.fixed] self_address, so this
-    #               REQUIRES a loreserver release newer than v0.14.0. An older server
-    #               ignores the key and replicates to itself as well.
-    #   consul      the consul plugin (needs it in the image); see consul below.
+    #               leaves itself out with [topology] self_address, or with
+    #               [topology.fixed] self_address on v0.15.0, which reads only that
+    #               key. This REQUIRES a loreserver release newer than v0.14.0. An
+    #               older server ignores both keys and replicates to itself as well.
+    #   consul      the consul plugin (needs it in the image); see consul below. Each
+    #               pod leaves out the Consul service instance at its pod IP and
+    #               replication.port.
     provider: none          # none | fixed | statefulset | consul
     fixed:
       # peers: [{ address: lore-0.other-cluster.example, port: 41340, locality: OtherRegion }]

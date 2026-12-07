@@ -17,6 +17,11 @@
 [topology]
 provider = "consul"
 
+# Required: this server's own address and port, left out of the peers discovered
+# in Consul to avoid self-connection. Can be set per server via environment
+# variable LORE__TOPOLOGY__SELF_ADDRESS
+self_address = "10.0.1.5:41340"
+
 # Consul plugin configuration
 [plugins.consul]
 address = "http://consul.yourdomain.com:8500"
@@ -24,11 +29,6 @@ address = "http://consul.yourdomain.com:8500"
 # Service name to look up in Consul
 # All Lore servers should register with this same service name
 service_name = "urc-server"
-
-# Optional: Address to ignore when discovering peers
-# Typically set to this node's IP to avoid self-connection
-# Can be left empty and set via environment variable URC__PLUGINS__CONSUL__IGNORE_ADDRESS
-ignore_address = ""
 
 # How often to poll Consul for peer updates (seconds)
 # Lower values = faster peer discovery, higher load on Consul
@@ -38,11 +38,11 @@ poll_interval_secs = 30
 # Environment Variable Overrides
 # ---------------------------------------------------------------------
 # All settings can be overridden via environment variables using the
-# URC__ prefix and __ separator for nested keys:
+# LORE__ prefix and __ separator for nested keys:
 #
-# URC__PLUGINS__CONSUL__ADDRESS=http://consul:8500
-# URC__PLUGINS__CONSUL__SERVICE_NAME=urc-server
-# URC__PLUGINS__CONSUL__IGNORE_ADDRESS=10.0.1.5
-# URC__PLUGINS__CONSUL__POLL_INTERVAL_SECS=60
+# LORE__PLUGINS__CONSUL__ADDRESS=http://consul:8500
+# LORE__PLUGINS__CONSUL__SERVICE_NAME=urc-server
+# LORE__PLUGINS__CONSUL__POLL_INTERVAL_SECS=60
 #
-# URC__TOPOLOGY__PROVIDER=consul
+# LORE__TOPOLOGY__PROVIDER=consul
+# LORE__TOPOLOGY__SELF_ADDRESS=10.0.1.5:41340

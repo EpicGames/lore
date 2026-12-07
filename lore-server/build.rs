@@ -269,6 +269,7 @@ fn generate_plugins_mod() -> Result<(), Box<dyn Error>> {
     writeln!(content, "pub use traits::NotificationPluginFactory;")?;
     writeln!(content, "pub use traits::NotificationReceiver;")?;
     writeln!(content, "pub use traits::PluginError;")?;
+    writeln!(content, "pub use traits::TopologyPluginContext;")?;
     writeln!(content, "pub use traits::TopologyPluginFactory;")?;
     writeln!(content)?;
 

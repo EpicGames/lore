@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use lore_server::plugins::PluginRegistry;
+use lore_server::plugins::TopologyPluginContext;
 use lore_server::plugins::TopologyPluginFactory;
 use lore_server::plugins::hashicorp::*;
 use tokio::runtime::Handle;
@@ -26,7 +27,7 @@ fn test_consul_topology_config_parsing_error() {
     let factory = ConsulTopologyPluginFactory;
 
     let config = toml::Value::Table(toml::map::Map::new());
-    let result = factory.create(&config);
+    let result = factory.create(&config, &topology_context());
 
     let Err(e) = result else {
         panic!("Expected config error, got Ok");
@@ -42,7 +43,6 @@ fn test_consul_topology_config_parsing_error() {
 fn test_consul_topology_config_deserialization_with_all_fields() {
     let config_str = r#"
             service_name = "urc-server"
-            ignore_address = "127.0.0.1"
             poll_interval_secs = 30
         "#;
 
@@ -51,7 +51,6 @@ fn test_consul_topology_config_deserialization_with_all_fields() {
         config.try_into().expect("Failed to deserialize config");
 
     assert_eq!(plugin_config.service_name, "urc-server");
-    assert_eq!(plugin_config.ignore_address, Some("127.0.0.1".to_string()));
     assert_eq!(plugin_config.poll_interval_secs, Some(30));
 }
 
@@ -77,7 +76,13 @@ fn test_consul_topology_creation_success() {
         "#;
 
     let config: toml::Value = toml::from_str(config_str).expect("Failed to parse TOML");
-    let result = factory.create(&config);
+    let result = factory.create(&config, &topology_context());
 
     assert!(result.is_ok(), "Expected Ok, got: {:?}", result.err());
+}
+
+fn topology_context() -> TopologyPluginContext {
+    TopologyPluginContext {
+        self_address: "10.0.0.5:41340".parse().expect("valid self address"),
+    }
 }

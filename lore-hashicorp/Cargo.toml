@@ -17,7 +17,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 lore-revision = { workspace = true }
 lore-telemetry = { workspace = true }
-urlencoding = { workspace = true }
 
 [dev-dependencies]
 lore-base = { workspace = true }

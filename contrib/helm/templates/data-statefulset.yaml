@@ -80,17 +80,34 @@ spec:
             - name: SSL_CERT_FILE
               value: /etc/lore/ca/bundle.crt
             {{- end }}
-            {{- if or (eq (include "lore.storageType" .Values.data.persistence) "hostPath") (include "lore.statefulsetTopology" .) }}
+            {{- $selfAddressBy := include "lore.selfAddressBy" . }}
+            {{- if or (eq (include "lore.storageType" .Values.data.persistence) "hostPath") (eq $selfAddressBy "name") }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
             {{- end }}
+            {{- if eq $selfAddressBy "name" }}
+            # The server requires its own address:port for a fixed topology. Every pod
+            # shares one peer list (lore.fixedPeersToml); this drops the pod's own entry
+            # so it does not replicate to itself.
+            - name: LORE__TOPOLOGY__SELF_ADDRESS
+              value: "$(POD_NAME).{{ include "lore.dataPodDomain" . }}:{{ .Values.replication.port }}"
             {{- if include "lore.statefulsetTopology" . }}
-            # Every pod shares one peer list (lore.fixedPeersToml); this drops the
-            # pod's own entry so it does not replicate to itself.
+            # v0.15.0 servers read this key instead, and ignore the one above.
             - name: LORE__TOPOLOGY__FIXED__SELF_ADDRESS
               value: "$(POD_NAME).{{ include "lore.dataPodDomain" . }}"
+            {{- end }}
+            {{- else if eq $selfAddressBy "ip" }}
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            # The server requires its own address:port for a Consul topology, and drops
+            # the service instance registered at it. This assumes the pod is registered
+            # in Consul by its IP address and the replication port.
+            - name: LORE__TOPOLOGY__SELF_ADDRESS
+              value: "$(POD_IP):{{ .Values.replication.port }}"
             {{- end }}
             {{- if and .Values.presignedUrl.enabled .Values.presignedUrl.hmacKeySecret.name }}
             - name: LORE__SERVER__HTTP__PRESIGNED_URL_HMAC_KEY

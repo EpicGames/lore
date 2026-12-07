@@ -33,6 +33,7 @@ use lore_server::plugins::traits::NotificationPlugin;
 use lore_server::plugins::traits::NotificationPluginContext;
 use lore_server::plugins::traits::NotificationPluginFactory;
 use lore_server::plugins::traits::PluginError;
+use lore_server::plugins::traits::TopologyPluginContext;
 use lore_server::plugins::traits::TopologyPluginFactory;
 use lore_storage::FlushOptions;
 use lore_storage::ImmutableStore;
@@ -582,7 +583,11 @@ impl TopologyPluginFactory for MockTopologyFactory {
         Ok(())
     }
 
-    fn create(&self, config: &toml::Value) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
+    fn create(
+        &self,
+        config: &toml::Value,
+        _context: &TopologyPluginContext,
+    ) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
         if self.should_fail_config {
             return Err(PluginConfigError {
                 plugin_name: self.name.to_string(),
@@ -923,7 +928,7 @@ fn test_create_topology_success() {
     registry.register_topology_plugin(Box::new(MockTopologyFactory::new("test")));
 
     let config = toml::Value::Table(toml::map::Map::new());
-    let result = registry.create_topology("test", &config);
+    let result = registry.create_topology("test", &config, &topology_context());
     assert!(result.is_ok());
 }
 
@@ -933,7 +938,7 @@ fn test_create_topology_not_found() {
     registry.register_topology_plugin(Box::new(MockTopologyFactory::new("other")));
 
     let config = toml::Value::Table(toml::map::Map::new());
-    let result = registry.create_topology("missing", &config);
+    let result = registry.create_topology("missing", &config, &topology_context());
 
     let Err(e) = result else {
         panic!("expected error");
@@ -951,7 +956,7 @@ fn test_create_topology_config_error() {
     ));
 
     let config = toml::Value::Table(toml::map::Map::new());
-    let result = registry.create_topology("test", &config);
+    let result = registry.create_topology("test", &config, &topology_context());
 
     let Err(e) = result else {
         panic!("expected error");
@@ -968,7 +973,7 @@ fn test_create_topology_init_error() {
     registry.register_topology_plugin(Box::new(MockTopologyFactory::new("test").with_init_error()));
 
     let config = toml::Value::Table(toml::map::Map::new());
-    let result = registry.create_topology("test", &config);
+    let result = registry.create_topology("test", &config, &topology_context());
 
     let Err(e) = result else {
         panic!("expected error");
@@ -1336,4 +1341,10 @@ async fn test_notification_output_with_background_task_completes() {
 
     // Verify the sender is still valid
     assert_eq!(Arc::strong_count(&output.sender), 1);
+}
+
+fn topology_context() -> TopologyPluginContext {
+    TopologyPluginContext {
+        self_address: "10.0.0.5:41340".parse().expect("valid self address"),
+    }
 }

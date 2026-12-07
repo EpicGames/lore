@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lore_revision::cluster::peer::Locality;
 use lore_revision::cluster::peer::PeerInfo;
+use lore_revision::cluster::self_address::SelfAddress;
 use lore_revision::cluster::topology::RefreshLoopError;
 use lore_revision::cluster::topology::Topology;
 use lore_telemetry::InstrumentProvider;
@@ -15,6 +16,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::Histogram;
 use rs_consul::ConsulError;
 use rs_consul::GetServiceNodesRequest;
+use rs_consul::ServiceNode;
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::Receiver;
@@ -23,7 +25,6 @@ use tokio::time::MissedTickBehavior;
 use tracing::debug;
 use tracing::instrument;
 use tracing::warn;
-use urlencoding::encode;
 
 use crate::consul::ConsulClient;
 
@@ -59,7 +60,7 @@ struct PeerDiscoveryInstruments {
 pub struct ServicePeerDiscoveryBuilder {
     consul_client: Box<dyn ConsulClient + Send + Sync>,
     service_name: String,
-    ignore_address: Option<String>,
+    self_address: Option<SelfAddress>,
     poll_interval: Option<Duration>,
 }
 
@@ -68,7 +69,7 @@ impl ServicePeerDiscoveryBuilder {
         Self {
             consul_client,
             service_name,
-            ignore_address: None,
+            self_address: None,
             poll_interval: None,
         }
     }
@@ -94,9 +95,7 @@ impl ServicePeerDiscoveryBuilder {
             instruments,
             consul_client: self.consul_client,
             service_name: self.service_name,
-            address_filter: self.ignore_address.as_ref().map(|ignore_address| {
-                encode(&format!("Node.Address != \"{ignore_address}\"")).into_owned()
-            }),
+            self_address: self.self_address,
             refresh_semaphore: Semaphore::new(1),
             peers_updated_broadcaster,
             poll_interval: self
@@ -105,8 +104,11 @@ impl ServicePeerDiscoveryBuilder {
         }
     }
 
-    pub fn with_ignore_address(mut self, address: String) -> Self {
-        self.ignore_address = Some(address);
+    /// Leaves out the discovered service instance whose address and port are `self_address`.
+    /// The address matched is the service address, or the node address when the service
+    /// registers none.
+    pub fn with_self_address(mut self, self_address: SelfAddress) -> Self {
+        self.self_address = Some(self_address);
         self
     }
 
@@ -122,7 +124,7 @@ pub struct ServicePeerDiscovery {
 
     consul_client: Box<dyn ConsulClient + Send + Sync>,
     service_name: String,
-    address_filter: Option<String>,
+    self_address: Option<SelfAddress>,
 
     refresh_semaphore: Semaphore,
     peers_updated_broadcaster: Sender<HashSet<PeerInfo>>,
@@ -144,13 +146,14 @@ impl ServicePeerDiscovery {
                 service: &self.service_name,
                 near: None,
                 passing: true,
-                filter: self.address_filter.as_deref(),
+                filter: None,
             };
             self.consul_client
                 .get_service_nodes(request, None)
                 .await?
                 .response
                 .drain(..)
+                .filter(|node| !self.is_self(node))
                 .map(|node| PeerInfo {
                     metric_id: format!("consul_node_{}", node.node.id),
                     id: node.node.id,
@@ -166,6 +169,20 @@ impl ServicePeerDiscovery {
         }
 
         Ok(())
+    }
+
+    /// Whether `node` is this server: its service port and its service address, or its node
+    /// address when the service registers none, match `self_address`.
+    fn is_self(&self, node: &ServiceNode) -> bool {
+        let Some(self_address) = &self.self_address else {
+            return false;
+        };
+        let address = if node.service.address.is_empty() {
+            &node.node.address
+        } else {
+            &node.service.address
+        };
+        self_address.matches(address, node.service.port)
     }
 }
 

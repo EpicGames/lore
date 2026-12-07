@@ -15,6 +15,7 @@ use lore_base::error::PluginConfigError;
 use lore_base::error::PluginInitError;
 use lore_base::error::PluginNotFound;
 use lore_error_set::prelude::*;
+use lore_revision::cluster::self_address::SelfAddress;
 use lore_revision::cluster::topology::Topology;
 use lore_revision::lock::LockStore;
 use lore_revision::notification::NotificationSender;
@@ -121,6 +122,14 @@ pub trait MutableStorePluginFactory: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
+/// Server settings a topology plugin factory receives beside its own `[plugins.<name>]` table.
+#[derive(Clone, Debug)]
+pub struct TopologyPluginContext {
+    /// This server's own address, from `[topology] self_address`. The topology leaves the
+    /// peer at this address and port out of its peer list.
+    pub self_address: SelfAddress,
+}
+
 /// Factory trait for creating topology discovery instances.
 ///
 /// Implementations of this trait are responsible for creating configured
@@ -146,6 +155,7 @@ pub trait TopologyPluginFactory: Send + Sync {
     ///
     /// # Arguments
     /// * `config` - TOML configuration value for this plugin
+    /// * `context` - Server settings the topology needs beside its own configuration
     ///
     /// # Returns
     /// An `Arc<dyn Topology>` on success, or a `PluginError` on failure.
@@ -153,7 +163,11 @@ pub trait TopologyPluginFactory: Send + Sync {
     /// # Errors
     /// * [`PluginError::PluginConfigError`] - Configuration parsing/validation failed
     /// * [`PluginError::PluginInitError`] - Topology initialization failed
-    fn create(&self, config: &toml::Value) -> Result<Arc<dyn Topology + Send + Sync>, PluginError>;
+    fn create(
+        &self,
+        config: &toml::Value,
+        context: &TopologyPluginContext,
+    ) -> Result<Arc<dyn Topology + Send + Sync>, PluginError>;
 
     /// Returns the unique name of this plugin.
     ///

@@ -27,6 +27,7 @@ use crate::plugins::traits::NotificationPlugin;
 use crate::plugins::traits::NotificationPluginContext;
 use crate::plugins::traits::NotificationPluginFactory;
 use crate::plugins::traits::PluginError;
+use crate::plugins::traits::TopologyPluginContext;
 use crate::plugins::traits::TopologyPluginFactory;
 
 /// Factory closure that builds an OpenTelemetry resource detector given a
@@ -540,6 +541,7 @@ impl PluginRegistry {
     /// # Arguments
     /// * `plugin_name` - Name of the plugin to use
     /// * `config` - TOML configuration for the plugin
+    /// * `context` - Server settings passed to the plugin's factory
     ///
     /// # Returns
     /// An `Arc<dyn Topology + Send + Sync>` on success.
@@ -552,9 +554,10 @@ impl PluginRegistry {
         &self,
         plugin_name: &str,
         config: &toml::Value,
+        context: &TopologyPluginContext,
     ) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
         if let Some(factory) = self.topology_factories.get(plugin_name) {
-            factory.create(config).inspect_err(|e| {
+            factory.create(config, context).inspect_err(|e| {
                 let available = self.list_topology_plugins();
                 error!(
                     plugin_name = plugin_name,

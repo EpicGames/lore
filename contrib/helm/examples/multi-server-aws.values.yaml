@@ -21,7 +21,8 @@
 #        *.lore-headless.<namespace>.svc.cluster.local
 #      (or set replication.tls.serverSni to a name the cert does cover).
 #   5. A loreserver newer than v0.14.0. Each server leaves itself out of the shared
-#      peer list with [topology.fixed] self_address, which older servers ignore.
+#      peer list with [topology] self_address, or with [topology.fixed] self_address
+#      on v0.15.0. Older servers ignore both.
 
 image:
   repository: ghcr.io/epicgames/lore/loreserver

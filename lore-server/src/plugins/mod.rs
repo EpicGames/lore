@@ -100,6 +100,7 @@ pub use traits::NotificationPluginContext;
 pub use traits::NotificationPluginFactory;
 pub use traits::NotificationReceiver;
 pub use traits::PluginError;
+pub use traits::TopologyPluginContext;
 pub use traits::TopologyPluginFactory;
 
 /// Registers all compiled-in plugins with the registry.

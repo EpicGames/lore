@@ -11,6 +11,7 @@ use lore_revision::cluster::peer::Locality;
 use lore_revision::cluster::topology::RefreshLoopError;
 use lore_server::plugins::PluginError;
 use lore_server::plugins::PluginRegistry;
+use lore_server::plugins::traits::TopologyPluginContext;
 use lore_server::plugins::traits::TopologyPluginFactory;
 use lore_server::topology::*;
 use tokio::sync::broadcast;
@@ -28,6 +29,7 @@ fn test_configure_topology_with_registry_none_provider() {
     let registry = PluginRegistry::new();
     let settings = TopologySettings {
         provider: TopologyProvider::None,
+        self_address: None,
         fixed: None,
         rotating_id_fixed: None,
         composite: None,
@@ -54,13 +56,13 @@ fn test_configure_topology_fixed_builtin_with_inline_config() {
 
     let settings = TopologySettings {
         provider: TopologyProvider::Fixed,
+        self_address: Some("192.168.1.11:9090".to_string()),
         fixed: Some(FixedTopologySettings {
             peers: vec![PeerSettings {
                 address: "192.168.1.10".to_string(),
                 port: 9090,
                 locality: Locality::SameRegion,
             }],
-            self_address: None,
         }),
         rotating_id_fixed: None,
         composite: None,
@@ -78,6 +80,7 @@ fn test_configure_topology_fixed_no_config_fails() {
 
     let settings = TopologySettings {
         provider: TopologyProvider::Fixed,
+        self_address: Some("192.168.1.11:9090".to_string()),
         fixed: None,
         rotating_id_fixed: None,
         composite: None,
@@ -101,6 +104,7 @@ fn test_configure_topology_rotating_fixed_builtin_with_inline_config() {
 
     let settings = TopologySettings {
         provider: TopologyProvider::RotatingIdFixed,
+        self_address: None,
         rotating_id_fixed: Some(RotatingIdFixedTopologySettings {
             peers: vec![PeerSettings {
                 address: "192.168.1.10".to_string(),
@@ -124,6 +128,7 @@ fn test_configure_topology_rotating_fixed_no_config_fails() {
 
     let settings = TopologySettings {
         provider: TopologyProvider::RotatingIdFixed,
+        self_address: None,
         fixed: None,
         rotating_id_fixed: None,
         composite: None,
@@ -147,6 +152,7 @@ fn test_configure_topology_consul_missing_plugin() {
 
     let settings = TopologySettings {
         provider: TopologyProvider::Consul,
+        self_address: Some("10.0.0.5:41340".to_string()),
         fixed: None,
         rotating_id_fixed: None,
         composite: None,
@@ -171,6 +177,7 @@ fn test_configure_topology_consul_missing_config() {
 
     let settings = TopologySettings {
         provider: TopologyProvider::Consul,
+        self_address: Some("10.0.0.5:41340".to_string()),
         fixed: None,
         rotating_id_fixed: None,
         composite: None,
@@ -221,31 +228,120 @@ fn test_topology_settings_deserialization_with_fixed_config() {
     assert_eq!(fixed.peers[0].port, 9090);
 }
 
-#[test]
-fn test_topology_settings_deserialization_with_fixed_self_address() {
-    let config_str = r#"
-            provider = "fixed"
-
-            [fixed]
-            peers = [{ address = "lore-0.lore", port = 41340, locality = "SameRegion" }]
-            self_address = "lore-0.lore"
-        "#;
-
-    let settings: TopologySettings = toml::from_str(config_str).expect("valid toml");
-    let fixed = settings.fixed.as_ref().expect("should have fixed");
-    assert_eq!(fixed.self_address.as_deref(), Some("lore-0.lore"));
+fn fixed_settings(self_address: Option<&str>) -> TopologySettings {
+    TopologySettings {
+        provider: TopologyProvider::Fixed,
+        self_address: self_address.map(str::to_string),
+        fixed: Some(FixedTopologySettings {
+            peers: vec![PeerSettings {
+                address: "10.0.0.5".to_string(),
+                port: 41340,
+                locality: Locality::SameRegion,
+            }],
+        }),
+        rotating_id_fixed: None,
+        composite: None,
+    }
 }
 
 #[test]
-fn test_topology_settings_deserialization_fixed_self_address_defaults_to_none() {
+fn test_configure_topology_self_address_without_port_fails() {
+    let registry = PluginRegistry::new();
+    let settings = fixed_settings(Some("10.0.0.5"));
+
+    let err = configure_topology_with_registry(&registry, Some(&settings), &HashMap::default())
+        .expect_err("a self_address without a port should fail");
+    let config_err = err
+        .as_plugin_config_error()
+        .expect("should be PluginConfigError");
+    assert_eq!(config_err.plugin_name, "topology");
+}
+
+fn assert_self_address_required(
+    settings: &TopologySettings,
+    configs: &HashMap<String, toml::Value>,
+) {
+    let registry = PluginRegistry::new();
+    let err = configure_topology_with_registry(&registry, Some(settings), configs)
+        .expect_err("a missing self_address should fail");
+    let config_err = err
+        .as_plugin_config_error()
+        .expect("should be PluginConfigError");
+    assert_eq!(config_err.plugin_name, "topology");
+}
+
+#[test]
+fn test_configure_topology_fixed_without_self_address_fails() {
+    assert_self_address_required(&fixed_settings(None), &HashMap::default());
+}
+
+#[test]
+fn test_configure_topology_consul_without_self_address_fails() {
+    let settings = TopologySettings {
+        provider: TopologyProvider::Consul,
+        self_address: None,
+        fixed: None,
+        rotating_id_fixed: None,
+        composite: None,
+    };
+    let configs = HashMap::from([(
+        "consul".to_string(),
+        toml::Value::Table(toml::map::Map::new()),
+    )]);
+
+    assert_self_address_required(&settings, &configs);
+}
+
+#[test]
+fn test_configure_topology_composite_with_fixed_source_without_self_address_fails() {
+    let settings = TopologySettings {
+        provider: TopologyProvider::Composite,
+        self_address: None,
+        fixed: None,
+        rotating_id_fixed: None,
+        composite: Some(CompositeTopologySettings {
+            sources: vec![fixed_settings(None)],
+        }),
+    };
+
+    assert_self_address_required(&settings, &HashMap::default());
+}
+
+#[test]
+fn test_configure_topology_composite_of_rotating_id_fixed_needs_no_self_address() {
+    let registry = PluginRegistry::new();
+    let settings = TopologySettings {
+        provider: TopologyProvider::Composite,
+        self_address: None,
+        fixed: None,
+        rotating_id_fixed: None,
+        composite: Some(CompositeTopologySettings {
+            sources: vec![TopologySettings {
+                provider: TopologyProvider::RotatingIdFixed,
+                self_address: None,
+                fixed: None,
+                rotating_id_fixed: Some(RotatingIdFixedTopologySettings {
+                    peers: vec![],
+                    rotation_interval_seconds: 300,
+                }),
+                composite: None,
+            }],
+        }),
+    };
+
+    let topology =
+        configure_topology_with_registry(&registry, Some(&settings), &HashMap::default())
+            .expect("composite topology should configure");
+    assert!(topology.is_some());
+}
+
+#[test]
+fn test_topology_settings_deserialization_with_self_address() {
     let config_str = r#"
             provider = "fixed"
-
-            [fixed]
-            peers = []
+            self_address = "[fd00::1]:41340"
         "#;
 
     let settings: TopologySettings = toml::from_str(config_str).expect("valid toml");
-    let fixed = settings.fixed.as_ref().expect("should have fixed");
-    assert!(fixed.self_address.is_none());
+    assert_eq!(settings.self_address.as_deref(), Some("[fd00::1]:41340"));
 }

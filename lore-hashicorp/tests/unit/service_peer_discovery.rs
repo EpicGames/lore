@@ -82,3 +82,91 @@ async fn can_refresh_peers_with_subscriber() -> TestResult {
 
     Ok(())
 }
+
+/// Runs one refresh of a discovery over `nodes` and returns the peers it broadcasts.
+async fn refresh_once(
+    builder: impl FnOnce(ServicePeerDiscoveryBuilder) -> ServicePeerDiscoveryBuilder,
+    nodes: Vec<ServiceNode>,
+) -> HashSet<PeerInfo> {
+    let mut consul_client = MockClient::new();
+    consul_client
+        .expect_get_service_nodes()
+        .return_once(move |_, _| {
+            Ok(ResponseMeta {
+                response: nodes,
+                index: 0,
+            })
+        });
+
+    let discovery: Arc<ServicePeerDiscovery> = builder(ServicePeerDiscoveryBuilder::new(
+        Box::new(consul_client),
+        "some-service".into(),
+    ))
+    .build()
+    .into();
+    let mut receiver = discovery.clone().subscribe_to_peer_refreshes();
+    discovery
+        .refresh_peers()
+        .await
+        .expect("refresh should work");
+    receiver.recv().await.expect("receive should work")
+}
+
+fn service_node(node_address: &str, service_address: &str, port: u16) -> ServiceNode {
+    let mut node = random::<ServiceNodeFactory>().0;
+    node.node.address = node_address.to_string();
+    node.service.address = service_address.to_string();
+    node.service.port = port;
+    node
+}
+
+fn peer_endpoints(peers: &HashSet<PeerInfo>) -> Vec<(String, u16)> {
+    let mut endpoints: Vec<(String, u16)> = peers
+        .iter()
+        .map(|peer| (peer.address.clone(), peer.port))
+        .collect();
+    endpoints.sort();
+    endpoints
+}
+
+#[tokio::test]
+async fn self_address_leaves_out_the_peer_at_that_address_and_port() {
+    let self_address = "10.0.0.1:41340".parse().expect("valid self address");
+    let peers = refresh_once(
+        |builder| builder.with_self_address(self_address),
+        vec![
+            service_node("192.168.0.1", "10.0.0.1", 41340),
+            service_node("192.168.0.1", "10.0.0.1", 41341),
+            service_node("192.168.0.2", "10.0.0.2", 41340),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        peer_endpoints(&peers),
+        vec![
+            ("10.0.0.1".to_string(), 41341),
+            ("10.0.0.2".to_string(), 41340)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn self_address_matches_the_node_address_when_the_service_address_is_empty() {
+    let self_address = "192.168.0.1:41340".parse().expect("valid self address");
+    let peers = refresh_once(
+        |builder| builder.with_self_address(self_address),
+        vec![
+            service_node("192.168.0.1", "", 41340),
+            service_node("192.168.0.2", "", 41340),
+            // The service address, not the node address, is where this peer is reached.
+            service_node("192.168.0.1", "10.0.0.3", 41340),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        peer_endpoints(&peers),
+        vec![("".to_string(), 41340), ("10.0.0.3".to_string(), 41340)]
+    );
+}

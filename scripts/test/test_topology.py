@@ -118,6 +118,9 @@ class TestTopology:
             server_hostname = request.config.getoption("--lore-server-hostname")
             server_2_config.write("[topology]\n")
             server_2_config.write('provider = "fixed"\n')
+            server_2_config.write(
+                f'self_address = "{server_hostname}:{server_2_ports["internal"]}"\n'
+            )
             server_2_config.write("\n")
             server_2_config.write("[topology.fixed]\n")
             server_2_config.write(
@@ -173,6 +176,9 @@ class TestTopology:
             server_hostname = request.config.getoption("--lore-server-hostname")
             server_3_config.write("[topology]\n")
             server_3_config.write('provider = "fixed"\n')
+            server_3_config.write(
+                f'self_address = "{server_hostname}:{server_3_ports["internal"]}"\n'
+            )
             server_3_config.write("\n")
             server_3_config.write("[topology.fixed]\n")
             server_3_config.write(
@@ -535,6 +541,9 @@ class TestCompositeTopology:
         ) as cfg:
             cfg.write("[topology]\n")
             cfg.write('provider = "composite"\n')
+            cfg.write(
+                f'self_address = "{server_hostname}:{composite_ports["internal"]}"\n'
+            )
             cfg.write("\n")
             cfg.write("[[topology.composite.sources]]\n")
             cfg.write('provider = "fixed"\n')

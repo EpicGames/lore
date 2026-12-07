@@ -8,6 +8,7 @@ use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::cluster::peer::Locality;
 use lore_revision::cluster::peer::PeerInfo;
+use lore_revision::cluster::self_address::SelfAddress;
 use lore_revision::cluster::topology::Topology;
 use lore_server::topology::FixedTopologySettings;
 use lore_server::topology::PeerSettings;
@@ -20,10 +21,10 @@ use super::*;
 use crate::util::test_support::setup_test_execution;
 
 fn make_fixed_topology(peers: Vec<PeerSettings>) -> Arc<dyn Topology + Send + Sync> {
-    FixedTopology::from_settings(&FixedTopologySettings {
-        peers,
-        self_address: None,
-    })
+    let self_address = "self.example.com:41340"
+        .parse()
+        .expect("valid self address");
+    FixedTopology::from_settings(&FixedTopologySettings { peers }, &self_address)
 }
 
 fn make_peer(address: &str, port: u16, locality: Locality) -> PeerSettings {
@@ -222,6 +223,7 @@ impl TopologyPluginFactory for StubConsulTopologyFactory {
     fn create(
         &self,
         _config: &toml::Value,
+        _context: &TopologyPluginContext,
     ) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
         Ok(Arc::new(StubTopology::new()))
     }
@@ -241,12 +243,14 @@ async fn test_configure_composite_with_rotating_id_fixed_and_consul() {
 
             let settings = TopologySettings {
                 provider: TopologyProvider::Composite,
+                self_address: Some("10.0.0.1:41340".to_string()),
                 fixed: None,
                 rotating_id_fixed: None,
                 composite: Some(CompositeTopologySettings {
                     sources: vec![
                         TopologySettings {
                             provider: TopologyProvider::RotatingIdFixed,
+                            self_address: None,
                             fixed: None,
                             rotating_id_fixed: Some(RotatingIdFixedTopologySettings {
                                 peers: vec![PeerSettings {
@@ -260,6 +264,7 @@ async fn test_configure_composite_with_rotating_id_fixed_and_consul() {
                         },
                         TopologySettings {
                             provider: TopologyProvider::Consul,
+                            self_address: None,
                             fixed: None,
                             rotating_id_fixed: None,
                             composite: None,
@@ -309,6 +314,181 @@ async fn test_configure_composite_with_rotating_id_fixed_and_consul() {
                 .iter()
                 .find(|p| p.address == "fixed.example.com")
                 .expect("missing stub_consul_peer");
+        })
+        .await;
+}
+
+/// A Consul stand-in that records the context each topology is created with.
+struct RecordingConsulTopologyFactory {
+    contexts: Arc<std::sync::Mutex<Vec<TopologyPluginContext>>>,
+}
+
+impl TopologyPluginFactory for RecordingConsulTopologyFactory {
+    fn validate_config(&self, _config: &toml::Value) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn create(
+        &self,
+        _config: &toml::Value,
+        context: &TopologyPluginContext,
+    ) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
+        self.contexts
+            .lock()
+            .expect("contexts lock")
+            .push(context.clone());
+        Ok(Arc::new(StubTopology::new()))
+    }
+
+    fn name(&self) -> &'static str {
+        "consul"
+    }
+}
+
+fn source(provider: TopologyProvider) -> TopologySettings {
+    TopologySettings {
+        provider,
+        self_address: None,
+        fixed: None,
+        rotating_id_fixed: None,
+        composite: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_configure_composite_passes_self_address_to_every_source() {
+    let execution = setup_test_execution();
+    LORE_CONTEXT
+        .scope(execution, async {
+            let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut registry = PluginRegistry::new();
+            registry.register_topology_plugin(Box::new(RecordingConsulTopologyFactory {
+                contexts: contexts.clone(),
+            }));
+
+            let fixed_source = TopologySettings {
+                fixed: Some(FixedTopologySettings {
+                    peers: vec![
+                        make_peer("10.0.0.1", 41340, Locality::SameRegion),
+                        make_peer("10.0.0.2", 41340, Locality::SameRegion),
+                    ],
+                }),
+                ..source(TopologyProvider::Fixed)
+            };
+            let settings = TopologySettings {
+                self_address: Some("10.0.0.1:41340".to_string()),
+                composite: Some(CompositeTopologySettings {
+                    sources: vec![
+                        fixed_source,
+                        source(TopologyProvider::Consul),
+                        source(TopologyProvider::Consul),
+                    ],
+                }),
+                ..source(TopologyProvider::Composite)
+            };
+            let plugin_configs = HashMap::from([(
+                "consul".to_string(),
+                toml::Value::Table(toml::map::Map::new()),
+            )]);
+
+            let topology =
+                configure_topology_with_registry(&registry, Some(&settings), &plugin_configs)
+                    .expect("composite topology should configure")
+                    .expect("topology should be set");
+
+            let expected: SelfAddress = "10.0.0.1:41340".parse().expect("valid self address");
+            let recorded: Vec<_> = contexts
+                .lock()
+                .expect("contexts lock")
+                .iter()
+                .map(|context| context.self_address.clone())
+                .collect();
+            assert_eq!(recorded, vec![expected.clone(), expected]);
+
+            let mut receiver = topology.clone().subscribe_to_peer_refreshes();
+            let _task = lore_spawn!(async move {
+                let _ = topology.refresh_loop().await;
+            });
+            let peers = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let peers = receiver.recv().await.expect("Broadcast receive error");
+                    if peers.iter().any(|peer| peer.id == "stub_consul_peer")
+                        && peers.iter().any(|peer| peer.address == "10.0.0.2")
+                    {
+                        return peers;
+                    }
+                }
+            })
+            .await
+            .expect("Timeout waiting for the peers of every source");
+            assert!(!peers.iter().any(|peer| peer.address == "10.0.0.1"));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_configure_composite_ignores_a_source_self_address_with_a_warning() {
+    let execution = setup_test_execution();
+    LORE_CONTEXT
+        .scope(execution, async {
+            let registry = PluginRegistry::new();
+            let fixed_source = TopologySettings {
+                self_address: Some("10.0.0.2:41340".to_string()),
+                fixed: Some(FixedTopologySettings {
+                    peers: vec![
+                        make_peer("10.0.0.1", 41340, Locality::SameRegion),
+                        make_peer("10.0.0.2", 41340, Locality::SameRegion),
+                    ],
+                }),
+                ..source(TopologyProvider::Fixed)
+            };
+            let settings = TopologySettings {
+                self_address: Some("10.0.0.1:41340".to_string()),
+                composite: Some(CompositeTopologySettings {
+                    sources: vec![fixed_source],
+                }),
+                ..source(TopologyProvider::Composite)
+            };
+
+            let (topology, warnings) = {
+                let (logs, _guard) =
+                    crate::log_capture::CapturedLogs::start_at(tracing::Level::WARN);
+                let topology = configure_topology_with_registry(
+                    &registry,
+                    Some(&settings),
+                    &HashMap::default(),
+                )
+                .expect("composite topology should configure")
+                .expect("topology should be set");
+                let warnings: Vec<_> = logs
+                    .lines()
+                    .into_iter()
+                    .filter(|line| line["level"] == "WARN")
+                    .map(|line| line["fields"]["setting"].clone())
+                    .collect();
+                (topology, warnings)
+            };
+            assert_eq!(warnings, vec!["topology.composite.sources.self_address"]);
+
+            let mut receiver = topology.clone().subscribe_to_peer_refreshes();
+            let _task = lore_spawn!(async move {
+                let _ = topology.refresh_loop().await;
+            });
+            let peers = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let peers = receiver.recv().await.expect("Broadcast receive error");
+                    if !peers.is_empty() {
+                        return peers;
+                    }
+                }
+            })
+            .await
+            .expect("Timeout waiting for the peers of the source");
+
+            // The outermost self_address leaves 10.0.0.1 out. The source's own names 10.0.0.2,
+            // which stays.
+            let addresses: Vec<_> = peers.iter().map(|peer| peer.address.as_str()).collect();
+            assert_eq!(addresses, vec!["10.0.0.2"]);
         })
         .await;
 }
