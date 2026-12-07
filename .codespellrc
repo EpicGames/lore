@@ -13,6 +13,12 @@ skip =
   Cargo.*,
   # vendored third-party code
   *vendor/*,
+  *thirdparty/*,
+  # mirror the top-level `exclude:` of .pre-commit-config.yaml
+  # (contrib/ holds standalone projects with checks of their own)
+  *contrib/*,
+  *tps/*,
+  *lore-server/src/protocol/test_data/*,
   # Vale style rules match deliberate word fragments
   *vale/styles/*,
   *.github/*,
@@ -27,6 +33,8 @@ skip =
   .local-review,
   ctrf
 check-hidden = true
+# Ignore camelCase and PascalCase identifiers (e.g. `pathC`, FUSE `ReadIn`)
+ignore-regex = \b[a-z]+[A-Z]\w*\b|\b[A-Z][a-z]+[A-Z]\w*\b
 ignore-words-list =
   # Unreal Engine
   ue,
@@ -45,4 +53,19 @@ ignore-words-list =
   keep-alives,
   fo,
   # FUSE `OpenIn` request struct
-  openin
+  openin,
+  # directory name (`native/thirdparty/`) used in paths
+  thirdparty,
+  # alternative spellings used consistently in code and docs
+  requestor,
+  implementor,
+  implementors,
+  # mathematical property of being disjoint (not "disjointedness")
+  disjointness,
+  # Yann Collet, author of Zstandard, cited in system-design.md
+  collet,
+  # French loanword ("faits accomplis")
+  accomplis,
+  # test variable names (`belows`, `MovedDirectory::AFile`)
+  belows,
+  afile
