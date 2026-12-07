@@ -845,8 +845,67 @@ async fn instance_record(repository: &RepositoryContext, path: &RelativePath) ->
         .await
 }
 
+/// The seconds after the epoch that [`date_before_the_clock`] sets a file's modified time to.
+const DATED_SECONDS: u64 = 1 << 30;
+
+/// Sets the modified time of the file at `path` to [`DATED_SECONDS`] after the epoch, older than
+/// any filesystem clock a commit reads. A commit records a file's time only where it is older than
+/// the clock the commit read before reading the file, and a file written just before the commit can
+/// carry the stamp of that clock's tick.
+fn date_before_the_clock(path: &Path) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| {
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(DATED_SECONDS))
+        })
+        .expect("date the file before any clock the commit reads");
+}
+
+/// Writes each of `files` below `root`, with any directory above it, dates it before the clock
+/// ([`date_before_the_clock`]), and stages and commits them through `repository`, so the commit
+/// records the time of each.
+async fn commit_dated(repository: &Arc<RepositoryContext>, root: &Path, files: &[String]) {
+    for file in files {
+        let path = root.join(file);
+        std::fs::create_dir_all(path.parent().expect("a file has a parent"))
+            .expect("create the file's directory");
+        test_file_write(&path, b"committed");
+        date_before_the_clock(&path);
+    }
+    let names: Vec<&str> = files.iter().map(String::as_str).collect();
+    stage_paths(repository, root, &names, true, false).await;
+    commit_staged(repository).await;
+}
+
+/// Commits what `repository` holds staged, with the repository's own write token.
+async fn commit_staged(repository: &Arc<RepositoryContext>) {
+    lore_revision::commit::commit_boxed(
+        repository.clone(),
+        repository
+            .try_write_token()
+            .expect("the repository is open for writing"),
+        lore_revision::commit::CommitOptions::new("Commit".to_string()),
+    )
+    .await
+    .expect("commit");
+}
+
+/// What decides whether a commit records the time of the file at `name` below `root`, for a
+/// failure message: the file's modified time, and the filesystem clock `repository` reads now,
+/// `None` where it cannot be read. A commit records a time only where it is older than the clock
+/// the commit read, and records none where it could not read the clock.
+async fn commit_conditions(repository: &RepositoryContext, root: &Path, name: &str) -> String {
+    let mtime = lore_revision::util::fs::file_mtime(
+        &std::fs::metadata(root.join(name)).expect("read the file's metadata"),
+    );
+    let clock = state::filesystem_stamp_now(repository).await;
+    format!("the file's time {mtime}, the clock now {clock:?}")
+}
+
 /// Runs `test` in a task on the test's own runtime, under the execution `args` give, against a
-/// committed repository holding `files`, which it is handed with the repository's path.
+/// committed repository, which it is handed with the repository's path. Where `files` are given, a
+/// second commit adds them, each dated before the clock the commit reads ([`commit_dated`]).
 async fn in_repository_with<F, Fut>(args: LoreGlobalArgs, files: &[&str], test: F)
 where
     F: FnOnce(Arc<RepositoryContext>, PathBuf) -> Fut + Send + 'static,
@@ -854,8 +913,12 @@ where
 {
     let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
     in_execution_with(args, async move {
-        let (repository, tempdir) = committed_repository("", &files).await;
-        test(repository, tempdir.to_path_buf()).await;
+        let (repository, tempdir) = committed_repository("", &[]).await;
+        let path = tempdir.to_path_buf();
+        if !files.is_empty() {
+            commit_dated(&repository, &path, &files).await;
+        }
+        test(repository, path).await;
         drop(tempdir);
     })
     .await;
@@ -924,12 +987,11 @@ async fn a_new_instance_records_nothing_in_the_store() {
                 instance_record(&repository, &cloned).await,
                 Lookup::Recorded(5678)
             );
+            let recorded = instance_record(&repository, &relative_path("committed.file")).await;
             assert!(
-                matches!(
-                    instance_record(&repository, &relative_path("committed.file")).await,
-                    Lookup::Recorded(_)
-                ),
-                "the commit recorded the file's time in the instance"
+                matches!(recorded, Lookup::Recorded(_)),
+                "the commit recorded the file's time in the instance: {recorded:?}, {}",
+                commit_conditions(&repository, &path, "committed.file").await
             );
 
             repository
@@ -998,7 +1060,12 @@ async fn a_copy_given_a_new_identity_reads_the_records_it_carries() {
         |repository, path| async move {
             let file = relative_path("copied.file");
             let recorded = state::file_modified_time(repository.clone(), &file).await;
-            assert_ne!(recorded, 0, "the commit recorded the file's time");
+            assert_ne!(
+                recorded,
+                0,
+                "the commit recorded the file's time: {}",
+                commit_conditions(&repository, &path, "copied.file").await
+            );
             repository
                 .flush(FlushOptions::default())
                 .await
@@ -1161,30 +1228,16 @@ async fn an_in_memory_instance_keeps_its_records_in_memory() {
         let committed = relative_path("committed.file");
         let committed_path = path.join("committed.file");
         test_file_write(&committed_path, b"committed");
-        std::fs::File::options()
-            .write(true)
-            .open(&committed_path)
-            .and_then(|file| {
-                file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30))
-            })
-            .expect("date the file before any clock the commit reads");
+        date_before_the_clock(&committed_path);
         stage_paths(&repository, &path, &["committed.file"], true, false).await;
         assert!(matches!(
             instance_record(&repository, &committed).await,
             Lookup::Missing(_)
         ));
-        lore_revision::commit::commit_boxed(
-            repository.clone(),
-            repository
-                .try_write_token()
-                .expect("the repository is open for writing"),
-            lore_revision::commit::CommitOptions::new("Commit".to_string()),
-        )
-        .await
-        .expect("commit");
+        commit_staged(&repository).await;
         assert_eq!(
             instance_record(&repository, &committed).await,
-            Lookup::Recorded((1 << 30) * 1000),
+            Lookup::Recorded(DATED_SECONDS * 1000),
             "the commit recorded the file's time"
         );
 
