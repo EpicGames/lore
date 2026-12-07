@@ -172,3 +172,127 @@ async fn metadata_set_fails_with_a_refused_branch_lookup() {
     }
     assert!(differing.is_empty(), "{differing:#?}");
 }
+
+/// The C API refuses `branch protect` and `branch unprotect` under `--offline` with `NoRemote`
+/// without emitting a protect/unprotect event or modifying the branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_protect_and_unprotect_are_no_remote() {
+    use lore::repository::LoreRepositoryCreateArgs;
+    use lore::repository::LoreVfsType;
+    use lore_base::error::NoRemote;
+    use lore_revision::event::LoreEvent;
+    use lore_revision::repository::LoreSharedStoreMode;
+    use parking_lot::Mutex;
+
+    let dir = lore_base::test_util::TempDir::new("lore-offline-branch-protect-");
+    let offline_globals = || LoreGlobalArgs {
+        repository_path: dir.path().into(),
+        offline: 1,
+        ..Default::default()
+    };
+
+    let created = lore::repository::create(
+        offline_globals(),
+        LoreRepositoryCreateArgs {
+            repository_url: LoreString::from("lore://127.0.0.1:1/project"),
+            id: LoreString::default(),
+            description: LoreString::default(),
+            vfs: LoreVfsType::default(),
+            use_shared_store: LoreSharedStoreMode::Disabled,
+            shared_store_path: LoreString::default(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(created, 0, "creating repository offline");
+
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let capture = |events: Arc<Mutex<Vec<String>>>| {
+        Some(Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::BranchProtect(data) => events.lock().push(format!("protect:{}", data.name)),
+            LoreEvent::BranchUnprotect(data) => {
+                events.lock().push(format!("unprotect:{}", data.name));
+            }
+            _ => {}
+        }) as Box<_>)
+    };
+
+    let protected = protect(
+        offline_globals(),
+        LoreBranchProtectArgs {
+            branch: LoreString::from("main"),
+        },
+        capture(events.clone()),
+    )
+    .await;
+    let unprotected = unprotect(
+        offline_globals(),
+        LoreBranchUnprotectArgs {
+            branch: LoreString::from("main"),
+        },
+        capture(events.clone()),
+    )
+    .await;
+    let missing_protected = protect(
+        offline_globals(),
+        LoreBranchProtectArgs {
+            branch: LoreString::from("does-not-exist"),
+        },
+        capture(events.clone()),
+    )
+    .await;
+    let missing_unprotected = unprotect(
+        offline_globals(),
+        LoreBranchUnprotectArgs {
+            branch: LoreString::from("does-not-exist"),
+        },
+        capture(events.clone()),
+    )
+    .await;
+
+    assert_eq!(protected, NoRemote.ffi_code(), "protect");
+    assert_eq!(unprotected, NoRemote.ffi_code(), "unprotect");
+    assert_eq!(
+        missing_protected,
+        NoRemote.ffi_code(),
+        "protect unknown branch offline"
+    );
+    assert_eq!(
+        missing_unprotected,
+        NoRemote.ffi_code(),
+        "unprotect unknown branch offline"
+    );
+    assert!(
+        events.lock().is_empty(),
+        "offline protect/unprotect must not emit BranchProtect/BranchUnprotect events: {:?}",
+        *events.lock()
+    );
+
+    let protect_entry: Arc<Mutex<Option<lore_revision::interface::LoreMetadata>>> =
+        Arc::new(Mutex::new(None));
+    let capture_metadata = {
+        let protect_entry = protect_entry.clone();
+        Some(Box::new(move |event: &LoreEvent| {
+            if let LoreEvent::Metadata(data) = event
+                && data.key.as_str() == "protect"
+            {
+                *protect_entry.lock() = Some(data.value.clone());
+            }
+        }) as Box<_>)
+    };
+    let meta_status = metadata_get(
+        offline_globals(),
+        LoreBranchMetadataGetArgs {
+            branch: LoreString::from("main"),
+            key: LoreString::from("protect"),
+        },
+        capture_metadata,
+    )
+    .await;
+    assert_eq!(meta_status, 0, "branch metadata get offline");
+    assert_eq!(
+        *protect_entry.lock(),
+        Some(lore_revision::interface::LoreMetadata::Boolean(0)),
+        "offline protect must leave main unprotected"
+    );
+}

@@ -4570,54 +4570,88 @@ pub async fn unprotect(
     Ok(())
 }
 
-// Toggle PROTECT on the branch metadata. v1 deprecated the dedicated protect/unprotect RPCs — the bit lives on the metadata blob and the server lets BranchMetadataSet write it directly. When no remote is configured (local-only repository, server-side context) only the local cache is updated
+pub fn require_online_for_protect() -> Result<(), BranchError> {
+    if execution_context().globals().offline() {
+        let mut error = BranchError::from(NoRemote);
+        error.push_context("branch protect and unprotect need the remote, and --offline is set");
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Toggles `PROTECT` in the local metadata store with a compare-and-swap from the value read, so a
+/// protect never puts back metadata an archive or a restore swapped since; one that finds it
+/// changed reads again.
+async fn set_protect_local(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    value: bool,
+) -> Result<(), BranchError> {
+    loop {
+        let (read, read_locally) =
+            load_local_or_remote(repository.clone(), BranchValue::Metadata, branch).await?;
+        let mut branch_metadata = load_metadata(repository.clone(), read).await?;
+        #[cfg(feature = "test-util")]
+        crate::test_util::branch_step(crate::test_util::BranchStep::ProtectMetadataRead).await;
+        branch_metadata
+            .set_bool(PROTECT, value)
+            .forward::<BranchError>("Failed to update branch protect metadata")?;
+        let expected =
+            local_metadata_expected(repository.clone(), branch, read, read_locally).await;
+        match record::swap_metadata::<Branches>(
+            repository.clone(),
+            branch,
+            expected,
+            &branch_metadata,
+        )
+        .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if err.is_branch_already_exists() => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Toggles `PROTECT` on the branch metadata via `BranchMetadataSet` on the remote. Refuses
+/// `--offline` with [`NoRemote`], updates only the local store when no remote is configured
+/// (local-only repository or server-side context), and returns any other remote connect failure.
 async fn set_protect(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     value: bool,
 ) -> Result<(), BranchError> {
-    if repository.remote().await.is_ok() {
-        crate::metadata::branch::set(
-            repository.clone(),
-            branch,
-            &[PROTECT.as_bytes()],
-            &[if value { &[1u8] } else { &[0u8] }],
-            &[crate::metadata::MetadataType::Boolean],
-        )
-        .await
-        .forward_with::<BranchError, _>(|| {
-            if value {
-                "Failed to protect branch on remote".to_string()
-            } else {
-                "Failed to unprotect branch on remote".to_string()
-            }
-        })?;
-    } else {
-        // A swap from the value read, so a protect never puts back metadata an archive or a
-        // restore swapped since; one that finds it changed reads again.
-        loop {
-            let (read, read_locally) =
-                load_local_or_remote(repository.clone(), BranchValue::Metadata, branch).await?;
-            let mut branch_metadata = load_metadata(repository.clone(), read).await?;
-            #[cfg(feature = "test-util")]
-            crate::test_util::branch_step(crate::test_util::BranchStep::ProtectMetadataRead).await;
-            branch_metadata
-                .set_bool(PROTECT, value)
-                .forward::<BranchError>("Failed to update branch protect metadata")?;
-            let expected =
-                local_metadata_expected(repository.clone(), branch, read, read_locally).await;
-            match record::swap_metadata::<Branches>(
+    require_online_for_protect()?;
+
+    match repository.remote().await {
+        Ok(_) => {
+            crate::metadata::branch::set(
                 repository.clone(),
                 branch,
-                expected,
-                &branch_metadata,
+                &[PROTECT.as_bytes()],
+                &[if value { &[1u8] } else { &[0u8] }],
+                &[crate::metadata::MetadataType::Boolean],
             )
             .await
-            {
-                Ok(_) => break,
-                Err(err) if err.is_branch_already_exists() => {}
-                Err(err) => return Err(err),
-            }
+            .forward_with::<BranchError, _>(|| {
+                if value {
+                    "Failed to protect branch on remote".to_string()
+                } else {
+                    "Failed to unprotect branch on remote".to_string()
+                }
+            })?;
+        }
+        Err(err) if err.is_no_remote() => {
+            set_protect_local(&repository, branch, value).await?;
+        }
+        Err(err) => {
+            return Err(err).forward_with::<BranchError, _>(|| {
+                if value {
+                    "Failed to connect to remote to protect branch".to_string()
+                } else {
+                    "Failed to connect to remote to unprotect branch".to_string()
+                }
+            });
         }
     }
 

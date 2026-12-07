@@ -1173,6 +1173,7 @@ fn protect_local(
         args,
         protect,
         move |repository, _token, args| async move {
+            branch::require_online_for_protect()?;
             let branch = branch::resolve(repository.clone(), args.branch.as_str()).await?;
 
             branch::protect(repository, branch.id).await
@@ -1229,6 +1230,7 @@ fn unprotect_local(
         args,
         unprotect,
         move |repository, _token, args| async move {
+            branch::require_online_for_protect()?;
             let branch = branch::resolve(repository.clone(), args.branch.as_str()).await?;
 
             branch::unprotect(repository, branch.id).await

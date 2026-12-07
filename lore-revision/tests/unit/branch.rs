@@ -6898,3 +6898,129 @@ async fn a_created_record_holds_the_scope_it_names_the_default_included() {
     })
     .await;
 }
+
+/// With `--offline`, `protect` and `unprotect` fail with `NoRemote` and leave the branch metadata
+/// unchanged.
+#[tokio::test]
+async fn offline_protect_and_unprotect_fail_with_no_remote() {
+    let repository = Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let branch = branch_id(1);
+        create_root(&repository, branch, CLAIMED_NAME)
+            .await
+            .expect("creating the branch");
+        repository
+    }))
+    .await;
+    let branch = branch_id(1);
+
+    let globals = LoreGlobalArgs::default().set_offline();
+    Box::pin(LORE_CONTEXT.scope(test_execution_with(globals), async {
+        let protect_err = protect(repository.clone(), branch)
+            .await
+            .expect_err("offline protect must fail");
+        assert!(
+            protect_err.is_no_remote(),
+            "offline protect must fail with NoRemote, got {protect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(repository.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            !protected(&metadata),
+            "offline protect must not mark the branch protected"
+        );
+    }))
+    .await;
+
+    Box::pin(with_execution(async {
+        protect(repository.clone(), branch)
+            .await
+            .expect("protecting the branch");
+    }))
+    .await;
+
+    Box::pin(LORE_CONTEXT.scope(
+        test_execution_with(LoreGlobalArgs::default().set_offline()),
+        async {
+            let unprotect_err = unprotect(repository.clone(), branch)
+                .await
+                .expect_err("offline unprotect must fail");
+            assert!(
+                unprotect_err.is_no_remote(),
+                "offline unprotect must fail with NoRemote, got {unprotect_err:?}"
+            );
+            let metadata = lore_revision::branch::metadata(repository.clone(), branch)
+                .await
+                .expect("reading branch metadata");
+            assert!(
+                protected(&metadata),
+                "offline unprotect must leave the branch protected"
+            );
+        },
+    ))
+    .await;
+}
+
+/// A remote connect failure fails `protect` and `unprotect` with that error instead of falling
+/// back to a local-only metadata write.
+#[tokio::test]
+async fn protect_and_unprotect_propagate_remote_connect_failure() {
+    Box::pin(with_execution(async {
+        let stores = client_stores().await;
+        let branch = branch_id(1);
+        create_root(&stores.writer, branch, CLAIMED_NAME)
+            .await
+            .expect("creating the branch");
+        let repository = Arc::new(
+            RepositoryContext::new(
+                crate::helper::RepositoryContextCreationArgsExt::with_remote(
+                    crate::helper::RepositoryContextCreationArgsExt::with_id(
+                        crate::helper::default_repository_creation_args(
+                            stores.immutable.clone(),
+                            stores.mutable.clone(),
+                        ),
+                        stores.writer.id,
+                    ),
+                    Err(ProtocolError::from(Disconnected)),
+                ),
+            )
+            .with_write_token(in_memory::token()),
+        );
+
+        let protect_err = protect(repository.clone(), branch)
+            .await
+            .expect_err("failed remote connect must fail protect");
+        assert!(
+            protect_err.is_disconnected(),
+            "expected Disconnected, got {protect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(stores.writer.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            !protected(&metadata),
+            "failed remote protect must not mark the branch protected"
+        );
+
+        protect(stores.writer.clone(), branch)
+            .await
+            .expect("protecting the branch directly in local store");
+
+        let unprotect_err = unprotect(repository, branch)
+            .await
+            .expect_err("failed remote connect must fail unprotect");
+        assert!(
+            unprotect_err.is_disconnected(),
+            "expected Disconnected, got {unprotect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(stores.writer.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            protected(&metadata),
+            "failed remote unprotect must leave the branch protected"
+        );
+    }))
+    .await;
+}
