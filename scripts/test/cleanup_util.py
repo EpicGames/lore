@@ -20,8 +20,11 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from time import sleep
+
+from lore_parsers import parse_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -94,14 +97,16 @@ def lore_mount_instance(path) -> str | None:
     return None
 
 
+def _at_or_below(path: str, root: str) -> bool:
+    """Whether `path` is `root` or lies below it. Compares the two as text, so both must be
+    in one spelling."""
+    return path == root or path.startswith(root + os.sep)
+
+
 def _lore_mounts_below(path: Path) -> list[str]:
     """The Lore FUSE mounts at or below `path`, deepest first."""
     root = os.path.realpath(path)
-    mounts = [
-        target
-        for target, _ in _lore_mount_table()
-        if target == root or target.startswith(root + os.sep)
-    ]
+    mounts = [target for target, _ in _lore_mount_table() if _at_or_below(target, root)]
     return sorted(mounts, key=len, reverse=True)
 
 
@@ -125,6 +130,131 @@ def detach_lore_mounts(path) -> None:
                 target,
                 result.stderr.strip(),
             )
+
+
+def path_key(path) -> str:
+    """`path` as text two spellings of one Windows path share. Not canonicalized, which fails
+    on a path inside an SWFS mount."""
+    return os.path.normcase(os.path.normpath(str(path))).removeprefix("\\\\?\\")
+
+
+def mounted_paths(status_output: str) -> list[str]:
+    """The paths of the instances a service mounts, from the output of `lore --json service
+    status`. Empty where the output holds no status. Raises `AttributeError` or `TypeError`
+    where a line of the output is JSON, but not of the shape of a status."""
+    statuses = parse_jsonl(status_output, "serviceStatus")
+    return list(statuses[-1].get("mountedPaths", [])) if statuses else []
+
+
+def _swfs_mounts_below(
+    lore_executable_path: str, env: dict[str, str], paths
+) -> list[str]:
+    """The virtual instances at or below any of `paths` that the service named by `env`
+    mounts. An SWFS mount has no mount table entry, so the list is the one `lore service
+    status` reports. Empty where no service answers, or where its answer can't be read."""
+    try:
+        status = subprocess.run(
+            [lore_executable_path, "--json", "service", "status"],
+            check=False,
+            capture_output=True,
+            # Lore writes UTF-8, whatever the code page.
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        logger.warning("Could not ask the Lore service for its mounts: %s", error)
+        return []
+    # A status hands over what the service logged since the last one, so it is kept, in the
+    # log of the test whose cleanup read it.
+    logger.info("Lore service status at cleanup:\n%s", status.stdout + status.stderr)
+    try:
+        mounted = mounted_paths(status.stdout)
+    except (AttributeError, TypeError) as error:
+        logger.warning("Could not read the mounts the Lore service reported: %r", error)
+        return []
+    roots = [path_key(path) for path in paths]
+    below = []
+    for mount in mounted:
+        key = path_key(mount)
+        if any(_at_or_below(key, root) for root in roots):
+            below.append(mount)
+    return below
+
+
+def _delete_swfs_instance(
+    lore_executable_path: str, env: dict[str, str], mount: str
+) -> str | None:
+    """Delete the instance mounted at `mount`, in the service named by `env`. Returns why the
+    delete failed, or `None` where it succeeded. Raises `subprocess.TimeoutExpired` where it
+    does not end within two minutes. Runs in the directory that holds `mount`, since a working
+    directory inside the mount would hold it busy."""
+    try:
+        result = subprocess.run(
+            [
+                lore_executable_path,
+                "--repository",
+                mount,
+                "--offline",
+                "repository",
+                "instance",
+                "delete",
+            ],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            cwd=os.path.dirname(mount),
+            timeout=120,
+        )
+    except OSError as error:
+        return str(error)
+    return (result.stdout + result.stderr).strip() if result.returncode else None
+
+
+# The SWFS mounts no later release tries: those whose delete failed or timed out, and those
+# listed after one whose delete timed out, which were never tried.
+_unreleased_swfs_mounts: set[str] = set()
+
+
+def release_swfs_instances(
+    lore_executable_path: str, env: dict[str, str], paths
+) -> None:
+    """Delete the instance of every SWFS mount at or below any of `paths` that the service
+    named by `env` mounts, which unmounts it. The SWFS counterpart of `detach_lore_mounts`: a
+    virtual instance stays mounted by the service past the test that made it, a mount point
+    cannot be removed while mounted, and a service mounts only so many instances. Only the
+    service can unmount an SWFS instance, and it does so when the instance is deleted, so `env`
+    is the environment of the test whose instances these are: the delete finds them in its
+    global directory.
+
+    Does nothing on a system without SWFS, or where `env` relays no command to a service: a
+    test that runs a service of its own stops it, which closes its mounts. Best effort, as
+    every removal here is: an instance that cannot be deleted is logged and stays mounted. A
+    delete that times out ends the release and leaves the remaining instances mounted: a
+    service that stalls one delete stalls the next, and the cleanup of a test counts against
+    its time limit."""
+    if sys.platform != "win32" or env.get("LORE_USE_SERVICE") != "1":
+        return
+    mounts = _swfs_mounts_below(lore_executable_path, env, paths)
+    for index, mount in enumerate(mounts):
+        if mount in _unreleased_swfs_mounts:
+            continue
+        try:
+            failure = _delete_swfs_instance(lore_executable_path, env, mount)
+        except subprocess.TimeoutExpired as error:
+            logger.warning(
+                "Could not release the SWFS instance at %s: %s", mount, error
+            )
+            _unreleased_swfs_mounts.update(mounts[index:])
+            return
+        if failure is not None:
+            logger.warning(
+                "Could not release the SWFS instance at %s: %s", mount, failure
+            )
+            _unreleased_swfs_mounts.add(mount)
 
 
 def remove_tree(path, *, label: str = "test data") -> bool:

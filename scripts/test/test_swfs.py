@@ -6,6 +6,7 @@ import typing
 from pathlib import Path
 
 import pytest
+from cleanup_util import mounted_paths, path_key, release_swfs_instances
 from error_types import (
     ImproperArgumentsError,
     LocalChanges,
@@ -494,6 +495,50 @@ def _swfs_handles(output: str, event: str, mount_name: str) -> list[str]:
             assert match, f"the debug line names its SWFS handle: {line}"
             handles.append(match.group(1))
     return handles
+
+
+def _swfs_mounts(repo: Lore) -> set[str]:
+    """The paths the service of `repo` mounts, as `lore service status` reports them, in the
+    spelling of `path_key`."""
+    return {path_key(path) for path in mounted_paths(repo.service_status(json=True))}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_the_harness_releases_only_the_swfs_instances_at_or_below_the_paths_it_is_given(
+    new_lore_repo, background_lore_service, scratch_dir
+):
+    """`release_swfs_instances` releases the instance mounted at a path it is given and the
+    one mounted below a path it is given, and leaves the one beside them mounted, though that
+    one's path begins with a path given. A test's scratch paths can lie in a directory other
+    workers share, where the instance beside the test's own is another test's."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push("test message", {"f.txt": os.urandom(1024)})
+    original_repo.shared_store_create(original_repo.remote)
+    shared = scratch_dir("shared_by_workers", create=True)
+    parent = shared / "parent"
+    parent.mkdir()
+    at = original_repo.clone(str(shared / "own"), vfs="swfs", use_shared_store=True)
+    below = original_repo.clone(
+        str(parent / "instance"), vfs="swfs", use_shared_store=True
+    )
+    beside = original_repo.clone(
+        str(shared / "own_beside"), vfs="swfs", use_shared_store=True
+    )
+    assert _swfs_mounts(original_repo) == {
+        path_key(at.path),
+        path_key(below.path),
+        path_key(beside.path),
+    }
+
+    release_swfs_instances(
+        original_repo.lore_executable_path,
+        original_repo.sandboxed_env(),
+        [at.path, parent],
+    )
+
+    assert _swfs_mounts(original_repo) == {path_key(beside.path)}
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
