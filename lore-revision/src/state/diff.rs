@@ -23,6 +23,7 @@ use crate::change::NodeChangeState;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
+use crate::filter::ViewDifference;
 use crate::filter::query_depth;
 #[cfg(target_os = "linux")]
 use crate::fs::filesystem_provider::FileInfo;
@@ -450,6 +451,7 @@ fn seeded_subtree(
         return Either::Left(std::future::ready(Ok(DiffWalkStats::default())));
     }
 
+    let views = view_difference(from_filter, to_filter, flags, filter_mode);
     let depth = query_depth(path.as_lowercase_str());
     Either::Right(diff_subtree_walk(
         PendingSubtree {
@@ -471,8 +473,28 @@ fn seeded_subtree(
         flags,
         changes.clone(),
         filter_mode,
+        views,
         None,
     ))
+}
+
+/// Where the views of a walk's two sides differ, for a walk that compares them: under
+/// [`DiffFlags::TwoViews`], in a mode consulting the view, where the to side is no filesystem
+/// State and both sides hold the same ignore rules. `None` everywhere else, and where
+/// [`Filter::view_difference`] finds none.
+fn view_difference(
+    from: &Filter,
+    to: &Filter,
+    flags: DiffFlags,
+    mode: FilterMode,
+) -> Option<Arc<ViewDifference>> {
+    if !flags.contains(DiffFlags::TwoViews)
+        || flags.contains(DiffFlags::FilesystemTo)
+        || !mode.contains(FilterMode::View)
+    {
+        return None;
+    }
+    from.view_difference(to).map(Arc::new)
 }
 
 /// The verdicts a walk over `path` starts from, one per side, and whether the walk
@@ -608,6 +630,7 @@ fn dispatch_subtree_diff(
         changes,
         filter_mode,
         stats,
+        views,
         ..
     } = context;
     let SubtreeWork { tasks, pending } = work;
@@ -626,6 +649,7 @@ fn dispatch_subtree_diff(
                     flags,
                     changes.clone(),
                     filter_mode,
+                    views.cloned(),
                     Some(permit)
                 ))
             );
@@ -646,15 +670,17 @@ fn dispatch_subtree_diff(
 /// directory, its tasks are bounded by the budget, and what grows with the tree is a queue of
 /// change states.
 ///
-/// `permit` is the budget a spawned walk holds until it has drained its tasks; the walk its
-/// caller awaits holds none. Not an `async fn`: the queue is made when called, so the future
-/// holds `first` once, in the queue.
+/// `views` is where the two sides' views differ, for a walk comparing two views
+/// ([`views_agree_below`]), held once per task. `permit` is the budget a spawned walk holds until
+/// it has drained its tasks; the walk its caller awaits holds none. Not an `async fn`: the queue
+/// is made when called, so the future holds `first` once, in the queue.
 #[lore_macro::test_pub]
 fn diff_subtree_walk(
     first: PendingSubtree,
     flags: DiffFlags,
     changes: ChangeSender,
     filter_mode: FilterMode,
+    views: Option<Arc<ViewDifference>>,
     permit: Option<OwnedSemaphorePermit>,
 ) -> impl Future<Output = Result<DiffWalkStats, StateError>> {
     let mut work = SubtreeWork {
@@ -667,8 +693,15 @@ fn diff_subtree_walk(
         // Run the walk in a helper so any `?` early-out still hits the
         // drain below — otherwise the JoinSet drops with subtree-diff
         // tasks still running, leaking the Arc<RepositoryContext> clones.
-        let work_result =
-            walk_pending_subtrees(&mut work, flags, &changes, filter_mode, &stats).await;
+        let work_result = walk_pending_subtrees(
+            &mut work,
+            flags,
+            &changes,
+            filter_mode,
+            views.as_ref(),
+            &stats,
+        )
+        .await;
         let drain_result = lore_drain_tasks!(work.tasks, StateError::internal("Task failure"));
         drop(permit);
         work_result?;
@@ -688,6 +721,7 @@ async fn walk_pending_subtrees(
     flags: DiffFlags,
     changes: &ChangeSender,
     filter_mode: FilterMode,
+    views: Option<&Arc<ViewDifference>>,
     stats: &DiffWalkStats,
 ) -> Result<(), StateError> {
     let cancellation = CancellationCheck::current();
@@ -696,7 +730,7 @@ async fn walk_pending_subtrees(
         let Some(subtree) = work.pending.pop() else {
             break;
         };
-        diff_subtree_node(subtree, flags, changes, filter_mode, work, stats).await?;
+        diff_subtree_node(subtree, flags, changes, filter_mode, views, work, stats).await?;
     }
     while let Some(joined) = work.tasks.join_next().await {
         merge_subtree_task(joined, stats)?;
@@ -784,6 +818,7 @@ fn diff_subtree_node(
     flags: DiffFlags,
     changes: &ChangeSender,
     filter_mode: FilterMode,
+    views: Option<&Arc<ViewDifference>>,
     work: &mut SubtreeWork,
     stats: &DiffWalkStats,
 ) -> impl Future<Output = Result<(), StateError>> {
@@ -818,6 +853,7 @@ fn diff_subtree_node(
             work,
             stats,
             to_parent,
+            views,
         )
         .await
     }
@@ -850,6 +886,7 @@ fn diff_subtree_node_walk(
     work: &mut SubtreeWork,
     stats: &DiffWalkStats,
     to_parent: Option<(NodeID, Option<u32>)>,
+    views: Option<&Arc<ViewDifference>>,
 ) -> impl Future<Output = Result<(), StateError>> {
     async move {
         let context = DiffContext {
@@ -862,6 +899,7 @@ fn diff_subtree_node_walk(
             stats,
             flags,
             to_parent,
+            views,
         };
         let mut to_index = 0;
         let mut from_index = 0u32;
@@ -996,6 +1034,8 @@ struct DiffContext<'a> {
     /// listed it where the to side changes under the walk; `None` where the walk stands at a
     /// file, which the caller found by name.
     to_parent: Option<(NodeID, Option<u32>)>,
+    /// Where the two sides' views differ, for a walk comparing two views.
+    views: Option<&'a Arc<ViewDifference>>,
 }
 
 /// The chain change count of the to directory, read before the walk lists it, where the to side
@@ -1421,6 +1461,40 @@ fn views_diverge_below(
     !(covers(from_filter, states.from) && covers(to_filter, states.to))
 }
 
+/// Whether the walk can leave the paired directory at `path` unread where the two sides' content
+/// is equal, neither side stages it, the to side does not mark it dirty, and the two views do not
+/// both cover it ([`views_diverge_below`]): the views give every path below it the same
+/// verdicts, so the walk below would report nothing.
+///
+/// Equal content holds the same entries on both sides, and the walk below reports a change only
+/// where the two sides' verdicts for an entry differ ([`ViewDifference::agree_below`] answers
+/// that they don't), or where a node is marked or is a link. So it holds only where:
+///
+/// - The from side doesn't mark the directory dirty either. A mark climbs to every ancestor of the
+///   node it is made on, so then nothing below is marked on either side, and each side asks about
+///   each node in the same mode.
+/// - Neither side's tree registers a link. A walk descending a link it can't read, or reporting
+///   link nodes, reports the link node wherever the views don't both cover it.
+/// - Both sides hold the same ignore rules, which [`Filter::view_difference`] checks, and stand at
+///   the directory in the same ignore state.
+fn views_agree_below(
+    context: DiffContext<'_>,
+    from_node: &Node,
+    to_node: &Node,
+    path: &RelativePath,
+    states: DiffStates,
+) -> bool {
+    let Some(views) = context.views else {
+        return false;
+    };
+    to_node.is_directory()
+        && !from_node.is_dirty()
+        && states.from.ignore == states.to.ignore
+        && views.agree_below(states.from.view, states.to.view, path.as_lowercase_str())
+        && !context.from_nodes.state.registers_link()
+        && !context.to_nodes.state.registers_link()
+}
+
 /// The add or the delete of a paired directory alone, where one side creates it for itself
 /// ([`Filter::creates_directory`]), its view keeping it and its tree holding it empty or its view
 /// naming it, and the other side does not: `from_creates` and `to_creates` say which do.
@@ -1837,7 +1911,8 @@ async fn add_change_for_paired_nodes(
                         child_depth,
                         child_states,
                         stats,
-                    ))
+                    )
+                    && !views_agree_below(context, from_node, &to_node, &subpath, child_states))
             {
                 if to_node.is_link() {
                     let link_repository_id: RepositoryId = to_node.address.context.into();

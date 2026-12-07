@@ -25,6 +25,7 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
+use lore_revision::node::NodeIDExt;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::ChangeStream;
@@ -582,10 +583,11 @@ async fn a_walk_holds_each_subtree_once() {
             let flags = DiffFlags::empty();
             let mode = FilterMode::Full;
 
-            let directory = diff_subtree_node(subtree(), flags, &changes, mode, &mut work, &stats);
-            let pending = walk_pending_subtrees(&mut queue, flags, &changes, mode, &stats);
+            let directory =
+                diff_subtree_node(subtree(), flags, &changes, mode, None, &mut work, &stats);
+            let pending = walk_pending_subtrees(&mut queue, flags, &changes, mode, None, &stats);
             let (directory, pending) = (size_of_val(&directory), size_of_val(&pending));
-            let walk = diff_subtree_walk(subtree(), flags, changes.clone(), mode, None);
+            let walk = diff_subtree_walk(subtree(), flags, changes.clone(), mode, None, None);
 
             assert!(
                 pending < directory + size_of::<PendingSubtree>(),
@@ -1233,6 +1235,469 @@ async fn a_walk_placing_directories_reads_no_child_directory_beside_a_delete() {
                 deletes_marked(&repository, &from, &to, DiffFlags::PlacesDirectories).await,
                 [("a/b/x.txt".to_string(), false)]
             );
+        })
+        .await;
+}
+
+/// A committed revision of `repository` holding `files`, each with its content, and the empty
+/// `directories`, each added with its parent directories. A file's address is its content and
+/// its path, so two revisions holding a file alike hold one address for it.
+async fn revision_of(
+    repository: &Arc<RepositoryContext>,
+    files: &[(String, u64)],
+    directories: &[String],
+) -> Arc<State> {
+    let state = State::new();
+    let mut added: Vec<(String, NodeID)> = Vec::new();
+    for (path, content) in files
+        .iter()
+        .map(|(path, content)| (path.as_str(), Some(*content)))
+        .chain(directories.iter().map(|path| (path.as_str(), None)))
+    {
+        let mut parent = ROOT_NODE;
+        let components: Vec<&str> = path.split('/').collect();
+        for (depth, name) in components.iter().enumerate() {
+            let prefix = components[..=depth].join("/");
+            if let Some((_, node)) = added.iter().find(|(added, _)| *added == prefix) {
+                parent = *node;
+                continue;
+            }
+            let node = match content {
+                Some(content) if depth + 1 == components.len() => Node {
+                    address: Address {
+                        hash: Hash::from_u64(0x100 + content),
+                        context: Context::from(uuid::Uuid::from_u128(u128::from(hash_string(
+                            path,
+                        )))),
+                    },
+                    ..in_memory::file(name)
+                },
+                _ => in_memory::directory(name),
+            };
+            parent = in_memory::add(&state, repository.clone(), parent, node, name).await;
+            added.push((prefix, parent));
+        }
+    }
+    let revision =
+        in_memory::commit(repository, &state, Hash::default(), in_memory::branch_id()).await;
+    in_memory::revision_state(repository, revision).await
+}
+
+/// [`repository_filtered`] with the ignore rules `ignore` and the view rules `view`, a leading `!`
+/// re-including.
+fn repository_under(
+    immutable: &Arc<dyn lore_storage::ImmutableStore>,
+    mutable: &Arc<dyn lore_storage::MutableStore>,
+    ignore: &[&str],
+    view: &[&str],
+) -> Arc<RepositoryContext> {
+    repository_filtered(
+        immutable,
+        mutable,
+        crate::view_difference::view(ignore),
+        crate::view_difference::view(view),
+    )
+}
+
+/// A repository over `immutable` and `mutable` whose filter holds `ignore` and `view`.
+fn repository_filtered(
+    immutable: &Arc<dyn lore_storage::ImmutableStore>,
+    mutable: &Arc<dyn lore_storage::MutableStore>,
+    ignore: FilterInstance,
+    view: FilterInstance,
+) -> Arc<RepositoryContext> {
+    let mut filter = Filter::default();
+    filter.ignore = ignore;
+    filter.view = view;
+    Arc::new(
+        RepositoryContext::new(
+            crate::helper::default_repository_creation_args(immutable.clone(), mutable.clone())
+                .with_id(RepositoryId::from(uuid::Uuid::now_v7()))
+                .with_filter(Arc::new(filter)),
+        )
+        .with_write_token(in_memory::token()),
+    )
+}
+
+/// A change as a differential test compares it: action, flags, both paths and both addresses.
+type ComparedChange = (String, u16, String, String, Address, Address);
+
+/// The changes a walk emits and what it counted, the changes sorted.
+async fn walked(
+    walk: impl FnOnce(
+        lore_revision::state::ChangeSender,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<DiffWalkStats, lore_revision::state::StateError>> + Send>,
+    >,
+) -> (Vec<ComparedChange>, DiffWalkStats) {
+    let mut stream = ChangeStream::spawn(walk);
+    let mut emitted = Vec::new();
+    while let Some(change) = stream.next().await {
+        emitted.push((
+            change.action.as_string_short().to_string(),
+            change.flags.bits(),
+            change.from.mapping.path.as_str().to_string(),
+            change.to.mapping.path.as_str().to_string(),
+            change.from.address,
+            change.to.address,
+        ));
+    }
+    let stats = stream.finish().await.expect("a walk of the two states");
+    emitted.sort();
+    (emitted, stats)
+}
+
+/// The walk [`diff_subtree_flagged`] runs between the roots `from` and `to`, seeded as it seeds
+/// one, comparing the two views path by path: no [`filter::ViewDifference`] is handed to it.
+fn walk_without_view_difference(
+    from: NodeChangeState,
+    to: NodeChangeState,
+    extra: DiffFlags,
+    mode: FilterMode,
+    changes: lore_revision::state::ChangeSender,
+) -> std::pin::Pin<
+    Box<dyn Future<Output = Result<DiffWalkStats, lore_revision::state::StateError>> + Send>,
+> {
+    let changed = to.flags.contains(NodeFlags::Staged) || !to.mapping.node.is_valid_node_id();
+    let flags = DiffFlags::between(
+        &from.mapping.repository.filter,
+        &to.mapping.repository.filter,
+    ) | extra;
+    let (from_states, to_states, excluded) = seed_sides(
+        &from.mapping.repository.filter,
+        &to.mapping.repository.filter,
+        &RelativePath::new(),
+        (true, true),
+        flags,
+        mode.at(changed),
+    );
+    if excluded {
+        return Box::pin(async { Ok(DiffWalkStats::default()) });
+    }
+    Box::pin(diff_subtree_walk(
+        PendingSubtree {
+            from,
+            to,
+            cursor: DiffCursor {
+                paths: DiffPaths {
+                    from: RelativePath::new(),
+                    to: RelativePath::new(),
+                    depth: 0,
+                },
+                states: DiffStates {
+                    from: from_states,
+                    to: to_states,
+                },
+            },
+            graft: None,
+        },
+        flags,
+        changes,
+        mode,
+        None,
+        None,
+    ))
+}
+
+/// Files by path, each with its content.
+type Files = Vec<(String, u64)>;
+
+/// `tree`'s files with content `0`, and a second revision of them: some files changed, some
+/// dropped, and some of `added` added, so a walk between the two meets paired directories with
+/// equal and with differing content.
+fn revisions_of(
+    rng: &mut crate::xorshift::XorShift,
+    tree: &(Vec<String>, Vec<String>),
+    added: &(Vec<String>, Vec<String>),
+) -> (Files, Files, Vec<String>) {
+    let base: Vec<(String, u64)> = tree.0.iter().map(|file| (file.clone(), 0)).collect();
+    let mut next = Vec::new();
+    for (file, _) in &base {
+        match rng.next_u64() % 8 {
+            0 => {}
+            1 => next.push((file.clone(), 1)),
+            _ => next.push((file.clone(), 0)),
+        }
+    }
+    for file in &added.0 {
+        if rng.next_u64().is_multiple_of(3)
+            && !tree.1.contains(file)
+            && !base.iter().any(|(held, _)| held == file)
+            && !tree
+                .0
+                .iter()
+                .any(|held| file.starts_with(&format!("{held}/")))
+            && !next.iter().any(|(held, _)| held == file)
+        {
+            next.push((file.clone(), 2));
+        }
+    }
+    (base, next, tree.1.clone())
+}
+
+/// Over generated trees and generated pairs of views differing by up to four edited lines
+/// ([`crate::view_difference::generated_pair`]), a walk between two revisions under the two views
+/// reports exactly what the same walk reports without the views' difference, which compares them
+/// path by path: in each mode a sync, a stage and a view walk use, placing directories and not,
+/// over equal revisions and over differing ones. The trees hold empty directories, paths deep
+/// past the line index's prefix cap, and plug-in paths. Some pairs read their lines through the
+/// line index, both views or one of them. The difference leaves directories unread in each family.
+#[tokio::test]
+async fn a_walk_given_the_views_difference_reports_what_it_reports_without_it() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    LORE_CONTEXT
+        .scope(execution, async {
+            let mut rng = crate::xorshift::XorShift(0x2545_f491_4f6c_dd1d);
+            let mut pruned = [0u64; 3];
+            for case in 0..240 {
+                let (family, rules, edited) =
+                    crate::view_difference::generated_pair(&mut rng, case);
+                let (rules, edited) = match case % 8 {
+                    1 => (
+                        crate::view_difference::padded(&rules, true),
+                        crate::view_difference::padded(&edited, true),
+                    ),
+                    3 => (crate::view_difference::padded(&rules, true), edited),
+                    5 => (rules, crate::view_difference::padded(&edited, true)),
+                    _ => (rules, edited),
+                };
+                let tree = crate::view_difference::generated_tree(&mut rng);
+                let other = crate::view_difference::generated_tree(&mut rng);
+                let (base, next, directories) = revisions_of(&mut rng, &tree, &other);
+                let ignore: &[&str] = if case % 3 == 0 {
+                    &["*.tmp", "/d/"]
+                } else {
+                    &[]
+                };
+                let from_repository = repository_under(&immutable, &mutable, ignore, &rules);
+                let to_repository = repository_under(&immutable, &mutable, ignore, &edited);
+                let from_state = revision_of(&from_repository, &base, &directories).await;
+                let to_state = if case % 2 == 0 {
+                    from_state.clone()
+                } else {
+                    revision_of(&to_repository, &next, &directories).await
+                };
+                for mode in [FilterMode::Full, FilterMode::View, FilterMode::TRACKED] {
+                    for extra in [DiffFlags::empty(), DiffFlags::PlacesDirectories] {
+                        let ((given, given_stats), (compared, compared_stats)) = walked_both_ways(
+                            (&from_repository, &from_state),
+                            (&to_repository, &to_state),
+                            extra,
+                            mode,
+                        )
+                        .await;
+                        assert_eq!(
+                            given, compared,
+                            "case {case}, {mode:?}, {extra:?}: {rules:?} against {edited:?} \
+                             over {base:?} and {next:?}, directories {directories:?}"
+                        );
+                        pruned[family as usize] += compared_stats.directories_entered.into_inner()
+                            - given_stats.directories_entered.into_inner();
+                    }
+                }
+            }
+            assert!(
+                pruned.iter().all(|&count| count > 100),
+                "directories the views' difference left, per family: {pruned:?}"
+            );
+        })
+        .await;
+}
+
+/// A walk's changes, sorted, and what it counted.
+type Walked = (Vec<ComparedChange>, DiffWalkStats);
+
+/// What the walk between the roots of `from` and `to` reports with and without the views'
+/// difference.
+async fn walked_both_ways(
+    from: (&Arc<RepositoryContext>, &Arc<State>),
+    to: (&Arc<RepositoryContext>, &Arc<State>),
+    extra: DiffFlags,
+    mode: FilterMode,
+) -> (Walked, Walked) {
+    let root = |(repository, state): (&Arc<RepositoryContext>, &Arc<State>)| NodeChangeState {
+        mapping: NodeMapping {
+            repository: repository.clone(),
+            state: state.clone(),
+            path: RelativePath::new(),
+            node: ROOT_NODE,
+        },
+        observed: None,
+        flags: NodeFlags::NoFlags,
+        address: Address::default(),
+        mode: 0,
+    };
+    let (from, to) = (root(from), root(to));
+    let (from_again, to_again) = (from.clone(), to.clone());
+    let given = walked(move |changes| {
+        Box::pin(async move {
+            diff_subtree_flagged(from, to, RelativePath::new(), None, extra, &changes, mode).await
+        })
+    })
+    .await;
+    let compared = walked(move |changes| {
+        walk_without_view_difference(from_again, to_again, extra, mode, changes)
+    })
+    .await;
+    (given, compared)
+}
+
+/// Under two views that neither covers a directory, a walk reporting link nodes reports a link
+/// below an unchanged directory, which it reaches only by reading the directory: a tree that
+/// registers a link is read path by path, wherever the views' difference reaches.
+#[tokio::test]
+async fn a_walk_under_two_views_reads_a_tree_registering_a_link() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    LORE_CONTEXT
+        .scope(execution, async {
+            let from_repository = repository_under(&immutable, &mutable, &[], &["**/q/*", "/z/*"]);
+            let to_repository = repository_under(&immutable, &mutable, &[], &["**/q/*"]);
+            let target: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
+            let pin = Hash::from_u64(7);
+            let state = State::new();
+            let d = in_memory::add(
+                &state,
+                from_repository.clone(),
+                ROOT_NODE,
+                in_memory::directory("d"),
+                "d",
+            )
+            .await;
+            in_memory::add(
+                &state,
+                from_repository.clone(),
+                d,
+                in_memory::file("f"),
+                "f",
+            )
+            .await;
+            let lib = in_memory::add(
+                &state,
+                from_repository.clone(),
+                d,
+                link_node("lib", target, pin, ROOT_NODE),
+                "lib",
+            )
+            .await;
+            state
+                .link_add(
+                    from_repository.clone(),
+                    target,
+                    Default::default(),
+                    pin,
+                    lib,
+                    lore_revision::link::LinkFlags::NoFlags,
+                )
+                .await
+                .expect("registering the link");
+            let revision = in_memory::commit(
+                &from_repository,
+                &state,
+                Hash::default(),
+                in_memory::branch_id(),
+            )
+            .await;
+            let tree = in_memory::revision_state(&from_repository, revision).await;
+
+            let ((given, _), (compared, _)) = walked_both_ways(
+                (&from_repository, &tree),
+                (&to_repository, &tree),
+                DiffFlags::ReportsLinkNodes,
+                FilterMode::View,
+            )
+            .await;
+            assert!(
+                compared.iter().any(|change| change.3 == "d/lib"),
+                "the walk must report the link for this case to test anything: {compared:?}"
+            );
+            assert_eq!(given, compared);
+        })
+        .await;
+}
+
+/// Under two views that neither covers a directory, a node the from side alone marks dirty is
+/// asked about past the ignore rules on that side and not on the other, so the walk reports the
+/// delete of `d/x.tmp` below the unchanged directory `d`: a directory the from side marks is read
+/// path by path, wherever the views' difference reaches.
+#[tokio::test]
+async fn a_walk_under_two_views_reads_a_directory_the_from_side_marks() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    LORE_CONTEXT
+        .scope(execution, async {
+            let from_repository =
+                repository_under(&immutable, &mutable, &["*.tmp"], &["**/q/*", "/z/*"]);
+            let to_repository = repository_under(&immutable, &mutable, &["*.tmp"], &["**/q/*"]);
+            let files = [("d/x.tmp".to_string(), 1), ("d/y".to_string(), 1)];
+            let committed = revision_of(&from_repository, &files, &[]).await;
+            let revision = committed.revision();
+            let from = in_memory::revision_state(&from_repository, revision).await;
+            let to = in_memory::revision_state(&to_repository, revision).await;
+            let marked = from
+                .locate_node(from_repository.clone(), "d/x.tmp")
+                .await
+                .ok()
+                .and_then(|found| found.own_node())
+                .expect("d/x.tmp");
+            from.node_mark(
+                &from_repository,
+                marked,
+                lore_revision::state::Mark::dirty(
+                    NodeFlags::DirtyModify,
+                    lore_revision::state::Ext::Keep,
+                    false,
+                ),
+            )
+            .await
+            .expect("marking d/x.tmp dirty");
+
+            let ((given, _), (compared, _)) = walked_both_ways(
+                (&from_repository, &from),
+                (&to_repository, &to),
+                DiffFlags::empty(),
+                FilterMode::TRACKED,
+            )
+            .await;
+            assert!(
+                compared.iter().any(|change| change.2 == "d/x.tmp"),
+                "the walk must report d/x.tmp for this case to test anything: {compared:?}"
+            );
+            assert_eq!(given, compared);
+        })
+        .await;
+}
+
+/// Two views holding the same lines can still settle a subtree apart where one holds a path
+/// re-inclusion holding a `{`, which its rule index records as text, and the other the same rule
+/// authored, which its index reads as reaching every path. Under `/x/*`, the to view leaves
+/// `x/y` unsettled and the from view settles it, so the walk reports `x/y` below the unchanged
+/// directory `x`, which it reaches only by reading `x`: such views get no difference.
+#[tokio::test]
+async fn a_walk_under_two_views_reads_where_a_line_is_indexed_by_its_origin() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    LORE_CONTEXT
+        .scope(execution, async {
+            let shared = ["**", "!/x/", "/x/*"];
+            let mut added = crate::view_difference::view(&shared);
+            added.add_path_inclusion(&RelativePath::new_from_initial_path("a{b/c").unwrap());
+            added.add_exclusion("/z/*").expect("exclude");
+            let authored = crate::view_difference::view(&[&shared[..], &["!/a{b/c"]].concat());
+            let none = FilterInstance::default;
+            let from_repository = repository_filtered(&immutable, &mutable, none(), added);
+            let to_repository = repository_filtered(&immutable, &mutable, none(), authored);
+            let tree = revision_of(&from_repository, &[("x/y/f".to_string(), 1)], &[]).await;
+
+            let ((given, _), (compared, _)) = walked_both_ways(
+                (&from_repository, &tree),
+                (&to_repository, &tree),
+                DiffFlags::empty(),
+                FilterMode::View,
+            )
+            .await;
+            assert!(
+                compared.iter().any(|change| change.3 == "x/y"),
+                "the walk must report x/y for this case to test anything: {compared:?}"
+            );
+            assert_eq!(given, compared);
         })
         .await;
 }

@@ -1097,3 +1097,159 @@ fn the_view_hides_everything_below_a_directory_only_where_it_is_certain() {
         }
     }
 }
+
+/// Components a generated glob for the line index draws from after its literal prefix: globstars,
+/// wildcards, bracket expressions, one that may hold a separator, brace groups, escapes, and text.
+const INDEXED_COMPONENTS: &[&str] = &[
+    "**", "*", "a*", "?", "[ab]", "[a/b]", "{a,b}", "{a,b/c}", "a\\*", "\\[x]", "a", "b", "c", "x",
+    "content", "ab", "a**", "**b",
+];
+
+/// A generated rule for the line index: up to two literal components, then up to three drawn
+/// from [`INDEXED_COMPONENTS`], an exclusion or a re-inclusion, a name rule or a directory-only
+/// rule now and then.
+fn indexed_rule(rng: &mut crate::xorshift::XorShift) -> String {
+    let mut components = Vec::new();
+    for _ in 0..rng.next_u64() % 3 {
+        components.push(["a", "b", "c"][rng.next_u64() as usize % 3]);
+    }
+    for _ in 0..1 + rng.next_u64() % 3 {
+        components.push(INDEXED_COMPONENTS[rng.next_u64() as usize % INDEXED_COMPONENTS.len()]);
+    }
+    let mut rule = components.join("/");
+    match rng.next_u64() % 8 {
+        0 => {}
+        1 => rule.push('/'),
+        _ => rule.insert(0, '/'),
+    }
+    // A re-inclusion starting with a globstar is refused.
+    if components[0] != "**" && rng.next_u64().is_multiple_of(2) {
+        rule.insert(0, '!');
+    }
+    rule
+}
+
+/// A generated path: one to six components drawn from the names the generated rules use.
+fn indexed_path(rng: &mut crate::xorshift::XorShift) -> String {
+    let names = ["a", "b", "c", "x", "ab", "content", "a*", "[x]", "b,c"];
+    (0..1 + rng.next_u64() % 6)
+        .map(|_| names[rng.next_u64() as usize % names.len()])
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Over generated rules, path re-inclusions and paths, the line index visits every line whose glob
+/// matches a path, as the matcher decides it, whatever it lists the line under: a line it leaves
+/// out for a path never matches the path.
+#[test]
+fn the_line_index_visits_every_line_matching_a_path() {
+    let mut rng = crate::xorshift::XorShift(0x51ed_270b_27d4_1a3f);
+    for case in 0..200 {
+        let rules: Vec<String> = (0..40).map(|_| indexed_rule(&mut rng)).collect();
+        let mut filter = FilterInstance::default();
+        for _ in 0..INDEXED_LINES {
+            filter.add_exclusion("/padding").expect("exclude");
+        }
+        let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+        add_rules(&mut filter, &rules);
+        for _ in 0..4 {
+            filter.add_path_inclusion(&path(&indexed_path(&mut rng)));
+        }
+        for _ in 0..50 {
+            let lowercase = indexed_path(&mut rng);
+            let visited = filter.visited_lines(&lowercase);
+            assert!(
+                visited.windows(2).all(|pair| pair[0] < pair[1]),
+                "case {case}: {lowercase}"
+            );
+            for number in 0..filter.len() {
+                if visited.binary_search(&number).is_err() {
+                    assert!(
+                        !filter.line_hits(number, &lowercase),
+                        "case {case}: line {number} of {rules:?} matches {lowercase} and is not visited"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Over generated rules, path re-inclusions and paths, a filter read through its line index answers
+/// every path as the same rules scanned line by line do: excluded alike, settled alike and named alike, as a
+/// file and as a directory, with the index built as the lines arrive and built at once.
+#[test]
+fn the_line_index_answers_as_a_scan_does() {
+    let mut rng = crate::xorshift::XorShift(0x2b99_2ddf_a232_49d6);
+    for case in 0..300 {
+        let rules: Vec<String> = (0..1 + rng.next_u64() % 24)
+            .map(|_| indexed_rule(&mut rng))
+            .collect();
+        let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+        let inclusions: Vec<RelativePath> = (0..rng.next_u64() % 3)
+            .map(|_| path(&indexed_path(&mut rng)))
+            .collect();
+        let [(_, alone), indexed @ ..] = layouts(|filter| {
+            add_rules(filter, &rules);
+            for inclusion in &inclusions {
+                filter.add_path_inclusion(inclusion);
+            }
+        });
+        for _ in 0..40 {
+            let entry = path(&indexed_path(&mut rng));
+            for is_directory in [false, true] {
+                let verdicts = |filter: &FilterInstance| {
+                    let state = filter.exclusion_state(&entry, is_directory);
+                    (
+                        state.excluded(),
+                        is_directory && !filter.should_descend(state, &entry),
+                        is_directory && filter.names_directory(&entry),
+                    )
+                };
+                for (layout, filter) in &indexed {
+                    assert_eq!(
+                        verdicts(filter),
+                        verdicts(&alone),
+                        "case {case}: {rules:?} {layout} at {entry}, a directory: {is_directory}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A line whose literal prefix ends at a globstar is visited for a path holding the component of
+/// text after it, and only for such a path; one holding a brace group, an escape or a bracket
+/// expression that may hold a separator is visited for every path below its prefix.
+#[test]
+fn the_line_index_lists_a_line_under_the_text_after_its_globstar() {
+    let mut filter = FilterInstance::default();
+    for _ in 0..INDEXED_LINES {
+        filter.add_exclusion("/padding").expect("exclude");
+    }
+    let first = filter.len();
+    for rule in [
+        "!/g/**/plugin/content",
+        "**/platforms/xsx/*",
+        "/g/**/{a,b}/content",
+        "/g/**/a\\*/content",
+        "/g/**/x[a/b]y/content",
+    ] {
+        add_rules(&mut filter, &[rule]);
+    }
+    let visited = |path: &str| {
+        filter
+            .visited_lines(path)
+            .into_iter()
+            .filter(|number| *number >= first)
+            .collect::<Vec<_>>()
+    };
+    let (plugin, companion, platforms, braced, escaped, bracketed) =
+        (first, first + 1, first + 2, first + 3, first + 4, first + 5);
+    assert_eq!(visited("g/a/b"), [braced, escaped, bracketed]);
+    assert_eq!(
+        visited("g/x/plugin/content"),
+        [plugin, companion, braced, escaped, bracketed]
+    );
+    assert_eq!(visited("x/platforms"), [platforms]);
+    assert_eq!(visited("x/y"), Vec::<usize>::new());
+}
