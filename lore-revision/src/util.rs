@@ -11,6 +11,7 @@ pub mod inflight;
 pub mod path;
 pub mod request_tracker;
 pub mod serde;
+pub mod symlink;
 pub mod task_queue;
 pub mod time;
 pub mod url;

@@ -1393,14 +1393,55 @@ async fn prepare_push(
     // Both a plain push and a fast-forward merge verify the incoming revision against its own
     // parents, which do not depend on the head. Without this check a client could reference
     // fragments that were never fully uploaded.
-    let parents =
-        verify_incoming_fragments(repository, local_tier, loaded.incoming.clone(), report).await?;
+    let parents = verify_incoming_fragments(
+        repository.clone(),
+        local_tier,
+        loaded.incoming.clone(),
+        report,
+    )
+    .await?;
+
+    // An upgraded server checks each revision a push offers as a branch's latest revision: it
+    // refuses the push, naming the paths, if that revision adds or modifies a symbolic link
+    // node whose target text is invalid at its path, relative to the branch's latest revision.
+    verify_pushed_symbolic_links(repository.clone(), latest, loaded.incoming.clone()).await?;
 
     Ok(PreparedPush::Move {
         loaded,
         head_move,
         parents,
     })
+}
+
+/// Refuses a push whose offered revision adds or modifies a symbolic link node that is invalid
+/// at its path, checked against the branch's latest revision `latest`.
+async fn verify_pushed_symbolic_links(
+    repository: Arc<RepositoryContext>,
+    latest: Hash,
+    incoming: Arc<State>,
+) -> Result<(), Status> {
+    if latest.is_zero() {
+        return Ok(());
+    }
+    let latest_state = State::deserialize(repository.clone(), latest)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to load the branch's latest revision: {err}"
+            ))
+        })?;
+    match lore_revision::diff::validate_symbolic_links_between(repository, latest_state, incoming)
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(err @ lore_revision::diff::SymlinkValidationError::Invalid { .. }) => {
+            Err(Status::invalid_argument(format!("Refusing push: {err}")))
+        }
+        Err(err) => Err(Status::internal(format!(
+            "Failed to validate pushed symbolic links: {err}"
+        ))),
+    }
 }
 
 /// Loads the parent states of `state` and verifies that every fragment it introduces against

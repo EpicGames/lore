@@ -354,6 +354,23 @@ impl PsyncDriver {
             .await
     }
 
+    pub(crate) async fn read_link(&self, path: PathBuf) -> std::io::Result<PathBuf> {
+        SyscallPool::global()
+            .submit_read(move || std::fs::read_link(path))
+            .await
+    }
+
+    pub(crate) async fn create_symlink(
+        &self,
+        target: PathBuf,
+        path: PathBuf,
+        target_is_dir: bool,
+    ) -> std::io::Result<()> {
+        SyscallPool::global()
+            .submit_write(move || create_symlink_impl(&target, &path, target_is_dir))
+            .await
+    }
+
     pub(crate) async fn holds_name_exactly(&self, path: PathBuf) -> Option<bool> {
         SyscallPool::global()
             .submit_read(move || holds_name_exactly_impl(&path))
@@ -1485,6 +1502,31 @@ fn stat_impl(path: &std::path::Path) -> std::io::Result<crate::Stat> {
 #[cfg(not(target_family = "windows"))]
 fn symlink_stat_impl(path: &std::path::Path) -> std::io::Result<crate::Stat> {
     std::fs::symlink_metadata(path).map(|metadata| crate::Stat::from(&metadata))
+}
+
+#[cfg(not(target_family = "windows"))]
+fn create_symlink_impl(
+    target: &std::path::Path,
+    path: &std::path::Path,
+    _target_is_dir: bool,
+) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, path)
+}
+
+#[cfg(target_family = "windows")]
+fn create_symlink_impl(
+    target: &std::path::Path,
+    path: &std::path::Path,
+    target_is_dir: bool,
+) -> std::io::Result<()> {
+    // Lore writes no junctions: a junction stores an absolute path, which leads into another
+    // instance after a copy or a move. A directory target gets a directory symbolic link, which
+    // stores relative text like any other.
+    if target_is_dir {
+        std::os::windows::fs::symlink_directory(target, path)
+    } else {
+        std::os::windows::fs::symlink_file(target, path)
+    }
 }
 
 /// What [`attribute_stat`] answers for `path`, the name itself, and where it declines what

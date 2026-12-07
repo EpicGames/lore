@@ -274,3 +274,139 @@ async fn diff_filesystem_paths_in(
 
     Ok(changes)
 }
+
+/// The most symbolic link paths a [`SymlinkValidationError::Invalid`] names before it counts
+/// the rest.
+pub const MAX_NAMED_INVALID_SYMLINKS: usize = 20;
+
+/// Why a revision's symbolic links failed validation.
+#[derive(Debug)]
+pub enum SymlinkValidationError {
+    /// The diff or a target text read failed.
+    Internal(String),
+    /// One or more symbolic link nodes are invalid at their paths: the target text breaks a
+    /// lexical rule at the node's depth, is over the length limit or not the node's stated size,
+    /// or the node sits at the root ignore file's path.
+    Invalid {
+        /// Up to [`MAX_NAMED_INVALID_SYMLINKS`] refused paths.
+        named: Vec<String>,
+        /// Every refused path, named ones included.
+        count: usize,
+    },
+}
+
+impl std::fmt::Display for SymlinkValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Internal(reason) => write!(f, "validating symbolic links: {reason}"),
+            Self::Invalid { named, count } => {
+                write!(
+                    f,
+                    "invalid symbolic link target text at {} path{}: {}",
+                    count,
+                    if *count == 1 { "" } else { "s" },
+                    named.join(", ")
+                )?;
+                if *count > named.len() {
+                    write!(f, " and {} more", count - named.len())?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for SymlinkValidationError {}
+
+/// Validates every symbolic link node that `state_target` adds or modifies relative to
+/// `state_source`, as a server does on push: each such node's text is read, at most
+/// [`crate::util::symlink::MAX_SYMLINK_TEXT_BYTES`] + 1 bytes, and checked lexically at the
+/// node's path, against the repository's own root. Every node below a moved or renamed
+/// directory comes through the diff as added, so it is checked at its new depth. A valid text
+/// that names no node is broken, not invalid, and passes.
+pub async fn validate_symbolic_links_between(
+    repository: Arc<RepositoryContext>,
+    state_source: Arc<State>,
+    state_target: Arc<State>,
+) -> Result<(), SymlinkValidationError> {
+    let (tx, mut rx) = mpsc::channel(256);
+    let walk = lore_spawn!(diff_revision_paths(
+        repository.clone(),
+        state_source,
+        state_target,
+        None,
+        tx
+    ));
+    let mut named: Vec<String> = Vec::new();
+    let mut count = 0usize;
+    while let Some(change) = rx.recv().await {
+        let change = change.map_err(|err| SymlinkValidationError::Internal(err.to_string()))?;
+        if change.action == change::FileAction::Delete {
+            continue;
+        }
+        let to = &change.to;
+        if to.mode & crate::node::NodeFileMode::SYMBOLIC_LINK == 0 {
+            continue;
+        }
+        let path = change.path().clone();
+        if !node_link_text_valid(&repository, to, &path).await {
+            count += 1;
+            if named.len() < MAX_NAMED_INVALID_SYMLINKS {
+                named.push(path.as_str().to_owned());
+            }
+        }
+    }
+    walk.await
+        .map_err(|err| SymlinkValidationError::Internal(err.to_string()))?
+        .map_err(|err| SymlinkValidationError::Internal(err.to_string()))?;
+    if count > 0 {
+        Err(SymlinkValidationError::Invalid { named, count })
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether the symbolic link node `to` holds valid text at `path`: its content reads as at most
+/// 1023 bytes of UTF-8 exactly its stated size, the text passes the lexical rules at the
+/// node's depth, and the path is not the root ignore file's.
+async fn node_link_text_valid(
+    repository: &Arc<RepositoryContext>,
+    to: &change::NodeChangeState,
+    path: &RelativePath,
+) -> bool {
+    use crate::util::symlink::MAX_SYMLINK_TEXT_BYTES;
+    use crate::util::symlink::is_root_ignore_file_path;
+    use crate::util::symlink::link_depth;
+    use crate::util::symlink::validate_link_text;
+
+    if is_root_ignore_file_path(path) {
+        return false;
+    }
+    let size = to
+        .mapping
+        .state
+        .node(repository.clone(), to.mapping.node)
+        .await
+        .map_or(0, |node| node.size);
+    if size as usize > MAX_SYMLINK_TEXT_BYTES {
+        return false;
+    }
+    let text = match crate::immutable::read(
+        repository.clone(),
+        to.address,
+        Some(0..MAX_SYMLINK_TEXT_BYTES + 1),
+        crate::immutable::read_options_from_repository(repository),
+    )
+    .await
+    {
+        Ok(text) => text,
+        Err(_) => return false,
+    };
+    if text.len() as u64 != size {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&text) else {
+        return false;
+    };
+    validate_link_text(text, link_depth(path)).is_ok()
+}

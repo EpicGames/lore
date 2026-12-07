@@ -149,7 +149,7 @@ fn require_free_destination(held: FileInfo, destination: &Path) -> Result<(), Wr
     let occupied = match held {
         FileInfo::NotExist => false,
         FileInfo::Directory => true,
-        FileInfo::File { .. } => !execution_context().globals().force(),
+        FileInfo::File { .. } | FileInfo::Symlink { .. } => !execution_context().globals().force(),
     };
     if occupied {
         return Err(InvalidPath {

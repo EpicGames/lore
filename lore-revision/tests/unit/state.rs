@@ -4812,10 +4812,10 @@ fn link_merge_state_written_by_an_earlier_build_reads_as_rollback_rows() {
     );
 }
 
-/// Builds before link merge state was written refuse any format above `LowerCaseHash`, so a
-/// staged state holding it has to be written above that, and a committed one must not be.
+/// Symbolic links ride in ordinary node blocks, so the state format does not change for them:
+/// an older client reads a link node as a small text file.
 #[test]
-fn only_a_state_holding_link_merge_state_is_written_in_a_format_earlier_builds_refuse() {
+fn symbolic_links_do_not_change_the_state_format() {
     use lore_revision::state::StateData;
     use lore_revision::state::StateFormat;
 

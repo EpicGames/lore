@@ -1728,7 +1728,7 @@ impl FuseFilesystem {
                 unentered: link && !entered,
                 read_only: link || source != 0,
             }),
-            InodeKind::File { .. } | InodeKind::Symlink => Err(Errno::ENOTDIR),
+            InodeKind::File { .. } | InodeKind::Symlink { .. } => Err(Errno::ENOTDIR),
         }
     }
 
@@ -1817,7 +1817,7 @@ impl FuseFilesystem {
 
     /// The State numbered `source`, with the context it is read through: `served`'s for 0, and
     /// otherwise the linked state a link entered under that number. Takes no lock.
-    fn state_of<'a>(
+    pub(crate) fn state_of<'a>(
         &'a self,
         served: &'a Served,
         source: u32,
@@ -3071,7 +3071,12 @@ impl FuseFilesystem {
                 source,
             }
         } else if child.flags & entry_flags::SYMLINK != 0 {
-            InodeKind::Symlink
+            InodeKind::Symlink {
+                address: child.address,
+                size: child.size,
+                local: child.flags & entry_flags::LOCAL != 0,
+                source,
+            }
         } else {
             InodeKind::File {
                 address: child.address,
@@ -3608,7 +3613,7 @@ impl Filesystem for FuseFilesystem {
                 ..
             } => 0,
             InodeKind::Dir { .. } => open_flags::CACHE_DIR | open_flags::KEEP_CACHE,
-            InodeKind::File { .. } | InodeKind::Symlink => return Err(Errno::ENOTDIR),
+            InodeKind::File { .. } | InodeKind::Symlink { .. } => return Err(Errno::ENOTDIR),
         };
         let fh = self.next_dir_handle.fetch_add(1, Ordering::Relaxed);
         self.dir_handles.insert(fh, DirHandle { ino, view: None });
@@ -3692,7 +3697,7 @@ impl Filesystem for FuseFilesystem {
                 flags: open_flags::KEEP_CACHE | open_flags::NOFLUSH,
             }),
             InodeKind::Dir { .. } => Err(Errno::EISDIR),
-            InodeKind::Symlink => Err(Errno::ELOOP),
+            InodeKind::Symlink { .. } => Err(Errno::ELOOP),
         }
     }
 
@@ -3717,7 +3722,7 @@ impl Filesystem for FuseFilesystem {
                     ..
                 } => Some((address, size, source)),
                 InodeKind::Dir { .. } => return Err(ReadFault::Errno(Errno::EISDIR)),
-                InodeKind::Symlink => return Err(ReadFault::Errno(Errno::EINVAL)),
+                InodeKind::Symlink { .. } => return Err(ReadFault::Errno(Errno::EINVAL)),
             };
             match tracked {
                 Some(tracked) => break tracked,
@@ -3822,7 +3827,7 @@ impl Filesystem for FuseFilesystem {
     }
 
     async fn readlink(&self, _req: &RequestInfo, ino: u64, out: &mut [u8]) -> Result<usize, Errno> {
-        self.readlink_node(ino, out)
+        self.readlink_node(ino, out).await
     }
 
     async fn symlink(
@@ -4206,11 +4211,11 @@ fn identity_refresh(
                 }
                 true
             }
-            InodeKind::File { .. } | InodeKind::Symlink => !holds(),
+            InodeKind::File { .. } | InodeKind::Symlink { .. } => !holds(),
         };
     }
     if child.flags & entry_flags::SYMLINK != 0 {
-        return matches!(entry.kind, InodeKind::Symlink) || !holds();
+        return matches!(entry.kind, InodeKind::Symlink { .. }) || !holds();
     }
     if current && matches!(entry.kind, InodeKind::File { .. }) && entry.node != node {
         if !holds() {
@@ -4236,7 +4241,7 @@ fn identity_refresh(
             }
             true
         }
-        InodeKind::Dir { .. } | InodeKind::Symlink => !holds(),
+        InodeKind::Dir { .. } | InodeKind::Symlink { .. } => !holds(),
     }
 }
 
@@ -4323,8 +4328,8 @@ fn host_kind(kind: &InodeKind) -> Option<HostKind> {
     match kind {
         InodeKind::File { local: true, .. } => Some(HostKind::File),
         InodeKind::Dir { local: true, .. } => Some(HostKind::Dir),
-        InodeKind::Symlink => Some(HostKind::Symlink),
-        InodeKind::File { .. } | InodeKind::Dir { .. } => None,
+        InodeKind::Symlink { local: true, .. } => Some(HostKind::Symlink),
+        InodeKind::File { .. } | InodeKind::Dir { .. } | InodeKind::Symlink { .. } => None,
     }
 }
 
