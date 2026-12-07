@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::convert::Infallible;
+
 use lore_base::error::*;
+use lore_base::types::RepositoryId;
 use lore_error_set::prelude::*;
+
+use crate::grpc::address_not_found_details;
+use crate::grpc::address_not_found_status;
+use crate::grpc::carries_branch_advanced;
 
 #[error_set(clone)]
 pub enum ProtocolError {
@@ -11,18 +18,162 @@ pub enum ProtocolError {
     NotAuthenticated,
     Maintenance,
     NotFound,
+    AddressNotFound,
     NoRemote,
     NotSupported,
     Oversized,
+}
+
+/// The failures of a branch push at the remote: those of any call, and the remote's refusal of a
+/// push onto a branch latest that has moved on.
+#[error_set(clone)]
+pub enum BranchPushError {
+    Disconnected,
+    SlowDown,
+    NotAuthorized,
+    NotAuthenticated,
+    Maintenance,
+    NotFound,
+    AddressNotFound,
+    NoRemote,
+    NotSupported,
+    Oversized,
+    BranchAdvanced,
+}
+
+impl From<ProtocolError> for BranchPushError {
+    #[track_caller]
+    fn from(err: ProtocolError) -> Self {
+        let Err(err) = Err::<Infallible, _>(err).forward::<Self>("pushing a branch");
+        err
+    }
+}
+
+/// The failures of a repository rename at the remote: those of any call, a name the remote
+/// refuses, and a rename the remote can have stopped after its checks passed.
+#[error_set(clone)]
+pub enum RepositoryRenameError {
+    Disconnected,
+    SlowDown,
+    NotAuthorized,
+    NotAuthenticated,
+    Maintenance,
+    NotFound,
+    AddressNotFound,
+    NoRemote,
+    NotSupported,
+    Oversized,
+    AlreadyExists,
+    InvalidArguments,
+    RepositoryRenameIncomplete,
+}
+
+impl From<ProtocolError> for RepositoryRenameError {
+    #[track_caller]
+    fn from(err: ProtocolError) -> Self {
+        let Err(err) = Err::<Infallible, _>(err).forward::<Self>("renaming a repository");
+        err
+    }
+}
+
+/// The error of the rename of `repository` that the remote answered with `status`.
+///
+/// `UNIMPLEMENTED` is a remote that cannot rename repositories: a server without the RPC, or one
+/// whose registry has no rename. `INVALID_ARGUMENT` is a name the server or its registry refuses.
+/// `ALREADY_EXISTS` is a name held by another repository or disallowed by the registry.
+///
+/// `ABORTED`, `INTERNAL`, `CANCELLED` and `DEADLINE_EXCEEDED` are `RepositoryRenameIncomplete`,
+/// as *Order of a rename* and *Failure after the registry accepted* in the repository rename LEP
+/// (`docs/proposals/2026-11-19-repository-rename.md`) describe. Once the registry has accepted, a
+/// rename fails when a concurrent operation changed what the checks read, which is `ABORTED`,
+/// when a store fails, which is `INTERNAL`, or when the handler is stopped, which is `CANCELLED`
+/// or `DEADLINE_EXCEEDED`. Each can leave the new name in place in part, and the same rename, run
+/// again, completes it, except an `ABORTED` because another repository took the name: the
+/// registry holds the name, the repeat is refused, and a rename back to the old name abandons
+/// the rename. They are read the same way before the registry, where a repeat is safe too. The
+/// server answers `INTERNAL` when it cannot reach the registry, before any change.
+///
+/// `UNAVAILABLE`, `UNKNOWN` and `RESOURCE_EXHAUSTED` can also follow the registry's acceptance.
+/// After `UNAVAILABLE` or `UNKNOWN` the client reconnects and sends the rename again. They surface
+/// as `Disconnected` when the reconnect fails or the reconnects run out. `RESOURCE_EXHAUSTED` is
+/// retried before it surfaces as `SlowDown`.
+///
+/// Every other status is a refusal before any change, and maps as any call's does.
+#[lore_macro::test_pub]
+pub(crate) fn repository_rename_error(
+    status: tonic::Status,
+    repository: RepositoryId,
+) -> RepositoryRenameError {
+    match status.code() {
+        tonic::Code::Unimplemented => with_remote_reason(
+            RepositoryRenameError::from(NotSupported {
+                operation: "the remote cannot rename repositories".to_string(),
+            }),
+            &status,
+        ),
+        tonic::Code::InvalidArgument => RepositoryRenameError::from(InvalidArguments {
+            reason: status.message().to_string(),
+        }),
+        tonic::Code::AlreadyExists => {
+            with_remote_reason(RepositoryRenameError::from(AlreadyExists), &status)
+        }
+        tonic::Code::Aborted
+        | tonic::Code::Internal
+        | tonic::Code::Cancelled
+        | tonic::Code::DeadlineExceeded => with_remote_reason(
+            RepositoryRenameError::from(RepositoryRenameIncomplete {
+                repository: repository.to_string(),
+            }),
+            &status,
+        ),
+        _ => RepositoryRenameError::from(ProtocolError::from(status)),
+    }
+}
+
+/// The failures of a scope request at the remote: those of any call, a scope name or ID the remote
+/// holds already, and a request the remote refuses for its arguments or the scope's state.
+#[error_set(clone)]
+pub enum ScopeRequestError {
+    Disconnected,
+    SlowDown,
+    NotAuthorized,
+    NotAuthenticated,
+    Maintenance,
+    NotFound,
+    AddressNotFound,
+    NoRemote,
+    NotSupported,
+    Oversized,
+    AlreadyExists,
+    InvalidArguments,
+}
+
+impl From<ProtocolError> for ScopeRequestError {
+    #[track_caller]
+    fn from(err: ProtocolError) -> Self {
+        let Err(err) = Err::<Infallible, _>(err).forward::<Self>("sending a scope request");
+        err
+    }
 }
 
 impl From<tonic::Status> for ProtocolError {
     fn from(value: tonic::Status) -> Self {
         match value.code() {
             tonic::Code::Unavailable | tonic::Code::Unknown => ProtocolError::from(Disconnected),
-            tonic::Code::PermissionDenied => ProtocolError::from(NotAuthorized),
+            tonic::Code::Unauthenticated => {
+                with_remote_reason(ProtocolError::from(NotAuthenticated), &value)
+            }
+            tonic::Code::PermissionDenied => {
+                with_remote_reason(ProtocolError::from(NotAuthorized), &value)
+            }
             tonic::Code::NotFound => ProtocolError::from(NotFound),
-            tonic::Code::ResourceExhausted => ProtocolError::from(SlowDown),
+            tonic::Code::FailedPrecondition => match address_not_found_details(&value) {
+                Some(error) => ProtocolError::from(error),
+                None => ProtocolError::internal_with_context(value, "remote rejected the request"),
+            },
+            tonic::Code::ResourceExhausted => {
+                with_remote_reason(ProtocolError::from(SlowDown), &value)
+            }
             tonic::Code::OutOfRange => ProtocolError::from(Oversized {
                 context: value.message().to_string(),
             }),
@@ -32,6 +183,55 @@ impl From<tonic::Status> for ProtocolError {
             _ => ProtocolError::internal(value.to_string()),
         }
     }
+}
+
+/// The error of a branch push the remote answered with `status`: `FAILED_PRECONDITION` with the
+/// details of Lore Server's refusal of a push onto a branch latest that has moved, a push that
+/// isn't a fast-forward or a fast-forward merge that conflicts
+/// ([`branch_advanced_status`](crate::grpc::branch_advanced_status)), is `BranchAdvanced`, with
+/// the remote's reason on its trace. Every other status maps as any call's does, a hook's
+/// `FAILED_PRECONDITION` and an older Lore Server's refusal, which carry no details, included.
+#[lore_macro::test_pub]
+pub(crate) fn branch_push_error(status: tonic::Status) -> BranchPushError {
+    if status.code() == tonic::Code::FailedPrecondition && carries_branch_advanced(&status) {
+        return with_remote_reason(BranchPushError::from(BranchAdvanced), &status);
+    }
+    BranchPushError::from(ProtocolError::from(status))
+}
+
+/// The error of the scope request `verb`, such as `scope create`, that the remote answered with
+/// `status`. `UNIMPLEMENTED`, a server that predates scopes, is `NotSupported` naming `verb`, and
+/// `ALREADY_EXISTS` is `AlreadyExists`. `NOT_FOUND` is `NotFound`. `AlreadyExists` and `NotFound`
+/// keep the remote's reason, which names the scope, on their trace. `INVALID_ARGUMENT`, a name or
+/// an ID the remote refuses, and `FAILED_PRECONDITION`, a write the scope's state refuses, such as
+/// a rename of an archived scope, are `InvalidArguments` with the remote's reason. Every other
+/// status maps as any call's does.
+#[lore_macro::test_pub]
+pub(crate) fn scope_request_error(status: tonic::Status, verb: &str) -> ScopeRequestError {
+    match status.code() {
+        tonic::Code::Unimplemented => ScopeRequestError::from(NotSupported {
+            operation: format!("{verb}, as the server doesn't support scopes and needs updating"),
+        }),
+        tonic::Code::AlreadyExists => {
+            with_remote_reason(ScopeRequestError::from(AlreadyExists), &status)
+        }
+        tonic::Code::NotFound => with_remote_reason(ScopeRequestError::from(NotFound), &status),
+        tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition => {
+            ScopeRequestError::from(InvalidArguments {
+                reason: status.message().to_string(),
+            })
+        }
+        _ => ScopeRequestError::from(ProtocolError::from(status)),
+    }
+}
+
+/// `error` with the message of `status`, the remote's reason for the refusal or the slow down, on
+/// its trace when the remote gave one.
+fn with_remote_reason<E: ErrorSet>(mut error: E, status: &tonic::Status) -> E {
+    if !status.message().is_empty() {
+        error.push_context(status.message());
+    }
+    error
 }
 
 impl From<ProtocolError> for tonic::Status {
@@ -46,6 +246,7 @@ impl From<ProtocolError> for tonic::Status {
             }
             ProtocolError::SlowDown(_) => tonic::Status::new(tonic::Code::ResourceExhausted, msg),
             ProtocolError::NotFound(_) => tonic::Status::new(tonic::Code::NotFound, msg),
+            ProtocolError::AddressNotFound(error) => address_not_found_status(&error, msg),
             ProtocolError::Oversized(_) => tonic::Status::new(tonic::Code::OutOfRange, msg),
             ProtocolError::Disconnected(_) | ProtocolError::Maintenance(_) => {
                 tonic::Status::new(tonic::Code::Unavailable, msg)

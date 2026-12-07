@@ -1,0 +1,564 @@
+#ifndef SWFS_H_
+#define SWFS_H_
+
+#define SWFSDate    "2026-07-20"    
+#define SWFSCopyright "Copyright (C) 1994-2026, Epic Game Tools, Inc."
+
+#define SWFSVersion     "2026.07"
+#define SWFSMajorVersion    2026
+#define SWFSMinorVersion       7
+#define SWFSReleaseNumber      3
+
+#define SWFSCustomization      0
+#define SWFSBuildNumber        0
+
+
+//API for clients using the library
+
+typedef unsigned char		swfs_ubyte;
+typedef char				swfs_utf8;
+typedef wchar_t				swfs_utf16;
+typedef unsigned char		swfs_u8;
+typedef unsigned short		swfs_u16;
+typedef unsigned int		swfs_u32;
+typedef unsigned long long	swfs_u64;
+typedef void *				SWFSHandle;
+
+#ifdef _MSC_VER
+#define SWFS_API_FN				__declspec(dllexport)
+#else
+#define SWFS_API_FN				__attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+#define SWFS_API_START			extern "C" {
+#define SWFS_API_END			}
+#else //__cplusplus
+#define SWFS_API_START
+#define SWFS_API_END
+#endif //__cplusplus
+
+#define SWFS_MAX_PATH				32768
+//the longest name of a file or directory: what Windows allows in one path component, 255 UTF-16 units.  Names are UTF-8 in
+//this API, and a unit takes at most 3 bytes of it (a character outside the BMP is 2 units and 4 bytes), so a name is at most
+//SWFS_MAX_FILENAME_LENGTH bytes; it has to satisfy both
+#define SWFS_MAX_FILENAME_UTF16		255
+#define SWFS_MAX_FILENAME_LENGTH	(SWFS_MAX_FILENAME_UTF16 * 3)
+
+SWFS_API_START
+
+#define SWFS_BUFF_ALIGN_LG2 16				//all direct file access buffers must be aligned to 64kb
+#define SWFS_BUFF_ALIGN_BYTES(num_bytes)	((((size_t)(num_bytes)) + (1ULL << SWFS_BUFF_ALIGN_LG2) - 1ULL) & ~((1ULL << SWFS_BUFF_ALIGN_LG2) - 1ULL))
+#define SWFS_READ_WHOLE_FILE				(~(size_t)0 & ~(size_t)((1ULL << SWFS_BUFF_ALIGN_LG2) - 1ULL))	//the largest aligned num_bytes: swfsReadFrozenFile() from 0 with it reads everything
+
+//Error codes under SWFSResult_FirstError are HRESULTS
+typedef enum {
+	SWFSResult_Success,
+	
+	SWFSResult_FirstError		= 0x80000000,
+	
+	SWFSResult_FileNotFound,
+	SWFSResult_BufferNotAligned,				//IO buffers must be aligned to 2^SWFS_BUFF_ALIGN_LG2 bytes (64kb)
+	SWFSResult_BufferTooSmall,					//IO buffers must hold what the callback's first call asked for: the range read, rounded up to whole blocks
+	SWFSResult_VirtualFileReadFailed,			//the read_file callback returned fewer bytes than the file's size says exist: the application's read fails
+												//with an I/O error, and the next read of those bytes asks the client again.  Reported through the callback, not fatal
+	SWFSResult_ThawPathConflict,				//a swfsThaw() entry, or the source's listing at the end of the thaw, would turn an existing file into a directory or a
+												//directory into a file ("x\y" with x a file, say), and what is there has something of the user's (a change the client
+												//has not seen, or a file or directory the user made or moved): the entry is skipped and the local node kept.  One that
+												//is the source's own, unchanged here, is replaced and nothing is reported.  Also a list that names one thing as both a
+												//file and a directory: the first entry wins
+	SWFSResult_RangeNotAligned,					//swfsReadFrozenFile()'s offset and num_bytes must be multiples of 2^SWFS_BUFF_ALIGN_LG2 bytes (64kb)
+	SWFSResult_DataCorruption,					//a data block's bytes do not match the hash recorded for them (SWFSInitFlag_BlockHashes).  Fatal, unless
+												//SWFSInitFlag_TryBackupBlockOnDataCorruption is set: then it is reported through the callback and the read goes on
+} SWFSResult_Enum;
+
+
+#define NODE_MOD_FLAG_XM_LIST																	\
+										NODE_MOD_FLAG_XM(NewNode					, 'N', 0)	\
+										NODE_MOD_FLAG_XM(ChangeFlags				, 'F', 1)	\
+										NODE_MOD_FLAG_XM(ChangeTree					, 'T', 2)	\
+										NODE_MOD_FLAG_XM(Deleted					, 'D', 3)	\
+										NODE_MOD_FLAG_XM(UpdateTimeCreate			, 'T', 4)	\
+										NODE_MOD_FLAG_XM(UpdateTimeRead				, 'R', 5)	\
+										NODE_MOD_FLAG_XM(UpdateTimeWrite			, 'W', 6)	\
+										NODE_MOD_FLAG_XM(UpdateTimeChange			, 'G', 7)	\
+										NODE_MOD_FLAG_XM(UpdateSize					, 'Z', 8)	\
+										NODE_MOD_FLAG_XM(UpdateAttrs				, 'A', 9)	\
+										NODE_MOD_FLAG_XM(UpdateName					, 'N', 10)	\
+										NODE_MOD_FLAG_XM(DeVirtualize				, 'I', 11)	\
+										NODE_MOD_FLAG_XM(Hydrate					, 'H', 12)	\
+										NODE_MOD_FLAG_XM(BlockReserve				, 'V', 13)	\
+										NODE_MOD_FLAG_XM(BlockAlloc					, 'M', 14)	\
+										NODE_MOD_FLAG_XM(ChangedWhileFrozen			, 'F', 15)	\
+										
+
+#define NODE_MOD_FLAG_XM(name, flag_char, bit,  ...)	static const swfs_u32 SWFSNodeModFlag_##name = 1u << (bit);
+NODE_MOD_FLAG_XM_LIST
+#undef NODE_MOD_FLAG_XM
+
+static const swfs_u32 SWFSNodeModFlag_DontFreeze = SWFSNodeModFlag_ChangedWhileFrozen;	//the same bit, reused for the client's answer in swfsFreeze()'s callback: the list never reports ChangedWhileFrozen itself
+
+//swfsGetFrozenFileList() only: the file or directory changed since the freeze before this one was taken - written, by
+//any means (a mapped view's writes included, which move no time and call no notify_write once the file is modified),
+//resized, renamed, made, or its times or attributes set.  Without it, the entry's bytes, size and name are what that
+//earlier freeze's entry for the path had, so what a client worked out from them then (a hash) still holds.  Set on
+//everything the first freeze of a mount's first run lists; kept across a remount.  What changed while the earlier
+//freeze was held counts as since it: that freeze's snapshot did not have it.  A change the earlier freeze did not hold
+//(SWFSNodeModFlag_DontFreeze, or a file the freeze had no entry for) stays marked for the next freeze that does hold
+//it: no list ever had those bytes.  No other list carries the bit.  swfsThaw() ignores it, so an entry of the frozen
+//list can be handed to it as it is.  Not bit 19: that is SWFSThawFlag_SourceOnly, which a thaw reads in the same field
+static const swfs_u32 SWFSNodeModFlag_ChangedSincePreviousFreeze = 1u << 20;
+
+//swfsThaw() only: what an entry says the source holds at its path, in SWFSFile::mod_flags.  The lists swfs hands out
+//never carry these bits, so an entry copied from one has none, and an entry with none is taken as it always was: where
+//its path holds nothing and no reported deletion, it is made, as the file or directory its finfo describes - an empty
+//file, for a finfo left zeroed.  The SWFSNodeModFlag_* bits of an entry are ignored
+//
+//SWFSThawFlag_NotInSource: the source holds nothing at the path, and finfo is ignored.  The entry commits a reported deletion of
+//the path, exactly as an entry without the flag does.  A file that is there is named as an entry without the flag names
+//it: it takes the source's state, which is to be gone, when its directory is reconciled.  A directory that is there is
+//removed once the thaw's reconcile has left it empty, whoever made it - a directory the user made is removed by nothing
+//else - and kept, with what is in it, while something the thaw does not remove remains: a file the user made that the
+//list does not name, or one changed since the freeze (needs a source: SWFSCallbacks::fill_dir_begin).  Where there is
+//nothing and no reported deletion, the entry is ignored and nothing is made: logged under SWFSLogFlag_Freeze, counted
+//in SWFSThawResult::num_skipped_nothing_there
+//
+//SWFSThawFlag_InSource: the source holds the path, as finfo describes it.  Where the freeze reported the path deleted, the
+//deletion is undone rather than committed (a reset, or a change of revision to one that holds what the user deleted): it
+//leaves the modified list and the file or directory is made again from finfo - a directory empty, to be listed from the
+//source when it is next opened.  The reported deletions of everything below the path go with it, and a deleted directory
+//above it comes back with it, with the deletions below that one.  Nothing else has to be named for this: not the
+//directory the path is in, not the root.  Named for the origin of a move the client has not committed, the file comes
+//back at the origin and the moved file stays where it is, still read from that path.  Counted in
+//SWFSThawResult::num_restored.  Anywhere else the entry is taken as one without the flag: it names what is there, or is
+//made.
+//
+//Without either, an entry naming a reported deletion commits it, as SWFSThawFlag_NotInSource does, and what the source holds
+//there comes back only when a thaw names the directory it is in.  With both, SWFSThawFlag_NotInSource is what counts
+//
+//SWFSThawFlag_WithOrigin: the entry names a file or directory the user moved or renamed, and the client committed the
+//move whole: the deletion at its origin - the Deleted entry the freeze listed with this entry's file_index - is
+//committed with it and need not be named.  Without the flag a move's origin is a deletion of its own: an entry naming
+//only the moved file commits it at its new path, and the origin stays listed as deleted (file_index 0 from then on: no
+//longer this file's) until an entry names it.  Does nothing where the entry names no moved file or directory, so it can
+//be set on every entry; and nothing for a directory whose name the entry does not commit (see swfsThaw())
+static const swfs_u32 SWFSThawFlag_NotInSource	= 1u << 16;
+static const swfs_u32 SWFSThawFlag_InSource		= 1u << 17;
+static const swfs_u32 SWFSThawFlag_WithOrigin		= 1u << 18;
+//SWFSThawFlag_SourceOnly: the entry says one thing only - with this thaw the source at the path changes, or loses the
+//path.  Nothing in the tree is touched for it: what is at the path keeps its state and its place on the modified list,
+//nothing is made or removed, finfo and the other flags are ignored.  It is for a path the client changes in the source
+//and has no other reason to name - where the user has made something of their own there, or moved away what was
+//there - so that a file still read from the source at that path is given its bytes first (MOVED FILES AND THE THAW,
+//at swfsThaw()).  Counted in SWFSThawResult::num_source_only
+static const swfs_u32 SWFSThawFlag_SourceOnly		= 1u << 19;
+
+#define SWFS_LOG_FLAG_XM_LIST							\
+			SWFS_LOG_FLAG_XM(EventWrite,    0)			\
+			SWFS_LOG_FLAG_XM(EventRead,     1)			\
+			SWFS_LOG_FLAG_XM(ModifyNode,    2)			\
+			SWFS_LOG_FLAG_XM(AllocNode,     3)			\
+			SWFS_LOG_FLAG_XM(AllocMetadata, 4)			\
+			SWFS_LOG_FLAG_XM(Freeze,        5)			\
+			SWFS_LOG_FLAG_XM(AllocBlock,    6)			\
+			SWFS_LOG_FLAG_XM(ReadBlock,     7)			\
+			SWFS_LOG_FLAG_XM(WriteBlock,    8)			\
+			SWFS_LOG_FLAG_XM(DriverOp,      9)			\
+			SWFS_LOG_FLAG_XM(RawDriverBytes, 30)		\
+			SWFS_LOG_FLAG_XM(ForceFileFlush, 31)
+
+
+#define SWFS_LOG_FLAG_XM(name, val, ...)	static const swfs_u32 SWFSLogFlag_##name = 1 << (val);
+SWFS_LOG_FLAG_XM_LIST
+#undef SWFS_LOG_FLAG_XM
+
+#define SWFS_SIMPLE_FILE_INFO
+
+typedef struct {
+	swfs_u64		time_create;
+#	ifndef SWFS_SIMPLE_FILE_INFO
+	swfs_u64		time_read;
+	swfs_u64		time_change;
+#	endif
+	swfs_u64		time_write;
+
+	swfs_u64		size;
+	swfs_u64		attrs;
+} SWFSFInfo;
+//SOURCE FILE TIMES.  A client that keeps no times for its files gives 0 for time_write (and time_create) in
+//swfsFillDirAddFiles() and swfsThaw(), and swfs gives the file one, so that a tool comparing times - an incremental
+//build - sees a source file as newer than what was made from its earlier bytes:
+// - a file a thaw names itself takes the time that thaw began.  The applications are held from before then, so
+//   everything they wrote before the thaw is older
+// - a file covered only by a directory the thaw names keeps the time it has, unless its size changed.  So a client
+//   that changes a file's bytes names the file, not only a directory above it
+// - a file or directory that first appears - in a listing, or made by a thaw - takes the time the last thaw began, or
+//   the time the store was made before any: nothing in the source can have changed later than that
+//The time is kept with the file from then on (across a remount too) and a later listing that says 0 does not move it.
+//A time the client does give is the file's, as it always was.  For a file that is there already that is the time of
+//its entry in fill_dir_begin's listing, which the thaw lists again: the finfo of a swfsThaw() entry is used only for
+//what the thaw makes.  So a file of the user's that a thaw commits takes that thaw's time too, unless the listing gives
+//it one, and what was built from it is built once more.  The create time, given as 0, is the one the file has, or the
+//write time for a new one.
+//Not covered: an application that read a file before a thaw and writes its output after it has an output newer than
+//bytes it never saw.
+
+//ABI change: num_source_only and num_hydrated were added at the end of SWFSThawResult (40 -> 48 bytes), which
+//swfsGetThawResult() writes whole: a client that calls it must be rebuilt against this header.
+//ABI change: source_path was added at the end of SWFSFile, so sizeof(SWFSFile) grew by 8 bytes.  Clients must be rebuilt
+//against this header.  swfs cannot tell which size a client was built with: an old client misreads every list (the
+//entries are packed SWFSFiles), and swfs reads 8 bytes past each SWFSFile such a client hands in (swfsThaw(),
+//swfsFillDirAddFiles()) as it copies them
+typedef struct SWFSFile {
+	swfs_utf8 *			path;
+	SWFSFInfo			finfo;
+	swfs_u32			file_index;
+	swfs_u32			mod_flags;		//SWFSNodeModFlag_* OR'd; in an entry handed to swfsThaw(), SWFSThawFlag_* instead
+	struct SWFSFile *	next;
+	//where swfs reads the entry from in the source - the path read_file is asked for, fill_dir_begin for a directory -
+	//when that is not path; NULL otherwise.  Set while a move is not committed (a freeze holds the moved file or directory
+	//and the thaw that ends it names it), and survives a remount, for:
+	//  a source file renamed or moved before it had bytes of its own, or below a renamed or moved source directory, as long
+	//  as it still has none.  Once it is written its bytes are all its own and the source is never read for it: NULL
+	//  an empty source file: NULL, there is nothing to read
+	//  a source directory renamed or moved, or below one
+	//A file or directory the user made has none: nothing of it is read from the source.
+	//Set only by swfsGetModifiedFileList() and in the list swfsFreeze() hands its callback (the modified list at the
+	//freeze), on the entries of files and directories that exist; a Deleted entry's is NULL (its path is a source path
+	//already).  It points into the list's buffer, after path.  NULL in everything else swfs hands out: swfsGetFrozenFileList(),
+	//the notify_* callbacks, read_file.  Ignored in what the client hands in (swfsThaw(), swfsFillDirAddFiles()).
+	//Without it a renamed file's origin is only its Deleted entry with the same file_index, and that entry is not listed
+	//once another file is at the origin.  A client that changes what the source holds at source_path changes what the
+	//file reads
+	swfs_utf8 *			source_path;
+} SWFSFile;
+
+inline bool swfsDidFileChange(swfs_u32 mod_flags) {
+	//basically everything except UpdateTimeRead
+	return (mod_flags & (
+							SWFSNodeModFlag_NewNode						|
+							SWFSNodeModFlag_ChangeFlags					|
+							SWFSNodeModFlag_ChangeTree					|
+							SWFSNodeModFlag_Deleted						|
+							SWFSNodeModFlag_UpdateTimeCreate			|
+							SWFSNodeModFlag_UpdateTimeWrite				|
+							SWFSNodeModFlag_UpdateTimeChange			|
+							SWFSNodeModFlag_UpdateSize					|
+							SWFSNodeModFlag_UpdateAttrs					|
+							SWFSNodeModFlag_UpdateName
+						)
+			) != 0;
+}
+
+//callbacks
+typedef swfs_u64				(SWFSReadFileFn)			(SWFSHandle swfs_handle, struct SWFSFile *file, void *out_buffer, swfs_u64 read_offset, swfs_u64 num_bytes_to_read); //return number of bytes read.  Fewer than the file has from read_offset (by the size the client listed it with) is a failed read: SWFSResult_VirtualFileReadFailed
+typedef void					(SWFSFillDirBeginFn)		(SWFSHandle swfs_handle, const swfs_utf8 *path);
+typedef bool					(SWFSErrorCallbackFn)		(SWFSHandle swfs_handle, SWFSResult_Enum error_code, const char *src_filename, int src_line_num, const char *error_msg);
+
+//Several reads in one call, each as read_file would be asked for it: the client sets num_bytes_read of every request.
+//For a source that answers from somewhere slow (a server): it is given the reads together so that it can make them
+//together, where read_file after read_file would have it wait for each in turn
+typedef struct SWFSReadRequest {
+	struct SWFSFile *	file;
+	void *				out_buffer;
+	swfs_u64			read_offset;
+	swfs_u64			num_bytes_to_read;
+	swfs_u64			num_bytes_read;		//out: as read_file returns it
+} SWFSReadRequest;
+typedef void					(SWFSReadFilesFn)			(SWFSHandle swfs_handle, SWFSReadRequest *requests, swfs_u32 num_requests);
+
+typedef void					(SWFSNotifyWrite)			(SWFSHandle swfs_handle, SWFSFile *swfs_file);
+typedef void					(SWFSNotifyCreateFileFn)	(SWFSHandle swfs_handle, SWFSFile *swfs_file);
+typedef void					(SWFSNotifyMoveFn)			(SWFSHandle swfs_handle, SWFSFile *old_file, SWFSFile *new_file);
+typedef void					(SWFSNotifyDeleteFn)		(SWFSHandle swfs_handle, SWFSFile *swfs_file);
+
+typedef struct {
+	SWFSReadFileFn *			read_file;
+	SWFSFillDirBeginFn *		fill_dir_begin;
+	SWFSErrorCallbackFn *		error_callback;
+
+	SWFSNotifyWrite *			notify_write;
+	SWFSNotifyCreateFileFn *	notify_create;
+	SWFSNotifyMoveFn *			notify_move;
+	SWFSNotifyDeleteFn *		notify_delete;
+} SWFSCallbacks;
+
+//optional (SWFSInit::storage): all of swfs's file writing, overridden, in one of two modes.
+//
+//SWFSStorageMode_Blocks - the store's own I/O.  Every read and write of the store (file data, the event log, block hashes) goes
+//through storage.block instead of the swfs_datablock_* files in write_dir, the bytes exactly as swfs would have written
+//them.  offset is a byte offset into the whole store: block index << 16, plus an offset inside the block for the event
+//log's partial commits.  The store has no size: a write may land at any offset, and anything never written reads as
+//zeros (a sparse file, or a blob store that returns zeros for what it does not hold, does both).  A new store is one
+//nothing was ever written to.
+//  read		num_bytes at offset into buff, all of them: zeros for whatever was never written
+//  write		num_bytes from buff at offset
+//  flush		everything written so far made durable
+//
+//SWFSStorageMode_Files - one ordinary file per volume file, through storage.file.  The I/O is block mode's, addressed by
+//file instead of by store offset: everything swfs keeps about the volume - the tree, names, sizes, which blocks of a file
+//hold data - is in the event log, and a file's data is at root_path\<n>, n its node index in decimal, block i of it at byte
+//offset i << 16.  swfs writes whole 64 KiB blocks, so a file in root_path is at least its volume file's size rounded up to
+//a block, and a truncate does not shorten it: the bytes past the new size are what a crash may still need, as block mode
+//keeps a freed block until the event that frees it is durable.  The file is removed once its node is freed and that is
+//durable.  Directories have no file and no directory is made: root_path has to exist.  path is root_path, the platform's
+//separator and the number.
+//The event log is a byte stream of its own, never a file.  After a crash root_path may hold files no node has any more
+//(the free was durable, the removal not).  They are harmless: swfs only reads the blocks the log says it wrote, and a node
+//that gets the number again writes over them.
+//  read		num_bytes at offset into buff, all of them; zeros past the end of the file, or with no file
+//  write		num_bytes from buff at offset; creates the file if it does not exist, a write past its end extends it
+//  flush		the file's data made durable; true if there is no file
+//  remove		the file; true if there is none
+//  write_event	num_bytes appended to the event log, durable when it returns
+//  read_events	at swfsInit(): the event log back, in order - exactly the bytes write_event was given, keeping them is the
+//				client's responsibility.  Each call sets *out_bytes and *out_num_bytes to the bytes of one or more whole
+//				write_event calls (all of them at once is fine: a file mapped or read whole), in the client's memory until
+//				the next call; *out_num_bytes 0 at the end.  A write_event a crash cut short may be handed back as it is
+//
+//Either mode: called from swfs's io threads (SWFSInit::num_write_threads), synchronously, so they have to be thread-safe.
+#define SWFS_STORAGE_RETRY_FOREVER	0xFFFFFFFFu
+
+typedef enum {
+	SWFSStorageMode_Blocks,
+	SWFSStorageMode_Files,
+} SWFSStorageMode_Enum;
+
+typedef struct {
+	SWFSStorageMode_Enum		mode;		//which of block and file below is set
+	void *						user_data;
+	union {
+		struct {
+			bool	(*read)		(SWFSHandle swfs_handle, void *user_data, swfs_u64 offset, void *buff, swfs_u32 num_bytes);
+			bool	(*write)	(SWFSHandle swfs_handle, void *user_data, swfs_u64 offset, const void *buff, swfs_u32 num_bytes);
+			bool	(*flush)	(SWFSHandle swfs_handle, void *user_data);
+		} block;
+		struct {
+			const swfs_utf8 *	root_path;
+			bool	(*read)			(SWFSHandle swfs_handle, void *user_data, const swfs_utf8 *path, swfs_u64 offset, void *buff, swfs_u32 num_bytes);
+			bool	(*write)		(SWFSHandle swfs_handle, void *user_data, const swfs_utf8 *path, swfs_u64 offset, const void *buff, swfs_u32 num_bytes);
+			bool	(*flush)		(SWFSHandle swfs_handle, void *user_data, const swfs_utf8 *path);
+			bool	(*remove)		(SWFSHandle swfs_handle, void *user_data, const swfs_utf8 *path);
+			bool	(*write_event)	(SWFSHandle swfs_handle, void *user_data, const void *bytes, swfs_u32 num_bytes);
+			bool	(*read_events)	(SWFSHandle swfs_handle, void *user_data, const void **out_bytes, swfs_u32 *out_num_bytes);
+		} file;
+	};
+} SWFSStorage;
+
+static const swfs_u32 SWFSInitFlag_IncludeInspection				= 1;
+static const swfs_u32 SWFSInitFlag_DontRunDriver					= 2;	//used for tools that don't want to mount a drive but want it loaded
+static const swfs_u32 SWFSInitFlag_ReadOnly							= 4;	//drive is mounted but no writes can happen.  No backing store is created
+static const swfs_u32 SWFSInitFlag_TryBackupBlockOnDataCorruption	= 8;	//a write was corrupted.  BACKUP swfs_datablock_* files before using this
+static const swfs_u32 SWFSInitFlag_BlockHashes						= 16;	//keep an XXH3-64 hash of every data block and check it on every read (src/state/block_hashes.inl).
+																			//Honoured only when the store is CREATED: a store has hashes for its whole life or never does.  Set
+																			//on an existing store without them, or left off for one that has them, it logs a warning and the
+																			//store's own setting is used
+
+//How much of a state table's address space is committed at a time, as lg2 of bytes: SWFS_MIN_COMMIT_LG2 (16, 64 KiB) to
+//SWFS_MAX_COMMIT_LG2 (30, 1 GiB), or 0 for the default given beside each.  Every table reserves its whole range at
+//swfsInit() and commits its first step then, so a large step is commit charge from the start; a small one is more
+//commits as the table grows.  The memory is only resident once touched either way
+#define SWFS_MIN_COMMIT_LG2		16
+#define SWFS_MAX_COMMIT_LG2		30
+typedef struct {
+	swfs_u32					nodes;					//20  the node table
+	swfs_u32					node_metadata;			//20  names and file info
+	swfs_u32					block_idx_tbl;			//20  every file's block indices
+	swfs_u32					block_idx_tbl_free;		//16  the block index table's free list
+	swfs_u32					free_blocks;			//20  the free block stack
+	swfs_u32					backing_file_handles;	//16  a handle per data file
+	swfs_u32					block_hashes;			//16  SWFSInitFlag_BlockHashes: the hashes, their blocks' states, replay's bitmap
+	swfs_u32					mod_list;				//16  the modified-node list and its positions
+	swfs_u32					mod_list_deletions;		//16  the deletions kept for the next thaw
+	swfs_u32					name_index;				//16  the directory name index
+	swfs_u32					frozen_nodes;			//22  a freeze's node table, list and copy buffers
+	swfs_u32					thaw;					//22  a thaw's lists
+	swfs_u32					reconcile;				//20  a thaw's source reconcile
+	swfs_u32					tombstones;				//16  what went from the source while frozen (entries and names)
+	swfs_u32					moved_dirs;				//16  directories moved while frozen
+	swfs_u32					deferred_frees;			//16  nodes whose freeing waits for the thaw
+	swfs_u32					source_aliases;			//16  renamed source files' source paths (entries and paths)
+	swfs_u32					scratch;				//20  the work thread's and the client's scratch stacks
+} SWFSCommitLg2;
+
+typedef struct {
+	const swfs_utf8 *			name;
+	const swfs_utf8 *			write_dir;
+	const swfs_utf8 *			mount_path;
+	swfs_u32					flags;
+	swfs_u32					log_flags;
+
+	const swfs_utf8 *			shared_memory_name;		//optional.  Set if you want to share memory for external tools (at most 200 bytes)
+
+	//data writes go through a pool of this many threads; anything below 1 is taken as 1 (synchronous).  While
+	//num_callback_threads is 0 the same pool also runs the callbacks swfs makes off its work thread (read_file and
+	//fill_dir_begin), and with 1 here it makes none off it
+	int							num_write_threads;
+	SWFSCallbacks				callbacks;
+
+
+	//optional: the log file, "conLog.txt" in the working directory when NULL.  Logging and error_callback belong to the
+	//process: the first swfsInit() opens the log, the last swfsClose() closes it, and in between the most recent
+	//swfsInit()'s error_callback, log_flags and (if it was the first) log_path are in force.  swfsInit()/swfsClose()
+	//can be called any number of times in a process
+	const char *				log_path;
+
+	//optional: the driver's data cache for this mount, in MiB.  0 leaves the size to SWFS. The cache is 1/8 of the machine's 
+	//spare physical memory, between 64 MiB and 32 GiB (and at most 1/4 of the physical memory), looked at again every few seconds.
+	// It shrinks when memory becomes short and grows when there is room, each time by emptying the cache.
+	//nonpaged memory, mapped into this process too: the driver allocates it at the first read or write and gives it back
+	//after 60 s without one, rounded up to whole 16 MiB slabs.  swfsInit() fails (a fatal error) when this is more than
+	//half of the machine's physical memory or more than 65536 (64 GiB, the driver's 4096 slabs).  When the allocation
+	//still fails (memory in use elsewhere), that read or write fails with STATUS_INSUFFICIENT_RESOURCES.
+	swfs_u32					driver_cache_mb;
+
+	//optional: the state tables' commit steps (SWFSCommitLg2 above); any left 0 take their defaults
+	SWFSCommitLg2				commit_lg2;
+
+	//optional: swfs's file writing, overridden (SWFSStorage above); NULL keeps the swfs_datablock_* files in write_dir.
+	//Copied at swfsInit(); every function of the mode's struct is required
+	SWFSStorage *				storage;
+	//optional: how long a failing storage call is retried before it is a fatal error, in ms; 0 takes 10000,
+	//SWFS_STORAGE_RETRY_FOREVER never gives up
+	swfs_u32					storage_retry_ms;
+
+	//optional: threads of their own for the callbacks swfs makes off its work thread - read_file for a driver READ and
+	//for files fetched ahead, fill_dir_begin for a directory's listing - so that a slow source keeps neither the data
+	//writes nor the work thread waiting: up to this many callbacks are in the client at once, and a directory the
+	//driver asks about is listed on one of them while the work thread goes on with other requests.  0: the callbacks
+	//share the write pool (num_write_threads), as before.  At most 64.  The callbacks have to be thread-safe either way
+	int							num_callback_threads;
+
+	//optional: read_file for several files at once (SWFSReadRequest above).  swfs uses it where it reads files nobody has
+	//asked for yet - a directory's small files, fetched ahead of their first read - and falls back to read_file, a file
+	//at a time, when it is NULL.  Called from the same threads as read_file, several calls at once.  (Here and not in
+	//SWFSCallbacks so that no field before it moves)
+	SWFSReadFilesFn *			read_files;
+
+	//optional, all off at 0: what swfs asks of the client before the driver asks swfs for it, for a source that is slow
+	//to answer (a server).  The callbacks they make are made off the work thread (num_callback_threads,
+	//num_write_threads), several at once
+	//dir_readahead 1: when a directory is listed, the listings of its subdirectories are asked for (fill_dir_begin)
+	//  ahead of the first open of each
+	//dir_push_depth, with dir_readahead: a listing fetched ahead is handed to the driver at once and its own
+	//  subdirectories are fetched in turn, this many levels below the last directory the driver asked for
+	//prefetch_mode: the small files of a directory are read (read_file, read_files) ahead of their first read.
+	//  1: when the first file of the directory is read.  2: and when the directory is listed
+	//prefetch_max_jobs: how many directories' files are being fetched at once; 0 takes 16, at most 64
+	//prefetch_open_threads, with prefetch_mode: this many threads (at most 8) open each fetched file once on the mount,
+	//  so that the application's first open of it is not the file's first
+	//prefetch_spread 1, with prefetch_mode 1: a first read in a second directory of the same parent fetches the small
+	//  files of every listed directory below that parent
+	int							dir_readahead;
+	int							dir_push_depth;
+	int							prefetch_mode;
+	int							prefetch_max_jobs;
+	int							prefetch_open_threads;
+	int							prefetch_spread;
+} SWFSInit;
+
+//What the last swfsThaw() made of its list (swfsGetThawResult()).  Every entry is counted once: taken, or skipped.  A
+//skipped entry is also logged with its path and the reason, in every log; the Freeze log flag logs the taken ones too
+typedef struct {
+	swfs_u32					num_entries;						//the entries in the list
+	//taken
+	swfs_u32					num_existing;						//named a file or directory that exists
+	swfs_u32					num_created;						//named nothing that exists: made
+	swfs_u32					num_deletions_committed;			//named a deletion the freeze reported
+	//skipped
+	swfs_u32					num_skipped_unreported_deletion;	//named a deletion the freeze did not report: the origin of a move whose file was left
+																	//out of the freeze (SWFSNodeModFlag_DontFreeze), or a deletion made since the freeze
+	swfs_u32					num_skipped_path;					//the path does not fit once mapped to the local tree, a name in it is longer than
+																	//SWFS_MAX_FILENAME_UTF16, or it ends inside a UTF-8 sequence
+	swfs_u32					num_skipped_conflict;				//SWFSResult_ThawPathConflict was reported for it
+	swfs_u32					num_skipped_changed_while_frozen;	//its name, or a directory on its way, was removed or renamed away while frozen
+	swfs_u32					num_skipped_nothing_there;			//SWFSThawFlag_NotInSource, of a path that holds nothing and has no reported deletion
+	//taken
+	swfs_u32					num_restored;						//SWFSThawFlag_InSource, of a path the freeze reported deleted: the deletion undone, the path made again
+	//skipped: nothing in the tree was to be done for it
+	swfs_u32					num_source_only;					//SWFSThawFlag_SourceOnly
+	//not entries: the moved files given bytes of their own before the thaw, because an entry names the path they were
+	//read from (MOVED FILES AND THE THAW, at swfsThaw())
+	swfs_u32					num_hydrated;
+} SWFSThawResult;
+
+//To use: call 2x. Once with start_buff == NULL to ask for a buffer of num_bytes, and once with
+//start_buff set to fill with data.  Set *out_num_buff_bytes to how many bytes were actually allocated 
+//and NULL on the second call
+typedef swfs_ubyte *SWFSDataCBFn(SWFSHandle swfs_handle, void *user_data, swfs_ubyte *start_buff, size_t num_bytes, size_t *out_num_buff_bytes);
+
+//API Functions
+SWFS_API_FN	void		swfsInit				(SWFSInit *init, SWFSHandle *out_swfs_handle);
+//Writes the driver's cached data back into the store first (clients need not FlushFileBuffers() before an unmount);
+//a client still writing through the mount is given 10 s, then what it has not finished is lost
+SWFS_API_FN	void		swfsClose				(SWFSHandle swfs_handle);
+SWFS_API_FN bool		swfsIsBusy				(SWFSHandle swfs_handle);
+//swfsFreeze() and swfsThaw() queue the work and the work thread does it: wait_ms says whether the call waits for that.
+//  wait_ms < 0   no wait: true means queued, swfsIsFrozen() turns once the work is done
+//  wait_ms == 0  wait until it is done, however long
+//  wait_ms > 0   wait at most that many milliseconds for the work to be taken; what is not taken by then is withdrawn.
+//                A thaw that has already begun cannot be withdrawn: it is waited for past the time, to its end
+//false: the freeze or thaw does NOT happen, whatever the reason - refused (already frozen or a freeze queued, the driver's
+//writes not getting through, no driver attached, the store closing, a wait asked for on swfs's own work thread from a
+//callback, which would deadlock), or withdrawn when the wait ended.  A freeze's list given to cb_fn means nothing then.
+//true with a wait: done - the freeze taken, or the thaw over and the driver caught up with it (swfsIsFrozen() false).
+//true without a wait: queued; swfsIsFrozen() turns once the work is done (a store closed before then drops it)
+//A freeze's snapshot is what applications had completed at the call: they are held from the call until it is taken
+SWFS_API_FN	bool		swfsFreeze				(SWFSHandle swfs_handle, SWFSDataCBFn *cb_fn, void *cb_user_data, int wait_ms);		//cb_fn is called once with a linked list of SWFSFile *.  Set mod_flags bit SWFSNodeModFlag_DontFreeze for each file you don't want included in a freeze. SWFS owns the data, do not free it
+//files: a linked list of what the client committed to the source, by path, in the source's terms (a directory has
+//A named file takes the source's state and comes off the modified list.  A named directory is relisted against the
+//source: its unmodified files are refreshed, names the source added or removed come and go - but nothing below it is
+//committed: a modified file in it, held by the freeze or not, stays modified until a thaw names the file itself.  A name the user
+//touched while frozen keeps the swfs version.  NULL names nothing: the freeze ends and the list is as it was.
+//An entry naming a deletion the freeze reported commits it: the deletion leaves the modified list, and with a deleted
+//directory's go the reported deletions of everything that was below it.
+//Spelling: where an entry spells a name in another case than the tree has it, the entry is the client's word on how the
+//source spells it, and the file or directory takes that spelling - as a directory takes the spelling of the source's
+//listing when the directory it is in is relisted.  Except a directory the user renamed, until a thaw commits that
+//rename: an entry commits a directory's name by spelling it as the freeze reported it.  One that spells it in another
+//case names it as the source still has it: the directory is relisted, but its rename stays the user's and stays on the
+//modified list, and neither that entry, nor a path through the directory, nor the source's listing respells it.
+//A path is matched whatever its delimiters: '\' or '/', with or without a leading one, repeated or trailing ones
+//("dir/file.txt" is "\dir\file.txt"), and its names without regard to case.  An entry's mod_flags may carry
+//SWFSThawFlag_* (above); swfsGetThawResult() says what became of the entries
+//An entry's source_path is ignored.
+//MOVED FILES AND THE THAW.  A source file the user moved or renamed before it had bytes of its own is still read from
+//the source at the path it had (SWFSFile::source_path), and so is a file below a directory the user moved.  A thaw
+//whose entry names that path - any entry: one that commits a new file made there, a deletion, SWFSThawFlag_InSource,
+//or SWFSThawFlag_SourceOnly where the client has nothing else to say of the path - says the source there is no longer
+//the moved file's.  So before the thaw is queued, with the applications already held, each such file is read whole
+//through read_file and keeps the bytes as its own, as its first write would have.
+//THE CLIENT'S PART: read_file and read_files answer from the source as the client last described it to swfs - by
+//the mount's listings and the last thaw that returned true - until swfsThaw() has returned true, and from what that
+//thaw described from then on.  Not from a state the client holds ready for a thaw that has not returned: the copies
+//above are read before the thaw is taken, and a thaw that returns false leaves the mount on the state it had.
+//fill_dir_begin answers from the state the thaw describes once swfsThaw() is called: the thaw relists from it.
+//Its source_path is NULL from then on.  Not a file whose move this thaw commits (an entry names the file, or the moved
+//directory it is below, where it is now) and not one that is named itself: those take the source's state.  A
+//directory entry stands for no file in it here: a file's own source path has to be named.
+//The copies are made on swfs's work thread and are waited for whatever wait_ms is, outside its time.  If one cannot
+//be read (SWFSResult_VirtualFileReadFailed), swfsThaw() returns false and the thaw does not happen: that file is as it
+//was, the ones copied before it stay copied, and the client goes on answering from the state it last described.
+//Called on swfs's work thread (from a callback) while a moved file is still read from the source, swfsThaw() returns
+//false: the copies cannot be waited for there.  swfsGetThawResult() counts the files copied (num_hydrated)
+SWFS_API_FN	bool		swfsThaw				(SWFSHandle swfs_handle, const SWFSFile *files, int wait_ms);	//wait_ms: as swfsFreeze()'s
+//What the last swfsThaw() that returned true made of its entries, into *out_result.  Complete once that thaw is over
+//(swfsIsFrozen() false, or swfsThaw() back from a wait): until then the entries the thaw has yet to make count as
+//num_created.  false, and *out_result untouched, before the mount's first thaw
+SWFS_API_FN bool		swfsGetThawResult		(SWFSHandle swfs_handle, SWFSThawResult *out_result);
+SWFS_API_FN bool		swfsIsFrozen			(SWFSHandle swfs_handle);
+SWFS_API_FN swfs_u32	swfsGetFrozenFileList	(SWFSHandle swfs_handle, SWFSDataCBFn *cb_fn, void *cb_user_data);
+//num_bytes of a frozen file's snapshot from offset, both multiples of 2^SWFS_BUFF_ALIGN_LG2 (SWFSResult_RangeNotAligned
+//otherwise), the range clamped to the file - so the last block's read delivers what is left of the file.  The read moves
+//whole blocks: cb_fn's first call asks for the clamped range rounded up to one (aligned, as every IO buffer), the second
+//hands back the bytes delivered at its start.  Returns that count: 0 at or past the end, or for a file not frozen or
+//frozen without bytes of its own (changed only in name or attributes: its bytes are the source's)
+SWFS_API_FN size_t		swfsReadFrozenFile		(SWFSHandle swfs_handle, const swfs_utf8 *path, swfs_u16 path_len, swfs_u64 offset, size_t num_bytes, SWFSDataCBFn *cb_fn);
+SWFS_API_FN swfs_u32	swfsGetModifiedFileList	(SWFSHandle swfs_handle, SWFSDataCBFn *cb_fn, void *cb_user_data);
+SWFS_API_FN bool		swfsResetCache			(SWFSHandle swfs_handle);
+SWFS_API_FN bool		swfsFillDirAddFiles		(SWFSHandle swfs_handle, const SWFSFile *first_file);		//must be called from fill_dir() callback
+
+SWFS_API_END
+
+#endif //SWFS_H_
+

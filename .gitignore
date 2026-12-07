@@ -3,9 +3,15 @@
 **/target/
 *.dSYM
 
+/.bin/
+
+# mkdocs build output
+/site/
+
 # Local files
 lore-server/config/local*.toml
 **/.grafana.local.yaml
+contrib/bazel/.rbe-state/
 
 #################
 ## Visual Studio
@@ -153,8 +159,9 @@ xcuserdata
 
 # claude
 *.local.*
-.claude/skills/review-feedback/
+.claude/settings.local.json
 .claude-worktrees/
+context/
 
 # test report
 ctrf/
@@ -164,3 +171,5 @@ ctrf/
 
 # lychee link checker cache
 .lycheecache
+
+.crowd/

@@ -11,6 +11,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::internal::Internal;
 use crate::traced::Trace;
@@ -132,6 +133,18 @@ pub trait ErrorSet: Error + Sized + Send + Sync + 'static {
     /// Pushes a trace entry onto the error set value's trace.
     fn push_trace(&mut self, location: crate::location::Location);
 
+    /// Pushes a trace entry with `context` at the location of the caller.
+    #[track_caller]
+    fn push_context(&mut self, context: impl Into<Arc<str>>) {
+        let caller = std::panic::Location::caller();
+        self.push_trace(crate::location::Location::with_context(
+            caller.file(),
+            caller.line(),
+            caller.column(),
+            context.into(),
+        ));
+    }
+
     /// Extracts the inner error and trace for cross-set mapping.
     fn extract_inner(self) -> TracedBox;
 
@@ -216,66 +229,3 @@ pub trait HasAll<List> {}
 impl<S: ErrorSet> HasAll<variants::Nil> for S {}
 
 impl<S, H, T> HasAll<variants::Cons<H, T>> for S where S: ErrorSet + Has<H> + HasAll<T> {}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::location::Location;
-
-    /// A simple test error type.
-    #[derive(Debug)]
-    struct TestError(String);
-
-    impl fmt::Display for TestError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "test error: {}", self.0)
-        }
-    }
-
-    impl Error for TestError {}
-
-    #[test]
-    fn traced_box_from_traced() {
-        let mut trace = Trace::new();
-        trace.push(Location::new("test.rs", 1, 1));
-
-        let traced = Traced::new(TestError("hello".into()), trace);
-        let traced_box = TracedBox::from_traced(traced);
-
-        assert_eq!(traced_box.inner.to_string(), "test error: hello");
-
-        #[cfg(feature = "track-locations")]
-        {
-            assert_eq!(traced_box.trace.len(), 1);
-            assert_eq!(traced_box.trace.locations()[0].line, 1);
-        }
-    }
-
-    #[test]
-    fn traced_box_display() {
-        let err = TestError("display test".into());
-        let tb = TracedBox::new(Box::new(err), Trace::new());
-        assert_eq!(tb.to_string(), "test error: display test");
-    }
-
-    #[test]
-    fn traced_box_debug() {
-        let err = TestError("debug test".into());
-        let tb = TracedBox::new(Box::new(err), Trace::new());
-        let debug_str = format!("{tb:?}");
-        assert!(debug_str.contains("TracedBox"));
-    }
-
-    #[test]
-    fn traced_box_downcast() {
-        let err = TestError("downcast test".into());
-        let tb = TracedBox::new(Box::new(err), Trace::new());
-
-        // Should be able to downcast back to TestError.
-        let inner = tb.inner.downcast::<TestError>().expect("should downcast");
-        assert_eq!(inner.0, "downcast test");
-    }
-}

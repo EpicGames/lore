@@ -43,6 +43,38 @@ impl ::prost::Name for Address {
         "/lore.model.v1.Address".into()
     }
 }
+/// Outcome of a single item within a streaming storage operation.
+///
+/// Streaming RPCs report a per-item failure in-band, as a field on the response
+/// message, rather than as a gRPC `Status`. A `Status` yielded from a server
+/// response stream is written as HTTP/2 trailers and ends the stream, which would
+/// take down every other request multiplexed onto it — and for `Get`/`GetMetadata`
+/// a missing fragment is routine control flow, not a fault. A terminal `Status` is
+/// reserved for stream-fatal conditions, where no per-item attribution is possible
+/// (e.g. a corrupt request stream).
+/// A code other than `OK` decides the item on its own: the rest of the response carries no
+/// meaning in that case and a reader must not consult it. A response that omits the status
+/// entirely predates the field and is read as `OK`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ItemStatus {
+    /// gRPC status code, as the numeric `google.rpc.Code` value. `OK` on a successful item,
+    /// so every streaming response reports its outcome the same way.
+    #[prost(uint32, tag = "1")]
+    pub code: u32,
+    /// Human-readable detail, used for log lines and surfaced error text.
+    #[prost(string, tag = "2")]
+    pub message: ::prost::alloc::string::String,
+}
+impl ::prost::Name for ItemStatus {
+    const NAME: &'static str = "ItemStatus";
+    const PACKAGE: &'static str = "lore.model.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lore.model.v1.ItemStatus".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lore.model.v1.ItemStatus".into()
+    }
+}
 /// Anchor identifying a specific revision on a specific branch by content
 /// signature. Used in Branch.stack (ancestry chain) and in any context where
 /// the revision must be concrete (e.g. BranchCreate's caller-supplied stack).
@@ -149,7 +181,7 @@ pub struct Repository {
     /// else the authenticated JWT identity).
     #[prost(string, tag = "6")]
     pub creator: ::prost::alloc::string::String,
-    /// Server-assigned creation timestamp (Unix epoch seconds).
+    /// Server-assigned creation timestamp (Unix epoch milliseconds).
     #[prost(uint64, tag = "7")]
     pub created: u64,
     /// Current metadata pointer hash; mutated atomically via
@@ -188,7 +220,7 @@ pub struct Branch {
     /// intent. Server stores verbatim; no enforced vocabulary.
     #[prost(string, tag = "4")]
     pub category: ::prost::alloc::string::String,
-    /// Server-assigned creation timestamp (Unix epoch seconds).
+    /// Server-assigned creation timestamp (Unix epoch milliseconds).
     #[prost(uint64, tag = "5")]
     pub created: u64,
     /// Signature of the current branch tip.
@@ -205,6 +237,11 @@ pub struct Branch {
     /// parent the branch was forked from; stack\[N-1\] is the ultimate root.
     #[prost(message, repeated, tag = "9")]
     pub stack: ::prost::alloc::vec::Vec<BranchPoint>,
+    /// Id of the scope the branch belongs to, as its metadata records it under
+    /// `scope`. Unset where the branch is in the default scope, which the
+    /// metadata doesn't record, and from a server that predates this field.
+    #[prost(bytes = "bytes", optional, tag = "10")]
+    pub scope: ::core::option::Option<::prost::bytes::Bytes>,
 }
 impl ::prost::Name for Branch {
     const NAME: &'static str = "Branch";
@@ -214,6 +251,42 @@ impl ::prost::Name for Branch {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lore.model.v1.Branch".into()
+    }
+}
+/// A scope of a repository: a unit of lock causality with its own id, name
+/// and lifecycle. The default scope, named `default`, has an id derived from
+/// the repository's and no stored record, so it has an empty creator and a
+/// zero `created`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Scope {
+    /// Caller-pre-generated unique identifier; stable across renames, archive
+    /// and restore.
+    #[prost(bytes = "bytes", tag = "1")]
+    pub id: ::prost::bytes::Bytes,
+    /// Human-readable name, unique among live scopes regardless of case. Empty
+    /// while the scope is archived.
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    /// Identity that created the scope: the authenticated JWT identity, or
+    /// `<unknown>` on a server without authentication.
+    #[prost(string, tag = "3")]
+    pub creator: ::prost::alloc::string::String,
+    /// Server-assigned creation timestamp (Unix epoch milliseconds).
+    #[prost(uint64, tag = "4")]
+    pub created: u64,
+    /// True iff the scope is archived via ScopeArchive. The record survives
+    /// but the name → id mapping is erased.
+    #[prost(bool, tag = "5")]
+    pub archived: bool,
+}
+impl ::prost::Name for Scope {
+    const NAME: &'static str = "Scope";
+    const PACKAGE: &'static str = "lore.model.v1";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lore.model.v1.Scope".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lore.model.v1.Scope".into()
     }
 }
 /// Result of a fragment lookup against the storage layer.

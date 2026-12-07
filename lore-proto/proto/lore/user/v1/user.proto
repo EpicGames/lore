@@ -1,0 +1,173 @@
+syntax = "proto3";
+
+package lore.user.v1;
+
+// User directory. Clients call this service to resolve user names and ids.
+// Every RPC is called with the caller's token in the gRPC metadata as
+// `authorization: Bearer <token>`.
+service UserService {
+  // Resolve user IDs to users. IDs the directory does not know are omitted
+  // from the answer rather than reported as errors.
+  rpc UserGet(UserGetRequest) returns (UserGetResponse);
+  // Find the users whose username or display name equals a given name.
+  rpc UserFind(UserFindRequest) returns (UserFindResponse);
+}
+
+// A 3rd party registry of the repositories and the users' permissions
+// on them. The Lore server calls it with the caller's token: it registers a
+// repository on create, unregisters it on delete, records its new name on
+// rename, and asks it which repositories a caller may list. Every RPC is
+// called with the token in the gRPC metadata as
+// `authorization: Bearer <token>`.
+//
+// The registry answers each rejection with the status code the RPC
+// documents. A rejection the RPC documents with a reason carries a
+// `google.rpc.ErrorInfo` (AIP-193) in the status details, as
+// `lore/error/v1/error.proto` defines it: `domain` `lore.error.v1`, `reason`
+// the name of a `lore.error.v1.ErrorReason` value, and `metadata["field"]`
+// the request field the reason is about.
+service RepositoryRegistryService {
+  // Stream the repositories the bearer holds permissions on, one per
+  // message, with the permissions held on each. Repositories the bearer
+  // holds no permission on are not listed. The registry refuses with
+  // `PERMISSION_DENIED` when the caller may not list repositories, and with
+  // `UNAUTHENTICATED` when the token is missing, invalid or expired.
+  rpc RepositoryList(RepositoryListRequest) returns (stream RepositoryListResponse);
+  // Register a repository the Lore server is creating, with the caller as
+  // its owner, so that `RepositoryList` lists it. The Lore server calls this
+  // before it stores the repository and refuses the create when this fails.
+  // The registry refuses with:
+  // - `ALREADY_EXISTS` when the repository is registered under another name. See `RepositoryRegisterResponse`.
+  // - `PERMISSION_DENIED` when the caller may not create the repository.
+  // - `UNAUTHENTICATED` when the token is missing, invalid or expired.
+  // - `NOT_FOUND` when an entity the registry requires for the registration does not exist. The registry defines which entities it requires.
+  // - `INVALID_ARGUMENT` with an `ErrorInfo` field of `name` and a reason of `ERROR_REASON_INVALID_FORMAT`, `ERROR_REASON_MISSING_REQUIRED_FIELD` or `ERROR_REASON_UNSPECIFIED` when the registry rejects the name.
+  rpc RepositoryRegister(RepositoryRegisterRequest) returns (RepositoryRegisterResponse);
+  // Unregister a repository the Lore server is deleting. The Lore server
+  // refuses the delete when this fails, so the registry authorizes the
+  // delete. The registry refuses with `PERMISSION_DENIED` when the caller may
+  // not delete the repository, and with `UNAUTHENTICATED` when the token is
+  // missing, invalid or expired.
+  rpc RepositoryUnregister(RepositoryUnregisterRequest) returns (RepositoryUnregisterResponse);
+  // Record the new name of a repository the Lore server is renaming. The Lore
+  // server calls this before it changes the name and refuses the rename when
+  // this fails, so the registry can authorize the rename. See
+  // `RepositoryRenameResponse`. The registry refuses with:
+  // - `PERMISSION_DENIED` when the caller may not rename the repository.
+  // - `ALREADY_EXISTS` when the registry holds the name for another repository.
+  // - `ALREADY_EXISTS` or `PERMISSION_DENIED` when the name is valid but the registry does not allow it for this repository, for example because it keeps the name reserved.
+  // - `UNAUTHENTICATED` when the token is missing, invalid or expired.
+  // - `NOT_FOUND` when the registry does not know the repository.
+  // - `INVALID_ARGUMENT` with an `ErrorInfo` field of `name` and a reason of `ERROR_REASON_INVALID_FORMAT`, `ERROR_REASON_MISSING_REQUIRED_FIELD` or `ERROR_REASON_UNSPECIFIED` when the registry rejects the name.
+  rpc RepositoryRename(RepositoryRenameRequest) returns (RepositoryRenameResponse);
+}
+
+// A user as the directory knows them.
+message User {
+  // The durable user identifier, the value Lore records as a repository's
+  // `creator`, a revision's author or a lock's `owner`.
+  string id = 1;
+  // The name shown for the user.
+  string display_name = 2;
+  // The login name, unique among the directory's users. In OIDC tokens
+  // this is `preferred_username`. Empty when the directory has none.
+  string username = 3;
+}
+
+// Request to resolve user IDs within a partition.
+message UserGetRequest {
+  // The partition the caller is working in, so a directory that
+  // scopes user visibility by partition can restrict its answer.
+  // A directory that does not scope by partition ignores it.
+  bytes partition = 1;
+  // The user IDs to resolve.
+  repeated string id = 2;
+}
+
+// Response carrying the users known by the directory.
+message UserGetResponse {
+  // One entry per requested ID the directory knows, each carrying its `id`,
+  // so the order carries no meaning. Unknown IDs are absent.
+  repeated User user = 1;
+}
+
+// Request to find users by name within a partition.
+message UserFindRequest {
+  // The partition the caller is working in. See `UserGetRequest`.
+  bytes partition = 1;
+  // Which field the name is matched against, exactly.
+  oneof query {
+    // `User.username`. Unique, so at most one user matches.
+    string username = 2;
+    // `User.display_name`. Not unique, so several users may match.
+    string display_name = 3;
+  }
+}
+
+// Response carrying every user the query matched.
+message UserFindResponse {
+  // The matching users. Empty when none matches.
+  repeated User user = 1;
+}
+
+// Request to stream the caller's repositories. The caller ID is read from
+// the token.
+message RepositoryListRequest {}
+
+// One-per-stream-message response carrying a single repository the bearer
+// holds permissions on.
+message RepositoryListResponse {
+  // The repository id.
+  bytes id = 1;
+  // The permission names the bearer holds on the repository.
+  repeated string permission = 2;
+}
+
+// Request to register a repository. The credential is the token of the
+// caller creating the repository, forwarded by the Lore server. It cannot be
+// scoped to the repository, which does not exist yet, so the registry must
+// accept the authn token.
+message RepositoryRegisterRequest {
+  // The repository id.
+  bytes id = 1;
+  // The repository name.
+  string name = 2;
+}
+
+// Response to a repository register. Registering a repository already
+// registered under the same name succeeds for any caller allowed to
+// register it, so a retried create does too. A repository registered under
+// another name answers `ALREADY_EXISTS`, and the Lore server refuses the
+// create.
+message RepositoryRegisterResponse {}
+
+// Request to unregister a repository. The credential is the token the caller
+// sent with the delete, forwarded by the Lore server: a token scoped to the
+// repository when the client signed in over OIDC, and the login token
+// otherwise, so the registry must accept either. The registry must refuse a
+// caller without permission to delete the repository with
+// `PERMISSION_DENIED`.
+message RepositoryUnregisterRequest {
+  // The repository id.
+  bytes id = 1;
+}
+
+// Response to a repository unregister. Unregistering a repository that is
+// not registered succeeds.
+message RepositoryUnregisterResponse {}
+
+// Request to rename a repository. The credential is the token the caller
+// sent with the rename, forwarded by the Lore server: a token scoped to the
+// repository when the client signed in over OIDC, and the login token
+// otherwise, so the registry must accept either.
+message RepositoryRenameRequest {
+  // The repository id.
+  bytes id = 1;
+  // The new name.
+  string name = 2;
+}
+
+// Response to a repository rename. Renaming a repository to the name the
+// registry already holds for it succeeds for any caller allowed to rename
+// it, so a repeated rename completes one the Lore server did not finish.
+message RepositoryRenameResponse {}

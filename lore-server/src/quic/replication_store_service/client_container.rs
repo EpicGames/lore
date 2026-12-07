@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::join_all;
+use lore_base::types::Address;
 use lore_revision::util::time::RetryPolicy;
 use lore_telemetry::LabelArray;
 use lore_telemetry::observe::observe_result;
@@ -16,15 +18,21 @@ use lore_transport::quic::client::CongestionAlgorithm;
 use lore_transport::quic::client::ConnectionStats;
 use lore_transport::quic::client::DEFAULT_EXPECTED_RTT_MS;
 use lore_transport::quic::client::TransportConfig;
+use lore_transport::quic::response_observer::ResponseObserver;
 use opentelemetry::KeyValue;
-use tokio::sync::RwLock;
+use opentelemetry::metrics::Gauge;
+use parking_lot::RwLock;
+use parking_lot::RwLockReadGuard;
 use tokio::sync::Semaphore;
 use tracing::error;
 
+use crate::quic::client_monitor::ClientMetrics;
 use crate::quic::replication_store_service::DEFAULT_CLIENT_MESSAGE_LIMIT;
 use crate::quic::replication_store_service::client::CommandBehavior;
+use crate::quic::replication_store_service::client::CommandPermitWait;
 use crate::quic::replication_store_service::client::DEFAULT_MAX_BYTES_BANDWIDTH_PER_SEC;
 use crate::quic::replication_store_service::client::ReplicationStoreClient;
+use crate::quic::replication_store_service::client::ServiceRequestMeta;
 use crate::quic::replication_store_service::client::StoreClient;
 
 pub enum GenerateClientReason {
@@ -45,6 +53,9 @@ pub struct QuicClientFactory {
     pub transport_config: TransportConfig,
     pub quic_max_reconnects: Option<u32>,
     pub sni_override: Option<String>,
+    pub user_agent: Option<String>,
+    /// Receives the responses read on every connection the factory makes.
+    pub response_observer: Option<Arc<dyn ResponseObserver>>,
 }
 
 impl QuicClientFactory {
@@ -55,15 +66,20 @@ impl QuicClientFactory {
             transport_config: TransportConfig {
                 max_bytes_bandwidth_per_second: DEFAULT_MAX_BYTES_BANDWIDTH_PER_SEC,
                 expected_rtt_ms: DEFAULT_EXPECTED_RTT_MS,
-                congestion_algorithm: CongestionAlgorithm::Bbr,
+                // Cubic only shrinks the window on packet loss, so a peer that goes quiet
+                // between replication bursts doesn't come back to a window BBR has drained
+                // and stall the next large get or put.
+                congestion_algorithm: CongestionAlgorithm::Cubic,
                 initial_cwnd: None,
             },
             command_behavior: CommandBehavior {
                 message_limit: DEFAULT_CLIENT_MESSAGE_LIMIT,
-                should_await_command_permit: true,
+                permit_wait: CommandPermitWait::Unbounded,
             },
             quic_max_reconnects: None,
             sni_override: None,
+            user_agent: None,
+            response_observer: None,
         }
     }
 }
@@ -74,9 +90,10 @@ impl ClientFactory for QuicClientFactory {
 
     async fn make_client(&self, initial_cwnd: Option<u64>) -> Result<Self::Output, ProtocolError> {
         let mut transport_config = self.transport_config.clone();
-        if let Some(initial_cwnd) = initial_cwnd {
-            transport_config.initial_cwnd = Some(initial_cwnd);
-        }
+        // The configured window is a floor for the hint: a connection that sat idle can report a
+        // window far below it, and seeding from that would start the new connection slower than
+        // a fresh one.
+        transport_config.initial_cwnd = initial_cwnd.max(self.transport_config.initial_cwnd);
 
         let client = ReplicationStoreClient::connect(
             &self.remote_url,
@@ -85,10 +102,81 @@ impl ClientFactory for QuicClientFactory {
             transport_config,
             self.command_behavior.clone(),
             self.quic_max_reconnects,
+            self.user_agent.clone(),
         )
         .await?;
+        if let Some(observer) = &self.response_observer {
+            client.observe_responses(observer.clone());
+        }
         Ok(client)
     }
+}
+
+/// A kind of request sent to the remote store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestKind {
+    Query,
+    Get,
+    GetMetadata,
+    Put,
+    Copy,
+    Obliterate,
+}
+
+impl RequestKind {
+    pub const ALL: [RequestKind; 6] = [
+        RequestKind::Query,
+        RequestKind::Get,
+        RequestKind::GetMetadata,
+        RequestKind::Put,
+        RequestKind::Copy,
+        RequestKind::Obliterate,
+    ];
+
+    /// The operation context this kind is reported under in metrics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RequestKind::Query => "query",
+            RequestKind::Get => "get",
+            RequestKind::GetMetadata => "get_metadata",
+            RequestKind::Put => "put",
+            RequestKind::Copy => "copy",
+            RequestKind::Obliterate => "obliterate",
+        }
+    }
+}
+
+#[derive(Default)]
+struct InflightRequests([AtomicUsize; RequestKind::ALL.len()]);
+
+impl InflightRequests {
+    fn count(&self, kind: RequestKind) -> &AtomicUsize {
+        &self.0[kind as usize]
+    }
+}
+
+/// Counts one request as in flight on the client it was leased from, until dropped.
+pub struct InflightGuard {
+    requests: Arc<InflightRequests>,
+    kind: RequestKind,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.requests
+            .count(self.kind)
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct CurrentClient<ClientType: StoreClient> {
+    /// The number of regenerations up to and including the one that swapped this client in. A
+    /// failure on `client` is reported with this epoch.
+    epoch: u64,
+    client: Arc<ClientType>,
+    /// Requests leased on `client`. A new client starts with none, whatever its predecessor
+    /// still has in flight.
+    inflight: Arc<InflightRequests>,
 }
 
 pub struct ClientContainer<ClientType: StoreClient> {
@@ -96,13 +184,13 @@ pub struct ClientContainer<ClientType: StoreClient> {
     generate_client_semaphore: Semaphore,
     regenerate_retry_policy: RetryPolicy,
 
-    client: RwLock<ClientType>,
-    client_epoch: AtomicU64,
+    current: RwLock<CurrentClient<ClientType>>,
     is_client_healthy: AtomicBool,
 
     connection_lost_sleep: Duration,
 }
 
+#[derive(Clone)]
 pub struct ClientContainerConfig {
     pub regenerate_retry_policy: RetryPolicy,
     pub connection_lost_sleep: Duration,
@@ -120,8 +208,11 @@ where
         let container = ClientContainer {
             client_factory,
             generate_client_semaphore: Semaphore::new(1),
-            client: client.into(),
-            client_epoch: 0.into(),
+            current: RwLock::new(CurrentClient {
+                epoch: 0,
+                client: Arc::new(client),
+                inflight: Arc::default(),
+            }),
             is_client_healthy: true.into(),
             regenerate_retry_policy: config.regenerate_retry_policy,
             connection_lost_sleep: config.connection_lost_sleep,
@@ -130,19 +221,91 @@ where
     }
 
     pub fn epoch(&self) -> u64 {
-        self.client_epoch.load(Ordering::Relaxed)
+        self.current.read().epoch
     }
 
     pub fn is_healthy(&self) -> bool {
         self.is_client_healthy.load(Ordering::Relaxed)
     }
 
-    pub fn client(&self) -> &RwLock<ClientType> {
-        &self.client
+    /// Marks the container unhealthy if `epoch` is the current client's, and returns whether
+    /// that turned it from healthy to unhealthy. A failure reported against a replaced client
+    /// changes nothing. Replacing the client is left to the caller.
+    pub fn report_connection_failed(&self, epoch: u64) -> bool {
+        let current = self.current.read();
+        if current.epoch != epoch {
+            return false;
+        }
+        self.is_client_healthy.swap(false, Ordering::Relaxed)
+    }
+
+    /// Returns the current client for a request and the metadata used to report a request
+    /// failure. The metadata contains the returned client's epoch. Hold the client for one
+    /// request only: a replaced client stays open until every clone of it is dropped.
+    pub fn request_client(
+        &self,
+        address: Option<Address>,
+    ) -> (ServiceRequestMeta, Arc<ClientType>) {
+        let (current, meta) = self.read_current(address);
+        (meta, current.client.clone())
+    }
+
+    /// Returns the current client for a request of `kind`, the metadata used to report its
+    /// failure, and a guard that counts it as in flight on that client until dropped. Hold the
+    /// client and the guard for one request only.
+    pub fn lease(
+        &self,
+        kind: RequestKind,
+        address: Option<Address>,
+    ) -> (ServiceRequestMeta, Arc<ClientType>, InflightGuard) {
+        let (current, meta) = self.read_current(address);
+        current.inflight.count(kind).fetch_add(1, Ordering::Relaxed);
+        let guard = InflightGuard {
+            requests: current.inflight.clone(),
+            kind,
+        };
+        (meta, current.client.clone(), guard)
+    }
+
+    /// The number of requests of `kind` leased on the current client and still in flight.
+    pub fn inflight(&self, kind: RequestKind) -> usize {
+        self.current
+            .read()
+            .inflight
+            .count(kind)
+            .load(Ordering::Relaxed)
+    }
+
+    /// The number of requests of `kind`, then of every kind, leased on the current client and
+    /// still in flight.
+    pub fn inflight_with_total(&self, kind: RequestKind) -> (usize, usize) {
+        let current = self.current.read();
+        let total = RequestKind::ALL
+            .into_iter()
+            .map(|kind| current.inflight.count(kind).load(Ordering::Relaxed))
+            .sum();
+        (current.inflight.count(kind).load(Ordering::Relaxed), total)
+    }
+
+    /// Reads the current client together with the metadata that reports a failure on it.
+    fn read_current(
+        &self,
+        address: Option<Address>,
+    ) -> (
+        RwLockReadGuard<'_, CurrentClient<ClientType>>,
+        ServiceRequestMeta,
+    ) {
+        let current = self.current.read();
+        let meta = ServiceRequestMeta {
+            client_epoch: current.epoch,
+            address,
+        };
+        (current, meta)
     }
 
     pub async fn connection_stats(&self) -> Option<ConnectionStats> {
-        self.client.read().await.connection_stats().await
+        let client = self.current.read().client.clone();
+        client.connection_stats().await
     }
 
     /// Caution: the concrete QUIC client requires an execution context
@@ -159,7 +322,7 @@ where
 
         // depending on task scheduling, someone might have already reconnected a client
         // by the time our task got scheduled to do its reconnect, so guard against that
-        if self.client_epoch.load(Ordering::Relaxed) != expected_epoch {
+        if self.epoch() != expected_epoch {
             return Ok(false);
         }
 
@@ -203,21 +366,134 @@ where
                 }
             };
 
-            let mut client_write = self.client.write().await;
-            // The concrete QUIC client has some drop logic that blocks the current task on an
-            // async function - draining connections and other slow operations.
-            // We don't want this delay to hold back releasing the write lock,
-            // so avoid dropping the old client until after we have dropped the write lock
-            let _old_client = std::mem::replace(&mut *client_write, new_client);
-            drop(client_write);
-
-            self.client_epoch.fetch_add(1, Ordering::Relaxed);
-            self.is_client_healthy.store(true, Ordering::Relaxed);
+            let new_client = Arc::new(new_client);
+            // Release the write lock before dropping the old client. If this is its last
+            // reference, closing it must not block lookups.
+            let _old_client = {
+                let mut current = self.current.write();
+                let epoch = current.epoch + 1;
+                let old_client = std::mem::replace(
+                    &mut *current,
+                    CurrentClient {
+                        epoch,
+                        client: new_client,
+                        inflight: Arc::default(),
+                    },
+                );
+                // Under the write lock, so that a failure reported against the old client cannot
+                // land after this and mark the new one unhealthy.
+                self.is_client_healthy.store(true, Ordering::Relaxed);
+                old_client
+            };
 
             Ok(true)
         }
         .await
     }
+}
+
+/// The label naming which of a store's clients to one remote a metric belongs to.
+pub fn client_slot_label(slot: usize) -> KeyValue {
+    KeyValue::new("client_slot", slot as i64)
+}
+
+/// The slot of `containers` for a request of `kind`: the healthy slot with the fewest requests of
+/// that kind in flight, then the fewest in total, or any slot when none is healthy. The search
+/// starts at `turn` modulo the number of slots, so a caller that advances `turn` on every request
+/// has slots with equal counts take turns.
+pub fn least_loaded_slot<ClientType: StoreClient>(
+    containers: &[Arc<ClientContainer<ClientType>>],
+    turn: usize,
+    kind: RequestKind,
+) -> usize {
+    let num_slots = containers.len();
+    if num_slots == 1 {
+        return 0;
+    }
+    let start = turn % num_slots;
+    let mut least: Option<(usize, (usize, usize))> = None;
+    for offset in 0..num_slots {
+        let slot = (start + offset) % num_slots;
+        let container = &containers[slot];
+        // An unhealthy slot is waiting to replace a client whose connection failed. Its
+        // requests fail fast, so its count stays low and would otherwise attract more of them.
+        if !container.is_healthy() {
+            continue;
+        }
+        let inflight = container.inflight_with_total(kind);
+        if least.is_none_or(|(_, least_inflight)| inflight < least_inflight) {
+            least = Some((slot, inflight));
+        }
+    }
+    // Every slot is reconnecting, and a request fails on any of them until one is back.
+    least.map_or(start, |(slot, _)| slot)
+}
+
+/// A request's client, leased from one slot of a store's clients to one remote.
+pub struct SlotLease<ClientType: StoreClient> {
+    pub slot: usize,
+    pub meta: ServiceRequestMeta,
+    pub client: Arc<ClientType>,
+    /// Keeps the request counted as in flight on its slot until the lease drops.
+    _inflight: InflightGuard,
+}
+
+/// Leases a client for a request of `kind` from the slot [`least_loaded_slot`] picks, advancing
+/// `next_slot` so that slots with equal counts take turns.
+pub(crate) fn lease_least_loaded<ClientType: StoreClient>(
+    containers: &[Arc<ClientContainer<ClientType>>],
+    next_slot: &AtomicUsize,
+    kind: RequestKind,
+    address: Option<Address>,
+) -> SlotLease<ClientType> {
+    let slot = if containers.len() == 1 {
+        0
+    } else {
+        least_loaded_slot(containers, next_slot.fetch_add(1, Ordering::Relaxed), kind)
+    };
+    let (meta, client, inflight) = containers[slot].lease(kind, address);
+    SlotLease {
+        slot,
+        meta,
+        client,
+        _inflight: inflight,
+    }
+}
+
+/// Records each slot's requests in flight of each of `kinds` on `gauge` under `labels(kind, slot)`.
+pub(crate) fn record_slot_inflight<ClientType: StoreClient>(
+    containers: &[Arc<ClientContainer<ClientType>>],
+    kinds: &[RequestKind],
+    gauge: &Gauge<u64>,
+    labels: impl Fn(RequestKind, usize) -> LabelArray,
+) {
+    for (slot, container) in containers.iter().enumerate() {
+        for &kind in kinds {
+            gauge.record(container.inflight(kind) as u64, &labels(kind, slot));
+        }
+    }
+}
+
+/// Records the connection statistics of each of `containers` under the `metrics` at the same
+/// index. A slot whose statistics take longer than `timeout` to arrive misses this round, so a
+/// stalled connection doesn't hold up the others.
+pub(crate) async fn observe_slot_stats<ClientType: StoreClient>(
+    containers: &[Arc<ClientContainer<ClientType>>],
+    metrics: &[ClientMetrics],
+    timeout: Duration,
+) {
+    join_all(
+        containers
+            .iter()
+            .zip(metrics)
+            .map(|(container, metrics)| async move {
+                let stats = tokio::time::timeout(timeout, container.connection_stats());
+                if let Ok(Some(stats)) = stats.await {
+                    metrics.observe(&stats);
+                }
+            }),
+    )
+    .await;
 }
 
 pub fn observe_regenerate()
@@ -235,347 +511,5 @@ pub fn observe_regenerate()
 
             labels.push(KeyValue::new("regeneration", label_value));
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::Mutex;
-    use std::time::Duration;
-
-    use async_trait::async_trait;
-    use lore_revision::util::time::RetryPolicy;
-    use lore_transport::ProtocolError;
-    use lore_transport::quic::client::ConnectionStats;
-    use lore_transport::quic::client::FrameStats;
-    use lore_transport::quic::client::PathStats;
-    use lore_transport::quic::client::UdpStats;
-    use tokio::sync::mpsc;
-    use tokio::sync::mpsc::Receiver;
-
-    use super::*;
-    use crate::protocol::replication_store::exists_batch::ExistsBatch;
-    use crate::protocol::replication_store::exists_batch::ExistsBatchResponse;
-    use crate::protocol::replication_store::get::Get;
-    use crate::protocol::replication_store::get::GetResponse;
-    use crate::protocol::replication_store::obliterate::Obliterate;
-    use crate::protocol::replication_store::obliterate::ObliterateResponse;
-    use crate::protocol::replication_store::put::Put;
-    use crate::protocol::replication_store::query::Query;
-    use crate::protocol::replication_store::query::QueryResponse;
-    use crate::quic::replication_store_service::client::ReplicationStoreClientError;
-    use crate::quic::replication_store_service::client::StoreClient;
-
-    mockall::mock! {
-        pub Client {}
-
-        #[async_trait]
-        impl StoreClient for Client {
-            async fn connection_stats(&self) -> Option<ConnectionStats>;
-            async fn put(&self, request: Put) -> Result<(), ReplicationStoreClientError>;
-            async fn exists_batch(&self, request: ExistsBatch) -> Result<ExistsBatchResponse, ReplicationStoreClientError>;
-            async fn obliterate(&self, request: Obliterate) -> Result<ObliterateResponse, ReplicationStoreClientError>;
-            async fn get(&self, request: Get) -> Result<GetResponse, ReplicationStoreClientError>;
-            async fn query(&self, request: Query) -> Result<QueryResponse, ReplicationStoreClientError>;
-            async fn local_put(&self, request: Put) -> Result<(), ReplicationStoreClientError>;
-            async fn local_exists_batch(&self, request: ExistsBatch) -> Result<ExistsBatchResponse, ReplicationStoreClientError>;
-            async fn local_get(&self, request: Get) -> Result<GetResponse, ReplicationStoreClientError>;
-            async fn local_query(&self, request: Query) -> Result<QueryResponse, ReplicationStoreClientError>;
-        }
-    }
-
-    struct CapturingFactory {
-        rx: tokio::sync::Mutex<Receiver<Result<MockClient, ProtocolError>>>,
-        captured_cwnd: Arc<Mutex<Vec<Option<u64>>>>,
-    }
-
-    #[async_trait]
-    impl ClientFactory for CapturingFactory {
-        type Output = MockClient;
-
-        async fn make_client(
-            &self,
-            initial_cwnd: Option<u64>,
-        ) -> Result<MockClient, ProtocolError> {
-            self.captured_cwnd.lock().unwrap().push(initial_cwnd);
-            self.rx.lock().await.recv().await.expect("recv should work")
-        }
-    }
-
-    fn make_connection_stats(cwnd: u64) -> ConnectionStats {
-        ConnectionStats {
-            udp_tx: UdpStats {
-                datagrams: 0,
-                bytes: 0,
-                ios: 0,
-            },
-            udp_rx: UdpStats {
-                datagrams: 0,
-                bytes: 0,
-                ios: 0,
-            },
-            frame_tx: FrameStats {
-                data_blocked: 0,
-                stream_data_blocked: 0,
-                streams_blocked_bidi: 0,
-                streams_blocked_uni: 0,
-                max_data: 0,
-                max_stream_data: 0,
-                max_streams_bidi: 0,
-                stream: 0,
-                reset_stream: 0,
-            },
-            frame_rx: FrameStats {
-                data_blocked: 0,
-                stream_data_blocked: 0,
-                streams_blocked_bidi: 0,
-                streams_blocked_uni: 0,
-                max_data: 0,
-                max_stream_data: 0,
-                max_streams_bidi: 0,
-                stream: 0,
-                reset_stream: 0,
-            },
-            path: PathStats {
-                rtt: Duration::ZERO,
-                cwnd,
-                congestion_events: 0,
-                lost_packets: 0,
-                lost_bytes: 0,
-                sent_packets: 0,
-                black_holes_detected: 0,
-                current_mtu: 0,
-            },
-        }
-    }
-
-    fn make_config() -> ClientContainerConfig {
-        ClientContainerConfig {
-            regenerate_retry_policy: RetryPolicy::builder()
-                .with_initial_backoff(Duration::ZERO)
-                .with_max_backoff(Duration::ZERO)
-                .with_limit(0)
-                .build(),
-            connection_lost_sleep: Duration::ZERO,
-        }
-    }
-
-    #[tokio::test]
-    async fn periodic_refresh_sets_initial_cwnd_from_connection_stats() {
-        const EXPECTED_CWND: u64 = 12345;
-
-        let (tx, rx) = mpsc::channel(2);
-        let captured_cwnd = Arc::new(Mutex::new(Vec::new()));
-        let factory = Arc::new(CapturingFactory {
-            rx: rx.into(),
-            captured_cwnd: captured_cwnd.clone(),
-        });
-
-        // Initial client reports the current cwnd when connection_stats is queried
-        let mut initial_client = MockClient::new();
-        initial_client
-            .expect_connection_stats()
-            .return_once(|| Some(make_connection_stats(EXPECTED_CWND)));
-        tx.send(Ok(initial_client))
-            .await
-            .expect("should create initial client");
-
-        // Regenerated client
-        tx.send(Ok(MockClient::new()))
-            .await
-            .expect("should create regenerated client");
-
-        let container = ClientContainer::new(factory, make_config())
-            .await
-            .expect("factory create");
-        let epoch = container.epoch();
-
-        let did_regen = container
-            .regenerate_client(epoch, GenerateClientReason::PeriodicRefresh)
-            .await
-            .expect("regenerate should work");
-        assert!(did_regen);
-
-        let calls = captured_cwnd.lock().unwrap();
-        // calls[0] is the initial ClientContainer::new() call, calls[1] is the regeneration
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0], None, "initial client should not have cwnd set");
-        assert_eq!(
-            calls[1],
-            Some(EXPECTED_CWND),
-            "PeriodicRefresh should forward the current cwnd to the new client"
-        );
-    }
-
-    mod integration {
-        use std::net::SocketAddr;
-        use std::net::UdpSocket;
-        use std::sync::Arc;
-
-        use lore_base::runtime::LORE_CONTEXT;
-        use lore_base::runtime::runtime;
-        use lore_storage::ImmutableStore;
-        use lore_storage::MutableStore;
-        use lore_transport::quic::client::CertificateSettings;
-
-        use super::super::*;
-        use crate::quic::quinn::QuinnConfigBuilder;
-        use crate::quic::quinn::QuinnServer;
-        use crate::quic::tests::TestHandlerFactory;
-        use crate::quic::tests::server_certs;
-        use crate::store::test_store_create;
-
-        /// BBR's default initial window is ~14 KB (10 × MTU).
-        /// 64 MB is large enough that it cannot be reached by BBR startup
-        /// growth alone over the handful of packets exchanged during connection.
-        const LARGE_CWND: u64 = 64 * 1024 * 1024;
-
-        fn start_test_server(
-            immutable_store: Arc<dyn ImmutableStore>,
-            mutable_store: Arc<dyn MutableStore>,
-        ) -> (SocketAddr, QuinnServer) {
-            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-            let server_addr = socket.local_addr().unwrap();
-            drop(socket);
-
-            let (cert_path, key_path, _ca) = server_certs().expect("Bad server cert paths");
-            let server = QuinnServer::start(
-                QuinnConfigBuilder::new()
-                    .address(server_addr)
-                    .cert_file(cert_path)
-                    .pkey_file(key_path)
-                    .stream_handler_factory(Box::new(TestHandlerFactory::new(
-                        immutable_store,
-                        mutable_store,
-                    )))
-                    .build()
-                    .unwrap(),
-            )
-            .expect("Failed to start test QUIC server");
-
-            (server_addr, server)
-        }
-
-        fn no_tls_factory(server_addr: SocketAddr) -> QuicClientFactory {
-            // quic:// (not quics://) skips certificate verification on the client side
-            QuicClientFactory::new(
-                format!("quic://{server_addr}"),
-                CertificateSettings {
-                    custom_ca: None,
-                    client: None,
-                },
-            )
-        }
-
-        /// When `make_client` is called with `Some(cwnd)`, the resulting connection's
-        /// reported congestion window must be at least that value.
-        ///
-        /// BBR (and Cubic) initialise the congestion window at `initial_window` and
-        /// only grow from there, so `path.cwnd >= initial_cwnd` is an invariant that
-        /// holds immediately after connection establishment.
-        #[tokio::test]
-        async fn large_initial_cwnd_is_reflected_in_connection_path_stats() {
-            let (immutable_store, mutable_store, execution) =
-                test_store_create().await.expect("Failed to create store");
-
-            runtime()
-                .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                    let (server_addr, _server) = start_test_server(immutable_store, mutable_store);
-
-                    let client = no_tls_factory(server_addr)
-                        .make_client(Some(LARGE_CWND))
-                        .await
-                        .expect("Failed to connect");
-
-                    let stats = client
-                        .connection_stats()
-                        .await
-                        .expect("Should always have connection stats");
-
-                    assert!(
-                        stats.path.cwnd >= LARGE_CWND,
-                        "cwnd ({}) should be >= configured initial_cwnd ({})",
-                        stats.path.cwnd,
-                        LARGE_CWND,
-                    );
-                }))
-                .await
-                .expect("Test task failed");
-        }
-
-        /// Connects without an `initial_cwnd` hint and verifies the resulting window
-        /// is smaller than `LARGE_CWND`, confirming that the previous test's large
-        /// value comes from the hint and not from BBR startup growth over loopback.
-        #[tokio::test]
-        async fn default_initial_cwnd_is_smaller_than_large_initial_cwnd() {
-            let (immutable_store, mutable_store, execution) =
-                test_store_create().await.expect("Failed to create store");
-
-            runtime()
-                .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                    let (server_addr, _server) = start_test_server(immutable_store, mutable_store);
-
-                    let client = no_tls_factory(server_addr)
-                        .make_client(None)
-                        .await
-                        .expect("Failed to connect");
-
-                    let stats = client
-                        .connection_stats()
-                        .await
-                        .expect("Should always have connection stats");
-
-                    assert!(
-                        stats.path.cwnd < LARGE_CWND,
-                        "default cwnd ({}) should be < large initial_cwnd ({}); \
-                         if flaky, BBR grew too fast — increase LARGE_CWND",
-                        stats.path.cwnd,
-                        LARGE_CWND,
-                    );
-                }))
-                .await
-                .expect("Test task failed");
-        }
-    }
-
-    #[tokio::test]
-    async fn connection_failed_passes_none_for_initial_cwnd() {
-        let (tx, rx) = mpsc::channel(2);
-        let captured_cwnd = Arc::new(Mutex::new(Vec::new()));
-        let factory = Arc::new(CapturingFactory {
-            rx: rx.into(),
-            captured_cwnd: captured_cwnd.clone(),
-        });
-
-        // Initial client (connection_stats not called in ConnectionFailed path)
-        tx.send(Ok(MockClient::new()))
-            .await
-            .expect("should create initial client");
-
-        // Regenerated client
-        tx.send(Ok(MockClient::new()))
-            .await
-            .expect("should create regenerated client");
-
-        let container = ClientContainer::new(factory, make_config())
-            .await
-            .expect("factory create");
-        let epoch = container.epoch();
-
-        let did_regen = container
-            .regenerate_client(epoch, GenerateClientReason::ConnectionFailed)
-            .await
-            .expect("regenerate should work");
-        assert!(did_regen);
-
-        let calls = captured_cwnd.lock().unwrap();
-        // calls[0] is the initial ClientContainer::new() call, calls[1] is the regeneration
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0], None, "initial client should not have cwnd set");
-        assert_eq!(
-            calls[1], None,
-            "ConnectionFailed should not forward the failed connection's cwnd"
-        );
     }
 }

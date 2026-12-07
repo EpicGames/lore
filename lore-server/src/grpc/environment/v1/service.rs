@@ -5,12 +5,14 @@ use lore_proto::lore::environment::v1::Endpoint;
 use lore_proto::lore::environment::v1::Environment;
 use lore_proto::lore::environment::v1::EnvironmentGetRequest;
 use lore_proto::lore::environment::v1::EnvironmentGetResponse;
+use lore_proto::lore::environment::v1::Oidc;
 use lore_proto::lore::environment::v1::environment_service_server::EnvironmentService;
 use lore_storage::CompressionMode;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tracing::instrument;
+use tracing::warn;
 
 fn endpoint_to_proto(endpoint: &Option<lore_transport::Endpoint>) -> Option<Endpoint> {
     endpoint.as_ref().map(|endpoint| Endpoint {
@@ -20,12 +22,14 @@ fn endpoint_to_proto(endpoint: &Option<lore_transport::Endpoint>) -> Option<Endp
         revision_url: endpoint.revision_url.clone().unwrap_or_default(),
         lock_url: endpoint.lock_url.clone().unwrap_or_default(),
         notification_url: endpoint.notification_url.clone().unwrap_or_default(),
+        user_url: endpoint.user_url.clone().unwrap_or_default(),
     })
 }
 
 fn config_to_proto(config: &Option<lore_revision::environment::Config>) -> Option<Config> {
     config.as_ref().map(|config| Config {
         max_query_batch: config.max_query_batch.unwrap_or_default() as u32,
+        max_lock_batch: config.max_lock_batch.unwrap_or_default() as u32,
         compression_mode: config.compression_mode.as_ref().map(|mode| {
             let v1_mode = match mode {
                 CompressionMode::NotSpecified => {
@@ -35,7 +39,10 @@ fn config_to_proto(config: &Option<lore_revision::environment::Config>) -> Optio
                     lore_proto::lore::environment::v1::CompressionMode::NoCompression
                 }
                 CompressionMode::Lz4 => lore_proto::lore::environment::v1::CompressionMode::Lz4,
-                CompressionMode::Oodle => lore_proto::lore::environment::v1::CompressionMode::Oodle,
+                CompressionMode::Oodle => {
+                    warn!("Env config compression mode overridden from Oodle to Zstd");
+                    lore_proto::lore::environment::v1::CompressionMode::Zstd
+                }
                 CompressionMode::Zstd => lore_proto::lore::environment::v1::CompressionMode::Zstd,
             };
             v1_mode as i32
@@ -43,12 +50,29 @@ fn config_to_proto(config: &Option<lore_revision::environment::Config>) -> Optio
     })
 }
 
+fn oidc_to_proto(oidc: &lore_transport::Oidc) -> Oidc {
+    Oidc {
+        issuer: oidc.issuer.clone(),
+        client_id: oidc.client_id.clone(),
+        scopes: oidc.scopes.clone(),
+        preferred: oidc.preferred,
+        resource_template: oidc.resource_template.clone().unwrap_or_default(),
+        scope_template: oidc.scope_template.clone().unwrap_or_default(),
+        token_exchange_issuer: oidc.token_exchange_issuer.clone().unwrap_or_default(),
+        client_credentials_scopes: oidc.client_credentials_scopes.clone(),
+        // `identity_claim` (8) is deprecated and left empty.
+        ..Default::default()
+    }
+}
+
+#[lore_macro::test_pub]
 fn environment_to_proto(
     environment: &lore_revision::environment::EnvironmentConfig,
 ) -> Environment {
     Environment {
         endpoint: endpoint_to_proto(&environment.endpoint),
         config: config_to_proto(&environment.config),
+        oidc: environment.oidc.as_ref().map(oidc_to_proto),
     }
 }
 
@@ -90,19 +114,5 @@ impl EnvironmentService for LoreEnvironmentV1Service {
         Ok(Response::new(EnvironmentGetResponse {
             environment: Some(self.environment.clone()),
         }))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use lore_proto::lore::environment::v1::environment_service_server::EnvironmentServiceServer;
-
-    use super::*;
-
-    #[allow(dead_code)]
-    fn assert_implements_trait(
-        service: LoreEnvironmentV1Service,
-    ) -> EnvironmentServiceServer<LoreEnvironmentV1Service> {
-        EnvironmentServiceServer::new(service)
     }
 }

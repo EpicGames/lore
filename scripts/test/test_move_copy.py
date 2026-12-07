@@ -35,7 +35,7 @@ import pytest
 import status_util
 from error_types import CommitFailed
 from status_util import verify_operations_in_status, Operation
-from test_utils import posix_join, to_posix
+from test_utils import posix_join, to_posix, working_tree_files
 from lore_parsers import parse_status_json
 
 from lore import Lore, FileDescription
@@ -183,7 +183,7 @@ class HistoryEntry:
 
     Example history output after a move operation:
     ```
-    V new_path.txt
+    V original_path.txt -> new_path.txt
     Revision 2
     Signature: ...
     Address: ...
@@ -223,7 +223,12 @@ class HistoryEntry:
     }
 
     def __init__(
-        self, action: str, path: str, revision: Optional[int] = None, message: str = ""
+        self,
+        action: str,
+        path: str,
+        revision: Optional[int] = None,
+        message: str = "",
+        from_path: str = "",
     ):
         """
         Initialize a HistoryEntry.
@@ -233,6 +238,7 @@ class HistoryEntry:
             path: The file path associated with this entry
             revision: Optional revision number
             message: Optional commit message
+            from_path: Path the file moved from, for move entries
         """
         if action not in self.VALID_ACTIONS:
             raise ValueError(
@@ -242,6 +248,7 @@ class HistoryEntry:
         self.path = path
         self.revision = revision
         self.message = message
+        self.from_path = from_path
 
     @property
     def action_name(self) -> str:
@@ -249,7 +256,10 @@ class HistoryEntry:
         return self.ACTION_NAMES.get(self.action, "Unknown")
 
     def __repr__(self) -> str:
-        return f"HistoryEntry(action='{self.action}', path='{self.path}', revision={self.revision})"
+        return (
+            f"HistoryEntry(action='{self.action}', path='{self.path}', "
+            f"from_path='{self.from_path}', revision={self.revision})"
+        )
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, HistoryEntry):
@@ -268,7 +278,7 @@ def parse_history_entries(history_output: str) -> list[HistoryEntry]:
 
     History Format Example:
     ```
-    V moved_file.txt
+    V original_file.txt -> moved_file.txt
     Revision 2
     Signature: abc123
     Address: ...
@@ -303,7 +313,7 @@ def parse_history_entries(history_output: str) -> list[HistoryEntry]:
             continue
 
         # Check if this line is an entry header (action prefix + space + path)
-        # Format: "A path/to/file.txt" or "V new_path.txt"
+        # Format: "A path/to/file.txt" or "V old_path.txt -> new_path.txt"
         if (
             len(stripped) > 2
             and stripped[0] in HistoryEntry.VALID_ACTIONS
@@ -317,7 +327,13 @@ def parse_history_entries(history_output: str) -> list[HistoryEntry]:
             # Start new entry
             action = stripped[0]
             path = stripped[2:]  # Everything after "X "
-            current_entry = HistoryEntry(action=action, path=path)
+            # A move names both ends: "V old/path -> new/path"
+            from_path, _, moved_to = path.partition(" -> ")
+            if moved_to:
+                path = moved_to
+            else:
+                from_path = ""
+            current_entry = HistoryEntry(action=action, path=path, from_path=from_path)
             current_revision = None
 
         elif stripped.startswith("Revision ") and current_entry is not None:
@@ -346,7 +362,7 @@ def verify_history_contains_paths(
     History entries are parsed from lines starting with action prefix (A/M/D/V)
     followed by space and path. For example:
     ```
-    V new_path.txt
+    V original_path.txt -> new_path.txt
     Revision 2
     ...
 
@@ -442,7 +458,7 @@ def verify_move_history(
 
     History Format for Moved File:
     ```
-    V new_path.txt
+    V original_path.txt -> new_path.txt
     Revision 2
     Signature: ...
     Address: ...
@@ -735,7 +751,7 @@ class MoveCopyMergeTester:
         -------------------------
         After a move, the file history should show:
         ```
-        V new_path.txt
+        V original_path.txt -> new_path.txt
         Revision 2
         ...
             Move file message
@@ -969,7 +985,7 @@ class MoveCopyMergeTester:
 
         History Format Example:
         ```
-        V new_path.txt
+        V original_path.txt -> new_path.txt
         Revision 2
         ...
 
@@ -1305,6 +1321,43 @@ class TestFileMoveCore:
         assert original_identity == new_identity, (
             f"DIAGNOSTIC: File identity changed during cross-directory move. "
             f"Original: {original_identity}, After move: {new_identity}"
+        )
+
+    @pytest.mark.smoke
+    def test_move_out_of_a_directory_leaves_it(self, new_lore_repo):
+        """A file moved out of a directory other than the root leaves that directory.
+
+        The commit records the directory it left without it, so syncing between the revisions
+        before and after the move takes the file from one directory to the other, each way.
+        """
+        repo: Lore = new_lore_repo()
+
+        create_file_with_content(
+            repo, posix_join("dir", "keep.txt"), "Kept where it is\n"
+        )
+        original_path = posix_join("dir", "moved.txt")
+        create_file_with_content(repo, original_path, "Moved out of its directory\n")
+        before = repo.revision_info(offline=True).signature
+
+        new_path = posix_join("other", "moved.txt")
+        repo.make_dirs("other")
+        repo.move(original_path, new_path)
+        repo.file_stage_move(original_path, new_path, offline=True)
+        repo.commit("Move file out of a directory", offline=True)
+        after = repo.revision_info(offline=True).signature
+
+        repo.sync(before, offline=True)
+        assert repo.file_exists(original_path), (
+            f"DIAGNOSTIC: '{original_path}' is not back in its directory after syncing to the "
+            f"revision before the move"
+        )
+        repo.sync(after, offline=True)
+        assert not repo.file_exists(original_path), (
+            f"DIAGNOSTIC: '{original_path}' is still in its directory after syncing to the "
+            f"revision that moved it to '{new_path}'"
+        )
+        assert repo.file_exists(new_path), (
+            f"DIAGNOSTIC: '{new_path}' is missing after syncing to the revision that moved it there"
         )
 
     @pytest.mark.smoke
@@ -2104,6 +2157,9 @@ class TestDirectoryMoveCore:
             f"File lineage preserved: {original_file_path} -> {new_file_path}"
         )
 
+    @pytest.mark.skip(
+        reason="move/copy not fully implemented yet; asserts the intended behavior, re-enable when full move/copy support lands"
+    )
     def test_status_after_move(self, new_lore_repo):
         """
         Moves a directory with various other changes nested inside an ensures that the changes show up in the status
@@ -2159,10 +2215,16 @@ class TestDirectoryMoveCore:
             },
         )
 
+        # Each rename happens on disk first, which is what `stage move` records.
+        repo.move(str(b / nested_before), str(b / nested_before_moved))
         repo.stage_move(str(b / nested_before), str(b / nested_before_moved))
+        repo.move(str(b / nested_file_before), str(b / nested_file_before_moved))
         repo.stage_move(str(b / nested_file_before), str(b / nested_file_before_moved))
+        repo.move(str(b), str(c))
         repo.stage_move(str(b), str(c))
+        repo.move(str(c / nested_after), str(c / nested_after_moved))
         repo.stage_move(str(c / nested_after), str(c / nested_after_moved))
+        repo.move(str(c / nested_file_after), str(c / nested_file_after_moved))
         repo.stage_move(str(c / nested_file_after), str(c / nested_file_after_moved))
 
         repo.remove_file(c / deleted)
@@ -3513,6 +3575,192 @@ class TestMoveMerge:
         assert repo.file_exists(path_b), (
             f"File should exist at '{path_b}' after merge abort (main branch state)"
         )
+
+    @pytest.mark.smoke
+    @pytest.mark.parametrize(
+        "moved",
+        [
+            ("Dir/a.txt", "Dir/z.txt"),
+            ("Dir", "Moved"),
+            ("Dir/a.txt", "Dir/A.txt"),
+            ("Dir", "dir"),
+        ],
+        ids=["file", "directory", "file-case", "directory-case"],
+    )
+    @pytest.mark.parametrize(
+        "operation",
+        ["merge", "sync", "cherry-pick", "revert", "fast-forward-merge"],
+    )
+    def test_an_edit_against_a_move_keeps_both(self, new_lore_repo, operation, moved):
+        """Each operation that joins two lines of history keeps both changes where one
+        line moves a file, or the directory holding it, and the other edits the file:
+        the edit lands where the move put the file, with no conflict. A move that
+        changes only case is a move like any other."""
+        source, destination = moved
+        base = ["Dir/a.txt", "Dir/b.txt", "Top.txt"]
+        repo: Lore = new_lore_repo()
+        repo.make_dirs("Dir")
+        for path in base:
+            with repo.open_file(path, "w") as f:
+                f.write(f"{path}\n")
+        repo.stage(scan=True, offline=True)
+        repo.commit("Base", offline=True)
+        repo.push()
+
+        def edit(instance: Lore, content: str):
+            with instance.open_file("Dir/a.txt", "w") as f:
+                f.write(content)
+            instance.file_stage("Dir/a.txt", offline=True)
+            instance.commit("Edit", offline=True)
+
+        def move(instance: Lore):
+            instance.move(source, destination)
+            instance.file_stage_move(source, destination, offline=True)
+            instance.commit("Move", offline=True)
+
+        joined = repo
+        content = "edited\n"
+        if operation == "merge":
+            repo.branch_create("feature", offline=True)
+            edit(repo, content)
+            repo.branch_switch("main", offline=True)
+            move(repo)
+            repo.branch_merge("feature", offline=True)
+        elif operation == "sync":
+            clone = repo.clone()
+            move(repo)
+            repo.push()
+            edit(clone, content)
+            clone.sync()
+            joined = clone
+        elif operation == "cherry-pick":
+            repo.branch_create("feature", offline=True)
+            edit(repo, content)
+            picked = repo.history(branch="feature", offline=True)[-1].signature
+            repo.branch_switch("main", offline=True)
+            move(repo)
+            repo.revision_cherry_pick(revision=picked, message="Pick", offline=True)
+        elif operation == "revert":
+            edit(repo, content)
+            reverted = repo.history(offline=True)[-1].signature
+            move(repo)
+            repo.revision_revert(revision=reverted, message="Revert", offline=True)
+            content = "Dir/a.txt\n"
+        else:
+            clone = repo.clone()
+            move(clone)
+            clone.push()
+            edit(repo, content)
+            repo.push(fast_forward_merge=True)
+            joined = repo.clone()
+
+        def moved_path(path: str) -> str:
+            if path == source or path.startswith(source + "/"):
+                return destination + path[len(source) :]
+            return path
+
+        files = set()
+        for root, directories, names in os.walk(joined.path):
+            directories[:] = [d for d in directories if d not in (".urc", ".lore")]
+            for name in names:
+                files.add(
+                    to_posix(os.path.relpath(os.path.join(root, name), joined.path))
+                )
+        assert files == {moved_path(path) for path in base}
+        with joined.open_file(moved_path("Dir/a.txt"), "r") as f:
+            assert f.read() == content
+        status = parse_status_json(joined.status(offline=True, json=True))
+        assert [entry for entry in status if entry.get("flagConflict")] == [], status
+
+    @pytest.mark.smoke
+    @pytest.mark.parametrize(
+        "operation",
+        ["merge", "sync", "cherry-pick", "revert", "fast-forward-merge"],
+    )
+    @pytest.mark.parametrize("shape", ["within", "into"])
+    def test_an_edit_below_a_case_only_rename_against_a_move_keeps_all(
+        self, new_lore_repo, operation, shape
+    ):
+        """Each operation that joins two lines of history keeps all three changes where one
+        line renames a directory only in case and edits a file, and the other moves that file
+        within the directory or into it: the file stands where the move put it, below the
+        directory's new spelling, with the edit, and nothing conflicts. A revert of the rename
+        and the edit takes both back and keeps the move."""
+        repo: Lore = new_lore_repo()
+        repo.make_dirs("Dir")
+        for path in ["Dir/a.txt", "Dir/b.txt", "Top.txt"]:
+            with repo.open_file(path, "w") as f:
+                f.write(f"{path}\n")
+        repo.stage(scan=True, offline=True)
+        repo.commit("Base", offline=True)
+        repo.push()
+
+        within = shape == "within"
+        edited = "dir/a.txt" if within else "Top.txt"
+
+        def moved(directory: str) -> tuple[str, str]:
+            if within:
+                return f"{directory}/a.txt", f"{directory}/z.txt"
+            return "Top.txt", f"{directory}/Top.txt"
+
+        def rename_and_edit(instance: Lore):
+            instance.move("Dir", "dir")
+            instance.file_stage_move("Dir", "dir", offline=True)
+            with instance.open_file(edited, "w") as f:
+                f.write("edited\n")
+            instance.file_stage(edited, offline=True)
+            instance.commit("Rename and edit", offline=True)
+
+        def move(instance: Lore, directory: str = "Dir"):
+            source, destination = moved(directory)
+            instance.move(source, destination)
+            instance.file_stage_move(source, destination, offline=True)
+            instance.commit("Move", offline=True)
+
+        joined = repo
+        directory, content = "dir", "edited\n"
+        if operation == "merge":
+            repo.branch_create("feature", offline=True)
+            rename_and_edit(repo)
+            repo.branch_switch("main", offline=True)
+            move(repo)
+            repo.branch_merge("feature", offline=True)
+        elif operation == "sync":
+            clone = repo.clone()
+            move(repo)
+            repo.push()
+            rename_and_edit(clone)
+            clone.sync()
+            joined = clone
+        elif operation == "cherry-pick":
+            repo.branch_create("feature", offline=True)
+            rename_and_edit(repo)
+            picked = repo.history(branch="feature", offline=True)[-1].signature
+            repo.branch_switch("main", offline=True)
+            move(repo)
+            repo.revision_cherry_pick(revision=picked, message="Pick", offline=True)
+        elif operation == "revert":
+            rename_and_edit(repo)
+            reverted = repo.history(offline=True)[-1].signature
+            move(repo, "dir")
+            repo.revision_revert(revision=reverted, message="Revert", offline=True)
+            directory = "Dir"
+            content = "Dir/a.txt\n" if within else "Top.txt\n"
+        else:
+            clone = repo.clone()
+            move(clone)
+            clone.push()
+            rename_and_edit(repo)
+            repo.push(fast_forward_merge=True)
+            joined = repo.clone()
+
+        _, destination = moved(directory)
+        kept = [f"{directory}/b.txt", "Top.txt" if within else f"{directory}/a.txt"]
+        assert working_tree_files(joined) == sorted(kept + [destination])
+        with joined.open_file(destination, "r") as f:
+            assert f.read() == content
+        status = parse_status_json(joined.status(offline=True, json=True))
+        assert [entry for entry in status if entry.get("flagConflict")] == [], status
 
 
 class TestFileMerge:

@@ -4,14 +4,26 @@ edition = "2024"
 version.workspace = true
 publish = false
 
+[lib]
+test = false
+
 [dependencies]
 async-trait = { workspace = true }
 tonic = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 lore-base = { workspace = true }
-lore-storage = { workspace = true }
 lore-revision = { workspace = true }
 lore-transport = { workspace = true }
 lore-error-set = { workspace = true }
+lore-macro = { workspace = true }
 lore-proto = { workspace = true }
+
+[features]
+test-util = []
+
+[dev-dependencies]
+lore-notification = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

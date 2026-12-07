@@ -24,6 +24,8 @@ pub struct RpmallocGlobalStatistics {
     pub decommitted: usize,
     pub active: usize,
     pub active_peak: usize,
+    pub huge_alloc: usize,
+    pub huge_alloc_peak: usize,
     pub heap_count: usize,
 }
 
@@ -65,6 +67,9 @@ unsafe extern "C" {
     pub(crate) fn rpmalloc_heap_statistics(heap: *mut std::ffi::c_void) -> RpmallocHeapStatistics;
     #[link_name = "rpmalloc_global_statistics"]
     pub(crate) fn rpmalloc_global_statistics_ffi(stats: *mut RpmallocGlobalStatistics);
+    pub(super) fn rpmalloc_thread_idle_begin();
+    pub(super) fn rpmalloc_thread_idle_end();
+    pub(super) fn rpmalloc_reap_idle_heaps(min_idle_ms: u32, max_heaps: u32) -> usize;
 }
 
 pub(crate) struct RpmallocAllocator;
@@ -112,6 +117,29 @@ unsafe impl GlobalAlloc for RpmallocAllocator {
 
 pub(crate) static RPMALLOC_ALLOCATOR: RpmallocAllocator = RpmallocAllocator;
 
+#[cfg(feature = "test-util")]
+thread_local! {
+    static HEAP_LOCK_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `wait` the next time this thread waits for a private heap's lock, inside the wait, with
+/// tracking suspended, before the thread blocks.
+#[cfg(feature = "test-util")]
+pub fn on_next_heap_lock_wait(wait: impl FnOnce() + 'static) {
+    HEAP_LOCK_WAIT.with(|armed| *armed.borrow_mut() = Some(Box::new(wait)));
+}
+
+/// Runs the callback [`on_next_heap_lock_wait`] armed on this thread, if any.
+#[cfg(feature = "test-util")]
+fn heap_lock_wait() {
+    // A thread can allocate after its thread-locals are destroyed, so `with` would panic there.
+    if let Ok(Some(wait)) = HEAP_LOCK_WAIT.try_with(|armed| armed.borrow_mut().take()) {
+        wait();
+    }
+}
+
+#[lore_macro::test_pub]
 #[derive(Default)]
 pub struct RpmallocHeapAllocator {
     pub(crate) heap: parking_lot::Mutex<*mut std::ffi::c_void>,
@@ -132,27 +160,45 @@ impl Drop for RpmallocHeapAllocator {
     }
 }
 
+impl RpmallocHeapAllocator {
+    /// Locks the heap. Waiting for the lock parks the thread, and parking allocates `parking_lot`'s
+    /// global wait table the first time any thread parks and when a thread's first park outgrows
+    /// it. Those allocations are `parking_lot`'s own, so a wait runs untracked. An uncontended lock
+    /// is taken without touching the tracking state.
+    fn lock_heap(&self) -> parking_lot::MutexGuard<'_, *mut std::ffi::c_void> {
+        if let Some(heap) = self.heap.try_lock() {
+            return heap;
+        }
+        tracking::untracked(|| {
+            #[cfg(feature = "test-util")]
+            heap_lock_wait();
+            self.heap.lock()
+        })
+    }
+}
+
 unsafe impl GlobalAlloc for RpmallocHeapAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe {
-            let mut heap = self.heap.lock();
+            let mut heap = self.lock_heap();
             if heap.is_null() {
                 *heap = rpmalloc_heap_acquire();
             }
             rpmalloc_heap_aligned_alloc(*heap, layout.align(), layout.size())
         };
-        if TRACKING_ALLOCATIONS.load(Ordering::Relaxed) && !ptr.is_null() {
-            tracking::track_alloc(ptr.cast(), layout.size());
+        let tracking = TRACKING_ALLOCATIONS.load(Ordering::Relaxed);
+        if tracking != 0 && !ptr.is_null() {
+            tracking::track_alloc(tracking, ptr.cast(), layout.size());
         }
         ptr.cast()
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-        if TRACKING_ALLOCATIONS.load(Ordering::Relaxed) && !ptr.is_null() {
+        if (TRACKING_ALLOCATIONS.load(Ordering::Relaxed) & tracking::TRACK) != 0 && !ptr.is_null() {
             tracking::track_dealloc(ptr);
         }
         unsafe {
-            let heap = self.heap.lock();
+            let heap = self.lock_heap();
             if !heap.is_null() {
                 rpmalloc_heap_free(*heap, ptr.cast::<std::ffi::c_void>());
             }
@@ -161,21 +207,22 @@ unsafe impl GlobalAlloc for RpmallocHeapAllocator {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe {
-            let mut heap = self.heap.lock();
+            let mut heap = self.lock_heap();
             if heap.is_null() {
                 *heap = rpmalloc_heap_acquire();
             }
             rpmalloc_heap_aligned_zalloc(*heap, layout.align(), layout.size())
         };
-        if TRACKING_ALLOCATIONS.load(Ordering::Relaxed) && !ptr.is_null() {
-            tracking::track_alloc(ptr.cast(), layout.size());
+        let tracking = TRACKING_ALLOCATIONS.load(Ordering::Relaxed);
+        if tracking != 0 && !ptr.is_null() {
+            tracking::track_alloc(tracking, ptr.cast(), layout.size());
         }
         ptr.cast()
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_ptr = unsafe {
-            let mut heap = self.heap.lock();
+            let mut heap = self.lock_heap();
             if heap.is_null() {
                 *heap = rpmalloc_heap_acquire();
             }
@@ -188,8 +235,9 @@ unsafe impl GlobalAlloc for RpmallocHeapAllocator {
                 0,
             )
         };
-        if TRACKING_ALLOCATIONS.load(Ordering::Relaxed) {
-            tracking::track_realloc(ptr, new_ptr.cast(), layout.size());
+        let tracking = TRACKING_ALLOCATIONS.load(Ordering::Relaxed);
+        if tracking != 0 {
+            tracking::track_realloc(tracking, ptr, new_ptr.cast(), layout.size());
         }
         new_ptr.cast()
     }

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use lore_error_set::prelude::*;
-use serde::Deserialize;
 use serde::Serialize;
 
 use crate::errors::*;
@@ -11,12 +10,11 @@ use crate::event;
 use crate::lore::Address;
 use crate::repository::RepositoryContext;
 use crate::state;
-use crate::store::StoreMatch;
 use crate::util::path::RelativePath;
 
 /// Data for the event reporting the stored representation of file content.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreFileDumpEventData {
     /// Address of the content.
@@ -33,6 +31,8 @@ pub struct LoreFileDumpEventData {
 
 #[error_set]
 pub enum DumpError {
+    Cancelled,
+    LinkPinsDiverge,
     AddressNotFound,
     Disconnected,
     InvalidArguments,
@@ -79,9 +79,10 @@ pub enum DumpError {
     MissingIdentity,
 }
 
-impl crate::event::EventError for DumpError {}
-
-pub async fn dump_file(repository: Arc<RepositoryContext>, path: String) -> Result<(), DumpError> {
+pub(crate) async fn dump_file(
+    repository: Arc<RepositoryContext>,
+    path: String,
+) -> Result<(), DumpError> {
     let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
         .forward::<DumpError>("invalid path")?;
 
@@ -94,36 +95,42 @@ pub async fn dump_file(repository: Arc<RepositoryContext>, path: String) -> Resu
         .flatten()
         .unwrap_or(current_revision);
 
-    let state = state::State::deserialize(repository.clone(), staged_revision)
-        .await
-        .forward::<DumpError>("deserializing state")?;
+    let state =
+        state::State::deserialize_staged(repository.clone(), staged_revision, current_revision)
+            .await
+            .forward::<DumpError>("deserializing state")?;
 
-    let node_link = state
-        .find_node_link(repository.clone(), relative_path.as_str())
+    let found = state
+        .locate_node(repository.clone(), relative_path.as_str())
         .await
         .forward::<DumpError>("invalid node")?;
 
-    if !node_link.is_valid() {
+    if !found.is_valid() {
         return Err(DumpError::internal("invalid node"));
     }
 
-    let node = state
-        .node(repository.clone(), node_link.node)
-        .await
-        .forward::<DumpError>("invalid node")?;
-
-    dump_address(repository, node.address).await?;
+    let held = found.held((repository, state));
+    let node = held.read().await.forward::<DumpError>("invalid node")?;
+    dump_address(held.repository().clone(), node.address).await?;
 
     Ok(())
 }
 
-pub async fn dump_address(
+/// Boxed version of [`dump_file`] for cross-crate use.
+pub fn dump_file_boxed(
+    repository: Arc<RepositoryContext>,
+    path: String,
+) -> crate::BoxFuture<'static, Result<(), DumpError>> {
+    Box::pin(dump_file(repository, path))
+}
+
+pub(crate) async fn dump_address(
     repository: Arc<RepositoryContext>,
     address: Address,
 ) -> Result<(), DumpError> {
     let result = repository
         .immutable_store()
-        .query(repository.id, address, StoreMatch::MatchFull)
+        .get_metadata(repository.id, address)
         .await
         .forward::<DumpError>("querying fragment from immutable store")?;
 
@@ -137,4 +144,12 @@ pub async fn dump_address(
     .send();
 
     Ok(())
+}
+
+/// Boxed version of [`dump_address`] for cross-crate use.
+pub fn dump_address_boxed(
+    repository: Arc<RepositoryContext>,
+    address: Address,
+) -> crate::BoxFuture<'static, Result<(), DumpError>> {
+    Box::pin(dump_address(repository, address))
 }

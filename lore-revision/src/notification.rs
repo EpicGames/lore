@@ -5,14 +5,16 @@ use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use dashmap::DashMap;
+use lore_base::error::NotAuthenticated;
+use lore_base::error::NotAuthorized;
 use lore_base::types::LockResource;
 use lore_error_set::prelude::*;
 use lore_transport::Connection;
-use serde::Deserialize;
 use serde::Serialize;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::errors::is_refusal;
 use crate::interface::LoreArray;
 use crate::interface::LoreString;
 use crate::lore::Address;
@@ -21,15 +23,17 @@ use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore_debug;
 use crate::repository::RepositoryContext;
+use crate::runtime::Cancellation;
 
 #[error_set]
-pub enum NotificationError {}
-
-impl crate::event::EventError for NotificationError {}
+pub enum NotificationError {
+    NotAuthenticated,
+    NotAuthorized,
+}
 
 /// Data for a notification that a branch received a new revision.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreNotificationBranchPushedEventData {
     /// Hash of the pushed revision.
@@ -44,7 +48,7 @@ pub struct LoreNotificationBranchPushedEventData {
 
 /// Data for a notification that a branch was created.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreNotificationBranchCreatedEventData {
     /// Identifier of the created branch.
@@ -53,16 +57,30 @@ pub struct LoreNotificationBranchCreatedEventData {
 
 /// Data for a notification that a branch was deleted.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreNotificationBranchDeletedEventData {
     /// Identifier of the deleted branch.
     pub branch: BranchId,
 }
 
+/// Data for a notification that a repository was renamed.
+#[repr(C)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LoreNotificationRepositoryRenamedEventData {
+    /// Name of the repository after the rename.
+    pub name: LoreString,
+    /// Name of the repository before the rename. Empty when the rename found the new name
+    /// already in place.
+    pub previous_name: LoreString,
+    /// Identifier of the user that renamed the repository.
+    pub user_id: LoreString,
+}
+
 /// Data for a notification that resources were locked.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreNotificationResourceLockedEventData {
     /// Identifier of the user that locked the resources.
@@ -75,7 +93,7 @@ pub struct LoreNotificationResourceLockedEventData {
 
 /// Data for a notification that resources were unlocked.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreNotificationResourceUnlockedEventData {
     /// Identifier of the user that unlocked the resources.
@@ -88,7 +106,7 @@ pub struct LoreNotificationResourceUnlockedEventData {
 
 /// Data for a notification carrying a text message.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreNotificationTextEventData {
     /// Text content of the notification.
@@ -97,7 +115,7 @@ pub struct LoreNotificationTextEventData {
 
 /// Data for a notification carrying binary content.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreNotificationBinaryDataEventData {
     /// Binary content of the notification.
@@ -106,7 +124,7 @@ pub struct LoreNotificationBinaryDataEventData {
 
 /// Data for a notification that a subscription to a repository was established.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreNotificationSubscribedEventData {
     /// Identifier of the subscribed repository.
@@ -115,7 +133,7 @@ pub struct LoreNotificationSubscribedEventData {
 
 /// Data for a notification that a subscription to a repository was removed.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreNotificationUnsubscribedEventData {
     /// Identifier of the unsubscribed repository.
@@ -133,9 +151,12 @@ pub trait NotificationService: Send + Sync {
 
 #[async_trait]
 pub trait NotificationClient {
+    /// Subscribes to `repository`, delivering its notifications to the current call's callback
+    /// until `stop` is cancelled or the stream ends.
     async fn subscribe_repository(
         self: Arc<Self>,
         repository: RepositoryId,
+        stop: CancellationToken,
     ) -> Result<NotificationSubscription, NotificationError>;
 }
 
@@ -151,6 +172,20 @@ impl NotificationSubscription {
             cancellation_token,
         }
     }
+
+    /// Whether the subscription is still listening for notifications.
+    ///
+    /// A subscription goes inactive when its client gives up on its own, for
+    /// example when the network drops and reconnecting keeps failing.
+    pub fn is_active(&self) -> bool {
+        !self.cancellation_token.is_cancelled() && !self.task.is_finished()
+    }
+
+    /// Cancel the subscription and wait for its task to finish.
+    async fn shutdown(self) {
+        self.cancellation_token.cancel();
+        let _ = self.task.await;
+    }
 }
 
 static NOTIFICATION_SUBSCRIBERS: OnceLock<DashMap<RepositoryId, NotificationSubscription>> =
@@ -160,16 +195,39 @@ fn notification_subscribers() -> &'static DashMap<RepositoryId, NotificationSubs
     NOTIFICATION_SUBSCRIBERS.get_or_init(DashMap::new)
 }
 
-/// Subscribe to notifications for the given repository
-pub async fn subscribe(repository: Arc<RepositoryContext>) -> Result<(), NotificationError> {
-    if notification_subscribers().contains_key(&repository.id) {
+/// Subscribe to notifications for the given repository, until an unsubscribe or until `ended` is
+/// cancelled. Does nothing where a subscription to the repository is in place, which `ended`
+/// then does not end.
+pub async fn subscribe(
+    repository: Arc<RepositoryContext>,
+    ended: Cancellation,
+) -> Result<(), NotificationError> {
+    if let Some(subscriber) = notification_subscribers().get(&repository.id)
+        && subscriber.is_active()
+    {
         return Ok(());
     }
 
-    let Ok(remote) = repository.remote().await else {
-        return Err(NotificationError::internal(
-            "notifications not available when offline",
-        ));
+    // A client that bailed out leaves its entry behind. Drop it so the caller
+    // can resubscribe without having to unsubscribe first.
+    if let Some((_, stale)) = notification_subscribers().remove(&repository.id) {
+        lore_debug!(
+            "Discarding inactive notification subscription for {}",
+            repository.id
+        );
+        stale.shutdown().await;
+    }
+
+    let remote = match repository.remote().await {
+        Ok(remote) => remote,
+        Err(err) if is_refusal(&err) => {
+            return Err(err).forward_any("connecting to remote for notifications");
+        }
+        Err(_) => {
+            return Err(NotificationError::internal(
+                "notifications not available when offline",
+            ));
+        }
     };
 
     let remote_url = remote.remote_url.to_string();
@@ -182,8 +240,14 @@ pub async fn subscribe(repository: Arc<RepositoryContext>) -> Result<(), Notific
         "Subscribe to repository notifications for {}",
         repository.id
     );
-    let subscriber = client.subscribe_repository(repository.id).await?;
-    let _previous = notification_subscribers().insert(repository.id, subscriber);
+    let subscriber = client
+        .subscribe_repository(repository.id, ended.child_token())
+        .await?;
+    // A concurrent subscribe may have won the race; stop its task rather than
+    // detaching it by dropping the join handle.
+    if let Some(previous) = notification_subscribers().insert(repository.id, subscriber) {
+        previous.shutdown().await;
+    }
     lore_debug!(
         "Subscribed to repository notifications for {}",
         repository.id
@@ -202,8 +266,7 @@ pub async fn unsubscribe(repository: Arc<RepositoryContext>) -> Result<(), Notif
 
     lore_debug!("Unsubscribing notification client from {}", repository.id);
 
-    subscriber.cancellation_token.cancel();
-    let _ = subscriber.task.await;
+    subscriber.shutdown().await;
 
     lore_debug!("Unsubscribed notification client from {}", repository.id);
 
@@ -236,6 +299,8 @@ pub fn register_notification_service(id: &str, service: Arc<dyn NotificationServ
     notification_service_registry().insert(id.to_string(), service);
 }
 
+/// Sends a repository's notifications to their subscribers. A caller can await a call where no
+/// deadline stops it, so each call must return promptly.
 #[async_trait]
 pub trait NotificationSender
 where
@@ -287,4 +352,19 @@ where
         revision_number: u64,
         ip_addr: Option<String>,
     );
+
+    /// Publishes a `RepositoryRenamed` event for `repository`.
+    ///
+    /// `previous_name` is empty when the rename found `name` already in place on the repository.
+    /// Subscribers may receive the same rename more than once when a caller repeats an interrupted
+    /// rename.
+    async fn repository_renamed(
+        &self,
+        _repository: RepositoryId,
+        _name: &str,
+        _previous_name: &str,
+        _user_id: &str,
+    ) {
+        // Default no-op keeps out-of-tree notification plugins building until they adopt it.
+    }
 }

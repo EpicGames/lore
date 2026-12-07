@@ -18,24 +18,62 @@
 //
 // Return values
 //
-// An operation function returns 0 on success and a non-zero value on error.
-// For a function that takes a callback, the error event passed to the callback
-// gives more information.
+// An operation function returns 0 on success and the error's code, a
+// lore_error_code_t value, on failure. For a function that takes a callback, the
+// Complete event carries the same code in status, and the error's message and
+// trace in error.
 //
 // Strings
 //
-// A string the library produces is a NUL-terminated buffer. A string carried
-// inside an event is valid only while the callback runs; copy its bytes to keep
-// them after the callback returns. A string the caller passes in must be valid
-// UTF-8, which the library does not check. The library copies the bytes, so the
-// caller may free the string once the call returns. See lore_string_t for the
-// layout of the type.
+// A non-empty string the library produces is a NUL-terminated buffer. An empty
+// one is a NULL pointer with length 0, so read length before the pointer. A
+// string carried inside an event is valid only while the callback runs; copy its
+// bytes to keep them after the callback returns. A string the caller passes in
+// must be valid UTF-8: the library checks every string an operation carries
+// before it starts the call, and fails the whole call with error code 3 (invalid
+// arguments) naming the offending field if any of them is not. The library copies
+// the bytes, so the caller may free the string once the call returns. See
+// lore_string_t for the layout of the type.
 //
 // Argument lifetime
 //
 // The library copies argument data before it starts the call. The caller may
 // free or reuse the argument memory once the call returns. This holds for
-// synchronous and asynchronous calls.
+// synchronous and asynchronous calls, except for a buffer the caller lends to
+// the call: the memory a lore_bytes_t names for the library to read, and the
+// memory a lore_bytes_mut_t names for it to write. A lent buffer stays the
+// caller's to keep valid until the call delivers COMPLETE, for a cancelled call
+// as for any other. A synchronous call hands it back when it returns.
+//
+// Every call delivers COMPLETE, then END, to its callback, exactly once each. By
+// COMPLETE, the call's own work has ended, except the delivery of a
+// notification subscription: see lore_notification_subscribe. Work the library
+// goes on with for itself, such as a delayed flush of the stores, can run on
+// after it.
+//
+// Cancellation
+//
+// A call is cancelled through the cancel token in its lore_global_args_t: see
+// lore_cancel_token_create and lore_cancel. A cancelled call completes with
+// LORE_ERROR_CODE_CANCELLED. A function whose reference says "This call does
+// not take a cancel." runs to its end whatever its token says. A function
+// whose reference says "This call does not take a cancel yet." completes at
+// once as cancelled when its token is cancelled before it starts, and otherwise
+// runs to its end and reports its own status. A call that completes as
+// cancelled before it starts sends no per-item events.
+//
+// Call lore_shutdown once every call has completed: a synchronous call has
+// returned, and an asynchronous one has delivered END. lore_shutdown cancels
+// the calls still running and reports whether they all ended: see
+// lore_shutdown.
+//
+// Structures
+//
+// Zero every byte of a structure before passing it to the library, padding
+// included, as memset does, then set the fields the call uses. A field left
+// zero selects the default its documentation names. A release can add a field
+// in a structure's padding, which code built against an earlier header leaves
+// unset: such code keeps its behavior only where it zeroed every byte.
 //
 // See lore_event_callback_config_t for how callbacks work.
 
@@ -48,7 +86,32 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define LORE_INTERFACE_VERSION "0.8.4-nightly"
+#define LORE_INTERFACE_VERSION "0.15.1-nightly"
+
+// The kind of value held by a metadata entry.
+//
+// This is both the tag a caller passes across the API and the tag written into
+// a stored metadata buffer — the same type, so the two cannot drift apart.
+//
+// There is deliberately no zero value: a zero-initialized field has not chosen
+// a type and must not be passed as one.
+typedef enum lore_metadata_type_t {
+  // A content address: 48 bytes, the 32-byte hash followed by the 16-byte
+  // context.
+  LORE_METADATA_TYPE_ADDRESS = 1,
+  // A boolean: exactly one byte, where any non-zero value is true.
+  LORE_METADATA_TYPE_BOOLEAN = 2,
+  // A context identifier: 16 raw bytes.
+  LORE_METADATA_TYPE_CONTEXT = 3,
+  // A content hash: 32 raw bytes.
+  LORE_METADATA_TYPE_HASH = 4,
+  // An unsigned 64-bit integer: 8 bytes, little-endian.
+  LORE_METADATA_TYPE_NUMERIC = 5,
+  // Text: UTF-8 bytes, not terminated.
+  LORE_METADATA_TYPE_STRING = 6,
+  // Raw bytes of any length.
+  LORE_METADATA_TYPE_BINARY = 255,
+} lore_metadata_type_t;
 
 // Severity level of a log message.
 typedef enum lore_log_level_t {
@@ -88,6 +151,54 @@ typedef enum lore_file_action_t {
   LORE_FILE_ACTION_COPY = 4,
 } lore_file_action_t;
 
+// Staged change to a link itself, as opposed to content inside it.
+typedef enum lore_link_staged_state_t {
+  // The link carries no staged change.
+  LORE_LINK_STAGED_STATE_NONE = 0,
+  // The link was added and is not committed yet.
+  LORE_LINK_STAGED_STATE_ADDED = 1,
+  // The link was removed and the removal is not committed yet.
+  LORE_LINK_STAGED_STATE_REMOVED = 2,
+  // The link's pin was changed and is not committed yet.
+  LORE_LINK_STAGED_STATE_MODIFIED = 3,
+} lore_link_staged_state_t;
+
+// The VFS that serves the working tree of a registered instance. Its values aren't those of
+// `lore_vfs_type_t`. Here 0 is unknown and 1 is none. In `lore_vfs_type_t`, 0 is none.
+typedef enum lore_repository_instance_vfs_t {
+  // The VFS isn't known, and no read failed. One of these holds:
+  // - The registration names no instance. The event's `instance_id` is zero.
+  // - The instance's path no longer exists, and nothing names a VFS for the instance. The
+  //   instance may have been an ordinary instance or a virtual instance.
+  LORE_REPOSITORY_INSTANCE_VFS_UNKNOWN = 0,
+  // No VFS: an ordinary instance, whose working tree is a directory on disk
+  LORE_REPOSITORY_INSTANCE_VFS_NONE = 1,
+  // SWFS
+  LORE_REPOSITORY_INSTANCE_VFS_SWFS = 2,
+  // FUSE
+  LORE_REPOSITORY_INSTANCE_VFS_FUSE = 3,
+  // The VFS can't be read. A `LORE_EVENT_LOG` warning gives the reason. One of these holds:
+  // - Lore can't tell whether the instance has an external directory. For example, the
+  //   external root is unavailable, or a move of it is under way or interrupted.
+  // - The config in the instance's external directory can't be read or parsed.
+  LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE = 4,
+} lore_repository_instance_vfs_t;
+
+// Whether a registered instance is mounted.
+typedef enum lore_repository_instance_mount_state_t {
+  // Lore can't tell whether the instance is mounted. One of these holds:
+  // - The registration names no instance. The event's `instance_id` is zero.
+  // - The process that ran the call keeps no record of mounts, and the instance's VFS is
+  //   SWFS, FUSE, unknown or unreadable. Only the Lore service keeps a record of mounts. A
+  //   Lore service whose start failed to set up that record keeps none.
+  LORE_REPOSITORY_INSTANCE_MOUNT_STATE_UNKNOWN = 0,
+  // The Lore service that ran the call records a mount of the instance
+  LORE_REPOSITORY_INSTANCE_MOUNT_STATE_MOUNTED = 1,
+  // The Lore service that ran the call records no mount of the instance, or the instance is
+  // an ordinary instance, which has no mount
+  LORE_REPOSITORY_INSTANCE_MOUNT_STATE_NOT_MOUNTED = 2,
+} lore_repository_instance_mount_state_t;
+
 // The kind of a tracked node.
 typedef enum lore_node_type_t {
   // A directory.
@@ -98,37 +209,293 @@ typedef enum lore_node_type_t {
   LORE_NODE_TYPE_LINK = 2,
 } lore_node_type_t;
 
-// Small discriminator enum for per-item terminal events in the
-// content-addressed storage API.
-//
-// Narrower than the general library error code — events emitted per
-// put/get/copy/etc. item embed this code so a caller can branch on the
-// common cases cheaply without parsing the companion `LORE_EVENT_ERROR`
-// detail. Variants overlap with the general library error code where they
-// share a meaning.
+// What a revision specifier names on a branch.
+typedef enum lore_revision_resolve_target_t {
+  // A revision by its number on the branch.
+  LORE_REVISION_RESOLVE_TARGET_NUMBER = 1,
+  // The latest revision of the branch.
+  LORE_REVISION_RESOLVE_TARGET_LATEST = 2,
+  // A revision by its whole hash signature, taken on the branch.
+  LORE_REVISION_RESOLVE_TARGET_SIGNATURE = 3,
+} lore_revision_resolve_target_t;
+
+// The error codes Lore reports, each named after the error that carries it: the values of a
+// `Complete` event's `status`, of a synchronous call's return value and of
+// `lore_error_detail_t.error_code`.
 //
 typedef enum lore_error_code_t {
   // No error; the operation succeeded.
   LORE_ERROR_CODE_NONE = 0,
   // The arguments supplied to the operation were invalid.
-  LORE_ERROR_CODE_INVALID_ARGUMENTS = 1,
-  // A content-addressable object could not be found in any store.
-  LORE_ERROR_CODE_ADDRESS_NOT_FOUND = 2,
-  // An internal error occurred.
-  LORE_ERROR_CODE_INTERNAL = 3,
+  LORE_ERROR_CODE_INVALID_ARGUMENTS = 3,
+  // A path is not valid.
+  LORE_ERROR_CODE_INVALID_PATH = 4,
+  // An address is not valid.
+  LORE_ERROR_CODE_INVALID_ADDRESS = 5,
+  // A path does not name a link.
+  LORE_ERROR_CODE_NOT_A_LINK = 6,
+  // A path does not name a layer.
+  LORE_ERROR_CODE_NOT_A_LAYER = 7,
+  // A node was reached as the child of a node that is not its parent.
+  LORE_ERROR_CODE_INVALID_NODE_HIERARCHY = 8,
+  // The operation is not supported.
+  LORE_ERROR_CODE_NOT_SUPPORTED = 9,
+  // The caller is not authenticated.
+  LORE_ERROR_CODE_NOT_AUTHENTICATED = 16,
+  // The caller is not authorized to access the repository.
+  LORE_ERROR_CODE_NOT_AUTHORIZED = 17,
+  // No token is stored.
+  LORE_ERROR_CODE_TOKEN_NOT_FOUND = 18,
+  // The operation requires write access.
+  LORE_ERROR_CODE_WRITE_REQUIRED = 19,
+  // The connection to the server was lost.
+  LORE_ERROR_CODE_DISCONNECTED = 28,
+  // The remote could not be reached.
+  LORE_ERROR_CODE_NOT_CONNECTED = 29,
+  // The server is in maintenance mode.
+  LORE_ERROR_CODE_MAINTENANCE = 30,
   // The backing store is overloaded; the caller should retry later.
-  LORE_ERROR_CODE_SLOW_DOWN = 4,
+  LORE_ERROR_CODE_SLOW_DOWN = 31,
+  // No Lore service could be reached or started, so the operation did not run.
+  LORE_ERROR_CODE_SERVICE_UNAVAILABLE = 32,
+  // The caller cancelled the call, or left or timed out, so the operation stopped before its end.
+  LORE_ERROR_CODE_CANCELLED = 33,
+  // Nothing is staged for commit.
+  LORE_ERROR_CODE_NOTHING_STAGED = 40,
+  // The branch's latest revision has moved on; sync to bring in its new revisions.
+  LORE_ERROR_CODE_BRANCH_ADVANCED = 41,
+  // The branch history is divergent.
+  LORE_ERROR_CODE_DIVERGENT = 42,
+  // A path is still in conflict.
+  LORE_ERROR_CODE_CONFLICT = 43,
+  // Local modifications prevent the operation.
+  LORE_ERROR_CODE_LOCAL_MODIFICATIONS = 44,
+  // The resource is locked by someone else.
+  LORE_ERROR_CODE_LOCK_NOT_OWNED = 45,
+  // The new metadata is identical to the original.
+  LORE_ERROR_CODE_IDENTICAL_METADATA = 46,
+  // A protected branch can't be archived.
+  LORE_ERROR_CODE_DELETE_PROTECTED = 47,
+  // The current branch can't be archived.
+  LORE_ERROR_CODE_DELETE_CURRENT = 48,
+  // The repository's default branch can't be archived.
+  LORE_ERROR_CODE_DELETE_DEFAULT = 49,
+  // A mount the operation must change is busy.
+  LORE_ERROR_CODE_MOUNTS_BUSY = 51,
+  // The remote branch of a link has revisions the local branch does not.
+  LORE_ERROR_CODE_LINK_DIVERGENT = 52,
+  // The mounts of a linked repository disagree on their revision, branch or flags.
+  LORE_ERROR_CODE_LINK_PINS_DIVERGE = 53,
+  // A repository rename may have stopped after its checks passed; run it again to complete it.
+  LORE_ERROR_CODE_REPOSITORY_RENAME_INCOMPLETE = 54,
+  // The instance is in use by another command or process; retry later.
+  LORE_ERROR_CODE_WOULD_BLOCK = 55,
+  // The target repository is already used in a layer.
+  LORE_ERROR_CODE_ALREADY_LINKED = 56,
+  // The branch already exists.
+  LORE_ERROR_CODE_BRANCH_ALREADY_EXISTS = 57,
+  // A repository already exists at the path.
+  LORE_ERROR_CODE_REPOSITORY_ALREADY_EXISTS = 58,
+  // A resource the operation would create exists already, or one it would claim is held by
+  // another.
+  LORE_ERROR_CODE_ALREADY_EXISTS = 59,
+  // A requested item was not found.
+  LORE_ERROR_CODE_NOT_FOUND = 79,
+  // A content-addressable object could not be found in any store.
+  LORE_ERROR_CODE_ADDRESS_NOT_FOUND = 80,
+  // A payload could not be found with its hash.
+  LORE_ERROR_CODE_PAYLOAD_NOT_FOUND = 81,
+  // A file path could not be resolved to a tracked node or found in the file system.
+  LORE_ERROR_CODE_FILE_NOT_FOUND = 82,
+  // A node was not found.
+  LORE_ERROR_CODE_NODE_NOT_FOUND = 83,
+  // A link was not found.
+  LORE_ERROR_CODE_LINK_NOT_FOUND = 84,
+  // No link is mounted at the path.
+  LORE_ERROR_CODE_LINK_PATH_NOT_FOUND = 85,
+  // A layer was not found.
+  LORE_ERROR_CODE_LAYER_NOT_FOUND = 86,
+  // A branch was not found.
+  LORE_ERROR_CODE_BRANCH_NOT_FOUND = 87,
+  // A revision was not found.
+  LORE_ERROR_CODE_REVISION_NOT_FOUND = 88,
+  // A repository was not found.
+  LORE_ERROR_CODE_REPOSITORY_NOT_FOUND = 89,
+  // No shared store exists at the path.
+  LORE_ERROR_CODE_SHARED_STORE_NOT_FOUND = 90,
+  // A lock does not exist.
+  LORE_ERROR_CODE_LOCK_NOT_FOUND = 91,
+  // A plugin was not found.
+  LORE_ERROR_CODE_PLUGIN_NOT_FOUND = 92,
+  // No commit identity is configured.
+  LORE_ERROR_CODE_MISSING_IDENTITY = 110,
+  // No remote is configured.
+  LORE_ERROR_CODE_NO_REMOTE = 111,
+  // A plugin's configuration is not valid.
+  LORE_ERROR_CODE_PLUGIN_CONFIG_ERROR = 112,
+  // A plugin failed to initialize.
+  LORE_ERROR_CODE_PLUGIN_INIT_ERROR = 113,
+  // A size bound refused the operation, such as a name over its length bound.
+  LORE_ERROR_CODE_OVERSIZED = 118,
+  // A history search reached its maximum depth.
+  LORE_ERROR_CODE_MAX_HISTORY_SEARCH_DEPTH = 119,
+  // Compression would be inefficient.
+  LORE_ERROR_CODE_INEFFICIENT_COMPRESSION = 120,
+  // Lore has been shut down.
+  LORE_ERROR_CODE_SHUT_DOWN = 193,
+  // Calls are still running, so the library was not shut down.
+  LORE_ERROR_CODE_CALLS_STILL_RUNNING = 194,
+  // Shutdown was called from inside an event callback.
+  LORE_ERROR_CODE_SHUT_DOWN_IN_CALLBACK = 195,
+  // An internal error occurred.
+  LORE_ERROR_CODE_INTERNAL = -1,
 } lore_error_code_t;
 
-// The kind of value held by a metadata entry.
-typedef enum lore_metadata_type_t {
-  // A block of raw bytes.
-  LORE_METADATA_TYPE_BINARY = 0,
-  // An unsigned integer value.
-  LORE_METADATA_TYPE_NUMERIC = 1,
-  // A string value.
-  LORE_METADATA_TYPE_STRING = 2,
-} lore_metadata_type_t;
+// Whether the external root of a global data directory can be used.
+typedef enum lore_external_root_state_t {
+  // The root can be used.
+  LORE_EXTERNAL_ROOT_STATE_AVAILABLE = 0,
+  // The root can't be used.
+  LORE_EXTERNAL_ROOT_STATE_UNAVAILABLE = 1,
+  // A move of the root is under way, or was interrupted.
+  LORE_EXTERNAL_ROOT_STATE_INTERRUPTED = 2,
+} lore_external_root_state_t;
+
+// What a range of lines resolved to, or why it did not resolve.
+//
+// An outcome is named the same way wherever it is reported, as
+// `binary-in-history` rather than `binaryInHistory`.
+typedef enum lore_file_audit_outcome_t {
+  // Resolved to the revision that last changed the lines.
+  LORE_FILE_AUDIT_OUTCOME_ATTRIBUTED = 0,
+  // Differs on disk from the revision the audit read, so no revision holds it.
+  LORE_FILE_AUDIT_OUTCOME_UNCOMMITTED = 1,
+  // The revision budget ran out before the lines resolved.
+  LORE_FILE_AUDIT_OUTCOME_BUDGET_EXHAUSTED = 2,
+  // A version the walk had to compare no longer holds its content, the
+  // address it is stored at surviving the payload.
+  LORE_FILE_AUDIT_OUTCOME_OBLITERATED = 3,
+  // A version the walk had to compare holds binary content, which cannot be
+  // compared line by line.
+  LORE_FILE_AUDIT_OUTCOME_BINARY_IN_HISTORY = 4,
+  // The chain continues in a linked repository that is unauthorized or out
+  // of reach.
+  LORE_FILE_AUDIT_OUTCOME_LINK_UNAVAILABLE = 5,
+  // A version the walk had to compare is not held locally, and the instance
+  // reads its local store alone.
+  LORE_FILE_AUDIT_OUTCOME_CONTENT_UNAVAILABLE = 6,
+  // The walk ended with an error before it reached the lines. The error
+  // arrives on the completion event.
+  LORE_FILE_AUDIT_OUTCOME_UNRESOLVED = 7,
+} lore_file_audit_outcome_t;
+
+// Phase of an instance delete operation.
+typedef enum lore_repository_instance_delete_phase_t {
+  // Unmounting the instance, an SWFS instance or a virtual clone
+  LORE_REPOSITORY_INSTANCE_DELETE_PHASE_UNMOUNTING = 0,
+  // Removing instance keys from mutable store
+  LORE_REPOSITORY_INSTANCE_DELETE_PHASE_DEREGISTERING = 1,
+  // Deleting external directories or repository directory
+  LORE_REPOSITORY_INSTANCE_DELETE_PHASE_DELETING_FILES = 2,
+} lore_repository_instance_delete_phase_t;
+
+// How an instance clone is made, as decided before the clone writes anything.
+typedef enum lore_repository_instance_clone_method_t {
+  // The clone shares the instance's data blocks, costing filesystem metadata, not content
+  LORE_REPOSITORY_INSTANCE_CLONE_METHOD_SHARES_BLOCKS = 0,
+  // The clone copies the instance's files
+  LORE_REPOSITORY_INSTANCE_CLONE_METHOD_COPIES_BYTES = 1,
+  // The instance cannot be cloned to the destination
+  LORE_REPOSITORY_INSTANCE_CLONE_METHOD_UNSUPPORTED = 2,
+} lore_repository_instance_clone_method_t;
+
+// Phase of an instance clone operation.
+typedef enum lore_repository_instance_clone_phase_t {
+  // Removing a directory an interrupted clone to the same destination left, named by the
+  // event's path, before the instance's lock is taken
+  LORE_REPOSITORY_INSTANCE_CLONE_PHASE_REMOVING_LEFTOVER = 0,
+  // Writing the instance's modified-time records back to disk
+  LORE_REPOSITORY_INSTANCE_CLONE_PHASE_WRITING_RECORDS = 1,
+  // Copying the instance's directory, sent again each event interval with the counts so far
+  LORE_REPOSITORY_INSTANCE_CLONE_PHASE_COPYING = 2,
+  // Giving the clone the instance's anchors, moving it to its path and registering it
+  LORE_REPOSITORY_INSTANCE_CLONE_PHASE_REGISTERING = 3,
+} lore_repository_instance_clone_phase_t;
+
+// Which side a divergent link row was settled to.
+typedef enum lore_link_pin_resolution_t {
+  // The row this branch held.
+  LORE_LINK_PIN_RESOLUTION_MINE = 0,
+  // The row the merged branch held.
+  LORE_LINK_PIN_RESOLUTION_THEIRS = 1,
+} lore_link_pin_resolution_t;
+
+// What decided a file's unmergeability.
+typedef enum lore_unmergeable_source_t {
+  // Neither the file nor the extension list: the file is mergeable.
+  LORE_UNMERGEABLE_SOURCE_NEITHER = 0,
+  // The file's own decision.
+  LORE_UNMERGEABLE_SOURCE_FILE = 1,
+  // An entry of the repository's extension list, matched by the file's name.
+  LORE_UNMERGEABLE_SOURCE_EXTENSION_LIST = 2,
+  // The file carries no decision of its own and the repository's extension list could not be
+  // read, so the file's unmergeability is unknown.
+  LORE_UNMERGEABLE_SOURCE_LIST_UNAVAILABLE = 3,
+} lore_unmergeable_source_t;
+
+// Which authentication path a client takes if a server advertises both its
+// gRPC auth service and an OIDC issuer. A path the server does not
+// advertise cannot be taken.
+typedef enum lore_auth_mode_t {
+  // Follow the server's preference: the OIDC path if the server marks it
+  // preferred, the gRPC path otherwise.
+  LORE_AUTH_MODE_AUTO = 0,
+  // The gRPC path, through the auth service at `auth_url`.
+  LORE_AUTH_MODE_GRPC = 1,
+  // The OIDC path, through the advertised OIDC issuer.
+  LORE_AUTH_MODE_OIDC = 2,
+} lore_auth_mode_t;
+
+// The unmergeability decision to give a file. There is deliberately no zero value: a
+// zero-initialized field has chosen no decision and must not be passed as one.
+typedef enum lore_unmergeable_decision_t {
+  // The file is unmergeable, whatever the repository's extension list says.
+  LORE_UNMERGEABLE_DECISION_UNMERGEABLE = 1,
+  // The file is mergeable, whatever the repository's extension list says.
+  LORE_UNMERGEABLE_DECISION_MERGEABLE = 2,
+  // The file carries no decision of its own, and the repository's extension list decides.
+  LORE_UNMERGEABLE_DECISION_AUTO = 3,
+} lore_unmergeable_decision_t;
+
+// Virtual File System type for repository operations.
+//
+// When not `None`, the `vfs` field causes the repository to create a Virtual File System
+// as the repository directory instead of materializing files directly on disk.
+typedef enum lore_vfs_type_t {
+  // Use no VFS, store all files using the regular file system
+  LORE_VFS_TYPE_NONE = 0,
+  // Use whichever VFS is suggested based on the user's environment
+  LORE_VFS_TYPE_DEFAULT = 1,
+  // Use SWFS as a VFS
+  LORE_VFS_TYPE_SWFS = 2,
+  // Use a Linux FUSE mount served by the Lore service as a VFS
+  LORE_VFS_TYPE_FUSE = 3,
+} lore_vfs_type_t;
+
+// Whether a repository being created or cloned should be backed by a shared store.
+//
+// `Inherit` is zero so a zero-initialized C struct keeps following the machine's
+// `use_shared_store_automatically` setting, as callers have always relied on. `Disabled` exists
+// because that inherited setting is otherwise unconditional: without it, a caller on a machine
+// that opts in automatically has no way to ask for a repository backed by its own store.
+typedef enum lore_shared_store_mode_t {
+  // Follow the machine's `use_shared_store_automatically` global setting.
+  LORE_SHARED_STORE_MODE_INHERIT = 0,
+  // Always back the repository with a shared store.
+  LORE_SHARED_STORE_MODE_ENABLED = 1,
+  // Never back the repository with a shared store, whatever the global config says.
+  LORE_SHARED_STORE_MODE_DISABLED = 2,
+} lore_shared_store_mode_t;
 
 // Kind of value a stored key refers to.
 typedef enum lore_key_type_t {
@@ -146,7 +513,51 @@ typedef enum lore_key_type_t {
   LORE_KEY_TYPE_REPOSITORY_ID = 5,
   // Key refers to a repository instance.
   LORE_KEY_TYPE_INSTANCE = 6,
+  // Key maps to an immutable content hash, written by `lore_storage_put_resolved` and read by
+  // `lore_storage_get_resolved`. Those two commands do not carry a key type on the wire,
+  // because this is the only one they operate on; a publish large enough to fragment falls
+  // back to an ordinary mutable store write, which does carry it like any other type.
+  LORE_KEY_TYPE_RESOLVE = 7,
+  // Key refers to scope metadata.
+  LORE_KEY_TYPE_SCOPE_METADATA = 8,
+  // Key refers to a scope identifier.
+  LORE_KEY_TYPE_SCOPE_ID = 9,
 } lore_key_type_t;
+
+// The change staged on a node for the next revision. `None` is a node the
+// current revision holds unchanged; every other value is an edit that has not
+// been committed yet.
+typedef enum lore_node_staged_action_t {
+  // No staged change.
+  LORE_NODE_STAGED_ACTION_NONE = 0,
+  // Staged for addition; the node is not in the revision it was loaded from.
+  LORE_NODE_STAGED_ACTION_ADD = 1,
+  // Staged with rewritten content fields.
+  LORE_NODE_STAGED_ACTION_MODIFY = 2,
+  // Staged for removal; the node is dropped when the revision is committed.
+  LORE_NODE_STAGED_ACTION_DELETE = 3,
+  // Staged at a new path or under a new name.
+  LORE_NODE_STAGED_ACTION_MOVE = 4,
+  // Staged as a copy of another node.
+  LORE_NODE_STAGED_ACTION_COPY = 5,
+} lore_node_staged_action_t;
+
+// The codec a payload is compressed with before it is stored.
+//
+// Every stored fragment records the codec it was written with, so a mode selected here decides
+// what later writes use and never what already stored content is read back as.
+typedef enum lore_compression_mode_t {
+  // No mode was selected; the built-in default applies, which is Zstd.
+  LORE_COMPRESSION_MODE_NOT_SPECIFIED = 0,
+  // Store payloads verbatim, compressing nothing.
+  LORE_COMPRESSION_MODE_NO_COMPRESSION = 1,
+  // LZ4, which costs less to compress than Zstd and stores more bytes.
+  LORE_COMPRESSION_MODE_LZ4 = 2,
+  // Oodle, deprecated and refused: a write under this mode fails.
+  LORE_COMPRESSION_MODE_OODLE = 3,
+  // Zstandard, at the configured level.
+  LORE_COMPRESSION_MODE_ZSTD = 4,
+} lore_compression_mode_t;
 
 // Data for a generic progress event.
 typedef struct lore_progress_event_data_t {
@@ -157,23 +568,17 @@ typedef struct lore_progress_event_data_t {
 // A string described by a pointer to its character data and a length, holding
 // text as a sequence of bytes.
 //
-// The text is UTF-8. The length field counts the bytes before the trailing
-// NUL. An empty string is a NULL pointer with length 0, and a length of 0
-// means the string is empty.
+// The text is UTF-8 by convention, but the bytes are never validated on
+// construction: a string carrying any other encoding is accepted here and
+// rejected by whichever verb needs to read it as text. The length field counts
+// the bytes before the trailing NUL. An empty string is a NULL pointer with
+// length 0, and a length of 0 means the string is empty.
 typedef struct lore_string_t {
   // Pointer to the start of the character data.
   const char *string;
   // Number of bytes in the string, not counting any trailing terminator.
   uintptr_t length;
 } lore_string_t;
-
-// Data for an error event.
-typedef struct lore_error_event_data_t {
-  // The error code, matching one of the error codes.
-  uint32_t error_type;
-  // The underlying error message.
-  struct lore_string_t error_inner;
-} lore_error_event_data_t;
 
 // One captured trace entry, carried across the FFI boundary as structured
 // data.
@@ -227,7 +632,8 @@ typedef struct lore_trace_location_array_t {
 //
 // [`MAX_TRACE_DEPTH`]: lore_error_set::MAX_TRACE_DEPTH
 typedef struct lore_error_detail_t {
-  // The error's error code. `0` on success; `-1` for an internal error.
+  // The error's code, a `lore_error_code_t` value: `0` on success, `-1` for an internal
+  // error.
   int32_t error_code;
   // The error message, taken from the error's `Display` output. Empty on
   // success.
@@ -239,12 +645,10 @@ typedef struct lore_error_detail_t {
 
 // Data for a completion event, marking the end of an operation.
 typedef struct lore_complete_event_data_t {
-  // The completion status code of the operation.
+  // `0` on success, or the failure's `lore_error_code_t` value.
   int32_t status;
   // The error detail for the operation. The empty default detail on
-  // success; the populated detail on failure. `#[serde(default)]` lets an
-  // older payload that lacks this field deserialize: the detail then reads
-  // back as the empty default with an empty trace list.
+  // success; the populated detail on failure.
   struct lore_error_detail_t error;
 } lore_complete_event_data_t;
 
@@ -279,6 +683,11 @@ typedef struct lore_address_t {
 } lore_address_t;
 
 // A block of raw bytes described by a pointer and a length.
+//
+// Owns its payload: [`Self::from_bytes`] copies into a fresh allocation and
+// `Drop` frees it, so a value carried in an event stays valid without the
+// producer having to outlive the dispatch. An empty block is a NULL pointer
+// with length 0.
 typedef struct lore_binary_t {
   // Pointer to the start of the byte block.
   const void *payload;
@@ -287,33 +696,18 @@ typedef struct lore_binary_t {
 } lore_binary_t;
 
 // A metadata value, tagged by the kind of value it holds.
-typedef enum lore_metadata_tag_t {
-  // An address value.
-  LORE_METADATA_ADDRESS,
-  // A boolean value, stored as a byte.
-  LORE_METADATA_BOOLEAN,
-  // A block of raw bytes.
-  LORE_METADATA_BINARY,
-  // A context value.
-  LORE_METADATA_CONTEXT,
-  // A hash value.
-  LORE_METADATA_HASH,
-  // An unsigned integer value.
-  LORE_METADATA_NUMERIC,
-  // A string value.
-  LORE_METADATA_STRING,
-} lore_metadata_tag_t;
+typedef uint32_t lore_metadata_tag_t;
 
 typedef struct lore_metadata_t {
   lore_metadata_tag_t tag;
   union {
     struct lore_address_t address;
     uint8_t boolean;
-    struct lore_binary_t binary;
     struct lore_context_t context;
     struct lore_hash_t hash;
     uint64_t numeric;
     struct lore_string_t string;
+    struct lore_binary_t binary;
   };
 } lore_metadata_t;
 
@@ -355,6 +749,9 @@ typedef struct lore_maintenance_event_data_t {
 typedef struct lore_auth_url_event_data_t {
   // Authentication URL
   struct lore_string_t url;
+  // Code the user enters or confirms at `url`. Empty when the login
+  // doesn't ask for one.
+  struct lore_string_t user_code;
 } lore_auth_url_event_data_t;
 
 // Event data resolving a user identity to a display name.
@@ -371,14 +768,22 @@ typedef struct lore_auth_user_token_event_data_t {
   struct lore_string_t id;
   // Display name for the user
   struct lore_string_t name;
-  // The token string
+  // The token string, or empty when the caller did not ask for it
   struct lore_string_t token;
   // Preferred username from the token
   struct lore_string_t preferred_username;
   // Non-zero if the identity is a service account
   uint8_t flag_service_account;
-  // Expiry time in milliseconds since UNIX epoch, or 0 if unavailable
+  // Expiry time of `token` in milliseconds since UNIX epoch, or 0 if unavailable
   uint64_t expires;
+  // When the stored refresh token stops working, in milliseconds since the UNIX epoch. 0
+  // if there is no refresh token, or if the provider did not give a deadline.
+  uint64_t refresh_expires;
+  // Non-zero if a refresh token is stored for the identity
+  uint8_t refreshable;
+  // Non-zero if `token` has not expired, or if it has but the stored refresh token can still
+  // renew it
+  uint8_t session_valid;
 } lore_auth_user_token_event_data_t;
 
 // Event data describing a stored authentication identity.
@@ -395,6 +800,8 @@ typedef struct lore_auth_identity_event_data_t {
   uint64_t expires;
   // Cached token (only populated when requested)
   struct lore_string_t token;
+  // The token's claims as a JSON object (only populated when requested)
+  struct lore_string_t claims;
 } lore_auth_identity_event_data_t;
 
 // Event data reported when a branch is created.
@@ -494,7 +901,7 @@ typedef struct lore_branch_list_entry_event_data_t {
   struct lore_branch_point_array_t stack;
   // Identifier of the user who created the branch.
   struct lore_string_t creator;
-  // Creation time of the branch as a timestamp.
+  // Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t created;
   // Set when this branch is the current branch.
   uint8_t is_current;
@@ -542,7 +949,7 @@ typedef struct lore_branch_info_event_data_t {
   struct lore_hash_t branch_point;
   // Identifier of the user who created the branch.
   struct lore_string_t creator;
-  // Creation time of the branch as a timestamp.
+  // Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t created;
   // Stack of branch points this branch was created from.
   struct lore_branch_point_array_t stack;
@@ -552,8 +959,20 @@ typedef struct lore_branch_info_event_data_t {
 
 // Event data reported at the start of a branch diff.
 typedef struct lore_branch_diff_begin_event_data_t {
-  // Unused placeholder field.
-  uint32_t _unused;
+  // Identifier of the source branch of the diff.
+  lore_branch_id_t source_branch;
+  // Name of the source branch.
+  struct lore_string_t source_branch_name;
+  // Revision of the source branch used in the diff.
+  struct lore_hash_t source_revision;
+  // Identifier of the target branch of the diff.
+  lore_branch_id_t target_branch;
+  // Name of the target branch.
+  struct lore_string_t target_branch_name;
+  // Revision of the target branch used in the diff.
+  struct lore_hash_t target_revision;
+  // Base revision the 3-way diff was resolved against.
+  struct lore_hash_t base_revision;
 } lore_branch_diff_begin_event_data_t;
 
 // Event data reported at the start of the change section of a branch diff.
@@ -570,6 +989,8 @@ typedef struct lore_branch_diff_node_data_t {
   struct lore_string_t path;
   // Set when the change was merged automatically.
   uint8_t automerged;
+  // Previous path of the node when it was moved or copied. Empty otherwise.
+  struct lore_string_t from_path;
 } lore_branch_diff_node_data_t;
 
 // Event data reporting a single change in a branch diff.
@@ -761,7 +1182,7 @@ typedef struct lore_revision_sync_progress_event_data_t {
   uintptr_t file_update_total;
   // Number of files deleted so far.
   uintptr_t file_delete;
-  // Total number of files to delete.
+  // Total number of files to delete, which can grow while a sync runs.
   uintptr_t file_delete_total;
   // Number of files merged automatically so far.
   uintptr_t file_automerge;
@@ -957,6 +1378,10 @@ typedef struct lore_branch_push_event_data_t {
 
 // Data for the event sent before a revision's parent is rewritten during push.
 typedef struct lore_branch_push_revision_update_begin_event_data_t {
+  // The repository being pushed.
+  lore_repository_id_t repository;
+  // The branch being pushed.
+  lore_branch_id_t branch;
   // The revision being updated.
   struct lore_hash_t revision;
   // The previous parent revision.
@@ -967,12 +1392,20 @@ typedef struct lore_branch_push_revision_update_begin_event_data_t {
 
 // Data for the event sent after a revision's parent is rewritten during push.
 typedef struct lore_branch_push_revision_update_end_event_data_t {
+  // The repository being pushed.
+  lore_repository_id_t repository;
+  // The branch being pushed.
+  lore_branch_id_t branch;
   // The updated revision.
   struct lore_hash_t revision;
 } lore_branch_push_revision_update_end_event_data_t;
 
 // Data for the event sent before fragments are transferred during push.
 typedef struct lore_branch_push_fragment_begin_event_data_t {
+  // The repository being pushed.
+  lore_repository_id_t repository;
+  // The branch being pushed.
+  lore_branch_id_t branch;
   // The number of fragments to transfer.
   uint64_t fragments;
   // The total number of bytes to transfer.
@@ -981,6 +1414,10 @@ typedef struct lore_branch_push_fragment_begin_event_data_t {
 
 // Data for the event sent as fragments are transferred during push.
 typedef struct lore_branch_push_fragment_progress_event_data_t {
+  // The repository being pushed.
+  lore_repository_id_t repository;
+  // The branch being pushed.
+  lore_branch_id_t branch;
   // The number of fragments transferred so far.
   uint64_t complete;
   // The total number of fragments to transfer.
@@ -993,6 +1430,10 @@ typedef struct lore_branch_push_fragment_progress_event_data_t {
 
 // Data for the event sent after fragments are transferred during push.
 typedef struct lore_branch_push_fragment_end_event_data_t {
+  // The repository being pushed.
+  lore_repository_id_t repository;
+  // The branch being pushed.
+  lore_branch_id_t branch;
   // The number of fragments transferred.
   uint64_t fragments;
   // The number of bytes transferred.
@@ -1001,18 +1442,30 @@ typedef struct lore_branch_push_fragment_end_event_data_t {
 
 // Data for the event sent before a branch is created on the remote.
 typedef struct lore_branch_push_branch_create_begin_event_data_t {
+  // The repository the branch is created in.
+  lore_repository_id_t repository;
+  // The branch being created.
+  lore_branch_id_t branch;
   // The local revision the branch starts from.
   struct lore_hash_t local_revision;
 } lore_branch_push_branch_create_begin_event_data_t;
 
 // Data for the event sent after a branch is created on the remote.
 typedef struct lore_branch_push_branch_create_end_event_data_t {
+  // The repository being pushed.
+  lore_repository_id_t repository;
+  // The branch being pushed.
+  lore_branch_id_t branch;
   // The revision the branch points to on the remote.
   struct lore_hash_t remote_revision;
 } lore_branch_push_branch_create_end_event_data_t;
 
 // Data for the event sent before a revision is pushed to the remote.
 typedef struct lore_branch_push_revision_push_begin_event_data_t {
+  // The repository being pushed.
+  lore_repository_id_t repository;
+  // The branch being pushed to.
+  lore_branch_id_t branch;
   // The latest revision of the branch on the remote.
   struct lore_hash_t remote_revision;
   // The local revision being pushed.
@@ -1021,6 +1474,10 @@ typedef struct lore_branch_push_revision_push_begin_event_data_t {
 
 // Data for the event sent when the remote assigns a pushed revision a new identity.
 typedef struct lore_branch_push_revision_push_update_event_data_t {
+  // The repository being pushed.
+  lore_repository_id_t repository;
+  // The branch being pushed.
+  lore_branch_id_t branch;
   // The revision before the remote reassigned it.
   struct lore_hash_t old_revision;
   // The revision the remote assigned.
@@ -1031,6 +1488,10 @@ typedef struct lore_branch_push_revision_push_update_event_data_t {
 
 // Data for the event sent after a revision is pushed to the remote.
 typedef struct lore_branch_push_revision_push_end_event_data_t {
+  // The repository that was pushed.
+  lore_repository_id_t repository;
+  // The branch that was pushed to.
+  lore_branch_id_t branch;
   // The branch revision on the remote before the push.
   struct lore_hash_t old_remote_revision;
   // The branch revision on the remote after the push.
@@ -1107,13 +1568,14 @@ typedef struct lore_file_info_event_data_t {
   uint8_t flag_added;
   // Set when the entry is in conflict.
   uint8_t flag_conflict;
-  // File mode bits.
+  // File mode bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable bit.
+  // Bits 13 to 15, which Lore reserves, read as zero.
   uint16_t mode;
   // Size of the entry in the repository, in bytes.
   uint64_t size;
   // Size of the entry on the local filesystem, in bytes.
   uint64_t local_size;
-  // Content hash of the entry on the local filesystem.
+  // Address the entry's local content hashes to, zero where nothing was compared.
   struct lore_hash_t local_hash;
   // Size of the entry after filters are applied, in bytes.
   uint64_t filter_size;
@@ -1157,6 +1619,8 @@ typedef struct lore_file_history_event_data_t {
   uint64_t size;
   // Action applied to the file at this revision.
   enum lore_file_action_t action;
+  // Path the file was moved from at this revision. Empty otherwise.
+  struct lore_string_t from_path;
 } lore_file_history_event_data_t;
 
 // Data for the event emitted when file content is written to a destination.
@@ -1369,11 +1833,13 @@ typedef struct lore_file_stage_revision_event_data_t {
   struct lore_hash_t revision;
 } lore_file_stage_revision_event_data_t;
 
-// Data for the event emitted for each file affected by a stage operation.
+// Data for the event emitted for each file affected by a stage operation. For a deleted
+// directory, it is emitted for each file the view shows below it, and for none the view leaves
+// out.
 typedef struct lore_file_stage_file_event_data_t {
-  // Previous path of the file, when it was moved.
+  // Previous path of the file, when it was moved, relative to the root of the working tree.
   struct lore_string_t from_path;
-  // Path of the file.
+  // Path of the file, relative to the root of the working tree.
   struct lore_string_t path;
   // Action applied to the file.
   enum lore_file_action_t action;
@@ -1387,7 +1853,7 @@ typedef struct lore_file_unstage_begin_event_data_t {
 
 // Running counts of items processed during an unstage operation.
 typedef struct lore_file_unstage_count_data_t {
-  // Number of directories that were unstaged.
+  // Number of directories and links that were unstaged.
   uint64_t directory_unstaged_count;
   // Number of directories that were discarded.
   uint64_t directory_discarded_count;
@@ -1421,7 +1887,7 @@ typedef struct lore_file_unstage_revision_event_data_t {
 
 // Data for the event emitted for each file affected by an unstage operation.
 typedef struct lore_file_unstage_file_event_data_t {
-  // Path of the file.
+  // Path of the file, relative to the root of the working tree.
   struct lore_string_t path;
   // Action applied to the file.
   enum lore_file_action_t action;
@@ -1508,6 +1974,23 @@ typedef struct lore_layer_staged_entry_event_data_t {
   uint64_t staged_file_count;
 } lore_layer_staged_entry_event_data_t;
 
+// Data for an event reporting how a link's branch was resolved in the linked
+// repository. A repository can be linked at more than one mount path, so a
+// consumer must key on `link_path` together with `link_repository`.
+typedef struct lore_link_branch_create_event_data_t {
+  // Path of the link within the parent repository.
+  struct lore_string_t link_path;
+  // Identifier of the repository the link points to.
+  lore_repository_id_t link_repository;
+  // Identifier of the branch in the linked repository.
+  lore_branch_id_t branch;
+  // Hash of the latest revision on that branch.
+  struct lore_hash_t revision;
+  // Set when a branch with this identifier was already present and was
+  // reused rather than created.
+  uint8_t reused;
+} lore_link_branch_create_event_data_t;
+
 // Data for an event reporting a change to a link.
 typedef struct lore_link_change_event_data_t {
   // Path of the link within the parent repository.
@@ -1522,7 +2005,9 @@ typedef struct lore_link_change_event_data_t {
   enum lore_file_action_t action;
 } lore_link_change_event_data_t;
 
-// Data for an event describing a single link in a repository.
+// Data for an event describing a single link in a repository. Carries the
+// branch identifier rather than its name; a consumer that wants the name
+// resolves it, so listing links costs no branch metadata reads.
 typedef struct lore_link_entry_event_data_t {
   // Identifier of the repository the link points to.
   lore_repository_id_t link;
@@ -1536,13 +2021,28 @@ typedef struct lore_link_entry_event_data_t {
   struct lore_string_t source_path;
   // Identifier of the branch the link is pinned to.
   lore_branch_id_t branch;
-  // Name of the branch the link is pinned to.
-  struct lore_string_t branch_name;
+  // Set when the link follows its parent's branch instead of being pinned to
+  // an explicit one, in which case `branch` is the branch it resolved to.
+  uint8_t tracking;
   // Hash of the revision the link is pinned to.
   struct lore_hash_t revision;
   // Link flags.
   uint32_t flags;
 } lore_link_entry_event_data_t;
+
+// Data for an event describing a single link in detail: everything `LinkEntry`
+// reports, plus the state only `link info` gathers.
+typedef struct lore_link_info_event_data_t {
+  // The link as `LinkEntry` reports it.
+  struct lore_link_entry_event_data_t entry;
+  // Hash of the remote latest revision of the pinned branch, zero when the
+  // remote was not consulted.
+  struct lore_hash_t remote_revision;
+  // Staged change to the link itself.
+  enum lore_link_staged_state_t staged_state;
+  // Number of staged files inside the linked repository.
+  uint64_t staged_file_count;
+} lore_link_info_event_data_t;
 
 // Data for an event that marks the start of a lock acquire report.
 typedef struct lore_lock_file_acquire_begin_event_data_t {
@@ -1570,7 +2070,7 @@ typedef struct lore_lock_file_status_event_data_t {
   struct lore_string_t path;
   // Identifier of the user that holds the lock.
   struct lore_string_t owner;
-  // Timestamp recorded when the lock was acquired.
+  // Lock acquisition time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t locked_at;
 } lore_lock_file_status_event_data_t;
 
@@ -1588,7 +2088,7 @@ typedef struct lore_lock_file_query_event_data_t {
   struct lore_string_t path;
   // Identifier of the user that holds the lock.
   struct lore_string_t owner;
-  // Timestamp recorded when the lock was acquired.
+  // Lock acquisition time in milliseconds since the Unix epoch, or zero if unavailable.
   uint64_t locked_at;
 } lore_lock_file_query_event_data_t;
 
@@ -1674,7 +2174,8 @@ typedef struct lore_repository_clone_progress_event_data_t {
   struct lore_repository_clone_count_data_t count;
 } lore_repository_clone_progress_event_data_t;
 
-// Data for the event emitted when a clone finishes.
+// Data for the event emitted when a clone succeeds. A clone that fails sends no such event, and
+// reports its outcome on the complete event as every clone does.
 typedef struct lore_repository_clone_end_event_data_t {
   // Name of the branch that was cloned.
   struct lore_string_t branch;
@@ -1712,6 +2213,8 @@ typedef struct lore_repository_data_event_data_t {
   struct lore_string_t remote_url;
   // Repository identifier.
   lore_repository_id_t id;
+  // Instance identifier.
+  struct lore_instance_id_t instance_id;
   // Repository name.
   struct lore_string_t name;
   // Repository description.
@@ -1722,7 +2225,8 @@ typedef struct lore_repository_data_event_data_t {
   struct lore_string_t default_branch_name;
   // Name of the user who created the repository.
   struct lore_string_t creator;
-  // Creation time of the repository, in seconds since the Unix epoch.
+  // Creation time of the repository, in milliseconds since the Unix
+  // epoch.
   uint64_t created;
 } lore_repository_data_event_data_t;
 
@@ -1756,7 +2260,7 @@ typedef struct lore_repository_list_entry_event_data_t {
   struct lore_string_t name;
 } lore_repository_list_entry_event_data_t;
 
-// Event data describing an instance — used for both listing and prune notifications.
+// Event data describing an instance registration, for listing and prune notifications.
 typedef struct lore_repository_instance_event_data_t {
   // Identifier of the instance
   struct lore_instance_id_t instance_id;
@@ -1768,8 +2272,17 @@ typedef struct lore_repository_instance_event_data_t {
   lore_branch_id_t branch;
   // Current revision hash for the instance
   struct lore_hash_t revision;
-  // Non-zero if the instance path no longer exists on disk
+  // Non-zero if the registration no longer describes a live checkout: 1 when
+  // the path no longer exists on disk, 2 when the path holds a repository
+  // whose `.lore/instance` names a different instance (superseded by a
+  // re-create or re-clone), 3 when the path holds no readable
+  // `.lore/instance` at all, 4 when the registration's data is missing from
+  // the local store or malformed, which leaves every other field zero or empty
   uint8_t stale;
+  // The VFS that serves the instance's working tree
+  enum lore_repository_instance_vfs_t vfs_type;
+  // Whether the instance is mounted
+  enum lore_repository_instance_mount_state_t mount_state;
 } lore_repository_instance_event_data_t;
 
 // Data for the event emitted when state verification starts.
@@ -1877,7 +2390,8 @@ typedef struct lore_repository_state_dump_node_event_data_t {
   uint32_t parent;
   // Identifier of the next sibling node.
   uint32_t sibling;
-  // File mode of the node.
+  // File mode of the node, bits 0 to 12, the caller's. Bits 13 to 15, which Lore reserves,
+  // read as zero.
   uint16_t mode;
   // Size of the node's content in bytes.
   uint64_t size;
@@ -1924,11 +2438,15 @@ typedef struct lore_repository_status_revision_event_data_t {
   uint8_t remote_authorized;
   // Branch exists on the remote and the query returned a latest revisoin (possibly zero if branch does not exist on remote)
   uint8_t remote_branch_exist;
+  // No valid login reached the remote: none is stored for its server, it expired and could not
+  // be refreshed, or the remote rejected the token presented. Set where `remote_available` is
+  // zero too, since a login refused at the connect leaves the remote unreachable.
+  uint8_t remote_unauthenticated;
 } lore_repository_status_revision_event_data_t;
 
 // Status of a single file or node reported by a repository status operation.
 typedef struct lore_repository_status_file_event_data_t {
-  // Path of the file relative to the repository root.
+  // Path of the file, relative to the root of the working tree.
   struct lore_string_t path;
   // Size of the file in bytes.
   uint64_t size;
@@ -1981,6 +2499,10 @@ typedef struct lore_repository_status_summary_event_data_t {
   uint64_t moves;
   // Number of files copied.
   uint64_t copies;
+  // Number of files the answer required reading, including any that could not be read.
+  uint64_t hash_checks;
+  // Number of files a recorded modified time answered for, sparing them a hash check.
+  uint64_t mtime_matches;
 } lore_repository_status_summary_event_data_t;
 
 // Result of a query against the immutable store for a single fragment.
@@ -2092,11 +2614,13 @@ typedef struct lore_revision_info_delta_event_data_t {
   uint8_t flag_merged;
   // Flag indicating the entry is a file rather than a directory.
   uint8_t flag_file;
+  // Path the file was moved from in this revision. Empty otherwise.
+  struct lore_string_t from_path;
 } lore_revision_info_delta_event_data_t;
 
 // Details of a single file that differs between two revisions.
 typedef struct lore_revision_diff_file_event_data_t {
-  // Path of the file relative to the repository root.
+  // Path of the file, relative to the root of the working tree.
   struct lore_string_t path;
   // Action applied to the file.
   enum lore_file_action_t action;
@@ -2108,6 +2632,9 @@ typedef struct lore_revision_diff_file_event_data_t {
   struct lore_address_t old_address;
   // Address of the file content on the target side.
   struct lore_address_t new_address;
+  // Previous path of the file when it was moved or copied, relative to the root of the
+  // working tree. Empty otherwise.
+  struct lore_string_t from_path;
 } lore_revision_diff_file_event_data_t;
 
 // Data for the event reporting a revision found by a search.
@@ -2203,16 +2730,22 @@ typedef struct lore_revision_restore_sync_end_event_data_t {
   uintptr_t count;
 } lore_revision_restore_sync_end_event_data_t;
 
-// Information about a revision being resolved from a signature.
+// Information about a revision being resolved on a branch.
+//
+// Reported before the lookup runs, since finding a revision by number can walk
+// a long stretch of history. A specifier that names no branch resolves to
+// itself and reports nothing.
 typedef struct lore_revision_resolve_event_data_t {
   // Repository identifier in which repository
   lore_repository_id_t repository;
   // Identifier of the branch on which resolution is being done
   lore_branch_id_t branch;
-  // If set to non-empty, the partial hash being resolved
-  struct lore_string_t revision;
-  // If set to non-zero, the revision number being resolved
+  // What the specifier names on the branch
+  enum lore_revision_resolve_target_t target;
+  // The revision number being resolved, zero unless `target` is `Number`
   uint64_t revision_number;
+  // The revision being resolved, zero unless `target` is `Signature`
+  struct lore_hash_t revision;
   // Resolving using remote data
   uint8_t remote;
   // Resolving using local data
@@ -2241,11 +2774,18 @@ typedef struct lore_revision_sync_target_event_data_t {
   uint8_t is_latest;
   // Flag indicating revision was from local revision history, not remote
   uint8_t local;
+  // Remote configured for the repository.
+  uint8_t remote_available;
+  // Remote branch query returned an authoritative answer, identity is authorized to access the repository.
+  uint8_t remote_authorized;
+  // No valid login reached the remote: none is stored for its server, it expired and could not
+  // be refreshed, or the remote rejected the token presented.
+  uint8_t remote_unauthenticated;
 } lore_revision_sync_target_event_data_t;
 
 // Details of a single file changed by a sync.
 typedef struct lore_revision_sync_file_event_data_t {
-  // Path of the file relative to the repository root.
+  // Path of the file, relative to the root of the working tree.
   struct lore_string_t path;
   // Size of the file in bytes.
   uint64_t size;
@@ -2364,6 +2904,33 @@ typedef struct lore_shared_store_info_event_data_t {
   struct lore_uint8_array_t exists;
 } lore_shared_store_info_event_data_t;
 
+// Shared store array list item.
+typedef struct lore_shared_store_list_item_t {
+  // Remote URL the shared store is for.
+  struct lore_string_t remote_url;
+  // Path to the shared store on disk.
+  struct lore_string_t store_path;
+  // Paths to instances using the shared store, empty for a store listed without its instances.
+  struct lore_string_array_t instance_paths;
+  // Ids of instances using the shared store, empty for a store listed without its instances.
+  struct lore_instance_id_array_t instance_ids;
+} lore_shared_store_list_item_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_shared_store_list_item_array_t {
+  // Pointer to the first element.
+  const struct lore_shared_store_list_item_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_shared_store_list_item_array_t;
+
+// Data for an event describing all shared stores.
+typedef struct lore_shared_store_list_event_data_t {
+  // All stores from the registry.
+  struct lore_shared_store_list_item_array_t stores;
+} lore_shared_store_list_event_data_t;
+
 // Data for an event describing a link that has staged changes.
 typedef struct lore_link_staged_entry_event_data_t {
   // Path of the link within the parent repository.
@@ -2381,16 +2948,24 @@ typedef struct lore_storage_opened_event_data_t {
   uint64_t handle_id;
 } lore_storage_opened_event_data_t;
 
-// Terminal per-item event for `put` and `put_file`. On success
-// `error_code == None` and `address` is the computed content hash; on
-// failure `error_code` is populated and `address` is zero.
+// Terminal per-item event for `put`, `put_file`, `put_resolved` and
+// `put_file_resolved`. On success `error.error_code == 0` and `address` is the
+// computed content hash — for the resolved variants, the content the key now
+// resolves to; on failure `error` is populated and `address` is zero.
 typedef struct lore_storage_put_item_complete_event_data_t {
   // Correlation id of the item.
   uint64_t id;
   // The computed content address of the stored item.
   struct lore_address_t address;
   // The outcome for the item.
-  enum lore_error_code_t error_code;
+  struct lore_error_detail_t error;
+  // Non-zero when the local store holds the content.
+  uint8_t stored_local;
+  // Non-zero when the content reached the remote, or was already durable there. A remote
+  // write that fails still reports success if the local write succeeded — this is how a
+  // caller tells the two apart. For fragmented content it is the intersection across every
+  // fragment, so it is set only when the whole tree is remote.
+  uint8_t stored_remote;
 } lore_storage_put_item_complete_event_data_t;
 
 // Leading event for each regular `get` item. Reports the total
@@ -2428,23 +3003,24 @@ typedef struct lore_storage_get_data_event_data_t {
   struct lore_bytes_t bytes;
 } lore_storage_get_data_event_data_t;
 
-// Terminal per-item event for `get` and `get_file`. For `get_file` this
-// is emitted without any preceding `HEADER`/`DATA` events — the payload
-// is written directly to the filesystem.
+// Terminal per-item event for `get`, `get_file`, `get_resolved` and
+// `get_file_resolved`. For the two file variants this is emitted without any
+// preceding `HEADER`/`DATA` events — the payload is written directly to the
+// filesystem. For the two resolved variants `address` is the address the key
+// resolved to, so it is an output rather than an echo of the request.
 typedef struct lore_storage_get_item_complete_event_data_t {
   // Correlation id of the item.
   uint64_t id;
   // The content address of the item.
   struct lore_address_t address;
   // The outcome for the item.
-  enum lore_error_code_t error_code;
+  struct lore_error_detail_t error;
 } lore_storage_get_item_complete_event_data_t;
 
-// Terminal per-item event for `get_metadata`. On success `fragment` is
-// valid and `error_code == None`; on miss `error_code == ADDRESS_NOT_FOUND`.
-// Mirrors `LoreStorageGetItemCompleteEventData`'s shape minus the absence of
-// any preceding `GET_HEADER` / `GET_DATA` events — `get_metadata` carries no
-// payload bytes.
+// Terminal per-item event for `get_metadata`. On success `fragment` is valid and
+// `error.error_code == 0`; on miss `error` carries the address-not-found error. Mirrors
+// `LoreStorageGetItemCompleteEventData`'s shape minus the absence of any preceding
+// `GET_HEADER` / `GET_DATA` events — `get_metadata` carries no payload bytes.
 typedef struct lore_storage_get_metadata_item_complete_event_data_t {
   // Correlation id of the item.
   uint64_t id;
@@ -2453,7 +3029,7 @@ typedef struct lore_storage_get_metadata_item_complete_event_data_t {
   // The metadata fragment for the item.
   struct lore_fragment_t fragment;
   // The outcome for the item.
-  enum lore_error_code_t error_code;
+  struct lore_error_detail_t error;
 } lore_storage_get_metadata_item_complete_event_data_t;
 
 // Terminal per-item event for `copy`. `source_partition` /
@@ -2473,15 +3049,14 @@ typedef struct lore_storage_copy_item_complete_event_data_t {
   // The context of the item in the target.
   struct lore_context_t target_context;
   // The outcome for the item.
-  enum lore_error_code_t error_code;
+  struct lore_error_detail_t error;
 } lore_storage_copy_item_complete_event_data_t;
 
 // Terminal per-item event for `obliterate`. `local_success` / `remote_success` report
 // whether the corresponding side completed without error. `local_skipped` / `remote_skipped`
 // report whether the corresponding side was suppressed up front by the handle's bound flags
 // (`globals.offline`/`local`/`remote`) — when a side is skipped, its `_success` flag is `0`
-// rather than a misleading `1`. `error_code` is populated if either side that DID run
-// failed.
+// rather than a misleading `1`. `error` is populated if either side that DID run failed.
 typedef struct lore_storage_obliterate_item_complete_event_data_t {
   // Correlation id of the item.
   uint64_t id;
@@ -2496,7 +3071,7 @@ typedef struct lore_storage_obliterate_item_complete_event_data_t {
   // 1 when the remote side was skipped.
   uint8_t remote_skipped;
   // The outcome for the item.
-  enum lore_error_code_t error_code;
+  struct lore_error_detail_t error;
 } lore_storage_obliterate_item_complete_event_data_t;
 
 // Terminal per-item event for `upload`. `already_durable` is 1 when the
@@ -2509,7 +3084,7 @@ typedef struct lore_storage_upload_item_complete_event_data_t {
   // 1 when the item was already durable and no upload was performed.
   uint8_t already_durable;
   // The outcome for the item.
-  enum lore_error_code_t error_code;
+  struct lore_error_detail_t error;
 } lore_storage_upload_item_complete_event_data_t;
 
 // Delivered on successful `lore_revision_tree_load`. Carries the registry
@@ -2523,20 +3098,27 @@ typedef struct lore_revision_tree_loaded_event_data_t {
 typedef uint32_t lore_node_id_t;
 
 // Terminal per-call event for `resolve_path`. On success `error_code ==
-// None` and `node_id` is the resolved node; on failure `node_id` is
-// undefined and `error_code` is populated.
+// None`, `node_id` is the resolved node, and `repository`/`revision` identify
+// the tree it belongs to (they differ from the handle's when the path crosses
+// a link). On failure `node_id` is undefined and `error_code` is populated.
 typedef struct lore_revision_tree_resolve_path_complete_event_data_t {
   // Correlation id of the originating call.
   uint64_t id;
   // The resolved node.
   lore_node_id_t node_id;
-  // The outcome of the call.
+  // Repository the resolved node belongs to.
+  lore_repository_id_t repository;
+  // Revision the resolved node belongs to.
+  struct lore_hash_t revision;
+  // The outcome: on a failure of the State, any code of the State's error set, while
+  // `Complete` reports the verb's own code.
   enum lore_error_code_t error_code;
 } lore_revision_tree_resolve_path_complete_event_data_t;
 
-// Per-child event from `list_children`. One event is emitted per entry;
-// the caller correlates entries by `id` and detects end-of-list via the
-// trailing `Complete` event.
+// Per-child event from `list_children`, one per child the listing reaches;
+// moves and deletions on the same handle beside the listing may have a child
+// reported twice (`lore_revision_tree_list_children`). The caller correlates
+// entries by `id` and detects end-of-list via the trailing `Complete` event.
 typedef struct lore_revision_tree_child_event_data_t {
   // Correlation id of the originating call.
   uint64_t id;
@@ -2548,7 +3130,11 @@ typedef struct lore_revision_tree_child_event_data_t {
   lore_node_id_t parent_id;
   // The kind of node.
   uint32_t kind;
-  // The file mode bits.
+  // The change staged on the node, as a `LoreNodeStagedAction`. A child
+  // staged for deletion is still listed, carrying the deletion here.
+  uint32_t staged_action;
+  // The node's mode, bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable
+  // bit. Bits 13 to 15, which Lore reserves, read as zero.
   uint16_t mode;
   // The size of the node's content in bytes.
   uint64_t size;
@@ -2558,44 +3144,34 @@ typedef struct lore_revision_tree_child_event_data_t {
   enum lore_error_code_t error_code;
 } lore_revision_tree_child_event_data_t;
 
-// Root-only metadata accompanying `LoreRevisionTreeNodeInfoEventData` when
-// the queried node is the revision root.
-//
-// `is_root` is `1` when the inline fields carry data sourced from the
-// Metadata fragment (parent revision signatures, creation timestamp,
-// author identity, metadata key count); `0` for non-root nodes, in which
-// case the inline fields are zero/default. Keeping the discriminator
-// inline rather than wrapping in `Option<_>` keeps the struct
-// `#[repr(C)]`-stable for cbindgen.
-typedef struct lore_revision_tree_root_info_data_t {
-  // 1 when the inline fields carry root data; 0 otherwise.
-  uint8_t is_root;
-  // The parent revision signatures.
-  struct lore_hash_t parent[2];
-  // The time the revision was created.
-  int64_t creation_timestamp;
-  // The identity of the revision's author.
-  struct lore_string_t author_identity;
-  // The number of metadata keys on the revision.
-  uint32_t metadata_key_count;
-} lore_revision_tree_root_info_data_t;
-
-// Terminal per-call event for `node_info`. Carries the same per-node
-// record as `list_children` plus the preserved `file_id` (the
-// `address.context` slot of the node's original add) and, when the
-// queried node is the root, the Metadata-fragment-derived `root_info`.
+// Terminal per-call event for `node_info`. On success `error_code == None` and
+// the per-node record matches `list_children` plus the preserved `file_id`
+// (the `address.context` slot of the node's original add), with
+// `repository`/`revision` identifying the tree the node belongs to (the
+// handle's own — `node_info` does not follow links). The record is uniform
+// across every node id, including the root; revision-level metadata is a
+// separate concern served by `lore_revision_tree_info`. On failure the record
+// is undefined and `error_code` is populated.
 typedef struct lore_revision_tree_node_info_event_data_t {
   // Correlation id of the originating call.
   uint64_t id;
   // The queried node.
   lore_node_id_t node_id;
+  // Repository the node belongs to.
+  lore_repository_id_t repository;
+  // Revision the node belongs to.
+  struct lore_hash_t revision;
   // The name of the node.
   struct lore_string_t name;
   // The parent node.
   lore_node_id_t parent_id;
   // The kind of node.
   uint32_t kind;
-  // The file mode bits.
+  // The change staged on the node, as a `LoreNodeStagedAction`. A node
+  // staged for deletion still reports, carrying the deletion here.
+  uint32_t staged_action;
+  // The node's mode, bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable
+  // bit. Bits 13 to 15, which Lore reserves, read as zero.
   uint16_t mode;
   // The size of the node's content in bytes.
   uint64_t size;
@@ -2603,80 +3179,99 @@ typedef struct lore_revision_tree_node_info_event_data_t {
   struct lore_address_t address;
   // The preserved file id of the node.
   struct lore_context_t file_id;
-  // Root metadata, valid only when the node is the revision root.
-  struct lore_revision_tree_root_info_data_t root_info;
+  // The outcome: on a failure of the State, any code of the State's error set, while
+  // `Complete` reports the verb's own code.
+  enum lore_error_code_t error_code;
 } lore_revision_tree_node_info_event_data_t;
 
-// Terminal per-call event for `node_path`. On success `path` is the
-// reconstructed UTF-8 path from the root to the queried node; on failure
-// `path` is empty and `error_code` is populated.
+// Terminal per-call event for `node_path`. On success `error_code == None` and
+// `path` is the reconstructed UTF-8 path from the root to the queried node,
+// with `repository`/`revision` identifying the tree it was reconstructed in
+// (the handle's own — `node_path` walks within the handle's revision and does
+// not follow links). On failure `path` is empty and `error_code` is populated.
 typedef struct lore_revision_tree_node_path_event_data_t {
   // Correlation id of the originating call.
   uint64_t id;
+  // Repository the path was reconstructed in.
+  lore_repository_id_t repository;
+  // Revision the path was reconstructed in.
+  struct lore_hash_t revision;
   // The reconstructed path from the root to the queried node.
   struct lore_string_t path;
   // The outcome of the call.
   enum lore_error_code_t error_code;
 } lore_revision_tree_node_path_event_data_t;
 
-// Terminal per-call event for `add`. On success `node_id` is the
-// newly-allocated child; on failure `node_id` is undefined.
+// Terminal per-entry event for `add`. On success `node_id` is the
+// newly-allocated child; on failure it is the invalid-node sentinel, since
+// nothing was created. The call as a whole reports separately on
+// `RevisionTreeBatchComplete`.
 typedef struct lore_revision_tree_add_complete_event_data_t {
-  // Correlation id of the originating call.
-  uint64_t id;
+  // Correlation id of the entry this reports, not of the call.
+  uint64_t entry_id;
   // The newly-added node.
   lore_node_id_t node_id;
-  // The outcome of the call.
+  // The outcome: on a failure of the State, any code of the State's error set, while
+  // `Complete` reports the verb's own code.
   enum lore_error_code_t error_code;
 } lore_revision_tree_add_complete_event_data_t;
 
-// Terminal per-call event for `delete`.
+// Terminal per-entry event for `delete`. The call as a whole reports
+// separately on `RevisionTreeBatchComplete`.
 typedef struct lore_revision_tree_delete_complete_event_data_t {
-  // Correlation id of the originating call.
-  uint64_t id;
-  // The outcome of the call.
+  // Correlation id of the entry this reports, not of the call.
+  uint64_t entry_id;
+  // How many nodes the entry's subtree removed, staged and discarded
+  // together. Zero on failure, whatever part of the subtree was removed.
+  uint64_t node_count;
+  // The outcome: on a failure of the State, any code of the State's error set, while
+  // `Complete` reports the verb's own code.
   enum lore_error_code_t error_code;
 } lore_revision_tree_delete_complete_event_data_t;
 
-// Terminal per-call event for `modify`. `node_id` echoes the modified
-// node so the caller can chain operations without re-resolving.
+// Terminal per-entry event for `modify`. On success `node_id` echoes the
+// rewritten node so the caller can chain operations without re-resolving; on
+// failure it is the invalid-node sentinel, since nothing was rewritten. The
+// call as a whole reports separately on `RevisionTreeBatchComplete`.
 typedef struct lore_revision_tree_modify_complete_event_data_t {
-  // Correlation id of the originating call.
-  uint64_t id;
+  // Correlation id of the entry this reports, not of the call.
+  uint64_t entry_id;
   // The modified node.
   lore_node_id_t node_id;
-  // The outcome of the call.
+  // The outcome: on a failure of the State, any code of the State's error set, while
+  // `Complete` reports the verb's own code.
   enum lore_error_code_t error_code;
 } lore_revision_tree_modify_complete_event_data_t;
 
-// Terminal per-call event for `move`. `node_id` echoes the moved node so
-// the caller observes that `file_id` is preserved across the reparent.
+// Terminal per-entry event for `move`. `node_id` echoes the moved node so
+// the caller observes that `file_id` is preserved across the reparent. The
+// call as a whole reports separately on `RevisionTreeBatchComplete`.
 typedef struct lore_revision_tree_move_complete_event_data_t {
-  // Correlation id of the originating call.
-  uint64_t id;
+  // Correlation id of the entry this reports, not of the call.
+  uint64_t entry_id;
   // The moved node.
   lore_node_id_t node_id;
-  // The outcome of the call.
+  // The outcome: on a failure of the State, any code of the State's error set, while
+  // `Complete` reports the verb's own code.
   enum lore_error_code_t error_code;
 } lore_revision_tree_move_complete_event_data_t;
 
-// Terminal per-call event for `metadata_set`.
+// Terminal per-entry event for `metadata_set`. The call as a whole reports
+// separately on `RevisionTreeBatchComplete`.
 typedef struct lore_revision_tree_metadata_set_complete_event_data_t {
-  // Correlation id of the originating call.
-  uint64_t id;
-  // The outcome of the call.
+  // Correlation id of the entry this reports, not of the call.
+  uint64_t entry_id;
+  // The outcome: the code of the failure that ended it, while `Complete` reports the
+  // verb's own code.
   enum lore_error_code_t error_code;
 } lore_revision_tree_metadata_set_complete_event_data_t;
 
-// Per-call event carrying a metadata value from `metadata_get`. The
+// Per-entry event carrying a metadata value from `metadata_get`. The
 // missing-key case emits no value event and lets the trailing `Complete`
 // fire on its own.
-//
-// No `Debug` derive: the embedded `LoreMetadata` enum does not implement
-// `Debug`. Use `serde_json::to_string` to render this for diagnostics.
 typedef struct lore_revision_tree_metadata_get_complete_event_data_t {
-  // Correlation id of the originating call.
-  uint64_t id;
+  // Correlation id of the entry this reports, not of the call.
+  uint64_t entry_id;
   // The metadata key.
   struct lore_string_t key;
   // The metadata value.
@@ -2686,10 +3281,14 @@ typedef struct lore_revision_tree_metadata_get_complete_event_data_t {
 } lore_revision_tree_metadata_get_complete_event_data_t;
 
 // Terminal per-call event for `commit`. On success `revision_hash` is the
-// newly-committed revision and `new_tip_hash` is `Hash::default()`. When
-// `error_code` reports `BranchAdvanced`, `new_tip_hash` carries the
-// observed branch tip so the caller can reload without an extra
-// `branch::load_latest` round-trip.
+// newly-committed revision and `new_tip_hash` is `Hash::default()`.
+//
+// A non-zero `new_tip_hash` means the branch had advanced past the revision
+// the handle was built on, and carries the tip to reload from so the caller
+// needs no extra `branch::load_latest` round-trip. It is the only signal for
+// that case: no `LoreErrorCode` value names a tip collision, so `error_code`
+// reports `Internal` with the reason in the completion detail — the same code
+// the file-system commit returns.
 typedef struct lore_revision_tree_commit_complete_event_data_t {
   // Correlation id of the originating call.
   uint64_t id;
@@ -2709,36 +3308,81 @@ typedef struct lore_revision_tree_close_complete_event_data_t {
   enum lore_error_code_t error_code;
 } lore_revision_tree_close_complete_event_data_t;
 
-// Terminal per-item event for `mutable_load`. On success `error_code == None` and `value` is
-// the loaded value hash (`Hash::default()` when the key holds a null/removed value); on miss
-// `error_code == ADDRESS_NOT_FOUND` and `value` is zero.
+// Header for `list_children`, emitted once before any child event. Carries
+// the `(repository, revision)` the listing targets — the handle's own tree,
+// or a link target's tree after the link is resolved — so the caller can
+// reopen that tree to act on the children's node ids. On failure carries the
+// outcome with a zeroed `repository`/`revision` and no children follow.
+typedef struct lore_revision_tree_list_children_begin_event_data_t {
+  // Correlation id of the originating call.
+  uint64_t id;
+  // Repository the listed children belong to.
+  lore_repository_id_t repository;
+  // Revision the listed children belong to.
+  struct lore_hash_t revision;
+  // The outcome: on a failure of the State, any code of the State's error set, while
+  // `Complete` reports the verb's own code.
+  enum lore_error_code_t error_code;
+} lore_revision_tree_list_children_begin_event_data_t;
+
+// Terminal per-call event for `revision_info` (the `lore_revision_tree_info`
+// verb). Carries the loaded revision's record-level metadata: the parent
+// revision signatures (from the State) plus the creation timestamp, author
+// identity, and metadata key count (from the Metadata fragment), alongside the
+// `(repository, revision)` the handle represents. On failure the fields are
+// zeroed and `error_code` is populated. This is revision-scoped, not
+// node-scoped — it takes no node id.
+typedef struct lore_revision_tree_info_event_data_t {
+  // Correlation id of the originating call.
+  uint64_t id;
+  // Repository the revision belongs to.
+  lore_repository_id_t repository;
+  // The loaded revision.
+  struct lore_hash_t revision;
+  // The parent revision signatures.
+  struct lore_hash_t parent[2];
+  // The time the revision was created.
+  int64_t creation_timestamp;
+  // The identity of the revision's author.
+  struct lore_string_t author_identity;
+  // The number of metadata keys on the revision.
+  uint32_t metadata_key_count;
+  // The outcome: the code of the failure that ended it, while `Complete` reports the
+  // verb's own code.
+  enum lore_error_code_t error_code;
+} lore_revision_tree_info_event_data_t;
+
+// Terminal per-item event for `mutable_load`. On success `error.error_code == 0` and `value`
+// is the loaded value hash (`Hash::default()` when the key holds a null/removed value); on
+// miss `error` carries the miss the answering backend raised — `AddressNotFound` from a local
+// store, `NotFound` from a remote one — and `value` is zero.
 typedef struct lore_storage_mutable_load_item_complete_event_data_t {
   // Correlation id of the item.
   uint64_t id;
   // The value stored for the key.
   struct lore_hash_t value;
   // The outcome for the item.
-  enum lore_error_code_t error_code;
+  struct lore_error_detail_t error;
 } lore_storage_mutable_load_item_complete_event_data_t;
 
-// Terminal per-item event for `mutable_store`. `error_code == None` on a successful store.
+// Terminal per-item event for `mutable_store`. `error.error_code == 0` on a successful store.
 typedef struct lore_storage_mutable_store_item_complete_event_data_t {
   // Correlation id of the item.
   uint64_t id;
   // The outcome for the item.
-  enum lore_error_code_t error_code;
+  struct lore_error_detail_t error;
 } lore_storage_mutable_store_item_complete_event_data_t;
 
 // Terminal per-item event for `mutable_compare_and_swap`. `previous` is the value the key held
 // before the swap (equal to the caller's `expected` when the swap took effect, otherwise the
-// actual current value). `error_code == None` on success.
+// actual current value). `error.error_code == 0` on success.
 typedef struct lore_storage_mutable_compare_and_swap_item_complete_event_data_t {
   // Correlation id of the item.
   uint64_t id;
   // The value the key held before the swap.
   struct lore_hash_t previous;
   // The outcome for the item.
-  enum lore_error_code_t error_code;
+  struct lore_error_detail_t error;
 } lore_storage_mutable_compare_and_swap_item_complete_event_data_t;
 
 // One `(key, value)` pair emitted by `mutable_list`, before the item's terminal event.
@@ -2752,12 +3396,12 @@ typedef struct lore_storage_mutable_list_entry_event_data_t {
 } lore_storage_mutable_list_entry_event_data_t;
 
 // Terminal per-item event for `mutable_list`, emitted after every `MUTABLE_LIST_ENTRY` for the
-// item. `error_code == None` once the listing completes.
+// item. `error.error_code == 0` once the listing completes.
 typedef struct lore_storage_mutable_list_item_complete_event_data_t {
   // Correlation id of the listing item.
   uint64_t id;
   // The outcome for the item.
-  enum lore_error_code_t error_code;
+  struct lore_error_detail_t error;
 } lore_storage_mutable_list_item_complete_event_data_t;
 
 // Data for the start of a store eviction pass.
@@ -2796,16 +3440,635 @@ typedef struct lore_compaction_end_event_data_t {
   uint64_t total_compacted_bytes;
 } lore_compaction_end_event_data_t;
 
+// Terminal event for a batch write call as a whole, carrying the `batch_id` the
+// call was submitted under rather than any entry's `entry_id`.
+//
+// Every batch write verb emits exactly one of these, after any per-entry
+// terminals and before `Complete`. The error code is `NONE` when the call did
+// what it was asked; otherwise it names a failure belonging to the call rather
+// than to a single entry, such as an unknown or closed handle. A per-entry
+// failure is reported on that entry's own terminal instead.
+typedef struct lore_revision_tree_batch_complete_event_data_t {
+  // Correlation id the call was submitted under
+  uint64_t batch_id;
+  // The outcome of the call as a whole
+  enum lore_error_code_t error_code;
+} lore_revision_tree_batch_complete_event_data_t;
+
+// Terminal per-entry event for `metadata_clear`. `removed` says whether the key
+// was there to begin with: clearing an absent key is a no-op success, so the
+// error code alone cannot tell the two apart. The call as a whole reports
+// separately on `RevisionTreeBatchComplete`.
+typedef struct lore_revision_tree_metadata_clear_complete_event_data_t {
+  // Correlation id of the entry this reports, not of the call.
+  uint64_t entry_id;
+  // `1` when the key was present and has been removed, `0` when it was absent
+  // and the entry was a no-op.
+  uint8_t removed;
+  // The outcome of the call.
+  enum lore_error_code_t error_code;
+} lore_revision_tree_metadata_clear_complete_event_data_t;
+
+// How many files a commit wrote, split by the action each was staged with.
+//
+// The actions are exclusive: a file is counted once, under the action its staged
+// node flags name.
+typedef struct lore_commit_file_stats_data_t {
+  // Files staged as new additions.
+  uint64_t added;
+  // Files whose content or mode changed.
+  uint64_t modified;
+  // Files staged for deletion.
+  uint64_t deleted;
+  // Files staged as moves.
+  uint64_t moved;
+  // Files staged as copies.
+  uint64_t copied;
+  // Directories staged for deletion.
+  uint64_t directories_deleted;
+  // Files the commit read off disk and fragmented. A different set from
+  // `files`: a staged file whose content turns out to match the revision it is
+  // committed against is read and committed as nothing, a view-excluded path is
+  // committed from its staged node without being read, and an in-memory commit
+  // reads none at all.
+  uint64_t files_read;
+  // Uncompressed content bytes of `files_read`. The same number the progress
+  // event reports as `bytesTransferred`.
+  uint64_t bytes_transferred;
+  // Files whose content the commit wrote: `added + modified + moved + copied`.
+  uint64_t files;
+  // Uncompressed content size of exactly the `files` above, so the two are a
+  // pair. A delete contributes none.
+  //
+  // Distinct from [`FragmentWriteCounts::data_content_bytes`], which counts
+  // fragments rather than files and excludes every fragment that needed no
+  // payload.
+  uint64_t file_bytes;
+} lore_commit_file_stats_data_t;
+
+// A snapshot of [`FragmentWriteStats`], as plain numbers, and the payload an
+// operation reports them in.
+//
+// Only the `data_*` and `fragmentlist_*` fields split by what a payload is. Every
+// other count covers a fragment whatever its payload, content or a fragment list.
+// The content totals take a fragment list as zero, its `size_content` being the
+// content of its leaves.
+//
+// For a drained operation, unless a fragment failed part-way through the
+// pipeline:
+//
+// - `fragments_produced == fragments_deduplicated + fragments_processed`.
+// - `fragment_content_bytes == deduplicated_content_bytes + processed_content_bytes`.
+// - `local_writes == local_metadata_writes + local_payload_writes`.
+// - `remote_writes == remote_copy_writes + remote_put_writes`.
+// - `remote_writes`, `remote_already_durable`, `local_only_writes` and
+//   `remote_upload_failed` sum to `fragments_processed`: every processed
+//   fragment reaches exactly one of those outcomes.
+// - `data_fragments + fragmentlists + no_payload_fragments == fragments_processed`.
+// - `data_content_bytes + no_payload_content_bytes == processed_content_bytes`.
+typedef struct lore_fragment_stats_data_t {
+  // Fragments handed to the store, whatever came of them.
+  uint64_t fragments_produced;
+  // Uncompressed content bytes the produced fragments stand for.
+  uint64_t fragment_content_bytes;
+  // Fragments the stores already held in the form the write wanted, so no
+  // payload was loaded, compressed or uploaded for them.
+  uint64_t fragments_deduplicated;
+  // Content bytes of `fragments_deduplicated`.
+  uint64_t deduplicated_content_bytes;
+  // Fragments that entered the write pipeline.
+  uint64_t fragments_processed;
+  // Content bytes of `fragments_processed`.
+  uint64_t processed_content_bytes;
+  // Of `fragments_processed`, those that produced a stored payload of content.
+  uint64_t data_fragments;
+  // Stored payload bytes of `data_fragments`, after compression where the
+  // pipeline compressed them.
+  uint64_t data_payload_bytes;
+  // Uncompressed content bytes `data_fragments` stand for. Compare against
+  // `data_payload_bytes` for the compression ratio.
+  uint64_t data_content_bytes;
+  // Of `fragments_processed`, those that produced a stored fragment list.
+  uint64_t fragmentlists;
+  // Stored payload bytes of `fragmentlists`.
+  uint64_t fragmentlist_payload_bytes;
+  // Of `fragments_processed`, those that needed no payload, so none was
+  // prepared: the remote duplicated an association for them or already held
+  // them, and the write did not ask for the payload to be cached locally.
+  uint64_t no_payload_fragments;
+  // Content bytes `no_payload_fragments` stand for.
+  uint64_t no_payload_content_bytes;
+  // Terminal entries written to the local store.
+  uint64_t local_writes;
+  // Of `local_writes`, those that recorded only the fragment header — the
+  // payload lives on the remote and was not cached here.
+  uint64_t local_metadata_writes;
+  // Of `local_writes`, those that also wrote a payload.
+  uint64_t local_payload_writes;
+  // Payload bytes written by `local_payload_writes`.
+  uint64_t local_payload_bytes;
+  // Fragments registered with the remote.
+  uint64_t remote_writes;
+  // Of `remote_writes`, those the remote duplicated from an association it
+  // already held, so no payload crossed the wire.
+  uint64_t remote_copy_writes;
+  // Of `remote_writes`, those whose payload was uploaded.
+  uint64_t remote_put_writes;
+  // Payload bytes uploaded by `remote_put_writes`.
+  uint64_t remote_put_bytes;
+  // Fragments the remote already held under this very address, so they took
+  // neither a copy nor an upload.
+  uint64_t remote_already_durable;
+  // Fragments written with no remote consulted, a local-only write having been
+  // asked for. Branch latest history is one such write, which the server does
+  // not store, so a commit against a remote has exactly one.
+  uint64_t local_only_writes;
+  // Fragments stored only locally for a later push to offer again. Either the
+  // upload failed or the peer throttled the copy and no upload was attempted.
+  // Their payloads also count toward `local_payload_writes`, which does not
+  // distinguish them from payloads kept locally by request.
+  uint64_t remote_upload_failed;
+  // Of `fragments_processed`, those the remote was asked about before their
+  // payload was prepared, the write having asked for that (`remote_query`).
+  uint64_t remote_queries;
+  // Of `remote_queries`, those the remote already held under this very
+  // address, so no payload was sent for them. They count toward
+  // `remote_already_durable` too.
+  uint64_t remote_query_hits;
+  // Payload bytes the remote holds for `remote_query_hits`, which the write
+  // did not send.
+  uint64_t remote_query_unsent_bytes;
+} lore_fragment_stats_data_t;
+
+// Event data reporting what a commit cost.
+//
+// Emitted once, when the commit has drained every background write, at
+// statistics level one and above. A commit that failed reports what it had done
+// by then.
+typedef struct lore_revision_commit_stats_event_data_t {
+  // Files committed, by action.
+  struct lore_commit_file_stats_data_t files;
+  // What the commit's fragment writes cost.
+  struct lore_fragment_stats_data_t fragments;
+} lore_revision_commit_stats_event_data_t;
+
+// Data for the event reporting what a push cost.
+//
+// Emitted once, when the push finishes, at statistics level one and above. A
+// push that failed reports what it had done by then. The counts are cumulative
+// across every revision, link and layer the push registers, where
+// `lore_branch_push_fragment_progress_event_data_t` reports one revision's share.
+//
+// A push stores no payload of its own: a fragment the peer was asked about is
+// deduplicated, copied or put, unless the push ended before it was reached.
+typedef struct lore_branch_push_stats_event_data_t {
+  // Fragments the peer already held, so nothing was registered for them.
+  uint64_t deduplicated;
+  // Fragments the peer duplicated an association for, sending no payload.
+  uint64_t copied;
+  // Fragments whose payload was uploaded.
+  uint64_t put;
+} lore_branch_push_stats_event_data_t;
+
+// Data for the service status event, reporting whether the service is running
+// and its current metadata.
+typedef struct lore_service_status_event_data_t {
+  // Whether the service is running: 1 for running, 0 for not running.
+  uint8_t running;
+  // Path to the service binary.
+  struct lore_string_t binary_path;
+  // Milliseconds since the service started.
+  uint64_t uptime_ms;
+  // Number of active client connections.
+  uint32_t connection_count;
+  // Number of SWFS mounts currently active.
+  uint32_t swfs_mount_count;
+  // The path of the caller's external root, empty where its setting can't be read or there is
+  // no global data directory. Reported whether or not the service is running.
+  struct lore_string_t external_root;
+  // Whether the external root can be used. Reported whether or not the service is running.
+  enum lore_external_root_state_t external_root_state;
+  // The number of old external directory roots listed to be removed, 0 where the list can't be
+  // read. Reported whether or not the service is running.
+  uint32_t external_leftovers;
+  // Whether the service runs inside a program that doesn't serve from its own executable, as the
+  // Lore CLI does: 1 if so, else 0.
+  uint8_t embedded;
+  // The canonical path of each global data directory the service mounts virtual instances
+  // for.
+  struct lore_string_array_t mounted_global_data_directories;
+  // The path of each virtual instance the service mounts.
+  struct lore_string_array_t mounted_paths;
+  // The service's process ID.
+  uint32_t process_id;
+} lore_service_status_event_data_t;
+
+// Data for a service log message captured outside command execution.
+typedef struct lore_service_message_event_data_t {
+  // The severity level of the log message.
+  enum lore_log_level_t level;
+  // The log message text.
+  struct lore_string_t message;
+} lore_service_message_event_data_t;
+
+// Event data for one wait in an interactive login: the user has not
+// approved it yet, and the client is about to wait `interval_secs` before
+// asking again. Emitted once per poll, so a consumer can show that the
+// login is still in progress against a provider with a long interval.
+typedef struct lore_auth_pending_event_data_t {
+  // Whole seconds since polling began.
+  uint64_t elapsed_secs;
+  // Whole seconds until the next poll.
+  uint64_t interval_secs;
+  // Whole seconds left before the session expires unapproved.
+  uint64_t remaining_secs;
+} lore_auth_pending_event_data_t;
+
+// Per-leaf event for `get_resolved` with `fragments` set: one leaf fragment of the
+// item's content and its payload. The `bytes` view is valid only during the callback invocation.
+typedef struct lore_storage_get_fragment_event_data_t {
+  // Correlation id of the item.
+  uint64_t id;
+  // The content address of the item.
+  struct lore_address_t address;
+  // The byte offset of this leaf within the item's content.
+  uint64_t offset;
+  // The leaf's fragment, describing `bytes`: the compression among its flags, the payload size
+  // and the content size the payload expands to. A hole of the content arrives as a
+  // `LORE_EVENT_STORAGE_GET_FRAGMENT` whose fragment has a `size_payload` of zero and no
+  // payload, covering `size_content` bytes that read as zeros.
+  struct lore_fragment_t fragment;
+  // The leaf's payload, compressed as `fragment` states.
+  struct lore_bytes_t bytes;
+} lore_storage_get_fragment_event_data_t;
+
+// Data for the event carrying one range of lines in a file.
+//
+// A range names the revision that last changed it and nothing more of that
+// revision: a caller reads the revision's metadata itself, once per distinct
+// revision. It carries no revision number, because numbers are per-branch and
+// reporting one would make the answer depend on the caller's branch.
+//
+// Each range is sent as soon as the step of the walk that resolves it ends, so
+// ranges arrive most recently changed first rather than in line order. Each
+// range is complete and never needs joining with another. A walk that ends
+// with an error still reports every line: the lines it resolved keep their outcomes, and the lines
+// it did not reach are reported as `LORE_FILE_AUDIT_OUTCOME_UNRESOLVED`. An
+// audit that fails before the walk starts reports no range. Read the
+// completion status before treating the ranges received as the whole answer.
+typedef struct lore_file_audit_event_data_t {
+  // Identifier of the repository the range came from. A walk that follows
+  // the file into a linked repository reports that repository.
+  lore_repository_id_t repository;
+  // Revision that last changed the range. Zero unless `outcome` is
+  // `Attributed`.
+  struct lore_hash_t revision;
+  // First line of the range, 1-based.
+  uint32_t line_first;
+  // Last line of the range, 1-based and inclusive.
+  uint32_t line_last;
+  // What the range resolved to, or why it did not resolve.
+  enum lore_file_audit_outcome_t outcome;
+} lore_file_audit_event_data_t;
+
+// Event data for the start of an instance delete operation.
+typedef struct lore_repository_instance_delete_begin_event_data_t {
+  // Identifier of the instance being deleted
+  struct lore_instance_id_t instance_id;
+  // Filesystem path of the instance
+  struct lore_string_t path;
+  // Whether this is a SWFS-backed instance
+  uint8_t is_swfs;
+} lore_repository_instance_delete_begin_event_data_t;
+
+// Event data for progress during an instance delete operation.
+typedef struct lore_repository_instance_delete_progress_event_data_t {
+  // Current phase of the delete operation
+  enum lore_repository_instance_delete_phase_t phase;
+} lore_repository_instance_delete_progress_event_data_t;
+
+// Event data for the completion of an instance delete operation.
+typedef struct lore_repository_instance_delete_complete_event_data_t {
+  // Identifier of the deleted instance
+  struct lore_instance_id_t instance_id;
+} lore_repository_instance_delete_complete_event_data_t;
+
+// Event data for the start of an instance move operation.
+typedef struct lore_repository_instance_move_begin_event_data_t {
+  // Identifier of the instance being moved
+  struct lore_instance_id_t instance_id;
+  // Original filesystem path of the instance
+  struct lore_string_t source_path;
+  // New filesystem path for the instance
+  struct lore_string_t target_path;
+} lore_repository_instance_move_begin_event_data_t;
+
+// Event data for the completion of an instance move operation.
+typedef struct lore_repository_instance_move_complete_event_data_t {
+  // Identifier of the moved instance
+  struct lore_instance_id_t instance_id;
+  // New filesystem path of the instance
+  struct lore_string_t target_path;
+} lore_repository_instance_move_complete_event_data_t;
+
+// Event data for the start of an instance clone operation.
+typedef struct lore_repository_instance_clone_begin_event_data_t {
+  // Identifier of the instance being cloned
+  struct lore_instance_id_t instance_id;
+  // Filesystem path of the instance being cloned
+  struct lore_string_t source_path;
+  // Filesystem path the clone is created at
+  struct lore_string_t target_path;
+  // How the clone is made
+  enum lore_repository_instance_clone_method_t method;
+  // Filesystem of the volume the clone is created on; empty for
+  // `LORE_REPOSITORY_INSTANCE_CLONE_METHOD_UNSUPPORTED`
+  struct lore_string_t filesystem;
+  // Mount point of the volume the clone is created on; empty for
+  // `LORE_REPOSITORY_INSTANCE_CLONE_METHOD_UNSUPPORTED`
+  struct lore_string_t mount_point;
+  // Bytes the copy takes on that volume, for `LORE_REPOSITORY_INSTANCE_CLONE_METHOD_COPIES_BYTES`;
+  // zero otherwise
+  uint64_t size;
+  // Number of files the copy writes, for `LORE_REPOSITORY_INSTANCE_CLONE_METHOD_COPIES_BYTES`;
+  // zero otherwise
+  uint64_t file_count;
+  // Bytes free on that volume, for `LORE_REPOSITORY_INSTANCE_CLONE_METHOD_COPIES_BYTES`; zero
+  // otherwise
+  uint64_t available_size;
+  // Why the clone copies or cannot be made; empty for
+  // `LORE_REPOSITORY_INSTANCE_CLONE_METHOD_SHARES_BLOCKS`
+  struct lore_string_t reason;
+} lore_repository_instance_clone_begin_event_data_t;
+
+// Event data for progress during an instance clone operation.
+typedef struct lore_repository_instance_clone_progress_event_data_t {
+  // Current phase of the clone operation
+  enum lore_repository_instance_clone_phase_t phase;
+  // The directory the phase removes, for `LORE_REPOSITORY_INSTANCE_CLONE_PHASE_REMOVING_LEFTOVER`;
+  // empty otherwise
+  struct lore_string_t path;
+  // Directories cloned as a whole so far, each with everything in it
+  uint64_t cloned_directory_count;
+  // Files and symbolic links cloned one by one so far
+  uint64_t cloned_entry_count;
+  // Files copied so far
+  uint64_t copied_file_count;
+} lore_repository_instance_clone_progress_event_data_t;
+
+// Event data for the completion of an instance clone operation.
+typedef struct lore_repository_instance_clone_complete_event_data_t {
+  // Identifier of the new instance, zero in a dry run
+  struct lore_instance_id_t instance_id;
+  // Filesystem path of the new instance
+  struct lore_string_t target_path;
+  // Directories cloned as a whole, each with everything in it
+  uint64_t cloned_directory_count;
+  // Files and symbolic links cloned one by one
+  uint64_t cloned_entry_count;
+  // Files whose data was copied
+  uint64_t copied_file_count;
+} lore_repository_instance_clone_complete_event_data_t;
+
+// One branch, as one location holds it.
+typedef struct lore_revision_graph_branch_event_data_t {
+  // The `id` from the call's arguments.
+  uint64_t id;
+  // The location that holds the branch.
+  enum lore_branch_location_t location;
+  // Branch identifier.
+  lore_branch_id_t branch;
+  // Branch name.
+  struct lore_string_t name;
+  // Branch category.
+  struct lore_string_t category;
+  // The branch's latest revision at this location.
+  struct lore_hash_t latest;
+  // The branch's branch point, then those of the branches it descends from, nearest first.
+  struct lore_branch_point_array_t stack;
+  // Identifier of the user who created the branch.
+  struct lore_string_t creator;
+  // Time the branch was created, in milliseconds since the Unix epoch.
+  uint64_t created;
+  // Set when the branch is protected.
+  uint8_t protect;
+  // Set when the branch is archived.
+  uint8_t archived;
+  // Set when the local latest isn't known to be on the remote's history line for the branch, the
+  // remote latest or a revision it reaches along first parents, as after a commit the remote
+  // doesn't have yet. Zero on a remote record.
+  uint8_t divergent;
+} lore_revision_graph_branch_event_data_t;
+
+// One repository instance on a branch, as the local store records it.
+typedef struct lore_revision_graph_instance_event_data_t {
+  // The `id` from the call's arguments.
+  uint64_t id;
+  // Always `LORE_BRANCH_LOCATION_LOCAL`, since the local store records instances.
+  enum lore_branch_location_t location;
+  // The instance's id from its registration.
+  struct lore_instance_id_t instance_id;
+  // The instance's working directory, as registered.
+  struct lore_string_t path;
+  // The instance's current branch.
+  lore_branch_id_t branch;
+  // The instance's current revision.
+  struct lore_hash_t revision;
+  // 0 when the instance is live, 1 when the registered path no longer exists, 2 when the path
+  // holds a different instance, which superseded this one, and 3 when the path holds no
+  // readable checkout.
+  uint8_t stale;
+} lore_revision_graph_instance_event_data_t;
+
+// One revision, as one location resolves it.
+typedef struct lore_revision_graph_revision_event_data_t {
+  // The `id` from the call's arguments.
+  uint64_t id;
+  // The location that resolved the revision.
+  enum lore_branch_location_t location;
+  // The revision's hash.
+  struct lore_hash_t revision_hash;
+  // The revision's number.
+  uint64_t revision_number;
+  // The branch the revision was created on. Zero when the location doesn't record it.
+  lore_branch_id_t branch;
+} lore_revision_graph_revision_event_data_t;
+
+// The call's outcome at one location, after that location's record events.
+typedef struct lore_revision_graph_location_complete_event_data_t {
+  // The `id` from the call's arguments.
+  uint64_t id;
+  // The location this outcome is for.
+  enum lore_branch_location_t location;
+  // The number of record events the call emitted for this location, instance records included.
+  uint64_t records;
+  // The location's outcome. Code 0 on success, including when the location doesn't hold the
+  // object.
+  struct lore_error_detail_t error;
+} lore_revision_graph_location_complete_event_data_t;
+
+// One metadata entry of a branch, as one location holds it.
+typedef struct lore_revision_graph_branch_metadata_event_data_t {
+  // The `id` from the call's arguments.
+  uint64_t id;
+  // The location that holds the entry.
+  enum lore_branch_location_t location;
+  // Branch identifier.
+  lore_branch_id_t branch;
+  // The entry's key.
+  struct lore_string_t key;
+  // The entry's value, with the type it's stored with.
+  struct lore_metadata_t value;
+} lore_revision_graph_branch_metadata_event_data_t;
+
+// A branch sync's outcome: the local latest before the call and after it.
+typedef struct lore_revision_graph_branch_synced_event_data_t {
+  // The `id` from the call's arguments.
+  uint64_t id;
+  // The branch the call syncs.
+  lore_branch_id_t branch;
+  // The local latest the call read. Where the call failed, the local latest it last observed.
+  struct lore_hash_t previous_local_latest;
+  // The local latest when the call finished. Where the call failed, the local latest it last
+  // observed, as `previous_local_latest` holds it.
+  struct lore_hash_t local_latest;
+} lore_revision_graph_branch_synced_event_data_t;
+
+// One side of a link row the two branches disagree on.
+typedef struct lore_link_pin_side_data_t {
+  // The branch the row resolves to.
+  lore_branch_id_t branch;
+  // The revision the row pins.
+  struct lore_hash_t revision;
+  // The row's flags: `1` where the link does not follow the parent's branches.
+  uint32_t flags;
+  // The path in the linked repository the row mounts, empty when it cannot be read.
+  struct lore_string_t source_path;
+  // Message of the revision the row pins, empty when it cannot be read.
+  struct lore_string_t message;
+} lore_link_pin_side_data_t;
+
+// Data for the event sent when a link row diverges across a merge.
+typedef struct lore_branch_merge_link_pin_conflict_event_data_t {
+  // The mount path of the divergent link.
+  struct lore_string_t link_path;
+  // The repository both sides point at.
+  lore_repository_id_t repository;
+  // The row this branch holds.
+  struct lore_link_pin_side_data_t mine;
+  // The row the merged branch holds.
+  struct lore_link_pin_side_data_t theirs;
+} lore_branch_merge_link_pin_conflict_event_data_t;
+
+// Data for the event sent when a divergent link row is settled.
+typedef struct lore_branch_merge_link_pin_resolved_event_data_t {
+  // The mount path of the settled link.
+  struct lore_string_t link_path;
+  // The side the row was settled to.
+  enum lore_link_pin_resolution_t resolution;
+} lore_branch_merge_link_pin_resolved_event_data_t;
+
+// What one `lore_storage_put*` or `lore_storage_upload` call cost, sent once
+// every item of the call has finished, at statistics level one and above.
+//
+// A call that runs no item sends none. The counts cover the whole call, so a
+// call of one item reports that item's cost.
+typedef struct lore_storage_put_stats_event_data_t {
+  // Items the call ran.
+  uint64_t items;
+  // Of `items`, those that failed.
+  uint64_t items_failed;
+  // What the call's fragment writes cost.
+  struct lore_fragment_stats_data_t fragments;
+} lore_storage_put_stats_event_data_t;
+
+// A branch push's outcome: the last revision the call published, the remote latest and the local
+// latest when the call finished.
+typedef struct lore_revision_graph_branch_pushed_event_data_t {
+  // The `id` from the call's arguments.
+  uint64_t id;
+  // The branch the call pushes.
+  lore_branch_id_t branch;
+  // The last revision the call published. Where it published none, the local latest when the
+  // call succeeds, and zero when it fails.
+  struct lore_hash_t revision_hash;
+  // The revision number of `revision_hash` on the remote, zero where `revision_hash` is zero.
+  uint64_t revision_number;
+  // Set where the remote published `revision_hash` as a fast-forward merge onto a remote latest
+  // that had moved.
+  uint8_t fast_forward_merged;
+  // The remote latest when the call finished.
+  struct lore_hash_t remote_latest;
+  // The local latest when the call finished.
+  struct lore_hash_t local_latest;
+} lore_revision_graph_branch_pushed_event_data_t;
+
+// A scope's identifier, a 16-byte value its creator generates.
+typedef struct lore_context_t lore_scope_id_t;
+
+// Event data reported for a scope.
+typedef struct lore_scope_event_data_t {
+  // Scope ID.
+  lore_scope_id_t id;
+  // Scope name, empty for an archived scope.
+  struct lore_string_t name;
+  // Identifier of the user who created the scope, empty for the default scope and in a dry run.
+  struct lore_string_t creator;
+  // Creation time of the scope, in milliseconds since the Unix epoch, zero for the default
+  // scope and in a dry run.
+  uint64_t created;
+  // Set when the scope has been archived.
+  uint8_t archived;
+} lore_scope_event_data_t;
+
+// Event data reported with the scope of a branch.
+typedef struct lore_branch_scope_event_data_t {
+  // Branch identifier.
+  lore_branch_id_t branch;
+  // Identifier of the branch's scope.
+  lore_scope_id_t scope;
+  // Name of the scope: `default` for the default scope, and otherwise the name the remote
+  // answered, empty where the name is unknown, as offline, or the scope is archived.
+  struct lore_string_t name;
+  // Set where the branch isn't on the remote yet and the scope is the one it inherits from its
+  // parent branch.
+  uint8_t inherited;
+} lore_branch_scope_event_data_t;
+
+// Data for a notification that a repository was renamed.
+typedef struct lore_notification_repository_renamed_event_data_t {
+  // Name of the repository after the rename.
+  struct lore_string_t name;
+  // Name of the repository before the rename. Empty when the rename found the new name
+  // already in place.
+  struct lore_string_t previous_name;
+  // Identifier of the user that renamed the repository.
+  struct lore_string_t user_id;
+} lore_notification_repository_renamed_event_data_t;
+
+// One file's unmergeability, and what decided it, in the staged revision: for a file given a
+// decision, the state the call leaves.
+typedef struct lore_file_unmergeable_event_data_t {
+  // The file's path, relative to the repository root.
+  struct lore_string_t path;
+  // Set where the file is unmergeable. Clear where it is mergeable, and where `source` says
+  // the extension list the file is left to can't be read.
+  uint8_t unmergeable;
+  // What decided it.
+  enum lore_unmergeable_source_t source;
+} lore_file_unmergeable_event_data_t;
+
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
+//
+// A new variant goes last, so that every other variant keeps its value, and
+// its encoding in the messages of the Lore service, which name an event by
+// its position in this list.
 enum lore_event_id_t {
   // A progress update.
   LORE_EVENT_PROGRESS,
-  // An error encountered during an operation. A terminal failure is
-  // reported on the `Complete` event in its `error` field.
-  LORE_EVENT_ERROR,
   // An operation completed.
-  LORE_EVENT_COMPLETE,
+  LORE_EVENT_COMPLETE = 2,
   // A metadata key and value.
   LORE_EVENT_METADATA,
   // A log message.
@@ -3036,10 +4299,14 @@ enum lore_event_id_t {
   LORE_EVENT_LAYER_REMOVE,
   // One staged entry in a layer listing.
   LORE_EVENT_LAYER_STAGED_ENTRY,
+  // A link's branch in the linked repository was created or reused.
+  LORE_EVENT_LINK_BRANCH_CREATE,
   // A link was changed.
   LORE_EVENT_LINK_CHANGE,
   // One entry in a link listing.
   LORE_EVENT_LINK_ENTRY,
+  // Detailed information about a single link.
+  LORE_EVENT_LINK_INFO,
   // The start of a file lock acquire report.
   LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN,
   // A file concerning the lock acquire report.
@@ -3068,7 +4335,8 @@ enum lore_event_id_t {
   LORE_EVENT_REPOSITORY_CLONE_BEGIN,
   // Progress during a repository clone.
   LORE_EVENT_REPOSITORY_CLONE_PROGRESS,
-  // The end of a repository clone.
+  // The end of a repository clone that succeeded. A clone that fails sends none, and reports its
+  // outcome on the complete event as every clone does.
   LORE_EVENT_REPOSITORY_CLONE_END,
   // The start of resolving dependencies.
   LORE_EVENT_DEPENDENCY_RESOLVE_BEGIN,
@@ -3180,6 +4448,8 @@ enum lore_event_id_t {
   LORE_EVENT_SHARED_STORE_CREATE,
   // Information about a shared store.
   LORE_EVENT_SHARED_STORE_INFO,
+  // List of all shared stores.
+  LORE_EVENT_SHARED_STORE_LIST,
   // One staged entry in a link listing.
   LORE_EVENT_LINK_STAGED_ENTRY,
   // A store was opened.
@@ -3226,6 +4496,10 @@ enum lore_event_id_t {
   LORE_EVENT_REVISION_TREE_COMMIT_COMPLETE,
   // A close call completed.
   LORE_EVENT_REVISION_TREE_CLOSE_COMPLETE,
+  // A list-children call began; carries the target repository and revision.
+  LORE_EVENT_REVISION_TREE_LIST_CHILDREN_BEGIN,
+  // Revision-record metadata for a loaded revision tree.
+  LORE_EVENT_REVISION_TREE_INFO,
   // A mutable-load item completed.
   LORE_EVENT_STORAGE_MUTABLE_LOAD_ITEM_COMPLETE,
   // A mutable-store item completed.
@@ -3248,6 +4522,75 @@ enum lore_event_id_t {
   LORE_EVENT_COMPACTION_PROGRESS,
   // A store compaction pass ended.
   LORE_EVENT_COMPACTION_END,
+  // A batch write call on a revision tree completed as a whole.
+  LORE_EVENT_REVISION_TREE_BATCH_COMPLETE,
+  // A metadata-clear entry completed.
+  LORE_EVENT_REVISION_TREE_METADATA_CLEAR_COMPLETE,
+  // What a commit has cost so far, or in total once it has drained its writes.
+  LORE_EVENT_REVISION_COMMIT_STATS,
+  // What a push has cost so far, or in total once it has finished.
+  LORE_EVENT_BRANCH_PUSH_STATS,
+  // The status of the background service.
+  LORE_EVENT_SERVICE_STATUS,
+  // A log message captured by the service outside command execution.
+  LORE_EVENT_SERVICE_MESSAGE,
+  // An interactive login is still waiting for the user's approval.
+  LORE_EVENT_AUTH_PENDING,
+  // One leaf fragment and its payload for a get-resolved item.
+  LORE_EVENT_STORAGE_GET_FRAGMENT,
+  // One range of a file's lines, attributed to the revision that last changed them.
+  LORE_EVENT_FILE_AUDIT,
+  // The start of an instance delete operation.
+  LORE_EVENT_REPOSITORY_INSTANCE_DELETE_BEGIN,
+  // Progress during an instance delete operation.
+  LORE_EVENT_REPOSITORY_INSTANCE_DELETE_PROGRESS,
+  // The completion of an instance delete operation.
+  LORE_EVENT_REPOSITORY_INSTANCE_DELETE_COMPLETE,
+  // The start of an instance move operation.
+  LORE_EVENT_REPOSITORY_INSTANCE_MOVE_BEGIN,
+  // The completion of an instance move operation.
+  LORE_EVENT_REPOSITORY_INSTANCE_MOVE_COMPLETE,
+  // The start of an instance clone operation.
+  LORE_EVENT_REPOSITORY_INSTANCE_CLONE_BEGIN,
+  // Progress during an instance clone operation.
+  LORE_EVENT_REPOSITORY_INSTANCE_CLONE_PROGRESS,
+  // The completion of an instance clone operation.
+  LORE_EVENT_REPOSITORY_INSTANCE_CLONE_COMPLETE,
+  // One branch, as one location holds it.
+  LORE_EVENT_REVISION_GRAPH_BRANCH,
+  // One repository instance on a branch, as the local store records it.
+  LORE_EVENT_REVISION_GRAPH_INSTANCE,
+  // One revision, as one location resolves it.
+  LORE_EVENT_REVISION_GRAPH_REVISION,
+  // A revision graph call's outcome at one location.
+  LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE,
+  // One metadata entry of a branch, as one location holds it.
+  LORE_EVENT_REVISION_GRAPH_BRANCH_METADATA,
+  // A branch sync's outcome.
+  LORE_EVENT_REVISION_GRAPH_BRANCH_SYNCED,
+  // A link row both branches changed, which the merge holds open.
+  LORE_EVENT_BRANCH_MERGE_LINK_PIN_CONFLICT,
+  // A divergent link row was settled to one side.
+  LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED,
+  // What one storage put or upload call cost.
+  LORE_EVENT_STORAGE_PUT_STATS,
+  // A branch push's outcome.
+  LORE_EVENT_REVISION_GRAPH_BRANCH_PUSHED,
+  // A scope was created, or an archived one restored.
+  LORE_EVENT_SCOPE_CREATE,
+  // Information about a scope.
+  LORE_EVENT_SCOPE_INFO,
+  // A scope was renamed.
+  LORE_EVENT_SCOPE_RENAME,
+  // A scope was archived.
+  LORE_EVENT_SCOPE_ARCHIVE,
+  // The scope of a branch, which a branch create and a branch info report.
+  LORE_EVENT_BRANCH_SCOPE,
+  // A notification that a repository was renamed.
+  LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED,
+  // One file's unmergeability, and what decided it: one a show reports, or one a set gave a
+  // decision, with the state the set leaves.
+  LORE_EVENT_FILE_UNMERGEABLE,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -3255,7 +4598,6 @@ typedef struct lore_event_t {
   lore_event_tag_t tag;
   union {
     struct lore_progress_event_data_t progress;
-    struct lore_error_event_data_t error;
     struct lore_complete_event_data_t complete;
     struct lore_metadata_event_data_t metadata;
     struct lore_log_event_data_t log;
@@ -3372,8 +4714,10 @@ typedef struct lore_event_t {
     struct lore_layer_entry_event_data_t layer_entry;
     struct lore_layer_remove_event_data_t layer_remove;
     struct lore_layer_staged_entry_event_data_t layer_staged_entry;
+    struct lore_link_branch_create_event_data_t link_branch_create;
     struct lore_link_change_event_data_t link_change;
     struct lore_link_entry_event_data_t link_entry;
+    struct lore_link_info_event_data_t link_info;
     struct lore_lock_file_acquire_begin_event_data_t lock_file_acquire_begin;
     struct lore_lock_file_acquire_event_data_t lock_file_acquire;
     struct lore_lock_file_status_begin_event_data_t lock_file_status_begin;
@@ -3444,6 +4788,7 @@ typedef struct lore_event_t {
     struct lore_notification_unsubscribed_event_data_t notification_unsubscribed;
     struct lore_shared_store_create_event_data_t shared_store_create;
     struct lore_shared_store_info_event_data_t shared_store_info;
+    struct lore_shared_store_list_event_data_t shared_store_list;
     struct lore_link_staged_entry_event_data_t link_staged_entry;
     struct lore_storage_opened_event_data_t storage_opened;
     struct lore_storage_put_item_complete_event_data_t storage_put_item_complete;
@@ -3467,6 +4812,8 @@ typedef struct lore_event_t {
     struct lore_revision_tree_metadata_get_complete_event_data_t revision_tree_metadata_get_complete;
     struct lore_revision_tree_commit_complete_event_data_t revision_tree_commit_complete;
     struct lore_revision_tree_close_complete_event_data_t revision_tree_close_complete;
+    struct lore_revision_tree_list_children_begin_event_data_t revision_tree_list_children_begin;
+    struct lore_revision_tree_info_event_data_t revision_tree_info;
     struct lore_storage_mutable_load_item_complete_event_data_t storage_mutable_load_item_complete;
     struct lore_storage_mutable_store_item_complete_event_data_t storage_mutable_store_item_complete;
     struct lore_storage_mutable_compare_and_swap_item_complete_event_data_t storage_mutable_compare_and_swap_item_complete;
@@ -3478,13 +4825,61 @@ typedef struct lore_event_t {
     struct lore_compaction_begin_event_data_t compaction_begin;
     struct lore_compaction_progress_event_data_t compaction_progress;
     struct lore_compaction_end_event_data_t compaction_end;
+    struct lore_revision_tree_batch_complete_event_data_t revision_tree_batch_complete;
+    struct lore_revision_tree_metadata_clear_complete_event_data_t revision_tree_metadata_clear_complete;
+    struct lore_revision_commit_stats_event_data_t revision_commit_stats;
+    struct lore_branch_push_stats_event_data_t branch_push_stats;
+    struct lore_service_status_event_data_t service_status;
+    struct lore_service_message_event_data_t service_message;
+    struct lore_auth_pending_event_data_t auth_pending;
+    struct lore_storage_get_fragment_event_data_t storage_get_fragment;
+    struct lore_file_audit_event_data_t file_audit;
+    struct lore_repository_instance_delete_begin_event_data_t repository_instance_delete_begin;
+    struct lore_repository_instance_delete_progress_event_data_t repository_instance_delete_progress;
+    struct lore_repository_instance_delete_complete_event_data_t repository_instance_delete_complete;
+    struct lore_repository_instance_move_begin_event_data_t repository_instance_move_begin;
+    struct lore_repository_instance_move_complete_event_data_t repository_instance_move_complete;
+    struct lore_repository_instance_clone_begin_event_data_t repository_instance_clone_begin;
+    struct lore_repository_instance_clone_progress_event_data_t repository_instance_clone_progress;
+    struct lore_repository_instance_clone_complete_event_data_t repository_instance_clone_complete;
+    struct lore_revision_graph_branch_event_data_t revision_graph_branch;
+    struct lore_revision_graph_instance_event_data_t revision_graph_instance;
+    struct lore_revision_graph_revision_event_data_t revision_graph_revision;
+    struct lore_revision_graph_location_complete_event_data_t revision_graph_location_complete;
+    struct lore_revision_graph_branch_metadata_event_data_t revision_graph_branch_metadata;
+    struct lore_revision_graph_branch_synced_event_data_t revision_graph_branch_synced;
+    struct lore_branch_merge_link_pin_conflict_event_data_t branch_merge_link_pin_conflict;
+    struct lore_branch_merge_link_pin_resolved_event_data_t branch_merge_link_pin_resolved;
+    struct lore_storage_put_stats_event_data_t storage_put_stats;
+    struct lore_revision_graph_branch_pushed_event_data_t revision_graph_branch_pushed;
+    struct lore_scope_event_data_t scope_create;
+    struct lore_scope_event_data_t scope_info;
+    struct lore_scope_event_data_t scope_rename;
+    struct lore_scope_event_data_t scope_archive;
+    struct lore_branch_scope_event_data_t branch_scope;
+    struct lore_notification_repository_renamed_event_data_t notification_repository_renamed;
+    struct lore_file_unmergeable_event_data_t file_unmergeable;
   };
 } lore_event_t;
 
+// A handle to a cancel token. Zero is never a token.
+typedef uint32_t lore_cancel_token_t;
+
 // Common options shared by repository operations.
+//
+// Zero every byte of it, padding included, before setting the fields a call
+// uses, as every structure passed to the library: a field left zero selects
+// its default, and a field a release adds in its padding is left unset by
+// code built against an earlier header.
 typedef struct lore_global_args_t {
   // Repository path
   struct lore_string_t repository_path;
+  // Directory that relative paths in this call are resolved against. Set it
+  // when a call may be executed by another process, such as the Lore
+  // service, whose own working directory is unrelated to the caller's. When
+  // empty, relative paths resolve against the working directory of the
+  // process performing the call.
+  struct lore_string_t working_directory;
   // Correlation ID
   struct lore_string_t correlation_id;
   // Identity to use
@@ -3499,9 +4894,8 @@ typedef struct lore_global_args_t {
   uint8_t remote;
   // Dry run mode, only report what would have been changed and perform no changes to local file system
   uint8_t dry_run;
-  // Avoid recording last access timestamps in the data stores
-  uint8_t no_atime;
-  // Maximum number of parallel connections for bulk data transfer
+  // Number of parallel storage connections for bulk data transfer, 0 for the default of 1.
+  // At most 10 are opened
   uint32_t max_connections;
   // Search limit when iterating revisions
   uint32_t search_limit;
@@ -3512,6 +4906,17 @@ typedef struct lore_global_args_t {
   // Use in-memory stores instead of file-backed stores. No store data is
   // read from or written to the .urc/immutable/ and .urc/mutable/ directories.
   uint8_t in_memory;
+  // Leave the local stores' background index writes until the call ends: the delayed flushes
+  // of their changes, and the writes of eviction passes, which still run and evict in memory.
+  // The call's own flushes write as they do without it. The call writes what it held back
+  // before it completes, whether or not it fails, and a call that otherwise succeeds fails if
+  // that write fails. A storage handle opened with this holds the writes back until its close,
+  // whose flush writes them. In a process that serves several calls, such as the Lore service,
+  // a store holds back the background writes of every call on it while a call or handle that
+  // set this is active. If the process stops meanwhile, the index loses the changes held back:
+  // content fetched from the remote is fetched again, and content written locally stays in the
+  // packfiles unindexed until compaction reclaims it.
+  uint8_t no_background_flush;
   // Maximum number of files being processed in parallel
   uint64_t file_count_limit;
   // Maximum total size of all files being processed in parallel
@@ -3520,19 +4925,79 @@ typedef struct lore_global_args_t {
   uint64_t compress_task_limit;
   // Keep store references alive after a repository call completes to avoid
   // repeated store open/close cycles for consecutive API calls in the same process.
+  // The stores stay locked meanwhile, so another process using them waits. With
+  // `LORE_STORE_RETAIN` set to `1` or `true` in the environment of the process running
+  // the call, the stores are kept after every call whether or not this is set,
+  // unlocked, and the next call reloads them only if another process changed them.
   uint8_t store_keep_alive;
-  // Duration in seconds to keep store references alive. Only used when
-  // `store_keep_alive` is set. 0 means use the default (10 seconds).
+  // Duration in seconds to keep store references alive, when `store_keep_alive` or
+  // `LORE_STORE_RETAIN` is set. 0 means use the default (10 seconds).
   uint64_t store_keep_alive_seconds;
   // Force sync data to storage media during store flush
   uint8_t sync_data;
-  // Cache fragment payloads fetched from remote in the local store. Without
-  // this only state fragments and fragments flagged for local cache priority
-  // are retained
+  // Cache fragment payloads fetched from remote, and those written, in the local store, as
+  // a repository's `[store] cache_payloads` does for every command. Without either only state
+  // fragments and fragments flagged for local cache priority are retained
   uint8_t cache;
+  // Authentication token to use instead of the one held in the secure token
+  // store. Authorization tokens are exchanged from it as they are needed.
+  //
+  // Supplying either token puts the call in external-credential mode: `identity`
+  // must be left empty, since it is read from the token.
+  struct lore_string_t identity_token;
+  // Authorization token to use instead of exchanging one with the auth
+  // service. If given, will not perform token exchanges.
+  //
+  // Supplying either token puts the call in external-credential mode: `identity`
+  // must be left empty, since it is read from the token.
+  struct lore_string_t access_token;
+  // How much an operation reports about what it cost.
+  //
+  // - `0` — no statistics event, and no per-fragment counters kept for one.
+  // - `1` — one statistics event when the operation finishes: a commit reports
+  //   per-action file counts and the fragment, local-store and remote-store
+  //   totals, a storage put or upload call its item counts and the same totals,
+  //   and a push the fragments it deduplicated, copied and put.
+  // - `2` — also a `FragmentWrite` event per stored fragment, which describes
+  //   the shape of what was written rather than its sums. One event per
+  //   fragment is the cost of this level. A storage put or upload call sends
+  //   none, so this level reports for it what level `1` does.
+  //
+  // A level above the highest known behaves as the highest known.
+  uint32_t stats;
+  // The token that cancels this call, from `lore_cancel_token_create`. With zero, or a value
+  // that names no token, only `lore_shutdown` cancels the call.
+  lore_cancel_token_t cancel_token;
+  // How often an operation emits progress events, in milliseconds. Applies
+  // whatever `stats` is set to, statistics being reported once at the end
+  // rather than on an interval. Zero takes [`DEFAULT_EVENT_INTERVAL_MS`].
+  uint64_t event_interval_ms;
+  // Which authentication path to take if the server advertises both its
+  // gRPC auth service and an OIDC issuer.
+  enum lore_auth_mode_t auth_mode;
+  // Treat the remote as a trusted source, for a caller within its
+  // infrastructure where performance comes first: payloads fetched from it
+  // have only their sizes checked against their length, are never hashed,
+  // and are decompressed only where their content is read. A storage handle
+  // takes it from the globals it is opened with. Any non-zero value trusts
+  // the remote, so a caller zeroes the whole struct, padding included
+  uint8_t trust_remote;
+  // Have the call's flushes write the local stores' index in place, rather than replacing each
+  // of its files through a temporary file, which is faster where creating files is slow. If the
+  // process stops or a write fails while a file is being written, the store drops every entry
+  // that file held, including those of revisions and branches not yet pushed. Eviction and
+  // compaction replace the files they write whatever it says, and it is independent of
+  // `sync_data`, which syncs what is written either way. Any non-zero value writes in place
+  uint8_t fast_flush;
+  // Fail at once with `LORE_ERROR_CODE_WOULD_BLOCK` where opening the instance would wait for
+  // another command or process using it; retry later. Once the instance is open, the call runs
+  // as without it. A write call also fails while an earlier write call of its process on the
+  // instance still flushes after completing, where that call changed the modified times the
+  // instance records. Any non-zero value fails rather than waits.
+  uint8_t no_block;
 } lore_global_args_t;
 
-// Arguments for resolving user IDs to display names via the remote auth service.
+// Arguments for resolving user IDs to display names via the remote user service.
 typedef struct lore_auth_user_info_args_t {
   // User IDs to resolve; empty resolves the current user locally
   struct lore_string_array_t user_ids;
@@ -3573,6 +5038,12 @@ typedef struct lore_auth_login_with_token_args_t {
   // Auth service URL with scheme (e.g. `ucs-auth://auth.example.com`); used
   // directly when non-empty, required when no remote URL is available
   struct lore_string_t auth_url;
+  // Client ID of a confidential client registered with the auth service. When
+  // non-empty, logs in as that client with `client_secret`, and `token` and
+  // `token_type` must be empty
+  struct lore_string_t client_id;
+  // Secret of the client `client_id` names
+  struct lore_string_t client_secret;
 } lore_auth_login_with_token_args_t;
 
 // Arguments for listing all stored authentication identities across endpoints.
@@ -3602,8 +5073,14 @@ typedef struct lore_auth_local_user_info_args_t {
   struct lore_string_t auth_endpoint;
   // User identities to resolve; empty resolves the current user
   struct lore_string_array_t user_ids;
-  // Emit cached token details for identities with a local token
-  uint8_t with_token;
+  // Include the cached identity token string in `AuthUserToken` events
+  uint8_t with_identity_token;
+  // Emit the repository's authorization (access) token. Requires running
+  // inside a repository
+  uint8_t with_access_token;
+  // Emit the claims of the repository's authorization (access) token.
+  // Requires running inside a repository
+  uint8_t with_claims;
 } lore_auth_local_user_info_args_t;
 
 // Arguments for authenticating interactively via browser-based login flow.
@@ -3612,6 +5089,8 @@ typedef struct lore_auth_login_interactive_args_t {
   struct lore_string_t remote_url;
   // Emit the login URL instead of opening a browser
   uint8_t no_browser;
+  // Return the stored login instead of starting a new one while its session is valid
+  uint8_t reuse_session;
 } lore_auth_login_interactive_args_t;
 
 // Arguments for creating a new branch with the given name and category.
@@ -3622,12 +5101,17 @@ typedef struct lore_branch_create_args_t {
   struct lore_string_t category;
   // Optional explicit branch ID (hex-encoded 16-byte context)
   struct lore_string_t id;
+  // Optional scope to create the branch in, by ID or by name; empty for the scope the branch
+  // inherits from its parent, or keeps where the create restores it
+  struct lore_string_t scope;
 } lore_branch_create_args_t;
 
 // Arguments for retrieving branch metadata (name, id, category, protection status).
 typedef struct lore_branch_info_args_t {
   // Name of the branch
   struct lore_string_t branch;
+  // Optional path of a link whose repository the branch belongs to
+  struct lore_string_t link;
 } lore_branch_info_args_t;
 
 // Arguments for diffing two branches, reporting changed and conflicting files.
@@ -3640,6 +5124,14 @@ typedef struct lore_branch_diff_args_t {
   struct lore_string_t path;
   // Attempt to auto resolve conflicts
   uint8_t auto_resolve;
+  // Send each listed file's patch, where it has one, after the file's event
+  uint8_t file_diff;
+  // Number of unchanged context lines per unified-diff hunk
+  uint32_t context_lines;
+  // Treat lines that differ only in trailing whitespace as equal
+  uint8_t ignore_whitespace_eol;
+  // Collapse runs of internal whitespace to a single space for comparison
+  uint8_t ignore_whitespace_inline;
 } lore_branch_diff_args_t;
 
 // Arguments for applying write protection to a branch.
@@ -3658,9 +5150,17 @@ typedef struct lore_branch_unprotect_args_t {
 typedef struct lore_branch_archive_args_t {
   // Name of the branch
   struct lore_string_t branch;
+  // If set, archive only in this layer (mount path relative to repo root)
+  struct lore_string_t layer;
+  // Also archive the branch in every configured layer
+  uint8_t include_layers;
+  // If set, archive only in this link (mount path relative to repo root)
+  struct lore_string_t link;
+  // Also archive the branch in every configured link
+  uint8_t include_links;
 } lore_branch_archive_args_t;
 
-// Arguments for listing all branches in the repository.
+// Arguments for listing the branches of the repository.
 typedef struct lore_branch_list_args_t {
   // Include archived local branches in listing
   uint8_t archived;
@@ -3673,6 +5173,11 @@ typedef struct lore_branch_merge_abort_args_t {
   // Abort only the main repository merge, keeping link pin updates
   uint8_t ignore_links;
 } lore_branch_merge_abort_args_t;
+
+// Arguments for listing the conflicts an open merge holds.
+typedef struct lore_branch_merge_conflicts_list_args_t {
+  int _unused;
+} lore_branch_merge_conflicts_list_args_t;
 
 // Arguments for marking resolved merge paths as unresolved again.
 typedef struct lore_branch_merge_unresolve_args_t {
@@ -3692,6 +5197,10 @@ typedef struct lore_branch_merge_into_args_t {
   struct lore_string_t link;
   // Merge only the main repository, skipping all linked repositories
   uint8_t ignore_links;
+  // Metadata keys to carry from the current branch onto the revision
+  // created on the target branch. Empty carries nothing; the single entry
+  // `*` carries every key that is not reserved to the merge itself.
+  struct lore_string_array_t inherit_metadata;
 } lore_branch_merge_into_args_t;
 
 // Arguments for marking conflicted paths as resolved.
@@ -3730,6 +5239,14 @@ typedef struct lore_branch_merge_start_args_t {
   struct lore_string_t link;
   // Merge only the main repository, skipping all linked repositories
   uint8_t ignore_links;
+  // Metadata keys to carry from the source revision onto the merge
+  // revision. Empty carries nothing; the single entry `*` carries every
+  // key that is not reserved to the merge itself.
+  struct lore_string_array_t inherit_metadata;
+  // Array of link relative paths that have specific auto commit messages
+  struct lore_string_array_t link_paths;
+  // Array of messages corresponding to each link path (parallel array with `link_paths`)
+  struct lore_string_array_t link_messages;
 } lore_branch_merge_start_args_t;
 
 // Arguments for switching the working directory to a different branch or revision.
@@ -3751,6 +5268,14 @@ typedef struct lore_branch_reset_args_t {
   // Branch to reset, current branch if empty
   struct lore_string_t branch;
 } lore_branch_reset_args_t;
+
+// Arguments for listing a branch's LATEST revision history.
+typedef struct lore_branch_latest_list_args_t {
+  // Branch to list, current branch if empty
+  struct lore_string_t branch;
+  // Maximum entries to return (`0` uses the default of 30)
+  uint32_t limit;
+} lore_branch_latest_list_args_t;
 
 // Arguments for pushing a branch and its revisions to the remote.
 typedef struct lore_branch_push_args_t {
@@ -3783,7 +5308,9 @@ typedef struct lore_branch_metadata_set_args_t {
   struct lore_string_t branch;
   // Metadata keys to set (parallel with `values`/`formats`)
   struct lore_string_array_t keys;
-  // Values to set, one per key (decoded per the matching `formats` entry)
+  // Values to set, one per key (decoded per the matching `formats` entry). A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Value type for each key, one per key
   struct lore_metadata_type_array_t formats;
@@ -3847,6 +5374,30 @@ typedef struct lore_file_history_args_t {
   uint32_t depth;
 } lore_file_history_args_t;
 
+// Arguments for attributing the lines of a file to the revisions that last changed them.
+typedef struct lore_file_audit_args_t {
+  // A path to a file
+  struct lore_string_t path;
+  // Revision to read the file at, in any form a revision specifier takes: a
+  // whole hash signature, `[branch]@<number>`, `[branch]@LATEST` or
+  // `<branch>@<hash>`, optionally followed by `~<count>` to step back that many
+  // parents. Empty reads the revision the instance is synced to and accounts for
+  // the file on disk
+  struct lore_string_t revision;
+  // Revisions of the file's predecessor chain to walk, `0` for the default of
+  // 100 and `UINT32_MAX` for the whole chain. Zero means the default rather
+  // than no limit, as `lore_file_history_args_t::length` does, so a
+  // zero-initialized value is bounded
+  uint32_t max_revisions;
+  // Count a line that differs only in trailing whitespace as changed.
+  // Trailing whitespace is ignored by default, so the field is stated as the
+  // refusal and a zero-initialized value carries the default
+  uint8_t no_ignore_space_at_eol;
+  // Collapse runs of internal whitespace to a single space before comparing,
+  // which leaves a reindented line with the revision that wrote its text
+  uint8_t ignore_space_change;
+} lore_file_audit_args_t;
+
 // Arguments for clearing all metadata associated with a file.
 typedef struct lore_file_metadata_clear_args_t {
   // Which file to clear metadata for
@@ -3886,7 +5437,9 @@ typedef struct lore_file_metadata_set_args_t {
   struct lore_string_array_t paths;
   // An array of keys
   struct lore_string_array_t keys;
-  // An array of values
+  // An array of values. A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Pointer to an array of formats
   struct lore_metadata_type_array_t formats;
@@ -3894,13 +5447,29 @@ typedef struct lore_file_metadata_set_args_t {
   struct lore_uint32_array_t entries;
 } lore_file_metadata_set_args_t;
 
-// Arguments for resetting files to a revision, optionally purging untracked files.
+// Arguments for giving files an unmergeability decision.
+typedef struct lore_file_unmergeable_set_args_t {
+  // Paths of the files, or of directories standing for every file below them
+  struct lore_string_array_t paths;
+  // The decision to give each file
+  enum lore_unmergeable_decision_t decision;
+} lore_file_unmergeable_set_args_t;
+
+// Arguments for reporting the unmergeability of files.
+typedef struct lore_file_unmergeable_show_args_t {
+  // Paths of the files, or of directories standing for every file below them
+  struct lore_string_array_t paths;
+} lore_file_unmergeable_show_args_t;
+
+// Arguments for resetting files to a revision, optionally deleting what the revision does not
+// hold.
 typedef struct lore_file_reset_args_t {
   // Pointer to an array of paths
   struct lore_string_array_t paths;
   // Revision to reset files into
   struct lore_string_t revision;
-  // Purge untracked files
+  // Delete what the revision does not hold within the view: untracked files, whatever the
+  // ignore file says, and files the view excludes. Nested repositories stay
   uint8_t purge;
 } lore_file_reset_args_t;
 
@@ -3910,8 +5479,11 @@ typedef struct lore_file_reset_to_last_merged_args_t {
   struct lore_string_array_t paths;
   // Branch whose last merged revision to reset to
   struct lore_string_t branch;
-  // Purge untracked files
+  // Delete what the revision does not hold within the view: untracked files, whatever the
+  // ignore file says, and files the view excludes. Nested repositories stay
   uint8_t purge;
+  // Merge side to restore, 0 = resolved (the merge revision), 1 = self ("mine"), 2 = other ("theirs")
+  uint32_t merge_side;
 } lore_file_reset_to_last_merged_args_t;
 
 // Arguments for staging one or more files for the next commit.
@@ -3920,7 +5492,8 @@ typedef struct lore_file_stage_args_t {
   struct lore_string_array_t paths;
   // Case change handling, 0 = error, 1 = update filesystem (keep), 2 = update repository (rename)
   uint32_t case_change;
-  // Force a recursive filesystem scan of directory paths (no effect on file paths)
+  // Walk directory paths recursively on the filesystem, as the global `force` argument also
+  // does (no effect on file paths)
   uint8_t scan;
 } lore_file_stage_args_t;
 
@@ -3942,6 +5515,13 @@ typedef struct lore_file_stage_move_args_t {
 typedef struct lore_file_dirty_args_t {
   // An array of paths
   struct lore_string_array_t paths;
+  // Marks a file the current revision holds only where its name as the file system spells it
+  // differs from the name Lore holds for it, a rename marked with `lore dirty move` included,
+  // its size or its mode from that revision, or its modified time from its modified-time record.
+  // A file that matches has its dirty mark cleared, unless it is staged or marked moved, or lies
+  // in a folder of a linked repository that another link also mounts. No content is read, so a
+  // file with no record, or of a FUSE instance, is marked.
+  uint8_t check_dirty;
 } lore_file_dirty_args_t;
 
 // Arguments for marking a file dirty-moved (relocates the staged node, no filesystem checks).
@@ -4058,11 +5638,12 @@ typedef struct lore_lock_file_status_args_t {
 
 // Arguments for querying file locks on a branch, optionally filtered by owner and path.
 typedef struct lore_lock_file_query_args_t {
-  // Branch to query locks on
+  // Branch to query locks on; empty queries every branch, or the current branch where `path`
+  // is given
   struct lore_string_t branch;
-  // Owner filter; empty matches any owner
+  // Owner filter; empty matches any owner. Can't be combined with `path`
   struct lore_string_t owner;
-  // Path filter; empty matches any path
+  // Path filter; empty matches any path. Can't be combined with `owner`
   struct lore_string_t path;
 } lore_lock_file_query_args_t;
 
@@ -4078,9 +5659,38 @@ typedef struct lore_lock_file_release_args_t {
   struct lore_string_t owner_id;
 } lore_lock_file_release_args_t;
 
+// Arguments for creating a scope in the repository.
+typedef struct lore_scope_create_args_t {
+  // Name of the scope
+  struct lore_string_t name;
+  // ID of the scope, empty for a new ID. An archived scope's ID restores the scope under the
+  // name
+  struct lore_string_t id;
+} lore_scope_create_args_t;
+
+// Arguments for retrieving a scope of the repository.
+typedef struct lore_scope_info_args_t {
+  // ID of the scope, which names an archived scope too, or name of a live scope
+  struct lore_string_t scope;
+} lore_scope_info_args_t;
+
+// Arguments for renaming a scope of the repository.
+typedef struct lore_scope_rename_args_t {
+  // ID of the scope
+  struct lore_string_t id;
+  // New name of the scope
+  struct lore_string_t name;
+} lore_scope_rename_args_t;
+
+// Arguments for archiving a scope of the repository.
+typedef struct lore_scope_archive_args_t {
+  // ID of the scope
+  struct lore_string_t id;
+} lore_scope_archive_args_t;
+
 // Arguments for adding a new link to a linked repository at the given path.
 typedef struct lore_link_add_args_t {
-  // Link repository URL
+  // Name, ID or URL of a repository on this repository's remote
   struct lore_string_t link;
   // Path within this repository where the link is added
   struct lore_string_t link_path;
@@ -4098,10 +5708,21 @@ typedef struct lore_link_remove_args_t {
   struct lore_string_t link_path;
 } lore_link_remove_args_t;
 
+// Arguments for reading detailed information about a single link.
+typedef struct lore_link_info_args_t {
+  // Path within this repository of the link to describe
+  struct lore_string_t link_path;
+} lore_link_info_args_t;
+
 // Arguments for listing all linked repositories in the current repository.
 typedef struct lore_link_list_args_t {
   int _unused;
 } lore_link_list_args_t;
+
+// Arguments for listing the links whose linked repositories hold staged changes.
+typedef struct lore_link_list_staged_args_t {
+  int _unused;
+} lore_link_list_staged_args_t;
 
 // Arguments for updating the pin or properties of an existing link.
 typedef struct lore_link_update_args_t {
@@ -4121,25 +5742,30 @@ typedef struct lore_repository_clone_args_t {
   struct lore_string_t view;
   // Clone without any files
   uint8_t bare;
-  // Clone virtually using split-write filesystem
-  uint8_t virtually;
-  // Use direct file write
+  // Use direct file write: on Windows, write files past the file cache. A clone writes every
+  // file at its own path either way
   uint8_t direct_file_write;
-  // Use direct file I/O instead of memory mapping files
-  uint8_t direct_file_io;
+  // Which VFS to use, if any
+  enum lore_vfs_type_t vfs;
   // (Optional) Layer module
   struct lore_string_t layer;
   // (Optional) Layer metadata key to link revisions with
   struct lore_string_t layer_metadata;
-  // (Optional) File containing list of files to prefetch
+  // (Optional) Access recording whose paths a virtual clone warms in the background: one
+  // repository-relative path per line, a directory ending with `/`, `/` for the root. A
+  // relative file path resolves against the caller's working directory.
   struct lore_string_t prefetch;
-  // Use the shared store instead of a local immutable store
-  uint8_t use_shared_store;
+  // Whether to use the shared store instead of a local immutable store. Zero-initialized
+  // (`LORE_SHARED_STORE_MODE_INHERIT`) follows the machine's global setting, except where `vfs`
+  // is a virtual one, which always uses a shared store and refuses
+  // `LORE_SHARED_STORE_MODE_DISABLED` with `InvalidArguments`.
+  enum lore_shared_store_mode_t use_shared_store;
   // [Optional] Path to use for the shared store, an empty string means to use the default
   struct lore_string_t shared_store_path;
   // Clone without local repository tracking (memory-only stores)
   uint8_t no_tracking;
-  // Root files for dependency-based selective clone
+  // Root files for dependency-based selective clone. A root file inside a link is skipped, and
+  // error code 9 (not supported) is returned when every root file is.
   struct lore_string_array_t root_files;
   // Tags to filter dependencies by during resolution
   struct lore_string_array_t dependency_tags;
@@ -4147,6 +5773,17 @@ typedef struct lore_repository_clone_args_t {
   uint8_t dependency_recursive;
   // Maximum dependency traversal depth. 0 means unlimited.
   uint32_t dependency_depth_limit;
+  // Fragments the new instance's store holds before eviction removes some; 0 uses the default
+  // of 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored, with
+  // a warning, where the instance uses a shared store, whose limits are set in its
+  // `shared_store.toml`, and where `no_tracking`, or the `in_memory` of `lore_global_args_t`, is
+  // set
+  uint64_t max_capacity;
+  // Bytes the new instance's store holds before compaction reclaims space; 0 uses the default of
+  // 10 GiB. Ignored, with a warning, where the instance uses a shared store, whose limits are set
+  // in its `shared_store.toml`, and where `no_tracking`, or the `in_memory` of
+  // `lore_global_args_t`, is set
+  uint64_t max_size;
 } lore_repository_clone_args_t;
 
 // Arguments for retrieving metadata about a remote repository.
@@ -4165,19 +5802,43 @@ typedef struct lore_repository_dump_args_t {
   uintptr_t max_depth;
 } lore_repository_dump_args_t;
 
-// Arguments for creating a new repository at the specified URL.
+// Arguments for creating a new repository.
 typedef struct lore_repository_create_args_t {
-  // URL to the repository
+  // URL to the repository. Treated as the repository name instead when the call is
+  // offline or local, where an empty value names it after the directory it is
+  // created in. A URL naming no host is an error otherwise.
   struct lore_string_t repository_url;
   // Optional repository description
   struct lore_string_t description;
   // Optional repository ID, set to empty string to generate a new ID
   struct lore_string_t id;
-  // Use the shared store instead of a local immutable store
-  uint8_t use_shared_store;
+  // Which VFS to use, if any
+  enum lore_vfs_type_t vfs;
+  // Whether to use the shared store instead of a local immutable store. Zero-initialized
+  // (`LORE_SHARED_STORE_MODE_INHERIT`) follows the machine's global setting, except where `vfs`
+  // is a virtual one, which always uses a shared store and refuses
+  // `LORE_SHARED_STORE_MODE_DISABLED` with `InvalidArguments`.
+  enum lore_shared_store_mode_t use_shared_store;
   // [Optional] Path to use for the shared store, an empty string means to use the default
   struct lore_string_t shared_store_path;
 } lore_repository_create_args_t;
+
+// Arguments for deleting a remote repository.
+typedef struct lore_repository_delete_args_t {
+  // URL of the remote repository to delete, or a name or ID resolved against the remote of
+  // the repository at `repository_path`
+  struct lore_string_t repository_url;
+} lore_repository_delete_args_t;
+
+// Arguments for renaming a remote repository.
+typedef struct lore_repository_rename_args_t {
+  // URL of the remote repository to rename, or a name or ID resolved against the remote of
+  // the repository at `repository_path`. Empty renames the repository of the instance at
+  // `repository_path`.
+  struct lore_string_t repository_url;
+  // The new name of the repository.
+  struct lore_string_t name;
+} lore_repository_rename_args_t;
 
 // Arguments for waiting on outstanding asynchronous repository tasks.
 typedef struct lore_repository_flush_args_t {
@@ -4299,8 +5960,6 @@ typedef struct lore_revision_commit_args_t {
   struct lore_string_array_t layer_paths;
   // Array of messages corresponding to each layer path (parallel array with `layer_paths`)
   struct lore_string_array_t layer_messages;
-  // Emit per-fragment write stats during the commit
-  bool stats;
 } lore_revision_commit_args_t;
 
 // Arguments for amending the most recent revision's commit message.
@@ -4327,6 +5986,14 @@ typedef struct lore_revision_diff_args_t {
   struct lore_string_t revision_target;
   // Repository-relative paths to restrict the diff to; empty for all
   struct lore_string_array_t paths;
+  // Send each listed file's patch, where it has one, after the file's event
+  uint8_t file_diff;
+  // Number of unchanged context lines per unified-diff hunk
+  uint32_t context_lines;
+  // Treat lines that differ only in trailing whitespace as equal
+  uint8_t ignore_whitespace_eol;
+  // Collapse runs of internal whitespace to a single space for comparison
+  uint8_t ignore_whitespace_inline;
 } lore_revision_diff_args_t;
 
 // Arguments for finding revisions by metadata or revision number.
@@ -4345,7 +6012,8 @@ typedef struct lore_revision_history_args_t {
   struct lore_string_t revision;
   // Restrict to this branch; empty for current
   struct lore_string_t branch;
-  // Stop at revisions created before this date (Unix timestamp; 0 disables)
+  // Stop at revisions created before this date (milliseconds since the
+  // Unix epoch; 0 disables)
   uint64_t date;
   // Maximum number of revisions to return; 0 for unlimited
   uint32_t length;
@@ -4382,7 +6050,9 @@ typedef struct lore_revision_metadata_list_args_t {
 typedef struct lore_revision_metadata_set_args_t {
   // Metadata keys (parallel with `values` and `formats`)
   struct lore_string_array_t keys;
-  // Metadata values, decoded per the matching format
+  // Metadata values, decoded per the matching format. A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Value type for each entry
   struct lore_metadata_type_array_t formats;
@@ -4396,7 +6066,8 @@ typedef struct lore_revision_sync_args_t {
   uint8_t forward_changes;
   // Reset local modified files to match the incoming revision
   uint8_t reset;
-  // Root files for dependency-based selective sync
+  // Root files for dependency-based selective sync. A root file inside a link is skipped, and
+  // error code 9 (not supported) is returned when every root file is.
   struct lore_string_array_t root_files;
   // Tags to filter dependencies by during resolution
   struct lore_string_array_t dependency_tags;
@@ -4404,7 +6075,33 @@ typedef struct lore_revision_sync_args_t {
   uint8_t dependency_recursive;
   // Maximum dependency traversal depth; 0 means unlimited
   uint32_t dependency_depth_limit;
+  // View filter file to leave the working files materialized under; empty to keep the view the
+  // instance holds
+  struct lore_string_t view;
 } lore_revision_sync_args_t;
+
+// Arguments for bisecting the revision range between two revisions.
+typedef struct lore_revision_bisect_args_t {
+  // Starting (known-good) revision of the bisect range
+  struct lore_string_t start;
+  // Ending (known-bad) revision of the bisect range
+  struct lore_string_t end;
+} lore_revision_bisect_args_t;
+
+// Arguments for cherry-picking a revision onto the current branch.
+typedef struct lore_revision_cherry_pick_args_t {
+  // Revision to cherry pick
+  struct lore_string_t revision;
+  // Message to use for an auto-commit if no conflicts arise; empty uses the
+  // picked revision's message
+  struct lore_string_t message;
+  // Disable auto-commit even if no conflicts arise
+  uint8_t no_commit;
+  // Metadata keys to carry from the picked revision onto the revision this
+  // creates. Empty carries nothing; the single entry `*` carries every key
+  // that is not reserved to the cherry-pick itself.
+  struct lore_string_array_t inherit_metadata;
+} lore_revision_cherry_pick_args_t;
 
 // Arguments for reverting the working directory to a specified revision.
 typedef struct lore_revision_revert_args_t {
@@ -4459,12 +6156,24 @@ typedef struct lore_shared_store_create_args_t {
   struct lore_string_t path;
   // Set this as the default shared store in the global config
   uint8_t make_default;
+  // Bytes the store holds before compaction reclaims space; 0 uses the default of 10 GiB
+  uint64_t max_size;
+  // Fragments the store holds before eviction removes some; 0 uses the default of 2000000. The
+  // periodic eviction pass treats a value below 1048576 as 1048576
+  uint64_t max_capacity;
 } lore_shared_store_create_args_t;
 
 // Arguments for querying the configured default shared store (no parameters).
 typedef struct lore_shared_store_info_args_t {
   int _unused;
 } lore_shared_store_info_args_t;
+
+// Arguments for listing the registry of shared stores.
+typedef struct lore_shared_store_list_args_t {
+  // Whether to load each shared store to search for each instance using it. A store another
+  // process still holds after the listing's wait is listed without its instances.
+  uint8_t include_instances;
+} lore_shared_store_list_args_t;
 
 // Arguments for setting whether to automatically use the shared store.
 typedef struct lore_shared_store_set_use_automatically_args_t {
@@ -4488,12 +6197,17 @@ typedef struct lore_storage_open_args_t {
   struct lore_storage_remote_config_t remote_config;
   // Activate `remote_config`; otherwise the handle has no remote
   uint8_t has_remote_config;
+  // Alias of `globals.trust_remote` for this handle: the handle trusts its remote when either is
+  // set, so payloads fetched from it have only their sizes checked against their length and are
+  // never hashed. Payloads the local store holds are never hashed either way.
+  uint8_t skip_verify;
   // Soft cap on total immutable-store bytes (compactor target). A non-zero cache target enables
-  // incremental background GC for the handle; `0` then selects the default. Shared disk backends
-  // inherit the first opener's value
+  // incremental background GC for the handle; `0` then selects the default. A store this
+  // process already has open takes these targets; a shared store keeps its own instead
   uint64_t cache_target_bytes;
   // Soft cap on immutable-store fragment count (evictor target). A non-zero cache target enables
-  // incremental background GC for the handle; `0` then selects the default
+  // incremental background GC for the handle; `0` then selects the default. A store this
+  // process already has open takes these targets; a shared store keeps its own instead
   uint64_t cache_target_fragments;
 } lore_storage_open_args_t;
 
@@ -4518,6 +6232,16 @@ typedef struct lore_storage_put_item_t {
   uint8_t remote_write;
   // Tag the fragment with `PayloadLocalCachePriority` so future remote reads always cache it locally
   uint8_t local_cache;
+  // Ask the remote whether it already holds each fragment at its exact address before
+  // compressing and uploading it, and upload none it holds. With `local_cache`, a fragment the
+  // remote holds is still compressed for the local copy, and only its upload is spared. Costs a
+  // round trip per fragment the local store does not know as stored remotely. A fragment it
+  // knows under another context the remote holds is copied from there first, and asked about
+  // only if the remote refuses the copy. Takes effect only where `remote_write` does. The field
+  // sits in what was padding, so zero the whole item with `memset`, or give it static storage,
+  // before setting its fields: a non-zero padding byte from a caller built against an older
+  // header turns the query on
+  uint8_t remote_query;
   // Leaf fragment size cap for large buffers; `0` lets `write_content` choose. Ignored
   // for buffers under `FRAGMENT_SIZE_THRESHOLD`
   uint64_t fixed_size_chunk;
@@ -4540,7 +6264,24 @@ typedef struct lore_storage_put_args_t {
   struct lore_storage_put_item_array_t items;
 } lore_storage_put_args_t;
 
-// One get item — the `(partition, address)` to read.
+// Borrowed writable byte slice the caller hands to the library. The counterpart of
+// `lore_bytes_t`: the caller owns the memory and the library fills it.
+//
+// A null pointer or zero length means no buffer is supplied, which is what a zero-initialized
+// value says, as does a length no allocation can have.
+//
+// The memory must stay valid, and reach nobody else, until the call it is passed to delivers
+// `COMPLETE`, for a cancelled call as for any other. The buffers supplied by the
+// items of one call must not overlap: the items run alongside each other, so two covering the same
+// byte would write it at once.
+typedef struct lore_bytes_mut_t {
+  // Pointer to the start of the writable slice.
+  void *ptr;
+  // Number of bytes available behind `ptr`.
+  uintptr_t len;
+} lore_bytes_mut_t;
+
+// One get item — the `(partition, address)` to read, and the range of it to read.
 typedef struct lore_storage_get_item_t {
   // Caller-chosen id echoed back in every event for this item
   uint64_t id;
@@ -4548,11 +6289,29 @@ typedef struct lore_storage_get_item_t {
   struct lore_partition_t partition;
   // Content address to read; `hash == Hash::default()` short-circuits to an empty buffer
   struct lore_address_t address;
-  // Stream one `GET_DATA` per leaf fragment instead of a single reassembled buffer
+  // First content byte to read, counted from the start of the decompressed content.
+  // Past the end of the content rejects with `INVALID_ARGUMENTS`
+  uint64_t offset;
+  // Content bytes to read from `offset`; `0` reads to the end. A range reaching past the
+  // end is clamped to it, so `GET_DATA` may carry fewer bytes than asked for
+  uint64_t length;
+  // Stream one `GET_DATA` per leaf fragment instead of a single reassembled buffer. A read
+  // that fails partway reports the failure on `GET_ITEM_COMPLETE` rather than ending short
+  // with a success code
   uint8_t streaming;
-  // Cache fetched bytes back to the local store even without the producer's
-  // `PayloadLocalCachePriority` hint
+  // Cache fetched bytes in the local store, as they always are for a fragment written with
+  // `PayloadLocalCachePriority` or one of revision state. A fetched fragment whose bytes are not
+  // cached is still written to the local store as an entry without its payload, so a put of
+  // the same content uploads nothing. Either is marked stored durable
   uint8_t local_cache;
+  // Writable buffer receiving the requested range, `len` stating its capacity. Zero-initialized
+  // selects `GET_DATA` delivery.
+  //
+  // The capacity is the limit: a range exceeding it fails the item with
+  // `Oversized` rather than truncating. `GET_HEADER` reports the whole
+  // content's size, which with `offset` and `length` gives the bytes written; no `GET_DATA`
+  // follows, and `streaming` is ignored. The buffer holds unspecified bytes when the item fails.
+  struct lore_bytes_mut_t data_out;
 } lore_storage_get_item_t;
 
 // A contiguous array of elements described by a pointer and a count.
@@ -4572,10 +6331,123 @@ typedef struct lore_storage_get_args_t {
   struct lore_storage_get_item_array_t items;
 } lore_storage_get_args_t;
 
+// One get-resolved item — the mutable key to resolve and the context to read it in.
+typedef struct lore_storage_get_resolved_item_t {
+  // Caller-chosen id echoed back in every event for this item
+  uint64_t id;
+  // Partition to resolve and read within; the zero/default partition rejects with
+  // `INVALID_ARGUMENTS`
+  struct lore_partition_t partition;
+  // Mutable key to resolve, always read as `KeyType::Resolve`
+  struct lore_hash_t key;
+  // Paired with the resolved hash to address the immutable read; the mutable store yields
+  // only a hash.
+  struct lore_context_t context;
+  // Stream one `GET_DATA` per leaf fragment instead of a single reassembled buffer, as
+  // `lore_storage_get` does. Peak memory then follows the fragment size rather than the
+  // content size, which is what makes a key naming something large usable. A read that fails
+  // partway reports the failure on `GET_ITEM_COMPLETE` rather than ending short with a
+  // success code
+  uint8_t streaming;
+  // Cache fetched bytes in the local store, as they always are for a fragment written with
+  // `PayloadLocalCachePriority` or one of revision state. A fetched fragment whose bytes are not
+  // cached is still written to the local store as an entry without its payload, so a put of
+  // the same content uploads nothing. Either is marked stored durable
+  uint8_t local_cache;
+  // Deliver one `GET_FRAGMENT` per leaf fragment in content order in place of `GET_DATA`, each
+  // carrying the leaf's fragment and its payload as stored, with `streaming` ignored. No leaf
+  // is expanded or checked against its hash. A hole of the content arrives as a `GET_FRAGMENT`
+  // whose fragment has a `size_payload` of zero and no payload, covering `size_content` bytes
+  // that read as zeros. An item with `data_out` supplied rejects with `INVALID_ARGUMENTS`
+  uint8_t fragments;
+  // Writable buffer receiving the content, `len` stating its capacity. Zero-initialized selects
+  // delivery in events.
+  //
+  // The capacity is the limit: content exceeding it fails the item with
+  // `Oversized` rather than truncating. `GET_HEADER` reports the content
+  // size, no `GET_DATA` follows, and `streaming` is ignored. The buffer holds unspecified bytes
+  // when the item fails.
+  struct lore_bytes_mut_t data_out;
+} lore_storage_get_resolved_item_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_storage_get_resolved_item_array_t {
+  // Pointer to the first element.
+  const struct lore_storage_get_resolved_item_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_storage_get_resolved_item_array_t;
+
+// Arguments for `lore_storage_get_resolved`.
+typedef struct lore_storage_get_resolved_args_t {
+  // Open storage handle
+  struct lore_store_t handle;
+  // Keys to resolve and read; each runs independently and emits its own event sequence
+  struct lore_storage_get_resolved_item_array_t items;
+} lore_storage_get_resolved_args_t;
+
+// One put-resolved item — the buffer to store and the mutable key to publish it under.
+typedef struct lore_storage_put_resolved_item_t {
+  // Caller-chosen id echoed back in `PUT_ITEM_COMPLETE`
+  uint64_t id;
+  // Target partition; the zero/default partition rejects with `INVALID_ARGUMENTS`
+  struct lore_partition_t partition;
+  // Mutable key to publish the stored hash under; a zero key rejects with `INVALID_ARGUMENTS`
+  struct lore_hash_t key;
+  // Dedup tag stored alongside the content hash in the resulting address, and the context a
+  // later `get_resolved` must read the key at
+  struct lore_context_t context;
+  // Borrowed view into caller memory; bytes must live until `Complete` fires. A zero-length
+  // buffer removes the key's mapping instead of publishing one
+  struct lore_bytes_t data;
+  // Also publish the content and the mapping to the remote; ignored when the handle has no
+  // remote or the call is offline/local
+  uint8_t remote_write;
+  // Tag the fragment with `PayloadLocalCachePriority` so future remote reads always cache it
+  // locally
+  uint8_t local_cache;
+  // Ask the remote whether it already holds each fragment at its exact address before
+  // compressing and uploading it, and upload none it holds. With `local_cache`, a fragment the
+  // remote holds is still compressed for the local copy, and only its upload is spared. Costs a
+  // round trip per fragment the local store does not know as stored remotely. A fragment it
+  // knows under another context the remote holds is copied from there first, and asked about
+  // only if the remote refuses the copy. Takes effect only where `remote_write` does. The field
+  // sits in what was padding, so zero the whole item with `memset`, or give it static storage,
+  // before setting its fields: a non-zero padding byte from a caller built against an older
+  // header turns the query on
+  uint8_t remote_query;
+  // Leaf fragment size cap for large buffers; `0` lets the writer choose. Ignored for buffers
+  // under `FRAGMENT_SIZE_THRESHOLD`
+  uint64_t fixed_size_chunk;
+} lore_storage_put_resolved_item_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_storage_put_resolved_item_array_t {
+  // Pointer to the first element.
+  const struct lore_storage_put_resolved_item_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_storage_put_resolved_item_array_t;
+
+// Arguments for `lore_storage_put_resolved`.
+typedef struct lore_storage_put_resolved_args_t {
+  // Open storage handle
+  struct lore_store_t handle;
+  // Buffers to store and publish; each runs independently and emits its own
+  // `PUT_ITEM_COMPLETE`
+  struct lore_storage_put_resolved_item_array_t items;
+} lore_storage_put_resolved_args_t;
+
 // Arguments for `lore_storage_close`.
 typedef struct lore_storage_close_args_t {
   // Handle to release; from `LORE_EVENT_STORAGE_OPENED`
   struct lore_store_t handle;
+  // Non-zero to release the handle without flushing its stores. What the handle, and the
+  // revision trees closed while it was open, wrote that no flush has written is lost once
+  // nothing holds the stores.
+  uint8_t skip_flush;
 } lore_storage_close_args_t;
 
 // Arguments for `lore_storage_flush`.
@@ -4808,6 +6680,38 @@ typedef struct lore_storage_put_file_item_t {
   uint8_t remote_write;
   // Tag the resulting fragment with `PayloadLocalCachePriority` so future remote reads always cache it locally
   uint8_t local_cache;
+  // Ask the remote whether it already holds each fragment at its exact address before
+  // compressing and uploading it, and upload none it holds. With `local_cache`, a fragment the
+  // remote holds is still compressed for the local copy, and only its upload is spared. Costs a
+  // round trip per fragment the local store does not know as stored remotely. A fragment it
+  // knows under another context the remote holds is copied from there first, and asked about
+  // only if the remote refuses the copy. Takes effect only where `remote_write` does. The field
+  // sits in what was padding, so zero the whole item with `memset`, or give it static storage,
+  // before setting its fields: a non-zero padding byte from a caller built against an older
+  // header turns the query on
+  uint8_t remote_query;
+  // Read only the ranges of the file the file system holds data for, and store each hole between
+  // them as a hole in the fragment list: never read, hashed or stored. A hole is a range holding
+  // no data, never written, or allocated and never written (an unwritten extent), as the file
+  // system's extent map tells on Linux and `SEEK_DATA` on macOS, each with the file synced
+  // first. APFS allocates a hole of under 16 MiB beside data as zeros when it writes that data
+  // out, so such a range is data there. On Windows, on NTFS, everything at or past the
+  // file's valid data length was never written and is a hole, in a file that is sparse or not;
+  // below it, and on any other file system, a hole is a range a sparse file leaves unallocated,
+  // and every allocated range is data. Where the put cannot write the file's data out first, as
+  // for a read-only file or while another handle to it shares no write access, the whole file
+  // is data, with no hole, and so is a file whose data its file system may keep elsewhere until
+  // it is read, as a cloud placeholder, an offline file or one behind a reparse point. Without
+  // this field the file is read whole, and nothing here applies.
+  // Zeros written to the file are data and stored as such: a file with a hole and the same file
+  // with zeros written over it get different addresses, unless the file system itself leaves
+  // those zeros unallocated, as NTFS can for a small write of zeros alone in an allocation unit
+  // of a sparse file: then they are a hole. A file larger than one fragment that has holes gets
+  // a different address than it gets without this; one without holes gets the same.
+  // `lore_storage_get_file` leaves each hole unwritten, a hole of the file it writes. The field
+  // sits in what was padding, after `remote_query`, so zero the whole item before setting its
+  // fields, as for `remote_query`
+  uint8_t skip_holes;
   // Leaf fragment size cap for large files; `0` lets `write_content` choose
   uint64_t fixed_size_chunk;
 } lore_storage_put_file_item_t;
@@ -4838,10 +6742,20 @@ typedef struct lore_storage_get_file_item_t {
   struct lore_partition_t partition;
   // Content address to read; `hash == Hash::default()` truncates `path` to zero bytes
   struct lore_address_t address;
-  // Destination path; empty rejects with `INVALID_ARGUMENTS`. Multi-fragment writes
-  // stage via `<path>.loretmp` then atomically rename
+  // Destination path, which takes one get at a time; empty rejects with `INVALID_ARGUMENTS`.
+  // Multi-fragment writes go through `<path>.loretmp`, renamed into place atomically
   struct lore_string_t path;
-  // Cache fetched fragments back to the local store, not just write them to `path`
+  // First content byte to write, counted from the start of the decompressed content.
+  // Past the end of the content rejects with `INVALID_ARGUMENTS`
+  uint64_t offset;
+  // Content bytes to write from `offset`; `0` writes to the end. The file holds exactly the
+  // requested range starting at its own first byte, and is sized to it
+  uint64_t length;
+  // Cache fetched fragments in the local store, not just write them to `path`, as they always
+  // are for a fragment written with `PayloadLocalCachePriority` or one of revision state. A
+  // fetched fragment that is not cached is still written to the local store as an entry
+  // without its payload, so a put of the same content uploads nothing. Either is marked stored
+  // durable
   uint8_t local_cache;
 } lore_storage_get_file_item_t;
 
@@ -4861,6 +6775,111 @@ typedef struct lore_storage_get_file_args_t {
   // Addresses and destination paths; each runs independently
   struct lore_storage_get_file_item_array_t items;
 } lore_storage_get_file_args_t;
+
+// One `put_file_resolved` item — the file to store and the mutable key to publish it under.
+typedef struct lore_storage_put_file_resolved_item_t {
+  // Caller-chosen id echoed back in `PUT_ITEM_COMPLETE`
+  uint64_t id;
+  // Target partition; the zero/default partition rejects with `INVALID_ARGUMENTS`
+  struct lore_partition_t partition;
+  // Mutable key to publish the stored hash under; a zero key rejects with `INVALID_ARGUMENTS`
+  struct lore_hash_t key;
+  // Dedup tag stored alongside the content hash in the resulting address, and the context a
+  // later `get_file_resolved` must read the key at
+  struct lore_context_t context;
+  // Source path; empty, missing, or non-file rejects with `INVALID_ARGUMENTS`. A zero-length
+  // file removes the key's mapping instead of publishing one
+  struct lore_string_t path;
+  // Also publish the content and the mapping to the remote; ignored when the handle has no
+  // remote or the call is offline/local
+  uint8_t remote_write;
+  // Tag the fragments with `PayloadLocalCachePriority` so future remote reads always cache them
+  // locally
+  uint8_t local_cache;
+  // Ask the remote whether it already holds each fragment at its exact address before
+  // compressing and uploading it, and upload none it holds. With `local_cache`, a fragment the
+  // remote holds is still compressed for the local copy, and only its upload is spared. Costs a
+  // round trip per fragment the local store does not know as stored remotely. A fragment it
+  // knows under another context the remote holds is copied from there first, and asked about
+  // only if the remote refuses the copy. Takes effect only where `remote_write` does. The field
+  // sits in what was padding, so zero the whole item with `memset`, or give it static storage,
+  // before setting its fields: a non-zero padding byte from a caller built against an older
+  // header turns the query on
+  uint8_t remote_query;
+  // Store each hole of the file as a hole in the fragment list rather than reading it, as
+  // `lore_storage_put_file` does. The field sits in what was padding, after `remote_query`, so
+  // zero the whole item before setting its fields, as for `remote_query`
+  uint8_t skip_holes;
+  // Leaf fragment size cap for large files; `0` lets the writer choose. Ignored for files under
+  // `FRAGMENT_SIZE_THRESHOLD`
+  uint64_t fixed_size_chunk;
+} lore_storage_put_file_resolved_item_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_storage_put_file_resolved_item_array_t {
+  // Pointer to the first element.
+  const struct lore_storage_put_file_resolved_item_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_storage_put_file_resolved_item_array_t;
+
+// Arguments for `lore_storage_put_file_resolved`.
+typedef struct lore_storage_put_file_resolved_args_t {
+  // Open storage handle
+  struct lore_store_t handle;
+  // Files to store and publish; each runs independently and emits its own `PUT_ITEM_COMPLETE`
+  struct lore_storage_put_file_resolved_item_array_t items;
+} lore_storage_put_file_resolved_args_t;
+
+// One `get_file_resolved` item — the mutable key to resolve and the file to write the content it
+// names to.
+typedef struct lore_storage_get_file_resolved_item_t {
+  // Caller-chosen id echoed back in `GET_ITEM_COMPLETE`
+  uint64_t id;
+  // Partition to resolve and read within; the zero/default partition rejects with
+  // `INVALID_ARGUMENTS`
+  struct lore_partition_t partition;
+  // Mutable key to resolve, always read as `KeyType::Resolve`; a zero key rejects with
+  // `INVALID_ARGUMENTS`
+  struct lore_hash_t key;
+  // Paired with the resolved hash to address the immutable read; the mutable store yields only
+  // a hash
+  struct lore_context_t context;
+  // Destination path, which takes one get at a time; empty rejects with `INVALID_ARGUMENTS`.
+  // Multi-fragment writes go through `<path>.loretmp`, renamed into place atomically
+  struct lore_string_t path;
+  // First content byte to write, counted from the start of the decompressed content. Past the
+  // end of the content rejects with `INVALID_ARGUMENTS`
+  uint64_t offset;
+  // Content bytes to write from `offset`; `0` writes to the end. The file holds exactly the
+  // requested range starting at its own first byte, and is sized to it
+  uint64_t length;
+  // Cache fetched fragments and the mapping in the local store, not just write the content to
+  // `path`, as fragments written with `PayloadLocalCachePriority`, and those of revision state,
+  // always are. A fetched fragment that is not cached is still written to the local store as an
+  // entry without its payload, so a put of the same content uploads nothing. Either is marked
+  // stored durable
+  uint8_t local_cache;
+} lore_storage_get_file_resolved_item_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_storage_get_file_resolved_item_array_t {
+  // Pointer to the first element.
+  const struct lore_storage_get_file_resolved_item_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_storage_get_file_resolved_item_array_t;
+
+// Arguments for `lore_storage_get_file_resolved`.
+typedef struct lore_storage_get_file_resolved_args_t {
+  // Open storage handle
+  struct lore_store_t handle;
+  // Keys to resolve and destination paths; each runs independently and emits its own
+  // `GET_ITEM_COMPLETE`
+  struct lore_storage_get_file_resolved_item_array_t items;
+} lore_storage_get_file_resolved_args_t;
 
 // One upload item — the `(partition, address)` of locally-stored content to push to remote.
 typedef struct lore_storage_upload_item_t {
@@ -4889,16 +6908,47 @@ typedef struct lore_storage_upload_args_t {
   struct lore_storage_upload_item_array_t items;
 } lore_storage_upload_args_t;
 
-// Arguments for starting the Lore service process for the current repository (no parameters).
+// Arguments for starting the Lore service process (no parameters).
 typedef struct lore_service_start_args_t {
   int _unused;
 } lore_service_start_args_t;
 
-// Arguments for stopping the Lore service process for the current or all repositories.
+// Arguments for stopping the Lore service process.
 typedef struct lore_service_stop_args_t {
-  // Stop all repositories rather than just the current one
-  uint8_t all;
+  int _unused;
 } lore_service_stop_args_t;
+
+// Arguments for querying the Lore service status (no parameters).
+typedef struct lore_service_status_args_t {
+  int _unused;
+} lore_service_status_args_t;
+
+// Arguments for naming the executable the Lore service runs from.
+typedef struct lore_service_set_executable_args_t {
+  // Path of the executable to start as the service. Empty clears the setting,
+  // which prevents auto-starting the service but can still can connect to an
+  // already running service.
+  struct lore_string_t executable;
+} lore_service_set_executable_args_t;
+
+// Arguments for moving the external root, where every virtual instance's external directory
+// lives.
+typedef struct lore_service_set_external_directory_args_t {
+  // The new external root: an absolute path, one relative to the caller's working directory,
+  // or empty for the default location in the global data directory.
+  struct lore_string_t path;
+  // Point the setting at `path`, a root that holds the marker of this global data directory's
+  // root ID and generation, or any marker where `external-root` is missing, and move nothing.
+  uint8_t adopt;
+  // Give up the unavailable current root for a new, empty one at `path`, and move nothing.
+  uint8_t abandon;
+} lore_service_set_external_directory_args_t;
+
+// Arguments for setting whether commands are carried out by the Lore service.
+typedef struct lore_service_set_use_automatically_args_t {
+  // Carry out commands in the service rather than in the process that was run
+  uint8_t enabled;
+} lore_service_set_use_automatically_args_t;
 
 // Arguments for subscribing to repository notifications (no parameters).
 typedef struct lore_notification_subscribe_args_t {
@@ -4948,7 +6998,9 @@ typedef struct lore_repository_metadata_get_args_t {
 typedef struct lore_repository_metadata_set_args_t {
   // Metadata keys to set, positionally aligned with `values` and `formats`
   struct lore_string_array_t keys;
-  // Values to set, one per key, encoded per the matching `formats` entry
+  // Values to set, one per key, encoded per the matching `formats` entry. A value with the format
+  // `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+  // records its address as a `LORE_METADATA_TYPE_ADDRESS` value
   struct lore_string_array_t values;
   // Value format/type for each key-value pair
   struct lore_metadata_type_array_t formats;
@@ -4970,6 +7022,27 @@ typedef struct lore_repository_instance_prune_args_t {
   int _unused;
 } lore_repository_instance_prune_args_t;
 
+// Arguments for deleting the current repository instance.
+typedef struct lore_repository_instance_delete_args_t {
+  int _unused;
+} lore_repository_instance_delete_args_t;
+
+// Arguments for moving the current repository instance to a new path.
+typedef struct lore_repository_instance_move_args_t {
+  // Target path for the instance.
+  struct lore_string_t target_path;
+} lore_repository_instance_move_args_t;
+
+// Arguments for cloning the current repository instance to a new path.
+typedef struct lore_repository_instance_clone_args_t {
+  // Path the clone is created at, which must not exist; a relative path is resolved against
+  // `globals->working_directory`, or the process's working directory where that is empty
+  struct lore_string_t target_path;
+  // Nonzero to copy the instance's files where the clone cannot share their data blocks;
+  // zero refuses such a clone
+  uint8_t allow_copy;
+} lore_repository_instance_clone_args_t;
+
 // Arguments for updating the recorded path of the current repository instance.
 typedef struct lore_repository_update_path_args_t {
   int _unused;
@@ -4981,16 +7054,6 @@ typedef struct lore_repository_config_get_args_t {
   struct lore_string_t key;
 } lore_repository_config_get_args_t;
 
-// Opaque handle to an open memory-based revision tree instance.
-//
-// Treat this as an opaque value; never cast it directly to or from raw
-// pointers.
-typedef struct lore_revision_tree_t {
-  // Registry key; `0` is the reserved invalid/unregistered sentinel (zero-init = null handle)
-  uint64_t handle_id;
-} lore_revision_tree_t;
-#define LORE_REVISION_TREE_INVALID (lore_revision_tree_t){ .handle_id = 0 }
-
 // Arguments for `lore_revision_tree_load`.
 typedef struct lore_revision_tree_load_args_t {
   // Open storage handle the revision tree is loaded against
@@ -5001,12 +7064,25 @@ typedef struct lore_revision_tree_load_args_t {
   struct lore_hash_t revision_hash;
 } lore_revision_tree_load_args_t;
 
+// Opaque handle to an open memory-based revision tree instance.
+//
+// Treat this as an opaque value; never cast it directly to or from raw
+// pointers.
+typedef struct lore_revision_tree_t {
+  // Registry key; `0` is the reserved invalid/unregistered sentinel (zero-init = null handle)
+  uint64_t handle_id;
+} lore_revision_tree_t;
+#define LORE_REVISION_TREE_INVALID (lore_revision_tree_t){ .handle_id = 0 }
+
 // Arguments for `lore_revision_tree_close`.
 typedef struct lore_revision_tree_close_args_t {
   // Per-call correlation id echoed back in events
   uint64_t id;
   // Revision-tree handle to release
   struct lore_revision_tree_t handle;
+  // Non-zero to release the handle without flushing the stores of a closed storage handle.
+  // What no flush has written is lost once nothing holds the stores.
+  uint8_t skip_flush;
 } lore_revision_tree_close_args_t;
 
 // Arguments for `lore_revision_tree_resolve_path`.
@@ -5035,9 +7111,17 @@ typedef struct lore_revision_tree_node_info_args_t {
   uint64_t id;
   // Loaded revision-tree handle to read from
   struct lore_revision_tree_t handle;
-  // Node whose record is fetched; the root id also yields `root_info`
+  // Node whose record is fetched
   lore_node_id_t node_id;
 } lore_revision_tree_node_info_args_t;
+
+// Arguments for `lore_revision_tree_info`.
+typedef struct lore_revision_tree_info_args_t {
+  // Per-call correlation id echoed back in events
+  uint64_t id;
+  // Loaded revision-tree handle whose revision metadata is fetched
+  struct lore_revision_tree_t handle;
+} lore_revision_tree_info_args_t;
 
 // Arguments for `lore_revision_tree_node_path`.
 typedef struct lore_revision_tree_node_path_args_t {
@@ -5049,94 +7133,240 @@ typedef struct lore_revision_tree_node_path_args_t {
   lore_node_id_t node_id;
 } lore_revision_tree_node_path_args_t;
 
-// Arguments for `lore_revision_tree_add`.
-typedef struct lore_revision_tree_add_args_t {
-  // Per-call correlation id echoed back in events
-  uint64_t id;
-  // Loaded revision-tree handle to mutate
-  struct lore_revision_tree_t handle;
-  // Parent node the new child is added under
+// One node to add. The parent is `parent_node_id`, or the node created by an
+// earlier entry when `parent_node_id` is the invalid-node sentinel.
+typedef struct lore_revision_tree_add_entry_t {
+  // Caller-chosen id echoed back as `entry_id` on this entry's `ADD_COMPLETE`
+  uint64_t entry_id;
+  // Parent for the new node; the invalid-node sentinel selects `parent_entry_index`
   lore_node_id_t parent_node_id;
+  // Index of an earlier entry in this batch whose new node is the parent;
+  // read only when `parent_node_id` is the invalid-node sentinel
+  uint32_t parent_entry_index;
   // UTF-8 name of the new child within its parent
   struct lore_string_t name;
-  // `NodeKind` encoding: FILE=1, DIRECTORY=2, LINK=3
+  // `LoreNodeType` encoding: `DIRECTORY = 0`, `FILE = 1`, `LINK = 2`
   uint32_t kind;
-  // POSIX permission bits for the new node
+  // Mode of the new node. Bits 0 to 12 hold the caller's mode, such as POSIX permission bits,
+  // of which Lore reads bit 0 as the executable bit. Bits 13 to 15 are reserved for Lore: an
+  // entry setting any of them is rejected with `LORE_ERROR_CODE_INVALID_ARGUMENTS`, and a node
+  // the entry restores keeps its own.
   uint16_t mode;
-  // Content size in bytes (leaf nodes)
+  // Content size in bytes (leaf nodes); `0` for a directory
   uint64_t size;
   // Content address `(hash, file_id context)` of the new node
   struct lore_address_t address;
+} lore_revision_tree_add_entry_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_revision_tree_add_entry_array_t {
+  // Pointer to the first element.
+  const struct lore_revision_tree_add_entry_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_revision_tree_add_entry_array_t;
+
+// Arguments for `lore_revision_tree_add`.
+typedef struct lore_revision_tree_add_args_t {
+  // Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
+  uint64_t batch_id;
+  // Loaded revision-tree handle to mutate
+  struct lore_revision_tree_t handle;
+  // Nodes to add; each emits its own `ADD_COMPLETE`
+  struct lore_revision_tree_add_entry_array_t entries;
 } lore_revision_tree_add_args_t;
+
+// One subtree to remove. The node must already exist and must not be the root.
+typedef struct lore_revision_tree_delete_entry_t {
+  // Caller-chosen id echoed back as `entry_id` on this entry's `DELETE_COMPLETE`
+  uint64_t entry_id;
+  // Root of the subtree to remove, including its transitive children
+  lore_node_id_t node_id;
+} lore_revision_tree_delete_entry_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_revision_tree_delete_entry_array_t {
+  // Pointer to the first element.
+  const struct lore_revision_tree_delete_entry_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_revision_tree_delete_entry_array_t;
 
 // Arguments for `lore_revision_tree_delete`.
 typedef struct lore_revision_tree_delete_args_t {
-  // Per-call correlation id echoed back in events
-  uint64_t id;
+  // Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
+  uint64_t batch_id;
   // Loaded revision-tree handle to mutate
   struct lore_revision_tree_t handle;
-  // Subtree root to mark deleted, including its transitive children
-  lore_node_id_t node_id;
+  // Subtrees to remove; each emits its own `DELETE_COMPLETE`
+  struct lore_revision_tree_delete_entry_array_t entries;
 } lore_revision_tree_delete_args_t;
 
-// Arguments for `lore_revision_tree_modify`.
-typedef struct lore_revision_tree_modify_args_t {
-  // Per-call correlation id echoed back in events
-  uint64_t id;
-  // Loaded revision-tree handle to mutate
-  struct lore_revision_tree_t handle;
-  // Leaf node to update; non-leaf targets are rejected
+// One node to rewrite. The node must already exist and be a file.
+typedef struct lore_revision_tree_modify_entry_t {
+  // Caller-chosen id echoed back as `entry_id` on this entry's `MODIFY_COMPLETE`
+  uint64_t entry_id;
+  // Leaf node to rewrite; non-leaf targets are rejected
   lore_node_id_t node_id;
-  // New POSIX permission bits
+  // New mode. Bits 0 to 12 hold the caller's mode, such as POSIX permission bits, of which Lore
+  // reads bit 0 as the executable bit. Bits 13 to 15 are reserved for Lore, and the node keeps
+  // its own: an entry setting any of them is rejected with `LORE_ERROR_CODE_INVALID_ARGUMENTS`.
   uint16_t mode;
   // New content size in bytes
   uint64_t size;
-  // New content address; the existing `file_id` context is preserved
+  // New content address; a zero `context` preserves the node's file id
   struct lore_address_t address;
-} lore_revision_tree_modify_args_t;
+} lore_revision_tree_modify_entry_t;
 
-// Arguments for `lore_revision_tree_move`.
-typedef struct lore_revision_tree_move_args_t {
-  // Per-call correlation id echoed back in events
-  uint64_t id;
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_revision_tree_modify_entry_array_t {
+  // Pointer to the first element.
+  const struct lore_revision_tree_modify_entry_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_revision_tree_modify_entry_array_t;
+
+// Arguments for `lore_revision_tree_modify`.
+typedef struct lore_revision_tree_modify_args_t {
+  // Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
+  uint64_t batch_id;
   // Loaded revision-tree handle to mutate
   struct lore_revision_tree_t handle;
+  // Nodes to rewrite; each emits its own `MODIFY_COMPLETE`
+  struct lore_revision_tree_modify_entry_array_t entries;
+} lore_revision_tree_modify_args_t;
+
+// One node to move. The node must already exist and must not be the root.
+typedef struct lore_revision_tree_move_entry_t {
+  // Caller-chosen id echoed back as `entry_id` on this entry's `MOVE_COMPLETE`
+  uint64_t entry_id;
   // Node to move; its `file_id` is preserved across the move
   lore_node_id_t node_id;
-  // Parent node the moved node is reparented under
+  // Parent node the moved node is reparented under; its current parent renames it
   lore_node_id_t destination_parent_id;
   // UTF-8 name the moved node takes at the destination
   struct lore_string_t dst_name;
+} lore_revision_tree_move_entry_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_revision_tree_move_entry_array_t {
+  // Pointer to the first element.
+  const struct lore_revision_tree_move_entry_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_revision_tree_move_entry_array_t;
+
+// Arguments for `lore_revision_tree_move`.
+typedef struct lore_revision_tree_move_args_t {
+  // Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
+  uint64_t batch_id;
+  // Loaded revision-tree handle to mutate
+  struct lore_revision_tree_t handle;
+  // Nodes to move; each emits its own `MOVE_COMPLETE`
+  struct lore_revision_tree_move_entry_array_t entries;
 } lore_revision_tree_move_args_t;
+
+// One metadata pair to record. `value` is a typed value that carries its own
+// kind, so there is no separate format tag and nothing to parse.
+typedef struct lore_revision_tree_metadata_set_entry_t {
+  // Caller-chosen id echoed back as `entry_id` on this entry's `METADATA_SET_COMPLETE`
+  uint64_t entry_id;
+  // Metadata key; a later entry naming it overwrites this one
+  struct lore_string_t key;
+  // Value to store, stored under the kind it carries
+  struct lore_metadata_t value;
+} lore_revision_tree_metadata_set_entry_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_revision_tree_metadata_set_entry_array_t {
+  // Pointer to the first element.
+  const struct lore_revision_tree_metadata_set_entry_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_revision_tree_metadata_set_entry_array_t;
 
 // Arguments for `lore_revision_tree_metadata_set`.
 typedef struct lore_revision_tree_metadata_set_args_t {
-  // Per-call correlation id echoed back in events
-  uint64_t id;
+  // Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
+  uint64_t batch_id;
   // Loaded revision-tree handle to mutate
   struct lore_revision_tree_t handle;
-  // Metadata key; re-setting it overwrites the pending value
-  struct lore_string_t key;
-  // Value stored under the key
-  struct lore_string_t value;
-  // Value encoding, matching `LoreRevisionMetadataSetArgs::formats`
-  uint32_t format;
+  // Pairs to record; each emits its own `METADATA_SET_COMPLETE`
+  struct lore_revision_tree_metadata_set_entry_array_t entries;
 } lore_revision_tree_metadata_set_args_t;
+
+// One metadata key to read.
+typedef struct lore_revision_tree_metadata_get_entry_t {
+  // Caller-chosen id echoed back as `entry_id` on this entry's `METADATA_GET_COMPLETE`
+  uint64_t entry_id;
+  // Metadata key to read
+  struct lore_string_t key;
+} lore_revision_tree_metadata_get_entry_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_revision_tree_metadata_get_entry_array_t {
+  // Pointer to the first element.
+  const struct lore_revision_tree_metadata_get_entry_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_revision_tree_metadata_get_entry_array_t;
 
 // Arguments for `lore_revision_tree_metadata_get`.
 typedef struct lore_revision_tree_metadata_get_args_t {
-  // Per-call correlation id echoed back in events
-  uint64_t id;
+  // Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
+  uint64_t batch_id;
   // Loaded revision-tree handle to read from
   struct lore_revision_tree_t handle;
-  // Metadata key to read; pending edits take precedence over the revision
-  struct lore_string_t key;
+  // `0` reads only the revision being built; `1` also falls back to the
+  // loaded revision for a key the handle has no entry for
+  uint8_t include_revision;
+  // Keys to read; a key that resolves emits its own `METADATA_GET_COMPLETE`
+  struct lore_revision_tree_metadata_get_entry_array_t entries;
 } lore_revision_tree_metadata_get_args_t;
+
+// One metadata key to remove.
+typedef struct lore_revision_tree_metadata_clear_entry_t {
+  // Caller-chosen id echoed back as `entry_id` on this entry's `METADATA_CLEAR_COMPLETE`
+  uint64_t entry_id;
+  // Metadata key to remove; a key that is not set is a no-op
+  struct lore_string_t key;
+} lore_revision_tree_metadata_clear_entry_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_revision_tree_metadata_clear_entry_array_t {
+  // Pointer to the first element.
+  const struct lore_revision_tree_metadata_clear_entry_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_revision_tree_metadata_clear_entry_array_t;
+
+// Arguments for `lore_revision_tree_metadata_clear`.
+typedef struct lore_revision_tree_metadata_clear_args_t {
+  // Caller-chosen id echoed back as `batch_id` on `BATCH_COMPLETE`
+  uint64_t batch_id;
+  // Loaded revision-tree handle to mutate
+  struct lore_revision_tree_t handle;
+  // Keys to remove; each emits its own `METADATA_CLEAR_COMPLETE`
+  struct lore_revision_tree_metadata_clear_entry_array_t entries;
+} lore_revision_tree_metadata_clear_args_t;
 
 // Tuneables for `lore_revision_tree_commit`.
 typedef struct lore_revision_tree_commit_options_t {
   // Also upload the new revision to remote (local-only by default)
   uint8_t remote_write;
+  // The second parent, the merged revision; zero commits a revision with one parent. The
+  // revision the handle was loaded from is always the first parent, so a caller that records a
+  // merge revision loads the handle at the revision the branch continues and names the merged
+  // revision here. A merge revision needs a first parent: a handle loaded from the zero
+  // revision takes no second parent.
+  struct lore_hash_t parent_other;
 } lore_revision_tree_commit_options_t;
 
 // Arguments for `lore_revision_tree_commit`.
@@ -5145,17 +7375,221 @@ typedef struct lore_revision_tree_commit_args_t {
   uint64_t id;
   // Loaded revision-tree handle to freeze and commit
   struct lore_revision_tree_t handle;
-  // Branch whose tip is atomically advanced to the new revision
-  lore_branch_id_t branch;
-  // Commit tuneables (local-only vs remote-uploading)
+  // Commit tuneables: the upload and a merge revision's second parent
   struct lore_revision_tree_commit_options_t options;
 } lore_revision_tree_commit_args_t;
+
+// A revision identifier in its structured form: the revision with `hash`, or revision
+// `revision_number` on `branch`, where 0 names the branch's latest. A string identifier such as
+// `main@5` names its branch by name; `lore_revision_graph_branch_resolve` finds the branch's id.
+typedef struct lore_revision_identifier_t {
+  // Non-zero: the revision with this hash. `branch` and `revision_number` must then be zero.
+  struct lore_hash_t hash;
+  // With a zero `hash`: the branch whose revision this names.
+  lore_branch_id_t branch;
+  // With a zero `hash`: the revision number on `branch`; 0 names the branch's latest.
+  uint64_t revision_number;
+} lore_revision_identifier_t;
+
+// Arguments for `lore_revision_graph_revision_resolve`.
+typedef struct lore_revision_graph_revision_resolve_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository the revision is resolved in
+  struct lore_partition_t repository;
+  // The revision to resolve
+  struct lore_revision_identifier_t revision;
+} lore_revision_graph_revision_resolve_args_t;
+
+// Arguments for `lore_revision_graph_branch_resolve`.
+typedef struct lore_revision_graph_branch_resolve_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository the branch is resolved in
+  struct lore_partition_t repository;
+  // Name of the branch to resolve, compared regardless of case. A branch whose id an older
+  // version derived from its name, and that no name maps to, is found only by that name as
+  // given.
+  struct lore_string_t name;
+} lore_revision_graph_branch_resolve_args_t;
+
+// Arguments for `lore_revision_graph_branch_list`.
+typedef struct lore_revision_graph_branch_list_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository whose branches are listed
+  struct lore_partition_t repository;
+  // Non-zero to list archived branches too, each with the latest revision it kept when it was
+  // archived
+  uint8_t include_archived;
+  // When non-empty, lists only the branches whose creator equals it exactly, compared
+  // case-sensitively
+  struct lore_string_t creator;
+} lore_revision_graph_branch_list_args_t;
+
+// Arguments for `lore_revision_graph_branch_metadata_get`.
+typedef struct lore_revision_graph_branch_metadata_get_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository the branch is in
+  struct lore_partition_t repository;
+  // Branch whose metadata is read. Not zero.
+  lore_branch_id_t branch;
+  // Key of the one entry to report, or empty to report every entry a record can carry; the
+  // others are left out, with one `LORE_EVENT_LOG` warning from each location that leaves any
+  // out
+  struct lore_string_t key;
+} lore_revision_graph_branch_metadata_get_args_t;
+
+// One entry `lore_revision_graph_branch_metadata_set` sets in a branch's metadata.
+typedef struct lore_revision_graph_branch_metadata_entry_t {
+  // Key to set, replacing the value it holds. Not empty, not a read-only key, and named once
+  // across `entries` and `remove`.
+  struct lore_string_t key;
+  // Value to store, with the type its tag names, which must be a `LORE_METADATA_TYPE_*` tag.
+  // A `protect` value's tag must be `LORE_METADATA_TYPE_BOOLEAN`.
+  struct lore_metadata_t value;
+} lore_revision_graph_branch_metadata_entry_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_revision_graph_branch_metadata_entry_array_t {
+  // Pointer to the first element.
+  const struct lore_revision_graph_branch_metadata_entry_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_revision_graph_branch_metadata_entry_array_t;
+
+// Arguments for `lore_revision_graph_branch_metadata_set`.
+typedef struct lore_revision_graph_branch_metadata_set_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository the branch is in
+  struct lore_partition_t repository;
+  // Branch whose metadata is edited. Not zero.
+  lore_branch_id_t branch;
+  // Entries to set, each replacing the value its key holds
+  struct lore_revision_graph_branch_metadata_entry_array_t entries;
+  // Keys to remove. A key the metadata lacks is passed over.
+  struct lore_string_array_t remove;
+} lore_revision_graph_branch_metadata_set_args_t;
+
+// Arguments for `lore_revision_graph_branch_create`.
+typedef struct lore_revision_graph_branch_create_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository the branch is created in
+  struct lore_partition_t repository;
+  // Name of the new branch: not empty, at most 1000 bytes, and not a branch id. No live branch
+  // may hold it, compared regardless of case.
+  struct lore_string_t name;
+  // Category of the new branch, at most 1000 bytes. Empty means the default category.
+  struct lore_string_t category;
+  // The revision the new branch starts at. A hash makes the revision's own branch the parent,
+  // and a branch makes that branch the parent, at its latest or at the revision number given.
+  struct lore_revision_identifier_t from;
+  // The id of the scope the new branch is created in, which the remote must hold live. Zero
+  // names none, and the remote has the branch inherit its scope. A call that names a scope must
+  // create the branch at the remote.
+  lore_scope_id_t scope;
+} lore_revision_graph_branch_create_args_t;
+
+// Arguments for `lore_revision_graph_branch_archive`.
+typedef struct lore_revision_graph_branch_archive_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository the branch is archived in
+  struct lore_partition_t repository;
+  // Branch to archive. Not zero.
+  lore_branch_id_t branch;
+} lore_revision_graph_branch_archive_args_t;
+
+// Options of `lore_revision_graph_branch_sync`.
+typedef struct lore_revision_graph_branch_sync_options_t {
+  // Non-zero: move the local latest to the target even where the target isn't a first-parent
+  // descendant of it
+  uint8_t force;
+  // Non-zero: sync only while the local latest is this revision. Zero sets no expectation.
+  struct lore_hash_t expected_local_latest;
+} lore_revision_graph_branch_sync_options_t;
+
+// Arguments for `lore_revision_graph_branch_sync`.
+typedef struct lore_revision_graph_branch_sync_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository the branch is synced in
+  struct lore_partition_t repository;
+  // Branch whose local latest the call syncs. Not zero.
+  lore_branch_id_t branch;
+  // The revision to sync the local latest to: a revision on the branch, the branch point the
+  // branch starts from, or a revision number on the branch or its latest. All zero names the
+  // branch's latest.
+  struct lore_revision_identifier_t target;
+  // How the call syncs
+  struct lore_revision_graph_branch_sync_options_t options;
+} lore_revision_graph_branch_sync_args_t;
+
+// Options of `lore_revision_graph_branch_push`.
+typedef struct lore_revision_graph_branch_push_options_t {
+  // Non-zero: offer the local history even where the remote latest has moved, which overwrites
+  // it. Branch protection still applies.
+  uint8_t force;
+  // Non-zero: let the remote merge onto a remote latest that has moved, where the merge has no
+  // conflicts.
+  uint8_t fast_forward_merge;
+} lore_revision_graph_branch_push_options_t;
+
+// Arguments for `lore_revision_graph_branch_push`.
+typedef struct lore_revision_graph_branch_push_args_t {
+  // Caller-chosen id echoed back in every event this surface defines for the call. Separate
+  // from `globals.correlation_id`.
+  uint64_t id;
+  // Open storage handle the call reaches the repository through
+  struct lore_store_t store;
+  // Repository the branch is pushed in
+  struct lore_partition_t repository;
+  // Branch whose local history the call publishes. Not zero.
+  lore_branch_id_t branch;
+  // How the call pushes
+  struct lore_revision_graph_branch_push_options_t options;
+} lore_revision_graph_branch_push_args_t;
 
 // Return the tag identifying the type of an event.
 uint32_t lore_event_type(const struct lore_event_t *event);
 
 // Resolve user IDs to display names using the remote authentication service.
 // Requires an authenticated connection.
+//
+// This call does not take a cancel yet.
+//
+// The user directory may be asked in several requests. The call fails only
+// when every request fails; otherwise a user ID whose request failed gets no
+// event. The `LORE_EVENT_AUTH_USER_INFO` events delivered before a failure
+// are valid.
 //
 // When no user IDs are provided, returns the current user's identity using
 // locally cached tokens (equivalent to `lore_auth_local_user_info`).
@@ -5169,7 +7603,6 @@ uint32_t lore_event_type(const struct lore_event_t *event);
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5183,11 +7616,16 @@ int32_t lore_auth_user_info(const struct lore_global_args_t *globals,
                             struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_user_info`.
+//
+// This call does not take a cancel yet.
 void lore_auth_user_info_async(const struct lore_global_args_t *globals,
                                const struct lore_auth_user_info_args_t *args,
                                struct lore_event_callback_config_t callback);
 
-// Authenticate using an existing bearer token.
+// Authenticate using an existing bearer token, or, when `client_id` is set, as the
+// registered client it names with `client_secret`.
+//
+// This call does not take a cancel.
 //
 // # Events
 //
@@ -5198,7 +7636,6 @@ void lore_auth_user_info_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5212,11 +7649,15 @@ int32_t lore_auth_login_with_token(const struct lore_global_args_t *globals,
                                    struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_login_with_token`.
+//
+// This call does not take a cancel.
 void lore_auth_login_with_token_async(const struct lore_global_args_t *globals,
                                       const struct lore_auth_login_with_token_args_t *args,
                                       struct lore_event_callback_config_t callback);
 
 // List all stored authentication identities.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -5229,7 +7670,6 @@ void lore_auth_login_with_token_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5243,11 +7683,19 @@ int32_t lore_auth_list(const struct lore_global_args_t *globals,
                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_list`.
+//
+// This call does not take a cancel yet.
 void lore_auth_list_async(const struct lore_global_args_t *globals,
                           const struct lore_auth_list_args_t *args,
                           struct lore_event_callback_config_t callback);
 
 // Remove stored authentication and authorization tokens.
+//
+// This call does not take a cancel.
+//
+// Each login removed with its refresh token is then revoked if the auth service offers
+// revocation. A failed revocation fails the call after the tokens are removed, so a non-zero
+// return value or `LORE_EVENT_COMPLETE` status does not mean the tokens are still stored.
 //
 // # Events
 //
@@ -5260,7 +7708,6 @@ void lore_auth_list_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_auth_logout(const struct lore_global_args_t *globals,
@@ -5268,11 +7715,15 @@ int32_t lore_auth_logout(const struct lore_global_args_t *globals,
                          struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_logout`.
+//
+// This call does not take a cancel.
 void lore_auth_logout_async(const struct lore_global_args_t *globals,
                             const struct lore_auth_logout_args_t *args,
                             struct lore_event_callback_config_t callback);
 
 // Clear all stored authentication data.
+//
+// This call does not take a cancel.
 //
 // # Events
 //
@@ -5285,7 +7736,6 @@ void lore_auth_logout_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_auth_clear(const struct lore_global_args_t *globals,
@@ -5293,16 +7743,56 @@ int32_t lore_auth_clear(const struct lore_global_args_t *globals,
                         struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_clear`.
+//
+// This call does not take a cancel.
 void lore_auth_clear_async(const struct lore_global_args_t *globals,
                            const struct lore_auth_clear_args_t *args,
                            struct lore_event_callback_config_t callback);
 
 // Resolve user identities to display names from locally stored JWT tokens.
 //
-// Does not contact the auth service. Decodes cached JWT tokens to extract
-// display names. For user IDs without a local token, returns the raw user
-// ID. For remote resolution with proper authorization, use
-// `lore_auth_user_info` which queries the remote authentication service.
+// This call does not take a cancel yet.
+//
+// Decodes cached JWT tokens to extract display names. For user IDs without a
+// local token, returns the raw user ID. For remote resolution with proper
+// authorization, use `lore_auth_user_info` which queries the remote
+// authentication service.
+//
+// When `user_ids` is empty, the call resolves the current user:
+// `globals.identity`, else the identity the repository's config records, else
+// the first identity stored for the auth endpoint.
+//
+// When `auth_endpoint` is empty, the call reads it from the repository's
+// remote, and first refreshes an expired stored token unless the call
+// supplies a token. The refresh contacts the auth service and replaces the
+// stored tokens; a refused or failed refresh removes the stored refresh token.
+//
+// Every identity is answered with an `AUTH_USER_INFO` event, and an identity
+// with a locally stored token also with an `AUTH_USER_TOKEN` event. Its
+// `token` holds the cached identity token when `with_identity_token` is set,
+// and is empty otherwise.
+//
+// With `globals.offline` set, or `globals.local` set and neither
+// `with_access_token` nor `with_claims`, and an empty `auth_endpoint`, the
+// identities resolve without connecting and no token is refreshed, from the
+// stored logins whose token the domain of the repository's remote accepts. A
+// supplied token is used as given. Without `globals.identity` or a recorded
+// identity, the current user is the first such login at each auth URL. Without
+// a supplied token, the call fails with `NotAuthenticated` when the current
+// user has no such login, and a requested identity without one gets no
+// `AUTH_USER_TOKEN` event. With `with_access_token` or `with_claims`, a
+// `globals.offline` call fails with `NoRemote` after resolving the identities
+// as above.
+//
+// When `with_access_token` or `with_claims` is set, the call requires a
+// repository and additionally emits one `AUTH_IDENTITY` event for the
+// repository-scoped authorization (access) token of the current user. A
+// valid cached token is reused. Otherwise a token exchange is performed
+// against the auth service. The event's `token` holds the token when
+// `with_access_token` is set, and its `claims` hold the token's claims as a
+// JSON object when `with_claims` is set. Each is empty otherwise. With
+// `with_claims`, the call fails with `NotSupported` when the token is not a
+// JWT.
 //
 // # Events
 //
@@ -5315,7 +7805,6 @@ void lore_auth_clear_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5324,17 +7813,27 @@ void lore_auth_clear_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_AUTH_USER_INFO` | `lore_auth_user_info_event_data_t` | Emitted with the resolved user id and display name |
+// | `LORE_EVENT_AUTH_USER_TOKEN` | `lore_auth_user_token_event_data_t` | Emitted before `AUTH_USER_INFO` for an identity with a cached token, with the token details; `token` is empty unless `with_identity_token` is set |
+// | `LORE_EVENT_AUTH_IDENTITY` | `lore_auth_identity_event_data_t` | Emitted when `with_access_token` or `with_claims` is set, with the repository-scoped authorization token and its claims as requested |
 int32_t lore_auth_local_user_info(const struct lore_global_args_t *globals,
                                   const struct lore_auth_local_user_info_args_t *args,
                                   struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_local_user_info`.
+//
+// This call does not take a cancel yet.
 void lore_auth_local_user_info_async(const struct lore_global_args_t *globals,
                                      const struct lore_auth_local_user_info_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Authenticate interactively via a browser-based login flow.
 //
+// This call does not take a cancel yet.
+//
+// With `reuse_session` set, a stored login whose session is still valid, as
+// `session_valid` in `lore_auth_user_token_event_data_t` reports it, is
+// returned without starting a new login.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5346,7 +7845,6 @@ void lore_auth_local_user_info_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5354,14 +7852,17 @@ void lore_auth_local_user_info_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_AUTH_URL` | `lore_auth_url_event_data_t` | Emitted with the login URL when no_browser mode is requested |
-// | `LORE_EVENT_AUTH_USER_INFO` | `lore_auth_user_info_event_data_t` | Emitted with user id and display name after successful interactive authentication |
+// | `LORE_EVENT_AUTH_URL` | `lore_auth_url_event_data_t` | Emitted with the login URL when no_browser mode is requested, and whenever the login has a code the user may need to enter or confirm at that URL, browser or not. `user_code` holds the code, or is empty |
+// | `LORE_EVENT_AUTH_PENDING` | `lore_auth_pending_event_data_t` | Emitted before each wait while the login awaits the user's approval, with the seconds elapsed, the seconds until the next poll, and the seconds left before the session expires. |
+// | `LORE_EVENT_AUTH_USER_INFO` | `lore_auth_user_info_event_data_t` | Emitted with user id and display name after successful interactive authentication, or for the stored login it reuses |
 int32_t lore_auth_login_interactive(const struct lore_global_args_t *globals,
                                     const struct lore_auth_login_interactive_args_t *args,
                                     struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_login_interactive`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5373,7 +7874,6 @@ int32_t lore_auth_login_interactive(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5381,13 +7881,20 @@ int32_t lore_auth_login_interactive(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_AUTH_URL` | `lore_auth_url_event_data_t` | Emitted with the login URL when no_browser mode is requested |
-// | `LORE_EVENT_AUTH_USER_INFO` | `lore_auth_user_info_event_data_t` | Emitted with user id and display name after successful interactive authentication |
+// | `LORE_EVENT_AUTH_URL` | `lore_auth_url_event_data_t` | Emitted with the login URL when no_browser mode is requested, and whenever the login has a code the user may need to enter or confirm at that URL, browser or not. `user_code` holds the code, or is empty |
+// | `LORE_EVENT_AUTH_PENDING` | `lore_auth_pending_event_data_t` | Emitted before each wait while the login awaits the user's approval, with the seconds elapsed, the seconds until the next poll, and the seconds left before the session expires. |
+// | `LORE_EVENT_AUTH_USER_INFO` | `lore_auth_user_info_event_data_t` | Emitted with user id and display name after successful interactive authentication, or for the stored login it reuses |
 void lore_auth_login_interactive_async(const struct lore_global_args_t *globals,
                                        const struct lore_auth_login_interactive_args_t *args,
                                        struct lore_event_callback_config_t callback);
 
-// Create a new branch in the repository.
+// Create a new branch in the repository, in the scope `scope` names by ID or by name, or without
+// one in the scope it inherits from its parent. Naming a scope asks the remote for it, and a scope
+// the remote doesn't hold, or an archived one, fails before the branch is created. A create whose
+// `id` names an archived branch restores it in the scope `scope` names, and without one the branch
+// keeps its scope.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -5400,7 +7907,6 @@ void lore_auth_login_interactive_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5409,12 +7915,21 @@ void lore_auth_login_interactive_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_CREATE` | `lore_branch_create_event_data_t` | Emitted when the branch has been successfully created, includes branch name and id |
+// | `LORE_EVENT_BRANCH_SCOPE` | `lore_branch_scope_event_data_t` | Emitted after a create that doesn't restore the branch, with the scope it is created in or inherits, unless the local store fails to read the scope it inherits |
+//
+// ## Link Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LINK_BRANCH_CREATE` | `lore_link_branch_create_event_data_t` | Emitted once per linked repository mount, reporting whether its branch was created or an existing one reused |
 int32_t lore_branch_create(const struct lore_global_args_t *globals,
                            const struct lore_branch_create_args_t *args,
                            struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_create`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5426,7 +7941,6 @@ int32_t lore_branch_create(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5435,12 +7949,21 @@ int32_t lore_branch_create(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_CREATE` | `lore_branch_create_event_data_t` | Emitted when the branch has been successfully created, includes branch name and id |
+// | `LORE_EVENT_BRANCH_SCOPE` | `lore_branch_scope_event_data_t` | Emitted after a create that doesn't restore the branch, with the scope it is created in or inherits, unless the local store fails to read the scope it inherits |
+//
+// ## Link Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LINK_BRANCH_CREATE` | `lore_link_branch_create_event_data_t` | Emitted once per linked repository mount, reporting whether its branch was created or an existing one reused |
 void lore_branch_create_async(const struct lore_global_args_t *globals,
                               const struct lore_branch_create_args_t *args,
                               struct lore_event_callback_config_t callback);
 
 // Retrieve metadata about a specific branch.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5452,7 +7975,6 @@ void lore_branch_create_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5461,12 +7983,15 @@ void lore_branch_create_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_INFO` | `lore_branch_info_event_data_t` | Emitted with branch metadata (name, id, category, protection status, etc.) |
+// | `LORE_EVENT_BRANCH_SCOPE` | `lore_branch_scope_event_data_t` | Emitted after `BRANCH_INFO`, with the branch's scope, unless the local store fails to read the scope of a branch the remote doesn't hold |
 int32_t lore_branch_info(const struct lore_global_args_t *globals,
                          const struct lore_branch_info_args_t *args,
                          struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_info`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5478,7 +8003,6 @@ int32_t lore_branch_info(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5487,11 +8011,14 @@ int32_t lore_branch_info(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_INFO` | `lore_branch_info_event_data_t` | Emitted with branch metadata (name, id, category, protection status, etc.) |
+// | `LORE_EVENT_BRANCH_SCOPE` | `lore_branch_scope_event_data_t` | Emitted after `BRANCH_INFO`, with the branch's scope, unless the local store fails to read the scope of a branch the remote doesn't hold |
 void lore_branch_info_async(const struct lore_global_args_t *globals,
                             const struct lore_branch_info_args_t *args,
                             struct lore_event_callback_config_t callback);
 
 // Show the changes and conflicts between two branches.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -5504,7 +8031,6 @@ void lore_branch_info_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5512,12 +8038,13 @@ void lore_branch_info_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_DIFF_BEGIN` | `lore_branch_diff_begin_event_data_t` | Emitted before diff results begin streaming |
+// | `LORE_EVENT_BRANCH_DIFF_BEGIN` | `lore_branch_diff_begin_event_data_t` | Emitted before diff results begin streaming. Includes the resolved branch names and revisions being compared |
 // | `LORE_EVENT_BRANCH_DIFF_CHANGE_BEGIN` | `lore_branch_diff_change_begin_event_data_t` | Emitted before the list of changed files begins |
 // | `LORE_EVENT_BRANCH_DIFF_CHANGE` | `lore_branch_diff_change_event_data_t` | Emitted for each changed file between the two branches |
 // | `LORE_EVENT_BRANCH_DIFF_CHANGE_END` | `lore_branch_diff_change_end_event_data_t` | Emitted after all changed files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_BEGIN` | `lore_branch_diff_conflict_begin_event_data_t` | Emitted before the list of conflicting files begins |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT` | `lore_branch_diff_conflict_event_data_t` | Emitted for each file that has a conflict between the two branches |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_BRANCH_DIFF_CHANGE` or `LORE_EVENT_BRANCH_DIFF_CONFLICT` with its patch, when `file_diff` is set and the file has a patch |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_END` | `lore_branch_diff_conflict_end_event_data_t` | Emitted after all conflict files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_END` | `lore_branch_diff_end_event_data_t` | Emitted after all diff results have been streamed |
 int32_t lore_branch_diff(const struct lore_global_args_t *globals,
@@ -5526,6 +8053,8 @@ int32_t lore_branch_diff(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_diff`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5537,7 +8066,6 @@ int32_t lore_branch_diff(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5545,12 +8073,13 @@ int32_t lore_branch_diff(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_DIFF_BEGIN` | `lore_branch_diff_begin_event_data_t` | Emitted before diff results begin streaming |
+// | `LORE_EVENT_BRANCH_DIFF_BEGIN` | `lore_branch_diff_begin_event_data_t` | Emitted before diff results begin streaming; carries the resolved branch names and revisions being compared |
 // | `LORE_EVENT_BRANCH_DIFF_CHANGE_BEGIN` | `lore_branch_diff_change_begin_event_data_t` | Emitted before the list of changed files begins |
 // | `LORE_EVENT_BRANCH_DIFF_CHANGE` | `lore_branch_diff_change_event_data_t` | Emitted for each changed file between the two branches |
 // | `LORE_EVENT_BRANCH_DIFF_CHANGE_END` | `lore_branch_diff_change_end_event_data_t` | Emitted after all changed files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_BEGIN` | `lore_branch_diff_conflict_begin_event_data_t` | Emitted before the list of conflicting files begins |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT` | `lore_branch_diff_conflict_event_data_t` | Emitted for each file that has a conflict between the two branches |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_BRANCH_DIFF_CHANGE` or `LORE_EVENT_BRANCH_DIFF_CONFLICT` with its patch, when `file_diff` is set and the file has a patch |
 // | `LORE_EVENT_BRANCH_DIFF_CONFLICT_END` | `lore_branch_diff_conflict_end_event_data_t` | Emitted after all conflict files have been reported |
 // | `LORE_EVENT_BRANCH_DIFF_END` | `lore_branch_diff_end_event_data_t` | Emitted after all diff results have been streamed |
 void lore_branch_diff_async(const struct lore_global_args_t *globals,
@@ -5559,6 +8088,8 @@ void lore_branch_diff_async(const struct lore_global_args_t *globals,
 
 // Enable write protection on a branch to prevent direct commits.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5570,7 +8101,6 @@ void lore_branch_diff_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5585,6 +8115,8 @@ int32_t lore_branch_protect(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_protect`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5596,7 +8128,6 @@ int32_t lore_branch_protect(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5611,6 +8142,8 @@ void lore_branch_protect_async(const struct lore_global_args_t *globals,
 
 // Remove write protection from a branch.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5622,7 +8155,6 @@ void lore_branch_protect_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5637,6 +8169,8 @@ int32_t lore_branch_unprotect(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_unprotect`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5648,7 +8182,6 @@ int32_t lore_branch_unprotect(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5663,6 +8196,12 @@ void lore_branch_unprotect_async(const struct lore_global_args_t *globals,
 
 // Archive a branch in the repository.
 //
+// This call does not take a cancel yet.
+//
+// The current branch is refused with `LORE_ERROR_CODE_DELETE_CURRENT`. A layer or link that
+// fails to archive the branch is logged as a warning naming its repository, and the call does
+// not fail for it.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5674,7 +8213,6 @@ void lore_branch_unprotect_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5689,6 +8227,8 @@ int32_t lore_branch_archive(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_archive`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5700,7 +8240,6 @@ int32_t lore_branch_archive(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5713,7 +8252,11 @@ void lore_branch_archive_async(const struct lore_global_args_t *globals,
                                const struct lore_branch_archive_args_t *args,
                                struct lore_event_callback_config_t callback);
 
-// List all branches in the repository.
+// List the local branches of the repository, or the remote's branches when `remote` is set in
+// `lore_global_args_t`. A remote listing ignores `archived` in `lore_branch_list_args_t`, and a
+// remote that can't be reached or listed fails the call.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -5726,7 +8269,6 @@ void lore_branch_archive_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5735,7 +8277,7 @@ void lore_branch_archive_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_LIST_BEGIN` | `lore_branch_list_begin_event_data_t` | Emitted before branch list entries begin streaming |
-// | `LORE_EVENT_BRANCH_LIST_ENTRY` | `lore_branch_list_entry_event_data_t` | Emitted for each branch in the repository |
+// | `LORE_EVENT_BRANCH_LIST_ENTRY` | `lore_branch_list_entry_event_data_t` | Emitted for each listed branch |
 // | `LORE_EVENT_BRANCH_LIST_END` | `lore_branch_list_end_event_data_t` | Emitted after all branch entries have been streamed |
 int32_t lore_branch_list(const struct lore_global_args_t *globals,
                          const struct lore_branch_list_args_t *args,
@@ -5743,6 +8285,8 @@ int32_t lore_branch_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5754,7 +8298,6 @@ int32_t lore_branch_list(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5763,13 +8306,15 @@ int32_t lore_branch_list(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_LIST_BEGIN` | `lore_branch_list_begin_event_data_t` | Emitted before branch list entries begin streaming |
-// | `LORE_EVENT_BRANCH_LIST_ENTRY` | `lore_branch_list_entry_event_data_t` | Emitted for each branch in the repository |
+// | `LORE_EVENT_BRANCH_LIST_ENTRY` | `lore_branch_list_entry_event_data_t` | Emitted for each listed branch |
 // | `LORE_EVENT_BRANCH_LIST_END` | `lore_branch_list_end_event_data_t` | Emitted after all branch entries have been streamed |
 void lore_branch_list_async(const struct lore_global_args_t *globals,
                             const struct lore_branch_list_args_t *args,
                             struct lore_event_callback_config_t callback);
 
 // Abort an in-progress branch merge and restore the pre-merge state.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -5782,7 +8327,6 @@ void lore_branch_list_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5799,6 +8343,8 @@ int32_t lore_branch_merge_abort(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_abort`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5810,7 +8356,6 @@ int32_t lore_branch_merge_abort(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5825,7 +8370,9 @@ void lore_branch_merge_abort_async(const struct lore_global_args_t *globals,
                                    const struct lore_branch_merge_abort_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
-// Mark conflicting files in a merge as unresolved.
+// List every conflict the open merge still holds, files and link rows alike.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -5838,7 +8385,62 @@ void lore_branch_merge_abort_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Branch Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_BRANCH_MERGE_CONFLICT_FILE` | `lore_branch_merge_conflict_file_event_data_t` | Emitted for each file still in conflict |
+// | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_CONFLICT` | `lore_branch_merge_link_pin_conflict_event_data_t` | Emitted for each link row still awaiting a side |
+int32_t lore_branch_merge_conflicts_list(const struct lore_global_args_t *globals,
+                                         const struct lore_branch_merge_conflicts_list_args_t *args,
+                                         struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_branch_merge_conflicts_list`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Branch Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_BRANCH_MERGE_CONFLICT_FILE` | `lore_branch_merge_conflict_file_event_data_t` | Emitted for each file still in conflict |
+// | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_CONFLICT` | `lore_branch_merge_link_pin_conflict_event_data_t` | Emitted for each link row still awaiting a side |
+void lore_branch_merge_conflicts_list_async(const struct lore_global_args_t *globals,
+                                            const struct lore_branch_merge_conflicts_list_args_t *args,
+                                            struct lore_event_callback_config_t callback);
+
+// Mark conflicting files in a merge as unresolved.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5854,6 +8456,8 @@ int32_t lore_branch_merge_unresolve(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_unresolve`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5865,7 +8469,6 @@ int32_t lore_branch_merge_unresolve(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5881,6 +8484,8 @@ void lore_branch_merge_unresolve_async(const struct lore_global_args_t *globals,
 
 // Merge the current branch into a target branch.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5892,7 +8497,6 @@ void lore_branch_merge_unresolve_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5922,6 +8526,8 @@ int32_t lore_branch_merge_into(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_into`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5933,7 +8539,6 @@ int32_t lore_branch_merge_into(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5963,6 +8568,8 @@ void lore_branch_merge_into_async(const struct lore_global_args_t *globals,
 
 // Mark conflicting files in a merge as resolved.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5974,7 +8581,6 @@ void lore_branch_merge_into_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -5983,6 +8589,7 @@ void lore_branch_merge_into_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file that was marked as resolved |
+// | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision after resolve completes |
 int32_t lore_branch_merge_resolve(const struct lore_global_args_t *globals,
                                   const struct lore_branch_merge_resolve_args_t *args,
@@ -5990,6 +8597,8 @@ int32_t lore_branch_merge_resolve(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_resolve`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6001,7 +8610,6 @@ int32_t lore_branch_merge_resolve(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6010,6 +8618,7 @@ int32_t lore_branch_merge_resolve(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file that was marked as resolved |
+// | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision after resolve completes |
 void lore_branch_merge_resolve_async(const struct lore_global_args_t *globals,
                                      const struct lore_branch_merge_resolve_args_t *args,
@@ -6017,6 +8626,8 @@ void lore_branch_merge_resolve_async(const struct lore_global_args_t *globals,
 
 // Resolve a merge conflict by accepting the "mine" version of each conflicting file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6028,7 +8639,6 @@ void lore_branch_merge_resolve_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6037,6 +8647,7 @@ void lore_branch_merge_resolve_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file resolved by keeping "mine" |
+// | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 int32_t lore_branch_merge_resolve_mine(const struct lore_global_args_t *globals,
                                        const struct lore_branch_merge_resolve_mine_args_t *args,
@@ -6044,6 +8655,8 @@ int32_t lore_branch_merge_resolve_mine(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_resolve_mine`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6055,7 +8668,6 @@ int32_t lore_branch_merge_resolve_mine(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6064,6 +8676,7 @@ int32_t lore_branch_merge_resolve_mine(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file resolved by keeping "mine" |
+// | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 void lore_branch_merge_resolve_mine_async(const struct lore_global_args_t *globals,
                                           const struct lore_branch_merge_resolve_mine_args_t *args,
@@ -6071,6 +8684,8 @@ void lore_branch_merge_resolve_mine_async(const struct lore_global_args_t *globa
 
 // Resolve a merge conflict by accepting the "theirs" version of each conflicting file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6082,7 +8697,6 @@ void lore_branch_merge_resolve_mine_async(const struct lore_global_args_t *globa
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6091,6 +8705,7 @@ void lore_branch_merge_resolve_mine_async(const struct lore_global_args_t *globa
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file resolved by keeping "theirs" |
+// | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 int32_t lore_branch_merge_resolve_theirs(const struct lore_global_args_t *globals,
                                          const struct lore_branch_merge_resolve_theirs_args_t *args,
@@ -6098,6 +8713,8 @@ int32_t lore_branch_merge_resolve_theirs(const struct lore_global_args_t *global
 
 // Asynchronous version of `lore_branch_merge_resolve_theirs`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6109,7 +8726,6 @@ int32_t lore_branch_merge_resolve_theirs(const struct lore_global_args_t *global
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6118,12 +8734,15 @@ int32_t lore_branch_merge_resolve_theirs(const struct lore_global_args_t *global
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_FILE` | `lore_branch_merge_resolve_file_event_data_t` | Emitted for each file resolved by keeping "theirs" |
+// | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_RESOLVED` | `lore_branch_merge_link_pin_resolved_event_data_t` | Emitted for each link row settled, naming the side it was settled to |
 // | `LORE_EVENT_BRANCH_MERGE_RESOLVE_REVISION` | `lore_branch_merge_resolve_revision_event_data_t` | Emitted with the updated staged revision |
 void lore_branch_merge_resolve_theirs_async(const struct lore_global_args_t *globals,
                                             const struct lore_branch_merge_resolve_theirs_args_t *args,
                                             struct lore_event_callback_config_t callback);
 
 // Restart an in-progress merge, re-materializing conflicted files.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -6136,7 +8755,6 @@ void lore_branch_merge_resolve_theirs_async(const struct lore_global_args_t *glo
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6153,6 +8771,8 @@ int32_t lore_branch_merge_restart(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_restart`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6164,7 +8784,6 @@ int32_t lore_branch_merge_restart(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6181,6 +8800,8 @@ void lore_branch_merge_restart_async(const struct lore_global_args_t *globals,
 
 // Start a merge from another branch into the current branch.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6192,7 +8813,6 @@ void lore_branch_merge_restart_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6203,6 +8823,7 @@ void lore_branch_merge_restart_async(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_BRANCH_MERGE_START_BEGIN` | `lore_branch_merge_start_begin_event_data_t` | Emitted when merge begins, includes source branch and revision info |
 // | `LORE_EVENT_BRANCH_MERGE_START_END` | `lore_branch_merge_start_end_event_data_t` | Emitted when merge operation completes, includes sync stats and conflict flag |
 // | `LORE_EVENT_BRANCH_MERGE_CONFLICT_FILE` | `lore_branch_merge_conflict_file_event_data_t` | Emitted for each file with an unresolved merge conflict |
+// | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_CONFLICT` | `lore_branch_merge_link_pin_conflict_event_data_t` | Emitted for each link row both branches changed, which the merge holds open |
 // | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted during the apply_diff phase of the merge |
 // | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file modified during merge realization |
 // | `LORE_EVENT_FILE_STAGE_FILE` | `lore_file_stage_file_event_data_t` | Emitted for each file staged for deletion during merge realization |
@@ -6218,6 +8839,8 @@ int32_t lore_branch_merge_start(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_start`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6229,7 +8852,6 @@ int32_t lore_branch_merge_start(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6240,6 +8862,7 @@ int32_t lore_branch_merge_start(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_BRANCH_MERGE_START_BEGIN` | `lore_branch_merge_start_begin_event_data_t` | Emitted when merge begins, includes source branch and revision info |
 // | `LORE_EVENT_BRANCH_MERGE_START_END` | `lore_branch_merge_start_end_event_data_t` | Emitted when merge operation completes, includes sync stats and conflict flag |
 // | `LORE_EVENT_BRANCH_MERGE_CONFLICT_FILE` | `lore_branch_merge_conflict_file_event_data_t` | Emitted for each file with an unresolved merge conflict |
+// | `LORE_EVENT_BRANCH_MERGE_LINK_PIN_CONFLICT` | `lore_branch_merge_link_pin_conflict_event_data_t` | Emitted for each link row both branches changed, which the merge holds open |
 // | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted during the apply_diff phase of the merge |
 // | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file modified during merge realization |
 // | `LORE_EVENT_FILE_STAGE_FILE` | `lore_file_stage_file_event_data_t` | Emitted for each file staged for deletion during merge realization |
@@ -6255,6 +8878,8 @@ void lore_branch_merge_start_async(const struct lore_global_args_t *globals,
 
 // Switch to a different branch and update the working directory.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6266,7 +8891,6 @@ void lore_branch_merge_start_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6281,13 +8905,15 @@ void lore_branch_merge_start_async(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during file realization |
 // | `LORE_EVENT_REVISION_SYNC_REVISION` | `lore_revision_sync_revision_event_data_t` | Emitted with the resulting revision after switch |
 // | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path excluded by view or ignore filters |
-// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a partial revision reference |
+// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 int32_t lore_branch_switch(const struct lore_global_args_t *globals,
                            const struct lore_branch_switch_args_t *args,
                            struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_switch`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6299,7 +8925,6 @@ int32_t lore_branch_switch(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6314,12 +8939,14 @@ int32_t lore_branch_switch(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during file realization |
 // | `LORE_EVENT_REVISION_SYNC_REVISION` | `lore_revision_sync_revision_event_data_t` | Emitted with the resulting revision after switch |
 // | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path excluded by view or ignore filters |
-// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a partial revision reference |
+// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 void lore_branch_switch_async(const struct lore_global_args_t *globals,
                               const struct lore_branch_switch_args_t *args,
                               struct lore_event_callback_config_t callback);
 
 // Reset the current branch to a specific revision.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -6332,7 +8959,6 @@ void lore_branch_switch_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6347,6 +8973,8 @@ int32_t lore_branch_reset(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_reset`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6358,7 +8986,6 @@ int32_t lore_branch_reset(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6371,7 +8998,9 @@ void lore_branch_reset_async(const struct lore_global_args_t *globals,
                              const struct lore_branch_reset_args_t *args,
                              struct lore_event_callback_config_t callback);
 
-// Push local branch commits to the remote repository.
+// List the revisions the LATEST of a branch has held, most recent first.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -6384,7 +9013,60 @@ void lore_branch_reset_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Branch Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_BRANCH_LATEST_LIST_ENTRY` | `lore_branch_latest_list_entry_event_data_t` | Emitted for each revision the branch LATEST has held, most recent first |
+int32_t lore_branch_latest_list(const struct lore_global_args_t *globals,
+                                const struct lore_branch_latest_list_args_t *args,
+                                struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_branch_latest_list`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Branch Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_BRANCH_LATEST_LIST_ENTRY` | `lore_branch_latest_list_entry_event_data_t` | Emitted for each revision the branch LATEST has held, most recent first |
+void lore_branch_latest_list_async(const struct lore_global_args_t *globals,
+                                   const struct lore_branch_latest_list_args_t *args,
+                                   struct lore_event_callback_config_t callback);
+
+// Push local branch commits to the remote repository.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6409,6 +9091,8 @@ int32_t lore_branch_push(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_push`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6420,7 +9104,6 @@ int32_t lore_branch_push(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6444,36 +9127,50 @@ void lore_branch_push_async(const struct lore_global_args_t *globals,
                             struct lore_event_callback_config_t callback);
 
 // Retrieve branch metadata.
+//
+// This call does not take a cancel yet.
 int32_t lore_branch_metadata_get(const struct lore_global_args_t *globals,
                                  const struct lore_branch_metadata_get_args_t *args,
                                  struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_metadata_get`.
+//
+// This call does not take a cancel yet.
 void lore_branch_metadata_get_async(const struct lore_global_args_t *globals,
                                     const struct lore_branch_metadata_get_args_t *args,
                                     struct lore_event_callback_config_t callback);
 
 // Set branch metadata key-value pairs.
+//
+// This call does not take a cancel yet.
 int32_t lore_branch_metadata_set(const struct lore_global_args_t *globals,
                                  const struct lore_branch_metadata_set_args_t *args,
                                  struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_metadata_set`.
+//
+// This call does not take a cancel yet.
 void lore_branch_metadata_set_async(const struct lore_global_args_t *globals,
                                     const struct lore_branch_metadata_set_args_t *args,
                                     struct lore_event_callback_config_t callback);
 
 // Clear branch metadata keys.
+//
+// This call does not take a cancel yet.
 int32_t lore_branch_metadata_clear(const struct lore_global_args_t *globals,
                                    const struct lore_branch_metadata_clear_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_metadata_clear`.
+//
+// This call does not take a cancel yet.
 void lore_branch_metadata_clear_async(const struct lore_global_args_t *globals,
                                       const struct lore_branch_metadata_clear_args_t *args,
                                       struct lore_event_callback_config_t callback);
 
 // Retrieve metadata for one or more files in the repository.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -6486,7 +9183,6 @@ void lore_branch_metadata_clear_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6501,6 +9197,8 @@ int32_t lore_file_info(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_info`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6512,7 +9210,6 @@ int32_t lore_file_info(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6527,6 +9224,8 @@ void lore_file_info_async(const struct lore_global_args_t *globals,
 
 // Show which files differ between two revisions.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6538,7 +9237,6 @@ void lore_file_info_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6553,6 +9251,8 @@ int32_t lore_file_diff(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_diff`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6564,7 +9264,6 @@ int32_t lore_file_diff(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6579,6 +9278,8 @@ void lore_file_diff_async(const struct lore_global_args_t *globals,
 
 // Compute the hash of a local file for comparison with repository content.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6590,7 +9291,6 @@ void lore_file_diff_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6605,6 +9305,8 @@ int32_t lore_file_hash(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_hash`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6616,7 +9318,6 @@ int32_t lore_file_hash(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6631,6 +9332,8 @@ void lore_file_hash_async(const struct lore_global_args_t *globals,
 
 // Retrieve the revision history for a specific file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6642,7 +9345,6 @@ void lore_file_hash_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6657,6 +9359,8 @@ int32_t lore_file_history(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_history`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6668,7 +9372,6 @@ int32_t lore_file_history(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6681,7 +9384,24 @@ void lore_file_history_async(const struct lore_global_args_t *globals,
                              const struct lore_file_history_args_t *args,
                              struct lore_event_callback_config_t callback);
 
-// Clear all metadata from a file.
+// Attribute each line of a file to the revision that last changed it.
+//
+// This call does not take a cancel yet.
+//
+// One `LORE_EVENT_FILE_AUDIT` event carries each range of consecutive lines
+// sharing an attribution. Each range arrives as soon as the step of the walk
+// that resolves it ends. The walk resolves the most recently changed lines
+// first, so ranges arrive in that order, not in line order. Each range is
+// complete and never needs joining with another. A caller with what it needs
+// may stop reading; the events already delivered stand.
+//
+// A range names its revision and repository, not the revision's metadata. Read
+// the metadata with `lore_revision_info`, once per distinct revision.
+//
+// An error that ends the walk, such as a lost connection to the remote, ends
+// the audit: every line is still delivered, those the walk did not reach with
+// the outcome `LORE_FILE_AUDIT_OUTCOME_UNRESOLVED`, and `LORE_EVENT_COMPLETE`
+// carries the error.
 //
 // # Events
 //
@@ -6694,7 +9414,60 @@ void lore_file_history_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_AUDIT` | `lore_file_audit_event_data_t` | Emitted for each range of consecutive lines sharing an attribution |
+int32_t lore_file_audit(const struct lore_global_args_t *globals,
+                        const struct lore_file_audit_args_t *args,
+                        struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_file_audit`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_AUDIT` | `lore_file_audit_event_data_t` | Emitted for each range of consecutive lines sharing an attribution |
+void lore_file_audit_async(const struct lore_global_args_t *globals,
+                           const struct lore_file_audit_args_t *args,
+                           struct lore_event_callback_config_t callback);
+
+// Clear all metadata from a file.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6709,6 +9482,8 @@ int32_t lore_file_metadata_clear(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_metadata_clear`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6720,7 +9495,6 @@ int32_t lore_file_metadata_clear(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6735,6 +9509,8 @@ void lore_file_metadata_clear_async(const struct lore_global_args_t *globals,
 
 // Get a specific metadata key/value pair from a file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6746,7 +9522,6 @@ void lore_file_metadata_clear_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6761,6 +9536,8 @@ int32_t lore_file_metadata_get(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_metadata_get`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6772,7 +9549,6 @@ int32_t lore_file_metadata_get(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6787,6 +9563,8 @@ void lore_file_metadata_get_async(const struct lore_global_args_t *globals,
 
 // List all metadata key/value pairs associated with a file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6798,7 +9576,6 @@ void lore_file_metadata_get_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6813,6 +9590,8 @@ int32_t lore_file_metadata_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_metadata_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6824,7 +9603,6 @@ int32_t lore_file_metadata_list(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6839,6 +9617,8 @@ void lore_file_metadata_list_async(const struct lore_global_args_t *globals,
 
 // Set a metadata key/value pair on a file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6850,7 +9630,6 @@ void lore_file_metadata_list_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_file_metadata_set(const struct lore_global_args_t *globals,
@@ -6859,6 +9638,8 @@ int32_t lore_file_metadata_set(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_metadata_set`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6870,14 +9651,30 @@ int32_t lore_file_metadata_set(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_file_metadata_set_async(const struct lore_global_args_t *globals,
                                   const struct lore_file_metadata_set_args_t *args,
                                   struct lore_event_callback_config_t callback);
 
-// Reset files to the state recorded in the current or target revision.
+// Give each file `paths` names the decision `decision`, a `lore_unmergeable_decision_t`, and stage
+// it. A path naming a directory stands for every file below it in the staged revision, except the
+// files below a link's mount. A file whose decision already is `decision` is left as it is; any
+// other is staged with the decision as an edit of it is staged: as added or moved where it is
+// staged so, as moved where it is marked dirty as moved, and as modified otherwise. Nothing on
+// disk changes. The next commit records the decision with what the working tree holds then, edits
+// not staged yet and a deletion included. Files the view leaves out are reached only where the
+// global `force` argument is set: otherwise a directory passes them by. A file the view leaves
+// out, with no file in the working tree at its path, keeps its committed content where only
+// decisions are staged for it. A path outside the repository, one the staged revision doesn't
+// hold, a deleted one, a file the staged revision doesn't track, one naming a link, its mount or
+// a path inside it, and, without `force`, one the view leaves out fail the call with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before any `LORE_EVENT_FILE_UNMERGEABLE`, and nothing is
+// staged. Each file's event holds the unmergeability the call leaves it with and what decided it,
+// as `lore_file_unmergeable_show` reports them: for `LORE_UNMERGEABLE_DECISION_AUTO`, the
+// repository's extension list, read as `lore_file_unmergeable_show` reads it.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -6890,7 +9687,121 @@ void lore_file_metadata_set_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with the unmergeability the call leaves it with and a `lore_unmergeable_source_t` naming what decided it |
+int32_t lore_file_unmergeable_set(const struct lore_global_args_t *globals,
+                                  const struct lore_file_unmergeable_set_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_file_unmergeable_set`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with the unmergeability the call leaves it with and a `lore_unmergeable_source_t` naming what decided it |
+void lore_file_unmergeable_set_async(const struct lore_global_args_t *globals,
+                                     const struct lore_file_unmergeable_set_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Report whether each file `paths` names is unmergeable, and what decided it, in the staged
+// revision: the file's own decision, or the repository's extension list for a file that carries
+// none. The list is read from the remote, or from the local store for a local or offline call and
+// where the remote can't be reached; where it can't be read, a file that needs it reports
+// `LORE_UNMERGEABLE_SOURCE_LIST_UNAVAILABLE`. A path naming a directory stands for every file
+// below it, the view or not, except the files below a link's mount. A path a forced
+// `lore_file_unmergeable_set` refuses fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+// before any `LORE_EVENT_FILE_UNMERGEABLE`. Changes nothing.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with its unmergeability and a `lore_unmergeable_source_t` naming what decided it |
+int32_t lore_file_unmergeable_show(const struct lore_global_args_t *globals,
+                                   const struct lore_file_unmergeable_show_args_t *args,
+                                   struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_file_unmergeable_show`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_UNMERGEABLE` | `lore_file_unmergeable_event_data_t` | Emitted for each file, with its unmergeability and a `lore_unmergeable_source_t` naming what decided it |
+void lore_file_unmergeable_show_async(const struct lore_global_args_t *globals,
+                                      const struct lore_file_unmergeable_show_args_t *args,
+                                      struct lore_event_callback_config_t callback);
+
+// Reset files to the state recorded in the current or target revision.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6911,6 +9822,8 @@ int32_t lore_file_reset(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_reset`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6922,7 +9835,6 @@ int32_t lore_file_reset(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6943,6 +9855,8 @@ void lore_file_reset_async(const struct lore_global_args_t *globals,
 
 // Reset files to their state at the last merged revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6954,7 +9868,6 @@ void lore_file_reset_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -6974,6 +9887,8 @@ int32_t lore_file_reset_to_last_merged(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_reset_to_last_merged`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6985,7 +9900,6 @@ int32_t lore_file_reset_to_last_merged(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7005,6 +9919,8 @@ void lore_file_reset_to_last_merged_async(const struct lore_global_args_t *globa
 
 // Stage files for the next commit.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7016,7 +9932,6 @@ void lore_file_reset_to_last_merged_async(const struct lore_global_args_t *globa
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7036,6 +9951,8 @@ int32_t lore_file_stage(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_stage`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7047,7 +9964,6 @@ int32_t lore_file_stage(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7067,6 +9983,8 @@ void lore_file_stage_async(const struct lore_global_args_t *globals,
 
 // Stage files for a merge commit, recording resolved merge content.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7078,7 +9996,6 @@ void lore_file_stage_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7096,6 +10013,8 @@ int32_t lore_file_stage_merge(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_stage_merge`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7107,7 +10026,6 @@ int32_t lore_file_stage_merge(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7125,6 +10043,8 @@ void lore_file_stage_merge_async(const struct lore_global_args_t *globals,
 
 // Stage a file move (rename) operation for commit.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7136,7 +10056,6 @@ void lore_file_stage_merge_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7154,6 +10073,8 @@ int32_t lore_file_stage_move(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_stage_move`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7165,7 +10086,6 @@ int32_t lore_file_stage_move(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7183,8 +10103,15 @@ void lore_file_stage_move_async(const struct lore_global_args_t *globals,
 
 // Mark files as dirty in the staged state without staging their content.
 //
+// This call does not take a cancel yet.
+//
 // Action is determined by checking filesystem existence and current revision state
-// (modify, add, delete, or revert-add). Respects ignore and view filters.
+// (modify, add, delete, or revert-add). Respects ignore and view filters. With `check_dirty`, a
+// file the current revision holds is marked modified only where its name as the file system spells
+// it differs from the name Lore holds for it, a rename marked with `lore dirty move` included, its
+// size or its mode from that revision, or its modified time from its modified-time record, and a
+// file that matches has its dirty mark cleared, unless it is staged or marked moved, or lies in a
+// folder of a linked repository that another link also mounts.
 //
 // # Events
 //
@@ -7197,7 +10124,6 @@ void lore_file_stage_move_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7213,6 +10139,8 @@ int32_t lore_file_dirty(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dirty`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7224,7 +10152,6 @@ int32_t lore_file_dirty(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7240,9 +10167,19 @@ void lore_file_dirty_async(const struct lore_global_args_t *globals,
 
 // Mark a file as dirty-moved from one path to another in the staged state.
 //
+// This call does not take a cancel yet.
+//
 // Updates the source node's parent/name and flags it with `DirtyMove`, propagating
 // `Dirty` to both the old and new parent directories. For directories, the move
-// is propagated recursively to children. No filesystem access is performed.
+// is propagated recursively to children. The destination path then names the moved
+// node. A node the destination held is marked deleted, at the destination, or at its
+// committed path where a dirty move had put it at the destination; one holding a staged
+// change is staged for deletion. A destination that is a link's mount fails with
+// `NotSupported`. A move onto a directory a dirty move put there whose committed directory
+// now lies inside it, or onto a node one put there whose committed directory is gone, or onto
+// a directory only marked added holding a node whose committed path another unstaged node
+// holds, fails with an internal error, the staged state unchanged; `lore_file_stage_move`
+// takes such a move. No filesystem access is performed.
 //
 // # Events
 //
@@ -7255,15 +10192,26 @@ void lore_file_dirty_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// Emitted only where the node the destination held holds a staged change:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_STAGE_BEGIN` | `lore_file_stage_begin_event_data_t` | Emitted when the staging of its deletion begins |
+// | `LORE_EVENT_FILE_STAGE_FILE` | `lore_file_stage_file_event_data_t` | Emitted for each file of it staged for deletion |
+// | `LORE_EVENT_FILE_STAGE_END` | `lore_file_stage_end_event_data_t` | Emitted when the staging of its deletion completes |
 int32_t lore_file_dirty_move(const struct lore_global_args_t *globals,
                              const struct lore_file_dirty_move_args_t *args,
                              struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_file_dirty_move`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7275,14 +10223,25 @@ int32_t lore_file_dirty_move(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// Emitted only where the node the destination held holds a staged change:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_STAGE_BEGIN` | `lore_file_stage_begin_event_data_t` | Emitted when the staging of its deletion begins |
+// | `LORE_EVENT_FILE_STAGE_FILE` | `lore_file_stage_file_event_data_t` | Emitted for each file of it staged for deletion |
+// | `LORE_EVENT_FILE_STAGE_END` | `lore_file_stage_end_event_data_t` | Emitted when the staging of its deletion completes |
 void lore_file_dirty_move_async(const struct lore_global_args_t *globals,
                                 const struct lore_file_dirty_move_args_t *args,
                                 struct lore_event_callback_config_t callback);
 
 // Mark a file as dirty-copied from one path to another in the staged state.
+//
+// This call does not take a cancel yet.
 //
 // Creates a new destination node flagged `DirtyCopy`; the source node is unchanged.
 // No filesystem access is performed.
@@ -7298,7 +10257,6 @@ void lore_file_dirty_move_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_file_dirty_copy(const struct lore_global_args_t *globals,
@@ -7307,6 +10265,8 @@ int32_t lore_file_dirty_copy(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dirty_copy`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7318,7 +10278,6 @@ int32_t lore_file_dirty_copy(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_file_dirty_copy_async(const struct lore_global_args_t *globals,
@@ -7327,6 +10286,8 @@ void lore_file_dirty_copy_async(const struct lore_global_args_t *globals,
 
 // Remove files from the staging area without discarding local changes.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7338,7 +10299,6 @@ void lore_file_dirty_copy_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7357,6 +10317,8 @@ int32_t lore_file_unstage(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_unstage`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7368,7 +10330,6 @@ int32_t lore_file_unstage(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7387,6 +10348,8 @@ void lore_file_unstage_async(const struct lore_global_args_t *globals,
 
 // Write binary content to a file in the repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7398,7 +10361,6 @@ void lore_file_unstage_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7413,6 +10375,8 @@ int32_t lore_file_write(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_write`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7424,7 +10388,6 @@ int32_t lore_file_write(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7439,6 +10402,8 @@ void lore_file_write_async(const struct lore_global_args_t *globals,
 
 // Permanently remove a file and all its history from the repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7450,7 +10415,6 @@ void lore_file_write_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7465,6 +10429,8 @@ int32_t lore_file_obliterate(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_obliterate`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7476,7 +10442,6 @@ int32_t lore_file_obliterate(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7491,6 +10456,8 @@ void lore_file_obliterate_async(const struct lore_global_args_t *globals,
 
 // Retrieve the binary content of a file at a specific revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7502,7 +10469,6 @@ void lore_file_obliterate_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7517,6 +10483,8 @@ int32_t lore_file_dump(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dump`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7528,7 +10496,6 @@ int32_t lore_file_dump(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7543,6 +10510,10 @@ void lore_file_dump_async(const struct lore_global_args_t *globals,
 
 // Adds dependency relationships between files.
 //
+// This call does not take a cancel yet.
+//
+// Fails with error code 9 (not supported) when a path is inside a link, and changes nothing.
+//
 // # Events
 //
 // ## Standard Events
@@ -7550,7 +10521,6 @@ void lore_file_dump_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7567,6 +10537,8 @@ int32_t lore_file_dependency_add(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dependency_add`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // ## Standard Events
@@ -7574,7 +10546,6 @@ int32_t lore_file_dependency_add(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7591,6 +10562,10 @@ void lore_file_dependency_add_async(const struct lore_global_args_t *globals,
 
 // Removes dependency relationships between files.
 //
+// This call does not take a cancel yet.
+//
+// Fails with error code 9 (not supported) when a path is inside a link, and changes nothing.
+//
 // # Events
 //
 // ## Standard Events
@@ -7598,7 +10573,6 @@ void lore_file_dependency_add_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7615,6 +10589,8 @@ int32_t lore_file_dependency_remove(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dependency_remove`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // ## Standard Events
@@ -7622,7 +10598,6 @@ int32_t lore_file_dependency_remove(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7639,6 +10614,10 @@ void lore_file_dependency_remove_async(const struct lore_global_args_t *globals,
 
 // Queries dependency information for files.
 //
+// This call does not take a cancel yet.
+//
+// Fails with error code 9 (not supported) when a path is inside a link.
+//
 // # Events
 //
 // ## Standard Events
@@ -7646,7 +10625,6 @@ void lore_file_dependency_remove_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7665,6 +10643,8 @@ int32_t lore_file_dependency_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dependency_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // ## Standard Events
@@ -7672,7 +10652,6 @@ int32_t lore_file_dependency_list(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7691,6 +10670,8 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 
 // Acquire exclusive locks on one or more files in the repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7702,7 +10683,6 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7710,14 +10690,19 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Emitted for each file for which a lock was successfully acquired |
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE_IGNORE` | `lore_lock_file_acquire_ignore_event_data_t` | Emitted for each file for which a lock was ignored (already owned) |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
+//
+// If some batches succeed and others fail, Lore can emit `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN`
+// and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to release locks.
 int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
                                const struct lore_lock_file_acquire_args_t *args,
                                struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_lock_file_acquire`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7729,7 +10714,6 @@ int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7737,13 +10721,18 @@ int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Emitted for each file for which a lock was successfully acquired |
-// | `LORE_EVENT_LOCK_FILE_ACQUIRE_IGNORE` | `lore_lock_file_acquire_ignore_event_data_t` | Emitted for each file for which a lock was ignored (already owned) |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE_BEGIN` | `lore_lock_file_acquire_begin_event_data_t` | Starts a group of `count` acquire entries. `ignored` is `1` for locks already owned |
+// | `LORE_EVENT_LOCK_FILE_ACQUIRE` | `lore_lock_file_acquire_event_data_t` | Reports a newly locked or already-owned path, or a planned acquisition in a dry run |
+//
+// If some batches succeed and others fail, Lore can emit `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN`
+// and `LORE_EVENT_LOCK_FILE_RELEASE` while attempting to release locks.
 void lore_lock_file_acquire_async(const struct lore_global_args_t *globals,
                                   const struct lore_lock_file_acquire_args_t *args,
                                   struct lore_event_callback_config_t callback);
 
 // Get the lock status of files in the repository.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -7756,7 +10745,6 @@ void lore_lock_file_acquire_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7772,6 +10760,8 @@ int32_t lore_lock_file_status(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_lock_file_status`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7783,7 +10773,6 @@ int32_t lore_lock_file_status(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7799,6 +10788,12 @@ void lore_lock_file_status_async(const struct lore_global_args_t *globals,
 
 // Query which files are currently locked, optionally filtered by user or path.
 //
+// This call does not take a cancel yet.
+//
+// A `path` without a `branch` in `lore_lock_file_query_args_t` queries the current branch. A
+// query giving both `owner` and `path` fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the
+// remote is asked.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7810,7 +10805,6 @@ void lore_lock_file_status_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7826,6 +10820,8 @@ int32_t lore_lock_file_query(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_lock_file_query`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7837,7 +10833,6 @@ int32_t lore_lock_file_query(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7853,6 +10848,8 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
 
 // Release file locks previously acquired by this client.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7864,7 +10861,6 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7872,14 +10868,16 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Emitted for each file lock successfully released |
-// | `LORE_EVENT_LOCK_FILE_RELEASE_NOT_FOUND` | `lore_lock_file_release_not_found_event_data_t` | Emitted for each file whose lock was not found |
+// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
+// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
 int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
                                const struct lore_lock_file_release_args_t *args,
                                struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_lock_file_release`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7891,7 +10889,6 @@ int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7899,13 +10896,18 @@ int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Emitted for each file lock successfully released |
-// | `LORE_EVENT_LOCK_FILE_RELEASE_NOT_FOUND` | `lore_lock_file_release_not_found_event_data_t` | Emitted for each file whose lock was not found |
+// | `LORE_EVENT_LOCK_FILE_RELEASE_BEGIN` | `lore_lock_file_release_begin_event_data_t` | Starts a group of `count` release entries. If at least one unlock request succeeds and none returns a released path, `count` is `0` and `not_found` is `1` |
+// | `LORE_EVENT_LOCK_FILE_RELEASE` | `lore_lock_file_release_event_data_t` | Reports a released path, or a planned release in a dry run |
 void lore_lock_file_release_async(const struct lore_global_args_t *globals,
                                   const struct lore_lock_file_release_args_t *args,
                                   struct lore_event_callback_config_t callback);
 
-// Add a link to another repository.
+// Create a scope in the repository, under the ID the arguments name or a new one. A create of an
+// archived scope's ID restores the scope under the name. The name `default`, a name a branch
+// can't take, an ID that isn't valid and the default scope's ID fail with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -7918,7 +10920,226 @@ void lore_lock_file_release_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_CREATE` | `lore_scope_event_data_t` | Emitted with the created or restored scope |
+int32_t lore_scope_create(const struct lore_global_args_t *globals,
+                          const struct lore_scope_create_args_t *args,
+                          struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_scope_create`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_CREATE` | `lore_scope_event_data_t` | Emitted with the created or restored scope |
+void lore_scope_create_async(const struct lore_global_args_t *globals,
+                             const struct lore_scope_create_args_t *args,
+                             struct lore_event_callback_config_t callback);
+
+// Retrieve a scope of the repository by its ID, which names an archived scope too, or by the name
+// of a live scope.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_INFO` | `lore_scope_event_data_t` | Emitted with the scope |
+int32_t lore_scope_info(const struct lore_global_args_t *globals,
+                        const struct lore_scope_info_args_t *args,
+                        struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_scope_info`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_INFO` | `lore_scope_event_data_t` | Emitted with the scope |
+void lore_scope_info_async(const struct lore_global_args_t *globals,
+                           const struct lore_scope_info_args_t *args,
+                           struct lore_event_callback_config_t callback);
+
+// Rename a live scope of the repository. The default scope's ID fails with
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_RENAME` | `lore_scope_event_data_t` | Emitted with the renamed scope |
+int32_t lore_scope_rename(const struct lore_global_args_t *globals,
+                          const struct lore_scope_rename_args_t *args,
+                          struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_scope_rename`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_RENAME` | `lore_scope_event_data_t` | Emitted with the renamed scope |
+void lore_scope_rename_async(const struct lore_global_args_t *globals,
+                             const struct lore_scope_rename_args_t *args,
+                             struct lore_event_callback_config_t callback);
+
+// Archive a scope of the repository: its name stops naming it, and its ID, its record and the
+// branches in it stay. The default scope's ID fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+// before the remote is asked.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_ARCHIVE` | `lore_scope_event_data_t` | Emitted with the archived scope |
+int32_t lore_scope_archive(const struct lore_global_args_t *globals,
+                           const struct lore_scope_archive_args_t *args,
+                           struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_scope_archive`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Scope Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SCOPE_ARCHIVE` | `lore_scope_event_data_t` | Emitted with the archived scope |
+void lore_scope_archive_async(const struct lore_global_args_t *globals,
+                              const struct lore_scope_archive_args_t *args,
+                              struct lore_event_callback_config_t callback);
+
+// Add a link to another repository.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7928,6 +11149,7 @@ void lore_lock_file_release_async(const struct lore_global_args_t *globals,
 // |-----|-----------|-------------|
 // | `LORE_EVENT_REPOSITORY_CLONE_BEGIN` | `lore_repository_clone_begin_event_data_t` | Emitted when cloning a linked repository begins |
 // | `LORE_EVENT_REPOSITORY_CLONE_END` | `lore_repository_clone_end_event_data_t` | Emitted when cloning a linked repository completes |
+// | `LORE_EVENT_LINK_BRANCH_CREATE` | `lore_link_branch_create_event_data_t` | Emitted when branching is enabled, reporting whether the link's branch was created or an existing one reused |
 // | `LORE_EVENT_LINK_CHANGE` | `lore_link_change_event_data_t` | Emitted when the link has been added and saved |
 int32_t lore_link_add(const struct lore_global_args_t *globals,
                       const struct lore_link_add_args_t *args,
@@ -7935,6 +11157,8 @@ int32_t lore_link_add(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_link_add`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7946,7 +11170,6 @@ int32_t lore_link_add(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7956,12 +11179,15 @@ int32_t lore_link_add(const struct lore_global_args_t *globals,
 // |-----|-----------|-------------|
 // | `LORE_EVENT_REPOSITORY_CLONE_BEGIN` | `lore_repository_clone_begin_event_data_t` | Emitted when cloning a linked repository begins |
 // | `LORE_EVENT_REPOSITORY_CLONE_END` | `lore_repository_clone_end_event_data_t` | Emitted when cloning a linked repository completes |
+// | `LORE_EVENT_LINK_BRANCH_CREATE` | `lore_link_branch_create_event_data_t` | Emitted when branching is enabled, reporting whether the link's branch was created or an existing one reused |
 // | `LORE_EVENT_LINK_CHANGE` | `lore_link_change_event_data_t` | Emitted when the link has been added and saved |
 void lore_link_add_async(const struct lore_global_args_t *globals,
                          const struct lore_link_add_args_t *args,
                          struct lore_event_callback_config_t callback);
 
 // Remove a link to another repository.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -7974,7 +11200,6 @@ void lore_link_add_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -7989,6 +11214,8 @@ int32_t lore_link_remove(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_link_remove`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8000,7 +11227,6 @@ int32_t lore_link_remove(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8013,7 +11239,9 @@ void lore_link_remove_async(const struct lore_global_args_t *globals,
                             const struct lore_link_remove_args_t *args,
                             struct lore_event_callback_config_t callback);
 
-// List all repository links configured in the current repository.
+// Report detailed information about a single repository link.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8026,7 +11254,60 @@ void lore_link_remove_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Link Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LINK_INFO` | `lore_link_info_event_data_t` | Emitted once for the described link |
+int32_t lore_link_info(const struct lore_global_args_t *globals,
+                       const struct lore_link_info_args_t *args,
+                       struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_link_info`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Link Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LINK_INFO` | `lore_link_info_event_data_t` | Emitted once for the described link |
+void lore_link_info_async(const struct lore_global_args_t *globals,
+                          const struct lore_link_info_args_t *args,
+                          struct lore_event_callback_config_t callback);
+
+// List all repository links configured in the current repository.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8041,6 +11322,8 @@ int32_t lore_link_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_link_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8052,7 +11335,6 @@ int32_t lore_link_list(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8065,7 +11347,9 @@ void lore_link_list_async(const struct lore_global_args_t *globals,
                           const struct lore_link_list_args_t *args,
                           struct lore_event_callback_config_t callback);
 
-// Update properties of an existing repository link.
+// List the links whose linked repositories hold staged changes, including nested links.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8078,7 +11362,60 @@ void lore_link_list_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Link Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LINK_STAGED_ENTRY` | `lore_link_staged_entry_event_data_t` | Emitted for each link with staged changes |
+int32_t lore_link_list_staged(const struct lore_global_args_t *globals,
+                              const struct lore_link_list_staged_args_t *args,
+                              struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_link_list_staged`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Link Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LINK_STAGED_ENTRY` | `lore_link_staged_entry_event_data_t` | Emitted for each link with staged changes |
+void lore_link_list_staged_async(const struct lore_global_args_t *globals,
+                                 const struct lore_link_list_staged_args_t *args,
+                                 struct lore_event_callback_config_t callback);
+
+// Update properties of an existing repository link.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8093,6 +11430,8 @@ int32_t lore_link_update(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_link_update`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8104,7 +11443,6 @@ int32_t lore_link_update(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8119,6 +11457,14 @@ void lore_link_update_async(const struct lore_global_args_t *globals,
 
 // Clone a remote repository to a local path.
 //
+// This call does not take a cancel yet.
+//
+// A clone needs the remote, so the `offline` global argument does not keep it from connecting: it
+// prepares the clone for working offline instead. With `offline` or `cache`, a clone that writes
+// its files caches every file metadata block of the cloned revision, which staging and committing
+// write to, so both work without the remote, and fails if it cannot. A bare or virtual clone writes
+// no files and reads them from the remote when a call needs them.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8130,7 +11476,6 @@ void lore_link_update_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8140,7 +11485,8 @@ void lore_link_update_async(const struct lore_global_args_t *globals,
 // |-----|-----------|-------------|
 // | `LORE_EVENT_REPOSITORY_CLONE_BEGIN` | `lore_repository_clone_begin_event_data_t` | Emitted when clone begins, includes remote URL and target path |
 // | `LORE_EVENT_REPOSITORY_CLONE_PROGRESS` | `lore_repository_clone_progress_event_data_t` | Emitted periodically during clone with progress data |
-// | `LORE_EVENT_REPOSITORY_CLONE_END` | `lore_repository_clone_end_event_data_t` | Emitted when clone completes successfully |
+// | `LORE_EVENT_REPOSITORY_CLONE_END` | `lore_repository_clone_end_event_data_t` | Emitted only when the clone succeeds; `LORE_EVENT_COMPLETE` reports the outcome of every clone |
+// | `LORE_EVENT_REPOSITORY_INSTANCE` | `lore_repository_instance_event_data_t` | Over a shared store, one for each instance registration the clone prunes, as `lore_repository_instance_prune` reports it |
 // | `LORE_EVENT_REVISION_SYNC_TARGET` | `lore_revision_sync_target_event_data_t` | Emitted after resolving the target revision to sync during clone |
 // | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file written during initial sync |
 // | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during initial file sync |
@@ -8153,6 +11499,8 @@ int32_t lore_repository_clone(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_clone`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8164,7 +11512,6 @@ int32_t lore_repository_clone(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8174,7 +11521,8 @@ int32_t lore_repository_clone(const struct lore_global_args_t *globals,
 // |-----|-----------|-------------|
 // | `LORE_EVENT_REPOSITORY_CLONE_BEGIN` | `lore_repository_clone_begin_event_data_t` | Emitted when clone begins, includes remote URL and target path |
 // | `LORE_EVENT_REPOSITORY_CLONE_PROGRESS` | `lore_repository_clone_progress_event_data_t` | Emitted periodically during clone with progress data |
-// | `LORE_EVENT_REPOSITORY_CLONE_END` | `lore_repository_clone_end_event_data_t` | Emitted when clone completes successfully |
+// | `LORE_EVENT_REPOSITORY_CLONE_END` | `lore_repository_clone_end_event_data_t` | Emitted only when the clone succeeds; `LORE_EVENT_COMPLETE` reports the outcome of every clone |
+// | `LORE_EVENT_REPOSITORY_INSTANCE` | `lore_repository_instance_event_data_t` | Over a shared store, one for each instance registration the clone prunes, as `lore_repository_instance_prune` reports it |
 // | `LORE_EVENT_REVISION_SYNC_TARGET` | `lore_revision_sync_target_event_data_t` | Emitted after resolving the target revision to sync during clone |
 // | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file written during initial sync |
 // | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during initial file sync |
@@ -8187,6 +11535,8 @@ void lore_repository_clone_async(const struct lore_global_args_t *globals,
 
 // Retrieve metadata about the current repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8198,7 +11548,6 @@ void lore_repository_clone_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8213,6 +11562,8 @@ int32_t lore_repository_info(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_info`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8224,7 +11575,6 @@ int32_t lore_repository_info(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8239,6 +11589,8 @@ void lore_repository_info_async(const struct lore_global_args_t *globals,
 
 // Dump the internal state of the repository for diagnostic purposes.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8250,7 +11602,6 @@ void lore_repository_info_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8268,6 +11619,8 @@ int32_t lore_repository_dump(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_dump`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8279,7 +11632,6 @@ int32_t lore_repository_dump(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8297,6 +11649,8 @@ void lore_repository_dump_async(const struct lore_global_args_t *globals,
 
 // Create a new Lore repository on the remote server.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8308,7 +11662,6 @@ void lore_repository_dump_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8323,6 +11676,8 @@ int32_t lore_repository_create(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_create`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8334,7 +11689,6 @@ int32_t lore_repository_create(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8347,7 +11701,12 @@ void lore_repository_create_async(const struct lore_global_args_t *globals,
                                   const struct lore_repository_create_args_t *args,
                                   struct lore_event_callback_config_t callback);
 
-// Flush pending repository state to persistent storage.
+// Delete a Lore repository on the remote server.
+//
+// This call does not take a cancel yet.
+//
+// With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote), and the call
+// does not contact the remote.
 //
 // # Events
 //
@@ -8360,7 +11719,109 @@ void lore_repository_create_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+int32_t lore_repository_delete(const struct lore_global_args_t *globals,
+                               const struct lore_repository_delete_args_t *args,
+                               struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_repository_delete`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+void lore_repository_delete_async(const struct lore_global_args_t *globals,
+                                  const struct lore_repository_delete_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Rename a Lore repository on the remote server to `name` in `lore_repository_rename_args_t`.
+// The repository keeps its ID.
+//
+// This call does not take a cancel yet.
+//
+// `repository_url` is a URL, or a repository name or ID on the remote of the repository at
+// `repository_path` in `lore_global_args_t`. An ID is sent as is. When `repository_url` is
+// empty, the call renames the repository of the instance at `repository_path`.
+//
+// With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote) for a valid
+// `name`, and the call does not contact the remote.
+//
+// On failure, `status` is error code 9 (not supported) when the remote cannot rename
+// repositories, and error code 54 (rename incomplete) when the remote can have stopped the
+// rename after its checks passed. Error codes 28 (disconnected) and 31 (slow down) can also
+// follow a rename the remote started. The same rename, made again, completes it, and a rename
+// back to the old name abandons it. A repeat that fails because another repository holds the
+// new name is abandoned in the same way, by a rename back to the old name. Make the repeat by URL and ID, `<remote_url>/<id>`, which
+// the message of error code 54 names: a repeat by the old name can fail, since the remote can
+// already have released that name. A caller that must repeat without reading the message
+// addresses the repository by URL and ID from the start, as `lore_repository_info` reports
+// them.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+int32_t lore_repository_rename(const struct lore_global_args_t *globals,
+                               const struct lore_repository_rename_args_t *args,
+                               struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_repository_rename`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+void lore_repository_rename_async(const struct lore_global_args_t *globals,
+                                  const struct lore_repository_rename_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Flush pending repository state to persistent storage.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_repository_flush(const struct lore_global_args_t *globals,
@@ -8369,6 +11830,8 @@ int32_t lore_repository_flush(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_flush`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8380,7 +11843,6 @@ int32_t lore_repository_flush(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_repository_flush_async(const struct lore_global_args_t *globals,
@@ -8389,6 +11851,8 @@ void lore_repository_flush_async(const struct lore_global_args_t *globals,
 
 // Run garbage collection to reclaim unreferenced storage in the repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8400,7 +11864,6 @@ void lore_repository_flush_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_repository_gc(const struct lore_global_args_t *globals,
@@ -8409,6 +11872,8 @@ int32_t lore_repository_gc(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_gc`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8420,7 +11885,6 @@ int32_t lore_repository_gc(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_repository_gc_async(const struct lore_global_args_t *globals,
@@ -8429,9 +11893,12 @@ void lore_repository_gc_async(const struct lore_global_args_t *globals,
 
 // Release all cached store references for the given repository path.
 //
-// Frees in-memory store data and releases file-backed store cache entries.
-// Any active repository contexts for this path remain valid, but once they
-// are dropped the stores will be freed. Subsequent opens will create fresh stores.
+// This call does not take a cancel.
+//
+// Frees cached in-memory store data. Disk-backed stores are not forced closed:
+// each is released once nothing uses it, and a later open reuses one that is still
+// alive, which the store epoch keeps current with what other processes wrote.
+// Any active repository contexts for this path remain valid.
 //
 // # Events
 //
@@ -8444,7 +11911,6 @@ void lore_repository_gc_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_repository_release(const struct lore_global_args_t *globals,
@@ -8453,6 +11919,8 @@ int32_t lore_repository_release(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_release`.
 //
+// This call does not take a cancel.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8464,7 +11932,6 @@ int32_t lore_repository_release(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_repository_release_async(const struct lore_global_args_t *globals,
@@ -8473,6 +11940,8 @@ void lore_repository_release_async(const struct lore_global_args_t *globals,
 
 // Add a new layer to the repository configuration.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8484,7 +11953,6 @@ void lore_repository_release_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8499,6 +11967,8 @@ int32_t lore_layer_add(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_layer_add`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8510,7 +11980,6 @@ int32_t lore_layer_add(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8525,6 +11994,8 @@ void lore_layer_add_async(const struct lore_global_args_t *globals,
 
 // Remove a layer from the repository configuration.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8536,7 +12007,6 @@ void lore_layer_add_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_layer_remove(const struct lore_global_args_t *globals,
@@ -8545,6 +12015,8 @@ int32_t lore_layer_remove(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_layer_remove`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8556,7 +12028,6 @@ int32_t lore_layer_remove(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_layer_remove_async(const struct lore_global_args_t *globals,
@@ -8565,6 +12036,8 @@ void lore_layer_remove_async(const struct lore_global_args_t *globals,
 
 // List all layers configured in the repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8576,7 +12049,6 @@ void lore_layer_remove_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8591,6 +12063,8 @@ int32_t lore_layer_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_layer_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8602,7 +12076,6 @@ int32_t lore_layer_list(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8617,6 +12090,8 @@ void lore_layer_list_async(const struct lore_global_args_t *globals,
 
 // List all repositories available on the remote server.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8628,7 +12103,6 @@ void lore_layer_list_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8643,6 +12117,8 @@ int32_t lore_repository_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8654,7 +12130,6 @@ int32_t lore_repository_list(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8669,6 +12144,8 @@ void lore_repository_list_async(const struct lore_global_args_t *globals,
 
 // Show the working directory status, including staged, dirty, and conflicted files.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8680,7 +12157,6 @@ void lore_repository_list_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8697,6 +12173,8 @@ int32_t lore_repository_status(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_status`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8708,7 +12186,6 @@ int32_t lore_repository_status(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8725,6 +12202,8 @@ void lore_repository_status_async(const struct lore_global_args_t *globals,
 
 // Query the repository's immutable fragment store.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8736,7 +12215,6 @@ void lore_repository_status_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8751,6 +12229,8 @@ int32_t lore_repository_store_immutable_query(const struct lore_global_args_t *g
 
 // Asynchronous version of `lore_repository_store_immutable_query`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8762,7 +12242,6 @@ int32_t lore_repository_store_immutable_query(const struct lore_global_args_t *g
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8777,6 +12256,8 @@ void lore_repository_store_immutable_query_async(const struct lore_global_args_t
 
 // Verify the integrity of the repository's stored fragments.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8788,7 +12269,6 @@ void lore_repository_store_immutable_query_async(const struct lore_global_args_t
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8806,6 +12286,8 @@ int32_t lore_repository_verify_state(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_verify_state`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8817,7 +12299,6 @@ int32_t lore_repository_verify_state(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8835,6 +12316,8 @@ void lore_repository_verify_state_async(const struct lore_global_args_t *globals
 
 // Commit staged files to create a new revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8846,7 +12329,6 @@ void lore_repository_verify_state_async(const struct lore_global_args_t *globals
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8866,6 +12348,8 @@ int32_t lore_revision_commit(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_commit`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8877,7 +12361,6 @@ int32_t lore_revision_commit(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8897,6 +12380,8 @@ void lore_revision_commit_async(const struct lore_global_args_t *globals,
 
 // Amend the most recent revision with updated metadata.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8908,7 +12393,6 @@ void lore_revision_commit_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8924,6 +12408,8 @@ int32_t lore_revision_amend(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_amend`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8935,7 +12421,6 @@ int32_t lore_revision_amend(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8951,6 +12436,8 @@ void lore_revision_amend_async(const struct lore_global_args_t *globals,
 
 // Retrieve metadata and delta information about a specific revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8962,7 +12449,6 @@ void lore_revision_amend_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -8979,6 +12465,8 @@ int32_t lore_revision_info(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_info`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8990,7 +12478,6 @@ int32_t lore_revision_info(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9007,6 +12494,8 @@ void lore_revision_info_async(const struct lore_global_args_t *globals,
 
 // Show files that differ between two revisions.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9018,7 +12507,6 @@ void lore_revision_info_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9027,13 +12515,16 @@ void lore_revision_info_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_REVISION_DIFF_FILE` | `lore_revision_diff_file_event_data_t` | Emitted for each file that differs between the two revisions |
-// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a partial or numbered revision reference |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_REVISION_DIFF_FILE` with its patch, when `file_diff` is set and the file has a patch |
+// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 int32_t lore_revision_diff(const struct lore_global_args_t *globals,
                            const struct lore_revision_diff_args_t *args,
                            struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_diff`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9045,7 +12536,6 @@ int32_t lore_revision_diff(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9054,12 +12544,15 @@ int32_t lore_revision_diff(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_REVISION_DIFF_FILE` | `lore_revision_diff_file_event_data_t` | Emitted for each file that differs between the two revisions |
-// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a partial or numbered revision reference |
+// | `LORE_EVENT_FILE_DIFF` | `lore_file_diff_event_data_t` | Emitted after a file's `LORE_EVENT_REVISION_DIFF_FILE` with its patch, when `file_diff` is set and the file has a patch |
+// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 void lore_revision_diff_async(const struct lore_global_args_t *globals,
                               const struct lore_revision_diff_args_t *args,
                               struct lore_event_callback_config_t callback);
 
 // Find a revision by metadata or revision number.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9072,7 +12565,6 @@ void lore_revision_diff_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9087,6 +12579,8 @@ int32_t lore_revision_find(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_find`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9098,7 +12592,6 @@ int32_t lore_revision_find(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9111,7 +12604,9 @@ void lore_revision_find_async(const struct lore_global_args_t *globals,
                               const struct lore_revision_find_args_t *args,
                               struct lore_event_callback_config_t callback);
 
-// Retrieve the commit history of the current branch.
+// Retrieve the revision history of the current branch.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9124,7 +12619,6 @@ void lore_revision_find_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9140,6 +12634,8 @@ int32_t lore_revision_history(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_history`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9151,7 +12647,6 @@ int32_t lore_revision_history(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9167,6 +12662,8 @@ void lore_revision_history_async(const struct lore_global_args_t *globals,
 
 // Restore the working directory to a previously committed revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9178,7 +12675,6 @@ void lore_revision_history_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9208,6 +12704,8 @@ int32_t lore_revision_restore(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_restore`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9219,7 +12717,6 @@ int32_t lore_revision_restore(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9249,6 +12746,8 @@ void lore_revision_restore_async(const struct lore_global_args_t *globals,
 
 // Clear all metadata from the current revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9260,7 +12759,6 @@ void lore_revision_restore_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9275,6 +12773,8 @@ int32_t lore_revision_metadata_clear(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_metadata_clear`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9286,7 +12786,6 @@ int32_t lore_revision_metadata_clear(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9301,6 +12800,8 @@ void lore_revision_metadata_clear_async(const struct lore_global_args_t *globals
 
 // Get a specific metadata key/value pair from the current revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9312,7 +12813,6 @@ void lore_revision_metadata_clear_async(const struct lore_global_args_t *globals
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9327,6 +12827,8 @@ int32_t lore_revision_metadata_get(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_metadata_get`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9338,7 +12840,6 @@ int32_t lore_revision_metadata_get(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9353,6 +12854,8 @@ void lore_revision_metadata_get_async(const struct lore_global_args_t *globals,
 
 // List all metadata key/value pairs associated with the current revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9364,7 +12867,6 @@ void lore_revision_metadata_get_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9379,6 +12881,8 @@ int32_t lore_revision_metadata_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_metadata_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9390,7 +12894,6 @@ int32_t lore_revision_metadata_list(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9405,6 +12908,8 @@ void lore_revision_metadata_list_async(const struct lore_global_args_t *globals,
 
 // Set a metadata key/value pair on the current revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9416,7 +12921,6 @@ void lore_revision_metadata_list_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_revision_metadata_set(const struct lore_global_args_t *globals,
@@ -9425,6 +12929,8 @@ int32_t lore_revision_metadata_set(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_metadata_set`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9436,7 +12942,6 @@ int32_t lore_revision_metadata_set(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_revision_metadata_set_async(const struct lore_global_args_t *globals,
@@ -9445,6 +12950,8 @@ void lore_revision_metadata_set_async(const struct lore_global_args_t *globals,
 
 // Synchronize the working directory to a target revision, optionally merging divergent branches.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9456,7 +12963,6 @@ void lore_revision_metadata_set_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9468,7 +12974,7 @@ void lore_revision_metadata_set_async(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file deleted, modified, added, or merged during sync |
 // | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during file realization and once at completion with cumulative update/delete/automerge/conflict counts |
 // | `LORE_EVENT_REVISION_SYNC_REVISION` | `lore_revision_sync_revision_event_data_t` | Emitted once at the end with the resulting revision, branch, and merge/conflict flags |
-// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a partial or numbered revision reference |
+// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 // | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path excluded by view or ignore filters |
 // | `LORE_EVENT_BRANCH_MERGE_START_BEGIN` | `lore_branch_merge_start_begin_event_data_t` | Emitted when an auto-merge is initiated (diverged branches) |
 // | `LORE_EVENT_BRANCH_MERGE_START_END` | `lore_branch_merge_start_end_event_data_t` | Emitted when the auto-merge operation completes |
@@ -9486,6 +12992,8 @@ int32_t lore_revision_sync(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_sync`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9497,7 +13005,6 @@ int32_t lore_revision_sync(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9509,7 +13016,7 @@ int32_t lore_revision_sync(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file deleted, modified, added, or merged during sync |
 // | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during file realization and once at completion with cumulative update/delete/automerge/conflict counts |
 // | `LORE_EVENT_REVISION_SYNC_REVISION` | `lore_revision_sync_revision_event_data_t` | Emitted once at the end with the resulting revision, branch, and merge/conflict flags |
-// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a partial or numbered revision reference |
+// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision number |
 // | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path excluded by view or ignore filters |
 // | `LORE_EVENT_BRANCH_MERGE_START_BEGIN` | `lore_branch_merge_start_begin_event_data_t` | Emitted when an auto-merge is initiated (diverged branches) |
 // | `LORE_EVENT_BRANCH_MERGE_START_END` | `lore_branch_merge_start_end_event_data_t` | Emitted when the auto-merge operation completes |
@@ -9525,7 +13032,10 @@ void lore_revision_sync_async(const struct lore_global_args_t *globals,
                               const struct lore_revision_sync_args_t *args,
                               struct lore_event_callback_config_t callback);
 
-// Revert a revision, applying its inverse changes to the working tree.
+// Take one step of a bisect between two revisions, synchronizing the working directory to the
+// revision halfway between them.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9538,7 +13048,158 @@ void lore_revision_sync_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Bisect Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_BISECT` | `lore_revision_bisect_event_data_t` | Emitted once the working directory is synchronized to the selected revision, with the revision numbers of the range and whether the search is done |
+//
+// ## Sync Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_SYNC_TARGET` | `lore_revision_sync_target_event_data_t` | Emitted once after resolving the selected revision |
+// | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file deleted, modified, added, or merged during sync |
+// | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during file realization and once at completion |
+// | `LORE_EVENT_REVISION_SYNC_REVISION` | `lore_revision_sync_revision_event_data_t` | Emitted once at the end with the resulting revision |
+// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision |
+// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path excluded by view or ignore filters |
+int32_t lore_revision_bisect(const struct lore_global_args_t *globals,
+                             const struct lore_revision_bisect_args_t *args,
+                             struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_revision_bisect`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Bisect Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_BISECT` | `lore_revision_bisect_event_data_t` | Emitted once the working directory is synchronized to the selected revision, with the revision numbers of the range and whether the search is done |
+//
+// ## Sync Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_SYNC_TARGET` | `lore_revision_sync_target_event_data_t` | Emitted once after resolving the selected revision |
+// | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file deleted, modified, added, or merged during sync |
+// | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during file realization and once at completion |
+// | `LORE_EVENT_REVISION_SYNC_REVISION` | `lore_revision_sync_revision_event_data_t` | Emitted once at the end with the resulting revision |
+// | `LORE_EVENT_REVISION_RESOLVE` | `lore_revision_resolve_event_data_t` | Emitted when resolving a revision |
+// | `LORE_EVENT_FILTER_EXCLUDE` | `lore_filter_exclude_event_data_t` | Emitted for each path excluded by view or ignore filters |
+void lore_revision_bisect_async(const struct lore_global_args_t *globals,
+                                const struct lore_revision_bisect_args_t *args,
+                                struct lore_event_callback_config_t callback);
+
+// Cherry-pick a revision onto the current branch, applying its changes to the working tree.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Cherry-Pick Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_CHERRY_PICK_START_BEGIN` | `lore_cherry_pick_start_begin_event_data_t` | Emitted when cherry-pick begins, includes picked revision info |
+// | `LORE_EVENT_CHERRY_PICK_START_END` | `lore_cherry_pick_start_end_event_data_t` | Emitted when cherry-pick completes, includes conflict flag |
+// | `LORE_EVENT_CHERRY_PICK_CONFLICT_FILE` | `lore_cherry_pick_conflict_file_event_data_t` | Emitted for each file with an unresolved cherry-pick conflict |
+// | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted while the picked changes are applied |
+// | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file modified during cherry-pick realization |
+// | `LORE_EVENT_FILE_STAGE_FILE` | `lore_file_stage_file_event_data_t` | Emitted for each file staged for deletion during cherry-pick |
+// | `LORE_EVENT_REVISION_COMMIT_BEGIN` | `lore_revision_commit_begin_event_data_t` | Emitted when auto-commit starts (no conflicts) |
+// | `LORE_EVENT_REVISION_COMMIT_PROGRESS` | `lore_revision_commit_progress_event_data_t` | Emitted during auto-commit |
+// | `LORE_EVENT_REVISION_COMMIT_END` | `lore_revision_commit_end_event_data_t` | Emitted when auto-commit completes |
+// | `LORE_EVENT_REVISION_COMMIT_REVISION` | `lore_revision_commit_revision_event_data_t` | Emitted with the committed cherry-pick revision |
+// | `LORE_EVENT_METADATA` | `lore_metadata_event_data_t` | Emitted for metadata of the auto-commit |
+// | `LORE_EVENT_FRAGMENT_WRITE` | `lore_fragment_write_event_data_t` | Emitted for fragments written during auto-commit |
+int32_t lore_revision_cherry_pick(const struct lore_global_args_t *globals,
+                                  const struct lore_revision_cherry_pick_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_revision_cherry_pick`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Cherry-Pick Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_CHERRY_PICK_START_BEGIN` | `lore_cherry_pick_start_begin_event_data_t` | Emitted when cherry-pick begins, includes picked revision info |
+// | `LORE_EVENT_CHERRY_PICK_START_END` | `lore_cherry_pick_start_end_event_data_t` | Emitted when cherry-pick completes, includes conflict flag |
+// | `LORE_EVENT_CHERRY_PICK_CONFLICT_FILE` | `lore_cherry_pick_conflict_file_event_data_t` | Emitted for each file with an unresolved cherry-pick conflict |
+// | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted while the picked changes are applied |
+// | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file modified during cherry-pick realization |
+// | `LORE_EVENT_FILE_STAGE_FILE` | `lore_file_stage_file_event_data_t` | Emitted for each file staged for deletion during cherry-pick |
+// | `LORE_EVENT_REVISION_COMMIT_BEGIN` | `lore_revision_commit_begin_event_data_t` | Emitted when auto-commit starts (no conflicts) |
+// | `LORE_EVENT_REVISION_COMMIT_PROGRESS` | `lore_revision_commit_progress_event_data_t` | Emitted during auto-commit |
+// | `LORE_EVENT_REVISION_COMMIT_END` | `lore_revision_commit_end_event_data_t` | Emitted when auto-commit completes |
+// | `LORE_EVENT_REVISION_COMMIT_REVISION` | `lore_revision_commit_revision_event_data_t` | Emitted with the committed cherry-pick revision |
+// | `LORE_EVENT_METADATA` | `lore_metadata_event_data_t` | Emitted for metadata of the auto-commit |
+// | `LORE_EVENT_FRAGMENT_WRITE` | `lore_fragment_write_event_data_t` | Emitted for fragments written during auto-commit |
+void lore_revision_cherry_pick_async(const struct lore_global_args_t *globals,
+                                     const struct lore_revision_cherry_pick_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Revert a revision, applying its inverse changes to the working tree.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9564,6 +13225,8 @@ int32_t lore_revision_revert(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_revert`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9575,7 +13238,6 @@ int32_t lore_revision_revert(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9601,6 +13263,8 @@ void lore_revision_revert_async(const struct lore_global_args_t *globals,
 
 // Abort an in-progress revert operation and restore the previous state.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9612,7 +13276,6 @@ void lore_revision_revert_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9629,6 +13292,8 @@ int32_t lore_revision_revert_abort(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_revert_abort`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9640,7 +13305,6 @@ int32_t lore_revision_revert_abort(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9657,6 +13321,8 @@ void lore_revision_revert_abort_async(const struct lore_global_args_t *globals,
 
 // Mark conflicting files in a revert operation as unresolved.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9668,7 +13334,6 @@ void lore_revision_revert_abort_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9684,6 +13349,8 @@ int32_t lore_revision_revert_unresolve(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_revert_unresolve`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9695,7 +13362,6 @@ int32_t lore_revision_revert_unresolve(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9711,6 +13377,8 @@ void lore_revision_revert_unresolve_async(const struct lore_global_args_t *globa
 
 // Restart a revert operation, re-materializing files with conflicts.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9722,7 +13390,6 @@ void lore_revision_revert_unresolve_async(const struct lore_global_args_t *globa
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9739,6 +13406,8 @@ int32_t lore_revision_revert_restart(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_revert_restart`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9750,7 +13419,6 @@ int32_t lore_revision_revert_restart(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9767,6 +13435,8 @@ void lore_revision_revert_restart_async(const struct lore_global_args_t *globals
 
 // Resolve a revert conflict by marking conflicting files as resolved.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9778,7 +13448,6 @@ void lore_revision_revert_restart_async(const struct lore_global_args_t *globals
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9794,6 +13463,8 @@ int32_t lore_revision_revert_resolve(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_revert_resolve`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9805,7 +13476,6 @@ int32_t lore_revision_revert_resolve(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9821,6 +13491,8 @@ void lore_revision_revert_resolve_async(const struct lore_global_args_t *globals
 
 // Resolve a revert conflict by accepting the "mine" version of each conflicting file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9832,7 +13504,6 @@ void lore_revision_revert_resolve_async(const struct lore_global_args_t *globals
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9848,6 +13519,8 @@ int32_t lore_revision_revert_resolve_mine(const struct lore_global_args_t *globa
 
 // Asynchronous version of `lore_revision_revert_resolve_mine`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9859,7 +13532,6 @@ int32_t lore_revision_revert_resolve_mine(const struct lore_global_args_t *globa
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9875,6 +13547,8 @@ void lore_revision_revert_resolve_mine_async(const struct lore_global_args_t *gl
 
 // Resolve a revert conflict by accepting the "theirs" version of each conflicting file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9886,7 +13560,6 @@ void lore_revision_revert_resolve_mine_async(const struct lore_global_args_t *gl
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9902,6 +13575,8 @@ int32_t lore_revision_revert_resolve_theirs(const struct lore_global_args_t *glo
 
 // Asynchronous version of `lore_revision_revert_resolve_theirs`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9913,7 +13588,6 @@ int32_t lore_revision_revert_resolve_theirs(const struct lore_global_args_t *glo
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9929,6 +13603,8 @@ void lore_revision_revert_resolve_theirs_async(const struct lore_global_args_t *
 
 // Create a new shared store at the specified path.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9940,7 +13616,6 @@ void lore_revision_revert_resolve_theirs_async(const struct lore_global_args_t *
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9955,6 +13630,8 @@ int32_t lore_shared_store_create(const struct lore_global_args_t *globals,
 
 // Create a new shared store at the specified path (async).
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9966,7 +13643,6 @@ int32_t lore_shared_store_create(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -9981,6 +13657,8 @@ void lore_shared_store_create_async(const struct lore_global_args_t *globals,
 
 // Retrieve the path of the configured default shared store.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9992,7 +13670,6 @@ void lore_shared_store_create_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -10007,6 +13684,8 @@ int32_t lore_shared_store_info(const struct lore_global_args_t *globals,
 
 // Retrieve the path of the configured default shared store (async).
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10018,7 +13697,6 @@ int32_t lore_shared_store_info(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -10031,7 +13709,9 @@ void lore_shared_store_info_async(const struct lore_global_args_t *globals,
                                   const struct lore_shared_store_info_args_t *args,
                                   struct lore_event_callback_config_t callback);
 
-// Set whether to automatically use the shared store.
+// List every registered shared store.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10044,7 +13724,60 @@ void lore_shared_store_info_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Shared Store Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SHARED_STORE_LIST` | `lore_shared_store_list_event_data_t` | Emitted on success carrying every registered shared store, and the instances using each when `include_instances` is set, leaving out an instance registration the store can't read, which a `LORE_EVENT_LOG` warning counts. A store another process still holds once the listing has waited 3 seconds in all is carried without its instances, and a `LORE_EVENT_LOG` warning names it. With `include_instances` set and a service running in another process, the listing runs in the service, so this includes a store the calling process holds |
+int32_t lore_shared_store_list(const struct lore_global_args_t *globals,
+                               const struct lore_shared_store_list_args_t *args,
+                               struct lore_event_callback_config_t callback);
+
+// List every registered shared store (async).
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Shared Store Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SHARED_STORE_LIST` | `lore_shared_store_list_event_data_t` | Emitted on success carrying every registered shared store, and the instances using each when `include_instances` is set, leaving out an instance registration the store can't read, which a `LORE_EVENT_LOG` warning counts. A store another process still holds once the listing has waited 3 seconds in all is carried without its instances, and a `LORE_EVENT_LOG` warning names it. With `include_instances` set and a service running in another process, the listing runs in the service, so this includes a store the calling process holds |
+void lore_shared_store_list_async(const struct lore_global_args_t *globals,
+                                  const struct lore_shared_store_list_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Set whether to automatically use the shared store.
+//
+// This call does not take a cancel.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_shared_store_set_use_automatically(const struct lore_global_args_t *globals,
@@ -10053,6 +13786,8 @@ int32_t lore_shared_store_set_use_automatically(const struct lore_global_args_t 
 
 // Set whether to automatically use the shared store (async).
 //
+// This call does not take a cancel.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10064,7 +13799,6 @@ int32_t lore_shared_store_set_use_automatically(const struct lore_global_args_t 
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_shared_store_set_use_automatically_async(const struct lore_global_args_t *globals,
@@ -10073,41 +13807,55 @@ void lore_shared_store_set_use_automatically_async(const struct lore_global_args
 
 // Open a content-addressed storage handle.
 //
+// This call does not take a cancel yet.
+//
+// A disk-backed handle claims its stores for this process until it is released, so
+// another process using the same stores waits until then. The claim ends once
+// `lore_storage_close`, and `lore_revision_tree_close` of every revision tree
+// loaded against the handle, have completed.
+//
 // # Events
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_STORAGE_OPENED` | `lore_storage_opened_event_data_t` | Emitted on success carrying the opened handle id |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code on failure |
 int32_t lore_storage_open(const struct lore_global_args_t *globals,
                           const struct lore_storage_open_args_t *args,
                           struct lore_event_callback_config_t callback);
 
 // Open a content-addressed storage handle (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_open_async(const struct lore_global_args_t *globals,
                              const struct lore_storage_open_args_t *args,
                              struct lore_event_callback_config_t callback);
 
 // Store one or more content-addressed buffers.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE` | `lore_storage_put_item_complete_event_data_t` | Emitted once per input item — success or failure |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE` | `lore_storage_put_item_complete_event_data_t` | Emitted once per input item — success or failure; `stored_local`/`stored_remote` report where the content landed |
+// | `LORE_EVENT_STORAGE_PUT_STATS` | `lore_storage_put_stats_event_data_t` | Emitted once at `stats >= 1`, after every item has finished and before `LORE_EVENT_COMPLETE`, whether or not items failed; not emitted for a call with no items or one that fails before its items run |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` iff every item succeeded, else the error code |
 int32_t lore_storage_put(const struct lore_global_args_t *globals,
                          const struct lore_storage_put_args_t *args,
                          struct lore_event_callback_config_t callback);
 
 // Store one or more content-addressed buffers (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_put_async(const struct lore_global_args_t *globals,
                             const struct lore_storage_put_args_t *args,
                             struct lore_event_callback_config_t callback);
 
 // Read one or more content-addressed buffers.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10116,34 +13864,153 @@ void lore_storage_put_async(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_STORAGE_GET_HEADER` | `lore_storage_get_header_event_data_t` | Size of the item's reassembled content, emitted before any DATA events |
 // | `LORE_EVENT_STORAGE_GET_DATA` | `lore_storage_get_data_event_data_t` | Payload bytes — valid only during the callback invocation |
 // | `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE` | `lore_storage_get_item_complete_event_data_t` | Terminal per-item event |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` iff every item succeeded, else the error code |
 int32_t lore_storage_get(const struct lore_global_args_t *globals,
                          const struct lore_storage_get_args_t *args,
                          struct lore_event_callback_config_t callback);
 
 // Read one or more content-addressed buffers (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_get_async(const struct lore_global_args_t *globals,
                             const struct lore_storage_get_args_t *args,
                             struct lore_event_callback_config_t callback);
 
+// Resolve one or more mutable keys and read the content they name, in one round trip.
+//
+// This call does not take a cancel yet.
+//
+// `lore_storage_mutable_load` followed by `lore_storage_get`, performed by the server. The keys
+// are read under the `LORE_KEY_TYPE_RESOLVE` key type, which is what `lore_storage_put_resolved`
+// publishes; no other key type is resolvable this way.
+//
+// The `address` in every event is the *resolved* address, so a caller can learn the key-to-hash
+// mapping from the event stream. A key with no mapping, or one naming absent content, reports
+// `error_code = ADDRESS_NOT_FOUND`, and the terminal event then carries a zero address.
+//
+// Set `streaming` to receive one `LORE_EVENT_STORAGE_GET_DATA` per leaf fragment instead of a
+// single reassembled buffer, exactly as `lore_storage_get` does. Without it the whole content is
+// materialised in memory before the first byte reaches the callback, so a key naming something
+// large should set it.
+//
+// Set `fragments` to receive one `LORE_EVENT_STORAGE_GET_FRAGMENT` per leaf fragment in place of
+// `LORE_EVENT_STORAGE_GET_DATA`, each carrying the leaf's `lore_fragment_t` and its payload as
+// stored. No leaf is expanded or checked against its hash. A hole of the content arrives as a
+// `LORE_EVENT_STORAGE_GET_FRAGMENT` whose fragment has a `size_payload` of zero and no payload,
+// covering `size_content` bytes that read as zeros.
+//
+// # Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_STORAGE_GET_HEADER` | `lore_storage_get_header_event_data_t` | Size of the item's reassembled content, emitted before any DATA events |
+// | `LORE_EVENT_STORAGE_GET_DATA` | `lore_storage_get_data_event_data_t` | Payload bytes — valid only during the callback invocation. One event per item, or one per leaf fragment when `streaming` is set |
+// | `LORE_EVENT_STORAGE_GET_FRAGMENT` | `lore_storage_get_fragment_event_data_t` | One leaf fragment and its payload, in content order, when `fragments` is set. The payload is valid only during the callback invocation |
+// | `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE` | `lore_storage_get_item_complete_event_data_t` | Terminal per-item event |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` iff every item succeeded, else the error code |
+int32_t lore_storage_get_resolved(const struct lore_global_args_t *globals,
+                                  const struct lore_storage_get_resolved_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Resolve one or more mutable keys and read the content they name (async variant).
+//
+// This call does not take a cancel yet.
+void lore_storage_get_resolved_async(const struct lore_global_args_t *globals,
+                                     const struct lore_storage_get_resolved_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Store one or more buffers and publish a mutable key naming each, in one round trip.
+//
+// This call does not take a cancel yet.
+//
+// `lore_storage_put` followed by `lore_storage_mutable_store`, with the mapping riding on
+// whichever request carries the content's top-level fragment rather than costing one of its own.
+// The key is published under `LORE_KEY_TYPE_RESOLVE`, making it readable by
+// `lore_storage_get_resolved`, and the mapping is written only once the content is stored — so a
+// key published this way never resolves to content that is not there. Writing the same key type
+// directly with `lore_storage_mutable_store` carries no such guarantee. Content the server
+// already holds uploads nothing, so its key takes a mapping write instead — still one request.
+//
+// The local store always receives both the content and the mapping. `remote_write = 1` also
+// publishes them remotely, matching `lore_storage_put`; there is no local-then-remote fallback.
+// A zero `key` or a zero `partition` rejects with `INVALID_ARGUMENTS`.
+//
+// A zero-length `data` **removes** the key's mapping rather than publishing one: no content is
+// stored, the key is set to the zero hash, and `lore_storage_get_resolved` then reports
+// `ADDRESS_NOT_FOUND` for it. The terminal event carries the zero content hash and the caller's
+// context.
+//
+// With `remote_write = 0` this evicts only the locally cached mapping. The local mutable store
+// is a cache, not an authority, so a key published remotely resolves again on the next call.
+// Deleting a published key requires `remote_write = 1`.
+//
+// A remote content upload that fails still leaves a successful local write, so the key is not
+// published remotely and `stored_remote` is `0` while `error_code` stays `NONE`. Check
+// `stored_remote`, not `error_code`, to confirm the key is visible to other clients.
+//
+// Publishing is last-writer-wins. Two callers publishing the same key concurrently both
+// succeed, and the key ends up naming whichever content was published second — the first
+// publisher is not told it was overwritten. Callers needing to detect a lost update should
+// store the content with `lore_storage_put` and publish with
+// `lore_storage_mutable_compare_and_swap`, which costs the second round trip this operation
+// exists to avoid.
+//
+// # Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE` | `lore_storage_put_item_complete_event_data_t` | Emitted once per input item; `address` is the content the key now resolves to, and `stored_local`/`stored_remote` report where it landed |
+// | `LORE_EVENT_STORAGE_PUT_STATS` | `lore_storage_put_stats_event_data_t` | Emitted once at `stats >= 1`, after every item has finished and before `LORE_EVENT_COMPLETE`, whether or not items failed; not emitted for a call with no items or one that fails before its items run |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` iff every item succeeded, else the error code |
+int32_t lore_storage_put_resolved(const struct lore_global_args_t *globals,
+                                  const struct lore_storage_put_resolved_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Store one or more buffers and publish a mutable key naming each (async variant).
+//
+// This call does not take a cancel yet.
+void lore_storage_put_resolved_async(const struct lore_global_args_t *globals,
+                                     const struct lore_storage_put_resolved_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
 // Release a content-addressed storage handle.
 //
+// This call does not take a cancel.
+//
 // Subsequent calls against the same handle return `InvalidArguments`.
-// Close does not block on the flush it spawns — `Complete` fires after
-// the in-flight counter drains, not after the flush finishes.
+// Close waits for the calls in flight on the handle, then flushes its stores
+// as `globals.sync_data` and `globals.fast_flush` ask, once the eviction and
+// compaction passes in flight on the immutable store have given up and a
+// verification in flight has ended. `LORE_EVENT_COMPLETE` fires once the
+// flush has finished. A failed flush still releases the handle, and close
+// returns the flush's error; a caller that must be able to retry a failed
+// flush calls `lore_storage_flush` before close. With `skip_flush` set, close
+// releases the handle once the calls in flight have ended, without a flush:
+// what the handle, and the revision trees closed while it was open, wrote
+// that no flush has written is lost once nothing holds the stores. The
+// handle's claim on its stores ends as `lore_storage_open` describes. With
+// `LORE_STORE_RETAIN` set to `1` or `true`, a disk-backed handle's stores stay
+// in memory without the claim for the window `store_keep_alive_seconds`
+// gives, so a `lore_storage_open` of the same repository in that window
+// reuses them. Retained stores holding writes no flush has written, after a
+// failed flush or with `skip_flush`, keep the lock on their directory until
+// the window ends or a later flush in the process writes them.
 int32_t lore_storage_close(const struct lore_global_args_t *globals,
                            const struct lore_storage_close_args_t *args,
                            struct lore_event_callback_config_t callback);
 
 // Release a content-addressed storage handle (async variant).
+//
+// This call does not take a cancel.
 void lore_storage_close_async(const struct lore_global_args_t *globals,
                               const struct lore_storage_close_args_t *args,
                               struct lore_event_callback_config_t callback);
 
 // Flush pending writes through the handle's stores.
 //
-// On disk-backed stores this performs an fsync honoring `globals.sync_data`.
+// This call does not take a cancel yet.
+//
+// On disk-backed stores this writes as `globals.sync_data` and `globals.fast_flush` ask.
 // On in-memory stores the underlying flush is a no-op and the call still
 // completes with `status: 0`.
 int32_t lore_storage_flush(const struct lore_global_args_t *globals,
@@ -10151,31 +14018,40 @@ int32_t lore_storage_flush(const struct lore_global_args_t *globals,
                            struct lore_event_callback_config_t callback);
 
 // Flush pending writes through the handle's stores (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_flush_async(const struct lore_global_args_t *globals,
                               const struct lore_storage_flush_args_t *args,
                               struct lore_event_callback_config_t callback);
 
 // Fetch fragment metadata for one or more `(partition, address)` pairs without paying the
 // payload bytes. Each item's terminal event carries the resolved `Fragment` (`flags`,
-// `size_payload`, `size_content`); on miss `error_code == ADDRESS_NOT_FOUND`.
+// `size_payload`, `size_content`); on miss `error_code == ADDRESS_NOT_FOUND`. An item the remote
+// answers is written to the handle's local store as an entry without its payload, marked stored
+// durable, so a put of the same content uploads nothing.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_STORAGE_GET_METADATA_ITEM_COMPLETE` | `lore_storage_get_metadata_item_complete_event_data_t` | Per-item terminal event |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` iff every item succeeded, else the error code |
 int32_t lore_storage_get_metadata(const struct lore_global_args_t *globals,
                                   const struct lore_storage_get_metadata_args_t *args,
                                   struct lore_event_callback_config_t callback);
 
 // Fetch fragment metadata for one or more addresses (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_get_metadata_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_get_metadata_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Delete one or more `(partition, address)` entries from the store.
+//
+// This call does not take a cancel yet.
 //
 // Idempotent on absent items; emits one `OBLITERATE_ITEM_COMPLETE` event
 // per item carrying `local_success` / `remote_success` / `error_code`.
@@ -10184,11 +14060,15 @@ int32_t lore_storage_obliterate(const struct lore_global_args_t *globals,
                                 struct lore_event_callback_config_t callback);
 
 // Delete content (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_obliterate_async(const struct lore_global_args_t *globals,
                                    const struct lore_storage_obliterate_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
 // Read one or more mutable key values.
+//
+// This call does not take a cancel yet.
 //
 // Each item acts on the local mutable store by default, or the remote mutable store when
 // `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -10205,11 +14085,15 @@ int32_t lore_storage_mutable_load(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Read one or more mutable key values (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_mutable_load_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_mutable_load_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Write one or more mutable key-value pairs. Storing the null value removes the key.
+//
+// This call does not take a cancel yet.
 //
 // Each item acts on the local mutable store by default, or the remote mutable store when
 // `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -10226,12 +14110,16 @@ int32_t lore_storage_mutable_store(const struct lore_global_args_t *globals,
                                    struct lore_event_callback_config_t callback);
 
 // Write one or more mutable key-value pairs (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_mutable_store_async(const struct lore_global_args_t *globals,
                                       const struct lore_storage_mutable_store_args_t *args,
                                       struct lore_event_callback_config_t callback);
 
 // Conditionally swap one or more mutable key values. Each item updates the key to `value` when
 // its current value matches `expected`, and reports the value the key held before the swap.
+//
+// This call does not take a cancel yet.
 //
 // Each item acts on the local mutable store by default, or the remote mutable store when
 // `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -10248,11 +14136,15 @@ int32_t lore_storage_mutable_compare_and_swap(const struct lore_global_args_t *g
                                               struct lore_event_callback_config_t callback);
 
 // Conditionally swap one or more mutable key values (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_mutable_compare_and_swap_async(const struct lore_global_args_t *globals,
                                                  const struct lore_storage_mutable_compare_and_swap_args_t *args,
                                                  struct lore_event_callback_config_t callback);
 
 // List the mutable key-value pairs of a given type for one or more partitions.
+//
+// This call does not take a cancel yet.
 //
 // Acts on the local mutable store only; a remote-targeted call (`globals.remote`, or a
 // remote-bound handle) is rejected with `INVALID_ARGUMENTS`. A zero/default partition lists
@@ -10270,11 +14162,15 @@ int32_t lore_storage_mutable_list(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // List mutable key-value pairs (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_mutable_list_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_mutable_list_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Copy content from one partition to another within the same store.
+//
+// This call does not take a cancel yet.
 //
 // Same-partition source/target rejects with `INVALID_ARGUMENTS`. The
 // item's content hash is preserved; only the source address is carried
@@ -10284,56 +14180,229 @@ int32_t lore_storage_copy(const struct lore_global_args_t *globals,
                           struct lore_event_callback_config_t callback);
 
 // Copy content (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_copy_async(const struct lore_global_args_t *globals,
                              const struct lore_storage_copy_args_t *args,
                              struct lore_event_callback_config_t callback);
 
 // Read one or more files into the content-addressed store.
 //
-// Each item emits `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE` carrying the
-// computed address. Empty files short-circuit to the zero-hash address
-// without opening for read.
+// This call does not take a cancel yet.
+//
+// Empty files short-circuit to the zero-hash address without opening for read.
+//
+// # Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE` | `lore_storage_put_item_complete_event_data_t` | Emitted once per input item, carrying the computed address; `stored_local`/`stored_remote` report where the content landed |
+// | `LORE_EVENT_STORAGE_PUT_STATS` | `lore_storage_put_stats_event_data_t` | Emitted once at `stats >= 1`, after every item has finished and before `LORE_EVENT_COMPLETE`, whether or not items failed; not emitted for a call with no items or one that fails before its items run |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` iff every item succeeded, else the error code |
 int32_t lore_storage_put_file(const struct lore_global_args_t *globals,
                               const struct lore_storage_put_file_args_t *args,
                               struct lore_event_callback_config_t callback);
 
 // Read files into the store (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_put_file_async(const struct lore_global_args_t *globals,
                                  const struct lore_storage_put_file_args_t *args,
                                  struct lore_event_callback_config_t callback);
 
 // Write content-addressed payloads to filesystem paths.
 //
-// Each item emits `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`. No HEADER or
-// DATA events are produced — the payload is written straight to disk.
-// On partial-write failure the library leaves whatever state the
-// failure produced; cleanup is the caller's responsibility.
+// This call does not take a cancel yet.
+//
+// Each item emits `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`. No HEADER or DATA events are produced —
+// the payload is written straight to disk. A multi-fragment write goes through `<path>.loretmp`,
+// the name of `path` with `.loretmp` appended, and renames it into place atomically, so the target
+// is either the finished range or untouched. The temporary file is emptied before anything is
+// written to it, so nothing a `<path>.loretmp` left by an earlier get held stays in it, except
+// where the write resumes from it, below. A hole the content was stored with (`skip_holes` on
+// `lore_storage_put_file`), a range holding no data, is left unwritten, so it is a hole of the
+// written file where its file system supports holes. On Windows a multi-fragment write makes its
+// file sparse before it sizes it, so a hole holds no storage there either. Every range of data is
+// written, zeros included: written zeros are data. On macOS, APFS allocates a hole of under 16 MiB beside data
+// as zeros when it writes that data out, so where the file system holds holes, once every range
+// of data is written the call writes the data out and deallocates the whole blocks of each hole
+// (`F_PUNCHHOLE`), and never a range of data. Where one cannot be deallocated, the call fails.
+//
+// A multi-fragment write of a range of at least 32 MiB that fails, or that a process stops, keeps
+// `<path>.loretmp`, which takes disk space up to the size of the range, and beside it its *resume
+// record*, the file `<path>.loretmp.rec`, which names the content hash and the range the temporary
+// file holds. The rename into place comes after the resume record is removed, so a rename that
+// fails keeps the temporary file alone. A later call writing the same content, `offset` and
+// `length` to the same path resumes from them. It takes the temporary file's map of data ranges
+// once, reads back each fragment whose whole range is data there, and checks it against its
+// address, and fetches every other fragment: those that fail, and those of zeros. A hole is not
+// written, and of it the call reads back only the parts of the file-system blocks it shares with
+// the fragments beside it that hold data. A block is the unit a write allocates: on NTFS, 16
+// clusters. Where a whole block of a hole holds data in the temporary file, as every hole holding
+// a whole block does on a file system that reports no holes, where a part read back holds bytes
+// other than zeros, where the temporary file cannot be mapped, or where a part of a hole cannot
+// be read back, the call empties the file and writes the range again. On macOS, where the file
+// system holds holes, as APFS does, a whole block of a hole holding data does not empty the file,
+// since the call deallocates the whole blocks of every hole of the range before the rename. The
+// read covers every fragment of the range, so on a slow disk a resume of a mostly written range
+// can take longer than fetching it again over a fast link.
+// Where the file system refuses advisory locks, as some network file systems do, a write of any
+// length writes as a shorter one does.
+//
+// What each write does with the two files at its path:
+// - a multi-fragment write of at least 32 MiB of other content or another range empties the
+//   temporary file before it writes its own, and any one removes both files once it completes;
+// - a shorter multi-fragment write keeps nothing when it fails, and otherwise writes the temporary
+//   file and renames it into place, leaving the resume record;
+// - a single-fragment write, and an item of the zero hash, write `path` directly and leave both.
+//
+// A `path` takes one get at a time. Items that name the same path, in one call or in concurrent
+// calls of this function or `lore_storage_get_file_resolved`, are not supported. Even so,
+// multi-fragment writes of at least 32 MiB to one path exclude each other: such a write waits for
+// another one writing the same temporary file, while a shorter write neither waits nor is waited
+// for. Delete both files to reclaim the space of a write that will not be retried.
+//
+// An `offset` past the end of the content is rejected with `INVALID_ARGUMENTS` without opening the
+// target, so a destination that was already there survives.
 int32_t lore_storage_get_file(const struct lore_global_args_t *globals,
                               const struct lore_storage_get_file_args_t *args,
                               struct lore_event_callback_config_t callback);
 
 // Write content to file (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_get_file_async(const struct lore_global_args_t *globals,
                                  const struct lore_storage_get_file_args_t *args,
                                  struct lore_event_callback_config_t callback);
 
+// Store one or more files and publish a mutable key naming each, in one round trip.
+//
+// This call does not take a cancel yet.
+//
+// `lore_storage_put_resolved` reading its content from a path instead of a buffer, and identical
+// to it in everything but the source: the key is published under `LORE_KEY_TYPE_RESOLVE`, the
+// mapping is written only once the content is stored, publishing is last-writer-wins, and
+// `remote_write = 1` publishes remotely as well as locally.
+//
+// The caller never loads the file, and the library holds no more than one fragment of it: a file
+// at or below the fragment threshold is read once into the single fragment it becomes, a larger
+// one chunks straight off disk.
+//
+// A zero `key` or a zero `partition` rejects with `INVALID_ARGUMENTS`, as does a missing,
+// unreadable, or non-file `path` — a path that cannot be read is never taken for a delete, so a
+// typo cannot retract a live key. A **zero-length** file does retract it, exactly as a
+// zero-length `data` does in `lore_storage_put_resolved`.
+//
+// A remote content upload that fails still leaves a successful local write, so the key is not
+// published remotely and `stored_remote` is `0` while `error_code` stays `NONE`. Check
+// `stored_remote`, not `error_code`, to confirm the key is visible to other clients.
+//
+// # Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE` | `lore_storage_put_item_complete_event_data_t` | Emitted once per input item; `address` is the content the key now resolves to, and `stored_local`/`stored_remote` report where it landed |
+// | `LORE_EVENT_STORAGE_PUT_STATS` | `lore_storage_put_stats_event_data_t` | Emitted once at `stats >= 1`, after every item has finished and before `LORE_EVENT_COMPLETE`, whether or not items failed; not emitted for a call with no items or one that fails before its items run |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` iff every item succeeded, else the error code |
+int32_t lore_storage_put_file_resolved(const struct lore_global_args_t *globals,
+                                       const struct lore_storage_put_file_resolved_args_t *args,
+                                       struct lore_event_callback_config_t callback);
+
+// Store one or more files and publish a mutable key naming each (async variant).
+//
+// This call does not take a cancel yet.
+void lore_storage_put_file_resolved_async(const struct lore_global_args_t *globals,
+                                          const struct lore_storage_put_file_resolved_args_t *args,
+                                          struct lore_event_callback_config_t callback);
+
+// Resolve one or more mutable keys and write the content they name to filesystem paths, in one
+// round trip.
+//
+// This call does not take a cancel yet.
+//
+// `lore_storage_get_resolved` writing to a path instead of to the callback. Nothing is held whole
+// on either side of the boundary: the resolve and the read of the root fragment share one request,
+// and the content goes to disk fragment by fragment at its own offset, so a key naming something
+// large needs neither the `streaming` mode nor a buffer for it. No
+// `LORE_EVENT_STORAGE_GET_HEADER` or `LORE_EVENT_STORAGE_GET_DATA` is emitted, as with
+// `lore_storage_get_file`.
+//
+// The terminal event's `address` is the *resolved* address, so a caller still learns the
+// key-to-hash mapping. A key with no mapping, or one naming absent content, reports
+// `error_code = ADDRESS_NOT_FOUND`, carries a zero address, and leaves `path` untouched — there is
+// no zero-hash truncation as in `lore_storage_get_file`, because a resolve that finds nothing is a
+// miss rather than an address for empty content.
+//
+// `offset` and `length` select part of the content, multi-fragment writes go through
+// `<path>.loretmp` and an atomic rename, and holes are left unwritten, all as in
+// `lore_storage_get_file`: the file holds exactly the requested range from its own first byte, and
+// the target is either the finished range or untouched. A write of a range of at least 32 MiB that
+// fails or stops keeps `<path>.loretmp` and its resume record, and is resumed from them, as in
+// `lore_storage_get_file`, by a call whose key resolves to the same content and that asks for the
+// same range. The files are kept, emptied and removed, and writes of at least 32 MiB to one path
+// exclude each other, as there. A start past the end is rejected with `INVALID_ARGUMENTS` without
+// opening the target, so a destination that was already there survives.
+//
+// A `path` takes one get at a time. Items that name the same path, in one call or in concurrent
+// calls of this function or `lore_storage_get_file`, are not supported.
+//
+// # Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE` | `lore_storage_get_item_complete_event_data_t` | Terminal per-item event, carrying the resolved address |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` iff every item succeeded, else the error code |
+int32_t lore_storage_get_file_resolved(const struct lore_global_args_t *globals,
+                                       const struct lore_storage_get_file_resolved_args_t *args,
+                                       struct lore_event_callback_config_t callback);
+
+// Resolve mutable keys and write the content they name to files (async variant).
+//
+// This call does not take a cancel yet.
+void lore_storage_get_file_resolved_async(const struct lore_global_args_t *globals,
+                                          const struct lore_storage_get_file_resolved_args_t *args,
+                                          struct lore_event_callback_config_t callback);
+
 // Push locally-stored, not-yet-durable content to the remote store.
+//
+// This call does not take a cancel yet.
 //
 // Whole-call pre-dispatch fails when the handle has no remote, when `globals.offline=1`,
 // or when `globals.local=1`. Per-item: `partition == 0` → `INVALID_ARGUMENTS`; zero hash and
 // already-durable both succeed with `already_durable=1` and no remote call; missing local
 // payload → `ADDRESS_NOT_FOUND`. Otherwise the bytes are uploaded and the local entry is
 // updated with `PayloadStoredDurable` set.
+//
+// # Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_STORAGE_UPLOAD_ITEM_COMPLETE` | `lore_storage_upload_item_complete_event_data_t` | Emitted once per input item — success or failure; `already_durable` is `1` where no upload was needed |
+// | `LORE_EVENT_STORAGE_PUT_STATS` | `lore_storage_put_stats_event_data_t` | Emitted once at `stats >= 1`, after every item has finished and before `LORE_EVENT_COMPLETE`, whether or not items failed; not emitted for a call with no items or one that fails before its items run |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` iff every item succeeded, else the error code |
 int32_t lore_storage_upload(const struct lore_global_args_t *globals,
                             const struct lore_storage_upload_args_t *args,
                             struct lore_event_callback_config_t callback);
 
 // Upload deferred content (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_upload_async(const struct lore_global_args_t *globals,
                                const struct lore_storage_upload_args_t *args,
                                struct lore_event_callback_config_t callback);
 
-// Start the Lore background service.
+// Start the Lore background service, unless one is already running.
+//
+// This call does not take a cancel yet.
+//
+// Connects to the running service, and starts one when nothing is listening,
+// then asks it for its status. Returns `0` once a service is reachable, whether
+// it was already running or was started by this call, and at once in a program
+// whose service has claimed the service socket, while it may still be starting.
+// Each log message the service buffered while no command was running arrives as
+// a `LORE_EVENT_LOG` event of its level, emptying the buffer. Fails with error
+// code 32 (service unavailable) while a move of the external directories holds
+// the service socket, as no service runs then.
 //
 // # Events
 //
@@ -10346,7 +14415,6 @@ void lore_storage_upload_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_service_start(const struct lore_global_args_t *globals,
@@ -10355,6 +14423,8 @@ int32_t lore_service_start(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_service_start`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10366,14 +14436,22 @@ int32_t lore_service_start(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_service_start_async(const struct lore_global_args_t *globals,
                               const struct lore_service_start_args_t *args,
                               struct lore_event_callback_config_t callback);
 
-// Stop the Lore background service.
+// Stop the running Lore background service.
+//
+// This call does not take a cancel.
+//
+// Does not start a service in order to stop one. Returns `0` when no service
+// is running, since that is the state the call asks for. A mount the service
+// cannot release because something holds it refuses the stop with `MountsBusy`,
+// unless the global `force` argument is set, which detaches busy mounts lazily.
+// Fails with error code 32 (service unavailable) while a move of the external
+// directories holds the service socket.
 //
 // # Events
 //
@@ -10386,7 +14464,6 @@ void lore_service_start_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 int32_t lore_service_stop(const struct lore_global_args_t *globals,
@@ -10395,6 +14472,8 @@ int32_t lore_service_stop(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_service_stop`.
 //
+// This call does not take a cancel.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10406,14 +14485,27 @@ int32_t lore_service_stop(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 void lore_service_stop_async(const struct lore_global_args_t *globals,
                              const struct lore_service_stop_args_t *args,
                              struct lore_event_callback_config_t callback);
 
-// Subscribe to repository notifications.
+// Report whether the Lore background service is running, and its metadata.
+//
+// This call does not take a cancel yet.
+//
+// Answers from inside the service when called there, and otherwise reaches the
+// one that is listening. Nothing listening is an answer rather than a failure:
+// the call returns `0` with `running` set to `0`, so a caller branches on the
+// event rather than on a connection error. While a move of the external
+// directories holds the service socket, no service runs: the call also returns
+// `0` with `running` set to `0`, and `external_root_state` is
+// `LORE_EXTERNAL_ROOT_STATE_INTERRUPTED`. The `external_root`,
+// `external_root_state` and `external_leftovers` fields describe the external
+// root of the caller's global data directory whether or not a service runs. Also
+// hands back the log messages the service buffered while no command was running,
+// emptying the buffer as it reads it.
 //
 // # Events
 //
@@ -10426,7 +14518,218 @@ void lore_service_stop_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Operation-Specific Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SERVICE_STATUS` | `lore_service_status_event_data_t` | Service running state and metadata |
+// | `LORE_EVENT_SERVICE_MESSAGE` | `lore_service_message_event_data_t` | A log message the service buffered outside command execution |
+int32_t lore_service_status(const struct lore_global_args_t *globals,
+                            const struct lore_service_status_args_t *args,
+                            struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_service_status`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Operation-Specific Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_SERVICE_STATUS` | `lore_service_status_event_data_t` | Service running state and metadata |
+// | `LORE_EVENT_SERVICE_MESSAGE` | `lore_service_message_event_data_t` | A log message the service buffered outside command execution |
+void lore_service_status_async(const struct lore_global_args_t *globals,
+                               const struct lore_service_status_args_t *args,
+                               struct lore_event_callback_config_t callback);
+
+// Name the executable the Lore background service runs from, for this machine.
+//
+// This call does not take a cancel.
+//
+// Written to the user-level global config, so it holds for later commands and
+// for other clients that read it. An empty `executable` clears the setting.
+// Naming it decides which build serves the machine, rather than leaving that to
+// whichever client happens to start a service first.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+int32_t lore_service_set_executable(const struct lore_global_args_t *globals,
+                                    const struct lore_service_set_executable_args_t *args,
+                                    struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_service_set_executable`.
+//
+// This call does not take a cancel.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+void lore_service_set_executable_async(const struct lore_global_args_t *globals,
+                                       const struct lore_service_set_executable_args_t *args,
+                                       struct lore_event_callback_config_t callback);
+
+// Move every virtual instance's external directory to a new external root, `args->path`, and
+// name it in the setting, for the caller's global data directory.
+//
+// This call does not take a cancel yet.
+//
+// Runs in the calling process, and is never relayed to the service. Stops the running service
+// and holds its socket until the move ends, then starts the service again. A relative `path`
+// resolves against the caller's working directory, and an empty one names the default location
+// in the global data directory. With `adopt`, points the setting at `path`, a root that holds
+// this global data directory's marker, and moves nothing; with `abandon`, gives up the
+// unavailable current root for a new, empty one at `path`. Both together fail with error code
+// 3 (invalid arguments). With `globals->dry_run`, runs every check that needs nothing stopped,
+// reports what it would do in `LORE_EVENT_LOG` events, and changes nothing. With
+// `globals->force`, the stop detaches busy mounts lazily, and programs with files open through
+// them get errors; without it, a busy mount fails the call with error code 51 (mounts busy). A
+// service that runs inside another program or in the calling program, and another move that
+// holds the service's socket, fail the call with error code 51. The call returns only once the
+// move holds the lock of every shared store its final switch needs, and a store the calling
+// program holds fails it with error code 51.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+int32_t lore_service_set_external_directory(const struct lore_global_args_t *globals,
+                                            const struct lore_service_set_external_directory_args_t *args,
+                                            struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_service_set_external_directory`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+void lore_service_set_external_directory_async(const struct lore_global_args_t *globals,
+                                               const struct lore_service_set_external_directory_args_t *args,
+                                               struct lore_event_callback_config_t callback);
+
+// Set whether commands are carried out by the Lore background service.
+//
+// This call does not take a cancel.
+//
+// Written to the user-level global config, so the service stays in use for
+// later commands rather than for one command at a time. A non-zero `enabled`
+// turns it on; zero turns it off.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+int32_t lore_service_set_use_automatically(const struct lore_global_args_t *globals,
+                                           const struct lore_service_set_use_automatically_args_t *args,
+                                           struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_service_set_use_automatically`.
+//
+// This call does not take a cancel.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+void lore_service_set_use_automatically_async(const struct lore_global_args_t *globals,
+                                              const struct lore_service_set_use_automatically_args_t *args,
+                                              struct lore_event_callback_config_t callback);
+
+// Subscribe to repository notifications.
+//
+// `LORE_EVENT_COMPLETE` means the subscription is in place, and the callback and its
+// `user_context` stay in use until `LORE_EVENT_END`. Cancelling the call's token after
+// `COMPLETE` ends the subscription, as `lore_notification_unsubscribe` does, and `END` follows.
+// `lore_shutdown` ends it the same way. Where a subscription to the repository is already in
+// place, the call changes nothing, `END` follows `COMPLETE`, and its token does not end that
+// subscription. Until `COMPLETE`, this call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -10440,12 +14743,20 @@ void lore_service_stop_async(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_NOTIFICATION_BRANCH_PUSHED` | `lore_notification_branch_pushed_event_data_t` | Emitted when a branch is pushed to (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_LOCKED` | `lore_notification_resource_locked_event_data_t` | Emitted when a resource is locked (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_UNLOCKED` | `lore_notification_resource_unlocked_event_data_t` | Emitted when a resource is unlocked (push notification) |
+// | `LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED` | `lore_notification_repository_renamed_event_data_t` | Emitted when the repository is renamed (push notification) |
 int32_t lore_notification_subscribe(const struct lore_global_args_t *globals,
                                     const struct lore_notification_subscribe_args_t *args,
                                     struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_notification_subscribe`.
 //
+// `LORE_EVENT_COMPLETE` means the subscription is in place, and the callback and its
+// `user_context` stay in use until `LORE_EVENT_END`. Cancelling the call's token after
+// `COMPLETE` ends the subscription, as `lore_notification_unsubscribe` does, and `END` follows.
+// `lore_shutdown` ends it the same way. Where a subscription to the repository is already in
+// place, the call changes nothing, `END` follows `COMPLETE`, and its token does not end that
+// subscription. Until `COMPLETE`, this call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10457,7 +14768,6 @@ int32_t lore_notification_subscribe(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -10471,11 +14781,14 @@ int32_t lore_notification_subscribe(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_NOTIFICATION_BRANCH_PUSHED` | `lore_notification_branch_pushed_event_data_t` | Emitted when a branch is pushed to (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_LOCKED` | `lore_notification_resource_locked_event_data_t` | Emitted when a resource is locked (push notification) |
 // | `LORE_EVENT_NOTIFICATION_RESOURCE_UNLOCKED` | `lore_notification_resource_unlocked_event_data_t` | Emitted when a resource is unlocked (push notification) |
+// | `LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED` | `lore_notification_repository_renamed_event_data_t` | Emitted when the repository is renamed (push notification) |
 void lore_notification_subscribe_async(const struct lore_global_args_t *globals,
                                        const struct lore_notification_subscribe_args_t *args,
                                        struct lore_event_callback_config_t callback);
 
 // Unsubscribe from repository notifications.
+//
+// This call does not take a cancel.
 //
 // # Events
 //
@@ -10488,7 +14801,6 @@ void lore_notification_subscribe_async(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -10503,6 +14815,8 @@ int32_t lore_notification_unsubscribe(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_notification_unsubscribe`.
 //
+// This call does not take a cancel.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10514,7 +14828,6 @@ int32_t lore_notification_unsubscribe(const struct lore_global_args_t *globals,
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
 // | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-// | `LORE_EVENT_ERROR` | `lore_error_event_data_t` | Emitted for a non-fatal error during the operation |
 // | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
 // | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
 //
@@ -10533,25 +14846,121 @@ void lore_notification_unsubscribe_async(const struct lore_global_args_t *global
 // was not.
 int32_t lore_log_configure(const struct lore_log_config_t *config);
 
-// Shut the library down, stopping its worker threads and releasing the
-// resources it holds. Call this once, when no further calls will be made.
+// Create a cancel token, to set in the `cancel_token` of the global arguments
+// of one or more calls and cancel them with `lore_cancel`. Destroy it with
+// `lore_cancel_token_destroy`.
 //
-// Returns 0 on success and a non-zero value on failure.
+// Returns the token, or zero, which is never a token, once `lore_shutdown`
+// has ended the library or when no more tokens can be created.
+lore_cancel_token_t lore_cancel_token_create(void);
+
+// Ask every call that carries `token` to stop. Returns at once, without
+// waiting for any call.
+//
+// A call that starts with a cancelled token completes at once with
+// `LORE_ERROR_CODE_CANCELLED`, unless its reference says "This call does not
+// take a cancel.". A token stays cancelled. A call already running when it is
+// cancelled stops at a point where stopping is safe, then delivers
+// `LORE_EVENT_COMPLETE` and `LORE_EVENT_END` as every call does. A call whose
+// reference says "This call does not take a cancel yet." runs to its end and
+// reports its own status.
+//
+// Callable from any thread, more than once, and from inside an event
+// callback. Not safe to call from a signal handler. Does nothing for zero, for
+// a value that names no token, and once `lore_shutdown` has ended the library.
+void lore_cancel(lore_cancel_token_t token);
+
+// Destroy `token`. Calls that carry it run on, and can no longer be cancelled
+// with it: cancel the token first for them to stop. Safe at any time and from
+// any thread. Does nothing for zero and for a value that names no token.
+//
+// The library can hand out a destroyed handle again, so a caller must not
+// cancel or pass a token after destroying it.
+void lore_cancel_token_destroy(lore_cancel_token_t token);
+
+// Shut the library down, stopping its worker threads and releasing the
+// resources it holds. Call this when no further calls will be made.
+//
+// From the moment it starts, the library refuses every new call with
+// `LORE_ERROR_CODE_SHUT_DOWN`. Shutdown cancels every call still running,
+// whether or not it carries a cancel token, and ends every notification
+// subscription, then waits up to 10 seconds for every call, those on open
+// storage and revision tree handles included, to end. A call that does not
+// take a cancel, or does not take one yet, runs to its end meanwhile.
+//
+// Returns:
+//
+// - `0` once every call has ended. Revision tree handles still open are
+//   closed, then storage handles still open. Closing them flushes, without a
+//   sync of what the flush writes, the stores of each storage handle, and
+//   those of each tree whose storage handle has closed. Shutdown waits for
+//   these flushes, and logs one that fails. The library no longer uses any
+//   memory or callback passed to it, and every cancel token is destroyed.
+// - `LORE_ERROR_CODE_CALLS_STILL_RUNNING` when a call was still running after
+//   10 seconds. Nothing has ended: each call still running goes on using the
+//   memory and the callback passed to it until it delivers
+//   `LORE_EVENT_COMPLETE` and `LORE_EVENT_END`, and new calls are still
+//   refused. Call `lore_shutdown` again to wait again.
+// - `LORE_ERROR_CODE_SHUT_DOWN_IN_CALLBACK` when called from inside an event
+//   callback, where it would wait for the call it was called from. Nothing
+//   changes.
+// - `LORE_ERROR_CODE_SHUT_DOWN` once the library has ended.
 int32_t lore_shutdown(void);
 
 // Limits the total number of threads Lore sizes its pools for.
 //
-// Lore internally decides how many worker, blocking and compute threads to use
-// based on this ceiling and the host's processor count. Pass `0` for "no
-// limit" (the default — pools are sized from the processor count). The
-// `LORE_MAX_THREADS` environment variable overrides this count when set above
-// zero. The `LORE_WORKER_THREADS`, `LORE_BLOCKING_THREADS` and
-// `LORE_COMPUTE_THREADS` environment variables still override the count of
-// their respective pool with an absolute value when set.
+// Pass `0` for "no limit", which is the default and sizes every pool from the
+// host's processor count. The `LORE_MAX_THREADS` environment variable overrides
+// this count when set above zero.
 //
-// Must be called before the first Lore operation, while the runtime and
-// compute pool are still unconstructed. Returns `0` if the limit was applied,
-// `1` if it had already been set (or the runtime was already running).
+// # The pools
+//
+// Four pools share the limit:
+//
+// - **worker** — the async runtime executing Lore's own work. Asks for one
+//   thread per processor.
+// - **blocking** — OS APIs with no async form (keyring, cloud SDK
+//   initialization, service IPC). Asks for 3 regardless of processor count,
+//   two for the async runtime and one for the network runtime, because file
+//   I/O does not run here.
+// - **net** — the network runtime carrying QUIC, TLS and HTTP/2, kept separate
+//   so protocol timers are not delayed by other work. Asks for 2 on a client,
+//   one per processor on a server.
+// - **io** — the syscall pool every file operation dispatches through. Asks for
+//   twice the processor count, capped at 16.
+//
+// # How a limit is divided
+//
+// Each pool states an ideal, as above. Where a pool takes a configuration or
+// environment control (`LORE_NET_THREADS`, `LORE_IO_POOL_THREADS`, the server's
+// thread settings), that control raises the pool's ideal — it never sets the
+// pool's final size, so no knob can lift the process above a limit set here.
+// Retired per-pool variables are ignored outright.
+//
+// With no limit, every pool gets its ideal. With one, the blocking pool and the
+// net pool keep their ideals, and the worker pool and the io pool split the rest
+// evenly; on a server, whose net pool asks for one thread per processor, the net
+// pool shares the split too. No pool in the split gets more than its ideal: what
+// it leaves goes evenly to the others, and odd threads go to the worker pool
+// first, then the net pool, then the io pool. Where the split would leave a pool
+// fewer than 2, those pools keep 2 each and the pools outside the split are
+// scaled into the rest by the largest-remainder method: each is granted its
+// proportional share, and the threads left over by rounding go to the pools with
+// the largest remainders. A pool never drops below
+// 2 threads, since a starved pool can deadlock work another pool waits on. That
+// floor outranks the limit, so a limit below 8 yields 8.
+//
+// # What is not counted
+//
+// Threads the host application or a linked library creates. Lore accounts only
+// for its own threads, except one: unless an allocator was installed with
+// `lore_set_allocator` or `LORE_ALLOCATOR` selects the system allocator, Lore
+// runs a thread outside the limit, `lore-heap-reap`, which sleeps except while
+// it returns the memory of idle threads.
+//
+// Must be called before the first Lore operation, while the runtime is still
+// unconstructed. Returns `0` if the limit was applied, `1` if it had already
+// been set (or the runtime was already running).
 int32_t lore_set_thread_limit(uintptr_t count);
 
 // Install the memory allocator the library uses for its own allocations.
@@ -10566,8 +14975,9 @@ int32_t lore_set_allocator(lore_alloc_fn alloc,
                            lore_realloc_fn realloc,
                            lore_dealloc_fn dealloc);
 
-// Return the library version as a NUL-terminated string. The string is owned
-// by the library and must not be freed by the caller.
+// Return the library version as a NUL-terminated string: `LORE_INTERFACE_VERSION`,
+// then `+` and the build name. The string is owned by the library and must not
+// be freed by the caller.
 const char *lore_version(void);
 
 // Return the path of the directory where the library keeps its per-user data
@@ -10577,73 +14987,1547 @@ const char *lore_user_directory(void);
 
 // Retrieve repository metadata. Reads a single key, or all entries when no
 // key is given.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_metadata_get(const struct lore_global_args_t *globals,
                                      const struct lore_repository_metadata_get_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_metadata_get`.
+//
+// This call does not take a cancel yet.
 void lore_repository_metadata_get_async(const struct lore_global_args_t *globals,
                                         const struct lore_repository_metadata_get_args_t *args,
                                         struct lore_event_callback_config_t callback);
 
 // Set repository metadata key-value pairs.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_metadata_set(const struct lore_global_args_t *globals,
                                      const struct lore_repository_metadata_set_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_metadata_set`.
+//
+// This call does not take a cancel yet.
 void lore_repository_metadata_set_async(const struct lore_global_args_t *globals,
                                         const struct lore_repository_metadata_set_args_t *args,
                                         struct lore_event_callback_config_t callback);
 
 // Clear repository metadata keys. Clears all user-defined keys when none are
 // given.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_metadata_clear(const struct lore_global_args_t *globals,
                                        const struct lore_repository_metadata_clear_args_t *args,
                                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_metadata_clear`.
+//
+// This call does not take a cancel yet.
 void lore_repository_metadata_clear_async(const struct lore_global_args_t *globals,
                                           const struct lore_repository_metadata_clear_args_t *args,
                                           struct lore_event_callback_config_t callback);
 
-// List the tracked instances of the repository.
+// List the registered instances of the repository, each through a
+// `LORE_EVENT_REPOSITORY_INSTANCE` event.
+//
+// This call does not take a cancel yet.
+//
+// The event's `vfs_type` field gives the instance's VFS. An ordinary instance
+// reports `LORE_REPOSITORY_INSTANCE_VFS_NONE`. An instance whose VFS can't be
+// read reports `LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE`, and a
+// `LORE_EVENT_LOG` warning gives the reason. The call sends one warning for
+// each such instance. When the reason applies to the whole external root, for
+// example while the root is unavailable, the call sends one warning that
+// gives the count of those instances.
+//
+// The event's `mount_state` field says whether the instance is mounted. Only
+// the Lore service knows which instances are mounted. When another process
+// runs the call, a virtual instance reports
+// `LORE_REPOSITORY_INSTANCE_MOUNT_STATE_UNKNOWN`.
+//
+// A registration whose data is missing from the local store, malformed, or
+// can't be read is left out, and a `LORE_EVENT_LOG` warning counts those left
+// out of each kind.
 int32_t lore_repository_instance_list(const struct lore_global_args_t *globals,
                                       const struct lore_repository_instance_list_args_t *args,
                                       struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_instance_list`.
+//
+// This call does not take a cancel yet.
 void lore_repository_instance_list_async(const struct lore_global_args_t *globals,
                                          const struct lore_repository_instance_list_args_t *args,
                                          struct lore_event_callback_config_t callback);
 
-// Remove stale instances of the repository that are no longer present.
+// Remove stale instances of the repository: those whose path no longer
+// exists, those whose path holds no checkout, and those whose path now holds
+// a repository naming a different current instance. Each removed instance is
+// reported through a `LORE_EVENT_REPOSITORY_INSTANCE` event whose `stale` field
+// gives the reason. A removed instance whose VFS can't be read reports
+// `LORE_REPOSITORY_INSTANCE_VFS_UNREADABLE`, and a `LORE_EVENT_LOG` warning
+// says why. `lore_repository_instance_list` describes these warnings. Also
+// removes each registration whose data is missing from
+// the local store or malformed, reported with `stale` 4, and, where it finds any,
+// then registers the current instance again where it has no registration. Under
+// `globals.dry_run`
+// the call removes and registers nothing and still reports each such
+// registration.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_instance_prune(const struct lore_global_args_t *globals,
                                        const struct lore_repository_instance_prune_args_t *args,
                                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_instance_prune`.
+//
+// This call does not take a cancel yet.
 void lore_repository_instance_prune_async(const struct lore_global_args_t *globals,
                                           const struct lore_repository_instance_prune_args_t *args,
                                           struct lore_event_callback_config_t callback);
 
+// Delete the current repository instance: unmount (if SWFS and in service),
+// deregister from the mutable store, and delete associated directories.
+// With `dry_run` set in `globals`, emits events describing what would be deleted
+// without performing any changes.
+//
+// This call does not take a cancel yet.
+int32_t lore_repository_instance_delete(const struct lore_global_args_t *globals,
+                                        const struct lore_repository_instance_delete_args_t *args,
+                                        struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_repository_instance_delete`.
+//
+// This call does not take a cancel yet.
+void lore_repository_instance_delete_async(const struct lore_global_args_t *globals,
+                                           const struct lore_repository_instance_delete_args_t *args,
+                                           struct lore_event_callback_config_t callback);
+
+// Move the current repository instance to a new path: update registry metadata
+// and remap mount (for SWFS in service context) or move directory (for regular
+// instances).
+// With `dry_run` set in `globals`, checks that the move can be made without performing it.
+//
+// This call does not take a cancel yet.
+int32_t lore_repository_instance_move(const struct lore_global_args_t *globals,
+                                      const struct lore_repository_instance_move_args_t *args,
+                                      struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_repository_instance_move`.
+//
+// This call does not take a cancel yet.
+void lore_repository_instance_move_async(const struct lore_global_args_t *globals,
+                                         const struct lore_repository_instance_move_args_t *args,
+                                         struct lore_event_callback_config_t callback);
+
+// Clone the current repository instance to `args->target_path`, sharing its data blocks where
+// the destination allows it, and register the clone as an instance of its own on the same
+// revision, branch and staged state. The clone holds the instance's and the store's locks while
+// it copies, so other calls on the instance, and calls from other processes on the store, that
+// open the store wait for it. An instance delete waits too, since it opens the store to deregister
+// the instance before it removes any file. An instance move renames the instance before it opens
+// the store, so a move makes the clone fail, or on Windows is refused while the clone lists one of
+// its directories. `LORE_EVENT_REPOSITORY_INSTANCE_CLONE_BEGIN` says how the clone is made, once the
+// instance's store and the destination have passed their checks and before any of the instance
+// is copied; a refusal before that, of the store or the destination, comes only with the
+// completion. Delivers `LORE_EVENT_REPOSITORY_INSTANCE_CLONE_PROGRESS` per phase, and each event
+// interval (`globals->event_interval_ms`) while it copies, and
+// `LORE_EVENT_REPOSITORY_INSTANCE_CLONE_COMPLETE`, which names the new instance.
+//
+// This call does not take a cancel yet.
+//
+// Fails with:
+// - error code 9 (not supported) for a clone that cannot share blocks while `args->allow_copy`
+//   is zero, refused before anything is copied or, for an entry that turns out not to share
+//   blocks, partway through the copy; and for an instance with a local store or a virtual
+//   clone, whatever `args->allow_copy` is;
+// - error code 3 (invalid arguments) for a destination that exists before the clone moves into
+//   place, names no directory, has no parent directory that can be resolved, has a name too
+//   long for the directory the clone writes beside it, is nested in another instance or a
+//   virtual clone's mount, or is where another live instance is registered (a registration the
+//   local store can't read, which a `LORE_EVENT_LOG` warning counts, names none), and where a
+//   path inside the copy is taken while the clone writes it;
+// - error code 4 (invalid path) where the instance's Lore directory lies outside its tree;
+// - error code 118 (oversized) for a copy the destination has no room for, and where a volume the
+//   clone writes fills while it runs;
+// - error code 82 (file not found) where the instance, or an entry the clone needs, is moved or
+//   removed while it is copied.
+//
+// Failures every repository call can report, such as code 89 (repository not found), are
+// reported as for those calls; any other failure of the clone is internal.
+//
+// A failure while the clone registers itself, after it is at `args->target_path`, leaves the
+// instance there; it registers itself when a write command next opens it. A failure before that
+// leaves nothing at `args->target_path`: the call returns once it has tried to remove what the
+// clone copied, which takes minutes for a large tree; what it cannot remove the next clone to the
+// same destination removes.
+//
+// With `dry_run` set in `globals`, runs the checks that take no lock, sending
+// `LORE_EVENT_REPOSITORY_INSTANCE_CLONE_BEGIN` as the clone does, fails as the clone would where
+// one of those checks refuses it, and otherwise sends a
+// `LORE_EVENT_REPOSITORY_INSTANCE_CLONE_COMPLETE` with a zero instance ID, and writes nothing but
+// the probe files it removes again. The checks for
+// another live instance registered at the destination and for a branch to clone need the store,
+// so only the clone itself makes them.
+int32_t lore_repository_instance_clone(const struct lore_global_args_t *globals,
+                                       const struct lore_repository_instance_clone_args_t *args,
+                                       struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_repository_instance_clone`.
+//
+// This call does not take a cancel yet.
+void lore_repository_instance_clone_async(const struct lore_global_args_t *globals,
+                                          const struct lore_repository_instance_clone_args_t *args,
+                                          struct lore_event_callback_config_t callback);
+
 // Update the recorded path of the current repository instance to its present
 // location.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_update_path(const struct lore_global_args_t *globals,
                                     const struct lore_repository_update_path_args_t *args,
                                     struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_update_path`.
+//
+// This call does not take a cancel yet.
 void lore_repository_update_path_async(const struct lore_global_args_t *globals,
                                        const struct lore_repository_update_path_args_t *args,
                                        struct lore_event_callback_config_t callback);
 
 // Read a configuration value of the current repository by key.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_config_get(const struct lore_global_args_t *globals,
                                    const struct lore_repository_config_get_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_config_get`.
+//
+// This call does not take a cancel yet.
 void lore_repository_config_get_async(const struct lore_global_args_t *globals,
                                       const struct lore_repository_config_get_args_t *args,
                                       struct lore_event_callback_config_t callback);
+
+// Open a memory-based revision tree handle on the given
+// `(store, repository, revision_hash)` tuple. `revision_hash == 0` opens an
+// empty tree suitable for committing an initial revision.
+//
+// This call does not take a cancel yet.
+//
+// The tree keeps the storage handle's claim on its stores for as long as it is
+// open, past `lore_storage_close` on that handle.
+//
+// | Terminal event                       | Payload                                | Notes                                              |
+// |--------------------------------------|----------------------------------------|----------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_LOADED`    | `lore_revision_tree_loaded_event_data_t` | Emitted on success carrying the opened handle id |
+int32_t lore_revision_tree_load(const struct lore_global_args_t *globals,
+                                const struct lore_revision_tree_load_args_t *args,
+                                struct lore_event_callback_config_t callback);
+
+// Open a memory-based revision tree handle (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_load_async(const struct lore_global_args_t *globals,
+                                   const struct lore_revision_tree_load_args_t *args,
+                                   struct lore_event_callback_config_t callback);
+
+// Release a memory-based revision tree handle.
+//
+// This call does not take a cancel.
+//
+// Subsequent calls against the same handle return `InvalidArguments`. The
+// call blocks until every in-flight op on the handle has paired its
+// decrement. Closing a tree on a storage handle that is already closed
+// flushes the stores, as `globals.sync_data` and `globals.fast_flush` ask,
+// once the eviction and compaction passes in flight on the immutable store
+// have given up and a verification in flight has ended, and completes once
+// the flush has finished. A failed flush still releases the handle, and
+// close returns the flush's error. With `skip_flush` set, close does not
+// flush: what no flush has written is lost once nothing holds the stores.
+// Closing the last tree releases what was keeping that handle's claim on its
+// stores.
+//
+// | Terminal event                              | Payload                                       | Notes                                              |
+// |---------------------------------------------|-----------------------------------------------|----------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_CLOSE_COMPLETE`   | `lore_revision_tree_close_complete_event_data_t` | Carries the caller id and the outcome           |
+int32_t lore_revision_tree_close(const struct lore_global_args_t *globals,
+                                 const struct lore_revision_tree_close_args_t *args,
+                                 struct lore_event_callback_config_t callback);
+
+// Release a memory-based revision tree handle (async variant).
+//
+// This call does not take a cancel.
+void lore_revision_tree_close_async(const struct lore_global_args_t *globals,
+                                    const struct lore_revision_tree_close_args_t *args,
+                                    struct lore_event_callback_config_t callback);
+
+// Resolve a UTF-8 path against a loaded revision tree to a node id. An empty
+// path resolves to the root node.
+//
+// This call does not take a cancel yet.
+//
+// | Terminal event                                       | Payload                                             | Notes                                                       |
+// |------------------------------------------------------|-----------------------------------------------------|-------------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_RESOLVE_PATH_COMPLETE`     | `lore_revision_tree_resolve_path_complete_event_data_t` | Carries the resolved node id and the per-call outcome   |
+int32_t lore_revision_tree_resolve_path(const struct lore_global_args_t *globals,
+                                        const struct lore_revision_tree_resolve_path_args_t *args,
+                                        struct lore_event_callback_config_t callback);
+
+// Resolve a UTF-8 path against a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_resolve_path_async(const struct lore_global_args_t *globals,
+                                           const struct lore_revision_tree_resolve_path_args_t *args,
+                                           struct lore_event_callback_config_t callback);
+
+// Stream the children of a directory node in a loaded revision tree.
+//
+// This call does not take a cancel yet.
+//
+// Moves and deletions on the same handle may run beside the listing: a child
+// moved away meanwhile may be left out, and a child may be reported twice. A
+// caller that needs each child once drops repeats by `node_id`. A listing the
+// tree gave up on under load, heavy changes beside it or a store asking it to
+// slow down, completes with `LORE_ERROR_CODE_SLOW_DOWN`, which a caller can retry.
+//
+// | Terminal event                       | Payload                                | Notes                                                          |
+// |--------------------------------------|----------------------------------------|----------------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_CHILD`     | `lore_revision_tree_child_event_data_t` | One per child reached; an empty directory emits none before `Complete` |
+int32_t lore_revision_tree_list_children(const struct lore_global_args_t *globals,
+                                         const struct lore_revision_tree_list_children_args_t *args,
+                                         struct lore_event_callback_config_t callback);
+
+// Stream the children of a directory node (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_list_children_async(const struct lore_global_args_t *globals,
+                                            const struct lore_revision_tree_list_children_args_t *args,
+                                            struct lore_event_callback_config_t callback);
+
+// Fetch the per-node record for a single node id in a loaded revision tree.
+//
+// This call does not take a cancel yet.
+//
+// | Terminal event                          | Payload                                     | Notes                                                          |
+// |-----------------------------------------|---------------------------------------------|----------------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_NODE_INFO`    | `lore_revision_tree_node_info_event_data_t` | Carries the node record, uniform across every node id (revision metadata: `lore_revision_tree_info`) |
+int32_t lore_revision_tree_node_info(const struct lore_global_args_t *globals,
+                                     const struct lore_revision_tree_node_info_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Fetch the per-node record for a single node id (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_node_info_async(const struct lore_global_args_t *globals,
+                                        const struct lore_revision_tree_node_info_args_t *args,
+                                        struct lore_event_callback_config_t callback);
+
+// Fetch the loaded revision's record-level metadata (parents, creation
+// timestamp, author identity, metadata key count). Revision-scoped — no node id.
+//
+// This call does not take a cancel yet.
+//
+// | Terminal event                     | Payload                                | Notes                                                   |
+// |------------------------------------|----------------------------------------|---------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_INFO`    | `lore_revision_tree_info_event_data_t` | Carries the revision record metadata for the handle     |
+int32_t lore_revision_tree_info(const struct lore_global_args_t *globals,
+                                const struct lore_revision_tree_info_args_t *args,
+                                struct lore_event_callback_config_t callback);
+
+// Fetch the loaded revision's record-level metadata (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_info_async(const struct lore_global_args_t *globals,
+                                   const struct lore_revision_tree_info_args_t *args,
+                                   struct lore_event_callback_config_t callback);
+
+// Reconstruct the full UTF-8 path for a node id by walking parent pointers,
+// relative to the handle's own tree root.
+//
+// This call does not take a cancel yet.
+//
+// | Terminal event                       | Payload                                     | Notes                                                  |
+// |--------------------------------------|---------------------------------------------|--------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_NODE_PATH` | `lore_revision_tree_node_path_event_data_t` | Carries the path; the root resolves to the empty path  |
+int32_t lore_revision_tree_node_path(const struct lore_global_args_t *globals,
+                                     const struct lore_revision_tree_node_path_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Reconstruct the full UTF-8 path for a node id (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_node_path_async(const struct lore_global_args_t *globals,
+                                        const struct lore_revision_tree_node_path_args_t *args,
+                                        struct lore_event_callback_config_t callback);
+
+// Add a batch of nodes to a loaded revision tree. An entry parents onto an existing
+// node or onto an earlier entry, so one call builds a subtree. Every entry is
+// checked before any node is created, so one bad entry rejects the call and creates
+// nothing; the reason names the offending entry's batch index, which a caller
+// leaving `entry_id` at zero has no other way to identify. The entry and the call
+// report `LORE_ERROR_CODE_OVERSIZED` for a name longer than a node name may be, and
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` for any other bad entry. A failure after those
+// checks pass fails its entry with the code of the State's failure, and the call
+// with `LORE_ERROR_CODE_INTERNAL`, and may leave part of the batch created. An entry
+// the tree gave up on under load, in its checks or after, reports
+// `LORE_ERROR_CODE_SLOW_DOWN` instead. An entry parented onto a failed entry reports that
+// entry's code. The
+// load is heavy concurrent change on the handle, or a store asking the tree to slow
+// down, and a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN` where
+// every failed entry did.
+//
+// This call does not take a cancel yet.
+//
+// A link entry's target revision is not resolved here, so a link naming a
+// revision that cannot be read is accepted and fails only when something later
+// reads through it. Entries under separate parents are created concurrently,
+// but allocating a node slot is serialized per loaded tree.
+//
+// A revision tree does not support content stored with its holes skipped
+// (`skip_holes` on `lore_storage_put_file` or `lore_storage_put_file_resolved`),
+// and this call does not refuse an address naming such content: FUSE reads of
+// the file fail, and status reports the file modified whenever a scan hashes it.
+//
+// | Terminal event                            | Payload                                          | Notes                                                    |
+// |-------------------------------------------|--------------------------------------------------|----------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_ADD_COMPLETE`   | `lore_revision_tree_add_complete_event_data_t`   | One per entry, carrying its `entry_id`                    |
+// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE` | `lore_revision_tree_batch_complete_event_data_t` | Exactly one, carrying the `batch_id` and the call's outcome |
+int32_t lore_revision_tree_add(const struct lore_global_args_t *globals,
+                               const struct lore_revision_tree_add_args_t *args,
+                               struct lore_event_callback_config_t callback);
+
+// Add a batch of nodes to a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_add_async(const struct lore_global_args_t *globals,
+                                  const struct lore_revision_tree_add_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Remove a batch of subtrees from a loaded revision tree. Each entry names a
+// subtree root and removes it whole, transitive children included. Every entry is
+// checked before any node is touched, so one bad entry rejects the call and leaves
+// every subtree in place; the reason names the offending entry's batch index,
+// which a caller leaving `entry_id` at zero has no other way to identify. A
+// failure after those checks pass fails its entry with the code of the State's
+// failure, and the call with `LORE_ERROR_CODE_INTERNAL`, and may leave part of the
+// batch removed. An entry the tree gave up on under load, heavy concurrent change
+// on the handle or a store asking it to slow down, reports
+// `LORE_ERROR_CODE_SLOW_DOWN` instead, which a caller can retry. The batch reports
+// `LORE_ERROR_CODE_SLOW_DOWN` where every failed entry did.
+//
+// This call does not take a cancel yet.
+//
+// A node the loaded revision holds is **staged** for deletion and stays in the
+// tree: it keeps its name and its place among its siblings, still lists through
+// `lore_revision_tree_list_children`, and reports
+// `LORE_NODE_STAGED_ACTION_DELETE` in its `staged_action`. The commit that
+// freezes the tree is what drops it. A node added through this handle is in no
+// revision yet, so it leaves the tree outright instead: it stops being listed,
+// `lore_revision_tree_node_info` answers for it as for a freed id, and the next
+// commit that goes ahead frees its node id. A link is removed as one node — its
+// subtree belongs to the linked repository's tree.
+//
+// A staged deletion is reversible: `lore_revision_tree_add` of the same name
+// under the same parent with the same kind restores the node. A zero
+// `address.context` on that add preserves the node's `file_id`; supplying one
+// replaces it, as on `lore_revision_tree_modify`. Only the named node comes back
+// — restoring a directory leaves its children staged for deletion, so each has to
+// be added back in turn. An added node that left the tree is not restorable:
+// adding its name again creates a new node.
+//
+// Each entry's subtree is checked before any of it is staged: an added directory
+// in it holding a live node the loaded revision holds, moved there, fails the
+// entry with `LORE_ERROR_CODE_INTERNAL`, and the entry changes nothing. Staging
+// fans out one depth level at a time over at most one task per processor. Each
+// added subtree is then detached from its directory in one step; detaches from
+// one directory run one after another. Memory while the call runs is proportional to
+// the entry count times the tasks the work spreads over, plus two adjacent depth
+// levels of the tracked subtrees being removed, plus one record per added subtree
+// root found, plus, while an entry's subtree is checked, its directories still to
+// walk. Entries report in entry order once the whole batch has been walked.
+// The root cannot be deleted, and an entry whose ancestor another entry deletes
+// is rejected rather than removed twice.
+//
+// A delete or move call waits for any other delete or move call on the same handle
+// to finish, so they apply one after the other, each checking its entries against
+// the tree the one before left.
+//
+// | Terminal event                              | Payload                                           | Notes                                                    |
+// |---------------------------------------------|---------------------------------------------------|----------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_DELETE_COMPLETE`  | `lore_revision_tree_delete_complete_event_data_t` | One per entry, carrying its `entry_id` and `node_count`   |
+// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE`   | `lore_revision_tree_batch_complete_event_data_t`  | Exactly one, carrying the `batch_id` and the call's outcome |
+int32_t lore_revision_tree_delete(const struct lore_global_args_t *globals,
+                                  const struct lore_revision_tree_delete_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Remove a batch of subtrees from a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_delete_async(const struct lore_global_args_t *globals,
+                                     const struct lore_revision_tree_delete_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Rewrite a batch of file nodes' `mode`, `size` and `address` in a loaded revision
+// tree. Every entry is checked before any node is rewritten, so one bad entry
+// rejects the call and leaves every target untouched; the reason names the
+// offending entry's batch index, which a caller leaving `entry_id` at zero has no
+// other way to identify. A failure after those checks pass fails its entry with
+// the code of the State's failure, and the call with `LORE_ERROR_CODE_INTERNAL`,
+// and may leave part of the batch rewritten. An entry the tree gave up on under
+// load, a store asking it to slow down, reports `LORE_ERROR_CODE_SLOW_DOWN`
+// instead, which a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN`
+// where every failed entry did.
+//
+// This call does not take a cancel yet.
+//
+// Only a file is modifiable: a directory's size and address are derived at
+// commit and a link's address is its target. A zero `address.context` preserves
+// the node's existing file id rather than generating one, which is the opposite
+// of `lore_revision_tree_add` — the node already has an identity, and replacing
+// it would record the edit as a move. An entry's `mode` replaces bits 0 to 12 of
+// the node's, and the node keeps bits 13 to 15, which Lore reserves. A file added
+// or moved through this handle stays an addition or a move, which the commit
+// records with the new content.
+// Entries touch no parent or sibling chain, so the whole batch applies
+// concurrently.
+//
+// A revision tree does not support content stored with its holes skipped
+// (`skip_holes` on `lore_storage_put_file` or `lore_storage_put_file_resolved`),
+// and this call does not refuse an address naming such content: FUSE reads of
+// the file fail, and status reports the file modified whenever a scan hashes it.
+//
+// | Terminal event                              | Payload                                           | Notes                                                    |
+// |---------------------------------------------|---------------------------------------------------|----------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_MODIFY_COMPLETE`  | `lore_revision_tree_modify_complete_event_data_t` | One per entry, carrying its `entry_id`                    |
+// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE`   | `lore_revision_tree_batch_complete_event_data_t`  | Exactly one, carrying the `batch_id` and the call's outcome |
+int32_t lore_revision_tree_modify(const struct lore_global_args_t *globals,
+                                  const struct lore_revision_tree_modify_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Rewrite a batch of file nodes in a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_modify_async(const struct lore_global_args_t *globals,
+                                     const struct lore_revision_tree_modify_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Move a batch of nodes to new parents and/or new names in a loaded revision tree. An
+// entry naming the node's current parent renames it where it is. Every entry is checked
+// before any node is moved, so one bad entry rejects the call and leaves every node where
+// it was; the reason names the offending entry's batch index, which a caller leaving
+// `entry_id` at zero has no other way to identify. The entry and the call report
+// `LORE_ERROR_CODE_OVERSIZED` for a name longer than a node name may be, and
+// `LORE_ERROR_CODE_INVALID_ARGUMENTS` for any other bad entry. A failure after those
+// checks pass fails its entry with the code of the State's failure, and the call with
+// `LORE_ERROR_CODE_INTERNAL`, and may leave earlier entries applied. An entry the tree
+// gave up on under load, in its checks or after, reports `LORE_ERROR_CODE_SLOW_DOWN`
+// instead. The load is heavy concurrent change on the handle, or a store asking the tree
+// to slow down, and a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN`
+// where every failed entry did.
+//
+// This call does not take a cancel yet.
+//
+// A move keeps the node: its node id, its `file_id` and its children come along, and
+// the change is recorded as a move rather than as a deletion and an addition, so the
+// revision graph carries the node's history across it. The node reports
+// `LORE_NODE_STAGED_ACTION_MOVE` until the commit that freezes the tree, and so does
+// every node under a moved directory — their records do not change, but their paths do.
+// Two exceptions: a node added through this handle stays staged as an addition wherever
+// it lands, since it is in no revision a move could be recorded against; and a node
+// under the moved directory that is staged for deletion keeps its deletion, since it is
+// leaving the revision at the commit either way.
+//
+// Both batch-level rules read the tree the whole batch produces rather than the one in
+// front of them. A destination inside the moved node's own subtree is rejected, and so
+// is one that lands there once the batch is applied — moving A under B and B under A is
+// a loop neither entry shows on its own. A name a live child of the destination already
+// holds is rejected, but a name the batch itself vacates is not: moving `x` out of a
+// directory while moving another node to `x` in it succeeds, and two entries taking one
+// name under one destination reject even though neither collides with the tree.
+//
+// Entries apply one at a time, in batch order, because a move rewrites the parent and
+// sibling pointers of two child chains where `lore_revision_tree_add` only prepends to
+// one. A delete or move call waits for any other delete or move call on the same handle
+// to finish, so they apply one after the other, each checking its entries against the
+// tree the one before left.
+//
+// | Terminal event                            | Payload                                          | Notes                                                       |
+// |-------------------------------------------|--------------------------------------------------|-------------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_MOVE_COMPLETE`  | `lore_revision_tree_move_complete_event_data_t`  | One per entry, carrying its `entry_id` and the moved node    |
+// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE` | `lore_revision_tree_batch_complete_event_data_t` | Exactly one, carrying the `batch_id` and the call's outcome  |
+int32_t lore_revision_tree_move(const struct lore_global_args_t *globals,
+                                const struct lore_revision_tree_move_args_t *args,
+                                struct lore_event_callback_config_t callback);
+
+// Move a batch of nodes in a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_move_async(const struct lore_global_args_t *globals,
+                                   const struct lore_revision_tree_move_args_t *args,
+                                   struct lore_event_callback_config_t callback);
+
+// Record a batch of `(key, value)` pairs on a loaded revision tree's in-progress
+// metadata.
+//
+// This call does not take a cancel yet.
+//
+// `value` is a `lore_metadata_t`, which carries its own kind — set the union's
+// `tag` and the matching member. There is no separate format field and nothing
+// is parsed, so a value cannot be stored under a kind it is not, and a binary
+// value can hold any bytes rather than only text. This differs from
+// `lore_revision_metadata_set`, which takes text plus a parallel format array.
+// `lore_revision_tree_metadata_get` returns the same union.
+//
+// Every entry is checked before any pair is recorded, so one bad entry rejects
+// the call and records nothing; the reason names the offending entry's batch
+// index, which a caller leaving `entry_id` at zero has no other way to
+// identify.
+//
+// A repeated key is **not** rejected, unlike the duplicate-target rules on the
+// node verbs: entries apply in index order, so the last entry naming a key wins
+// — the same result as sending those pairs as separate calls.
+//
+// Nothing reaches storage here. The pairs live on the handle until
+// `lore_revision_tree_commit` serializes them, so only this handle's
+// `lore_revision_tree_metadata_get` sees them. The whole batch applies under one
+// write lock, which is what makes it atomic and why there is no concurrency to
+// gain: the work is buffer writes, not I/O.
+//
+// A revision's whole metadata is capped at 1 MiB. The cap counts the metadata
+// itself — keys, values and per-entry overhead — and not what a value refers
+// to: a value holding a content address costs the address, not the content
+// behind it.
+//
+// A single entry larger than the whole cap is rejected here, since no amount of
+// removing other keys could make it fit. The running total is not checked here,
+// because what a revision ends up carrying is only known once every set has
+// run: a batch of individually legal entries that together push past the limit
+// is reported as recorded and fails later, at `lore_revision_tree_commit`.
+//
+// | Terminal event                                    | Payload                                                 | Notes                                                       |
+// |---------------------------------------------------|---------------------------------------------------------|-------------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_METADATA_SET_COMPLETE`  | `lore_revision_tree_metadata_set_complete_event_data_t` | One per entry, carrying its `entry_id`                      |
+// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE`         | `lore_revision_tree_batch_complete_event_data_t`        | Exactly one, carrying the `batch_id` and the call's outcome  |
+int32_t lore_revision_tree_metadata_set(const struct lore_global_args_t *globals,
+                                        const struct lore_revision_tree_metadata_set_args_t *args,
+                                        struct lore_event_callback_config_t callback);
+
+// Record a batch of metadata pairs on a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_metadata_set_async(const struct lore_global_args_t *globals,
+                                           const struct lore_revision_tree_metadata_set_args_t *args,
+                                           struct lore_event_callback_config_t callback);
+
+// Read a batch of metadata values from a loaded revision tree.
+//
+// This call does not take a cancel yet.
+//
+// By default this reads only the **revision being built** — what
+// `lore_revision_tree_metadata_set` recorded on this handle, which is exactly
+// what `lore_revision_tree_commit` will write. Nothing is inherited from the
+// revision the handle was loaded on. Set `include_revision` to `1` to also fall
+// back to that revision for a key the handle has no entry for; a pending entry
+// still wins, so the flag only adds answers.
+//
+// A key present in neither emits **no event at all** and does not fail the call,
+// matching `lore_revision_metadata_get`: detect an absent key by tracking
+// whether a value event arrived for its `entry_id`. This verb is therefore **not
+// all-or-nothing**, unlike the other batch verbs — it mutates nothing, so one
+// unanswerable key costs the others nothing. Bad arguments still reject the
+// whole call.
+//
+// A value comes back as the same `lore_metadata_t` that
+// `lore_revision_tree_metadata_set` takes, so it round-trips without either
+// side encoding it as text. Every kind is returned, raw binary included.
+//
+// A value whose stored bytes do not match the kind they are tagged with, or
+// whose tag this build does not recognize, reports `LORE_ERROR_CODE_INTERNAL`
+// on that entry rather than staying silent, so it is never mistaken for an
+// absent key.
+//
+// The revision's metadata is read once for the whole batch, which is what
+// batching buys here.
+//
+// | Terminal event                                    | Payload                                                 | Notes                                                       |
+// |---------------------------------------------------|---------------------------------------------------------|-------------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_METADATA_GET_COMPLETE`  | `lore_revision_tree_metadata_get_complete_event_data_t` | One per key that resolved, carrying its `entry_id`; none for an absent key |
+// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE`         | `lore_revision_tree_batch_complete_event_data_t`        | Exactly one, carrying the `batch_id` and the call's outcome  |
+int32_t lore_revision_tree_metadata_get(const struct lore_global_args_t *globals,
+                                        const struct lore_revision_tree_metadata_get_args_t *args,
+                                        struct lore_event_callback_config_t callback);
+
+// Read a batch of metadata values from a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_metadata_get_async(const struct lore_global_args_t *globals,
+                                           const struct lore_revision_tree_metadata_get_args_t *args,
+                                           struct lore_event_callback_config_t callback);
+
+// Remove a batch of keys from a loaded revision tree's in-progress metadata.
+// Every entry is checked before any key is removed, so one bad entry rejects the
+// call and removes nothing; the reason names the offending entry's batch index,
+// which a caller leaving `entry_id` at zero has no other way to identify.
+//
+// This call does not take a cancel yet.
+//
+// **Clearing a key that is not set is a no-op success**, not a failure. The
+// terminal's `removed` field says which happened: `1` when the key was there and
+// is now gone, `0` when there was nothing to remove. A repeated key is likewise
+// not rejected — the second entry naming it reports `removed = 0`.
+//
+// This clears the **pending** metadata that `lore_revision_tree_metadata_set`
+// records and `lore_revision_tree_metadata_get` reads first; a key frozen in the
+// loaded revision is not reachable from here, since clearing edits the revision
+// being built and the one it was loaded from is immutable. The whole batch
+// applies under one write lock, which is what makes it atomic.
+//
+// | Terminal event                                      | Payload                                                   | Notes                                                       |
+// |-----------------------------------------------------|-----------------------------------------------------------|-------------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_METADATA_CLEAR_COMPLETE`  | `lore_revision_tree_metadata_clear_complete_event_data_t` | One per entry, carrying its `entry_id` and `removed`        |
+// | `LORE_EVENT_REVISION_TREE_BATCH_COMPLETE`           | `lore_revision_tree_batch_complete_event_data_t`          | Exactly one, carrying the `batch_id` and the call's outcome  |
+int32_t lore_revision_tree_metadata_clear(const struct lore_global_args_t *globals,
+                                          const struct lore_revision_tree_metadata_clear_args_t *args,
+                                          struct lore_event_callback_config_t callback);
+
+// Remove a batch of metadata keys from a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_metadata_clear_async(const struct lore_global_args_t *globals,
+                                             const struct lore_revision_tree_metadata_clear_args_t *args,
+                                             struct lore_event_callback_config_t callback);
+
+// Freeze a loaded revision tree into a new revision and advance its branch tip.
+//
+// This call does not take a cancel yet.
+//
+// **The branch is not an argument.** It is the revision's own, read from the
+// `branch` metadata key: set it with `lore_revision_tree_metadata_set` to start a
+// branch's history, and leave it unset to continue the loaded revision's branch. A
+// key that is set must name either the loaded revision's branch or a branch whose
+// branch point is exactly the loaded revision. A handle loaded from the zero
+// revision has no parent to read a branch from and must set the key.
+//
+// The revision records exactly the metadata set on the handle — nothing is
+// inherited from the revision it was loaded on — plus the three facts about the
+// commit the caller did not supply: the branch, the timestamp if unset, and
+// `created-by` / `committed-by` if unset. The commit message is caller metadata like
+// any other: set `"message"` before committing.
+//
+// On success the handle stays usable and now *is* the new revision: node ids
+// captured before the commit still resolve, and further edits commit on top. The
+// pending metadata is emptied, so the next revision starts fresh.
+//
+// **A commit is all-or-nothing against the handle.** Either it succeeds and the
+// handle is consistent on the new revision, or it fails and the handle is
+// consistent on the state it had before the call. A call rejected before any write
+// — nothing staged, an unusable branch, a tree the validator refuses, or a branch
+// tip that has already moved — writes nothing at all. A failure once the freeze has
+// begun leaves a part-frozen tree, which is discarded and rebuilt from a snapshot
+// taken before the freeze started, so the handle comes back on the revision it was
+// on with the edits still staged. Either way recovery is to fix what the terminal
+// reported and retry **on the same handle**: no close, no reload, no re-applying
+// edits. The one failure that still poisons the handle is a restore that itself
+// fails, which reports `INTERNAL` saying so. When the branch had advanced,
+// `new_tip_hash` on the terminal carries that tip, which is also how a caller tells
+// that failure apart: the call's error set holds neither `BRANCH_ADVANCED` nor
+// `NOTHING_STAGED`, which the file-system commit reports, so a tip collision and an
+// empty commit both report `INTERNAL` with the reason in the completion detail.
+//
+// **A merge revision.** `options.parent_other` names a second parent, the merged
+// revision; zero commits a revision with one parent. The loaded revision is always the
+// first parent: load the handle at the revision the branch continues, apply the result of
+// merging as edits, and name the merged revision. The revision is numbered one above the
+// higher of its parents' numbers, every change it records is marked as merged, and it
+// commits even with no edits and no metadata set. A second parent that is the loaded
+// revision, that the handle's store doesn't hold, or that is given to a handle loaded from
+// the zero revision, is refused with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before anything is
+// written, naming its hash; another failure to read it reports `LORE_ERROR_CODE_INTERNAL`,
+// as the call's other reads do. A second parent claims that the revision holds that revision's
+// history: name one only where merging brought in the whole of the merged line.
+//
+// `options.remote_write = 1` uploads within the call. It is a request, not a
+// guarantee: a store bound offline or local-only, or a call passing
+// `globals.local`, silently commits local-only. So does a store opened without a
+// remote configuration — there is nothing to upload to, and the commit still
+// reports success. Per-call flags contradicting the store's bound flags reject the
+// call.
+//
+// **The commit holds the handle for the length of the call.** No other call on the
+// same handle runs while the tree is frozen, so an edit issued concurrently lands
+// wholly before the commit reads the tree or wholly after it finishes, two commits
+// on one handle serialize, and `metadata_set` can no longer lose an edit to the
+// commit. A commit on a large tree therefore blocks reads on that handle for its
+// duration, and a callback that re-enters the API on the same handle deadlocks —
+// which the callback contract already forbids. Commits from *different* handles or
+// processes still race, and the branch tip compare-and-swap decides them.
+//
+// `remote_write` is resolved onto the handle's shared repository context, so the
+// value outlives the call: the handle carries whatever the last commit resolved.
+//
+// | Terminal event                                | Payload                                             | Notes                                                             |
+// |-----------------------------------------------|-----------------------------------------------------|-------------------------------------------------------------------|
+// | `LORE_EVENT_REVISION_TREE_COMMIT_COMPLETE`    | `lore_revision_tree_commit_complete_event_data_t`   | Exactly one; carries the new revision, or the new tip on collision |
+// | `LORE_EVENT_REVISION_COMMIT_REVISION`         | `lore_revision_commit_revision_event_data_t`        | On success, for continuity with file-system commit consumers       |
+int32_t lore_revision_tree_commit(const struct lore_global_args_t *globals,
+                                  const struct lore_revision_tree_commit_args_t *args,
+                                  struct lore_event_callback_config_t callback);
+
+// Freeze a loaded revision tree into a new revision (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_tree_commit_async(const struct lore_global_args_t *globals,
+                                     const struct lore_revision_tree_commit_args_t *args,
+                                     struct lore_event_callback_config_t callback);
+
+// Resolve `args->revision` to a revision at each location the call consults.
+//
+// This call does not take a cancel yet.
+//
+// The call consults the remote of `args->store`, if it has one, then the local store: the local
+// store alone where `local` or `offline` is set in `globals` or was set when `args->store` was
+// opened, and the remote alone where `remote` is. Its work at one location never reads or writes
+// the other, it writes nothing to the local store, and a block the local store doesn't hold
+// counts as absent there. It ignores `globals.force` and `globals.dry_run`, and
+// `lore_storage_close` waits for it.
+//
+// The call sends a `LORE_EVENT_REVISION_GRAPH_REVISION` for each location that holds the revision.
+// A revision number can name a different revision at each location, where the local latest holds
+// revisions the remote lacks. Each location the call consults ends with its
+// `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`, which carries no error and no records where the
+// location doesn't hold the revision. A failure at a location fails the call with that location's
+// error, the remote's where both fail, once the call has consulted the other location too.
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_GRAPH_REVISION` | `lore_revision_graph_revision_event_data_t` | The revision, as one location resolves it |
+// | `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE` | `lore_revision_graph_location_complete_event_data_t` | One location's outcome, after its record, if any |
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | A log line |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code, with its detail in `error` |
+//
+// Fails with:
+// - error code 3 (invalid arguments) for a malformed `args->revision`, an unknown or closed
+//   `args->store`, and location flags that contradict each other or those `args->store` was
+//   opened with;
+// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
+// - error code 88 (revision not found) where no location consulted holds the revision, and
+//   error code 87 (branch not found) in its place where none holds `args->revision.branch`;
+// - error code 118 (oversized) where a location holds a revision metadata blob over 1 MiB;
+// - error code 16 (not authenticated) where the call has no login or tokens the remote accepts.
+//   The call starts no login: the caller logs in, with `lore_auth_login_interactive` or
+//   `lore_auth_login_with_token`, and calls again, and a storage handle's open connection picks
+//   up the new login within a minute. A caller that passes its own tokens in `globals` opens a
+//   new storage handle with fresh ones, since an open connection keeps the tokens it connected
+//   with;
+// - error codes 17 (not authorized), 28 (disconnected), 29 (not connected), 30 (maintenance) and
+//   31 (slow down) where the remote refuses the call or can't be reached;
+// - error code -1 (internal) for any other failure, such as a corrupt block.
+//
+// An event's strings, arrays and error detail are valid only during the callback invocation that
+// delivers it. This call and `lore_revision_graph_revision_resolve_async` copy `args` before they
+// return, so an `_async` caller can free `args` and its strings once the call returns. A caller
+// that passes the same `globals.correlation_id` on every call over one storage handle reuses one
+// storage session per connection, as with the `lore_storage_*` calls. `args->id`, which every
+// `LORE_EVENT_REVISION_GRAPH_*` event echoes, is separate from it.
+int32_t lore_revision_graph_revision_resolve(const struct lore_global_args_t *globals,
+                                             const struct lore_revision_graph_revision_resolve_args_t *args,
+                                             struct lore_event_callback_config_t callback);
+
+// Resolve a revision identifier at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_revision_resolve_async(const struct lore_global_args_t *globals,
+                                                const struct lore_revision_graph_revision_resolve_args_t *args,
+                                                struct lore_event_callback_config_t callback);
+
+// Resolve `args->name` to the branch it names at each location the call consults.
+//
+// This call does not take a cancel yet.
+//
+// An archived branch's name no longer names it, so the call doesn't resolve an archived branch,
+// except, in the local store, one an older version of Lore archived whose id derives from its
+// name. The call consults the locations, works at each, and fails as
+// `lore_revision_graph_revision_resolve` describes. It sends a `LORE_EVENT_REVISION_GRAPH_BRANCH`
+// for each location where the name names a branch. The local store's record is followed by a
+// `LORE_EVENT_REVISION_GRAPH_INSTANCE` for each repository instance registered in the local store
+// whose current branch it is, stale ones included; the call retires no registration, and leaves
+// out each instance whose registration the local store can't read, which a `LORE_EVENT_LOG`
+// warning counts. Each location the call consults ends with its
+// `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`, whose `records` counts the instance records too.
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_GRAPH_BRANCH` | `lore_revision_graph_branch_event_data_t` | The branch, as one location holds it |
+// | `LORE_EVENT_REVISION_GRAPH_INSTANCE` | `lore_revision_graph_instance_event_data_t` | An instance on the branch, after the local store's branch record |
+// | `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE` | `lore_revision_graph_location_complete_event_data_t` | One location's outcome, after its records |
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | A log line |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code, with its detail in `error` |
+//
+// Fails with:
+// - error code 3 (invalid arguments) for a name that is empty, longer than 1000 bytes, not UTF-8
+//   or reads as a branch id, an unknown or closed `args->store`, and location flags that
+//   contradict each other or those `args->store` was opened with;
+// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
+// - error code 87 (branch not found) where the name names no branch at any location consulted;
+// - error code 80 (address not found) where the remote lacks the metadata blob it names for the
+//   branch, whose address the error detail names;
+// - error code 118 (oversized) where a location holds a metadata blob larger than 1 MiB;
+// - error code 16 (not authenticated) where the call has no login or tokens the remote accepts.
+//   The call starts no login: the caller logs in, with `lore_auth_login_interactive` or
+//   `lore_auth_login_with_token`, and calls again, and a storage handle's open connection picks
+//   up the new login within a minute. A caller that passes its own tokens in `globals` opens a
+//   new storage handle with fresh ones, since an open connection keeps the tokens it connected
+//   with;
+// - error codes 17 (not authorized), 28 (disconnected), 29 (not connected), 30 (maintenance) and
+//   31 (slow down) where the remote refuses the call or can't be reached;
+// - error code -1 (internal) for any other failure, such as a corrupt block.
+//
+// An event's strings, arrays and error detail are valid only during the callback invocation that
+// delivers it. This call and `lore_revision_graph_branch_resolve_async` copy `args` before they
+// return, so an `_async` caller can free `args` and its strings once the call returns. A caller
+// that passes the same `globals.correlation_id` on every call over one storage handle reuses one
+// storage session per connection, as with the `lore_storage_*` calls. `args->id`, which every
+// `LORE_EVENT_REVISION_GRAPH_*` event echoes, is separate from it.
+int32_t lore_revision_graph_branch_resolve(const struct lore_global_args_t *globals,
+                                           const struct lore_revision_graph_branch_resolve_args_t *args,
+                                           struct lore_event_callback_config_t callback);
+
+// Resolve a branch name at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_branch_resolve_async(const struct lore_global_args_t *globals,
+                                              const struct lore_revision_graph_branch_resolve_args_t *args,
+                                              struct lore_event_callback_config_t callback);
+
+// List the branches of `args->repository` at each location the call consults.
+//
+// This call does not take a cancel yet.
+//
+// The call consults the locations, works at each, and fails as
+// `lore_revision_graph_revision_resolve` describes. It sends a `LORE_EVENT_REVISION_GRAPH_BRANCH`
+// for each branch at each location, in no particular order. Each of the local store's branch
+// records is followed by the instance records `lore_revision_graph_branch_resolve` sends for that
+// branch. Each location the call consults ends with its
+// `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`, whose `records` counts the branch and instance
+// records. With `args->include_archived` set, a branch whose create, name lookup or clone has
+// stored its metadata and not yet claimed its name can list as archived, and one whose lookup or
+// clone then finds its name held by another branch keeps listing as archived. In the local store,
+// a live branch whose id an older version of Lore derived from its name, and that no name maps to,
+// lists only with `args->include_archived` set, and as archived; a branch whose metadata key or
+// metadata blob the local store lacks doesn't list there.
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_GRAPH_BRANCH` | `lore_revision_graph_branch_event_data_t` | A branch, as one location holds it |
+// | `LORE_EVENT_REVISION_GRAPH_INSTANCE` | `lore_revision_graph_instance_event_data_t` | An instance on the branch of the local branch record it follows |
+// | `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE` | `lore_revision_graph_location_complete_event_data_t` | One location's outcome, after its records |
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | A log line |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code, with its detail in `error` |
+//
+// Fails with:
+// - error code 3 (invalid arguments) for a creator that is not UTF-8, an unknown or closed
+//   `args->store`, and location flags that contradict each other or those `args->store` was
+//   opened with;
+// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
+// - error code 80 (address not found) where the remote lacks the metadata blob it names for a
+//   branch, whose address the error detail names;
+// - error code 118 (oversized) where a location holds a metadata blob larger than 1 MiB;
+// - error code 16 (not authenticated) where the call has no login or tokens the remote accepts.
+//   The call starts no login: the caller logs in, with `lore_auth_login_interactive` or
+//   `lore_auth_login_with_token`, and calls again, and a storage handle's open connection picks
+//   up the new login within a minute. A caller that passes its own tokens in `globals` opens a
+//   new storage handle with fresh ones, since an open connection keeps the tokens it connected
+//   with;
+// - error codes 17 (not authorized), 28 (disconnected), 29 (not connected), 30 (maintenance) and
+//   31 (slow down) where the remote refuses the call or can't be reached;
+// - error code -1 (internal) for any other failure, such as a corrupt block.
+//
+// An event's strings, arrays and error detail are valid only during the callback invocation that
+// delivers it. This call and `lore_revision_graph_branch_list_async` copy `args` before they
+// return, so an `_async` caller can free `args` and its strings once the call returns. A caller
+// that passes the same `globals.correlation_id` on every call over one storage handle reuses one
+// storage session per connection, as with the `lore_storage_*` calls. `args->id`, which every
+// `LORE_EVENT_REVISION_GRAPH_*` event echoes, is separate from it.
+int32_t lore_revision_graph_branch_list(const struct lore_global_args_t *globals,
+                                        const struct lore_revision_graph_branch_list_args_t *args,
+                                        struct lore_event_callback_config_t callback);
+
+// List the branches of a repository at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_branch_list_async(const struct lore_global_args_t *globals,
+                                           const struct lore_revision_graph_branch_list_args_t *args,
+                                           struct lore_event_callback_config_t callback);
+
+// Read the metadata of `args->branch` at each location the call consults.
+//
+// This call does not take a cancel yet.
+//
+// The call consults the locations, works at each, and fails as
+// `lore_revision_graph_revision_resolve` describes. It sends a
+// `LORE_EVENT_REVISION_GRAPH_BRANCH_METADATA` for each entry of the branch's metadata at each
+// location that holds the branch, built-in entries included, in the order the location stores
+// them, or only for the entry `args->key` names where `args->key` isn't empty. A location without
+// metadata for the branch doesn't hold it, and in the local store a metadata blob the store lacks
+// counts as none. Lore Server answers a failed read of the branch's metadata key as a missing key,
+// which reads as a remote that doesn't hold the branch. An archived branch reads like a live one.
+// A `protect` entry is reported with the type it's stored with: Lore and Lore Server read a
+// one-byte value of any type by its byte, and any other value as unprotected. The `archived` and
+// `restored` entries alone don't say whether the branch is archived, since a restore keeps
+// `archived` beside `restored` and an older version's archive wrote no `archived` entry;
+// `lore_revision_graph_branch_list` with `include_archived` set says whether it is. An entry whose
+// key isn't UTF-8, whose type this build doesn't define, or whose value doesn't decode as its type
+// is left out, with one `LORE_EVENT_LOG` warning from each location that leaves any out. Each
+// location the call consults ends with its
+// `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`, which carries no error and no records where the
+// location doesn't hold the branch, or, for a non-empty `args->key`, holds it without that key.
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_GRAPH_BRANCH_METADATA` | `lore_revision_graph_branch_metadata_event_data_t` | One entry of the branch's metadata, as one location holds it |
+// | `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE` | `lore_revision_graph_location_complete_event_data_t` | One location's outcome, after its records |
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | A log line |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code, with its detail in `error` |
+//
+// Fails with:
+// - error code 3 (invalid arguments) for a zero `args->branch`, an `args->key` that is not UTF-8,
+//   an unknown or closed `args->store`, and location flags that contradict each other or those
+//   `args->store` was opened with;
+// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
+// - error code 87 (branch not found) where no location consulted holds the branch;
+// - error code 80 (address not found) where the remote lacks the metadata blob it names for the
+//   branch, whose address the error detail names;
+// - error code 118 (oversized) where a location holds a metadata blob larger than 1 MiB;
+// - error code 16 (not authenticated) where the call has no login or tokens the remote accepts.
+//   The call starts no login: the caller logs in, with `lore_auth_login_interactive` or
+//   `lore_auth_login_with_token`, and calls again, and a storage handle's open connection picks
+//   up the new login within a minute. A caller that passes its own tokens in `globals` opens a
+//   new storage handle with fresh ones, since an open connection keeps the tokens it connected
+//   with;
+// - error codes 17 (not authorized), 28 (disconnected), 29 (not connected), 30 (maintenance) and
+//   31 (slow down) where the remote refuses the call or can't be reached;
+// - error code -1 (internal) for any other failure, such as a corrupt block.
+//
+// An event's strings, binary values, arrays and error detail are valid only during the callback
+// invocation that delivers it. This call and `lore_revision_graph_branch_metadata_get_async` copy
+// `args` before they return, so an `_async` caller can free `args` and its strings once the call
+// returns. A caller that passes the same `globals.correlation_id` on every call over one storage
+// handle reuses one storage session per connection, as with the `lore_storage_*` calls.
+// `args->id`, which every `LORE_EVENT_REVISION_GRAPH_*` event echoes, is separate from it.
+int32_t lore_revision_graph_branch_metadata_get(const struct lore_global_args_t *globals,
+                                                const struct lore_revision_graph_branch_metadata_get_args_t *args,
+                                                struct lore_event_callback_config_t callback);
+
+// Read the metadata of a branch at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_branch_metadata_get_async(const struct lore_global_args_t *globals,
+                                                   const struct lore_revision_graph_branch_metadata_get_args_t *args,
+                                                   struct lore_event_callback_config_t callback);
+
+// Edit the metadata of `args->branch` at each location the call consults: set each of
+// `args->entries`, replacing the value its key holds, and remove each key of `args->remove`.
+//
+// This call does not take a cancel yet.
+//
+// The call consults the locations `lore_revision_graph_revision_resolve` describes, the remote
+// first, and checks its arguments before it reads either. Neither list may name a read-only key:
+// `id`, `name`, `category`, `creator`, `created`, `stack`, `parent`, `branch-point`, `archived`,
+// `restored`, `restoring`, `released` or `scope`. `protect` can be set, with a
+// `LORE_METADATA_TYPE_BOOLEAN` value, but not removed. Each value's `tag` must be a
+// `LORE_METADATA_TYPE_*` value; any other is undefined behavior, which no error code reports. The
+// call ignores `globals.force` and `globals.dry_run`, and `lore_storage_close` waits for it.
+//
+// At each location, the call reads the metadata as `lore_revision_graph_branch_metadata_get`
+// does and applies the edits to it. Where they change it, the call checks its address values,
+// writes it, and swaps it in for the metadata it read. Where another writer swapped first, the
+// call applies the edits to that writer's metadata and swaps again, at most eight swaps at one
+// location, so the last writer wins, key by key. Where the edits leave the metadata as it was,
+// the call checks and writes nothing there. The call edits no location that doesn't hold the
+// branch, or whose metadata another writer removed.
+//
+// At the remote, the check covers every address value of the new metadata, and in the local
+// store the addresses `args->entries` sets, whose payloads the local store must hold. An address
+// with a zero hash needs no check. The call sends no address payload: the caller puts it at the
+// remote first, with `lore_storage_put` and an item with `remote_write` set. The call writes the
+// new metadata at the remote through the local store of `args->store`, which it queries and where
+// it records each fragment it stores, adding a payload only for a fragment list or a fragment
+// whose upload failed. Its other work at one location never reads or writes the other.
+//
+// Each location that holds the branch then sends a `LORE_EVENT_REVISION_GRAPH_BRANCH_METADATA`
+// for each entry of the metadata it holds after the call, other writers' entries included, and
+// leaves entries out as `lore_revision_graph_branch_metadata_get` does. Each location the call
+// consults ends with its `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`, which carries no error and
+// no records where the location doesn't hold the branch. A failure at the remote fails the call
+// before it reaches the local store, so no complete event for the local store follows. A call that
+// fails in the local store after the remote succeeded can be retried with `local` set. Since a
+// failed read of the metadata key at the remote reads as a miss there, a caller that needs both
+// locations edited checks that each location's complete event reports records.
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_GRAPH_BRANCH_METADATA` | `lore_revision_graph_branch_metadata_event_data_t` | One entry of the branch's metadata, as one location holds it after the call |
+// | `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE` | `lore_revision_graph_location_complete_event_data_t` | One location's outcome, after its records |
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | A log line |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code, with its detail in `error` |
+//
+// Fails with:
+// - error code 3 (invalid arguments) for a zero `args->branch`; an empty or read-only key, or a
+//   key the two lists name more than once between them; `protect` in `args->remove` or with a
+//   value that isn't Boolean; a key or a `LORE_METADATA_TYPE_STRING` value that is not UTF-8; an
+//   unknown or closed `args->store`; and location flags that contradict each other or those
+//   `args->store` was opened with;
+// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
+// - error code 87 (branch not found) where no location consulted holds the branch;
+// - error code 118 (oversized) where the edited metadata is larger than 1 MiB, or a location holds
+//   a metadata blob larger than that;
+// - error code 80 (address not found) where an address value the call checks names a payload the
+//   location doesn't hold, or the remote lacks a metadata blob it names for the branch. The error
+//   detail names the address;
+// - error code 41 (branch advanced) where another writer changed the metadata at a location before
+//   each of the call's eight swaps there. The error's message speaks of a branch's latest, while
+//   its trace names the metadata swap;
+// - error code 16 (not authenticated) where the call has no login or tokens the remote accepts.
+//   The call starts no login: the caller logs in, with `lore_auth_login_interactive` or
+//   `lore_auth_login_with_token`, and calls again, and a storage handle's open connection picks
+//   up the new login within a minute. A caller that passes its own tokens in `globals` opens a
+//   new storage handle with fresh ones, since an open connection keeps the tokens it connected
+//   with;
+// - error code 17 (not authorized) where the remote refuses the call, among them a change to
+//   `protect` without repository administration, and error codes 28 (disconnected), 29 (not
+//   connected), 30 (maintenance) and 31 (slow down) where the remote can't be reached;
+// - error code -1 (internal) for any other failure, such as a corrupt block, or new metadata whose
+//   upload failed and that the remote then can't read.
+//
+// An event's strings, binary values, arrays and error detail are valid only during the callback
+// invocation that delivers it. This call and `lore_revision_graph_branch_metadata_set_async` copy
+// `args` before they return, so an `_async` caller can free `args`, its arrays, strings and binary
+// values once the call returns. A caller that passes the same `globals.correlation_id` on every
+// call over one storage handle reuses one storage session per connection, as with the
+// `lore_storage_*` calls. `args->id`, which every `LORE_EVENT_REVISION_GRAPH_*` event echoes, is
+// separate from it.
+int32_t lore_revision_graph_branch_metadata_set(const struct lore_global_args_t *globals,
+                                                const struct lore_revision_graph_branch_metadata_set_args_t *args,
+                                                struct lore_event_callback_config_t callback);
+
+// Edit the metadata of a branch at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_branch_metadata_set_async(const struct lore_global_args_t *globals,
+                                                   const struct lore_revision_graph_branch_metadata_set_args_t *args,
+                                                   struct lore_event_callback_config_t callback);
+
+// Create a branch named `args->name` in `args->category`, starting at the revision `args->from`
+// names, at each location the call consults.
+//
+// This call does not take a cancel yet.
+//
+// With no location flag, the call creates the branch at the remote, if `args->store` has one, and
+// in the local store; `local` or `offline` creates it in the local store alone, and `remote` at
+// the remote alone. The call checks the name, the category and the creator before it reads either
+// location. Before it creates anything, it reads at each location it creates on where the branch
+// starts, and whether a live branch holds the name there, compared regardless of case; at the
+// remote, it also reads whether a non-zero `args->scope` names a live scope. A hash in
+// `args->from` makes the revision's own branch the parent, as any location consulted records it,
+// and a branch makes that branch the parent, at its latest or at the revision number given. The
+// branch point must be the same revision at every location the call creates on. The new branch's
+// stack is that branch point, then the parent's stack, from the local store's metadata of the
+// parent or, where the local store lacks it, from the remote's.
+//
+// The call creates the branch with a new id at the remote first, then in the local store under the
+// same id, name, category, creator and stack. Each location records its own `created` time. The
+// creator is the call's user id, else `globals.identity`, else the identity `args->store` was
+// opened with, else the identity the remote connection authenticated as; the local store records
+// the creator the remote returns. The remote creates the branch in the scope `args->scope` names,
+// and where it is zero has the branch inherit its scope. The local store records the scope
+// `args->scope` names, the default scope included, or else the scope the remote assigns the
+// branch, which the remote returns for any scope but the default. A branch created at both
+// locations starts with its local latest in sync with the remote, and one created in the local
+// store alone starts divergent. A name an archived branch held gets a new branch with a new id;
+// the archived branch keeps its own. The call ignores `globals.force` and `globals.dry_run`, and
+// `lore_storage_close` waits for it.
+//
+// Each location the call creates the branch on sends a `LORE_EVENT_REVISION_GRAPH_BRANCH` with
+// the branch's record, then its `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`. A refusal found
+// before the call creates anything, such as a name a live branch holds, fails the call with no
+// location complete event. A failed read at a location, a refused connection included, ends that
+// location with its complete event, which carries the error, and fails the call. A failure at the
+// remote fails the call before it reaches the local store, so no complete event for the local
+// store follows. To commit on the new branch, load a tree at its latest with
+// `lore_revision_tree_load`, set the `branch` metadata key to the record's `branch` as a
+// `LORE_METADATA_TYPE_CONTEXT` value, and commit.
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_GRAPH_BRANCH` | `lore_revision_graph_branch_event_data_t` | The new branch, as one location records it |
+// | `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE` | `lore_revision_graph_location_complete_event_data_t` | One location's outcome, after its record |
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | A log line |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code, with its detail in `error` |
+//
+// Fails with:
+// - error code 3 (invalid arguments) for a name that is empty, longer than 1000 bytes, not UTF-8
+//   or reads as a branch id; a category or a creator longer than 1000 bytes; a malformed
+//   `args->from`; a parent in the personal category; a parent without a latest revision that isn't
+//   the repository's default branch, or, with the local store alone, whose store holds no
+//   repository metadata to tell; an unknown or closed `args->store`; location flags that
+//   contradict each other or those `args->store` was opened with; an `args->scope` the remote
+//   doesn't hold, or holds archived; and a non-zero `args->scope` where the call doesn't create
+//   the branch at the remote;
+// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
+// - error code 87 (branch not found) where no location consulted holds the parent, records the
+//   own branch of the revision `args->from` names, or holds the parent's metadata;
+// - error code 88 (revision not found) where a location the call creates on lacks the revision
+//   `args->from` names, its revision number, or the parent another location holds;
+// - error code 42 (divergent) where `args->from` resolves to different revisions at the locations
+//   the call creates on;
+// - error code 57 (branch already exists) where a live branch holds the name at a location the
+//   call creates on, as for the loser of two concurrent creates;
+// - error code 80 (address not found) where the remote lacks a blob it names, such as the
+//   repository's metadata;
+// - error code 118 (oversized) where a location holds a metadata blob larger than 1 MiB;
+// - error code 16 (not authenticated) where the call has no login or tokens the remote accepts.
+//   The call starts no login: the caller logs in, with `lore_auth_login_interactive` or
+//   `lore_auth_login_with_token`, and calls again, and a storage handle's open connection picks
+//   up the new login within a minute. A caller that passes its own tokens in `globals` opens a
+//   new storage handle with fresh ones, since an open connection keeps the tokens it connected
+//   with;
+// - error codes 17 (not authorized), 28 (disconnected), 29 (not connected), 30 (maintenance) and
+//   31 (slow down) where the remote refuses the call or can't be reached;
+// - error code -1 (internal) for any other failure, such as a corrupt block, a refusal of the
+//   create at the remote that the call can't attribute, whose message the detail carries, or a
+//   remote that predates scopes where `args->scope` names one.
+//
+// An event's strings, arrays and error detail are valid only during the callback invocation that
+// delivers it. This call and `lore_revision_graph_branch_create_async` copy `args` before they
+// return, so an `_async` caller can free `args` and its strings once the call returns. A caller
+// that passes the same `globals.correlation_id` on every call over one storage handle reuses one
+// storage session per connection, as with the `lore_storage_*` calls. `args->id`, which every
+// `LORE_EVENT_REVISION_GRAPH_*` event echoes, is separate from it.
+int32_t lore_revision_graph_branch_create(const struct lore_global_args_t *globals,
+                                          const struct lore_revision_graph_branch_create_args_t *args,
+                                          struct lore_event_callback_config_t callback);
+
+// Create a branch at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_branch_create_async(const struct lore_global_args_t *globals,
+                                             const struct lore_revision_graph_branch_create_args_t *args,
+                                             struct lore_event_callback_config_t callback);
+
+// Archive `args->branch` at each location the call consults.
+//
+// This call does not take a cancel yet.
+//
+// With no location flag, the call archives the branch at the remote, if `args->store` has one,
+// and in the local store; `local` or `offline` archives it in the local store alone, and `remote`
+// at the remote alone. An archive releases the branch's name and keeps its metadata and latest, so
+// `lore_revision_graph_revision_resolve` still resolves the branch by its id, and
+// `lore_revision_graph_branch_list` lists it with `include_archived`. The call ignores
+// `globals.force` and `globals.dry_run`, and `lore_storage_close` waits for it.
+//
+// Where the call will archive the branch in the local store, it first reads which repository
+// instances registered in the local store have the branch as their current branch. A live one, an
+// instance record with `stale` 0, refuses the call before either location changes: the call sends
+// a `LORE_EVENT_REVISION_GRAPH_INSTANCE` for each live one and fails, with no location complete
+// event. An instance whose registration the local store can't read refuses nothing; a
+// `LORE_EVENT_LOG` warning counts such instances. At the remote, the call refuses a protected
+// branch, the repository's default branch and a branch without a branch point before it archives
+// anything, also with no location complete event, and then archives the branch at the remote. In
+// the local store, it settles a restore that stopped part way, then archives the branch, refusing
+// a protected branch, the default branch and a branch without a branch point there too. A
+// location where the branch is archived already, once such a restore is settled, reports it
+// archived and writes nothing more.
+//
+// Each location that holds the branch sends a `LORE_EVENT_REVISION_GRAPH_BRANCH` with the branch's
+// record and `archived` set, then its `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`, which carries
+// no error and no records where the location doesn't hold the branch. A failure at the remote
+// fails the call before it reaches the local store, so no complete event for the local store
+// follows. Where the archive succeeds at the remote and fails in the local store, a refusal there
+// included, the local store's complete event carries the error, and a call with `local` set
+// retries it.
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_GRAPH_BRANCH` | `lore_revision_graph_branch_event_data_t` | The archived branch, as one location holds it |
+// | `LORE_EVENT_REVISION_GRAPH_INSTANCE` | `lore_revision_graph_instance_event_data_t` | A live instance on the branch, which refuses the call |
+// | `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE` | `lore_revision_graph_location_complete_event_data_t` | One location's outcome, after its record |
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | A log line |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code, with its detail in `error` |
+//
+// Fails with:
+// - error code 3 (invalid arguments) for a zero `args->branch`, an unknown or closed
+//   `args->store`, and location flags that contradict each other or those `args->store` was
+//   opened with;
+// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
+// - error code 48 (delete current) where a live repository instance over the local store has the
+//   branch as its current branch;
+// - error code 47 (delete protected) for a protected branch;
+// - error code 49 (delete default) for the repository's default branch and a branch without a
+//   branch point;
+// - error code 87 (branch not found) where no location consulted holds the branch;
+// - error code 80 (address not found) where the remote lacks a blob it names, such as the branch's
+//   metadata;
+// - error code 118 (oversized) where a location holds a metadata blob larger than 1 MiB;
+// - error code 16 (not authenticated) where the call has no login or tokens the remote accepts.
+//   The call starts no login: the caller logs in, with `lore_auth_login_interactive` or
+//   `lore_auth_login_with_token`, and calls again, and a storage handle's open connection picks
+//   up the new login within a minute. A caller that passes its own tokens in `globals` opens a
+//   new storage handle with fresh ones, since an open connection keeps the tokens it connected
+//   with;
+// - error codes 17 (not authorized), 28 (disconnected), 29 (not connected), 30 (maintenance) and
+//   31 (slow down) where the remote refuses the call or can't be reached;
+// - error code -1 (internal) for any other failure, such as a corrupt block, or a refusal of the
+//   archive at the remote that the call can't attribute, whose message the detail carries.
+//
+// An event's strings, arrays and error detail are valid only during the callback invocation that
+// delivers it. This call and `lore_revision_graph_branch_archive_async` copy `args` before they
+// return, so an `_async` caller can free `args` once the call returns. A caller that passes the
+// same `globals.correlation_id` on every call over one storage handle reuses one storage session
+// per connection, as with the `lore_storage_*` calls. `args->id`, which every
+// `LORE_EVENT_REVISION_GRAPH_*` event echoes, is separate from it.
+int32_t lore_revision_graph_branch_archive(const struct lore_global_args_t *globals,
+                                           const struct lore_revision_graph_branch_archive_args_t *args,
+                                           struct lore_event_callback_config_t callback);
+
+// Archive a branch at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_branch_archive_async(const struct lore_global_args_t *globals,
+                                              const struct lore_revision_graph_branch_archive_args_t *args,
+                                              struct lore_event_callback_config_t callback);
+
+// Sync the local latest of `args->branch` to the revision `args->target` names.
+//
+// This call does not take a cancel yet.
+//
+// With no location flag or with `remote`, the call looks the target up at the remote, if
+// `args->store` has one; with `local` or `offline`, or on a storage handle without a remote, it
+// looks it up in the local store. Whatever the flags, the call writes the local store alone: the
+// branch's local latest with its latest status and latest history, and the last synchronized
+// revision where it records the branch in sync with the remote. An all-zero `args->target` names
+// the branch's latest. A hash target must be a revision whose own branch is `args->branch`, or the
+// branch point the branch starts from, and a branch-form target must name `args->branch`.
+//
+// The local store holds the branch where it holds the branch's metadata; a local latest alone, as
+// a tree commit leaves it, doesn't count. Where the call consults the remote and the local store
+// lacks the branch's metadata, or the branch's name doesn't map to it there, the call first brings
+// the branch in: it copies the remote's metadata into the local store under the same id, settling
+// a restore that stopped part way, and claims the name. A branch the remote has archived gets its
+// metadata and no name.
+//
+// The call moves the local latest to the target where the local latest is zero, or where the
+// target descends from it along first parents, which an ancestry walk checks. The walk reads
+// history from the remote and keeps what it fetches in the local store where the call looks the
+// target up at the remote, and reads the local store alone otherwise. `args->options.force` moves
+// the local latest to any target, and a non-zero `args->options.expected_local_latest` lets the
+// call proceed only while the local latest is that revision. The local latest moves with a
+// compare-and-swap from the value the call read, so a commit on the branch that lands first fails
+// the call, and one that lands after reports a tip collision. Where the target is the remote
+// latest, the call records the branch in sync with the remote, also where the local latest is the
+// target already. Otherwise it records the new local latest as divergent, unless the remote shows
+// that its history for the branch holds the target: a revision number on the branch, the branch
+// point, or a hash whose revision number on the branch the remote's revision list answers with
+// that hash, which takes one more request. A local sync with an all-zero target writes nothing,
+// and sends a `LORE_EVENT_REVISION_GRAPH_INSTANCE` for each repository instance registered in the
+// local store whose current branch is `args->branch`, leaving out each instance whose
+// registration the local store can't read, which a `LORE_EVENT_LOG` warning counts. The call
+// ignores `globals.force` and `globals.dry_run`, and `lore_storage_close` waits for it.
+//
+// `LORE_EVENT_REVISION_GRAPH_BRANCH_SYNCED` fires before `LORE_EVENT_COMPLETE` once the call has
+// read the local latest, on success and on failure alike. On success its `local_latest` is the new
+// local latest. After a later failure, both its latests hold the local latest the call last read,
+// so a caller can retry with `args->options.expected_local_latest` set to it. A call that fails
+// before that read, such as on invalid arguments, a refused connection, or a branch the local store
+// doesn't hold that the remote can't supply, sends only `LORE_EVENT_COMPLETE`. The call sends no
+// `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`.
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REVISION_GRAPH_INSTANCE` | `lore_revision_graph_instance_event_data_t` | A repository instance on the branch, from a local sync with no target |
+// | `LORE_EVENT_REVISION_GRAPH_BRANCH_SYNCED` | `lore_revision_graph_branch_synced_event_data_t` | The local latest the call read and the one it left |
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | A log line |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code, with its detail in `error` |
+//
+// Fails with:
+// - error code 3 (invalid arguments) for a zero `args->branch`, a malformed `args->target`, a
+//   target outside the branch, an unknown or closed `args->store`, and location flags that
+//   contradict each other or those `args->store` was opened with;
+// - error code 111 (no remote) where `remote` is set in `globals` and `args->store` has no remote;
+// - error code 41 (branch advanced) where the local latest isn't
+//   `args->options.expected_local_latest`, or changed during the call;
+// - error code 42 (divergent) where, without `args->options.force`, the target doesn't descend
+//   from the local latest along first parents, including a target that reaches it only through
+//   the second parent of a merge;
+// - error code 57 (branch already exists) where bringing the branch in finds another local branch
+//   holding its name, or another writer changing the branch's local metadata meanwhile;
+// - error code 87 (branch not found) where the location the call looks the target up in doesn't
+//   hold the branch;
+// - error code 88 (revision not found) where that location lacks the revision `args->target`
+//   names, and where the ancestry walk stops at a revision the local store lacks with no remote to
+//   read it from;
+// - error code 80 (address not found) where the remote lacks a blob it names, such as the branch's
+//   metadata;
+// - error code 118 (oversized) where a location holds a metadata blob larger than 1 MiB;
+// - error code 16 (not authenticated) where the call has no login or tokens the remote accepts.
+//   The call starts no login: the caller logs in, with `lore_auth_login_interactive` or
+//   `lore_auth_login_with_token`, and calls again, and a storage handle's open connection picks
+//   up the new login within a minute. A caller that passes its own tokens in `globals` opens a
+//   new storage handle with fresh ones, since an open connection keeps the tokens it connected
+//   with;
+// - error codes 17 (not authorized), 28 (disconnected), 29 (not connected), 30 (maintenance) and
+//   31 (slow down) where the remote refuses the call or can't be reached;
+// - error code -1 (internal) for any other failure, such as a corrupt block.
+//
+// An event's strings, arrays and error detail are valid only during the callback invocation that
+// delivers it. This call and `lore_revision_graph_branch_sync_async` copy `args` before they
+// return, so an `_async` caller can free `args` once the call returns. A caller that passes the
+// same `globals.correlation_id` on every call over one storage handle reuses one storage session
+// per connection, as with the `lore_storage_*` calls. `args->id`, which every
+// `LORE_EVENT_REVISION_GRAPH_*` event echoes, is separate from it.
+int32_t lore_revision_graph_branch_sync(const struct lore_global_args_t *globals,
+                                        const struct lore_revision_graph_branch_sync_args_t *args,
+                                        struct lore_event_callback_config_t callback);
+
+// Sync a branch's local latest to a target revision (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_branch_sync_async(const struct lore_global_args_t *globals,
+                                           const struct lore_revision_graph_branch_sync_args_t *args,
+                                           struct lore_event_callback_config_t callback);
+
+// Publish the local history of `args->branch` to the remote of `args->store`.
+//
+// This call does not take a cancel yet.
+//
+// The call always writes to the remote: `local` and `offline`, on the call or on `args->store`,
+// fail it, and `remote` means the same as no flag. It walks the branch's local history back to
+// the revision the remote holds, uploads each revision's fragments the remote lacks, creates the
+// branch on the remote on its first push, and offers each revision as the remote latest. The
+// remote checks branch protection and verifies each revision. It publishes this repository's
+// revisions alone: each revision of a linked repository that a revision links must be on the
+// remote already, and is checked there before anything is created, uploaded or offered. The
+// repository's layers are left out. The branch's tree blocks and leaf payloads must be in the
+// local store of `args->store` or on the remote.
+//
+// The call reads the branch's local latest from the local store, and writes the local latest
+// once, as it finishes: the last revision the remote accepted, convergent, after a fast-forward
+// merge too, with a compare-and-swap from the local latest it read. A tree commit that moves the
+// local latest while the push runs stays in place, and the call still succeeds. Where the remote
+// latest is the local latest, and without `args->options.force` where the remote's history holds
+// the local latest and either `args->options.fast_forward_merge` is set or an earlier push
+// published it without recording it, the call succeeds without offering a revision.
+// `args->options.force` overwrites a remote latest that has moved, which branch protection still
+// governs, and `args->options.fast_forward_merge` lets the remote merge onto a remote latest that
+// has moved where the merge has no conflicts. The call ignores `globals.force` and
+// `globals.dry_run`, and `lore_storage_close` waits for it.
+//
+// `LORE_EVENT_REVISION_GRAPH_BRANCH_PUSHED` fires before `LORE_EVENT_COMPLETE` once the call has
+// read the remote latest, on success and on failure alike. On success its `revision_hash` is the
+// revision to build on next, which can differ from the one committed after a fast-forward merge,
+// and its `remote_latest` is the remote latest; a caller continues from `remote_latest` where it
+// differs from `revision_hash`. On failure, `remote_latest` names the remote latest the call last
+// read and `local_latest` the local latest the call left. After error code 41, `remote_latest`
+// names the revision to reload from, and a forced `lore_revision_graph_branch_sync` to it with
+// `expected_local_latest` set to `local_latest` drops the refused revisions.
+// A call that fails before that read, such as on invalid arguments or a branch without a local
+// latest, sends only `LORE_EVENT_COMPLETE`. The call sends no
+// `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE`.
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_BRANCH_PUSH_FRAGMENT_PROGRESS` | `lore_branch_push_fragment_progress_event_data_t` | The upload's progress, every `globals.event_interval_ms` while it uploads fragments and once as each upload ends; it carries no `args->id` |
+// | `LORE_EVENT_BRANCH_PUSH_STATS` | `lore_branch_push_stats_event_data_t` | What the push cost, once as it finishes, at `globals.stats` 1 and above; it carries no `args->id` |
+// | `LORE_EVENT_REVISION_GRAPH_BRANCH_PUSHED` | `lore_revision_graph_branch_pushed_event_data_t` | The revision published last, the remote latest and the local latest |
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | A log line |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | `status` is `0` on success or the error code, with its detail in `error` |
+//
+// Fails with:
+// - error code 3 (invalid arguments) for a zero `args->branch`, an unknown or closed
+//   `args->store`, `local` or `offline` on the call or on `args->store`, and location flags that
+//   contradict each other or those `args->store` was opened with;
+// - error code 111 (no remote) where `args->store` has no remote;
+// - error code 87 (branch not found) where the local store holds no local latest of the branch;
+// - error code 41 (branch advanced) where, without `args->options.force`, the remote latest isn't
+//   the revision the push builds on, and no fast-forward merge applies, because
+//   `args->options.fast_forward_merge` isn't set or the merge would conflict. A Lore Server older
+//   than this version doesn't mark its refusal of such a push, which then fails with -1;
+// - error code 57 (branch already exists) where the branch's first push, or a push that restores
+//   the branch the remote archived, finds another remote branch holding its name;
+// - error code 88 (revision not found) where a revision the push would offer links a revision of
+//   another repository that the remote lacks;
+// - error code 80 (address not found) where the remote still lacks a fragment a revision names;
+// - error code 118 (oversized) where a blob the push reads or sends is larger than the remote or
+//   the local store allows;
+// - error code 16 (not authenticated) where the call has no login or tokens the remote accepts.
+//   The call starts no login: the caller logs in, with `lore_auth_login_interactive` or
+//   `lore_auth_login_with_token`, and calls again, and a storage handle's open connection picks
+//   up the new login within a minute. A caller that passes its own tokens in `globals` opens a
+//   new storage handle with fresh ones, since an open connection keeps the tokens it connected
+//   with;
+// - error code 17 (not authorized) where the remote refuses the caller, including a forced push
+//   to a protected branch and a linked repository the caller can't read;
+// - error codes 28 (disconnected), 29 (not connected), 30 (maintenance) and 31 (slow down) where
+//   the remote can't be reached or declines work;
+// - error code -1 (internal) for any other failure, with the remote's message for a refusal of
+//   the remote.
+//
+// An event's strings, arrays and error detail are valid only during the callback invocation that
+// delivers it. This call and `lore_revision_graph_branch_push_async` copy `args` before they
+// return, so an `_async` caller can free `args` once the call returns. A caller that passes the
+// same `globals.correlation_id` on every call over one storage handle reuses one storage session
+// per connection, as with the `lore_storage_*` calls. `args->id`, which every
+// `LORE_EVENT_REVISION_GRAPH_*` event echoes, is separate from it.
+int32_t lore_revision_graph_branch_push(const struct lore_global_args_t *globals,
+                                        const struct lore_revision_graph_branch_push_args_t *args,
+                                        struct lore_event_callback_config_t callback);
+
+// Publish a branch's local history to the remote (async variant).
+//
+// This call does not take a cancel yet.
+void lore_revision_graph_branch_push_async(const struct lore_global_args_t *globals,
+                                           const struct lore_revision_graph_branch_push_args_t *args,
+                                           struct lore_event_callback_config_t callback);
+
+// Select how payloads are compressed before they are stored, over
+// `lore_storage::COMPRESSION_MODE`.
+//
+// `mode` is a `lore_compression_mode_t` value, which names what each mode does.
+//
+// The default attempts compression, which is wasted work for a caller whose
+// payloads arrive already compressed: the attempt reads every byte written and
+// buys nothing back. A caller that knows the shape of its own data can say so.
+//
+// Applies to payloads written after the call. Content already stored keeps the
+// encoding it was written with, since every fragment records its own.
+//
+// A mode selected here outranks the one a server states it prefers in the
+// environment it answers a connection with: that preference is taken only where
+// no mode has been selected yet, so a call made before the first connection
+// stands.
+//
+// Returns `0` when the mode was applied and `3`
+// (`LORE_ERROR_CODE_INVALID_ARGUMENTS`) when it was not, in which case the call
+// does nothing. Rejected are any value the enum does not name, and
+// `LORE_COMPRESSION_MODE_OODLE`: `compress` refuses that mode as deprecated
+// whether or not the `oodle` feature is compiled in, so accepting it here would
+// only move the failure to the first write.
+int32_t lore_set_compression_mode(uint32_t mode);
+
+// Select the level payloads are compressed at.
+//
+// `level` is a zstd level, `1` through `22`, trading time spent per byte for
+// bytes stored, or `-1` for the level each codec defaults to, `6` for zstd. A
+// level outside the range a codec accepts is clamped into it, one level serving
+// every codec and each accepting its own, so `0` selects the lowest zstd has.
+//
+// The `LORE_COMPRESSION_LEVEL` environment variable outranks this selection where
+// it names a level the codec accepts.
+//
+// Call before the first payload is written: the level is read once, by the first
+// compression, which sizes the workspace every later one is built in.
+//
+// Returns `0` when the level was selected and `1` when a payload had already
+// fixed it, in which case the selection decides nothing.
+int32_t lore_set_compression_level(int32_t level);

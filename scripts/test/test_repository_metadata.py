@@ -31,7 +31,9 @@ def test_repository_metadata_get_builtin(new_lore_repo):
     output = repo.repository_metadata_get(json=True)
     metadata = get_metadata_dict(output)
 
-    assert "name" in metadata, f"Expected 'name' key in metadata.\nGot keys: {list(metadata.keys())}"
+    assert "name" in metadata, (
+        f"Expected 'name' key in metadata.\nGot keys: {list(metadata.keys())}"
+    )
     assert "description" in metadata
     assert "default-branch" in metadata
     assert "default-branch-name" in metadata
@@ -169,6 +171,38 @@ def test_repository_metadata_clear_rejects_builtin(new_lore_repo):
 
 
 @pytest.mark.smoke
+def test_repository_metadata_clear_all_keeps_unmergeable(new_lore_repo):
+    """Verify that clearing all keys keeps the unmergeable extension list, a built-in key."""
+    repo: Lore = new_lore_repo()
+
+    repo.repository_metadata_set(["unmergeable", "psd,umap", "user-key", "value"])
+    repo.repository_metadata_clear()
+
+    metadata = get_metadata_dict(repo.repository_metadata_get(json=True))
+
+    assert "user-key" not in metadata
+    assert metadata["unmergeable"]["value"]["data"] == "psd,umap"
+
+
+@pytest.mark.smoke
+def test_repository_metadata_clear_rejects_unmergeable(new_lore_repo):
+    """Verify that clearing the unmergeable key by name is rejected, and setting it empty empties it."""
+    repo: Lore = new_lore_repo()
+
+    repo.repository_metadata_set(["unmergeable", "psd"])
+    with pytest.raises(ImproperArgumentsError):
+        repo.repository_metadata_clear(["unmergeable"])
+
+    metadata = get_metadata_dict(repo.repository_metadata_get(json=True))
+    assert metadata["unmergeable"]["value"]["data"] == "psd"
+
+    repo.repository_metadata_set(["unmergeable", ""])
+
+    metadata = get_metadata_dict(repo.repository_metadata_get(json=True))
+    assert metadata["unmergeable"]["value"]["data"] == ""
+
+
+@pytest.mark.smoke
 def test_repository_metadata_get_nonexistent_key(new_lore_repo):
     """Verify that getting a nonexistent key returns no metadata events."""
     repo: Lore = new_lore_repo()
@@ -197,6 +231,24 @@ def test_repository_metadata_set_binary(new_lore_repo):
     assert len(events) == 1
     assert events[0]["key"] == "binary-key"
     # Binary values are stored as Address references
+    assert events[0]["value"]["tagName"] == "address"
+
+
+@pytest.mark.smoke
+def test_repository_metadata_set_binary_empty(new_lore_repo):
+    """An empty file is a binary value too: its content is stored under the zero hash, which
+    names no blob for the server to hold."""
+    repo: Lore = new_lore_repo()
+
+    with repo.open_file("empty.bin", "wb"):
+        pass
+
+    repo.repository_metadata_set(
+        ["empty-key", os.path.join(repo.path, "empty.bin")], binary=True
+    )
+
+    events = get_metadata_events(repo.repository_metadata_get("empty-key", json=True))
+    assert len(events) == 1
     assert events[0]["value"]["tagName"] == "address"
 
 

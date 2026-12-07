@@ -1,22 +1,28 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use lore_base::lore_spawn;
+use lore_base::types::FRAGMENT_SIZE_THRESHOLD;
 use lore_error_set::prelude::*;
-use serde::Deserialize;
 use serde::Serialize;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::branch;
 use crate::change;
 use crate::change::NodeChange;
+use crate::change::NodeChangeState;
 use crate::diff;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
+use crate::fs::filesystem_provider::InstanceOperation;
+use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
 use crate::immutable::read_options_from_repository;
+use crate::infer::DIFFABLE_HEAD;
 use crate::infer::infer_is_diffable_by_slice;
-use crate::interface::LoreError;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::lore::execution_context;
@@ -24,9 +30,11 @@ use crate::lore_debug;
 use crate::lore_warn;
 use crate::merge::merge3_text;
 use crate::node::NodeFlags;
+use crate::node::NodeID;
 use crate::repository::RepositoryContext;
 use crate::revision;
 use crate::state;
+use crate::state::NodeMapping;
 use crate::state::State;
 use crate::util::collect_stream::collect_stream_with_summary;
 use crate::util::encoding::decode_text_for_display;
@@ -39,6 +47,8 @@ pub const DEFAULT_CONTEXT_LINES: u32 = 3;
 
 #[error_set]
 pub enum DiffError {
+    Cancelled,
+    LinkPinsDiverge,
     InvalidArguments,
     InvalidPath,
     RevisionNotFound,
@@ -85,26 +95,11 @@ pub enum DiffError {
     MissingIdentity,
 }
 
-impl EventError for DiffError {
-    fn translated(&self) -> LoreError {
-        match self {
-            DiffError::InvalidArguments(_) | DiffError::InvalidPath(_) => {
-                LoreError::InvalidArguments
-            }
-            DiffError::RevisionNotFound(_) | DiffError::NotFound(_) => LoreError::NotFound,
-            DiffError::FileNotFound(_) => LoreError::FileNotFound,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Data for the event carrying the diff of a single file.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreFileDiffEventData {
     /// Path of the file.
@@ -126,6 +121,43 @@ pub struct DiffOptions {
     pub ignore_whitespace_inline: bool,
 }
 
+/// What a diff reads one side from: a revision, or the working tree through an operation.
+///
+/// Only the target of a diff against the working tree reads from the tree, so an operation is
+/// opened for the output of such a diff alone and not around the whole of it: calculating the
+/// changes against the filesystem opens one of its own, and a filesystem holds one at a time.
+#[lore_macro::test_pub]
+#[derive(Clone, Copy)]
+pub(crate) enum DiffSide<'a> {
+    Revision(&'a Arc<State>),
+    Working(&'a Arc<InstanceOperationImpl>),
+}
+
+/// The names the labels of a three-way diff's conflicts give its two sides.
+#[derive(Clone, Copy)]
+pub(crate) struct Diff3SideNames {
+    /// The name of the side read from the source state.
+    pub(crate) source: &'static str,
+    /// The name of the side read from the target.
+    pub(crate) target: &'static str,
+}
+
+/// The names the labels of a three-way file diff's conflicts give its sides.
+const SIDE_NAMES: Diff3SideNames = Diff3SideNames {
+    source: "source",
+    target: "target",
+};
+
+impl<'a> DiffSide<'a> {
+    /// The revision the side reads from, and `None` for the working tree, which names none.
+    fn revision(self) -> Option<&'a Arc<State>> {
+        match self {
+            DiffSide::Revision(state) => Some(state),
+            DiffSide::Working(_) => None,
+        }
+    }
+}
+
 pub async fn diff(
     repository: Arc<RepositoryContext>,
     source_revision: Option<String>,
@@ -139,13 +171,17 @@ pub async fn diff(
         revision::resolve(
             repository.clone(),
             signature.as_str(),
-            execution_context().globals().search_limit(),
             execution_context().globals().search_location(),
         )
         .await
-        .map_err(|_err| {
-            DiffError::from(RevisionNotFound {
-                revision: signature.clone(),
+        .map_err(|err| {
+            forward_refusal_or(err, "resolving the source revision", |err| {
+                DiffError::RevisionNotFound(
+                    RevisionNotFound {
+                        revision: signature.clone(),
+                    }
+                    .chain_err_from(err, "source revision not found"),
+                )
             })
         })?
     } else {
@@ -161,13 +197,17 @@ pub async fn diff(
             revision::resolve(
                 repository.clone(),
                 signature.as_str(),
-                execution_context().globals().search_limit(),
                 execution_context().globals().search_location(),
             )
             .await
-            .map_err(|_err| {
-                DiffError::from(RevisionNotFound {
-                    revision: signature.clone(),
+            .map_err(|err| {
+                forward_refusal_or(err, "resolving the target revision", |err| {
+                    DiffError::RevisionNotFound(
+                        RevisionNotFound {
+                            revision: signature.clone(),
+                        }
+                        .chain_err_from(err, "target revision not found"),
+                    )
                 })
             })?,
         )
@@ -189,6 +229,8 @@ pub async fn diff(
         None
     };
 
+    require_working_tree_target(&repository, state_target.as_ref())?;
+
     if diff3 {
         Box::pin(file_diff3(
             repository,
@@ -203,6 +245,21 @@ pub async fn diff(
     } else {
         file_diff2(repository, state_source, state_target, paths, options).await
     }
+}
+
+/// Refuses a diff against the working tree from a context holding no path to one.
+///
+/// The target side of such a diff is read from the tree. A context without a path -- a server or
+/// in-memory handle -- carries a filesystem rooted at the empty path, which resolves against the
+/// process working directory rather than against any tree a revision describes.
+fn require_working_tree_target(
+    repository: &RepositoryContext,
+    state_target: Option<&Arc<State>>,
+) -> Result<(), DiffError> {
+    if state_target.is_none() {
+        repository.require_path()?;
+    }
+    Ok(())
 }
 
 async fn file_diff2(
@@ -253,15 +310,27 @@ async fn file_diff2(
         changes
     };
 
-    emit_unified_diffs(
-        repository,
-        &state_source,
-        &state_target,
-        &changes,
-        &[],
-        options,
-    )
-    .await
+    let emit = async |target: DiffSide<'_>| {
+        emit_unified_diffs(
+            repository.clone(),
+            &state_source,
+            target,
+            &changes,
+            &[],
+            options,
+        )
+        .await
+    };
+
+    match state_target {
+        Some(state_target) => emit(DiffSide::Revision(&state_target)).await,
+        None => {
+            with_operation(repository.file_system(), async |operation| {
+                emit(DiffSide::Working(&operation)).await
+            })
+            .await
+        }
+    }
 }
 
 async fn coalesce_staged_moves(
@@ -291,17 +360,17 @@ async fn coalesce_staged_moves(
         if staged_change.action != change::FileAction::Move {
             continue;
         }
-        let Some(from_path) = staged_change.from_path.as_ref() else {
+        let Some(from_path) = staged_change.move_source() else {
             continue;
         };
-        let to_path = &staged_change.path;
+        let to_path = staged_change.path();
 
         let delete_idx = changes
             .iter()
-            .position(|c| c.action == change::FileAction::Delete && c.path == *from_path);
+            .position(|c| c.action == change::FileAction::Delete && c.path() == from_path);
         let add_idx = changes
             .iter()
-            .position(|c| c.action == change::FileAction::Add && c.path == *to_path);
+            .position(|c| c.action == change::FileAction::Add && c.path() == to_path);
 
         let (Some(delete_idx), Some(add_idx)) = (delete_idx, add_idx) else {
             continue;
@@ -309,7 +378,6 @@ async fn coalesce_staged_moves(
 
         changes[add_idx].action = change::FileAction::Move;
         changes[add_idx].from = changes[delete_idx].from.clone();
-        changes[add_idx].from_path = Some(from_path.clone());
 
         changes.remove(delete_idx);
     }
@@ -361,205 +429,254 @@ async fn file_diff3(
         source_branch,
         revision_source,
         None,
-        true, // include_same: surface auto-resolved files in changes
+        false,
         false,
     ))
     .await
-    .internal("Failed to calculate diff")?;
+    .forward::<DiffError>("Failed to calculate diff")?;
 
     let state_base = State::deserialize(repository.clone(), diff_result.base)
         .await
         .forward::<DiffError>("Failed deserializing revision state")?;
 
-    emit_diff3_changes(
-        repository.clone(),
-        &state_source,
-        &state_target,
-        &state_base,
-        &diff_result.changes,
-        &paths,
-        options,
-    )
-    .await?;
+    let emit = async |target: DiffSide<'_>| {
+        emit_diff3_changes(
+            repository.clone(),
+            &state_source,
+            target,
+            &state_base,
+            &diff_result.changes,
+            &paths,
+            options,
+        )
+        .await?;
 
-    emit_diff3_conflicts(
-        repository.clone(),
-        &state_source,
-        &state_target,
-        &state_base,
-        &diff_result.conflicts,
-        &paths,
-        options,
-    )
-    .await?;
+        emit_diff3_conflicts(
+            repository.clone(),
+            &state_source,
+            target,
+            &state_base,
+            &diff_result.conflicts,
+            &paths,
+            &SIDE_NAMES,
+            options,
+        )
+        .await
+    };
 
-    Ok(())
+    match state_target {
+        Some(state_target) => emit(DiffSide::Revision(&state_target)).await,
+        None => {
+            with_operation(repository.file_system(), async |operation| {
+                emit(DiffSide::Working(&operation)).await
+            })
+            .await
+        }
+    }
 }
 
 /// Emit diffs for non-conflicting changes in diff3 mode.
 ///
-/// If only the target branch modified a file, emits a base-to-target diff.
-/// If both branches modified it without conflict, merges and diffs source to merge result.
-async fn emit_diff3_changes(
+/// `changes` come from a three-way diff whose target revision `state_source` is and whose source
+/// `target` reads, and each side is read from the node its change holds, through the operation by
+/// its path where `target` is the working tree. A side marked as one in the target revision is
+/// read from its node and labelled with `state_source`. A change of the side `target` reads gets the patch from its `from`
+/// side, the base or the target revision's node where it stands on one, to its `to` side. A change
+/// of the target revision's own, which merging leaves as it is, gets no patch, and nor does a
+/// change whose `to` side stands on the target revision's node, but for a move.
+#[lore_macro::test_pub]
+pub(crate) async fn emit_diff3_changes(
     repository: Arc<RepositoryContext>,
     state_source: &Arc<State>,
-    state_target: &Option<Arc<State>>,
+    target: DiffSide<'_>,
     state_base: &Arc<State>,
     changes: &[NodeChange],
     paths: &[RelativePath],
     options: DiffOptions,
 ) -> Result<(), DiffError> {
     for change in changes {
+        let from_target = change.flags.contains(change::Flags::FromTarget);
+        let to_target = change.flags.contains(change::Flags::ToTarget);
+        let from_side = DiffSide::Revision(if from_target {
+            state_source
+        } else {
+            state_base
+        });
+        let to_side = if to_target {
+            DiffSide::Revision(state_source)
+        } else {
+            target
+        };
         if change.action == change::FileAction::Move
-            && let Some(from_path) = change.from_path.as_ref()
+            && let Some(from_path) = change.move_source()
         {
-            if !move_matches_paths(paths, &change.path, from_path) {
+            if (to_target && !from_target) || !move_matches_paths(paths, change.path(), from_path) {
                 continue;
             }
-            emit_move_diff(
+            match emit_move_diff(
                 repository.clone(),
-                state_base,
-                state_target,
+                change,
                 from_path,
-                &change.path,
+                from_side,
+                to_side,
                 options,
             )
-            .await?;
+            .await
+            {
+                Err(err) if err.is_file_not_found() => {}
+                result => result?,
+            }
             continue;
         }
 
         let is_from_file = change.from.flags.contains(NodeFlags::File);
         let is_to_file = change.to.flags.contains(NodeFlags::File);
 
-        if !is_from_file && !is_to_file {
+        if to_target || (!is_from_file && !is_to_file) {
             continue;
         }
 
-        if !paths.is_empty() && !paths.contains(&change.path) {
+        if !paths.is_empty() && !paths.contains(change.path()) {
             continue;
         }
 
-        let base_content = if is_from_file {
-            diff_read_file(repository.clone(), Some(state_base.clone()), &change.path).await?
-        } else {
-            DiffContent::empty()
-        };
-        let target_content = if is_to_file {
-            diff_read_file(repository.clone(), state_target.clone(), &change.path).await?
-        } else {
-            DiffContent::empty()
-        };
-        // Baseline content: try-read since NodeChange flags don't cover the baseline state
-        let source_content = match diff_read_file(
-            repository.clone(),
-            Some(state_source.clone()),
-            &change.path,
-        )
+        let [from_content, to_content] = match read_sides([
+            is_from_file.then(|| SideSource::of(&repository, from_side, &change.from)),
+            is_to_file.then(|| SideSource::of(&repository, to_side, &change.to)),
+        ])
         .await
         {
-            Ok(content) => content,
-            Err(ref e) if e.is_file_not_found() => DiffContent::empty(),
-            Err(e) => return Err(e),
+            Ok(contents) => contents,
+            Err(err) if err.is_file_not_found() => continue,
+            Err(err) => return Err(err),
         };
 
-        let action = if is_from_file {
-            if is_to_file {
-                LoreFileAction::Keep
-            } else {
-                LoreFileAction::Delete
-            }
-        } else {
-            LoreFileAction::Add
-        };
-
-        // Binary content: emit a marker instead of rendering bytes as text.
-        if base_content.is_binary() || source_content.is_binary() || target_content.is_binary() {
-            emit_binary_diff(&change.path, action);
+        let action = file_action(is_from_file, is_to_file);
+        if from_content.is_binary() || to_content.is_binary() {
+            emit_binary_diff(change.path(), action);
             continue;
         }
 
-        let target_label = if let Some(state_target) = state_target.as_ref() {
-            format!(
-                "{}@{}",
-                change.path.as_str(),
-                state_target.revision_number()
-            )
-        } else {
-            change.path.as_str().to_string()
+        let label = |is_file: bool, side: DiffSide<'_>| {
+            if is_file {
+                diff_label(change.path(), side)
+            } else {
+                "/dev/null".to_string()
+            }
         };
-
-        if base_content.text() == source_content.text() {
-            // Only the target branch modified this file
-            let from_label = if is_from_file {
-                format!("{}@{}", change.path.as_str(), state_base.revision_number())
-            } else {
-                "/dev/null".to_string()
-            };
-            let to_label = if is_to_file {
-                target_label.clone()
-            } else {
-                "/dev/null".to_string()
-            };
-            emit_diff_event(
-                base_content.text(),
-                target_content.text(),
-                &from_label,
-                &to_label,
-                &change.path,
-                action,
-                options,
-            );
-        } else {
-            // Both branches modified; merge to isolate the target branch's contribution
-            let merge_result = match merge3_text(
-                base_content.text(),
-                source_content.text(),
-                target_content.text(),
-                None,
-                None,
-                None,
-            ) {
-                Ok(text) => text,
-                Err(text) => {
-                    lore_warn!(
-                        "Unexpected merge conflict for auto-resolved file {}: skipping",
-                        change.path.as_str()
-                    );
-                    lore_debug!("Conflict output: {text}");
-                    continue;
-                }
-            };
-
-            emit_diff_event(
-                source_content.text(),
-                &merge_result,
-                &format!(
-                    "{}@{}",
-                    change.path.as_str(),
-                    state_source.revision_number()
-                ),
-                &format!("{target_label} (merged)"),
-                &change.path,
-                action,
-                options,
-            );
-        }
+        emit_diff_event(
+            from_content.text(),
+            to_content.text(),
+            &label(is_from_file, from_side),
+            &label(is_to_file, to_side),
+            change.path(),
+            action,
+            options,
+        );
     }
 
     Ok(())
 }
 
-/// Emit three-way merge output for conflicting changes in diff3 mode.
-///
-/// Conflict pairs use `branch::diff3`'s internal convention (swapped from CLI):
-/// `source_change` corresponds to CLI `--target`, `target_change` to CLI `--source`.
-async fn emit_diff3_conflicts(
+/// Emit the patch of a conflict the branch diff's auto-resolve resolved, `source_change` the
+/// change of the side `target` reads and `resolved` the change of the target revision
+/// `state_source` it resolves to, as [`emit_diff3_conflicts`] reads the sides of a conflict: the
+/// patch from the target revision's content to the clean merge of the two sides, each labelled
+/// with the path and the revision it is read from, `state_base` naming the base's.
+pub(crate) async fn emit_diff3_resolved(
     repository: Arc<RepositoryContext>,
     state_source: &Arc<State>,
-    state_target: &Option<Arc<State>>,
+    target: DiffSide<'_>,
+    state_base: &Arc<State>,
+    source_change: &NodeChange,
+    resolved: &NodeChange,
+    options: DiffOptions,
+) -> Result<(), DiffError> {
+    let is_from_file = resolved.from.flags.contains(NodeFlags::File);
+    let is_to_file = resolved.to.flags.contains(NodeFlags::File);
+    if !is_from_file && !is_to_file {
+        return Ok(());
+    }
+    let path = resolved.path();
+    let sides =
+        read_conflict_sides(&repository, state_source, target, source_change, resolved).await?;
+    let labels = || {
+        [
+            diff_label(path, DiffSide::Revision(state_base)),
+            diff_label(path, DiffSide::Revision(state_source)),
+            diff_label(path, target),
+        ]
+    };
+    if let Some(text) = emit_merge_patch(
+        path,
+        &sides,
+        file_action(is_from_file, is_to_file),
+        labels,
+        options,
+    ) {
+        lore_warn!(
+            "Unexpected merge conflict for auto-resolved file {}: skipping",
+            path.as_str()
+        );
+        lore_debug!("Conflict output: {text}");
+    }
+    Ok(())
+}
+
+/// The contents of the three sides of a conflict between `source_change`, the change of the side
+/// `target` reads, and `target_change`, the change of the target revision `state_source`: the
+/// base, from the `from` side of `source_change`, or of `target_change` where the former stands
+/// on the target revision's node; the target revision's, from the `to` side of `target_change`;
+/// and the side `target` reads, from the `to` side of `source_change`, read from the target
+/// revision's node where it stands on one. Each side is read from its node, through the operation
+/// by its path where `target` is the working tree, and empty where it holds no file.
+async fn read_conflict_sides(
+    repository: &Arc<RepositoryContext>,
+    state_source: &Arc<State>,
+    target: DiffSide<'_>,
+    source_change: &NodeChange,
+    target_change: &NodeChange,
+) -> Result<[DiffContent; 3], DiffError> {
+    let in_target = DiffSide::Revision(state_source);
+    let base = if source_change.flags.contains(change::Flags::FromTarget) {
+        &target_change.from
+    } else {
+        &source_change.from
+    };
+    let source_side = if source_change.flags.contains(change::Flags::ToTarget) {
+        in_target
+    } else {
+        target
+    };
+    let read = |reader: DiffSide<'_>, side: &NodeChangeState| {
+        side.flags
+            .contains(NodeFlags::File)
+            .then(|| SideSource::of(repository, reader, side))
+    };
+    read_sides([
+        read(in_target, base),
+        read(in_target, &target_change.to),
+        read(source_side, &source_change.to),
+    ])
+    .await
+}
+
+/// Emit three-way merge output for conflicting changes in diff3 mode.
+///
+/// Each pair holds the change of the side `target` reads, then the change of the side
+/// `state_source` reads, the target revision of the three-way diff, and each side is read as
+/// [`read_conflict_sides`] reads it. The merge takes `state_source`'s content as its first side
+/// and `target`'s as its second, and `names` names the two sides in the labels of each conflict's
+/// patch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn emit_diff3_conflicts(
+    repository: Arc<RepositoryContext>,
+    state_source: &Arc<State>,
+    target: DiffSide<'_>,
     state_base: &Arc<State>,
     conflicts: &[(NodeChange, NodeChange)],
     paths: &[RelativePath],
+    names: &Diff3SideNames,
     options: DiffOptions,
 ) -> Result<(), DiffError> {
     for (source_change, target_change) in conflicts {
@@ -572,115 +689,119 @@ async fn emit_diff3_conflicts(
             continue;
         }
 
-        if !paths.is_empty() && !paths.contains(&source_change.path) {
+        if !paths.is_empty() && !paths.contains(source_change.path()) {
             continue;
         }
 
-        let base_has_file = source_change.from.flags.contains(NodeFlags::File);
-        let target_has_file = source_change.to.flags.contains(NodeFlags::File);
-        let source_has_file = target_change.to.flags.contains(NodeFlags::File);
-
-        let base = if base_has_file {
-            diff_read_file(
-                repository.clone(),
-                Some(state_base.clone()),
-                &source_change.path,
-            )
-            .await?
-        } else {
-            DiffContent::empty()
+        let sides = read_conflict_sides(
+            &repository,
+            state_source,
+            target,
+            source_change,
+            target_change,
+        )
+        .await?;
+        let labels = || {
+            [
+                format!("base@{}", state_base.revision_number()),
+                format!("{}@{}", names.source, state_source.revision_number()),
+                match target.revision() {
+                    Some(state_target) => {
+                        format!("{}@{}", names.target, state_target.revision_number())
+                    }
+                    None => names.target.to_string(),
+                },
+            ]
         };
-        let source = if source_has_file {
-            diff_read_file(
-                repository.clone(),
-                Some(state_source.clone()),
-                &source_change.path,
-            )
-            .await?
-        } else {
-            DiffContent::empty()
-        };
-        let target = if target_has_file {
-            diff_read_file(
-                repository.clone(),
-                state_target.clone(),
-                &source_change.path,
-            )
-            .await?
-        } else {
-            DiffContent::empty()
-        };
-
-        // Binary content: emit a marker instead of three-way merging bytes.
-        if base.is_binary() || source.is_binary() || target.is_binary() {
-            emit_binary_diff(&source_change.path, LoreFileAction::Keep);
-            continue;
-        }
-
-        let source_label = format!("source@{}", state_source.revision_number());
-        let target_label = if let Some(state_target) = state_target.as_ref() {
-            format!("target@{}", state_target.revision_number())
-        } else {
-            "target".to_string()
-        };
-
-        // mine = CLI --source, theirs = CLI --target
-        match merge3_text(
-            base.text(),
-            source.text(),
-            target.text(),
-            Some(&format!("base@{}", state_base.revision_number())),
-            Some(&source_label),
-            Some(&target_label),
+        if let Some(conflict_text) = emit_merge_patch(
+            source_change.path(),
+            &sides,
+            LoreFileAction::Keep,
+            labels,
+            options,
         ) {
-            Ok(merge_result) => {
-                // Clean merge — both modified but no overlapping hunks.
-                // Diff baseline to merge result to show the target branch's contribution.
-                emit_diff_event(
-                    source.text(),
-                    &merge_result,
-                    &source_label,
-                    &format!("{target_label} (merged)"),
-                    &source_change.path,
-                    LoreFileAction::Keep,
-                    options,
-                );
-            }
-            Err(conflict_text) => {
-                event::LoreEvent::FileDiff(LoreFileDiffEventData {
-                    path: source_change.path.clone().into(),
-                    patch: conflict_text.into(),
-                    action: LoreFileAction::Keep,
-                })
-                .send();
-            }
+            event::LoreEvent::FileDiff(LoreFileDiffEventData {
+                path: source_change.path().clone().into(),
+                patch: conflict_text.into(),
+                action: LoreFileAction::Keep,
+            })
+            .send();
         }
     }
 
     Ok(())
 }
 
-async fn emit_unified_diffs(
+/// Emit, at `path` with `action`, the patch of the merge of `sides`, the contents of a conflict's
+/// base, target revision and other side: the `Binary files differ` marker where one of them is
+/// binary, and else, where the two sides merge cleanly, the patch from the target revision's
+/// content to the merge. `labels` gives the labels of the base, the target revision and the other
+/// side, the patch labelling its sides with the latter two and ` (merged)` after the last. Answers
+/// the conflict text of a merge that is not clean, its sides marked with `labels`.
+fn emit_merge_patch(
+    path: &RelativePath,
+    sides: &[DiffContent; 3],
+    action: LoreFileAction,
+    labels: impl FnOnce() -> [String; 3],
+    options: DiffOptions,
+) -> Option<String> {
+    let [base, source, target] = sides;
+    if base.is_binary() || source.is_binary() || target.is_binary() {
+        emit_binary_diff(path, action);
+        return None;
+    }
+    let [base_label, source_label, target_label] = labels();
+    match merge3_text(
+        base.text(),
+        source.text(),
+        target.text(),
+        Some(&base_label),
+        Some(&source_label),
+        Some(&target_label),
+    ) {
+        Ok(merged) => {
+            emit_diff_event(
+                source.text(),
+                &merged,
+                &source_label,
+                &format!("{target_label} (merged)"),
+                path,
+                action,
+                options,
+            );
+            None
+        }
+        Err(conflict_text) => Some(conflict_text),
+    }
+}
+
+/// Emit a `FileDiff` event for each file of `changes` that `paths` names, or of every change
+/// where `paths` is empty, that has a patch from its content in `state_source` to its content in
+/// `target`. Each side is read from the node its change holds, and through the operation by its
+/// path where `target` is the working tree.
+#[lore_macro::test_pub]
+pub(crate) async fn emit_unified_diffs(
     repository: Arc<RepositoryContext>,
     state_source: &Arc<State>,
-    state_target: &Option<Arc<State>>,
+    target: DiffSide<'_>,
     changes: &[NodeChange],
     paths: &[RelativePath],
     options: DiffOptions,
 ) -> Result<(), DiffError> {
+    let source = DiffSide::Revision(state_source);
     for change in changes {
         if change.action == change::FileAction::Move
-            && let Some(from_path) = change.from_path.as_ref()
+            && let Some(from_path) = change.move_source()
         {
-            if !move_matches_paths(paths, &change.path, from_path) {
+            if !move_matches_paths(paths, change.path(), from_path) {
                 continue;
             }
             emit_move_diff(
                 repository.clone(),
-                state_source,
-                state_target,
+                change,
                 from_path,
-                &change.path,
+                source,
+                target,
                 options,
             )
             .await?;
@@ -688,98 +809,69 @@ async fn emit_unified_diffs(
         }
 
         let is_from_file = change.from.flags.contains(NodeFlags::File);
-        let is_to_file = if state_target.is_some() {
-            change.to.flags.contains(NodeFlags::File)
-        } else {
-            let check_absolute_path = change.path.to_absolute_path(repository.require_path()?);
-            tokio::fs::metadata(check_absolute_path)
+        let is_to_file = match (target, &change.to.observed) {
+            (DiffSide::Revision(_), _) => change.to.flags.contains(NodeFlags::File),
+            (DiffSide::Working(_), Some(observed)) => observed.is_file(),
+            (DiffSide::Working(operation), None) => operation
+                .file_info(change.path())
                 .await
-                .is_ok_and(|m| m.is_file())
+                .forward::<DiffError>("Failed to query the working file")?
+                .is_file(),
         };
 
         if !is_from_file && !is_to_file {
             continue;
         }
 
-        if !paths.is_empty() && !paths.contains(&change.path) {
+        if !paths.is_empty() && !paths.contains(change.path()) {
             continue;
         }
 
-        let action = if is_from_file {
-            if is_to_file {
-                LoreFileAction::Keep
-            } else {
-                LoreFileAction::Delete
-            }
-        } else if is_to_file {
-            LoreFileAction::Add
-        } else {
+        let [source_content, target_content] = read_sides([
+            is_from_file.then(|| SideSource::of(&repository, source, &change.from)),
+            is_to_file.then(|| SideSource::of(&repository, target, &change.to)),
+        ])
+        .await?;
+
+        let action = file_action(is_from_file, is_to_file);
+        if source_content.is_binary() || target_content.is_binary() {
+            emit_binary_diff(change.path(), action);
             continue;
+        }
+        let (from_label, to_label) = match action {
+            LoreFileAction::Delete => (diff_label(change.path(), source), "/dev/null".to_string()),
+            LoreFileAction::Add => ("/dev/null".to_string(), change.path().to_string()),
+            _ => (
+                diff_label(change.path(), source),
+                diff_label(change.path(), target),
+            ),
         };
-
-        let source_label = diff_label(&change.path, Some(state_source));
-        let target_label = diff_label(&change.path, state_target.as_ref());
-
-        if action == LoreFileAction::Keep {
-            let source =
-                diff_read_file(repository.clone(), Some(state_source.clone()), &change.path)
-                    .await?;
-            let target =
-                diff_read_file(repository.clone(), state_target.clone(), &change.path).await?;
-            if source.is_binary() || target.is_binary() {
-                emit_binary_diff(&change.path, action);
-                continue;
-            }
-            emit_diff_event(
-                source.text(),
-                target.text(),
-                &source_label,
-                &target_label,
-                &change.path,
-                action,
-                options,
-            );
-        } else if action == LoreFileAction::Delete {
-            let source =
-                diff_read_file(repository.clone(), Some(state_source.clone()), &change.path)
-                    .await?;
-            if source.is_binary() {
-                emit_binary_diff(&change.path, action);
-                continue;
-            }
-            emit_diff_event(
-                source.text(),
-                "",
-                &source_label,
-                "/dev/null",
-                &change.path,
-                action,
-                options,
-            );
-        } else if action == LoreFileAction::Add {
-            let target =
-                diff_read_file(repository.clone(), state_target.clone(), &change.path).await?;
-            if target.is_binary() {
-                emit_binary_diff(&change.path, action);
-                continue;
-            }
-            emit_diff_event(
-                "",
-                target.text(),
-                "/dev/null",
-                change.path.as_str(),
-                &change.path,
-                action,
-                options,
-            );
-        }
+        emit_diff_event(
+            source_content.text(),
+            target_content.text(),
+            &from_label,
+            &to_label,
+            change.path(),
+            action,
+            options,
+        );
     }
 
     Ok(())
 }
 
-fn diff_label(path: &RelativePath, state: Option<&Arc<State>>) -> String {
-    match state {
+/// The action of a patch from a side holding a file where `from_file` says to a side holding a
+/// file where `to_file` says, where one of the two holds one.
+fn file_action(from_file: bool, to_file: bool) -> LoreFileAction {
+    match (from_file, to_file) {
+        (true, true) => LoreFileAction::Keep,
+        (true, false) => LoreFileAction::Delete,
+        (false, _) => LoreFileAction::Add,
+    }
+}
+
+fn diff_label(path: &RelativePath, side: DiffSide<'_>) -> String {
+    match side.revision() {
         Some(state) => format!("{}@{}", path.as_str(), state.revision_number()),
         None => path.as_str().to_string(),
     }
@@ -874,16 +966,25 @@ fn build_unified_patch(
     Some(patch)
 }
 
+/// Emit the patch of `change`, a move from `from_path`, its `from` side read and named as `source`
+/// says and its `to` side as `target` says. A move of a directory gets none.
 async fn emit_move_diff(
     repository: Arc<RepositoryContext>,
-    state_source: &Arc<State>,
-    state_target: &Option<Arc<State>>,
+    change: &NodeChange,
     from_path: &RelativePath,
-    to_path: &RelativePath,
+    source: DiffSide<'_>,
+    target: DiffSide<'_>,
     options: DiffOptions,
 ) -> Result<(), DiffError> {
-    let source = diff_read_file(repository.clone(), Some(state_source.clone()), from_path).await?;
-    let target = diff_read_file(repository.clone(), state_target.clone(), to_path).await?;
+    if !change.from.flags.contains(NodeFlags::File) && !change.to.flags.contains(NodeFlags::File) {
+        return Ok(());
+    }
+    let to_path = change.path();
+    let [source_content, target_content] = read_sides([
+        Some(SideSource::of(&repository, source, &change.from)),
+        Some(SideSource::of(&repository, target, &change.to)),
+    ])
+    .await?;
 
     let header = format!(
         "move from {}\nmove to {}\n",
@@ -891,18 +992,18 @@ async fn emit_move_diff(
         to_path.as_str()
     );
 
-    let patch = if source.is_binary() || target.is_binary() {
-        if source.text() != target.text() {
+    let patch = if source_content.is_binary() || target_content.is_binary() {
+        if source_content.text() != target_content.text() {
             format!("{header}Binary files differ\n")
         } else {
             header
         }
     } else {
-        let from_label = diff_label(from_path, Some(state_source));
-        let to_label = diff_label(to_path, state_target.as_ref());
+        let from_label = diff_label(from_path, source);
+        let to_label = diff_label(to_path, target);
         match build_unified_patch(
-            source.text(),
-            target.text(),
+            source_content.text(),
+            target_content.text(),
             &from_label,
             &to_label,
             options,
@@ -921,6 +1022,58 @@ async fn emit_move_diff(
     Ok(())
 }
 
+/// One entry of a walk over a patch: the start of a hunk, or one line of the
+/// hunk in progress numbered on each side it exists on.
+#[derive(Clone, Copy)]
+pub(crate) enum PatchEntry {
+    /// The start of a hunk, carrying the lines it spans on each side.
+    HunkStart {
+        old_range: diffy::HunkRange,
+        new_range: diffy::HunkRange,
+    },
+    /// A line present unchanged on both sides, 1-based on each.
+    Context { old: usize, new: usize },
+    /// A line present on the old side alone, 1-based.
+    Delete { old: usize },
+    /// A line present on the new side alone, 1-based.
+    Insert { new: usize },
+}
+
+/// Walk each hunk of `patch` in order, reporting its start and then each of its
+/// lines.
+///
+/// diffy reports the kind of every line and the range of every hunk, but no
+/// per-line numbers, so the numbering is counted here. Each number is 1-based
+/// and indexes the side of the patch it names.
+pub(crate) fn walk_patch(patch: &diffy::Patch<'_, str>, mut visit: impl FnMut(PatchEntry)) {
+    for hunk in patch.hunks() {
+        visit(PatchEntry::HunkStart {
+            old_range: hunk.old_range(),
+            new_range: hunk.new_range(),
+        });
+
+        let mut old = hunk.old_range().start();
+        let mut new = hunk.new_range().start();
+        for line in hunk.lines() {
+            match line {
+                diffy::Line::Context(_) => {
+                    visit(PatchEntry::Context { old, new });
+                    old += 1;
+                    new += 1;
+                }
+                diffy::Line::Delete(_) => {
+                    visit(PatchEntry::Delete { old });
+                    old += 1;
+                }
+                diffy::Line::Insert(_) => {
+                    visit(PatchEntry::Insert { new });
+                    new += 1;
+                }
+            }
+        }
+    }
+}
+
 /// Normalise `old` and `new` per-line for comparison, run diffy, then re-emit
 /// the unified diff with original (un-normalised) line content. Returns
 /// `None` when no hunks remain after normalisation (i.e. the files are equal
@@ -929,6 +1082,7 @@ async fn emit_move_diff(
 /// The line count of each normalised side equals the line count of the
 /// original side, so diffy's 1-based hunk line numbers index back into the
 /// original line arrays correctly.
+#[lore_macro::test_pub]
 fn format_patch_preserving_originals(
     old: &str,
     new: &str,
@@ -939,14 +1093,8 @@ fn format_patch_preserving_originals(
     let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
     let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
 
-    let old_norm: String = old_lines
-        .iter()
-        .map(|l| normalise_line(l, ignore_eol, ignore_inline))
-        .collect();
-    let new_norm: String = new_lines
-        .iter()
-        .map(|l| normalise_line(l, ignore_eol, ignore_inline))
-        .collect();
+    let old_norm = normalise_text(old, ignore_eol, ignore_inline);
+    let new_norm = normalise_text(new, ignore_eol, ignore_inline);
 
     let patch = diffy::DiffOptions::new()
         .set_context_len(context_lines as usize)
@@ -960,93 +1108,88 @@ fn format_patch_preserving_originals(
     out.push_str("--- original\n");
     out.push_str("+++ modified\n");
 
-    for hunk in patch.hunks() {
-        out.push_str(&format!(
-            "@@ -{} +{} @@\n",
-            hunk.old_range(),
-            hunk.new_range()
-        ));
-        let mut old_idx = hunk.old_range().start();
-        let mut new_idx = hunk.new_range().start();
-
-        for line in hunk.lines() {
-            match line {
-                diffy::Line::Context(_) => {
-                    let orig = old_lines
-                        .get(old_idx.saturating_sub(1))
-                        .copied()
-                        .unwrap_or("");
-                    write_patch_line(&mut out, ' ', orig);
-                    old_idx += 1;
-                    new_idx += 1;
-                }
-                diffy::Line::Delete(_) => {
-                    let orig = old_lines
-                        .get(old_idx.saturating_sub(1))
-                        .copied()
-                        .unwrap_or("");
-                    write_patch_line(&mut out, '-', orig);
-                    old_idx += 1;
-                }
-                diffy::Line::Insert(_) => {
-                    let orig = new_lines
-                        .get(new_idx.saturating_sub(1))
-                        .copied()
-                        .unwrap_or("");
-                    write_patch_line(&mut out, '+', orig);
-                    new_idx += 1;
-                }
-            }
+    walk_patch(&patch, |entry| match entry {
+        PatchEntry::HunkStart {
+            old_range,
+            new_range,
+        } => out.push_str(&format!("@@ -{old_range} +{new_range} @@\n")),
+        PatchEntry::Context { old, .. } => {
+            write_patch_line(&mut out, ' ', line_at(&old_lines, old));
         }
-    }
+        PatchEntry::Delete { old } => {
+            write_patch_line(&mut out, '-', line_at(&old_lines, old));
+        }
+        PatchEntry::Insert { new } => {
+            write_patch_line(&mut out, '+', line_at(&new_lines, new));
+        }
+    });
 
     Some(out)
 }
 
-/// Per-line normalisation. Keeps the trailing `\n` (if present) so the line
-/// count is preserved between original and normalised content. `\r` is
-/// treated as whitespace so the EOL/inline rules apply uniformly to LF and
-/// CRLF inputs.
-fn normalise_line(line: &str, ignore_eol: bool, ignore_inline: bool) -> String {
+/// The whole of one side, normalised a line at a time under the whitespace
+/// rules the caller selected, and `text` itself where no rule is selected.
+///
+/// The normalised side holds as many lines as the original, so a comparison of
+/// two normalised sides reports line numbers that index back into the originals.
+#[lore_macro::test_pub]
+pub(crate) fn normalise_text(text: &str, ignore_eol: bool, ignore_inline: bool) -> Cow<'_, str> {
+    if !ignore_eol && !ignore_inline {
+        return Cow::Borrowed(text);
+    }
+
+    // Normalising never lengthens a line, so one buffer the size of the input
+    // holds the result, and each line is written into it directly.
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        push_normalised_line(&mut out, line, ignore_eol, ignore_inline);
+    }
+    Cow::Owned(out)
+}
+
+/// Appends `line` to `out`, normalised. Keeps the trailing `\n` (if present)
+/// so the line count is preserved between original and normalised content.
+/// `\r` is treated as whitespace so the EOL/inline rules apply uniformly to LF
+/// and CRLF inputs.
+///
+/// Inline collapsing replaces runs of ASCII space, tab and CR with one space. It
+/// does not invent whitespace where there was none, and does not touch the
+/// terminator.
+fn push_normalised_line(out: &mut String, line: &str, ignore_eol: bool, ignore_inline: bool) {
     let (content, terminator) = match line.strip_suffix('\n') {
         Some(rest) => (rest, "\n"),
         None => (line, ""),
     };
 
-    let mut work = if ignore_inline {
-        collapse_inline_whitespace(content)
+    let start = out.len();
+    if ignore_inline {
+        let mut in_whitespace = false;
+        for c in content.chars() {
+            if c == ' ' || c == '\t' || c == '\r' {
+                if !in_whitespace {
+                    out.push(' ');
+                    in_whitespace = true;
+                }
+            } else {
+                out.push(c);
+                in_whitespace = false;
+            }
+        }
     } else {
-        content.to_string()
-    };
+        out.push_str(content);
+    }
 
     if ignore_eol {
-        let trimmed_len = work.trim_end_matches([' ', '\t', '\r']).len();
-        work.truncate(trimmed_len);
+        let trimmed_len = out[start..].trim_end_matches([' ', '\t', '\r']).len();
+        out.truncate(start + trimmed_len);
     }
 
-    work.push_str(terminator);
-    work
+    out.push_str(terminator);
 }
 
-/// Collapses runs of ASCII space/tab/CR to a single space. Does not invent
-/// whitespace where there was none, and does not touch newline characters
-/// (callers strip the terminator before invoking). Folding `\r` in keeps
-/// LF and CRLF line endings on equal footing for inline comparison.
-fn collapse_inline_whitespace(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_ws = false;
-    for c in s.chars() {
-        if c == ' ' || c == '\t' || c == '\r' {
-            if !in_ws {
-                out.push(' ');
-                in_ws = true;
-            }
-        } else {
-            out.push(c);
-            in_ws = false;
-        }
-    }
-    out
+/// One 1-based line of a side of a diff, and `""` past its end.
+fn line_at<'a>(lines: &[&'a str], number: usize) -> &'a str {
+    lines.get(number.saturating_sub(1)).copied().unwrap_or("")
 }
 
 /// Writes one unified-diff line. Every hunk-body line begins with its sentinel
@@ -1065,7 +1208,8 @@ fn write_patch_line(out: &mut String, sign: char, line: &str) {
 /// One side of a diff: either decoded display text, or a marker that the raw
 /// bytes were detected as binary (non-text) content. Binary content carries no
 /// text — it is never rendered through the diff/merge pipeline.
-enum DiffContent {
+#[lore_macro::test_pub]
+pub(crate) enum DiffContent {
     Text(String),
     Binary,
 }
@@ -1073,79 +1217,191 @@ enum DiffContent {
 impl DiffContent {
     /// An absent side (file missing on this revision / `/dev/null`). Treated as
     /// empty text, never binary.
+    #[lore_macro::test_pub]
     fn empty() -> Self {
         DiffContent::Text(String::new())
     }
 
-    fn is_binary(&self) -> bool {
+    #[lore_macro::test_pub]
+    pub(crate) fn is_binary(&self) -> bool {
         matches!(self, DiffContent::Binary)
     }
 
     /// The decoded text for a text side; `""` for binary. Callers short-circuit
     /// on `is_binary()` before reaching this, so the binary case is never read
     /// in practice.
-    fn text(&self) -> &str {
+    #[lore_macro::test_pub]
+    pub(crate) fn text(&self) -> &str {
         match self {
             DiffContent::Text(s) => s,
             DiffContent::Binary => "",
         }
     }
-}
 
-/// Build display content from raw bytes.
-///
-/// An empty buffer (an absent side) is text, not binary. UTF-16 BOM input is
-/// exempt from the binary check: `decode_text_for_display` renders it as
-/// readable text, and the diff path intentionally shows UTF-16 as text — unlike
-/// the merge path, where `infer_is_diffable_by_slice` treats UTF-16 as binary
-/// to preserve bytes. Everything else (null bytes, non-text MIME, Unreal
-/// packages, invalid UTF-8) is classified as binary, and its bytes are never
-/// decoded.
-fn make_diff_content(bytes: &[u8]) -> DiffContent {
-    if !bytes.is_empty() && !is_utf16_bom(bytes) && !infer_is_diffable_by_slice(bytes) {
-        DiffContent::Binary
-    } else {
-        DiffContent::Text(decode_text_for_display(bytes))
+    /// The decoded text for a text side, taken out of the content; empty for
+    /// binary.
+    #[lore_macro::test_pub]
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            DiffContent::Text(s) => s,
+            DiffContent::Binary => String::new(),
+        }
     }
 }
 
-async fn diff_read_file(
-    repository: Arc<RepositoryContext>,
-    state: Option<Arc<State>>,
+/// Whether `bytes`, a file's content or its first [`DIFFABLE_HEAD`] bytes, show as text in a diff.
+///
+/// An empty buffer (an absent side) is text, and so is UTF-16 with a byte order mark, which
+/// `decode_text_for_display` renders as text. Everything else `infer_is_diffable_by_slice` rejects
+/// (non-text MIME, Unreal packages, invalid UTF-8) is binary.
+fn shows_as_text(bytes: &[u8]) -> bool {
+    bytes.is_empty() || is_utf16_bom(bytes) || infer_is_diffable_by_slice(bytes)
+}
+
+/// Build display content from raw bytes, binary where they don't show as text, whose bytes are
+/// never decoded.
+#[lore_macro::test_pub]
+fn make_diff_content(bytes: &[u8]) -> DiffContent {
+    if shows_as_text(bytes) {
+        DiffContent::Text(decode_text_for_display(bytes).into_owned())
+    } else {
+        DiffContent::Binary
+    }
+}
+
+/// Where one side of a patch is read from.
+enum SideSource {
+    /// The node a side of a change holds, in the repository and the revision its mapping names.
+    Node(NodeMapping),
+    /// The file at a path of the working tree, through the operation, with the repository that
+    /// reads its content.
+    Working(
+        Arc<RepositoryContext>,
+        Arc<InstanceOperationImpl>,
+        RelativePath,
+    ),
+}
+
+impl SideSource {
+    /// Where `reader` reads `side` from: the node it holds for a revision, and the file at its
+    /// path for the working tree, whose content `repository` reads.
+    fn of(
+        repository: &Arc<RepositoryContext>,
+        reader: DiffSide<'_>,
+        side: &NodeChangeState,
+    ) -> Self {
+        match reader {
+            DiffSide::Revision(_) => SideSource::Node(side.mapping.clone()),
+            DiffSide::Working(operation) => SideSource::Working(
+                repository.clone(),
+                operation.clone(),
+                side.mapping.path.clone(),
+            ),
+        }
+    }
+
+    /// Reads and classifies the content of the side in a task of its own, as large as the read
+    /// of its kind of side.
+    fn spawn(self) -> AbortOnDropHandle<Result<DiffContent, DiffError>> {
+        AbortOnDropHandle::new(match self {
+            SideSource::Node(mapping) => lore_spawn!(async move {
+                #[cfg(feature = "test-util")]
+                patch_side_step(mapping.repository.id, &mapping.path).await;
+                read_node_content(
+                    mapping.repository,
+                    &mapping.state,
+                    mapping.node,
+                    &mapping.path,
+                )
+                .await
+            }),
+            SideSource::Working(repository, operation, path) => lore_spawn!(async move {
+                #[cfg(feature = "test-util")]
+                patch_side_step(repository.id, &path).await;
+                read_working_file(&repository, &operation, &path).await
+            }),
+        })
+    }
+}
+
+/// Stops the read of the side of a patch at `path` where a test holds the reads of `repository`.
+#[cfg(feature = "test-util")]
+async fn patch_side_step(repository: crate::lore::RepositoryId, path: &RelativePath) {
+    crate::test_util::read_step(repository, || {
+        crate::test_util::ReadStep::PatchSide(path.clone())
+    })
+    .await;
+}
+
+/// The content of each of `sides`, empty text for each `None`, each read in a task of its own.
+/// Answers once every read has ended, with the error of the first side in order whose read
+/// failed.
+///
+/// Not an `async fn`, which would hold the sides beside the tasks reading them.
+#[allow(clippy::manual_async_fn)]
+fn read_sides<const N: usize>(
+    sides: [Option<SideSource>; N],
+) -> impl Future<Output = Result<[DiffContent; N], DiffError>> {
+    let mut tasks = sides.map(|side| side.map(SideSource::spawn));
+    async move {
+        let mut contents: [DiffContent; N] = std::array::from_fn(|_| DiffContent::empty());
+        let mut failed = None;
+        for (index, task) in tasks.iter_mut().enumerate() {
+            let Some(task) = task else {
+                continue;
+            };
+            let read = match task.await.internal("reading a side of a patch") {
+                Ok(read) => read,
+                Err(err) => Err(err.into()),
+            };
+            match read {
+                Ok(content) => contents[index] = content,
+                Err(err) => failed = failed.or(Some(err)),
+            }
+        }
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(contents),
+        }
+    }
+}
+
+/// Read and classify the content of the file at `relative_path` in the working tree, through
+/// `operation`. [`read_working_content`] reads the file in place rather than through this, which
+/// would make its future larger.
+async fn read_working_file(
+    repository: &Arc<RepositoryContext>,
+    operation: &Arc<InstanceOperationImpl>,
     relative_path: &RelativePath,
 ) -> Result<DiffContent, DiffError> {
-    let Some(state) = state else {
-        let path = relative_path.to_absolute_path(repository.require_path()?);
-        let content = tokio::fs::read(path.as_path())
-            .await
-            .internal(&format!("Failed reading file for diff: {}", path.display()))?;
-        return Ok(make_diff_content(&content));
-    };
-
-    let node_link = state
-        .find_node_link(repository.clone(), relative_path.as_str())
+    let source = operation
+        .content_source(relative_path)
         .await
-        .map_err(|_err| {
-            DiffError::from(FileNotFound {
-                resource: relative_path.to_string(),
-            })
-        })?;
+        .forward::<DiffError>("naming the content of the working tree file")?;
+    let content = immutable::read_source(repository, &source)
+        .await
+        .forward_any::<DiffError>("Failed reading file from the working tree")?;
+    Ok(make_diff_content(&content))
+}
 
-    let (repository, state) = if node_link.repository != repository.id {
-        let repository = Arc::new(repository.to_link_context(node_link.repository).await);
-        let state = state::State::deserialize(repository.clone(), node_link.revision)
-            .await
-            .forward::<DiffError>("Failed deserializing revision state")?;
-        (repository, state)
-    } else {
-        (repository, state)
-    };
-
-    let Ok(node) = state.node(repository.clone(), node_link.node).await else {
-        return Err(DiffError::from(FileNotFound {
-            resource: relative_path.to_string(),
-        }));
-    };
+/// Read and classify the content of one file node in a revision.
+///
+/// The read falls through to the remote, so a sparse instance holding no local payload still
+/// answers. A file larger than [`FRAGMENT_SIZE_THRESHOLD`], which the store holds as several
+/// fragments, has its first [`DIFFABLE_HEAD`] bytes read first, and one they show as binary is
+/// read no further. A smaller file is read whole once: the store may hold it as one fragment,
+/// which a read of part of it decodes whole. `relative_path` names the file in the errors alone.
+#[lore_macro::test_pub]
+pub(crate) async fn read_node_content(
+    repository: Arc<RepositoryContext>,
+    state: &Arc<State>,
+    node_id: NodeID,
+    relative_path: &RelativePath,
+) -> Result<DiffContent, DiffError> {
+    let node = state
+        .node(repository.clone(), node_id)
+        .await
+        .forward::<DiffError>("reading the file's node")?;
 
     if !node.is_file() {
         return Err(DiffError::internal(format!(
@@ -1153,14 +1409,26 @@ async fn diff_read_file(
         )));
     }
 
+    if node.size > FRAGMENT_SIZE_THRESHOLD as u64
+        && !shows_as_text(
+            &immutable::read(
+                repository.clone(),
+                node.address,
+                Some(0..DIFFABLE_HEAD),
+                read_options_from_repository(&repository).with_decompress(),
+            )
+            .await
+            .forward::<DiffError>("Failed reading data for diff")?,
+        )
+    {
+        return Ok(DiffContent::Binary);
+    }
+
     let content = immutable::read(
         repository.clone(),
         node.address,
         None,
-        read_options_from_repository(&repository)
-            .with_decompress()
-            .with_verify()
-            .with_remote(),
+        read_options_from_repository(&repository).with_decompress(),
     )
     .await
     .forward::<DiffError>("Failed reading data for diff")?;
@@ -1168,158 +1436,34 @@ async fn diff_read_file(
     Ok(make_diff_content(&content))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Read and classify the content of one file as the working tree holds it, and
+/// `None` where the working tree holds no file at that path.
+///
+/// A path the instance never materialized, one a view filter leaves out and one
+/// removed on disk are all no file, and so is a directory.
+pub(crate) async fn read_working_content(
+    repository: Arc<RepositoryContext>,
+    relative_path: &RelativePath,
+) -> Result<Option<DiffContent>, DiffError> {
+    with_operation(repository.file_system(), async |operation| {
+        let info = operation
+            .file_info(relative_path)
+            .await
+            .forward_any::<DiffError>("Failed reading working tree file information")?;
 
-    #[test]
-    fn make_diff_content_empty_is_text() {
-        let c = make_diff_content(b"");
-        assert!(!c.is_binary());
-        assert_eq!(c.text(), "");
-    }
+        if !info.is_file() {
+            return Ok(None);
+        }
 
-    #[test]
-    fn make_diff_content_valid_utf8_is_text() {
-        let c = make_diff_content(b"hello\nworld\n");
-        assert!(!c.is_binary());
-        assert_eq!(c.text(), "hello\nworld\n");
-    }
+        let source = operation
+            .content_source(relative_path)
+            .await
+            .forward::<DiffError>("naming the content of the working tree file")?;
+        let content = immutable::read_source(&repository, &source)
+            .await
+            .forward_any::<DiffError>("Failed reading file from the working tree")?;
 
-    #[test]
-    fn make_diff_content_utf16_le_bom_is_text() {
-        // UTF-16 BOM is exempt: the diff path renders it as readable text,
-        // matching the test_file_diff_utf16be smoke test.
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend("Hi\n".encode_utf16().flat_map(u16::to_le_bytes));
-        let c = make_diff_content(&bytes);
-        assert!(!c.is_binary(), "UTF-16 LE BOM must remain diffable as text");
-        assert_eq!(c.text(), "Hi\n");
-    }
-
-    #[test]
-    fn make_diff_content_null_bytes_is_binary() {
-        let c = make_diff_content(&[0x00, 0x01, 0x02, 0xFF, 0xFE, 0x00]);
-        assert!(c.is_binary());
-    }
-
-    #[test]
-    fn make_diff_content_invalid_utf8_is_binary() {
-        let c = make_diff_content(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
-        assert!(c.is_binary());
-    }
-
-    #[test]
-    fn diff_content_empty_constructor_is_text() {
-        let c = DiffContent::empty();
-        assert!(!c.is_binary());
-        assert_eq!(c.text(), "");
-    }
-
-    #[test]
-    fn normalise_line_strips_trailing_whitespace() {
-        assert_eq!(normalise_line("foo   \n", true, false), "foo\n");
-        assert_eq!(normalise_line("foo\t\t\n", true, false), "foo\n");
-        assert_eq!(normalise_line("foo", true, false), "foo");
-        assert_eq!(normalise_line("foo   ", true, false), "foo");
-    }
-
-    #[test]
-    fn normalise_line_collapses_runs() {
-        assert_eq!(normalise_line("a  b   c\n", false, true), "a b c\n");
-        assert_eq!(normalise_line("a\t\tb\n", false, true), "a b\n");
-        // Internal whitespace gone entirely is NOT invented back.
-        assert_eq!(normalise_line("abc\n", false, true), "abc\n");
-    }
-
-    #[test]
-    fn normalise_line_both_flags() {
-        assert_eq!(normalise_line("a  b   \n", true, true), "a b\n");
-    }
-
-    #[test]
-    fn normalise_line_crlf_trailing_treated_as_whitespace() {
-        // CRLF inputs (e.g. Python text-mode writes on Windows) must compare equal
-        // to LF inputs under ignore_eol — the trailing `\r` counts as EOL whitespace.
-        assert_eq!(normalise_line("foo   \r\n", true, false), "foo\n");
-        assert_eq!(normalise_line("foo\r\n", true, false), "foo\n");
-        // No-flag path keeps the `\r` intact.
-        assert_eq!(normalise_line("foo\r\n", false, false), "foo\r\n");
-    }
-
-    #[test]
-    fn ignore_eol_trailing_space_no_diff() {
-        let old = "foo\nbar\n";
-        let new = "foo  \nbar\n";
-        // With the flag on, no hunks should be produced.
-        assert!(format_patch_preserving_originals(old, new, 3, true, false).is_none());
-    }
-
-    #[test]
-    fn ignore_eol_preserves_originals_in_real_change() {
-        // Two lines: line 1 has trailing-whitespace-only diff, line 2 has a real diff.
-        let old = "foo  \nbar\nbaz\n";
-        let new = "foo  \nBAR\nbaz\n";
-        let out = format_patch_preserving_originals(old, new, 3, true, false)
-            .expect("real change should produce a hunk");
-        // The unchanged "foo  " line must keep its trailing whitespace in the options.
-        assert!(
-            out.contains(" foo  \n"),
-            "context line should show original whitespace:\n{out}"
-        );
-        assert!(out.contains("-bar\n"));
-        assert!(out.contains("+BAR\n"));
-    }
-
-    #[test]
-    fn ignore_inline_collapses_runs_no_diff() {
-        let old = "a b c\n";
-        let new = "a  b   c\n";
-        assert!(format_patch_preserving_originals(old, new, 3, false, true).is_none());
-    }
-
-    #[test]
-    fn ignore_inline_does_not_invent_whitespace() {
-        // "abc" → "a bc" introduces whitespace where none existed; must still diff.
-        let old = "abc\n";
-        let new = "a bc\n";
-        let out = format_patch_preserving_originals(old, new, 3, false, true)
-            .expect("introducing whitespace must still register as a change");
-        assert!(out.contains("-abc\n"));
-        assert!(out.contains("+a bc\n"));
-    }
-
-    #[test]
-    fn both_flags_combined_suppress_all_whitespace_only_diffs() {
-        let old = "foo\nbar  baz\n";
-        let new = "foo   \nbar baz\n";
-        assert!(format_patch_preserving_originals(old, new, 3, true, true).is_none());
-    }
-
-    #[test]
-    fn context_lines_respected_with_flags() {
-        let old = "a\nb\nc\nx\ne\nf\ng\n";
-        let new = "a\nb\nc\nX\ne\nf\ng\n";
-        let out = format_patch_preserving_originals(old, new, 0, true, false)
-            .expect("real change should produce a hunk");
-        // context=0 means no surrounding lines in the hunk.
-        assert!(out.contains("@@ -4 +4 @@\n"), "got:\n{out}");
-        assert!(out.contains("-x\n"));
-        assert!(out.contains("+X\n"));
-        // No surrounding context lines.
-        assert!(!out.contains(" c\n"));
-        assert!(!out.contains(" e\n"));
-    }
-
-    #[test]
-    fn missing_newline_marker_when_input_lacks_terminator() {
-        let old = "foo";
-        let new = "bar";
-        let out = format_patch_preserving_originals(old, new, 3, true, false)
-            .expect("differing single-line files should diff");
-        assert!(
-            out.contains("\\ No newline at end of file\n"),
-            "expected no-newline marker, got:\n{out}"
-        );
-    }
+        Ok(Some(make_diff_content(&content)))
+    })
+    .await
 }

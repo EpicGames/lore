@@ -5,53 +5,73 @@
 //! Per item:
 //! - `partition == Partition::default()` → `INVALID_ARGUMENTS`.
 //! - `address.hash == Hash::default()` → create/truncate the target to zero bytes; success with
-//!   `error_code = NONE`.
+//!   an empty error detail.
 //! - missing content → `ADDRESS_NOT_FOUND`.
-//! - file write failure → `INTERNAL`.
+//! - a file write failure reports its own error, `INTERNAL` where the filesystem gave no code.
+//! - `offset` past the end of the content → `INVALID_ARGUMENTS`, with `path` left untouched.
 //! - otherwise: `read_into_file` writes the reassembled payload.
+//!
+//! Ranges: `offset` and `length` select part of the content, `length = 0` meaning "to the
+//! end"; a zeroed pair writes the whole content, as it always did. The file holds exactly the
+//! requested range starting at its own first byte — it is *not* a sparse copy of the original
+//! at the original offsets — and only the fragments the range covers are fetched.
 //!
 //! Unlike `get`, no `GET_HEADER` or `GET_DATA` events are emitted; only the terminal
 //! `GET_ITEM_COMPLETE`.
 //!
-//! Multi-fragment writes go through a temp file at `<path>.loretmp` (or `<path>.<ext>.loretmp`
-//! if `path` already has an extension); the rename to the final target is atomic. On failure
-//! mid-write the library leaves the temp file behind — the target itself is either finalized or
-//! untouched, but cleanup of the lingering temp is the caller's responsibility.
+//! Multi-fragment writes go through a temporary file at `<path>.loretmp`, the name of `path` with
+//! `.loretmp` appended; the rename to the final target is atomic, so the target is either the
+//! finished range or untouched. The temporary file is emptied before it is written, and a hole of
+//! the content is left unwritten in it. A write of a range of at least 32 MiB that fails or stops
+//! keeps the temporary file, with its resume record beside it, as the `lore_storage_get_file`
+//! contract describes. A later write of the same content and range to the same path resumes from
+//! it, emptying it only where a hole of the content holds data there or its holes cannot be
+//! checked: a fragment the temporary file holds, checked against its address, is not fetched
+//! again, and a hole is not written. A write of other content or another range of at least 32 MiB
+//! empties it.
+//!
+//! A path takes one get at a time. Items that name the same path, in one call or in concurrent
+//! calls of this function or `lore_storage_get_file_resolved`, are not supported.
 
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use lore_base::error::InvalidArguments;
-use lore_base::lore_spawn;
 use lore_base::types::Address;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
-use lore_revision::event::EventError;
-use lore_revision::event::LoreErrorCode;
+use lore_macro::ValidateText;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
-use lore_revision::interface::LoreError;
 use lore_revision::interface::LoreString;
 use lore_revision::store::event::LoreStorageGetItemCompleteEventData;
+use lore_storage::StorageError;
 use lore_storage::read::read_into_file;
-use serde::Deserialize;
-use serde::Serialize;
-use tokio::task::JoinSet;
+use lore_storage::read::write_all_to_file;
 
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
+use crate::storage::invalid_item;
+use crate::storage::offset_past_end;
 use crate::storage::store::StoreInternal;
 
 /// One `get_file` item — read content at `(partition, address)` and
 /// write it to the file at `path`.
 #[repr(C)]
-#[derive(Clone, PartialEq, Default, Deserialize, Serialize)]
+#[derive(
+    Clone,
+    PartialEq,
+    Default,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 pub struct LoreStorageGetFileItem {
     /// Caller-chosen id echoed back in `GET_ITEM_COMPLETE`
     pub id: u64,
@@ -59,10 +79,20 @@ pub struct LoreStorageGetFileItem {
     pub partition: Partition,
     /// Content address to read; `hash == Hash::default()` truncates `path` to zero bytes
     pub address: Address,
-    /// Destination path; empty rejects with `INVALID_ARGUMENTS`. Multi-fragment writes
-    /// stage via `<path>.loretmp` then atomically rename
+    /// Destination path, which takes one get at a time; empty rejects with `INVALID_ARGUMENTS`.
+    /// Multi-fragment writes go through `<path>.loretmp`, renamed into place atomically
     pub path: LoreString,
-    /// Cache fetched fragments back to the local store, not just write them to `path`
+    /// First content byte to write, counted from the start of the decompressed content.
+    /// Past the end of the content rejects with `INVALID_ARGUMENTS`
+    pub offset: u64,
+    /// Content bytes to write from `offset`; `0` writes to the end. The file holds exactly the
+    /// requested range starting at its own first byte, and is sized to it
+    pub length: u64,
+    /// Cache fetched fragments in the local store, not just write them to `path`, as they always
+    /// are for a fragment written with `PayloadLocalCachePriority` or one of revision state. A
+    /// fetched fragment that is not cached is still written to the local store as an entry
+    /// without its payload, so a put of the same content uploads nothing. Either is marked stored
+    /// durable
     pub local_cache: u8,
 }
 
@@ -71,13 +101,24 @@ impl core::fmt::Debug for LoreStorageGetFileItem {
         f.debug_struct("LoreStorageGetFileItem")
             .field("id", &self.id)
             .field("path", &self.path.as_str())
+            .field("offset", &self.offset)
+            .field("length", &self.length)
             .finish()
     }
 }
 
 /// Arguments for `lore_storage_get_file`.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(get_file_local)]
 pub struct LoreStorageGetFileArgs {
     /// Open storage handle
@@ -86,31 +127,13 @@ pub struct LoreStorageGetFileArgs {
     pub items: LoreArray<LoreStorageGetFileItem>,
 }
 
-#[error_set]
-enum GetFileError {
-    InvalidArguments,
-}
-
-impl EventError for GetFileError {
-    fn translated(&self) -> LoreError {
-        match self {
-            GetFileError::InvalidArguments(_) => LoreError::InvalidArguments,
-            GetFileError::Internal(_) => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Write one or more content-addressed payloads to filesystem paths.
-pub async fn get_file(
+pub fn get_file(
     globals: LoreGlobalArgs,
     args: LoreStorageGetFileArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, get_file_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, get_file_local)
 }
 
 async fn get_file_local(
@@ -127,23 +150,18 @@ async fn get_file_local(
         args,
         get_file,
         async move |store, args| {
-            let items = args.items.as_slice().to_vec();
+            let items = args.items.as_slice();
             if items.is_empty() {
-                return Ok::<(), GetFileError>(());
+                return Ok::<(), StorageError>(());
             }
             let effective = store.effective_flags(per_call)?;
-            let total = items.len();
             let mut reuse = crate::storage::store::SessionReuse::default();
-            let mut tasks: JoinSet<LoreErrorCode> = JoinSet::new();
-            for item in items {
+
+            crate::storage::fan_out_items!(items, "get_file", |item| {
                 let session = reuse.session_for(&store, item.partition, !effective.no_remote);
                 let store = store.clone();
-                lore_spawn!(tasks, async move {
-                    get_file_item(store, item, effective, session).await
-                });
-            }
-            let codes = crate::storage::drain_codes(tasks).await;
-            crate::storage::build_call_error(&codes, total, "get_file")
+                async move { get_file_item(store, &item, effective, session).await }
+            })
         },
     )
     .await
@@ -151,12 +169,12 @@ async fn get_file_local(
 
 async fn get_file_item(
     store: Arc<StoreInternal>,
-    item: LoreStorageGetFileItem,
+    item: &LoreStorageGetFileItem,
     effective: crate::storage::store::EffectiveFlags,
     session: Option<Arc<lore_transport::StorageSession>>,
-) -> LoreErrorCode {
-    let error_code = resolve_get_file_item(store, &item, effective, session).await;
-    let address = if error_code == LoreErrorCode::None {
+) -> Result<(), StorageError> {
+    let result = resolve_get_file_item(store, item, effective, session).await;
+    let address = if result.is_ok() {
         item.address
     } else {
         Address::default()
@@ -164,35 +182,41 @@ async fn get_file_item(
     LoreEvent::StorageGetItemComplete(LoreStorageGetItemCompleteEventData {
         id: item.id,
         address,
-        error_code,
+        error: LoreErrorDetail::from_result(&result),
     })
     .send();
-    error_code
+    result
 }
 
+/// Read one item's content into its file.
+///
+/// A start past the end of the content is a caller mistake rather than an empty read, as in `get`,
+/// and is rejected rather than answered with an empty file. `read_into_file` leaves the target
+/// alone in that case, so a destination that was already there survives.
 async fn resolve_get_file_item(
     store: Arc<StoreInternal>,
     item: &LoreStorageGetFileItem,
     effective: crate::storage::store::EffectiveFlags,
     remote_session: Option<Arc<lore_transport::StorageSession>>,
-) -> LoreErrorCode {
+) -> Result<(), StorageError> {
     if item.partition == Partition::default() {
-        return LoreErrorCode::InvalidArguments;
+        return Err(invalid_item("item names the default partition"));
     }
     let path_str = item.path.as_str();
     if path_str.is_empty() {
-        return LoreErrorCode::InvalidArguments;
+        return Err(invalid_item("item has an empty path"));
     }
-    let path = PathBuf::from(path_str);
-
     if item.address.hash == Hash::default() {
-        return match tokio::fs::File::create(&path).await {
-            Ok(_) => LoreErrorCode::None,
-            Err(_) => LoreErrorCode::Internal,
-        };
+        write_all_to_file(Path::new(path_str), bytes::Bytes::new(), false, false)
+            .await
+            .internal("writing the empty file for a zero-hash item")?;
+        return Ok(());
     }
 
-    let mut read_options = effective.read_options(remote_session.is_some());
+    let mut read_options = effective
+        .read_options(remote_session.is_some())
+        .resuming_write()
+        .sparse_writing();
     if item.local_cache != 0 {
         read_options = read_options.with_cache();
     }
@@ -203,12 +227,16 @@ async fn resolve_get_file_item(
         item.address,
         Path::new(path_str),
         ".loretmp",
+        crate::storage::item_content_range(item.offset, item.length),
         read_options,
         remote_session,
     )
     .await
     {
-        Ok(_) => LoreErrorCode::None,
-        Err(err) => crate::storage::storage_error_to_code(&err),
+        Ok((fragment, _)) if item.offset > fragment.size_content => {
+            Err(offset_past_end(item.offset, fragment.size_content))
+        }
+        Ok(_) => Ok(()),
+        Err(err) => Err(err),
     }
 }

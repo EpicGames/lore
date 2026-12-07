@@ -13,9 +13,12 @@ use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
 use lore_storage::StoreError;
 use thiserror::Error;
+use tonic::Status;
 use tracing::warn;
 
-use crate::auth::jwt::JwtVerifier;
+use crate::auth::jwt::TokenVerification;
+use crate::authnz::repository_authorizer::AuthorizationOutcome;
+use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::protocol::attribute_map::AttributeMap;
 use crate::protocol::storage::responses;
 
@@ -89,6 +92,8 @@ pub enum MessageHandleError {
     HandlerTimeout,
     #[error("Session Limit Reached")]
     SessionLimitReached,
+    #[error("Invalid argument ({0})")]
+    InvalidArgument(String),
 }
 
 impl From<StoreError> for MessageHandleError {
@@ -102,6 +107,22 @@ impl From<StoreError> for MessageHandleError {
     }
 }
 
+impl MessageHandleError {
+    /// An error from a [`RepositoryAuthorizer`]: a denial as
+    /// `AuthorizationFailure`, a check that failed with `RESOURCE_EXHAUSTED` as
+    /// `SlowDown`, which clients retry, and any other failed check as
+    /// `InternalError`.
+    pub fn from_authorization(status: Status) -> Self {
+        match AuthorizationOutcome::of(&status) {
+            AuthorizationOutcome::Denied => {
+                MessageHandleError::AuthorizationFailure(status.message().to_string())
+            }
+            AuthorizationOutcome::Retryable => MessageHandleError::SlowDown,
+            AuthorizationOutcome::Failed => MessageHandleError::InternalError,
+        }
+    }
+}
+
 #[async_trait]
 #[enum_dispatch]
 pub trait Message: Debug + Send + Sync {
@@ -109,6 +130,7 @@ pub trait Message: Debug + Send + Sync {
         &self,
         _context: Arc<AttributeMap>,
         _immutable_store: Arc<dyn ImmutableStore>,
+        _repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     ) -> Result<LoreResponse, MessageHandleError> {
         Err(MessageHandleError::NotImplemented)
     }
@@ -116,7 +138,8 @@ pub trait Message: Debug + Send + Sync {
     async fn handle_auth(
         &self,
         _context: Arc<AttributeMap>,
-        _jwt_verifier: Arc<Option<JwtVerifier>>,
+        _token_verification: Arc<TokenVerification>,
+        _repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     ) -> Result<LoreResponse, MessageHandleError> {
         Err(MessageHandleError::NotImplemented)
     }
@@ -141,6 +164,8 @@ pub enum LoreResponse {
     Connect(responses::ConnectResponse),
     Copy(responses::CopyResponse),
     Get(responses::GetResponse),
+    GetResolved(responses::GetResolvedResponse),
+    PutResolved(responses::PutResolvedResponse),
     Put(responses::PutResponse),
     Query(responses::QueryResponse),
     Ping(responses::PingResponse),

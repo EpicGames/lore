@@ -8,12 +8,12 @@ use std::sync::Arc;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_transport::ProtocolError;
-use serde::Deserialize;
 use serde::Serialize;
 use tokio::task::JoinSet;
 
 use super::RepositoryContext;
 use super::RepositoryError;
+use crate::errors::is_refusal;
 use crate::event;
 use crate::hash;
 use crate::interface::LoreArray;
@@ -35,12 +35,15 @@ use crate::node::ROOT_NODE;
 use crate::node::SiblingCycleGuard;
 use crate::state;
 use crate::state::State;
+use crate::state::StateNodeChildrenIterator;
 use crate::store::StoreMatch;
 use crate::util::path::RelativePath;
 
 /// Data for the event emitted when state verification starts.
 #[repr(C)]
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryVerifyStateBeginEventData {
     /// Placeholder field. The event carries no data.
@@ -49,7 +52,7 @@ pub struct LoreRepositoryVerifyStateBeginEventData {
 
 /// Data for the event emitted when state verification finishes.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryVerifyStateEndEventData {
     /// Identifier of the staged state after healing. Zero when nothing was healed.
@@ -58,7 +61,7 @@ pub struct LoreRepositoryVerifyStateEndEventData {
 
 /// One stored copy of a fragment found during fragment verification.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryVerifyFragmentMatchEventData {
     /// Slot the match was found in.
@@ -87,7 +90,7 @@ pub struct LoreRepositoryVerifyFragmentMatchEventData {
 
 /// Result of verifying a single fragment, including every stored copy found.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryVerifyFragmentEventData {
     /// Hash of the fragment that was verified.
@@ -112,7 +115,9 @@ pub struct LoreRepositoryVerifyFragmentEventData {
 
 /// Result of verifying a single fragment on the remote.
 #[repr(C)]
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Clone, Default, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreRepositoryVerifyFragmentRemoteEventData {
     /// Hash part of the fragment address.
@@ -134,7 +139,168 @@ pub struct VerifyFragmentArgs {
     pub heal: bool,
 }
 
-pub async fn verify(
+/// Validate a staged in-memory state on its way to becoming a revision.
+///
+/// Reads only through the state's own blocks — no working tree, no instance
+/// anchors, no healing, nothing prompted. Rejects the tree shapes the push-side
+/// validator rejects and a programmatic caller can build where the working tree
+/// cannot: a child whose parent link does not lead back to its parent, a looped
+/// sibling chain, a name whose hash does not match the stored string, and a staged
+/// name a live sibling already holds.
+///
+/// Walks only what the commit will freeze — the same shape [`commit_directory`]
+/// and [`rehash_directory`] walk, descending into a directory only when it is
+/// staged. `node_mark` propagates the plain `Staged` bit to the root, so every
+/// directory holding a change is reached and a settled subtree is never read. The
+/// consequence is that two *settled* siblings sharing a name are not caught; they
+/// come from a revision that was validated when it was published.
+///
+/// Staged and dirty flags are otherwise not examined. They are still set when a
+/// commit calls this, and clearing them is the freeze's job — `rehash_directory`
+/// is what refuses a leftover.
+///
+/// [`commit_directory`]: crate::commit
+/// [`rehash_directory`]: crate::commit::rehash_directory
+pub async fn verify_state_for_commit(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+) -> Result<(), RepositoryError> {
+    verify_staged_directory(repository, state, ROOT_NODE).await
+}
+
+/// A live child of a directory the walk is validating.
+struct ChildName {
+    node_id: NodeID,
+    name_hash: u64,
+    staged: bool,
+    directory: bool,
+}
+
+/// Validate the staged children of one directory, then recurse into the staged
+/// directories among them.
+///
+/// Sequential, like the freeze walk it precedes: the work is now proportional to
+/// what changed rather than to the tree, so there is nothing to fan out.
+async fn verify_staged_directory(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    node_id: NodeID,
+) -> Result<(), RepositoryError> {
+    let mut children = StateNodeChildrenIterator::new(state.clone(), repository.clone(), node_id)
+        .await
+        .forward::<RepositoryError>("Failed to deserialize repository state")?;
+
+    let mut names: Vec<ChildName> = Vec::new();
+    let mut any_staged = false;
+
+    while let Some((child_node_id, child_node)) = children
+        .next()
+        .await
+        .forward::<RepositoryError>("Invalid node hierarchy in revision state")?
+    {
+        if child_node.is_staged_delete() || child_node.is_discarded() {
+            continue;
+        }
+        let staged = child_node.is_staged();
+        if staged {
+            any_staged = true;
+            verify_node_name_hash(
+                repository.clone(),
+                state.clone(),
+                child_node_id,
+                child_node.name_hash,
+            )
+            .await?;
+        }
+        names.push(ChildName {
+            node_id: child_node_id,
+            name_hash: child_node.name_hash,
+            staged,
+            directory: child_node.is_directory(),
+        });
+    }
+
+    if any_staged {
+        verify_no_sibling_claims_a_staged_name(repository.clone(), state.clone(), &mut names)
+            .await?;
+    }
+
+    for child in names.iter().filter(|child| child.staged && child.directory) {
+        verify_staged_directory_recurse(repository.clone(), state.clone(), child.node_id).await?;
+    }
+
+    Ok(())
+}
+
+/// Reject a live sibling holding a name this commit publishes.
+///
+/// Sorting the chain's live children by name hash puts every namesake next to its
+/// twin, so one comparison per neighbouring pair settles the directory — against a
+/// scan of the staged names for every sibling, which is the product of the two.
+///
+/// A pair of *settled* namesakes is left alone: it came from a revision that was
+/// validated when it was published, and this commit does not republish it.
+async fn verify_no_sibling_claims_a_staged_name(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    names: &mut [ChildName],
+) -> Result<(), RepositoryError> {
+    names.sort_unstable_by_key(|child| child.name_hash);
+    for pair in names.windows(2) {
+        let [first, second] = pair else { continue };
+        if first.name_hash != second.name_hash || !(first.staged || second.staged) {
+            continue;
+        }
+        let node_path = state
+            .node_path(repository.clone(), second.node_id)
+            .await
+            .unwrap_or_default();
+        return Err(RepositoryError::internal(format!(
+            "Repository verification failed: Node {} shares a name with node {}: {node_path}",
+            second.node_id, first.node_id
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a node whose stored name the read path refuses, which no commit may publish, or whose
+/// stored name does not hash to the `name_hash` beside it.
+async fn verify_node_name_hash(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    node_id: NodeID,
+    name_hash: u64,
+) -> Result<(), RepositoryError> {
+    let block = state
+        .block_with_nametable(repository, NodeBlock::index(node_id))
+        .await
+        .forward::<RepositoryError>("Failed to deserialize repository state")?;
+    let node_name = match block.node_name_ref(node_id) {
+        Ok(node_name) => node_name,
+        Err(err) => {
+            return Err(RepositoryError::internal(format!(
+                "Repository verification failed: Node {node_id} carries a name no node may: {err}"
+            )));
+        }
+    };
+    let expected = hash::hash_string(&node_name);
+    if name_hash != expected {
+        return Err(RepositoryError::internal(format!(
+            "Repository verification failed: Node {node_id} has invalid name hash for name: {node_name} hash is {expected:x} found {name_hash:x}"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_staged_directory_recurse(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    node_id: NodeID,
+) -> Pin<Box<dyn Future<Output = Result<(), RepositoryError>> + Send>> {
+    Box::pin(verify_staged_directory(repository, state, node_id))
+}
+
+pub(crate) async fn verify(
     repository: Arc<RepositoryContext>,
     path: Option<RelativePath>,
     heal: bool,
@@ -143,8 +309,6 @@ pub async fn verify(
         .send();
 
     lore_debug!("Verifying local immutable store");
-
-    repository.immutable_store().compact_stop().await;
 
     repository
         .immutable_store()
@@ -164,11 +328,12 @@ pub async fn verify(
 
     // Check the node hierarchy
     let node_id = if let Some(path) = path {
-        let node_link = state
-            .find_node_link(repository.clone(), path.as_str())
+        state
+            .locate_node(repository.clone(), path.as_str())
             .await
-            .forward::<RepositoryError>("Invalid repository path")?;
-        node_link.node
+            .forward::<RepositoryError>("Invalid repository path")?
+            .identity()
+            .node
     } else {
         ROOT_NODE
     };
@@ -190,14 +355,7 @@ pub async fn verify(
         // Healed, serialize new staged state
         lore_info!("Serializing healed state as new staged state");
 
-        state.set_parent_self(state_current.revision());
-        state.set_revision_number(0);
-
-        if !is_staged {
-            // Force commit same revision, reset metadata
-            state.set_parent_other(Hash::default());
-            state.set_metadata_hash(Hash::default());
-        }
+        state.reparent_onto(state_current.revision());
 
         let signature = state
             .serialize(repository.clone(), token)
@@ -219,6 +377,15 @@ pub async fn verify(
     }
 
     Ok(())
+}
+
+/// Boxed version of [`verify`] for cross-crate use.
+pub fn verify_boxed(
+    repository: Arc<RepositoryContext>,
+    path: Option<RelativePath>,
+    heal: bool,
+) -> crate::BoxFuture<'static, Result<(), RepositoryError>> {
+    Box::pin(verify(repository, path, heal))
 }
 
 async fn verify_node(
@@ -323,7 +490,7 @@ async fn verify_node_single(
 
     if node_id != ROOT_NODE {
         let node_name = block
-            .node_name_ref(node_index)
+            .node_name_ref(node_id)
             .forward::<RepositoryError>("Failed to get node name")?;
         let name_hash = hash::hash_string(&node_name);
         if node.name_hash != name_hash {
@@ -416,7 +583,7 @@ fn verify_node_recurse(
     ))
 }
 
-pub async fn verify_fragment(
+pub(crate) async fn verify_fragment(
     repository: Arc<RepositoryContext>,
     args: VerifyFragmentArgs,
 ) -> Result<(), RepositoryError> {
@@ -437,6 +604,14 @@ pub async fn verify_fragment(
     } else {
         verify_fragment_remote(repository, address, args.heal).await
     }
+}
+
+/// Boxed version of [`verify_fragment`] for cross-crate use.
+pub fn verify_fragment_boxed(
+    repository: Arc<RepositoryContext>,
+    args: VerifyFragmentArgs,
+) -> crate::BoxFuture<'static, Result<(), RepositoryError>> {
+    Box::pin(verify_fragment(repository, args))
 }
 
 async fn verify_fragment_local(
@@ -571,6 +746,9 @@ async fn verify_fragment_remote(
                 },
             )
             .send();
+            if is_refusal(&e) {
+                return Err(e.forward("verifying fragment on remote"));
+            }
             Err(RepositoryError::internal(format!(
                 "Repository verification failed: {error_msg}"
             )))

@@ -7,11 +7,13 @@
 //! - [`AwsMutableStorePluginFactory`] - Creates `DynamoDB`-backed mutable stores
 //! - [`AwsLockStorePluginFactory`] - Creates `DynamoDB`-backed lock stores
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use lore_aws::clients::AwsClientBuilder;
 use lore_aws::clients::HttpClientSettings;
+use lore_aws::clients::StoreKind;
 use lore_aws::clients::TimeoutConfig;
 use lore_aws::store::immutable_store::AwsImmutableStore;
 use lore_aws::store::immutable_store::AwsImmutableStoreSettings;
@@ -26,6 +28,8 @@ use lore_base::error::PluginConfigError;
 use lore_base::error::PluginInitError;
 use lore_base::runtime::runtime;
 use lore_revision::lock::LockStore;
+use lore_revision::util::time::RetryPolicy;
+use lore_revision::util::time::RetrySettings;
 use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
 use opentelemetry_sdk::resource::ResourceDetector;
@@ -38,6 +42,7 @@ use crate::plugins::MutableStorePluginFactory;
 use crate::plugins::PluginError;
 use crate::plugins::PluginRegistry;
 
+#[lore_macro::test_pub]
 const PLUGIN_NAME: &str = "aws";
 
 // =============================================================================
@@ -55,10 +60,20 @@ pub struct AwsImmutableStorePluginConfig {
     #[serde(default)]
     pub http: HttpClientSettings,
 
+    /// The S3 client's `max_connections`, in place of the one `http` sets. The S3 and `DynamoDB`
+    /// clients each have a pool of their own, so each takes its own limit.
+    #[serde(default)]
+    pub s3_max_connections: Option<NonZeroUsize>,
+
+    /// The `DynamoDB` client's `max_connections`, in place of the one `http` sets.
+    #[serde(default)]
+    pub dynamodb_max_connections: Option<NonZeroUsize>,
+
     /// S3 bucket name for storing fragment payloads.
     pub s3_bucket: String,
 
-    /// Optional S3 endpoint URL (for `LocalStack` or other S3-compatible services).
+    /// Optional S3 endpoint URL (for `LocalStack` or other S3-compatible services). When unset,
+    /// `AWS_ENDPOINT_URL_S3` or `AWS_ENDPOINT_URL` applies.
     #[serde(default)]
     pub s3_endpoint_url: Option<String>,
 
@@ -69,10 +84,30 @@ pub struct AwsImmutableStorePluginConfig {
     /// `DynamoDB` table name for storing fragment associations.
     pub dynamodb_fragments_table: String,
 
-    /// `DynamoDB` table name for storing fragment metadata.
-    pub dynamodb_metadata_table: String,
+    /// `DynamoDB` table name for storing fragment state, where a row's presence means the hash
+    /// exists.
+    ///
+    /// Required, and deliberately without an alias: this table is its own, distinct from the one
+    /// that held fragment metadata, and which table serves it is a decision rather than something
+    /// to inherit.
+    pub dynamodb_fragment_state_table: String,
+
+    /// Optional `DynamoDB` table to read fragments from for objects written before they moved onto
+    /// the S3 object.
+    ///
+    /// Accepts the older `dynamodb_metadata_table` spelling, which is what a configuration written
+    /// before that change already points at — that table holds fragment metadata, and reading it is
+    /// exactly what it is still needed for.
+    ///
+    /// Leaving it unset declares that no object predating the change exists, so an object carrying
+    /// no metadata of its own is reported as damaged rather than described from a row that cannot
+    /// be about it. Set it only where such objects may still exist; once a backfill has given them
+    /// all their own metadata, removing it retires the fallback read.
+    #[serde(default, alias = "dynamodb_metadata_table")]
+    pub dynamodb_fragment_metadata_table: Option<String>,
 
     /// Optional `DynamoDB` endpoint URL (for `LocalStack` or other `DynamoDB`-compatible services).
+    /// When unset, `AWS_ENDPOINT_URL_DYNAMODB` or `AWS_ENDPOINT_URL` applies.
     #[serde(default)]
     pub dynamodb_endpoint_url: Option<String>,
 
@@ -88,6 +123,12 @@ pub struct AwsImmutableStorePluginConfig {
     #[serde(default = "default_slow_threshold")]
     pub dynamodb_slow_operation_threshold_millis: u64,
 
+    /// Backoff for resending the keys a `DynamoDB` batch read leaves unprocessed. `max_attempts`
+    /// counts resends; a read with keys still unprocessed after them fails as a back-off. Unset,
+    /// the client's default applies.
+    #[serde(default)]
+    pub dynamodb_unprocessed_keys_retry: Option<RetrySettings>,
+
     /// Timeout in milliseconds for AWS operations.
     #[serde(default = "default_timeout")]
     pub timeout_millis: u64,
@@ -100,6 +141,31 @@ pub struct AwsImmutableStorePluginConfig {
     /// non-AWS hostnames like `MinIO` in Docker).
     #[serde(default)]
     pub s3_force_path_style: bool,
+}
+
+impl AwsImmutableStorePluginConfig {
+    /// The settings the S3 client is built from: `http`, with `s3_max_connections` as its limit
+    /// when that is set.
+    pub fn s3_http(&self) -> HttpClientSettings {
+        with_max_connections(&self.http, self.s3_max_connections)
+    }
+
+    /// The settings the `DynamoDB` client is built from: `http`, with `dynamodb_max_connections` as
+    /// its limit when that is set.
+    pub fn dynamodb_http(&self) -> HttpClientSettings {
+        with_max_connections(&self.http, self.dynamodb_max_connections)
+    }
+}
+
+/// `http` with its `max_connections` replaced by `max_connections`, when that is set.
+fn with_max_connections(
+    http: &HttpClientSettings,
+    max_connections: Option<NonZeroUsize>,
+) -> HttpClientSettings {
+    HttpClientSettings {
+        max_connections: max_connections.or(http.max_connections),
+        ..http.clone()
+    }
 }
 
 /// Configuration for the AWS mutable store plugin.
@@ -117,6 +183,7 @@ pub struct AwsMutableStorePluginConfig {
     pub dynamodb_table: String,
 
     /// Optional `DynamoDB` endpoint URL (for `LocalStack` or other `DynamoDB`-compatible services).
+    /// When unset, `AWS_ENDPOINT_URL_DYNAMODB` or `AWS_ENDPOINT_URL` applies.
     #[serde(default)]
     pub dynamodb_endpoint_url: Option<String>,
 
@@ -131,10 +198,6 @@ pub struct AwsMutableStorePluginConfig {
     /// Timeout in milliseconds for AWS operations.
     #[serde(default = "default_timeout")]
     pub timeout_millis: u64,
-
-    /// Force write mode (bypasses some safety checks).
-    #[serde(default)]
-    pub force_write: bool,
 }
 
 /// Configuration for the AWS lock store plugin.
@@ -152,6 +215,7 @@ pub struct AwsLockStorePluginConfig {
     pub dynamodb_table: String,
 
     /// Optional `DynamoDB` endpoint URL (for `LocalStack` or other `DynamoDB`-compatible services).
+    /// When unset, `AWS_ENDPOINT_URL_DYNAMODB` or `AWS_ENDPOINT_URL` applies.
     #[serde(default)]
     pub dynamodb_endpoint_url: Option<String>,
 
@@ -162,6 +226,12 @@ pub struct AwsLockStorePluginConfig {
     /// Slow operation threshold in milliseconds for `DynamoDB` operations.
     #[serde(default = "default_slow_threshold")]
     pub dynamodb_slow_operation_threshold_millis: u64,
+
+    /// Backoff for resending the keys a `DynamoDB` batch read leaves unprocessed. `max_attempts`
+    /// counts resends; a read with keys still unprocessed after them fails as a back-off. Unset,
+    /// the client's default applies.
+    #[serde(default)]
+    pub dynamodb_unprocessed_keys_retry: Option<RetrySettings>,
 
     /// Timeout in milliseconds for AWS operations.
     #[serde(default = "default_timeout")]
@@ -222,62 +292,66 @@ impl ImmutableStorePluginFactory for AwsImmutableStorePluginFactory {
             plugin_name = plugin_name,
             s3_bucket = %plugin_config.s3_bucket,
             fragments_table = %plugin_config.dynamodb_fragments_table,
-            metadata_table = %plugin_config.dynamodb_metadata_table,
+            fragment_state_table = %plugin_config.dynamodb_fragment_state_table,
             "Creating AWS immutable store: {plugin_config:?}"
         );
 
+        let s3_http = plugin_config.s3_http();
+        let dynamodb_http = plugin_config.dynamodb_http();
+
+        // Plugin construction is a synchronous trait method. It runs once at startup, one plugin
+        // at a time, so at most one core is handed off at a time.
+        #[allow(clippy::disallowed_methods)]
         let (s3_client, dynamodb_client) = tokio::task::block_in_place(|| {
             runtime().block_on(Box::pin(async {
                 // Build S3 client
-                let s3_client = Box::pin(
-                    AwsClientBuilder::builder()
-                        .with_http_settings(&plugin_config.http)
-                        .maybe_endpoint(plugin_config.s3_endpoint_url.clone())
-                        .maybe_region(plugin_config.s3_region.clone())
-                        .with_timeout_config(
-                            TimeoutConfig::builder()
-                                .operation_timeout(Duration::from_millis(
-                                    plugin_config.timeout_millis,
-                                ))
-                                .build(),
-                        )
-                        .build_config(),
-                )
-                .await
-                .with_slow_operation_threshold(plugin_config.s3_slow_operation_threshold_millis)
-                .s3_with_path_style(plugin_config.s3_force_path_style)
-                .ensure_bucket(&plugin_config.s3_bucket)
-                .build()
-                .await
-                .map_err(|e| {
-                    PluginError::from(PluginInitError {
-                        plugin_name: plugin_name.to_string(),
-                        message: format!("Failed to create S3 client: {e}"),
-                    })
-                })?;
+                let s3_client = AwsClientBuilder::builder()
+                    .with_http_settings(&s3_http)
+                    .for_store(StoreKind::Immutable)
+                    .maybe_endpoint(plugin_config.s3_endpoint_url.clone())
+                    .maybe_region(plugin_config.s3_region.clone())
+                    .with_timeout_config(
+                        TimeoutConfig::builder()
+                            .operation_timeout(Duration::from_millis(plugin_config.timeout_millis))
+                            .build(),
+                    )
+                    .build_config()
+                    .with_slow_operation_threshold(plugin_config.s3_slow_operation_threshold_millis)
+                    .s3_with_path_style(plugin_config.s3_force_path_style)
+                    .ensure_bucket(&plugin_config.s3_bucket)
+                    .build()
+                    .await
+                    .map_err(|e| {
+                        PluginError::from(PluginInitError {
+                            plugin_name: plugin_name.to_string(),
+                            message: format!("Failed to create S3 client: {e}"),
+                        })
+                    })?;
 
                 // Build DynamoDB client
-                let dynamodb_client_builder = Box::pin(
-                    AwsClientBuilder::builder()
-                        .with_http_settings(&plugin_config.http)
-                        .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
-                        .maybe_region(plugin_config.dynamodb_region.clone())
-                        .with_timeout_config(
-                            TimeoutConfig::builder()
-                                .operation_timeout(Duration::from_millis(
-                                    plugin_config.timeout_millis,
-                                ))
-                                .build(),
-                        )
-                        .build_config(),
-                )
-                .await
-                .with_slow_operation_threshold(
-                    plugin_config.dynamodb_slow_operation_threshold_millis,
-                )
-                .dynamodb()
-                .ensure_table(&plugin_config.dynamodb_fragments_table)
-                .ensure_table(&plugin_config.dynamodb_metadata_table);
+                let dynamodb_client_builder = AwsClientBuilder::builder()
+                    .with_http_settings(&dynamodb_http)
+                    .for_store(StoreKind::Immutable)
+                    .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
+                    .maybe_region(plugin_config.dynamodb_region.clone())
+                    .with_timeout_config(
+                        TimeoutConfig::builder()
+                            .operation_timeout(Duration::from_millis(plugin_config.timeout_millis))
+                            .build(),
+                    )
+                    .build_config()
+                    .with_slow_operation_threshold(
+                        plugin_config.dynamodb_slow_operation_threshold_millis,
+                    )
+                    .maybe_unprocessed_keys_retry(
+                        plugin_config
+                            .dynamodb_unprocessed_keys_retry
+                            .as_ref()
+                            .map(RetryPolicy::from),
+                    )
+                    .dynamodb()
+                    .ensure_table(&plugin_config.dynamodb_fragments_table)
+                    .ensure_table(&plugin_config.dynamodb_fragment_state_table);
 
                 let dynamodb_client =
                     Box::pin(dynamodb_client_builder.build())
@@ -304,7 +378,8 @@ impl ImmutableStorePluginFactory for AwsImmutableStorePluginFactory {
 
         let dynamodb_settings = DynamoDbImmutableStoreSettings {
             fragments_table_name: plugin_config.dynamodb_fragments_table,
-            metadata_table_name: plugin_config.dynamodb_metadata_table,
+            fragment_state_table_name: plugin_config.dynamodb_fragment_state_table,
+            fragment_metadata_table_name: plugin_config.dynamodb_fragment_metadata_table,
             endpoint_url: plugin_config.dynamodb_endpoint_url,
             region: plugin_config.dynamodb_region,
             slow_operation_threshold_millis: plugin_config.dynamodb_slow_operation_threshold_millis,
@@ -351,7 +426,7 @@ impl MutableStorePluginFactory for AwsMutableStorePluginFactory {
     fn create(
         &self,
         config: &toml::Value,
-        immutable_store: Arc<dyn ImmutableStore>,
+        _immutable_store: Arc<dyn ImmutableStore>,
     ) -> Result<Arc<dyn MutableStore>, PluginError> {
         let plugin_name = self.name();
 
@@ -370,28 +445,27 @@ impl MutableStorePluginFactory for AwsMutableStorePluginFactory {
             "Creating AWS mutable store: {plugin_config:?}"
         );
 
+        // Plugin construction is a synchronous trait method. It runs once at startup, one plugin
+        // at a time, so at most one core is handed off at a time.
+        #[allow(clippy::disallowed_methods)]
         let dynamodb_client = tokio::task::block_in_place(|| {
             runtime().block_on(Box::pin(async {
-                let builder = Box::pin(
-                    AwsClientBuilder::builder()
-                        .with_http_settings(&plugin_config.http)
-                        .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
-                        .maybe_region(plugin_config.dynamodb_region.clone())
-                        .with_timeout_config(
-                            TimeoutConfig::builder()
-                                .operation_timeout(Duration::from_millis(
-                                    plugin_config.timeout_millis,
-                                ))
-                                .build(),
-                        )
-                        .build_config(),
-                )
-                .await
-                .with_slow_operation_threshold(
-                    plugin_config.dynamodb_slow_operation_threshold_millis,
-                )
-                .dynamodb()
-                .ensure_table(&plugin_config.dynamodb_table);
+                let builder = AwsClientBuilder::builder()
+                    .with_http_settings(&plugin_config.http)
+                    .for_store(StoreKind::Mutable)
+                    .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
+                    .maybe_region(plugin_config.dynamodb_region.clone())
+                    .with_timeout_config(
+                        TimeoutConfig::builder()
+                            .operation_timeout(Duration::from_millis(plugin_config.timeout_millis))
+                            .build(),
+                    )
+                    .build_config()
+                    .with_slow_operation_threshold(
+                        plugin_config.dynamodb_slow_operation_threshold_millis,
+                    )
+                    .dynamodb()
+                    .ensure_table(&plugin_config.dynamodb_table);
 
                 Box::pin(builder.build()).await.map_err(|e| {
                     PluginError::from(PluginInitError {
@@ -411,10 +485,9 @@ impl MutableStorePluginFactory for AwsMutableStorePluginFactory {
             timeout_millis: plugin_config.timeout_millis,
         };
 
-        let store_settings =
-            AwsMutableStoreSettings::new(dynamodb_settings, plugin_config.force_write);
+        let store_settings = AwsMutableStoreSettings::new(dynamodb_settings);
 
-        let store = AwsMutableStore::new(dynamodb_client, &store_settings, immutable_store);
+        let store = AwsMutableStore::new(dynamodb_client, &store_settings);
 
         Ok(Arc::new(store))
     }
@@ -461,28 +534,33 @@ impl LockStorePluginFactory for AwsLockStorePluginFactory {
             "Creating DynamoDB lock store: {plugin_config:?}"
         );
 
+        // Plugin construction is a synchronous trait method. It runs once at startup, one plugin
+        // at a time, so at most one core is handed off at a time.
+        #[allow(clippy::disallowed_methods)]
         let dynamodb_client = tokio::task::block_in_place(|| {
             runtime().block_on(async {
-                let builder = Box::pin(
-                    AwsClientBuilder::builder()
-                        .with_http_settings(&plugin_config.http)
-                        .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
-                        .maybe_region(plugin_config.dynamodb_region.clone())
-                        .with_timeout_config(
-                            TimeoutConfig::builder()
-                                .operation_timeout(Duration::from_millis(
-                                    plugin_config.timeout_millis,
-                                ))
-                                .build(),
-                        )
-                        .build_config(),
-                )
-                .await
-                .with_slow_operation_threshold(
-                    plugin_config.dynamodb_slow_operation_threshold_millis,
-                )
-                .dynamodb()
-                .ensure_table(&plugin_config.dynamodb_table);
+                let builder = AwsClientBuilder::builder()
+                    .with_http_settings(&plugin_config.http)
+                    .for_store(StoreKind::Lock)
+                    .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
+                    .maybe_region(plugin_config.dynamodb_region.clone())
+                    .with_timeout_config(
+                        TimeoutConfig::builder()
+                            .operation_timeout(Duration::from_millis(plugin_config.timeout_millis))
+                            .build(),
+                    )
+                    .build_config()
+                    .with_slow_operation_threshold(
+                        plugin_config.dynamodb_slow_operation_threshold_millis,
+                    )
+                    .maybe_unprocessed_keys_retry(
+                        plugin_config
+                            .dynamodb_unprocessed_keys_retry
+                            .as_ref()
+                            .map(RetryPolicy::from),
+                    )
+                    .dynamodb()
+                    .ensure_table(&plugin_config.dynamodb_table);
 
                 Box::pin(builder.build()).await.map_err(|e| {
                     PluginError::from(PluginInitError {
@@ -521,195 +599,3 @@ pub fn register(registry: &mut PluginRegistry) {
 // =============================================================================
 // Tests
 // =============================================================================
-
-#[cfg(test)]
-mod tests {
-    use tokio::runtime::Handle;
-
-    use super::*;
-
-    #[test]
-    fn test_immutable_store_factory_name() {
-        let factory = AwsImmutableStorePluginFactory;
-        assert_eq!(factory.name(), PLUGIN_NAME);
-    }
-
-    #[test]
-    fn test_mutable_store_factory_name() {
-        let factory = AwsMutableStorePluginFactory;
-        assert_eq!(factory.name(), PLUGIN_NAME);
-    }
-
-    #[test]
-    fn test_lock_store_factory_name() {
-        let factory = AwsLockStorePluginFactory;
-        assert_eq!(factory.name(), PLUGIN_NAME);
-    }
-
-    #[tokio::test]
-    async fn test_register_adds_aws_resource_detector() {
-        let mut registry = PluginRegistry::new();
-        register(&mut registry);
-
-        // The module registers a single AWS resource detector, independent of
-        // its three store factories.
-        assert_eq!(registry.resource_detectors(Handle::current()).len(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_immutable_store_config_parsing_error() {
-        let factory = AwsImmutableStorePluginFactory;
-
-        // Invalid config - missing required fields
-        let config = toml::Value::Table(toml::map::Map::new());
-        let result = factory.validate_config(&config);
-
-        let err = result.expect_err("should fail");
-        let config_err = err
-            .as_plugin_config_error()
-            .expect("should be PluginConfigError");
-        assert_eq!(config_err.plugin_name, PLUGIN_NAME);
-        assert!(config_err.message.contains("Failed to deserialize"));
-    }
-
-    #[tokio::test]
-    async fn test_mutable_store_config_parsing_error() {
-        let factory = AwsMutableStorePluginFactory;
-
-        // Invalid config - missing required fields
-        let config = toml::Value::Table(toml::map::Map::new());
-        let result = factory.validate_config(&config);
-
-        let err = result.expect_err("should fail");
-        let config_err = err
-            .as_plugin_config_error()
-            .expect("should be PluginConfigError");
-        assert_eq!(config_err.plugin_name, PLUGIN_NAME);
-        assert!(config_err.message.contains("Failed to deserialize"));
-    }
-
-    #[tokio::test]
-    async fn test_lock_store_config_parsing_error() {
-        let factory = AwsLockStorePluginFactory;
-
-        // Invalid config - missing required fields
-        let config = toml::Value::Table(toml::map::Map::new());
-        let result = factory.validate_config(&config);
-
-        let err = result.expect_err("should fail");
-        let config_err = err
-            .as_plugin_config_error()
-            .expect("should be PluginConfigError");
-        assert_eq!(config_err.plugin_name, PLUGIN_NAME);
-        assert!(config_err.message.contains("Failed to deserialize"));
-    }
-
-    #[tokio::test]
-    async fn test_register_adds_all_plugins() {
-        let mut registry = PluginRegistry::new();
-        register(&mut registry);
-
-        let immutable_plugins = registry.list_immutable_store_plugins();
-        assert!(
-            immutable_plugins.contains(&PLUGIN_NAME.to_string()),
-            "Expected 'aws' in immutable store plugins, found: {immutable_plugins:?}"
-        );
-
-        let mutable_plugins = registry.list_mutable_store_plugins();
-        assert!(
-            mutable_plugins.contains(&PLUGIN_NAME.to_string()),
-            "Expected 'aws' in mutable store plugins, found: {mutable_plugins:?}"
-        );
-
-        let lock_plugins = registry.list_lock_store_plugins();
-        assert!(
-            lock_plugins.contains(&PLUGIN_NAME.to_string()),
-            "Expected 'dynamodb' in lock store plugins, found: {lock_plugins:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_config_deserialization_with_all_fields() {
-        let config_str = r#"
-            s3_bucket = "test-bucket"
-            s3_endpoint_url = "http://localhost:4566"
-            s3_region = "us-east-1"
-            dynamodb_fragments_table = "fragments"
-            dynamodb_metadata_table = "metadata"
-            dynamodb_endpoint_url = "http://localhost:4566"
-            dynamodb_region = "us-east-1"
-            s3_slow_operation_threshold_millis = 1000
-            dynamodb_slow_operation_threshold_millis = 500
-            timeout_millis = 3000
-            force_write = true
-        "#;
-
-        let config: toml::Value = toml::from_str(config_str).unwrap();
-        let plugin_config: AwsImmutableStorePluginConfig = config.try_into().unwrap();
-
-        assert_eq!(plugin_config.s3_bucket, "test-bucket");
-        assert_eq!(
-            plugin_config.s3_endpoint_url,
-            Some("http://localhost:4566".to_string())
-        );
-        assert_eq!(plugin_config.s3_region, Some("us-east-1".to_string()));
-        assert_eq!(plugin_config.dynamodb_fragments_table, "fragments");
-        assert_eq!(plugin_config.dynamodb_metadata_table, "metadata");
-        assert_eq!(
-            plugin_config.dynamodb_endpoint_url,
-            Some("http://localhost:4566".to_string())
-        );
-        assert_eq!(plugin_config.dynamodb_region, Some("us-east-1".to_string()));
-        assert_eq!(plugin_config.s3_slow_operation_threshold_millis, 1000);
-        assert_eq!(plugin_config.dynamodb_slow_operation_threshold_millis, 500);
-        assert_eq!(plugin_config.timeout_millis, 3000);
-        assert!(plugin_config.force_write);
-    }
-
-    #[tokio::test]
-    async fn test_config_deserialization_with_defaults() {
-        let config_str = r#"
-            s3_bucket = "test-bucket"
-            dynamodb_fragments_table = "fragments"
-            dynamodb_metadata_table = "metadata"
-        "#;
-
-        let config: toml::Value = toml::from_str(config_str).unwrap();
-        let plugin_config: AwsImmutableStorePluginConfig = config.try_into().unwrap();
-
-        assert_eq!(plugin_config.s3_bucket, "test-bucket");
-        assert!(plugin_config.s3_endpoint_url.is_none());
-        assert!(plugin_config.s3_region.is_none());
-        assert_eq!(plugin_config.dynamodb_fragments_table, "fragments");
-        assert_eq!(plugin_config.dynamodb_metadata_table, "metadata");
-        assert!(plugin_config.dynamodb_endpoint_url.is_none());
-        assert!(plugin_config.dynamodb_region.is_none());
-        assert_eq!(plugin_config.s3_slow_operation_threshold_millis, u64::MAX);
-        assert_eq!(
-            plugin_config.dynamodb_slow_operation_threshold_millis,
-            u64::MAX
-        );
-        assert_eq!(plugin_config.timeout_millis, 5000);
-        assert!(!plugin_config.force_write);
-    }
-
-    #[tokio::test]
-    async fn test_lock_store_config_error_includes_field_name() {
-        let factory = AwsLockStorePluginFactory;
-
-        // Empty config - missing required 'dynamodb_table' field
-        let config = toml::Value::Table(toml::map::Map::new());
-        let result = factory.validate_config(&config);
-
-        let err = result.expect_err("should fail");
-        let config_err = err
-            .as_plugin_config_error()
-            .expect("should be PluginConfigError");
-        assert_eq!(config_err.plugin_name, PLUGIN_NAME);
-        assert!(
-            config_err.message.contains("dynamodb_table"),
-            "Error message should mention the missing field 'dynamodb_table', got: {}",
-            config_err.message
-        );
-    }
-}

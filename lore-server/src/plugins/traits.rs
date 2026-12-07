@@ -15,6 +15,7 @@ use lore_base::error::PluginConfigError;
 use lore_base::error::PluginInitError;
 use lore_base::error::PluginNotFound;
 use lore_error_set::prelude::*;
+use lore_revision::cluster::self_address::SelfAddress;
 use lore_revision::cluster::topology::Topology;
 use lore_revision::lock::LockStore;
 use lore_revision::notification::NotificationSender;
@@ -121,6 +122,14 @@ pub trait MutableStorePluginFactory: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
+/// Server settings a topology plugin factory receives beside its own `[plugins.<name>]` table.
+#[derive(Clone, Debug)]
+pub struct TopologyPluginContext {
+    /// This server's own address, from `[topology] self_address`. The topology leaves the
+    /// peer at this address and port out of its peer list.
+    pub self_address: SelfAddress,
+}
+
 /// Factory trait for creating topology discovery instances.
 ///
 /// Implementations of this trait are responsible for creating configured
@@ -146,6 +155,7 @@ pub trait TopologyPluginFactory: Send + Sync {
     ///
     /// # Arguments
     /// * `config` - TOML configuration value for this plugin
+    /// * `context` - Server settings the topology needs beside its own configuration
     ///
     /// # Returns
     /// An `Arc<dyn Topology>` on success, or a `PluginError` on failure.
@@ -153,7 +163,11 @@ pub trait TopologyPluginFactory: Send + Sync {
     /// # Errors
     /// * [`PluginError::PluginConfigError`] - Configuration parsing/validation failed
     /// * [`PluginError::PluginInitError`] - Topology initialization failed
-    fn create(&self, config: &toml::Value) -> Result<Arc<dyn Topology + Send + Sync>, PluginError>;
+    fn create(
+        &self,
+        config: &toml::Value,
+        context: &TopologyPluginContext,
+    ) -> Result<Arc<dyn Topology + Send + Sync>, PluginError>;
 
     /// Returns the unique name of this plugin.
     ///
@@ -277,64 +291,4 @@ pub trait NotificationPluginFactory: Send + Sync {
     /// This name is used to identify the plugin in configuration files
     /// and error messages.
     fn name(&self) -> &'static str;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_plugin_error_not_found_display() {
-        let err: PluginError = PluginNotFound {
-            plugin_name: "test_plugin".to_string(),
-            available_plugins: vec!["available1".to_string(), "available2".to_string()],
-        }
-        .into();
-        assert!(err.is_plugin_not_found());
-        let msg = err.to_string();
-        assert!(msg.contains("test_plugin"));
-        assert!(msg.contains("not found"));
-        assert!(msg.contains("available1"));
-        assert!(msg.contains("available2"));
-    }
-
-    #[test]
-    fn test_plugin_error_not_found_empty_list() {
-        let err: PluginError = PluginNotFound {
-            plugin_name: "test_plugin".to_string(),
-            available_plugins: vec![],
-        }
-        .into();
-        let msg = err.to_string();
-        assert!(msg.contains("test_plugin"));
-        assert!(msg.contains("none"));
-    }
-
-    #[test]
-    fn test_plugin_error_config_display() {
-        let err: PluginError = PluginConfigError {
-            plugin_name: "test_plugin".to_string(),
-            message: "missing field 'path'".to_string(),
-        }
-        .into();
-        assert!(err.is_plugin_config_error());
-        let msg = err.to_string();
-        assert!(msg.contains("test_plugin"));
-        assert!(msg.contains("configuration error"));
-        assert!(msg.contains("missing field 'path'"));
-    }
-
-    #[test]
-    fn test_plugin_error_init_display() {
-        let err: PluginError = PluginInitError {
-            plugin_name: "test_plugin".to_string(),
-            message: "failed to connect to database".to_string(),
-        }
-        .into();
-        assert!(err.is_plugin_init_error());
-        let msg = err.to_string();
-        assert!(msg.contains("test_plugin"));
-        assert!(msg.contains("initialization failed"));
-        assert!(msg.contains("failed to connect to database"));
-    }
 }

@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::env;
+use std::num::NonZeroU8;
+use std::num::NonZeroU64;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use config::Config;
 use lore_base::runtime::TokioSettings;
@@ -11,18 +16,27 @@ use lore_revision::branch::CachedRevisionItem;
 use lore_revision::branch::CachedRevisionListHeader;
 use lore_revision::branch::DEFAULT_HISTORY_STEP_SIZE;
 use lore_revision::environment::EnvironmentConfig;
+use lore_revision::store::composite::ReadReplicaSelection;
 use lore_revision::util::time::RetrySettings;
 use lore_storage::hash;
 use lore_storage::hash::StringHash;
 use lore_telemetry::TelemetryConfig;
 use lore_telemetry::TraceConfigError;
+use lore_transport::quic::client::CongestionAlgorithm;
 use serde::Deserialize;
 
 use crate::auth::jwk::JWKServiceSettings;
+use crate::auth::jwk::is_issuer_url;
+use crate::authnz::repository_authorizer::AuthorizerSelection;
+use crate::authnz::repository_authorizer::select_repository_authorizer;
+use crate::authnz::repository_catalog::select_repository_catalog;
 use crate::grpc::server::FeatureSettings;
 use crate::grpc::server::GrpcPublicServicesSettings;
 use crate::hooks::HookSettings;
 use crate::quic::client_monitor::default_quic_client_monitor_interval_secs;
+use crate::quic::initial_cwnd::DEFAULT_PEER_INITIAL_CWND_BYTES;
+use crate::quic::initial_cwnd::InitialCwndBytes;
+use crate::quic::initial_cwnd::default_peer_initial_cwnd_bytes;
 use crate::store::replica_factory::ReplicaFactorySettings;
 use crate::tls::CertificateSettings;
 use crate::topology::TopologySettings;
@@ -162,6 +176,7 @@ impl Settings {
         let settings: Settings = settings.try_deserialize()?;
         validate_trace_config(&settings)?;
         validate_feature_config(&settings)?;
+        validate_auth_config(&settings)?;
         let settings_string = format!("{settings:?}");
         let settings_hash = hash::hash_string(&settings_string);
 
@@ -172,6 +187,164 @@ impl Settings {
     }
 }
 
+/// Missing `jwt_issuer` / `jwt_audience` under `[server.auth]` fails
+/// deserialization. Calls repository authorizer selection logic to verify
+/// that the configuration combination is valid for authorization.
+#[lore_macro::test_pub]
+fn validate_auth_config(settings: &Settings) -> Result<(), config::ConfigError> {
+    let auth = settings.server.auth.as_ref();
+    let auth_url = settings
+        .environment
+        .as_ref()
+        .and_then(|environment| environment.endpoint.as_ref())
+        .and_then(|endpoint| endpoint.auth_url.as_deref());
+    let user_url = settings
+        .environment
+        .as_ref()
+        .and_then(|environment| environment.endpoint.as_ref())
+        .and_then(|endpoint| endpoint.user_url.as_deref());
+    // Run the authorizer and catalog selection at load, so a refused pairing
+    // bails here, before any initialization, instead of at server startup.
+    let authorizer = select_repository_authorizer(auth, auth_url)
+        .map_err(|err| config::ConfigError::Message(err.to_string()))?;
+    select_repository_catalog(auth, auth_url, user_url)
+        .map_err(|err| config::ConfigError::Message(err.to_string()))?;
+    let Some(auth) = auth else {
+        return Ok(());
+    };
+    if settings.server.trust_unsigned_identity {
+        return Err(config::ConfigError::Message(
+            "server.trust_unsigned_identity applies only to a server without [server.auth]"
+                .to_string(),
+        ));
+    }
+    if auth.jwt_issuer.is_empty() {
+        return Err(config::ConfigError::Message(
+            "server.auth.jwt_issuer must not be empty".to_string(),
+        ));
+    }
+    if auth.jwt_audience.is_empty() {
+        return Err(config::ConfigError::Message(
+            "server.auth.jwt_audience must not be empty".to_string(),
+        ));
+    }
+    if let Some(accepted) = auth.jwt_typ.as_ref() {
+        if accepted.is_empty() {
+            return Err(config::ConfigError::Message(
+                "server.auth.jwt_typ must name at least one type. Omit it to skip the check."
+                    .to_string(),
+            ));
+        }
+        if accepted
+            .iter()
+            .any(|typ| typ.is_empty() || typ.chars().any(char::is_whitespace))
+        {
+            return Err(config::ConfigError::Message(
+                "server.auth.jwt_typ entries must be media types: not empty, no whitespace"
+                    .to_string(),
+            ));
+        }
+    }
+    if !auth.resource_id_template.contains(PARTITION_PLACEHOLDER) {
+        return Err(config::ConfigError::Message(format!(
+            "server.auth.resource_id_template must contain {PARTITION_PLACEHOLDER}, which stands \
+             for the partition ID"
+        )));
+    }
+    validate_oidc_config(auth, authorizer)
+}
+
+/// Where a partition template puts the partition ID.
+const PARTITION_PLACEHOLDER: &str = "{id}";
+
+/// Tier 1 and Tier 2 have no login path besides OIDC, so they require
+/// `[server.auth.oidc]`. If grpc auth service is configured, it is optional.
+fn validate_oidc_config(
+    auth: &AuthSettings,
+    selection: AuthorizerSelection,
+) -> Result<(), config::ConfigError> {
+    let error = |message: &str| Err(config::ConfigError::Message(message.to_string()));
+    let Some(oidc) = auth.oidc.as_ref() else {
+        return match selection {
+            AuthorizerSelection::GlobalGrants | AuthorizerSelection::ResourceGrants => error(
+                "[server.auth] without [environment.endpoint] auth_url authorizes OIDC tokens, \
+                 so clients need [server.auth.oidc] to log in.",
+            ),
+            AuthorizerSelection::AllowAll | AuthorizerSelection::AuthClient => Ok(()),
+        };
+    };
+    if !auth
+        .jwt_issuer
+        .first()
+        .is_some_and(|issuer| is_issuer_url(issuer))
+    {
+        return error(
+            "server.auth.oidc requires the first server.auth.jwt_issuer entry to be the \
+             provider's issuer URL",
+        );
+    }
+    if oidc.client_id.is_empty() {
+        return error("server.auth.oidc.client_id must not be empty");
+    }
+    let is_set = |value: &Option<String>| value.as_ref().is_some_and(|value| !value.is_empty());
+    let has_template = match (
+        is_set(&oidc.resource_template),
+        is_set(&oidc.scope_template),
+    ) {
+        (true, true) => {
+            return error(
+                "server.auth.oidc.resource_template and server.auth.oidc.scope_template are \
+                 both set. Set one",
+            );
+        }
+        (resource, scope) => resource || scope,
+    };
+    for (setting, template) in [
+        (
+            "server.auth.oidc.resource_template",
+            &oidc.resource_template,
+        ),
+        ("server.auth.oidc.scope_template", &oidc.scope_template),
+    ] {
+        if is_set(template)
+            && !template
+                .as_deref()
+                .is_some_and(|template| template.contains(PARTITION_PLACEHOLDER))
+        {
+            return error(&format!(
+                "{setting} must contain {PARTITION_PLACEHOLDER}, which stands for the partition ID"
+            ));
+        }
+    }
+    if oidc
+        .token_exchange_issuer
+        .as_deref()
+        .filter(|issuer| !issuer.is_empty())
+        .is_some_and(|issuer| !is_issuer_url(issuer))
+    {
+        return error("server.auth.oidc.token_exchange_issuer must be an http or https issuer URL");
+    }
+    if is_set(&oidc.token_exchange_issuer) && !has_template {
+        return error(
+            "server.auth.oidc.token_exchange_issuer is set without \
+             server.auth.oidc.resource_template or server.auth.oidc.scope_template",
+        );
+    }
+    match (selection, has_template) {
+        (AuthorizerSelection::ResourceGrants, false) => error(
+            "server.auth.resource_claim authorizes per partition, but neither \
+             server.auth.oidc.resource_template nor server.auth.oidc.scope_template is set, so \
+             clients never ask for partition-scoped tokens. Set one, or remove resource_claim",
+        ),
+        (AuthorizerSelection::GlobalGrants, true) => error(
+            "server.auth.oidc.resource_template or server.auth.oidc.scope_template is set, but \
+             without server.auth.resource_claim the server never reads partition-scoped tokens. \
+             Set resource_claim, or remove the template",
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn validate_trace_config(settings: &Settings) -> Result<(), config::ConfigError> {
     if let Some(traces) = settings.telemetry.as_ref().and_then(|t| t.traces.as_ref()) {
         traces.validate().map_err(trace_config_error_to_config)?;
@@ -179,12 +352,34 @@ fn validate_trace_config(settings: &Settings) -> Result<(), config::ConfigError>
     Ok(())
 }
 
-/// A cached revision-list blob is a single `CachedRevisionListHeader`
-/// followed by `history_step_size` packed `CachedRevisionItem`s. The
-/// whole blob is written to the immutable store as one fragment, so it
-/// must fit strictly under `FRAGMENT_SIZE_THRESHOLD` — otherwise pushes
-/// would silently fail to materialize cache entries.
+/// Checks the bounds of the `[feature]` settings that their types cannot express.
+#[lore_macro::test_pub]
 fn validate_feature_config(settings: &Settings) -> Result<(), config::ConfigError> {
+    let share_window = settings
+        .feature
+        .as_ref()
+        .map(crate::grpc::server::FeatureSettings::branch_list_share_window);
+    let max_share_window = crate::grpc::revision::v1::branch_list::MAX_BRANCH_LIST_SHARE_WINDOW;
+    if share_window.is_some_and(|window| window > max_share_window) {
+        return Err(config::ConfigError::Message(format!(
+            "feature.branch_list_share_window_millis must be at most {}",
+            max_share_window.as_millis(),
+        )));
+    }
+    let lookups_in_flight = settings
+        .feature
+        .as_ref()
+        .and_then(|f| f.branch_push_max_fragment_lookups_in_flight);
+    // Each push's limit becomes a semaphore's permits, and a semaphore holds no more.
+    if lookups_in_flight.is_some_and(|limit| limit.get() > tokio::sync::Semaphore::MAX_PERMITS) {
+        return Err(config::ConfigError::Message(format!(
+            "feature.branch_push_max_fragment_lookups_in_flight must be at most {}",
+            tokio::sync::Semaphore::MAX_PERMITS,
+        )));
+    }
+    // A cached revision-list blob is one header followed by `history_step_size` packed items,
+    // written to the immutable store as one fragment. A blob that does not fit strictly under the
+    // fragment threshold is never stored, so pushes would silently stop filling the cache.
     let history_step_size = settings
         .feature
         .as_ref()
@@ -205,25 +400,170 @@ fn validate_feature_config(settings: &Settings) -> Result<(), config::ConfigErro
 }
 
 fn trace_config_error_to_config(err: TraceConfigError) -> config::ConfigError {
-    if let Some(out_of_range) = err.as_out_of_range() {
-        return config::ConfigError::Message(format!(
-            "telemetry.traces.{} value {} is outside [0.0, 1.0]",
-            out_of_range.field, out_of_range.value
-        ));
+    match err {
+        TraceConfigError::OutOfRange { field, value } => config::ConfigError::Message(format!(
+            "telemetry.traces.{field} value {value} is outside [0.0, 1.0]"
+        )),
     }
-    config::ConfigError::Message(format!("telemetry.traces validation failed: {err}"))
 }
 
 ///
 /// Server-related settings
 ///
 
+#[serde_with::serde_as]
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct AuthSettings {
+    /// Optional JWK override. Verification is enabled by `[server.auth]`.
+    /// If this or its `endpoint` is absent, the JWKS endpoint is
+    /// resolved through OIDC discovery against `jwt_issuer`.
     pub jwk: Option<JWKServiceSettings>,
-    pub jwt_audience: Option<Vec<String>>,
-    pub jwt_issuer: Option<String>,
+    /// The accepted `aud` values.
+    pub jwt_audience: Vec<String>,
+    /// The accepted `iss` values. A bare string still parses, so existing
+    /// configs need no edit. Two entries is for the length of an issuer's
+    /// cutover — accepting tokens minted under both the old and the new `iss`
+    /// while they are both in flight — and one entry otherwise. The list is not
+    /// for discovering several providers: discovery resolves against the first
+    /// entry, and two entries with different discovery documents is a
+    /// configuration error.
+    #[serde_as(as = "serde_with::OneOrMany<_, serde_with::formats::PreferMany>")]
+    pub jwt_issuer: Vec<String>,
+    /// The accepted `typ` header values, as a bare string or a list. Absent,
+    /// the header is not checked, which every token the legacy auth service
+    /// issues needs. `"at+jwt"` is the RFC 9068 §4 rule. Values compare as
+    /// media types: case-insensitively, and with or without the
+    /// `application/` prefix.
+    #[serde_as(as = "Option<serde_with::OneOrMany<_, serde_with::formats::PreferMany>>")]
+    #[serde(default)]
+    pub jwt_typ: Option<Vec<String>>,
+    /// Dotted path of the JWT claim carrying the caller's allowed actions.
+    pub permission_claim: Option<String>,
+    /// Tier 1 only: the actions every token holder gets, added to whatever
+    /// `permission_claim` carries and to `read`, which any token implies.
+    /// Absent means `["write"]`. Read
+    /// through [`AuthSettings::implicit_actions`]; `None` is kept distinct so
+    /// startup can refuse an explicit value that would do nothing.
+    pub implicit_actions: Option<Vec<crate::authnz::repository_authorizer::Action>>,
+    /// Dotted path of the claim carrying per-repository resource grants.
+    /// If this is set, enables the granular `ResourceGrantsAuthorizer`.
+    pub resource_claim: Option<String>,
+    /// The field inside each resource entry naming the resource, for
+    /// providers whose entry shape cannot be changed (Keycloak's UMA
+    /// `permissions` entries carry `rsname`, for example).
+    #[serde(default = "AuthSettings::default_resource_id_claim")]
+    pub resource_id_claim: String,
+    /// Template that renders a repository id into the corresponding resource
+    /// name.
+    #[serde(default = "AuthSettings::default_resource_id_template")]
+    pub resource_id_template: String,
+    /// The resource name that matches every repository.
+    #[serde(default = "AuthSettings::default_resource_wildcard")]
+    pub resource_wildcard: String,
+    /// What the repository listing answers for an authenticated caller with
+    /// no explicit grant. Gates listing of the IDs only, never grants
+    /// access to the contents. Consulted by the `baseline` catalog only.
+    #[serde(default)]
+    pub baseline_access: BaselineAccess,
+    /// Which catalog answers the repository listing. Absent: `user_service`
+    /// when `[environment.endpoint] user_url` is set, else `auth_service`
+    /// when `auth_url` is set, `baseline` otherwise.
+    pub repository_catalog: Option<RepositoryCatalogMode>,
+    /// The `UrcAuthApi` endpoint the `auth_service` catalog asks. Absent:
+    /// `[environment.endpoint] auth_url`.
+    pub repository_catalog_url: Option<String>,
+    /// OIDC provider settings advertised for clients.
+    pub oidc: Option<OidcSettings>,
+}
+
+/// What the environment service advertises about the OIDC provider,
+/// beyond what the server reads from `jwt_issuer`'s discovery document and the
+/// rest of `[server.auth]`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct OidcSettings {
+    /// The public client ID clients present to the provider.
+    pub client_id: String,
+    /// Default scopes clients request at an interactive (device) login.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Scopes clients request with the client credentials grant, for a provider that adds
+    /// the claims Lore reads only for a requested scope. Empty requests none.
+    #[serde(default)]
+    pub client_credentials_scopes: Vec<String>,
+    /// Whether a client should default to OIDC login or use gRPC auth at
+    /// at `[environment.endpoint] auth_url`.
+    #[serde(default)]
+    pub preferred: bool,
+    /// Template string for mapping a partition as an RFC 8707 resource, with
+    /// `{id}` standing for the partition ID. Tier 2.
+    pub resource_template: Option<String>,
+    /// Template string for mapping a partition as a scope value, with
+    /// `{id}` standing for the partition ID. Tier 2.
+    pub scope_template: Option<String>,
+    /// The issuer of the RFC 8693 token-exchange endpoint, if using a separate
+    /// token service. If not set, uses the first `jwt_issuer` entry. Tier 2.
+    pub token_exchange_issuer: Option<String>,
+}
+
+impl AuthSettings {
+    /// The `[server.auth.oidc]` `token_exchange_issuer` when it names an issuer `jwt_issuer`
+    /// doesn't: a separate token service, whose tokens are verified against its own keys.
+    pub fn separate_exchange_issuer(&self) -> Option<&str> {
+        let issuer = self
+            .oidc
+            .as_ref()?
+            .token_exchange_issuer
+            .as_deref()
+            .filter(|issuer| !issuer.is_empty())?;
+        (!self.jwt_issuer.iter().any(|accepted| accepted == issuer)).then_some(issuer)
+    }
+
+    pub fn implicit_actions(&self) -> Vec<crate::authnz::repository_authorizer::Action> {
+        self.implicit_actions
+            .clone()
+            .unwrap_or_else(|| vec![crate::authnz::repository_authorizer::Action::Write])
+    }
+
+    fn default_resource_id_template() -> String {
+        crate::auth::jwt::DEFAULT_RESOURCE_ID_TEMPLATE.to_string()
+    }
+
+    fn default_resource_id_claim() -> String {
+        "resource_id".to_string()
+    }
+
+    fn default_resource_wildcard() -> String {
+        crate::auth::jwt::DEFAULT_RESOURCE_WILDCARD.to_string()
+    }
+}
+
+/// What `list_repositories` answers for an authenticated caller holding no
+/// explicit grant.
+#[derive(Copy, Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineAccess {
+    /// Every partition the server holds is listed. Opt-in: it discloses
+    /// partition identifiers to every authenticated caller.
+    Reachable,
+    /// Nothing is listed without a grant. The default, so the disclosing
+    /// option is an explicit choice.
+    #[default]
+    Denied,
+}
+
+/// Which catalog answers the repository listing.
+#[derive(Copy, Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RepositoryCatalogMode {
+    /// Answer per `baseline_access` from the server's own store.
+    Baseline,
+    /// Ask a `UrcAuthApi` service's `LookupUserPermissions`, forwarding the
+    /// caller's token.
+    AuthService,
+    /// Ask `RepositoryList` on the `lore.user.v1.RepositoryRegistryService`
+    /// at `[environment.endpoint] user_url`, forwarding the caller's token.
+    UserService,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -240,6 +580,12 @@ pub struct GrpcSettings {
     /// Keep below the ALB timeout to ensure we gracefully observe stuck requests
     /// rather than clients receive a 504 response from the ALB
     pub request_handler_timeout_seconds: u64,
+    /// Ceiling on the partition-access authorization check that precedes a
+    /// handler, covering the online authorizer call it may make. Sized for
+    /// reaching the authorizer rather than for a whole request, so it is well
+    /// below `request_handler_timeout_seconds`.
+    #[serde(default = "default_authorization_timeout_seconds")]
+    pub authorization_timeout_seconds: u64,
     /// Require client certificates (mTLS): `true` demands a full mTLS triple,
     /// `false` accepts unverified clients.
     #[serde(default = "default_verify_client_certs")]
@@ -250,12 +596,19 @@ fn default_verify_client_certs() -> bool {
     true
 }
 
+pub(crate) fn default_authorization_timeout_seconds() -> u64 {
+    10
+}
+
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct HttpSettings {
     #[allow(dead_code)]
     pub certificate: Option<CertificateSettings>,
     pub enabled: bool,
+    /// Serve only the health route, without repository HTTP endpoints.
+    #[serde(default)]
+    pub health_only: bool,
     pub host: String,
     pub max_file_size: u64,
     pub port: i32,
@@ -271,6 +624,13 @@ pub struct HttpSettings {
     pub presigned_url_default_ttl_seconds: u64,
     #[serde(default = "HttpSettings::default_presigned_url_max_ttl_seconds")]
     pub presigned_url_max_ttl_seconds: u64,
+    /// Added to the built-in set of `Content-Type` values redeemed content may be
+    /// served with. Browser-executable types are refused at startup.
+    #[serde(default)]
+    pub presigned_url_extra_content_types: Vec<String>,
+    /// Removed from that set, after the extra types.
+    #[serde(default)]
+    pub presigned_url_denied_content_types: Vec<String>,
 }
 
 impl HttpSettings {
@@ -302,31 +662,94 @@ pub struct QuicSettings {
     pub idle_timeout: Option<u64>,
     pub keep_alive: Option<u64>,
     pub max_bidi_streams: Option<u64>,
-    pub num_listeners: u8,
+    /// Accept tasks per socket; see
+    /// [`QuinnConfigBuilder::num_listeners`](crate::quic::quinn::QuinnConfigBuilder::num_listeners).
+    pub num_listeners: Option<NonZeroU8>,
+    /// UDP sockets bound to `port`, used on Linux and Android only; see
+    /// [`QuinnConfigBuilder::num_sockets`](crate::quic::quinn::QuinnConfigBuilder::num_sockets).
+    pub num_sockets: Option<NonZeroUsize>,
     pub port: i32,
     pub transport_bits_per_second: Option<usize>,
     pub transport_rtt: Option<usize>,
+    /// Congestion window each accepted connection starts with: how much the server sends before
+    /// the peer's first acknowledgements arrive. When unset, the internal endpoint uses 1 MiB and
+    /// the public endpoint its congestion controller's own default.
+    pub initial_cwnd_bytes: Option<InitialCwndBytes>,
+    /// Congestion controller a connection runs when the endpoint accepts it, which paces what the
+    /// server sends on it: `bbr` or `cubic`. When unset, the public endpoint uses BBR and the
+    /// internal endpoint Cubic.
+    pub congestion_algorithm: Option<CongestionAlgorithm>,
     /// Keep below a threshold for whatever Load Balancer sits infront of the server
     /// or is expecting responses. If request handlers exceed this reasonable threshold
     /// then assume something has gone wrong and return a timeout response so we can get metrics
     /// and clients don't hang forever
     pub handler_timeout_seconds: Option<u64>,
-    /// How many inflight messages are allowed per connection
-    pub connection_message_limit: Option<usize>,
+    /// How many inflight messages are allowed per QUIC stream. With `max_bidi_streams` streams
+    /// this is the per-connection parallelism, so a value of 500 over 8 streams allows 4000
+    /// commands in flight per connection.
+    pub stream_message_limit: Option<usize>,
+    /// Hard ceiling on requests in handling per connection, counted across all its streams and
+    /// including those still waiting for a stream permit. Over it, the server answers `SlowDown`
+    /// immediately rather than waiting. Defaults to `stream_message_limit * max_bidi_streams`.
+    pub connection_inflight_limit: Option<usize>,
+    /// How long a request may wait for one of the `stream_message_limit` permits before the
+    /// server answers `SlowDown`. Defaults to roughly one round trip, 100ms.
+    pub permit_timeout_ms: Option<u64>,
+    /// How long a response may wait for its stream's writer, or take to write, before the server
+    /// logs it as slow. Unset, no response is logged. The log is rate limited; the response metrics
+    /// record every response either way.
+    pub slow_send_threshold_ms: Option<u64>,
+}
+
+/// Only Lore servers connect to the internal endpoint, so its connections start with the window
+/// known to suit the path between peers rather than the controller's default. Unless configured,
+/// they run Cubic, which shrinks the window only on packet loss, so a peer that goes quiet between
+/// replication bursts doesn't come back to a window BBR has drained and stall the next large get.
+/// What a peer sends here, such as the content it replicates, follows the controller its
+/// replicated store's `congestion_algorithm` names.
+fn deserialize_quic_internal<'de, D>(deserializer: D) -> Result<Option<QuicSettings>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut settings = Option::<QuicSettings>::deserialize(deserializer)?;
+    if let Some(settings) = settings.as_mut() {
+        settings
+            .initial_cwnd_bytes
+            .get_or_insert(DEFAULT_PEER_INITIAL_CWND_BYTES);
+        settings
+            .congestion_algorithm
+            .get_or_insert(CongestionAlgorithm::Cubic);
+    }
+    Ok(settings)
 }
 
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct ServerSettings {
     pub auth: Option<AuthSettings>,
+    /// Without `[server.auth]`, take the caller's identity from an unsigned
+    /// bearer token. Anyone can claim any identity, so this only names
+    /// callers; it grants nothing. Refused at load beside `[server.auth]`.
+    #[serde(default)]
+    pub trust_unsigned_identity: bool,
     pub grpc: Option<GrpcSettings>,
-    pub grpc_public_services: Option<GrpcPublicServicesSettings>,
+    /// One block per public gRPC service; an absent table enables every
+    /// service.
+    #[serde(default)]
+    pub grpc_public_services: GrpcPublicServicesSettings,
     pub grpc_internal: Option<GrpcSettings>,
     pub http: Option<HttpSettings>,
     // the public facing QUIC server settings
     pub quic: Option<QuicSettings>,
     // the internal-only QUIC server settings
+    #[serde(default, deserialize_with = "deserialize_quic_internal")]
     pub quic_internal: Option<QuicSettings>,
+    /// Unix sockets for containers on this machine.
+    pub uds: Option<UdsSettings>,
+    /// Storage connections a `remote` store opens to its upstream, shared by every repository the
+    /// store reaches there.
+    #[serde(default = "default_upstream_connections")]
+    pub upstream_connections: u32,
     /// Seconds to wait for existing connections to close gracefully after shutdown signal.
     #[serde(default = "default_connection_close_timeout")]
     pub connection_close_timeout_seconds: u16,
@@ -338,6 +761,240 @@ pub struct ServerSettings {
     pub runtime_shutdown_timeout_seconds: u16,
     #[serde(default)]
     pub user_agent: UserAgentSettings,
+    /// Disk space monitoring for the local store paths.
+    #[serde(default)]
+    pub local_store_monitor: LocalStoreMonitorSettings,
+    /// The channels to the services the environment's `auth_url` and
+    /// `user_url` name.
+    #[serde(default)]
+    pub auth_service_client: AuthServiceClientSettings,
+}
+
+/// The machine server's Unix sockets, one per container, each carrying the storage protocol and
+/// forwarded gRPC.
+#[derive(Clone, Debug, Deserialize)]
+pub struct UdsSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Socket paths, one per container, each in a directory bind mounted into its container: the
+    /// server binds a new socket file at each start. Each is claimed with a lock file beside it,
+    /// `<socket>.lock`. On Windows the server refuses a socket directory another account could
+    /// change, and creates a missing one that only the system, the administrators and its owner
+    /// may change.
+    #[serde(default)]
+    pub sockets: Vec<PathBuf>,
+    /// Permission bits of each socket file on Unix. On Windows a mode that lets others write a
+    /// socket lets the machine's users connect to it, and the socket otherwise keeps what its
+    /// directory grants.
+    #[serde(default = "UdsSettings::default_socket_mode")]
+    pub socket_mode: u32,
+    /// Requests a storage connection may have in handling.
+    #[serde(default = "UdsSettings::default_credits")]
+    pub credits: u32,
+    /// Request bodies in handling and unwritten responses a storage connection may hold. A read in
+    /// handling holds the largest response.
+    #[serde(default = "UdsSettings::default_credit_bytes")]
+    pub credit_bytes: u32,
+    /// Connections a socket holds at once, storage and forwarded gRPC connections alike; one
+    /// container's processes share them. A closed connection counts until its requests in
+    /// handling finish.
+    #[serde(default = "UdsSettings::default_max_connections_per_socket")]
+    pub max_connections_per_socket: usize,
+    /// Request bodies of 4096 bytes or more in handling and unwritten responses all of a socket's
+    /// storage connections may hold together. A read in handling holds the largest response.
+    /// Smaller bodies count against their connection's limits only. The buffers of forwarded gRPC
+    /// connections are not counted.
+    #[serde(default = "UdsSettings::default_socket_bytes")]
+    pub socket_bytes: usize,
+    /// Ceiling on handling one request, as on QUIC: 1 to 65535. A request without one could hold
+    /// its connection, and the reader waiting for its credit, for good. Clients learn it, so their
+    /// deadline for a lost response stays past it.
+    #[serde(default = "UdsSettings::default_handler_timeout_seconds")]
+    pub handler_timeout_seconds: u64,
+    /// Hosts gRPC is forwarded to, keyed by the host a client names, valued by the URL reached.
+    #[serde(default)]
+    pub forward: HashMap<String, String>,
+    /// Bounds the storage hello and the HTTP/2 client preface, so a connection that stops partway
+    /// through either does not hold its place. Not configurable.
+    #[serde(skip, default = "UdsSettings::default_handshake_timeout")]
+    pub(crate) handshake_timeout: Duration,
+    /// How long a connection's peer may take none of its responses before it is dropped: QUIC's
+    /// default idle timeout. A client reads whatever arrives, so only one that stopped running
+    /// stalls this long. Not configurable.
+    #[serde(skip, default = "UdsSettings::default_stall_timeout")]
+    pub(crate) stall_timeout: Duration,
+}
+
+impl UdsSettings {
+    /// These settings with a connection's handshake bounded by `handshake` and a peer that takes
+    /// no responses dropped after `stall`.
+    #[cfg(feature = "test-util")]
+    pub fn timing_out(mut self, handshake: Duration, stall: Duration) -> Self {
+        self.handshake_timeout = handshake;
+        self.stall_timeout = stall;
+        self
+    }
+
+    fn default_handshake_timeout() -> Duration {
+        Duration::from_secs(5)
+    }
+
+    fn default_stall_timeout() -> Duration {
+        Duration::from_millis(crate::quic::quinn::DEFAULT_IDLE_TIMEOUT_MILLIS)
+    }
+
+    fn default_socket_mode() -> u32 {
+        0o666
+    }
+
+    fn default_credits() -> u32 {
+        4000
+    }
+
+    fn default_credit_bytes() -> u32 {
+        256 * 1024 * 1024
+    }
+
+    fn default_max_connections_per_socket() -> usize {
+        64
+    }
+
+    fn default_socket_bytes() -> usize {
+        1024 * 1024 * 1024
+    }
+
+    fn default_handler_timeout_seconds() -> u64 {
+        50
+    }
+}
+
+/// Periodic monitoring of the disk space available to the local store.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct LocalStoreMonitorSettings {
+    /// Seconds between checks. Zero turns monitoring off.
+    pub check_interval_seconds: u64,
+    /// Available space, in bytes, below which a warning is logged.
+    pub low_space_threshold_bytes: u64,
+}
+
+impl Default for LocalStoreMonitorSettings {
+    fn default() -> Self {
+        Self {
+            check_interval_seconds: 10,
+            low_space_threshold_bytes: 10 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+// For when this server acts as a client to another server's Internal port
+#[derive(Clone, Debug, Deserialize)]
+pub struct GrpcInternalClientSettings {
+    pub url: String,
+    pub certs: Option<CertificateSettings>,
+    /// Ceiling on the TCP connect. Covers neither DNS nor the TLS handshake.
+    #[serde(default = "GrpcInternalClientSettings::default_connect_timeout_seconds")]
+    pub connect_timeout_seconds: u64,
+    /// Deadline for each request on the channel. Keep below the
+    /// `request_handler_timeout_seconds` of the endpoint whose handler issues it.
+    #[serde(default = "GrpcInternalClientSettings::default_request_timeout_seconds")]
+    pub request_timeout_seconds: u64,
+    #[serde(default = "GrpcInternalClientSettings::default_tcp_keepalive_seconds")]
+    pub tcp_keepalive_seconds: u64,
+    /// HTTP/2 keep-alive PING interval, sent while the channel is idle. Keep below
+    /// the idle timeout of anything on the path that reaps idle connections.
+    #[serde(default = "GrpcInternalClientSettings::default_http2_keepalive_interval_seconds")]
+    pub http2_keepalive_interval_seconds: u64,
+    /// How long a keep-alive PING may go unanswered before the connection is
+    /// dropped.
+    #[serde(default = "GrpcInternalClientSettings::default_http2_keepalive_timeout_seconds")]
+    pub http2_keepalive_timeout_seconds: u64,
+}
+
+impl GrpcInternalClientSettings {
+    fn default_connect_timeout_seconds() -> u64 {
+        5
+    }
+
+    fn default_request_timeout_seconds() -> u64 {
+        40
+    }
+
+    fn default_tcp_keepalive_seconds() -> u64 {
+        30
+    }
+
+    fn default_http2_keepalive_interval_seconds() -> u64 {
+        20
+    }
+
+    fn default_http2_keepalive_timeout_seconds() -> u64 {
+        10
+    }
+}
+
+/// Longest duration an auth service client setting takes. The HTTP/2 client
+/// adds its durations to the current instant, which panics past the clock's
+/// range, so a setting above this is refused when the settings are read.
+const MAX_AUTH_SERVICE_CLIENT_SECONDS: u64 = 24 * 60 * 60;
+
+fn bounded_seconds<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NonZeroU64, D::Error> {
+    let seconds = NonZeroU64::deserialize(deserializer)?;
+    if seconds.get() > MAX_AUTH_SERVICE_CLIENT_SECONDS {
+        return Err(serde::de::Error::custom(format!(
+            "{seconds} seconds is more than the {MAX_AUTH_SERVICE_CLIENT_SECONDS} allowed"
+        )));
+    }
+    Ok(seconds)
+}
+
+// For when this server acts as a client to the auth service, the repository
+// catalog's service and the repository registry. Permission checks, the catalog
+// and the registry each keep one channel that all of their calls share.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AuthServiceClientSettings {
+    /// How long the TCP connect may take, split evenly across the service's
+    /// addresses of each IP family, with the two families racing. It covers neither the name lookup nor
+    /// the TLS handshake. Calls made while a channel redials wait on the
+    /// connect, so it bounds how long an address that answers nothing holds
+    /// them.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub connect_timeout_seconds: NonZeroU64,
+    /// Idle time before TCP keep-alive probes start. Holds open any NAT or
+    /// proxy flow state on the path while the channel is idle between calls.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub tcp_keepalive_seconds: NonZeroU64,
+    /// HTTP/2 keep-alive PING interval. Keep below the idle timeout of
+    /// anything on the path that reaps idle connections, and above the
+    /// shortest PING interval the service allows.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub http2_keepalive_interval_seconds: NonZeroU64,
+    /// How long a keep-alive PING may go unanswered before the connection is
+    /// dropped and redialed.
+    #[serde(deserialize_with = "bounded_seconds")]
+    pub http2_keepalive_timeout_seconds: NonZeroU64,
+    /// Also PING while no call is open. Off by default: a gRPC server may close
+    /// a connection that PINGs often with no call open.
+    pub http2_keepalive_while_idle: bool,
+}
+
+impl AuthServiceClientSettings {
+    pub const DEFAULT: Self = Self {
+        connect_timeout_seconds: NonZeroU64::new(5).unwrap(),
+        tcp_keepalive_seconds: NonZeroU64::new(30).unwrap(),
+        http2_keepalive_interval_seconds: NonZeroU64::new(20).unwrap(),
+        http2_keepalive_timeout_seconds: NonZeroU64::new(10).unwrap(),
+        http2_keepalive_while_idle: false,
+    };
+}
+
+impl Default for AuthServiceClientSettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -350,6 +1007,10 @@ pub struct UserAgentSettings {
 
 fn default_connection_close_timeout() -> u16 {
     5
+}
+
+fn default_upstream_connections() -> u32 {
+    4
 }
 
 fn default_runtime_shutdown_timeout() -> u16 {
@@ -368,7 +1029,25 @@ pub struct CompositeStoreSettings {
     pub local: CompositeSubStoreSettings,
     pub replica: Option<Vec<CompositeSubStoreSettings>>,
     pub replica_factory: Option<ReplicaFactorySettings>,
-    pub should_cache_query_results: Option<bool>,
+    pub cache_metadata: Option<bool>,
+    pub cache_metadata_semaphore_size: Option<usize>,
+    /// Whether a copy is recorded in the local store and at the write replicas as well as in the
+    /// durable store. Absent enables it.
+    pub record_copy_out_of_band: Option<bool>,
+    pub durable_store_delay_ms: Option<u64>,
+    /// Which read replicas a read that misses locally is sent to. Absent fans out to every one.
+    pub read_replica_selection: Option<ReadReplicaSelection>,
+    /// How many read replicas a round robin read tries, capped at the number of read replicas.
+    /// Absent uses [`DEFAULT_ROUND_ROBIN_MAX_TRIES`](lore_revision::store::composite::DEFAULT_ROUND_ROBIN_MAX_TRIES).
+    pub round_robin_max_tries: Option<NonZeroUsize>,
+    /// How long a round robin read waits on one read replica before trying the next, in
+    /// milliseconds, at least 1. Absent uses
+    /// [`DEFAULT_ROUND_ROBIN_TRY_LIMIT`](lore_revision::store::composite::DEFAULT_ROUND_ROBIN_TRY_LIMIT).
+    pub round_robin_try_limit_ms: Option<NonZeroU64>,
+    /// Free space, in bytes, on the local tier's volume below which the composite store stops
+    /// writing to the local tier what it reads, stores and copies. The reading is the one
+    /// `[server.local_store_monitor]` takes. Absent writes whatever the free space.
+    pub local_cache_min_free_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -393,6 +1072,10 @@ pub struct ImmutableStoreSettings {
     pub replicated: Option<ReplicatedStoreSettings>,
 }
 
+/// The server's cap on a local store's delayed group flushes in flight, which keeps an operation
+/// that touches every group from having all their index writes queue on the I/O pool at once.
+pub const DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES: usize = 16;
+
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct LocalImmutableStoreSettings {
@@ -409,12 +1092,18 @@ pub struct LocalImmutableStoreSettings {
     pub target_capacity_percentage: Option<usize>,
     pub target_size_percentage: Option<usize>,
     pub compaction_parallel_groups: Option<usize>,
+    /// Most delayed group flushes of the store's index in flight at once, or `0` for no cap.
+    /// Unset, the server caps them at [`DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES`].
+    pub max_parallel_background_flushes: Option<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct LocalMutableStoreSettings {
     pub flush_delay_seconds: u16,
+    /// Most delayed group flushes of the store's index in flight at once, or `0` for no cap.
+    /// Unset, the server caps them at [`DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES`].
+    pub max_parallel_background_flushes: Option<usize>,
     /// Filesystem location for the local store. When empty (the default), the
     /// server derives `<system temp dir>/lore-server` at startup so a stand
     /// alone server binary with no external config can run as-is.
@@ -436,6 +1125,17 @@ pub struct MutableStoreSettings {
 pub struct RemoteStoreSettings {
     pub auth_url: Option<String>,
     pub remote_url: String,
+    /// Whether the immutable store checks each payload the upstream serves against its address.
+    /// Off, it trusts the upstream and checks only a payload's sizes: clients check what they
+    /// read, and a heal they ask for reaches the upstream.
+    #[serde(default)]
+    pub verify: bool,
+    /// Congestion controller of the storage connections the store establishes to the upstream,
+    /// which paces what the server sends there, such as the content it writes through: `bbr` or
+    /// `cubic`. A connection to the upstream already established is reused as it is. Defaults to
+    /// BBR.
+    #[serde(default)]
+    pub congestion_algorithm: CongestionAlgorithm,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -443,7 +1143,11 @@ pub struct ReplicatedStoreSettings {
     pub remote_url: String,
     pub certs: Option<CertificateSettings>,
     pub regenerate_retry: RetrySettings,
-    pub periodic_client_refresh_secs: u64,
+    /// The number of clients, each with its own connection to the remote. Every limit and
+    /// transport setting below applies to each client separately.
+    #[serde(default = "default_replicated_store_num_clients")]
+    pub num_clients: NonZeroUsize,
+    pub periodic_client_refresh_secs: NonZeroU64,
     #[serde(default = "default_quic_client_monitor_interval_secs")]
     pub client_metrics_interval_seconds: u64,
     /// how many inflight messages are allowed before we self-throttle
@@ -451,6 +1155,31 @@ pub struct ReplicatedStoreSettings {
     pub client_max_reconnects: Option<u32>,
     pub max_bandwidth_bytes_per_second: Option<u64>,
     pub expected_rtt_ms: Option<u64>,
+    /// Initial congestion window, in bytes, for a new connection to the remote's internal QUIC
+    /// endpoint. This is also the minimum window carried over when a connection is periodically
+    /// refreshed.
+    #[serde(default = "default_peer_initial_cwnd_bytes")]
+    pub initial_cwnd_bytes: InitialCwndBytes,
+    /// Congestion controller of each connection a client establishes to the remote's internal QUIC
+    /// endpoint, which paces what this server sends there, such as the content it replicates:
+    /// `bbr` or `cubic`. Defaults to Cubic, which shrinks the window only on packet loss, so a
+    /// connection that sits quiet between replication bursts keeps its window rather than having
+    /// it drained.
+    #[serde(default = "default_replicated_store_congestion_algorithm")]
+    pub congestion_algorithm: CongestionAlgorithm,
+    /// How long a response from the remote may take to start arriving after its request, which
+    /// includes the remote's handling and the round trip, or to arrive once started, or a request
+    /// may wait to be written, before the response is logged as slow. Unset, no response is
+    /// logged. The log is rate limited; the response metrics record every response either way.
+    pub slow_response_threshold_ms: Option<u64>,
+}
+
+fn default_replicated_store_congestion_algorithm() -> CongestionAlgorithm {
+    CongestionAlgorithm::Cubic
+}
+
+fn default_replicated_store_num_clients() -> NonZeroUsize {
+    NonZeroUsize::new(2).expect("2 is not zero")
 }
 
 #[derive(Copy, Clone, Default, Debug, Deserialize, PartialEq)]
@@ -491,1146 +1220,4 @@ pub struct NotificationSettings {
 
 fn default_notification_mode() -> String {
     "local".to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::path::Path;
-    use std::path::PathBuf;
-    use std::time::Instant;
-
-    use lore_revision::cluster::peer::Locality;
-
-    use super::*;
-    use crate::plugins::PluginRegistry;
-    use crate::store::resolve_plugin_config_with_fallback;
-    use crate::topology::TopologyProvider;
-
-    #[test]
-    fn test_settings_with_plugin_sections() {
-        let config = r#"
-            [server]
-            runtime_shutdown_timeout_seconds = 0
-
-            [server.http]
-            enabled = false
-            host = "127.0.0.1"
-            max_file_size = 1024
-            port = 8080
-            request_timeout_seconds = 30
-            request_body_timeout_seconds = 30
-            available_interval_seconds = 5
-            available_timeout_seconds = 30
-            store_health_check = false
-
-            [immutable_store]
-            mode = "aws"
-
-            [mutable_store]
-            mode = "aws"
-
-            [topology]
-            provider = "consul"
-
-            [plugins.aws]
-            s3_bucket = "my-bucket"
-            region = "us-east-1"
-
-            [plugins.consul]
-            address = "localhost:8500"
-
-            [hooks.compliance]
-            enabled = true
-            webhook_url = "https://example.com/notify"
-        "#;
-
-        let settings: Settings = toml::from_str(config).unwrap();
-        assert_eq!(settings.immutable_store.mode, "aws");
-        assert_eq!(settings.mutable_store.mode, "aws");
-        assert!(settings.plugins.contains_key("aws"));
-        assert!(settings.plugins.contains_key("consul"));
-
-        // Verify aws plugin settings
-        let aws_plugin = settings.plugins.get("aws").unwrap();
-        assert_eq!(
-            aws_plugin.get("s3_bucket").unwrap().as_str().unwrap(),
-            "my-bucket"
-        );
-        assert_eq!(
-            aws_plugin.get("region").unwrap().as_str().unwrap(),
-            "us-east-1"
-        );
-
-        // Verify consul plugin settings
-        let consul_plugin = settings.plugins.get("consul").unwrap();
-        assert_eq!(
-            consul_plugin.get("address").unwrap().as_str().unwrap(),
-            "localhost:8500"
-        );
-
-        // Verify hooks
-        let compliance_hook = settings.hooks.get("compliance").unwrap();
-        assert!(compliance_hook.enabled);
-        assert_eq!(
-            compliance_hook
-                .config
-                .get("webhook_url")
-                .unwrap()
-                .as_str()
-                .unwrap(),
-            "https://example.com/notify"
-        );
-
-        // Verify topology
-        let topology = settings.topology.unwrap();
-        assert!(matches!(
-            topology.provider,
-            crate::topology::TopologyProvider::Consul
-        ));
-    }
-
-    #[test]
-    fn test_settings_empty_plugins_and_hooks() {
-        let config = r#"
-            [server]
-            runtime_shutdown_timeout_seconds = 0
-
-            [server.http]
-            enabled = false
-            host = "127.0.0.1"
-            max_file_size = 1024
-            port = 8080
-            request_timeout_seconds = 30
-            request_body_timeout_seconds = 30
-            available_interval_seconds = 5
-            available_timeout_seconds = 30
-            store_health_check = false
-
-            [immutable_store]
-            mode = "local"
-
-            [immutable_store.local]
-            path = "/tmp/immutable"
-            flush_delay_seconds = 5
-
-            [mutable_store]
-            mode = "local"
-
-            [mutable_store.local]
-            path = "/tmp/mutable"
-            flush_delay_seconds = 5
-        "#;
-
-        let settings: Settings = toml::from_str(config).unwrap();
-        assert_eq!(settings.immutable_store.mode, "local");
-        assert_eq!(settings.mutable_store.mode, "local");
-        assert!(settings.plugins.is_empty());
-        assert!(settings.hooks.is_empty());
-    }
-
-    #[test]
-    fn test_hook_settings_disabled_by_default() {
-        let config = r#"
-            [server]
-            runtime_shutdown_timeout_seconds = 0
-
-            [server.http]
-            enabled = false
-            host = "127.0.0.1"
-            max_file_size = 1024
-            port = 8080
-            request_timeout_seconds = 30
-            request_body_timeout_seconds = 30
-            available_interval_seconds = 5
-            available_timeout_seconds = 30
-            store_health_check = false
-
-            [immutable_store]
-            mode = "local"
-
-            [immutable_store.local]
-            path = "/tmp/immutable"
-            flush_delay_seconds = 5
-
-            [mutable_store]
-            mode = "local"
-
-            [mutable_store.local]
-            path = "/tmp/mutable"
-            flush_delay_seconds = 5
-
-            [hooks.some_hook]
-            custom_field = "value"
-        "#;
-
-        let settings: Settings = toml::from_str(config).unwrap();
-        let some_hook = settings.hooks.get("some_hook").unwrap();
-        // enabled defaults to false
-        assert!(!some_hook.enabled);
-        assert_eq!(
-            some_hook
-                .config
-                .get("custom_field")
-                .unwrap()
-                .as_str()
-                .unwrap(),
-            "value"
-        );
-    }
-
-    #[test]
-    fn test_settings_with_lock_store() {
-        let config = r#"
-            [server]
-            runtime_shutdown_timeout_seconds = 0
-
-            [server.http]
-            enabled = false
-            host = "127.0.0.1"
-            max_file_size = 1024
-            port = 8080
-            request_timeout_seconds = 30
-            request_body_timeout_seconds = 30
-            available_interval_seconds = 5
-            available_timeout_seconds = 30
-            store_health_check = false
-
-            [immutable_store]
-            mode = "local"
-
-            [immutable_store.local]
-            path = "/tmp/immutable"
-            flush_delay_seconds = 5
-
-            [mutable_store]
-            mode = "local"
-
-            [mutable_store.local]
-            path = "/tmp/mutable"
-            flush_delay_seconds = 5
-
-            [lock_store]
-            mode = "local"
-        "#;
-
-        let settings: Settings = toml::from_str(config).unwrap();
-        assert!(settings.lock_store.is_some());
-        // "local" mode uses the built-in LocalLockStore (in-memory lock store)
-        assert_eq!(settings.lock_store.unwrap().mode, "local");
-    }
-
-    #[test]
-    fn test_settings_with_builtin_fixed_topology() {
-        let config = r#"
-            [server]
-            runtime_shutdown_timeout_seconds = 0
-
-            [server.http]
-            enabled = false
-            host = "127.0.0.1"
-            max_file_size = 1024
-            port = 8080
-            request_timeout_seconds = 30
-            request_body_timeout_seconds = 30
-            available_interval_seconds = 5
-            available_timeout_seconds = 30
-            store_health_check = false
-
-            [immutable_store]
-            mode = "local"
-
-            [immutable_store.local]
-            path = "/tmp/immutable"
-            flush_delay_seconds = 5
-
-            [mutable_store]
-            mode = "local"
-
-            [mutable_store.local]
-            path = "/tmp/mutable"
-            flush_delay_seconds = 5
-
-            [topology]
-            provider = "fixed"
-
-            [topology.fixed]
-            peers = [{ address = "192.168.1.10", port = 9090, locality = "SameRegion" }]
-        "#;
-
-        let settings: Settings = toml::from_str(config).unwrap();
-
-        // Verify topology is configured with fixed provider
-        let topology = settings.topology.as_ref().unwrap();
-        assert!(matches!(
-            topology.provider,
-            crate::topology::TopologyProvider::Fixed
-        ));
-
-        // Verify the built-in fixed topology configuration is present
-        let fixed = topology.fixed.as_ref().unwrap();
-        assert_eq!(fixed.peers.len(), 1);
-        assert_eq!(fixed.peers[0].address, "192.168.1.10");
-        assert_eq!(fixed.peers[0].port, 9090);
-        assert_eq!(fixed.peers[0].locality, Locality::SameRegion);
-
-        // No plugins should be needed for built-in fixed topology
-        assert!(!settings.plugins.contains_key("fixed"));
-    }
-
-    #[test]
-    fn test_settings_with_no_topology() {
-        let config = r#"
-            [server]
-            runtime_shutdown_timeout_seconds = 0
-
-            [server.http]
-            enabled = false
-            host = "127.0.0.1"
-            max_file_size = 1024
-            port = 8080
-            request_timeout_seconds = 30
-            request_body_timeout_seconds = 30
-            available_interval_seconds = 5
-            available_timeout_seconds = 30
-            store_health_check = false
-
-            [immutable_store]
-            mode = "local"
-
-            [immutable_store.local]
-            path = "/tmp/immutable"
-            flush_delay_seconds = 5
-
-            [mutable_store]
-            mode = "local"
-
-            [mutable_store.local]
-            path = "/tmp/mutable"
-            flush_delay_seconds = 5
-        "#;
-
-        let settings: Settings = toml::from_str(config).unwrap();
-
-        // Verify topology is not configured
-        assert!(settings.topology.is_none());
-    }
-
-    #[test]
-    fn test_settings_with_none_topology_provider() {
-        let config = r#"
-            [server]
-            runtime_shutdown_timeout_seconds = 0
-
-            [server.http]
-            enabled = false
-            host = "127.0.0.1"
-            max_file_size = 1024
-            port = 8080
-            request_timeout_seconds = 30
-            request_body_timeout_seconds = 30
-            available_interval_seconds = 5
-            available_timeout_seconds = 30
-            store_health_check = false
-
-            [immutable_store]
-            mode = "local"
-
-            [immutable_store.local]
-            path = "/tmp/immutable"
-            flush_delay_seconds = 5
-
-            [mutable_store]
-            mode = "local"
-
-            [mutable_store.local]
-            path = "/tmp/mutable"
-            flush_delay_seconds = 5
-
-            [topology]
-            provider = "none"
-        "#;
-
-        let settings: Settings = toml::from_str(config).unwrap();
-
-        // Verify topology has 'none' provider
-        let topology = settings.topology.as_ref().unwrap();
-        assert!(matches!(
-            topology.provider,
-            crate::topology::TopologyProvider::None
-        ));
-    }
-
-    // =========================================================================
-    // Config File Validation Tests
-    // =========================================================================
-    //
-    // These tests validate all configuration files in `lore-server/config/` to ensure:
-    // 1. All config files can be loaded and parsed successfully
-    // 2. Plugin configurations are correctly structured
-    // 3. Plugins referenced in configs can be loaded by the current binary
-    //
-    // TODO(mjansson): The Settings and ServerSettings structs SHOULD use `#[serde(deny_unknown_fields)]`
-    //                 to catch invalid config sections (e.g., `[server.lock_store]` instead of `[lock_store]`).
-
-    /// Store modes that are handled directly (not via plugins)
-    const CORE_STORE_MODES: &[&str] = &["local", "composite", "remote"];
-
-    /// Finds the config directory relative to the workspace root.
-    fn find_config_dir() -> PathBuf {
-        // Try multiple potential locations for the config directory
-        let potential_paths = [
-            PathBuf::from("lore-server/config"),
-            PathBuf::from("config"),
-            PathBuf::from("../lore-server/config"),
-            PathBuf::from("../../lore-server/config"),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config"),
-        ];
-
-        for path in &potential_paths {
-            if path.exists() && path.is_dir() {
-                return path.clone();
-            }
-        }
-
-        // Last resort: use the CARGO_MANIFEST_DIR relative path
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config")
-    }
-
-    /// Discovers all config files in the config directory.
-    /// Excludes `.example` files which are templates.
-    fn discover_standalone_config_files() -> Vec<PathBuf> {
-        let config_dir = find_config_dir();
-
-        if !config_dir.exists() {
-            panic!(
-                "Config directory not found. Tried: {:?}. Current dir: {:?}",
-                config_dir,
-                std::env::current_dir()
-            );
-        }
-
-        let mut config_files = Vec::new();
-        let region_suffixes = ["us-east-2", "ap-southeast-1", "eu-west-3"];
-
-        for entry in fs::read_dir(&config_dir).expect("Failed to read config directory") {
-            let entry = entry.expect("Failed to read directory entry");
-            let path = entry.path();
-
-            if let Some(extension) = path.extension()
-                && extension == "toml"
-            {
-                let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-                // skip intentionally partial regional-override configs
-                let is_region_override = region_suffixes
-                    .iter()
-                    .any(|r| file_name.ends_with(&format!("_{r}.toml")));
-                // Skip example files
-                let is_example = file_name.ends_with(".example") || file_name.contains(".example.");
-
-                if !is_example && !is_region_override {
-                    config_files.push(path);
-                }
-            }
-        }
-
-        config_files.sort();
-        config_files
-    }
-
-    /// Loads and merges config files similar to how the binary does it.
-    /// This loads default.toml and merges with the environment-specific config.
-    fn load_merged_config(config_path: &Path) -> Result<Settings, String> {
-        let config_dir = config_path.parent().unwrap_or(Path::new("."));
-        let default_path = config_dir.join("default.toml");
-
-        // Load default config
-        let default_content = fs::read_to_string(&default_path)
-            .map_err(|e| format!("Failed to read default.toml at {default_path:?}: {e}"))?;
-
-        let mut default_settings: toml::Value = toml::from_str(&default_content)
-            .map_err(|e| format!("Failed to parse default.toml at {default_path:?}: {e}"))?;
-
-        // If this is not the default.toml itself, merge with the environment config
-        if config_path.file_name().unwrap_or_default() != "default.toml" {
-            let env_content = fs::read_to_string(config_path)
-                .map_err(|e| format!("Failed to read config at {config_path:?}: {e}"))?;
-
-            let env_settings: toml::Value = toml::from_str(&env_content)
-                .map_err(|e| format!("Failed to parse config at {config_path:?}: {e}"))?;
-
-            // Deep merge env_settings into default_settings
-            merge_toml_values(&mut default_settings, &env_settings);
-        }
-
-        // Deserialize the merged config
-        default_settings
-            .clone()
-            .try_into()
-            .map_err(|e| format!("Failed to deserialize merged config for {config_path:?}: {e}"))
-    }
-
-    /// Deep merges two TOML values. Source values override target values.
-    fn merge_toml_values(target: &mut toml::Value, source: &toml::Value) {
-        match (target, source) {
-            (toml::Value::Table(target_table), toml::Value::Table(source_table)) => {
-                for (key, source_value) in source_table {
-                    if let Some(target_value) = target_table.get_mut(key) {
-                        merge_toml_values(target_value, source_value);
-                    } else {
-                        target_table.insert(key.clone(), source_value.clone());
-                    }
-                }
-            }
-            (target, source) => {
-                *target = source.clone();
-            }
-        }
-    }
-
-    /// Checks if a mode requires plugin configuration.
-    fn requires_plugin_config(mode: &str) -> bool {
-        !CORE_STORE_MODES.contains(&mode)
-    }
-
-    /// Validates that a plugin configuration exists and is properly structured.
-    fn validate_plugin_config(
-        plugins: &HashMap<String, toml::Value>,
-        mode: &str,
-        store_type: &str,
-    ) -> Result<(), String> {
-        if !requires_plugin_config(mode) {
-            return Ok(());
-        }
-
-        // Check if plugin config exists
-        if !plugins.contains_key(mode) {
-            return Err(format!(
-                "Mode '{mode}' requires plugin configuration [plugins.{mode}], but it's missing"
-            ));
-        }
-
-        // For AWS plugin, verify the store-specific section exists or can be inferred
-        if let Some(plugin_config) = plugins.get(mode) {
-            // Check if there's a store-specific section
-            let has_store_section = plugin_config.get(store_type).is_some();
-
-            // For AWS plugin, we require store-specific config sections
-            if mode == "aws" && !has_store_section {
-                return Err(format!(
-                    "AWS plugin config [plugins.aws] is missing [plugins.aws.{store_type}] section"
-                ));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Creates a plugin registry with all compiled-in plugins registered.
-    fn create_test_registry() -> PluginRegistry {
-        let mut registry = PluginRegistry::new();
-        crate::plugins::register_all_plugins(&mut registry);
-        registry
-    }
-
-    #[test]
-    fn test_discover_config_files() {
-        let config_files = discover_standalone_config_files();
-
-        // We should find at least the default.toml and one environment config
-        assert!(
-            !config_files.is_empty(),
-            "No config files found in config directory"
-        );
-
-        // Verify default.toml is present
-        let has_default = config_files
-            .iter()
-            .any(|p| p.file_name().unwrap_or_default() == "default.toml");
-        assert!(has_default, "default.toml not found in config files");
-
-        println!("Discovered {} config files:", config_files.len());
-        for file in &config_files {
-            println!("  - {}", file.display());
-        }
-    }
-
-    #[test]
-    fn test_all_config_files_load_successfully() {
-        let config_files = discover_standalone_config_files();
-        let mut failures: Vec<String> = Vec::new();
-
-        println!("\n=== Config Loading Validation ===\n");
-
-        for config_path in &config_files {
-            let config_name = config_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-
-            match load_merged_config(config_path) {
-                Ok(settings) => {
-                    println!("✓ {config_name} - loaded successfully");
-                    println!(
-                        "    immutable_store.mode = {}, mutable_store.mode = {}",
-                        settings.immutable_store.mode, settings.mutable_store.mode
-                    );
-                }
-                Err(e) => {
-                    let msg = format!("✗ {config_name} - FAILED: {e}");
-                    println!("{msg}");
-                    failures.push(msg);
-                }
-            }
-        }
-
-        if !failures.is_empty() {
-            panic!("\n\nConfig loading failures:\n{}\n", failures.join("\n"));
-        }
-
-        println!(
-            "\n=== All {} config files loaded successfully ===\n",
-            config_files.len()
-        );
-    }
-
-    #[test]
-    fn test_all_config_files_have_valid_plugin_configs() {
-        let config_files = discover_standalone_config_files();
-        let mut failures: Vec<String> = Vec::new();
-
-        println!("\n=== Plugin Configuration Validation ===\n");
-
-        for config_path in &config_files {
-            let config_name = config_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-
-            let settings = match load_merged_config(config_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    failures.push(format!("{config_name}: Failed to load - {e}"));
-                    continue;
-                }
-            };
-
-            let mut config_errors: Vec<String> = Vec::new();
-
-            // Validate immutable store configuration
-            let immutable_mode = &settings.immutable_store.mode;
-            if let Err(e) =
-                validate_plugin_config(&settings.plugins, immutable_mode, "immutable_store")
-            {
-                config_errors.push(format!("immutable_store: {e}"));
-            }
-
-            // Handle composite store - check durable tier
-            if immutable_mode == "composite"
-                && let Some(composite) = &settings.immutable_store.composite
-                && let Some(durable) = &composite.durable
-                && let Err(e) =
-                    validate_plugin_config(&settings.plugins, &durable.mode, "immutable_store")
-            {
-                config_errors.push(format!("composite.durable: {e}"));
-            }
-
-            // Validate mutable store configuration
-            let mutable_mode = &settings.mutable_store.mode;
-            if let Err(e) = validate_plugin_config(&settings.plugins, mutable_mode, "mutable_store")
-            {
-                config_errors.push(format!("mutable_store: {e}"));
-            }
-
-            // Validate topology configuration
-            if let Some(topology) = &settings.topology
-                && let Some(plugin_name) = topology.provider.plugin_name()
-                && !settings.plugins.contains_key(plugin_name)
-            {
-                // Check if inline config is available as fallback (only for fixed topology)
-                let has_inline = match topology.provider {
-                    TopologyProvider::Fixed => topology.fixed.is_some(),
-                    TopologyProvider::RotatingIdFixed => topology.rotating_id_fixed.is_some(),
-                    TopologyProvider::Composite => topology.composite.is_some(),
-                    // Consul requires plugin configuration
-                    TopologyProvider::Consul => false,
-                    TopologyProvider::None => true,
-                };
-
-                if !has_inline {
-                    config_errors.push(format!(
-                        "topology: Provider '{plugin_name}' requires [plugins.{plugin_name}] configuration"
-                    ));
-                }
-            }
-
-            if config_errors.is_empty() {
-                println!("✓ {config_name} - plugin configs valid");
-            } else {
-                let error_msg = format!(
-                    "✗ {} - INVALID:\n    {}",
-                    config_name,
-                    config_errors.join("\n    ")
-                );
-                println!("{error_msg}");
-                failures.push(error_msg);
-            }
-        }
-
-        if !failures.is_empty() {
-            panic!(
-                "\n\nPlugin configuration validation failures:\n{}\n",
-                failures.join("\n")
-            );
-        }
-
-        println!("\n=== All config files have valid plugin configurations ===\n");
-    }
-
-    #[test]
-    fn test_registered_plugins_match_config_requirements() {
-        let registry = create_test_registry();
-
-        println!("\n=== Registered Plugins ===\n");
-        println!(
-            "Immutable store plugins: {:?}",
-            registry.list_immutable_store_plugins()
-        );
-        println!(
-            "Mutable store plugins: {:?}",
-            registry.list_mutable_store_plugins()
-        );
-        println!(
-            "Lock store plugins: {:?}",
-            registry.list_lock_store_plugins()
-        );
-        println!("Topology plugins: {:?}", registry.list_topology_plugins());
-        println!(
-            "\nNote: Core modes (local, composite, remote) are handled directly, not via plugins."
-        );
-        println!(
-            "Note: External plugins (aws, consul) are registered in derived crates (e.g., lore-server-epic)."
-        );
-
-        let immutable_plugins = registry.list_immutable_store_plugins();
-        let mutable_plugins = registry.list_mutable_store_plugins();
-        let topology_plugins = registry.list_topology_plugins();
-
-        // Local stores should NOT be in the plugin list - they are core modes
-        // handled directly in the server code, not via the plugin system
-        assert!(
-            !immutable_plugins.contains(&"local".to_string()),
-            "Local immutable store should NOT be registered as a plugin (it's a core mode)"
-        );
-        assert!(
-            !mutable_plugins.contains(&"local".to_string()),
-            "Local mutable store should NOT be registered as a plugin (it's a core mode)"
-        );
-
-        // Fixed topology is a built-in feature, NOT a plugin.
-        assert!(
-            !topology_plugins.contains(&"fixed".to_string()),
-            "Fixed topology should NOT be registered as a plugin (it's a built-in feature)"
-        );
-    }
-
-    #[test]
-    fn test_plugin_configs_can_be_parsed() {
-        let config_files = discover_standalone_config_files();
-        let registry = create_test_registry();
-        let mut results: Vec<String> = Vec::new();
-        let mut failures: Vec<String> = Vec::new();
-
-        println!("\n=== Plugin Config Parsing Validation ===\n");
-        println!("Note: External plugins (aws, consul) are registered in derived");
-        println!("crates (e.g., lore-server-epic). Only registered plugins are validated.\n");
-
-        for config_path in &config_files {
-            let start = Instant::now();
-
-            let config_name = config_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-
-            let settings = match load_merged_config(config_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    failures.push(format!("{config_name}: Failed to load - {e}"));
-                    continue;
-                }
-            };
-
-            let mut parse_results: Vec<String> = Vec::new();
-            let mut parse_errors: Vec<String> = Vec::new();
-
-            // Test immutable store plugin config parsing
-            let immutable_mode = &settings.immutable_store.mode;
-            if requires_plugin_config(immutable_mode) {
-                if registry
-                    .list_immutable_store_plugins()
-                    .contains(&immutable_mode.clone())
-                {
-                    if let Some(plugin_config) = resolve_plugin_config_with_fallback(
-                        &settings.plugins,
-                        immutable_mode,
-                        "immutable_store",
-                    ) {
-                        match registry
-                            .validate_immutable_store_config(immutable_mode, &plugin_config)
-                        {
-                            Ok(()) => {
-                                parse_results.push(format!("immutable_store[{immutable_mode}]: ✓"));
-                            }
-                            Err(e) => {
-                                parse_errors
-                                    .push(format!("immutable_store[{immutable_mode}]: {e}"));
-                            }
-                        }
-                    }
-                } else {
-                    parse_results.push(format!(
-                        "immutable_store[{immutable_mode}]: ✓ (external plugin)"
-                    ));
-                }
-            } else {
-                parse_results.push(format!("immutable_store[{immutable_mode}]: ✓ (core mode)"));
-            }
-
-            // Test composite durable tier
-            if immutable_mode == "composite"
-                && let Some(composite) = &settings.immutable_store.composite
-                && let Some(durable) = &composite.durable
-            {
-                let durable_mode = &durable.mode;
-                if requires_plugin_config(durable_mode) {
-                    if registry
-                        .list_immutable_store_plugins()
-                        .contains(&durable_mode.clone())
-                    {
-                        if let Some(plugin_config) = resolve_plugin_config_with_fallback(
-                            &settings.plugins,
-                            durable_mode,
-                            "immutable_store",
-                        ) {
-                            match registry
-                                .validate_immutable_store_config(durable_mode, &plugin_config)
-                            {
-                                Ok(()) => {
-                                    parse_results
-                                        .push(format!("composite.durable[{durable_mode}]: ✓"));
-                                }
-                                Err(e) => {
-                                    parse_errors
-                                        .push(format!("composite.durable[{durable_mode}]: {e}"));
-                                }
-                            }
-                        }
-                    } else {
-                        parse_results.push(format!(
-                            "composite.durable[{durable_mode}]: ✓ (external plugin)"
-                        ));
-                    }
-                }
-            }
-
-            // Test mutable store plugin config parsing
-            let mutable_mode = &settings.mutable_store.mode;
-            if requires_plugin_config(mutable_mode) {
-                if registry
-                    .list_mutable_store_plugins()
-                    .contains(&mutable_mode.clone())
-                {
-                    if let Some(plugin_config) = resolve_plugin_config_with_fallback(
-                        &settings.plugins,
-                        mutable_mode,
-                        "mutable_store",
-                    ) {
-                        match registry.validate_mutable_store_config(mutable_mode, &plugin_config) {
-                            Ok(()) => {
-                                parse_results.push(format!("mutable_store[{mutable_mode}]: ✓"));
-                            }
-                            Err(e) => {
-                                parse_errors.push(format!("mutable_store[{mutable_mode}]: {e}"));
-                            }
-                        }
-                    }
-                } else {
-                    parse_results.push(format!(
-                        "mutable_store[{mutable_mode}]: ✓ (external plugin)"
-                    ));
-                }
-            } else {
-                parse_results.push(format!("mutable_store[{mutable_mode}]: ✓ (core mode)"));
-            }
-
-            // Test topology plugin config parsing
-            if let Some(topology) = &settings.topology
-                && let Some(plugin_name) = topology.provider.plugin_name()
-                && let Some(plugin_config) = settings.plugins.get(plugin_name)
-            {
-                if registry
-                    .list_topology_plugins()
-                    .contains(&plugin_name.to_string())
-                {
-                    match registry.validate_topology_config(plugin_name, plugin_config) {
-                        Ok(()) => {
-                            parse_results.push(format!("topology[{plugin_name}]: ✓"));
-                        }
-                        Err(e) => {
-                            let error_msg = e.to_string();
-                            let is_config_error = error_msg.contains("configuration error");
-                            if is_config_error {
-                                let is_expected_env_injected_field =
-                                    plugin_name == "consul" && error_msg.contains("address");
-
-                                if is_expected_env_injected_field {
-                                    parse_results.push(format!(
-                                        "topology[{plugin_name}]: ✓ (address provided via env)"
-                                    ));
-                                } else {
-                                    parse_errors.push(format!("topology[{plugin_name}]: {e}"));
-                                }
-                            } else {
-                                parse_errors.push(format!("topology[{plugin_name}]: {e}"));
-                            }
-                        }
-                    }
-                } else {
-                    parse_results.push(format!("topology[{plugin_name}]: ✓ (external plugin)"));
-                }
-            }
-
-            if parse_errors.is_empty() {
-                let result = format!("✓ {}\n    {}", config_name, parse_results.join("\n    "));
-                println!("{} ({:.2}s)", result, start.elapsed().as_secs_f32());
-                results.push(result);
-            } else {
-                let error_msg = format!(
-                    "✗ {}\n    Passed: {}\n    Failed: {}",
-                    config_name,
-                    parse_results.join(", "),
-                    parse_errors.join("\n    ")
-                );
-                println!("{error_msg}");
-                failures.push(error_msg);
-            }
-        }
-
-        if !failures.is_empty() {
-            panic!(
-                "\n\nPlugin config parsing failures:\n{}\n",
-                failures.join("\n")
-            );
-        }
-
-        println!("\n=== All plugin configs can be parsed ===\n");
-    }
-
-    #[test]
-    fn test_default_config_is_local_only() {
-        let config_dir = find_config_dir();
-        let default_path = config_dir.join("default.toml");
-
-        let settings = load_merged_config(&default_path).expect("default.toml should load");
-
-        // Default config should use local stores (no external dependencies)
-        assert_eq!(
-            settings.immutable_store.mode, "local",
-            "default.toml should use local immutable store"
-        );
-        assert_eq!(
-            settings.mutable_store.mode, "local",
-            "default.toml should use local mutable store"
-        );
-
-        // Should not have AWS plugin config (or if it does, it's optional)
-        // This is intentional - default should work without any cloud services
-    }
-
-    #[test]
-    fn test_gha_config_is_local_only() {
-        let config_dir = find_config_dir();
-        let gha_path = config_dir.join("gha.toml");
-
-        if !gha_path.exists() {
-            println!("Skipping test - gha.toml not found");
-            return;
-        }
-
-        let settings = load_merged_config(&gha_path).expect("gha.toml should load");
-
-        // GHA config should use local stores for CI testing
-        assert_eq!(
-            settings.immutable_store.mode, "local",
-            "gha.toml should use local immutable store for CI"
-        );
-        assert_eq!(
-            settings.mutable_store.mode, "local",
-            "gha.toml should use local mutable store for CI"
-        );
-    }
-
-    #[test]
-    fn test_production_configs() {
-        let config_files = discover_standalone_config_files();
-
-        // Production configs that should use AWS
-        let production_configs = [
-            "ci.toml",
-            "gamedev.toml",
-            "benchmark.toml",
-            "uefn-live.toml",
-            "uefn-canary.toml",
-            "uefn-livetesting.toml",
-            "live-internal.toml",
-        ];
-
-        for config_name in &production_configs {
-            let config_path = config_files
-                .iter()
-                .find(|p| p.file_name().unwrap_or_default().to_string_lossy() == *config_name);
-
-            if let Some(config_path) = config_path {
-                let settings = load_merged_config(config_path)
-                    .unwrap_or_else(|_| panic!("{config_name} should load"));
-
-                // Production configs should use composite or aws for immutable store
-                let immutable_mode = &settings.immutable_store.mode;
-                assert!(
-                    immutable_mode == "composite" || immutable_mode == "aws",
-                    "{config_name} should use composite or aws immutable store, found: {immutable_mode}"
-                );
-
-                // Production configs should use aws for mutable store
-                assert_eq!(
-                    settings.mutable_store.mode, "aws",
-                    "{config_name} should use aws mutable store"
-                );
-
-                // Should have AWS plugin configuration
-                assert!(
-                    settings.plugins.contains_key("aws"),
-                    "{config_name} should have [plugins.aws] configuration"
-                );
-
-                println!("✓ {config_name} correctly uses AWS stores");
-            }
-        }
-    }
-
-    #[test]
-    fn test_composite_store_durable_modes_are_valid() {
-        let config_files = discover_standalone_config_files();
-        let registry = create_test_registry();
-        let registered_plugins = registry.list_immutable_store_plugins();
-
-        println!("\n=== Composite Store Durable Mode Validation ===\n");
-        println!("Note: External plugin modes (e.g., aws) are accepted without validation.");
-        println!("They are validated in the derived crate (e.g., lore-server-epic).\n");
-
-        for config_path in &config_files {
-            let config_name = config_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-
-            let settings = match load_merged_config(config_path) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-
-            if settings.immutable_store.mode != "composite" {
-                continue;
-            }
-
-            if let Some(composite) = &settings.immutable_store.composite {
-                // Validate local tier mode - must be core or a known plugin
-                let local_mode = &composite.local.mode;
-                let local_valid = CORE_STORE_MODES.contains(&local_mode.as_str())
-                    || registered_plugins.contains(&local_mode.clone());
-
-                // Validate durable tier mode if present
-                if let Some(durable) = &composite.durable {
-                    let durable_mode = &durable.mode;
-                    let durable_valid = CORE_STORE_MODES.contains(&durable_mode.as_str())
-                        || registered_plugins.contains(&durable_mode.clone());
-
-                    let local_label = if local_valid {
-                        "✓".to_string()
-                    } else {
-                        "external".to_string()
-                    };
-                    let durable_label = if durable_valid {
-                        "✓".to_string()
-                    } else {
-                        "external".to_string()
-                    };
-                    println!(
-                        "✓ {config_name} - composite store: local={local_mode} ({local_label}), durable={durable_mode} ({durable_label})"
-                    );
-                } else {
-                    println!("✓ {config_name} - composite store: local={local_mode}, durable=none");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_config_validation_summary() {
-        let config_files = discover_standalone_config_files();
-        let registry = create_test_registry();
-
-        println!("\n");
-        println!("╔════════════════════════════════════════════════════════════════╗");
-        println!("║         Lore Server Configuration Validation Summary            ║");
-        println!("╠════════════════════════════════════════════════════════════════╣");
-        println!("║                                                                ║");
-        println!(
-            "║  Config files found: {:>3}                                      ║",
-            config_files.len()
-        );
-        println!("║                                                                ║");
-        println!("║  Registered Plugins:                                           ║");
-        println!(
-            "║    - Immutable stores: {:?}",
-            registry.list_immutable_store_plugins()
-        );
-        println!(
-            "║    - Mutable stores:   {:?}",
-            registry.list_mutable_store_plugins()
-        );
-        println!(
-            "║    - Lock stores:      {:?}",
-            registry.list_lock_store_plugins()
-        );
-        println!(
-            "║    - Topology:         {:?}",
-            registry.list_topology_plugins()
-        );
-        println!("║                                                                ║");
-        println!("╠════════════════════════════════════════════════════════════════╣");
-        println!("║  Config Files:                                                 ║");
-
-        for config_path in &config_files {
-            let config_name = config_path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            let status = match load_merged_config(config_path) {
-                Ok(settings) => {
-                    format!(
-                        "✓ {} | imm: {}, mut: {}",
-                        config_name, settings.immutable_store.mode, settings.mutable_store.mode
-                    )
-                }
-                Err(e) => format!("✗ {config_name} | ERROR: {e}"),
-            };
-            println!("║  {status}  ");
-        }
-
-        println!("║                                                                ║");
-        println!("╚════════════════════════════════════════════════════════════════╝");
-        println!("\n");
-    }
 }

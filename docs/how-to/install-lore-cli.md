@@ -1,6 +1,6 @@
 # Install the Lore CLI
 
-`lore` is the CLI for the Lore version control system. It handles the full workflow — from branching, merging, and shipping your work to more advanced tasks like sparse clones and offline commits — all from a single binary.
+`lore` is the CLI for the Lore version control system. It handles the full workflow — from branching, merging, and shipping your work to more advanced tasks like sparse cloning and offline commits — all from a single binary.
 
 In this guide, you'll install `lore`, add it to your PATH, and set up shell completions so that you can effectively drive Lore, at full speed, directly from your terminal.
 
@@ -39,6 +39,12 @@ Pick this path for a normal install from a published release.
     irm https://raw.githubusercontent.com/EpicGames/lore/main/scripts/install.ps1 | iex
     ```
 
+    Or install with [Scoop](https://scoop.sh):
+
+    ```powershell
+    scoop install lore
+    ```
+
     <!-- tabs:end -->
 
     The installer downloads the binary for your platform and adds it to your PATH. Open a new terminal session for the PATH change to take effect.
@@ -57,7 +63,17 @@ Pick this path to run a CLI built from your own checkout.
 
     The compiled binary lands at `target/release/lore` (`target\release\lore.exe` on Windows). The first build compiles from source and may take several minutes.
 
-2. **Put `lore` on your PATH.**
+2. **Stamp a build version (optional).**
+
+    A binary built from source reports its version as `<version>+local`, for example `0.10.1-nightly+local`. To give it a build name of your own, write the name into the binary:
+
+    ```bash
+    cargo run --release -p lore-base --bin lore-stamp -- --build my-build target/release/lore
+    ```
+
+    The binary then reports `0.10.1-nightly+my-build`. A build name holds letters, digits, and punctuation such as `.`, `-`, and `_`, but no spaces or slashes. On Windows, name `target\release\lore.exe`.
+
+3. **Put `lore` on your PATH.**
 
     Move the compiled binary into a directory on your PATH so you can run `lore` from any directory.
 
@@ -158,7 +174,7 @@ To make completions persistent, add that line to your PowerShell profile.
 lore --version
 ```
 
-Running this from any directory prints a `lore <version>` line. A source build derives its version from the repository checkout, so the exact string depends on the source tree you built from.
+Running this from any directory prints a `lore <version>` line. A source build prints the package version of the tree you built from, followed by `+local`, or by `+` and the build name you stamped into it.
 
 ## See also
 

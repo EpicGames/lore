@@ -3,16 +3,14 @@
 use std::sync::Arc;
 
 use lore_error_set::prelude::*;
-use serde::Deserialize;
 use serde::Serialize;
 
 use crate::branch;
+use crate::branch::scope_report;
 use crate::errors::*;
-use crate::event::EventError;
 use crate::event::LoreEvent;
 use crate::interface::LoreArray;
 use crate::interface::LoreBranchPoint;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lore::BranchId;
 use crate::lore::Hash;
@@ -23,6 +21,8 @@ use crate::util::serde::u8_as_bool;
 
 #[error_set]
 pub enum InfoError {
+    Cancelled,
+    LinkPinsDiverge,
     NotFound,
     AddressNotFound,
     AlreadyLinked,
@@ -69,22 +69,11 @@ pub enum InfoError {
     MissingIdentity,
 }
 
-impl EventError for InfoError {
-    fn translated(&self) -> LoreError {
-        match self {
-            InfoError::NotFound(_) => LoreError::NotFound,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Event data reported with information about a single branch.
 #[repr(C)]
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Debug, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchInfoEventData {
     /// Branch identifier.
@@ -103,7 +92,7 @@ pub struct LoreBranchInfoEventData {
     pub branch_point: Hash,
     /// Identifier of the user who created the branch.
     pub creator: LoreString,
-    /// Creation time of the branch as a timestamp.
+    /// Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
     pub created: u64,
     /// Stack of branch points this branch was created from.
     pub stack: LoreArray<LoreBranchPoint>,
@@ -112,7 +101,14 @@ pub struct LoreBranchInfoEventData {
     pub archived: u8,
 }
 
-pub async fn info(repository: Arc<RepositoryContext>, branch: String) -> Result<(), InfoError> {
+/// Sends [`LoreEvent::BranchInfo`] for the branch named `branch`, the current branch where it is
+/// empty, then [`LoreEvent::BranchScope`] with the branch's scope: the one the remote's metadata of
+/// the branch holds, where the branch query read it, and otherwise the one the local store knows,
+/// as [`scope_report::report_scope`] reports it.
+pub(crate) async fn info(
+    repository: Arc<RepositoryContext>,
+    branch: String,
+) -> Result<(), InfoError> {
     let branch_name = if branch.is_empty() {
         let (_revision, branch) =
             crate::instance::load_current_anchor(&repository)
@@ -148,13 +144,24 @@ pub async fn info(repository: Arc<RepositoryContext>, branch: String) -> Result<
         None
     };
 
-    let metadata = match (branch_local.as_ref(), branch_remote.as_ref()) {
-        (Some(branch_local), Some(branch_remote)) => {
+    let metadata_remote = match branch_remote.as_ref() {
+        Some(branch_remote) => Some(
+            branch::load_metadata(repository.clone(), branch_remote.metadata)
+                .await
+                .forward::<InfoError>("Failed to load branch metadata")?,
+        ),
+        None => None,
+    };
+    let remote_scope = metadata_remote
+        .as_ref()
+        .map(|metadata| branch::scope(metadata, repository.id))
+        .transpose()
+        .forward::<InfoError>("reading the branch scope the remote holds")?;
+
+    let metadata = match (branch_local.as_ref(), metadata_remote) {
+        (Some(branch_local), Some(metadata_remote)) => {
             let metadata_local =
                 branch::load_metadata(repository.clone(), branch_local.metadata).await;
-            let metadata_remote = branch::load_metadata(repository.clone(), branch_remote.metadata)
-                .await
-                .forward::<InfoError>("Failed to load branch metadata")?;
             if let Ok(metadata_local) = metadata_local
                 && branch::created(&metadata_local) >= branch::created(&metadata_remote)
             {
@@ -171,11 +178,9 @@ pub async fn info(repository: Arc<RepositoryContext>, branch: String) -> Result<
                 .await
                 .forward::<InfoError>("Failed to load branch metadata")?
         }
-        (None, Some(branch)) => {
+        (None, Some(metadata_remote)) => {
             lore_debug!("Using remote branch metadata for info");
-            branch::load_metadata(repository.clone(), branch.metadata)
-                .await
-                .forward::<InfoError>("Failed to load branch metadata")?
+            metadata_remote
         }
         (None, None) => {
             return Err(NotFound.into());
@@ -206,10 +211,8 @@ pub async fn info(repository: Arc<RepositoryContext>, branch: String) -> Result<
         id: branch_resolved.id,
         name: name.into(),
         category: category.into(),
-        latest: branch_local.map(|branch| branch.latest).unwrap_or_default(),
-        latest_remote: branch_remote
-            .map(|branch| branch.latest)
-            .unwrap_or_default(),
+        latest: branch_local.map_or_default(|branch| branch.latest),
+        latest_remote: branch_remote.map_or_default(|branch| branch.latest),
         parent: branch_point.branch,
         branch_point: branch_point.revision,
         creator: creator.into(),
@@ -219,5 +222,15 @@ pub async fn info(repository: Arc<RepositoryContext>, branch: String) -> Result<
     })
     .send();
 
+    scope_report::report_scope(&repository, branch_resolved.id, remote_scope, &stack).await;
+
     Ok(())
+}
+
+/// Boxed version of [`info`] for cross-crate use.
+pub fn info_boxed(
+    repository: Arc<RepositoryContext>,
+    branch: String,
+) -> crate::BoxFuture<'static, Result<(), InfoError>> {
+    Box::pin(info(repository, branch))
 }

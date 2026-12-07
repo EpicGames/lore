@@ -24,6 +24,7 @@ use lore_proto::lore::thin_client::v1::RevisionTreeHeader;
 use lore_proto::lore::thin_client::v1::RevisionTreeRequest;
 use lore_proto::lore::thin_client::v1::RevisionTreeResponse;
 use lore_proto::lore::thin_client::v1::TreeNode;
+use lore_proto::lore::thin_client::v1::TreeRevision;
 use lore_proto::lore::thin_client::v1::content_diff_response::Payload as ContentDiffPayload;
 use lore_proto::lore::thin_client::v1::revision::Parent as RevisionParent;
 use lore_proto::lore::thin_client::v1::revision_diff_request::QueryFrom as RevisionDiffQueryFrom;
@@ -43,6 +44,7 @@ fn v1_thin_client_model_types_default() {
     let _ = DiffConflict::default();
     let _ = DiffPartition::default();
     let _ = TreeNode::default();
+    let _ = TreeRevision::default();
     let _ = Revision::default();
     let _ = Metadata::default();
 
@@ -102,6 +104,7 @@ fn v1_thin_client_field_shapes() {
         content_to: _,
         automerged: _,
         link_repository_index: _,
+        tracking: _,
     } = DiffChange::default();
     let DiffConflict {
         change_from: _,
@@ -115,7 +118,17 @@ fn v1_thin_client_field_shapes() {
         path: _,
         node_type: _,
         address: _,
+        size: _,
+        mode: _,
+        tracking: _,
+        last_revision_index: _,
+        link_repository_index: _,
     } = TreeNode::default();
+    let TreeRevision {
+        index: _,
+        revision: _,
+        link_repository_index: _,
+    } = TreeRevision::default();
 
     // Revision + nested Parent + Metadata
     let Revision {
@@ -175,14 +188,18 @@ fn v1_thin_client_field_shapes() {
         query: _,
         path_prefix: _,
         max_depth: _,
+        include_last_revision: _,
     } = RevisionTreeRequest::default();
     let _ = RevisionTreeQuery::Identifier(Default::default());
     let _ = RevisionTreeQuery::Signature(Default::default());
     let RevisionTreeHeader {
         identifier: _,
         signature: _,
+        last_revision_included: _,
     } = RevisionTreeHeader::default();
     let RevisionTreeResponse { payload: _ } = RevisionTreeResponse::default();
     let _ = RevisionTreePayload::Header(Default::default());
     let _ = RevisionTreePayload::Node(Default::default());
+    let _ = RevisionTreePayload::Revision(Default::default());
+    let _ = RevisionTreePayload::Partition(Default::default());
 }

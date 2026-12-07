@@ -18,7 +18,9 @@ mod tests {
 
     use lore::interface::LoreString;
     use lore::repository::LoreRepositoryCreateArgs;
+    use lore::repository::LoreRepositoryDeleteArgs;
     use lore::repository::LoreRepositoryStatusArgs;
+    use lore_base::error::NoRemote;
     use lore_base::error::RepositoryNotFound;
     use lore_base::log::LoreLogLevel;
     use lore_error_set::FfiError;
@@ -26,6 +28,7 @@ mod tests {
     use lore_revision::interface::LoreArray;
     use lore_revision::interface::LoreEventCallbackConfig;
     use lore_revision::interface::LoreGlobalArgs;
+    use lore_revision::repository::LoreSharedStoreMode;
     use lore_revision::repository::RepositoryError;
     use rand::Rng;
     use rand::distr::Alphanumeric;
@@ -51,8 +54,6 @@ mod tests {
     struct CapturedComplete {
         // Number of `Complete` events seen, to assert exactly one arrives.
         complete_count: u32,
-        // Set if any mid-stream `Error` event arrives.
-        error_event_seen: bool,
         status: i32,
         error_code: i32,
         message: String,
@@ -80,9 +81,6 @@ mod tests {
     unsafe extern "C" fn record_event(event: &LoreEvent, user_context: u64) {
         let sink = *registry().lock().unwrap().get(&user_context).unwrap();
         match event {
-            LoreEvent::Error(_) => {
-                sink.captured.lock().unwrap().error_event_seen = true;
-            }
             LoreEvent::Complete(data) => {
                 let mut captured = sink.captured.lock().unwrap();
                 captured.complete_count += 1;
@@ -177,8 +175,9 @@ mod tests {
             repository_url: name.into(),
             id: LoreString::default(),
             description: LoreString::default(),
-            use_shared_store: 0,
+            use_shared_store: LoreSharedStoreMode::Disabled,
             shared_store_path: LoreString::default(),
+            vfs: Default::default(),
         }
     }
 
@@ -214,10 +213,6 @@ mod tests {
 
         let captured = sink.captured.lock().unwrap();
 
-        assert!(
-            !captured.error_event_seen,
-            "a failing op must not emit an Error event"
-        );
         // Exactly one error-bearing event reaches the consumer.
         assert_eq!(captured.complete_count, 1, "exactly one Complete event");
 
@@ -301,6 +296,40 @@ mod tests {
         assert!(captured.trace.is_empty());
     }
 
+    // The delete entry point resolves a bare name against the repository's
+    // remote, so in a repository created without one it reports `NoRemote`
+    // through the return value and `Complete` without reaching a server.
+    #[serial]
+    #[test]
+    fn delete_entry_point_reports_a_missing_remote() {
+        let tempdir = TempDir::new("lore-ffi-delete-test-");
+        let no_callback = LoreEventCallbackConfig {
+            user_context: 0,
+            func: None,
+        };
+        let created = lore::interface::lore_repository_create(
+            &globals_for(tempdir.path()),
+            &create_args(&random_name()),
+            no_callback,
+        );
+        assert_eq!(created, 0, "the repository must be created");
+
+        let (sink, config, _done_rx) = make_sink();
+        let status = lore::interface::lore_repository_delete(
+            &globals_for(tempdir.path()),
+            &LoreRepositoryDeleteArgs {
+                repository_url: random_name().as_str().into(),
+            },
+            config,
+        );
+
+        let captured = sink.captured.lock().unwrap();
+        assert_eq!(captured.complete_count, 1, "exactly one Complete event");
+        assert_eq!(status, NoRemote.ffi_code());
+        assert_eq!(captured.status, NoRemote.ffi_code());
+        assert_eq!(captured.error_code, NoRemote.ffi_code());
+    }
+
     // The asynchronous entry point returns `void`; the failure code arrives
     // only through `Complete.status`. A missing-repository call reports the real
     // FFI code (45), not the old flat `1`.
@@ -325,13 +354,13 @@ mod tests {
 
         let captured = sink.captured.lock().unwrap();
         assert_eq!(captured.complete_count, 1, "exactly one Complete event");
-        assert!(
-            !captured.error_event_seen,
-            "a failing async op must not emit an Error event"
-        );
 
         let expected_code = repository_not_found_code(&path);
-        assert_eq!(expected_code, 45, "the missing-repository code is 45");
+        assert_eq!(
+            expected_code,
+            RepositoryNotFound::FFI_CODE,
+            "the set must forward the discrete type's code, not collapse it"
+        );
         assert_ne!(expected_code, 1, "the code must be real, not the flat 1");
         // The code arrives only through the event status on the async path.
         assert_eq!(captured.status, expected_code);

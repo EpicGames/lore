@@ -1,74 +1,184 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bytes::Bytes;
-use bytes::BytesMut;
 use dashmap::DashMap;
 use lore_base::lore_debug;
-use lore_base::lore_spawn;
+use lore_base::lore_spawn_net_nocontext;
 use lore_base::lore_trace;
+use lore_base::lore_warn;
 use quinn::ConnectionError;
 use quinn::ReadError;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use zerocopy::IntoBytes;
 
 use super::QuicClientError;
 use super::QuicErrorStatus;
 use super::QuicServiceError;
 use super::command_header::COMMAND_HEADER_SIZE;
 use super::command_header::COMMAND_HEADER_SIZE_V4;
-use super::command_header::CommandHeader;
+use super::response_observer::ObservedResponse;
+use super::response_observer::ResponseObserverSlot;
+use crate::quic::chunking::ParallelChunking;
 
-type PendingResultSender = oneshot::Sender<Result<Bytes, QuicClientError>>;
-type PendingCommandMap = DashMap<u32, PendingResultSender>;
+pub(crate) type PendingResultSender = oneshot::Sender<Result<Bytes, QuicClientError>>;
+
+/// A command waiting for its answer.
+struct PendingCommand {
+    sender: PendingResultSender,
+    /// When the command's frame was queued for the stream's writer, kept only while the stream's
+    /// responses are observed.
+    queued: Option<Instant>,
+    /// When the command was written, kept only while the stream's responses are observed.
+    written: Option<Instant>,
+}
+
+/// The commands waiting for their answer on one stream, by the ids it assigns them, and whether
+/// the stream's reader has stopped.
+///
+/// The map's shard locks order `closed`: the reader sets it before it locks every shard to see
+/// whether a command still waits, and [`PendingCommands::wait_for`] reads it after the lock that
+/// inserts its command, so either the reader finds the command or the command sees the flag.
+pub struct PendingCommands {
+    commands: DashMap<u32, PendingCommand>,
+    closed: AtomicBool,
+    counter: AtomicU32,
+    observer: ResponseObserverSlot,
+}
+
+impl PendingCommands {
+    /// An empty set, whose first command takes id 1, whose responses go to the observer `observer`
+    /// holds once one is set.
+    #[lore_macro::test_pub]
+    pub(crate) fn new(observer: ResponseObserverSlot) -> Self {
+        Self {
+            commands: DashMap::default(),
+            closed: AtomicBool::new(false),
+            counter: AtomicU32::new(1),
+            observer,
+        }
+    }
+
+    /// Whether the stream's responses are observed, so that a command is timed.
+    pub(crate) fn observed(&self) -> bool {
+        self.observer.get().is_some()
+    }
+
+    /// A new stream-specific id for a command.
+    pub(crate) fn next_id(&self) -> u32 {
+        self.counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Puts the completion channel of the command `command_id`, whose frame was queued for the
+    /// stream's writer at `queued`, in the map, and answers whether it stays there. Once the reader
+    /// has stopped, nothing would read the answer, so the command is taken out again and fails with
+    /// `Terminated`. A command queued without a time is not observed.
+    #[lore_macro::test_pub]
+    pub(crate) fn wait_for(
+        &self,
+        command_id: u32,
+        tx: PendingResultSender,
+        queued: Option<Instant>,
+    ) -> bool {
+        let written = queued.map(|_| Instant::now());
+        self.commands.insert(
+            command_id,
+            PendingCommand {
+                sender: tx,
+                queued,
+                written,
+            },
+        );
+        if self.closed.load(Ordering::Relaxed) {
+            self.fail(command_id, QuicClientError::Terminated);
+            return false;
+        }
+        true
+    }
+
+    /// Takes out the command `command_id`, for which no answer will come.
+    pub(crate) fn remove(&self, command_id: u32) {
+        self.commands.remove(&command_id);
+    }
+
+    /// Takes out the command `command_id`, failing it with `error`.
+    pub(crate) fn fail(&self, command_id: u32, error: QuicClientError) {
+        if let Some((_, command)) = self.commands.remove(&command_id) {
+            let _ = command.sender.send(Err(error));
+        }
+    }
+
+    /// Records that the frame of the command `command_id` has been written. Costs nothing while
+    /// the stream's responses are not observed.
+    pub(crate) fn written(&self, command_id: u32) {
+        if !self.observed() {
+            return;
+        }
+        if let Some(mut command) = self.commands.get_mut(&command_id) {
+            command.written = Some(Instant::now());
+        }
+    }
+}
 
 pub struct ResponseReader {
     pub task: JoinHandle<Result<(), QuicClientError>>,
-    pending: Arc<PendingCommandMap>,
-    counter: AtomicU32,
+    /// The commands the reader serves, kept only for the tests to count.
+    #[cfg(feature = "test-util")]
+    pending: Arc<PendingCommands>,
 }
 
 impl ResponseReader {
+    /// A reader of the answers on `stream` to the commands `pending` holds, run as a task without
+    /// the context of the command that opens the stream, as it serves every command the stream
+    /// carries.
+    /// `connection` and `stream_index` identify the stream to the observer of its responses.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        index: u32,
         stream: quinn::RecvStream,
+        pending: Arc<PendingCommands>,
         max_chunk_size: usize,
         last_recv: Arc<AtomicU64>,
         created: Instant,
         v4: bool,
+        connection: quinn::Connection,
+        stream_index: usize,
     ) -> Self {
-        let pending = Arc::new(PendingCommandMap::new());
-        let pending_clone = pending.clone();
+        #[cfg(feature = "test-util")]
+        let counted = pending.clone();
         ResponseReader {
-            task: lore_spawn!({
+            task: lore_spawn_net_nocontext!({
                 async move {
-                    let pending = pending_clone;
                     let result = read_response(
-                        index,
                         stream,
                         max_chunk_size,
                         pending.clone(),
                         last_recv,
                         created,
                         v4,
+                        StreamIdentity {
+                            connection,
+                            index: stream_index,
+                        },
                     )
                     .await;
+                    pending.closed.store(true, Ordering::Relaxed);
                     {
                         let error_to_send = match result {
                             Err(QuicClientError::CrytpoError) => QuicClientError::CrytpoError,
                             _ => QuicClientError::Terminated,
                         };
-                        while !pending.is_empty() {
-                            let ids: Vec<u32> = pending.iter().map(|entry| *entry.key()).collect();
+                        while !pending.commands.is_empty() {
+                            let ids: Vec<u32> =
+                                pending.commands.iter().map(|entry| *entry.key()).collect();
                             for id in ids {
-                                if let Some((_, reader)) = pending.remove(&id) {
-                                    let _ = reader.send(Err(error_to_send.clone()));
+                                if let Some((_, command)) = pending.commands.remove(&id) {
+                                    let _ = command.sender.send(Err(error_to_send.clone()));
                                 }
                             }
                         }
@@ -76,30 +186,34 @@ impl ResponseReader {
                     result
                 }
             }),
-            pending,
-            counter: AtomicU32::new(1),
+            #[cfg(feature = "test-util")]
+            pending: counted,
         }
     }
 
-    /// Assign a new stream specific command ID and put the completion channel in map
-    pub fn wait_for(
-        &self,
-        tx: oneshot::Sender<Result<Bytes, QuicClientError>>,
-    ) -> Result<u32, QuicClientError> {
-        let command_id = self.counter.fetch_add(1, Ordering::Relaxed);
-        self.pending.insert(command_id, tx);
-        Ok(command_id)
+    /// How many commands wait for their answer on the stream.
+    #[cfg(feature = "test-util")]
+    pub fn pending_commands(&self) -> usize {
+        self.pending.commands.len()
     }
 }
 
+/// The connection a stream belongs to and its index there, as its response observer sees them.
+#[lore_macro::test_pub]
+struct StreamIdentity {
+    connection: quinn::Connection,
+    index: usize,
+}
+
+#[lore_macro::test_pub]
 async fn read_response(
-    stream_index: u32,
     mut stream: quinn::RecvStream,
     max_chunk_size: usize,
-    pending: Arc<PendingCommandMap>,
+    pending: Arc<PendingCommands>,
     last_recv: Arc<AtomicU64>,
     created: Instant,
     v4: bool,
+    identity: StreamIdentity,
 ) -> Result<(), QuicClientError> {
     let header_size = if v4 {
         COMMAND_HEADER_SIZE_V4
@@ -107,207 +221,101 @@ async fn read_response(
         COMMAND_HEADER_SIZE
     };
 
-    let mut current_offset = 0u64;
-    let mut response = CommandHeader::default();
-    let mut payload: Option<BytesMut> = None;
+    let mut chunk_resolver =
+        ParallelChunking::new(header_size, max_chunk_size, None /* no metrics */);
+    // Kept across the loop so a chunk carrying several responses costs no allocation.
+    let mut responses = Vec::new();
 
-    let mut response_bytes = [0u8; COMMAND_HEADER_SIZE_V4];
-    let mut response_bytes_read = 0;
-
-    let mut pending_chunks = vec![];
-
-    let mut next_chunk: Option<quinn::Chunk> = None;
     loop {
-        if next_chunk.is_none() {
-            next_chunk = match stream.read_chunk(max_chunk_size, false).await {
-                Ok(chunk) => {
-                    last_recv.store(created.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    chunk
-                }
-                Err(err) => {
-                    if err != ReadError::ConnectionLost(quinn::ConnectionError::LocallyClosed) {
-                        lore_debug!("Error reading chunk: {err}");
+        // quinn's reads never use tokio's budget, so while the stream keeps data buffered this
+        // loop would not return, holding its net worker and keeping the tasks waiting to run
+        // there, such as the connection's stream writers, from running. Taken before the read, so
+        // a chunk's arrival is timed from when it is read.
+        tokio::task::consume_budget().await;
+        let mut next_chunk = match stream.read_chunk(max_chunk_size, false).await {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                if err != ReadError::ConnectionLost(ConnectionError::LocallyClosed) {
+                    lore_debug!("Error reading chunk: {err}");
 
-                        if let ReadError::ConnectionLost(lost_error) = err
-                            && let ConnectionError::ConnectionClosed(closed_error) = lost_error
-                            && closed_error.error_code.is_crypto()
-                        {
-                            return Err(QuicClientError::CrytpoError);
-                        }
-
-                        return Err(QuicClientError::Read);
+                    if let ReadError::ConnectionLost(lost_error) = err
+                        && let ConnectionError::ConnectionClosed(closed_error) = lost_error
+                        && closed_error.error_code.is_crypto()
+                    {
+                        return Err(QuicClientError::CrytpoError);
                     }
-                    return Ok(());
-                }
-            };
-        }
 
-        let Some(mut chunk) = next_chunk.take() else {
+                    return Err(QuicClientError::Read);
+                }
+                return Ok(());
+            }
+        };
+
+        let arrived = Instant::now();
+        last_recv.store(
+            arrived.duration_since(created).as_millis() as u64,
+            Ordering::Relaxed,
+        );
+
+        let Some(chunk) = next_chunk.take() else {
             lore_trace!("Terminating response reader");
             break;
         };
 
-        lore_trace!(
-            "QUIC stream {stream_index} got {} bytes @ offset {}",
-            chunk.bytes.len(),
-            chunk.offset
-        );
+        chunk_resolver
+            .resolve_arrived_into(chunk, Some(arrived), &mut responses)
+            .map_err(|invalid_header| {
+                lore_warn!("Bad header: {:?}", invalid_header);
+                QuicClientError::InvalidResponse(invalid_header)
+            })?;
 
-        if chunk.offset == current_offset {
-            while !chunk.bytes.is_empty() {
-                if response_bytes_read < header_size {
-                    // Read the response header
-                    if chunk.bytes.len() + response_bytes_read < header_size {
-                        let got_count = chunk.bytes.len();
-                        response_bytes[response_bytes_read..(response_bytes_read + got_count)]
-                            .copy_from_slice(chunk.bytes.as_ref());
-
-                        response_bytes_read += got_count;
-                        current_offset += got_count as u64;
-                        chunk.bytes.clear();
-                    } else {
-                        let remain_count = header_size - response_bytes_read;
-                        let remain_bytes = chunk.bytes.split_to(remain_count);
-
-                        response_bytes[response_bytes_read..header_size]
-                            .copy_from_slice(remain_bytes.as_ref());
-
-                        response = if v4 {
-                            CommandHeader::from_bytes_v4(&response_bytes[..header_size])
-                        } else {
-                            CommandHeader::from_bytes(response_bytes[..header_size].as_bytes())
-                        };
-                        if response.command_id == 0
-                            || response.size_or_status > max_chunk_size as u32
-                        {
-                            return Err(QuicClientError::InvalidResponse(response));
-                        }
-
-                        response_bytes_read = header_size;
-                        current_offset += remain_count as u64;
-                        chunk.offset += remain_count as u64;
-
-                        lore_trace!(
-                            "QUIC stream {stream_index} read response header {:?}",
-                            response
-                        );
-
-                        // If error there is no more data, otherwise allocate buffer for response payload
-                        if response.error || response.size_or_status == 0 {
-                            response_bytes_read = 0;
-
-                            if let Some((_, reader)) = pending.remove(&response.command_id) {
-                                // Send response header and reset so next read is next response
-                                let result = if !response.error {
-                                    Ok(Bytes::default())
-                                } else {
-                                    Err(handle_error(response.size_or_status))
-                                };
-                                if reader.send(result).is_err() {
-                                    lore_debug!(
-                                        "Failed to transfer QUIC command result back to reader"
-                                    );
-                                }
-                            } else {
-                                return Err(QuicClientError::UnexpectedCommand(response));
-                            }
-                        } else if chunk.bytes.len() >= response.size_or_status as usize {
-                            // Happy path, we can directly use buffer as it contains the full response
-                            let size = response.size_or_status as usize;
-                            let payload = chunk.bytes.split_to(size);
-
-                            current_offset += size as u64;
-                            chunk.offset += size as u64;
-
-                            lore_trace!(
-                                "QUIC stream {stream_index} read {size} bytes complete payload from single chunk",
-                            );
-
-                            response_bytes_read = 0;
-
-                            if let Some((_, reader)) = pending.remove(&response.command_id) {
-                                // Send response header and payload and reset so next read is next response
-                                let result = if !response.error {
-                                    Ok(payload)
-                                } else {
-                                    Err(handle_error(response.size_or_status))
-                                };
-                                if reader.send(result).is_err() {
-                                    lore_debug!(
-                                        "Failed to transfer QUIC command result back to reader"
-                                    );
-                                }
-                            } else {
-                                return Err(QuicClientError::UnexpectedCommand(response));
-                            }
-                        } else {
-                            // Allocate buffer for response payload concatenated from multiple chunks
-                            payload =
-                                Some(BytesMut::with_capacity(response.size_or_status as usize));
-                        }
-                    }
-                }
-                if let Some(mut current_payload) = payload.take() {
-                    let size = std::cmp::min(
-                        current_payload.capacity() - current_payload.len(),
-                        chunk.bytes.len(),
-                    );
-
-                    let this_chunk = chunk.bytes.split_to(size);
-                    current_payload.extend_from_slice(this_chunk.as_bytes());
-
-                    current_offset += size as u64;
-                    chunk.offset += size as u64;
-
-                    lore_trace!(
-                        "QUIC stream {stream_index} read {} bytes for a total of {} / {} bytes of payload",
-                        size,
-                        current_payload.len(),
-                        current_payload.capacity()
-                    );
-
-                    if current_payload.capacity() == current_payload.len() {
-                        response_bytes_read = 0;
-
-                        if let Some((_, reader)) = pending.remove(&response.command_id) {
-                            // Send response header and payload and reset so next read is next response
-                            let payload = current_payload.freeze();
-                            let result = if !response.error {
-                                Ok(payload)
-                            } else {
-                                Err(handle_error(response.size_or_status))
-                            };
-                            if reader.send(result).is_err() {
-                                lore_debug!(
-                                    "Failed to transfer QUIC command result back to reader"
-                                );
-                            }
-                        } else {
-                            return Err(QuicClientError::UnexpectedCommand(response));
-                        }
-                    } else {
-                        payload = Some(current_payload);
-                    }
-                }
+        for response in responses.drain(..) {
+            if response.header.command_id == 0 {
+                return Err(QuicClientError::InvalidResponse(response.header));
             }
-        } else {
-            // Queue for later processing
-            lore_trace!(
-                "Got out of order chunk @ offset {}, current offset is {}",
-                chunk.offset,
-                current_offset
-            );
-            pending_chunks.push(chunk);
-        }
 
-        for (ichunk, chunk) in pending_chunks.iter().enumerate() {
-            if chunk.offset == current_offset {
-                lore_trace!(
-                    "Grab out of order chunk @ current offset {current_offset} - {} ooo chunks remaining",
-                    pending_chunks.len() - 1
-                );
-                next_chunk = Some(pending_chunks.swap_remove(ichunk));
-                break;
+            if let Some((_, command)) = pending.commands.remove(&response.header.command_id) {
+                let observed = command
+                    .queued
+                    .zip(command.written)
+                    .zip(response.header_at)
+                    .map(|((queued, written), header)| {
+                        ObservedResponse::new(
+                            response.header.cmd,
+                            response
+                                .header
+                                .error
+                                .then_some(response.header.size_or_status),
+                            response.payload.as_ref().map_or(0, Bytes::len),
+                            identity.index,
+                            queued,
+                            written,
+                            header,
+                            arrived,
+                        )
+                    });
+
+                // Send response header and reset so next read is next response
+                let result = if !response.header.error {
+                    Ok(response.payload.unwrap_or_default())
+                } else {
+                    Err(handle_error(response.header.size_or_status))
+                };
+                if command.sender.send(result).is_err() {
+                    lore_debug!("Failed to transfer QUIC command result back to reader");
+                }
+
+                // Observed once the command has its answer, so recording costs the command nothing.
+                if let Some(observed) = observed
+                    && let Some(observer) = pending.observer.get()
+                {
+                    observer.observe(&observed, &identity.connection);
+                }
+
+                // A chunk can carry thousands of responses.
+                tokio::task::consume_budget().await;
+            } else {
+                return Err(QuicClientError::UnexpectedCommand(response.header));
             }
         }
     }
@@ -315,42 +323,29 @@ async fn read_response(
     Ok(())
 }
 
-fn handle_error(status: QuicErrorStatus) -> QuicClientError {
+/// Whether `result` shows its command's frame written in full: the server's answer, which it sends
+/// only once it has read the frame in full, or the `Ok` of a command that waits only for its frame
+/// to be written. Every error [`handle_error`] makes is the server's.
+#[lore_macro::test_pub]
+pub(crate) fn shows_frame_written(result: &Result<Bytes, QuicClientError>) -> bool {
+    matches!(
+        result,
+        Ok(_)
+            | Err(QuicClientError::SlowDown
+                | QuicClientError::NotAuthorized
+                | QuicClientError::NotFound
+                | QuicClientError::Oversized
+                | QuicClientError::ServerError(_))
+    )
+}
+
+#[lore_macro::test_pub]
+pub(crate) fn handle_error(status: QuicErrorStatus) -> QuicClientError {
     match status {
         x if x == QuicServiceError::SlowDown as u32 => QuicClientError::SlowDown,
         x if x == QuicServiceError::NotAuthorized as u32 => QuicClientError::NotAuthorized,
         x if x == QuicServiceError::NotFound as u32 => QuicClientError::NotFound,
         x if x == QuicServiceError::Oversized as u32 => QuicClientError::Oversized,
         _ => QuicClientError::ServerError(status),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_known_service_errors_to_typed_variants() {
-        assert!(matches!(
-            handle_error(QuicServiceError::NotAuthorized as u32),
-            QuicClientError::NotAuthorized
-        ));
-        assert!(matches!(
-            handle_error(QuicServiceError::SlowDown as u32),
-            QuicClientError::SlowDown
-        ));
-        assert!(matches!(
-            handle_error(QuicServiceError::NotFound as u32),
-            QuicClientError::NotFound
-        ));
-        assert!(matches!(
-            handle_error(QuicServiceError::Oversized as u32),
-            QuicClientError::Oversized
-        ));
-    }
-
-    #[test]
-    fn unknown_status_falls_back_to_server_error() {
-        assert!(matches!(handle_error(42), QuicClientError::ServerError(42)));
     }
 }

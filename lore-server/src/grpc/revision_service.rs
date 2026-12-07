@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use super::handlers::revision_describe;
 use super::handlers::revision_diff;
 use super::handlers::revision_state_history;
 use super::handlers::revision_tree;
+use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::handlers::revision_list;
 use crate::grpc::timeout_grpc;
 use crate::hooks::HookDispatcher;
@@ -50,26 +52,35 @@ impl InstrumentProvider for RevisionServiceInstrumentProvider {
 #[derive(Clone)]
 pub struct LoreRevisionService {
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+    /// The store that reads through `immutable_store` fill with what they read. `None` where they
+    /// fill none.
+    local_tier: Option<Arc<dyn lore_storage::ImmutableStore>>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     notification: Arc<dyn NotificationSender>,
     hook_dispatcher: Arc<HookDispatcher>,
+    repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     history_step_size: u64,
     acceleration: crate::grpc::server::RevisionListAcceleration,
     rpc_timeout: Duration,
+    max_fragment_lookups_in_flight: NonZeroUsize,
 
     instrument_provider: RevisionServiceInstrumentProvider,
     revision_list_instruments: RevisionListInstruments,
 }
 
 impl LoreRevisionService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
+        local_tier: Option<Arc<dyn lore_storage::ImmutableStore>>,
         mutable_store: Arc<dyn lore_storage::MutableStore>,
         notification: Arc<dyn NotificationSender>,
         hook_dispatcher: Arc<HookDispatcher>,
+        repository_authorizer: Arc<dyn RepositoryAuthorizer>,
         history_step_size: u64,
         acceleration: crate::grpc::server::RevisionListAcceleration,
         rpc_timeout: Duration,
+        max_fragment_lookups_in_flight: NonZeroUsize,
     ) -> Self {
         let instrument_provider = RevisionServiceInstrumentProvider {};
         let seconds_in_one_day = 86400f64;
@@ -94,12 +105,15 @@ impl LoreRevisionService {
         };
         Self {
             immutable_store,
+            local_tier,
             mutable_store,
             notification,
             hook_dispatcher,
+            repository_authorizer,
             history_step_size,
             acceleration,
             rpc_timeout,
+            max_fragment_lookups_in_flight,
             instrument_provider,
             revision_list_instruments,
         }
@@ -116,6 +130,7 @@ impl RevisionService for LoreRevisionService {
             self.rpc_timeout,
             branch_create::handler(
                 request,
+                &self.repository_authorizer,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
                 self.notification.clone(),
@@ -134,6 +149,7 @@ impl RevisionService for LoreRevisionService {
             self.rpc_timeout,
             branch_delete::handler(
                 request,
+                &self.repository_authorizer,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
                 self.notification.clone(),
@@ -197,12 +213,15 @@ impl RevisionService for LoreRevisionService {
             self.rpc_timeout,
             branch_push::handler(
                 request,
+                self.repository_authorizer.clone(),
                 self.immutable_store.clone(),
+                self.local_tier.clone(),
                 self.mutable_store.clone(),
                 self.notification.clone(),
                 &self.hook_dispatcher,
                 self.history_step_size,
                 self.acceleration,
+                self.max_fragment_lookups_in_flight,
                 &self.instrument_provider,
             ),
         )
@@ -234,6 +253,7 @@ impl RevisionService for LoreRevisionService {
                 request,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
+                self.repository_authorizer.clone(),
             ),
         )
         .await
@@ -249,6 +269,7 @@ impl RevisionService for LoreRevisionService {
                 request,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
+                self.repository_authorizer.clone(),
             ),
         )
         .await
@@ -279,6 +300,7 @@ impl RevisionService for LoreRevisionService {
                 request,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
+                self.repository_authorizer.clone(),
             ),
         )
         .await
@@ -307,6 +329,7 @@ impl RevisionService for LoreRevisionService {
             self.rpc_timeout,
             branch_protect::handler(
                 request,
+                &self.repository_authorizer,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
             ),
@@ -337,6 +360,7 @@ impl RevisionService for LoreRevisionService {
             self.rpc_timeout,
             branch_metadata_set::handler(
                 request,
+                &self.repository_authorizer,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
             ),
@@ -352,6 +376,7 @@ impl RevisionService for LoreRevisionService {
             self.rpc_timeout,
             branch_unprotect::handler(
                 request,
+                &self.repository_authorizer,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
             ),

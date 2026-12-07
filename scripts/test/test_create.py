@@ -2,14 +2,19 @@
 # SPDX-License-Identifier: MIT
 import logging
 import os
+import subprocess
+from pathlib import Path
 
 import pytest
 from lore import Lore
 from error_types import (
+    NO_REMOTE,
+    LoreException,
     RepositoryAlreadyExistsError,
     ImproperArgumentsError,
     UninitializedRepositoryError,
 )
+from service_util import LORE_SERVICE_ENVIRONMENT, SERVICE_UNAVAILABLE
 
 logger = logging.getLogger(__name__)
 
@@ -22,9 +27,7 @@ class TestCreate:
         """
         repo: Lore = new_lore_repo(create_repo=False)
         # verify the repo is not yet initialized
-        assert not os.path.isdir(repo.dot_path()), (
-            "Lore repo is already initialized"
-        )
+        assert not os.path.isdir(repo.dot_path()), "Lore repo is already initialized"
 
         with pytest.raises(UninitializedRepositoryError):
             repo.status()
@@ -35,17 +38,13 @@ class TestCreate:
         """
         repo: Lore = new_lore_repo(create_repo=False)
         # verify the repo is not yet initialized
-        assert not os.path.isdir(repo.dot_path()), (
-            "Lore repo is already initialized"
-        )
+        assert not os.path.isdir(repo.dot_path()), "Lore repo is already initialized"
 
         # initialize Lore repo and verify success
         repo.repository_create()
 
         # verify repo was initialized
-        assert os.path.isdir(repo.dot_path()), (
-            "Lore repo was not initialized"
-        )
+        assert os.path.isdir(repo.dot_path()), "Lore repo was not initialized"
 
     def test_initialize_twice_fails(self, new_lore_repo):
         """
@@ -62,6 +61,7 @@ class TestCreate:
             "Lore repo does not exist after second initialization attempt"
         )
 
+    @pytest.mark.own_vfs("re-creates the repository in place with --force, which a virtual clone refuses")
     def test_initialize_twice_forced(self, new_lore_repo):
         """
         Attempting to initialize a repo repository a second time with a new name using the force flag should succeed.
@@ -93,9 +93,7 @@ class TestCreate:
         generated_id = Lore.generate_id()
         repo = new_lore_repo(repo_id=generated_id, create_repo=False)
         # verify the repo is not yet initialized
-        assert not os.path.isdir(repo.dot_path()), (
-            "Lore repo is already initialized"
-        )
+        assert not os.path.isdir(repo.dot_path()), "Lore repo is already initialized"
         repo.repository_create(repo_id=generated_id)
         created_repo_id = repo.get_id()
 
@@ -113,6 +111,21 @@ class TestCreate:
         """
         new_repo = new_lore_repo()
         new_repo.repository_delete()
+
+    def test_offline_delete_is_refused_and_leaves_the_repository(self, new_lore_repo):
+        """With `--offline` a delete is refused as having no remote, by URL and
+        by name, and the repository stays on the remote."""
+        repo: Lore = new_lore_repo()
+        listed = f"{repo.name} ({repo.get_id()})"
+
+        for url in [repo.remote_path, repo.name]:
+            with pytest.raises(LoreException) as refused:
+                repo.repository_delete(url, offline=True)
+            assert refused.value.returncode == NO_REMOTE, (url, refused.value)
+
+        assert listed in repo.repository_list().splitlines(), (
+            "an offline delete must leave the repository"
+        )
 
     def test_recreate_by_name(self, new_lore_repo):
         """
@@ -134,6 +147,84 @@ class TestCreate:
 
         # delete repo by ID
         new_repo.repository_delete(new_repo.get_id())
+
+    def test_delete_relays_to_the_service(
+        self, new_lore_repo, stops_background_services, global_dir_name
+    ):
+        """A delete in service mode is carried out by the service, not where it
+        was called. Shown without a real service by naming an executable that
+        cannot be spawned, and controlled against the same delete run locally.
+        """
+        repo: Lore = new_lore_repo()
+        listed = f"{repo.name} ({repo.get_id()})"
+
+        routed = subprocess.run(
+            [
+                repo.lore_executable_path,
+                "--repository",
+                repo.path,
+                "repository",
+                "delete",
+                repo.remote_path,
+            ],
+            capture_output=True,
+            text=True,
+            env=repo.sandboxed_env(
+                **LORE_SERVICE_ENVIRONMENT,
+                LORE_SERVICE_EXECUTABLE=str(
+                    Path(global_dir_name) / "no-such-lore-binary"
+                ),
+            ),
+            cwd=repo.path,
+            check=False,
+        )
+        assert routed.returncode == SERVICE_UNAVAILABLE, (
+            f"expected the service-unavailable code {SERVICE_UNAVAILABLE}, got "
+            f"{routed.returncode}: {routed.stdout}{routed.stderr}"
+        )
+        assert listed in repo.repository_list().splitlines(), (
+            "a delete that reached no service must leave the repository"
+        )
+
+        repo.repository_delete()
+        assert listed not in repo.repository_list().splitlines(), (
+            "the same delete run locally must delete the repository"
+        )
+
+    def test_delete_through_the_c_api_on_the_service(
+        self, new_lore_repo, background_lore_service, lore_library_path
+    ):
+        """`lore_repository_delete` relays to a running service, which deletes
+        the repository."""
+        repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+        listed = f"{repo.name} ({repo.get_id()})"
+
+        assert repo.repository_delete_capi(lore_library_path) == 0
+        assert listed not in repo.repository_list().splitlines(), (
+            "the service must have deleted the repository"
+        )
+
+    def test_delete_by_name_resolves_a_relative_repository_against_the_caller(
+        self, new_lore_repo, lore_service_runner, tmp_path
+    ):
+        """A bare name is resolved against the remote of the repository at
+        `--repository`. The service runs in a directory unrelated to the
+        caller's, so it must resolve a relative path where the caller ran."""
+        service_directory = tmp_path / "service_elsewhere"
+        service_directory.mkdir()
+        lore_service_runner.start(str(service_directory))
+
+        repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+        listed = f"{repo.name} ({repo.get_id()})"
+
+        repo.run(
+            ["repository", "delete", repo.name],
+            path=os.path.basename(repo.path),
+            cwd=os.path.dirname(repo.path),
+        )
+        assert listed not in repo.repository_list().splitlines(), (
+            "the service must have deleted the repository"
+        )
 
     def test_recreate_by_id(self, new_lore_repo):
         """
@@ -200,8 +291,8 @@ class TestCreate:
                 in output
             )
 
-        branch_list = new_repo.branch_list()
-        assert len(branch_list.remote_branches) == 1
+        branch_list = new_repo.branch_list(remote=True)
+        assert branch_list.remote_branches == ["main"]
 
     def test_instance_id_created_on_clone(self, new_lore_repo):
         """

@@ -93,6 +93,28 @@ def test_case(new_lore_repo):
 
 
 @pytest.mark.smoke
+def test_case_only_rename_reaches_sync(new_lore_repo):
+    """A revision whose only change renames a file in case commits without
+    force, and a sync of another instance renames the file on disk."""
+    repo: Lore = new_lore_repo()
+    docs = Path("Docs")
+    repo.write_commit_push(
+        None, {docs / "Guide.txt": "guide\n", docs / "notes.txt": "notes\n"}
+    )
+    clone = repo.clone()
+
+    repo.move(docs / "Guide.txt", docs / "guide.txt")
+    repo.stage(scan=True, case="rename")
+    repo.commit()
+    repo.push()
+
+    clone.sync()
+    assert sorted(os.listdir(clone.path / docs)) == ["guide.txt", "notes.txt"]
+    with clone.open_file(docs / "guide.txt") as f:
+        assert f.read() == "guide\n"
+
+
+@pytest.mark.smoke
 def test_case_directory_rename(new_lore_repo):
     repo: Lore = new_lore_repo()
 
@@ -197,15 +219,25 @@ def test_case_directory_rename(new_lore_repo):
     for file_name in [changed_case_file, ignored_file, added_file]:
         assert os.path.isfile(clone.path / renamed_dir / file_name)
 
-    # Sync back to revision 1 and verify original casing is restored
+    # Sync back to revision 1 and verify original casing is restored: the files revision 1
+    # holds, under the names it spells them with.
     repo.sync("@1")
     files = [str(p) for p in repo.list_paths()]
     assert str(original_dir) in files, "Original directory not restored by sync"
     assert str(renamed_dir) not in files, "Renamed directory not reverted by sync"
-    for file_name in [changed_case_file, ignored_file, deleted_file]:
+    for file_name in [case_file, ignored_file, deleted_file]:
         assert os.path.isfile(repo.path / original_dir / file_name)
+    assert set(os.listdir(repo.path / original_dir)) == {
+        nested_dir,
+        case_file,
+        ignored_file,
+        deleted_file,
+    }
 
 
+@pytest.mark.own_vfs(
+    "keeps case variants side by side, which a virtual clone's mount serves as one"
+)
 @pytest.mark.smoke
 def test_case_directory_keep(new_lore_repo):
     repo: Lore = new_lore_repo()
@@ -302,6 +334,35 @@ def test_case_keep(new_lore_repo):
 
 
 @pytest.mark.smoke
+@pytest.mark.parametrize("force", [False, True])
+def test_case_variant_in_a_deleted_directory_is_deleted_with_it(new_lore_repo, force):
+    """A file the working tree spells in another case than the revision does is deleted with
+    the directory a later revision deletes, forced or not."""
+    repo: Lore = new_lore_repo()
+    directory = Path("Plugin")
+    repo.write_commit_push(None, {directory / "VerseInput.Build.cs": os.urandom(1174)})
+
+    repo.move(directory / "VerseInput.Build.cs", directory / "VerseInput.build.cs")
+    repo.stage(scan=True, case="rename")
+    repo.commit()
+    repo.push()
+
+    repo.rmtree(directory)
+    repo.stage(scan=True)
+    repo.commit()
+    repo.push()
+
+    repo.sync("@1")
+    repo.sync("@2")
+    repo.move(directory / "VerseInput.build.cs", directory / "VerseInput.Build.cs")
+    repo.sync("@3", force=force)
+    assert not repo.path_exists(directory), "The sync has to delete the directory"
+
+
+@pytest.mark.own_vfs(
+    "keeps case variants side by side, which a virtual clone's mount serves as one"
+)
+@pytest.mark.smoke
 @pytest.mark.skipif(
     sys.platform != "linux", reason="Requires case-sensitive filesystem"
 )
@@ -362,6 +423,9 @@ def test_case_directory_unification_keep(new_lore_repo):
     assert "added.bin" in clone_shared_files, "Added file missing in clone"
 
 
+@pytest.mark.own_vfs(
+    "keeps case variants side by side, which a virtual clone's mount serves as one"
+)
 @pytest.mark.smoke
 @pytest.mark.skipif(
     sys.platform != "linux", reason="Requires case-sensitive filesystem"
@@ -450,6 +514,9 @@ def test_case_directory_unification_rename(new_lore_repo):
     assert os.path.isfile(os.path.join(repo.path, dir_name, "Shared", "original.bin"))
 
 
+@pytest.mark.own_vfs(
+    "keeps case variants side by side, which a virtual clone's mount serves as one"
+)
 @pytest.mark.smoke
 @pytest.mark.skipif(
     sys.platform != "linux", reason="Requires case-sensitive filesystem"
@@ -488,6 +555,9 @@ def test_case_file_variant_conflict(new_lore_repo):
         repo.stage(scan=True, case="keep")
 
 
+@pytest.mark.own_vfs(
+    "keeps case variants side by side, which a virtual clone's mount serves as one"
+)
 @pytest.mark.smoke
 @pytest.mark.skipif(
     sys.platform != "linux", reason="Requires case-sensitive filesystem"
@@ -524,6 +594,9 @@ def test_case_mixed_file_directory_variant_conflict(new_lore_repo):
         repo.stage(scan=True, case="keep")
 
 
+@pytest.mark.own_vfs(
+    "keeps case variants side by side, which a virtual clone's mount serves as one"
+)
 @pytest.mark.smoke
 @pytest.mark.skipif(
     sys.platform != "linux", reason="Requires case-sensitive filesystem"
@@ -588,3 +661,40 @@ def test_case_directory_unification_keep_no_match(new_lore_repo):
     assert dir_name in clone_entries, "Repository casing not in clone"
     assert os.path.isfile(os.path.join(clone.path, dir_name, "Maps", "level.umap"))
     assert os.path.isfile(os.path.join(clone.path, dir_name, "Audio", "music.ogg"))
+
+
+@pytest.mark.smoke
+def test_case_rename_commits_as_a_move_with_its_history(new_lore_repo):
+    """A rename in case alone of a directory and of a file, staged with `--case rename` and
+    committed, is recorded as two moves: the revision diff shows each as moved, the file's
+    history reaches the revision that added it under its old name, and a scan afterwards finds
+    nothing to change."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push(None, {"Docs/Guide.txt": "guide\n", "Foo.txt": "foo\n"})
+    status = repo.status()
+    base_revision = next(
+        line.split(" -> ")[0].split()[-1]
+        for line in status.splitlines()
+        if "On branch main revision" in line
+    )
+
+    repo.move("Docs", "docs.tmp")
+    repo.move("docs.tmp", "docs")
+    repo.move("Foo.txt", "foo.tmp")
+    repo.move("foo.tmp", "foo.txt")
+    repo.stage(scan=True, case="rename")
+    repo.commit()
+    repo.push()
+
+    diff = [line.strip() for line in repo.revision_diff(base_revision).splitlines()]
+    assert "V Docs -> docs" in diff, f"The directory is not recorded as moved:\n{diff}"
+    assert "V Foo.txt -> foo.txt" in diff, f"The file is not recorded as moved:\n{diff}"
+
+    history = [line.strip() for line in repo.file_history("foo.txt").splitlines()]
+    assert "V Foo.txt -> foo.txt" in history, f"The history lacks the move:\n{history}"
+    assert "A Foo.txt" in history, f"The history lacks the add:\n{history}"
+
+    scanned = repo.status(scan=True)
+    assert not [
+        line for line in scanned.splitlines() if line[:2] in ("A ", "M ", "D ", "V ")
+    ], f"A scan after the commit found changes:\n{scanned}"

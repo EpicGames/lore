@@ -20,6 +20,14 @@
 connection_close_timeout_seconds = 5
 runtime_shutdown_timeout_seconds = 25
 
+# Disk space available to the local store directories. Only stores the server
+# writes at are watched, and a volume holding several of them is checked once.
+[server.local_store_monitor]
+# Seconds between checks. 0 turns the check off.
+check_interval_seconds = 10
+# Warn while free space on a volume holding a local store is below this.
+low_space_threshold_bytes = 10_737_418_240  # 10 GiB
+
 # public facing server settings
 [server.quic]
 enabled = true
@@ -30,10 +38,27 @@ verify_client_certs = false
 idle_timeout = 30_000
 keep_alive = 500
 max_bidi_streams = 8
-num_listeners = 10
+# Accept tasks per socket. Unset: 1.
+# num_listeners = 1
+# UDP sockets on the port, each with its own QUIC endpoint; Linux spreads clients across them.
+# Used on Linux and Android only; other platforms bind one socket.
+# Unset: 16, or one per processor on a machine with fewer.
+# num_sockets = 16
 transport_bits_per_second = 1_073_741_824  # 1 gbit/s
 transport_rtt = 100  # 100 ms
+# Window each connection starts sending responses with. Unset, the congestion controller's own
+# default applies.
+# initial_cwnd_bytes = 262_144
+# Congestion controller pacing what the server sends on each connection: "bbr" or "cubic".
+# Unset: "bbr".
+# congestion_algorithm = "bbr"
 handler_timeout_seconds = 50
+# Wait for a per-stream processing permit. Short on purpose: this wait sits on the stream's
+# read loop, so it delays requests queued behind it on that stream.
+permit_timeout_ms = 100
+# Requests in handling per connection, across all streams and including those waiting for a
+# permit. Defaults to stream_message_limit * max_bidi_streams.
+# connection_inflight_limit = 4000
 
 # internal replication endpoint — opt in per environment, mTLS required
 [server.quic_internal]
@@ -43,18 +68,37 @@ port = 41340
 idle_timeout = 30_000
 keep_alive = 500
 max_bidi_streams = 8
-num_listeners = 10
+# Few peers, and each peer's traffic stays on one socket, so a handful is enough.
+# Used on Linux and Android only; other platforms bind one socket.
+num_sockets = 4
 transport_bits_per_second = 10_737_418_240  # 10 gbit/s
-transport_rtt = 100  # 100 ms
+# Sizes each connection's receive and send windows, which cap how much a client may have in
+# flight and how much of a response the server holds until it is acknowledged. The same value
+# applies to clients in this region and other regions, so it is sized for the most distant peers.
+# Each connection may buffer up to one window in each direction.
+transport_rtt = 220  # 220 ms
+# Window each connection starts sending responses with. Defaults to 1 MiB.
+# initial_cwnd_bytes = 1_048_576
+# Congestion controller pacing what the server sends on each connection: "bbr" or "cubic".
+# Unset: "cubic".
+# congestion_algorithm = "cubic"
 handler_timeout_seconds = 50
+# Wait for a per-stream processing permit. Short on purpose: this wait sits on the stream's
+# read loop, so it delays requests queued behind it on that stream.
+permit_timeout_ms = 100
+# Requests in handling per connection, across all streams and including those waiting for a
+# permit. Defaults to stream_message_limit * max_bidi_streams.
+# connection_inflight_limit = 400_000
 
 [server.grpc]
 enabled = true
 host = "0.0.0.0"
 port = 41337
 request_handler_timeout_seconds = 50
+# Bounds the partition-access check ahead of a handler, not the handler itself.
+authorization_timeout_seconds = 10
 
-[server.grpc_public_services.lock_service]
+[server.grpc_public_services.lock_service.general]
 max_encoding_message_size = 16777216
 
 # server-to-server gRPC internal endpoint — opt in per environment, mTLS required
@@ -102,13 +146,6 @@ flush_delay_seconds = 10
 flush_delay_seconds = 10
 
 # =============================================================================
-# Tokio Runtime Configuration
-# =============================================================================
-
-[tokio]
-max_blocking_threads = 512
-
-# =============================================================================
 # Telemetry Configuration
 # =============================================================================
 
@@ -142,5 +179,23 @@ history_step_size = 100
 # Max source-side change count for v1 thin-client RevisionDiff 3-way before aborting (resource_exhausted).
 # revision_diff_source_cap = 100000
 
-# Parallel history-walk permits used by revision::diff3 to bound conflict resolution.
+# Parallel history-walk permits used by revision::diff3 to bound conflict resolution, shared with
+# the revision comparisons of its walks of the history lines for deleted paths. Each comparison
+# keeps up to 64 path lookups in flight, so the comparisons keep up to 64 times this many.
 # revision_diff_history_walk_concurrency = 24
+
+# Branches a v1 BranchList request loads from the store at once. Must be at least 1.
+# branch_list_concurrency = 100
+
+# Milliseconds after it starts that a read of a repository's branch entries serves the other v1
+# BranchList calls of this process for that repository. A call made while a read runs always joins
+# it. A read's error, or the short listing of a list the store cuts short, is served like its
+# result. 0 shares only running reads. At most 60000.
+# branch_list_share_window_millis = 1000
+
+# Fragment lookups one branch push's verification keeps in flight at once. Each push has a limit of
+# its own, so concurrent pushes add up. A lookup that misses locally can hold a connection to each
+# durable store, so keep this well below the store's connection limits. A push that reaches the
+# limit verifies the same fragments, only more slowly. Must be at least 1, and at most
+# 2305843009213693951 on a 64-bit host.
+# branch_push_max_fragment_lookups_in_flight = 4096

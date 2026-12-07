@@ -136,11 +136,13 @@ fn main() -> Result<()> {
 
     // lore.thin_client.v1 — thin-client presentation helpers, references lore.model.v1.
     // model.proto and thin_client.proto share the same package and are compiled
-    // together into a single generated module.
+    // together into a single generated module. `TreeRevision.revision` is boxed so
+    // a `RevisionTreeResponse` is as large as a `TreeNode`, not as a `Revision`.
     let mut config = tonic_prost_build::Config::new();
     config.enable_type_names();
     config.bytes(["."]);
     config.extern_path(".lore.model.v1", "crate::lore::model::v1");
+    config.boxed(".lore.thin_client.v1.TreeRevision.revision");
 
     tonic_prost_build::configure()
         .out_dir(&output_dir)
@@ -167,6 +169,22 @@ fn main() -> Result<()> {
             &["./proto/lore/environment/v1/environment.proto"],
             &["./proto"],
         )?;
+
+    // lore.user.v1 — user directory, a wire-compatible copy of the UrcAuthApi
+    // directory RPCs. Self-contained — declares its own messages
+    let mut config = tonic_prost_build::Config::new();
+    config.enable_type_names();
+    config.bytes(["."]);
+
+    tonic_prost_build::configure()
+        .out_dir(&output_dir)
+        .protoc_arg("--experimental_allow_proto3_optional")
+        .compile_with_config(config, &["./proto/lore/user/v1/user.proto"], &["./proto"])?;
+
+    // lore.error.v1 — the ErrorInfo reasons of Lore's rejections.
+    tonic_prost_build::configure()
+        .out_dir(&output_dir)
+        .compile_protos(&["./proto/lore/error/v1/error.proto"], &["./proto"])?;
 
     let mut config = tonic_prost_build::Config::new();
     // Use Bytes for buffers instead of Vec

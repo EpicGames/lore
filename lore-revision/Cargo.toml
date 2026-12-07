@@ -6,74 +6,152 @@ publish = false
 
 [lib]
 name = "lore_revision"
+test = false
 
 [dependencies]
-async-stream = { workspace = true }
+arc-swap = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+bitcode = { workspace = true }
 blake3 = { workspace = true }
 bitflags = { workspace = true }
 bytes = { workspace = true }
-crossbeam = { workspace = true }
+crossbeam-epoch = { workspace = true }
+crossbeam-queue = { workspace = true }
+crossbeam-utils = { workspace = true }
 dashmap = { workspace = true }
 diffy = { workspace = true }
-fastcdc = { workspace = true }
 futures = { workspace = true }
 glob-match = { workspace = true }
 governor = { workspace = true }
 hex = { workspace = true }
-http = { workspace = true }
 infer = { workspace = true }
-jsonwebtoken = { workspace = true }
-keyring = { workspace = true }
 libc = { workspace = true }
-memmap2 = { workspace = true }
 open = "5.3.2"
 opentelemetry = { workspace = true }
 parking_lot = { workspace = true }
-prost-types = { workspace = true }
-quinn = { workspace = true }
+pin-project = { workspace = true }
 rand = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true }
-rustls-native-certs = { workspace = true }
 serde = { workspace = true }
-serde_with = { workspace = true }
 smallvec = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 toml = { workspace = true }
-tonic = { workspace = true }
-tower = { workspace = true }
-chrono = { workspace = true }
 url = { workspace = true }
 lore-base = { workspace = true }
 lore-error-set = { workspace = true }
 lore-credential = { workspace = true }
+lore-io = { workspace = true }
 lore-storage = { workspace = true }
 lore-macro = { workspace = true }
 lore-proto = { workspace = true }
 lore-telemetry = { workspace = true }
 lore-transport = { workspace = true }
 uuid = { workspace = true, features = ["zerocopy"] }
-windows-sys = { workspace = true, features = ["Win32_Storage_ProjectedFileSystem", "Win32_Storage_FileSystem", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_Security"] }
 xxhash-rust = { workspace = true }
 zerocopy = { workspace = true }
 
+[target.'cfg(target_family = "windows")'.dependencies]
+# `Win32_Storage_FileSystem` does not imply `Win32_Foundation`, and instance
+# staleness reads its error constants from the latter, so both are named here.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_ProjectedFileSystem", "Win32_Storage_FileSystem", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_Security"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lore-fuse = { path = "../lore-fuse" }
+
+# `MockTransport`, for provider tests that need the dispatcher's reply path.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+lore-fuse = { path = "../lore-fuse", features = ["test-util"] }
+
+[[example]]
+name = "state_bench"
+path = "examples/state_bench/main.rs"
+required-features = ["state-bench"]
+
+# The walk benchmark, run by hand, as `lore-revision/BENCHMARKS.md` describes. Naming the feature
+# keeps `cargo test` and builds of all targets from building it.
+[[example]]
+name = "walk"
+path = "examples/walk.rs"
+required-features = ["walk-bench"]
+
+# The node operations' stress harness, run by hand through `scripts/state-stress/stress.py`, which
+# enables `state-stress`. Naming the feature keeps `cargo test` and builds of all targets from
+# building it.
+[[example]]
+name = "state_stress"
+path = "examples/state_stress/main.rs"
+required-features = ["state-stress"]
+
 [dev-dependencies]
-lore-storage = { workspace = true }
+ctor = { workspace = true }
+keyring-core = { workspace = true }
+lore-base = { workspace = true, features = ["test-util"] }
+lore-io = { workspace = true, features = ["test-util"] }
+lore-revision = { workspace = true, features = ["test-util"] }
+lore-storage = { workspace = true, features = ["test-util"] }
+lore-transport = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
-tempfile = "3"
+# `start_paused` for the tests that drive a polling loop on a virtual clock.
+tokio = { workspace = true, features = ["test-util"] }
+tonic = { workspace = true }
 trybuild = { workspace = true }
 
 [features]
 default = []
 oodle = ["lore-storage/oodle"]
 integration_tests = []
+compile_fail_tests = []
 failure_generator = []
 seeding = []
 trace_log = ["lore-base/trace_log"]
 vfs = []
+test-util = ["lore-io/test-util"]
+# A build the instruction gate counts (`state-bench`, and lore's `revision-tree-bench`): the
+# test-only read counters (`state::read_counting`, `node::read_contention`) count nothing, so the
+# count measures the paths that ship. Examples build with the dev-dependencies, which turn on
+# test-util.
+bench = []
+# The node operation bench, run by hand: `cargo run --release -p lore-revision --example
+# state_bench --features state-bench`. Naming the feature keeps `cargo test` and builds of all
+# targets from building it.
+state-bench = ["bench"]
+# The walk benchmark, run by hand: `cargo run --release -p lore-revision --example walk --features
+# walk-bench`.
+walk-bench = []
+# The node operations' scheduling points (`state::node::hooks`), which the stress harness drives:
+# enabled by `state-stress` alone, so no other build or test run carries them. Benchmarks never
+# build with it.
+state-hooks = []
+# The builds of the stress harness, with the scheduling points and the test utilities it drives:
+# the stress example (`examples/state_stress`) and the deterministic scenarios
+# (`tests/state_scenarios`), both run by hand.
+state-stress = ["state-hooks", "test-util"]
+# Builds the `race_orders` test target.
+race-orders = []
+
+[[test]]
+name = "compile_fail"
+required-features = ["compile_fail_tests"]
+
+# The node operations' deterministic scenarios, run by hand: naming the feature keeps a plain
+# `cargo test` testing the build that ships, without the scheduling points.
+[[test]]
+name = "state_scenarios"
+path = "tests/state_scenarios/main.rs"
+required-features = ["state-stress"]
+
+# The branch and scope races through every order of their steps, or every one within a bound on
+# their preemptions: hundreds of thousands of orders, run by hand or from a scheduled job. Naming the
+# feature keeps them out of a plain `cargo test`, whose unit tests keep the targeted races.
+[[test]]
+name = "race_orders"
+path = "tests/race_orders/main.rs"
+required-features = ["race-orders"]
+
+[lints]
+workspace = true

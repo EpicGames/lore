@@ -13,43 +13,71 @@ use crate::gc_event::GcEventSinkRef;
 use crate::immutable_store::ImmutableStore;
 use crate::local::immutable_store::ImmutableStoreCreateOptions;
 
-/// Spawn the background incremental evictor and compactor for `store`, configured
-/// by `options`. The tasks hold only a weak reference and self-cancel when the last
-/// strong reference to `store` drops at command completion. These periodic background
-/// passes run silently; only load-triggered passes report to a command's event sink.
+/// Apply the limits of `options` to `store` and run its background incremental evictor and
+/// compactor, once per store. Options without limits leave the store as it is. The tasks read the
+/// limits at each pass, so a store already collecting enforces the latest limits applied, at the
+/// delays it was first given. They hold only a weak reference and end when the last strong
+/// reference to `store` drops. These periodic passes run silently; only load-triggered passes
+/// report to a command's event sink.
 pub fn spawn_gc(store: &Arc<dyn ImmutableStore>, options: &ImmutableStoreCreateOptions) {
-    if let Some(max_capacity) = options.max_capacity
-        && max_capacity > 0
-    {
-        let weak = Arc::downgrade(store);
-        let eviction_delay = options.eviction_delay;
-        drop(lore_base::lore_spawn!(async move {
-            evictor(weak, max_capacity, eviction_delay, false).await;
-        }));
+    let Some(counters) = store.gc_counters() else {
+        return;
+    };
+    if !options.collects() {
+        return;
     }
-    if let Some(max_size) = options.max_size
-        && max_size > 0
-    {
-        let weak = Arc::downgrade(store);
-        let compaction_delay = options.compaction_delay;
-        drop(lore_base::lore_spawn!(async move {
-            compactor(weak, max_size, compaction_delay, false).await;
-        }));
+    let max_capacity = options.max_capacity.unwrap_or(0);
+    let max_size = options.max_size.unwrap_or(0);
+    counters.set_caps(max_size, max_capacity, false);
+    if max_capacity > 0 {
+        lore_base::lore_debug!(
+            "Store evictor enforcing max capacity of {}",
+            evictor_capacity(max_capacity)
+        );
+        if !counters.evictor_spawned.swap(true, Ordering::AcqRel) {
+            drop(lore_base::lore_spawn_nocontext!(evictor(
+                Arc::downgrade(store),
+                counters.clone(),
+                options.eviction_delay,
+                false,
+            )));
+        }
+    }
+    if max_size > 0 {
+        lore_base::lore_debug!("Store compactor enforcing max size of {max_size}");
+        if !counters.compactor_spawned.swap(true, Ordering::AcqRel) {
+            drop(lore_base::lore_spawn_nocontext!(compactor(
+                Arc::downgrade(store),
+                counters,
+                options.compaction_delay,
+                false,
+            )));
+        }
     }
 }
 
-/// Evictor task: enforces max capacity at regular intervals.
+/// The fewest fragments the periodic evictor enforces a capacity down to: a lower capacity is raised
+/// to it, so that its passes leave small stores alone.
+const EVICTOR_FLOOR: usize = 1024 * 1024;
+
+/// The capacity the periodic evictor enforces for `max_capacity`.
+fn evictor_capacity(max_capacity: usize) -> usize {
+    #[cfg(feature = "test-util")]
+    let floor = crate::test_util::evictor_floor(EVICTOR_FLOOR);
+    #[cfg(not(feature = "test-util"))]
+    let floor = EVICTOR_FLOOR;
+    max_capacity.max(floor)
+}
+
+/// Evictor task: enforces the max capacity `limits` holds at regular intervals, skipping the
+/// passes where it is 0.
 pub async fn evictor(
     store: Weak<dyn ImmutableStore>,
-    max_capacity: usize,
+    limits: Arc<GcCounters>,
     eviction_delay: Option<Duration>,
     sync_data: bool,
 ) {
-    use std::cmp::max;
-
-    let max_capacity = max(max_capacity, 1024 * 1024);
     let eviction_delay = eviction_delay.unwrap_or(Duration::from_secs(10));
-    lore_base::lore_debug!("Store evictor enforcing max capacity of {max_capacity}");
     // No startup pass: sleep first so short-lived processes exit before the first scan.
     // Their over-capacity is caught by the load-driven trigger in `GcCounters`.
     loop {
@@ -58,8 +86,17 @@ pub async fn evictor(
             let Some(real_store) = store.upgrade() else {
                 break;
             };
+            let max_capacity = limits.max_capacity.load(Ordering::Relaxed);
+            if max_capacity == 0 {
+                continue;
+            }
+            #[cfg(feature = "test-util")]
+            let _task = crate::test_util::store_task(crate::test_util::StoreTask::Evictor);
             // Background maintenance is silent — not tied to any command's event stream.
-            if let Err(err) = real_store.evict(max_capacity, sync_data, None).await {
+            if let Err(err) = real_store
+                .evict(evictor_capacity(max_capacity), sync_data, None)
+                .await
+            {
                 lore_base::lore_warn!("Store evictor failed: {err}");
             }
         }
@@ -67,15 +104,16 @@ pub async fn evictor(
     lore_base::lore_debug!("Store evictor exiting");
 }
 
-/// Compactor task: enforces max size at regular intervals.
+/// Compactor task: enforces the max size `limits` holds at regular intervals, skipping the steps
+/// where it is 0. A step that fails is reported and ends the pass, and the next interval resumes
+/// past the groups it covered.
 pub async fn compactor(
     store: Weak<dyn ImmutableStore>,
-    max_size: usize,
+    limits: Arc<GcCounters>,
     compaction_delay: Option<Duration>,
     sync_data: bool,
 ) {
     let compaction_delay = compaction_delay.unwrap_or(Duration::from_secs(60 * 60 * 24));
-    lore_base::lore_debug!("Store compactor enforcing max size of {max_size}");
     let mut at = if let Some(store) = store.upgrade() {
         store.compact_resume_at().await
     } else {
@@ -92,6 +130,18 @@ pub async fn compactor(
             let Some(real_store) = store.upgrade() else {
                 break;
             };
+            let max_size = limits.max_size.load(Ordering::Relaxed) as usize;
+            if max_size == 0 {
+                at = None;
+                continue;
+            }
+            #[cfg(feature = "test-util")]
+            let _task = crate::test_util::store_task(crate::test_util::StoreTask::Compactor);
+            // A pass that was stopped rather than finished leaves its resume point behind,
+            // so re-reading after the wait picks that group back up instead of restarting.
+            if at.is_none() {
+                at = real_store.clone().compact_resume_at().await;
+            }
             // Background maintenance is silent — not tied to any command's event stream.
             match real_store.compact(max_size, at, sync_data, None).await {
                 Ok(Some(step_at)) => {
@@ -106,8 +156,8 @@ pub async fn compactor(
                     lore_base::lore_debug!("Store compactor finished");
                 }
                 Err(err) => {
+                    at = None;
                     lore_base::lore_warn!("Store compactor failed: {err}");
-                    break;
                 }
             }
         }
@@ -115,7 +165,8 @@ pub async fn compactor(
     lore_base::lore_debug!("Store compactor exiting");
 }
 
-/// Run compaction and eviction in a single pass.
+/// Run eviction, then compaction, in a single pass, so that compaction reclaims the payloads of the
+/// entries eviction removes.
 pub async fn gc(
     store: Arc<dyn ImmutableStore>,
     max_size: usize,
@@ -123,11 +174,19 @@ pub async fn gc(
     sync_data: bool,
     sink: Option<GcEventSinkRef>,
 ) {
-    let mut at = store.clone().compact_resume_at().await;
+    #[cfg(feature = "test-util")]
+    let _task = crate::test_util::store_task(crate::test_util::StoreTask::GcPass);
+    if max_capacity > 0 {
+        let _ = store
+            .clone()
+            .evict(max_capacity, sync_data, sink.clone())
+            .await;
+        lore_base::lore_debug!("Store evictor done");
+    }
 
     if max_size > 0 {
+        let mut at = store.clone().compact_resume_at().await;
         loop {
-            let store = store.clone();
             match store
                 .clone()
                 .compact(max_size, at, sync_data, sink.clone())
@@ -152,11 +211,6 @@ pub async fn gc(
         }
         lore_base::lore_debug!("Store compactor done");
     }
-
-    if max_capacity > 0 {
-        let _ = store.evict(max_capacity, sync_data, sink).await;
-        lore_base::lore_debug!("Store evictor done");
-    }
 }
 
 /// Per-store running totals, collected purely as a byproduct of LOADING data from
@@ -174,17 +228,19 @@ pub async fn gc(
 ///
 /// One instance per [`crate::local::immutable_store::LocalImmutableStore`] (never a
 /// process-global), so parallel commands on different repositories keep independent
-/// counters.
+/// counters. Its caps are also the limits the store's periodic evictor and compactor enforce.
 pub struct GcCounters {
     total_size: AtomicU64,
     fragment_count: AtomicUsize,
-    /// Compaction cap in bytes; 0 disables the compaction trigger (read-only / `--no-gc`).
+    /// Compaction cap in bytes; 0 disables compaction.
     max_size: AtomicU64,
-    /// Eviction cap in fragments; 0 disables the eviction trigger.
+    /// Eviction cap in fragments; 0 disables eviction.
     max_capacity: AtomicUsize,
     sync_data: AtomicBool,
     compaction_fired: AtomicBool,
     eviction_fired: AtomicBool,
+    evictor_spawned: AtomicBool,
+    compactor_spawned: AtomicBool,
     /// Back-reference to the owning store, needed to fire a pass. Set once after the
     /// store's `Arc` exists (the store can't exist when its groups are constructed).
     store: OnceLock<Weak<dyn ImmutableStore>>,
@@ -200,6 +256,8 @@ impl Default for GcCounters {
             sync_data: AtomicBool::new(false),
             compaction_fired: AtomicBool::new(false),
             eviction_fired: AtomicBool::new(false),
+            evictor_spawned: AtomicBool::new(false),
+            compactor_spawned: AtomicBool::new(false),
             store: OnceLock::new(),
         }
     }
@@ -210,8 +268,8 @@ impl GcCounters {
         Self::default()
     }
 
-    /// Set the caps + sync flag from the store's create options. Caps of 0 leave the
-    /// corresponding trigger disabled (read-only / `--no-gc` opens pass 0 here).
+    /// Set the caps + sync flag from the store's create options. A cap of 0 disables its
+    /// collection.
     pub fn set_caps(&self, max_size: usize, max_capacity: usize, sync_data: bool) {
         self.max_size.store(max_size as u64, Ordering::Relaxed);
         self.max_capacity.store(max_capacity, Ordering::Relaxed);
@@ -221,6 +279,28 @@ impl GcCounters {
     /// Record the store's `Arc` (downgraded) so load hooks can fire a pass on it.
     pub fn set_store(&self, store: &Arc<dyn ImmutableStore>) {
         let _ = self.store.set(Arc::downgrade(store));
+    }
+
+    /// Forget everything loaded so far, so a store that is reloading from disk does
+    /// not count the same bytes twice.
+    ///
+    /// Both totals are cumulative `fetch_add`s fed by [`Self::add_loaded_size`] and
+    /// [`Self::add_loaded_fragments`], which are reached only from a packstore
+    /// `resume()` and a bucket deserialize. A store that discards its in-memory state
+    /// and re-reads the directory calls each of those a second time for the same
+    /// files, so without this the totals climb on every reload and the compaction and
+    /// eviction triggers fire against a number that describes no store.
+    ///
+    /// Zero is the right value rather than a subtraction because a reload discards
+    /// *all* of it: the caller has just invalidated every group, so the correct total
+    /// is the one a freshly constructed store has, and each group re-adds its own as
+    /// it is next touched.
+    ///
+    /// The fired-once latches are deliberately left alone. They exist to keep one
+    /// process from firing a pass per crossing, and a reload is not a new process.
+    pub fn reset_loaded(&self) {
+        self.total_size.store(0, Ordering::Relaxed);
+        self.fragment_count.store(0, Ordering::Relaxed);
     }
 
     /// Account for `bytes` of just-loaded packstore data; fire one compaction pass if
@@ -239,6 +319,39 @@ impl GcCounters {
         {
             self.clone().fire(true);
         }
+    }
+
+    /// Take `bytes` of packstore data back out of the running total, for a packstore
+    /// closing the files it had counted, so that loading them again is not counted on
+    /// top. The fired-once latch is left alone, as in [`Self::reset_loaded`].
+    pub fn remove_loaded_size(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut total = self.total_size.load(Ordering::Relaxed);
+        while let Err(current) = self.total_size.compare_exchange_weak(
+            total,
+            total.saturating_sub(bytes),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            total = current;
+        }
+    }
+
+    /// The compaction and eviction caps, as `(max_size, max_capacity)`. Test builds only.
+    #[cfg(feature = "test-util")]
+    pub fn caps(&self) -> (usize, usize) {
+        (
+            self.max_size.load(Ordering::Relaxed) as usize,
+            self.max_capacity.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The bytes of packstore data counted as loaded. Test builds only.
+    #[cfg(feature = "test-util")]
+    pub fn loaded_size(&self) -> u64 {
+        self.total_size.load(Ordering::Relaxed)
     }
 
     /// Account for `count` just-deserialized bucket fragments; fire one eviction pass
@@ -277,445 +390,8 @@ impl GcCounters {
         // stack, before spawning — correct even when commands run concurrently in one
         // long-running process.
         let sink = crate::gc_event::current_gc_event_sink();
-        drop(lore_base::lore_spawn!(async move {
+        drop(lore_base::lore_spawn_nocontext!(async move {
             gc(store, max_size, max_capacity, sync_data, sink).await;
         }));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-    use crate::local::immutable_store::ImmutableStoreSettings;
-    use crate::local::immutable_store::LocalImmutableStore;
-    use crate::test_util::TempDir;
-
-    fn generate_tempdir() -> TempDir {
-        TempDir::new("lore-storage-maintenance-test-")
-    }
-
-    async fn create_test_store(path: Option<PathBuf>) -> Arc<dyn ImmutableStore> {
-        LocalImmutableStore::new(path, ImmutableStoreSettings::default())
-            .await
-            .unwrap()
-    }
-
-    #[tokio::test]
-    async fn gc_compaction_reduces_fragment_count() {
-        let dir = generate_tempdir();
-        let store = create_test_store(Some(dir.to_path_buf())).await;
-
-        let partition = crate::Partition::from([0x01; 16]);
-
-        for i in 0u8..10 {
-            let data = vec![i; 1024];
-            let hash = crate::hash_slice(&data);
-            let address = crate::Address {
-                hash,
-                context: crate::Context::from([i; 16]),
-            };
-            let frag = crate::Fragment {
-                flags: 0,
-                size_payload: data.len() as u32,
-                size_content: data.len() as u64,
-            };
-            store
-                .clone()
-                .put(
-                    partition,
-                    address,
-                    frag,
-                    Some(bytes::Bytes::from(data)),
-                    false,
-                )
-                .await
-                .unwrap();
-        }
-
-        store.clone().flush(true).await.unwrap();
-
-        let count_before = store.clone().fragment_count().await;
-
-        // Run gc with a very small max_size to trigger compaction, and small capacity
-        // for eviction (1 byte to force eviction).
-        gc(store.clone(), 1, 1, false, None).await;
-
-        let count_after = store.clone().fragment_count().await;
-
-        assert!(
-            count_after.unwrap_or(0) < count_before.unwrap_or(0),
-            "gc should reduce fragment count: before={count_before:?}, after={count_after:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn gc_skips_compaction_when_max_size_zero() {
-        let store = create_test_store(None).await;
-        gc(store, 0, 0, false, None).await;
-    }
-
-    #[tokio::test]
-    async fn gc_runs_eviction_only() {
-        let dir = generate_tempdir();
-        let store = create_test_store(Some(dir.to_path_buf())).await;
-
-        let partition = crate::Partition::from([0x02; 16]);
-
-        for i in 0u8..5 {
-            let data = vec![i; 2048];
-            let hash = crate::hash_slice(&data);
-            let address = crate::Address {
-                hash,
-                context: crate::Context::from([i; 16]),
-            };
-            let frag = crate::Fragment {
-                flags: 0,
-                size_payload: data.len() as u32,
-                size_content: data.len() as u64,
-            };
-            store
-                .clone()
-                .put(
-                    partition,
-                    address,
-                    frag,
-                    Some(bytes::Bytes::from(data)),
-                    false,
-                )
-                .await
-                .unwrap();
-        }
-        store.clone().flush(true).await.unwrap();
-
-        // max_size=0 skips compaction, max_capacity=1 triggers eviction
-        gc(store.clone(), 0, 1, false, None).await;
-
-        let count = store.clone().fragment_count().await.unwrap_or(0);
-        assert!(
-            count < 5,
-            "eviction should have removed some fragments: count={count}"
-        );
-    }
-
-    #[tokio::test]
-    async fn evictor_exits_when_store_dropped() {
-        let store = create_test_store(None).await;
-        let weak = Arc::downgrade(&store);
-        drop(store);
-
-        evictor(weak, 1024 * 1024, Some(Duration::from_millis(10)), false).await;
-    }
-
-    #[tokio::test]
-    async fn compactor_exits_when_store_dropped() {
-        let store = create_test_store(None).await;
-        let weak = Arc::downgrade(&store);
-        drop(store);
-
-        compactor(weak, 1024, Some(Duration::from_millis(10)), false).await;
-    }
-
-    #[tokio::test]
-    async fn evict_bucket() {
-        use tokio::sync::RwLock;
-
-        use crate::local::immutable_store::ImmutableData;
-        use crate::local::immutable_store::ImmutableStoreBucket;
-        use crate::local::immutable_store::ImmutableStoreEntry;
-
-        let mut bucket = ImmutableStoreBucket::default();
-
-        bucket.entry.push(ImmutableStoreEntry {
-            address: rand::random::<crate::Address>(),
-            partition: rand::random::<crate::Partition>(),
-            data: ImmutableData {
-                flags: 0,
-                size_payload: 100,
-                size_content: 100,
-                pack_offset: 0,
-                pack_file: 0,
-                last_access: 100,
-            },
-        });
-        bucket.entry.push(ImmutableStoreEntry {
-            address: rand::random::<crate::Address>(),
-            partition: rand::random::<crate::Partition>(),
-            data: ImmutableData {
-                flags: 0,
-                size_payload: 101,
-                size_content: 101,
-                pack_offset: 0,
-                pack_file: 0,
-                last_access: 101,
-            },
-        });
-        bucket.entry.push(ImmutableStoreEntry {
-            address: rand::random::<crate::Address>(),
-            partition: rand::random::<crate::Partition>(),
-            data: ImmutableData {
-                flags: 0,
-                size_payload: 99,
-                size_content: 99,
-                pack_offset: 0,
-                pack_file: 0,
-                last_access: 99,
-            },
-        });
-        bucket.entry.push(ImmutableStoreEntry {
-            address: rand::random::<crate::Address>(),
-            partition: rand::random::<crate::Partition>(),
-            data: ImmutableData {
-                flags: 0,
-                size_payload: 500,
-                size_content: 500,
-                pack_offset: 0,
-                pack_file: 0,
-                last_access: 500,
-            },
-        });
-        bucket.entry.push(ImmutableStoreEntry {
-            address: rand::random::<crate::Address>(),
-            partition: rand::random::<crate::Partition>(),
-            data: ImmutableData {
-                flags: 0,
-                size_payload: 100,
-                size_content: 100,
-                pack_offset: 0,
-                pack_file: 0,
-                last_access: 100,
-            },
-        });
-        bucket.entry.push(ImmutableStoreEntry {
-            address: rand::random::<crate::Address>(),
-            partition: rand::random::<crate::Partition>(),
-            data: ImmutableData {
-                flags: 0,
-                size_payload: 1000,
-                size_content: 1000,
-                pack_offset: 0,
-                pack_file: 0,
-                last_access: 1000,
-            },
-        });
-
-        // Sorting not important for eviction test, it can be invalid order
-        bucket.sorted_index.push(1);
-        bucket.sorted_index.push(4);
-        bucket.sorted_index.push(0);
-        bucket.sorted_index.push(3);
-        bucket.sorted_index.push(5);
-        bucket.sorted_index.push(2);
-
-        let bucket = Arc::new(RwLock::new(bucket));
-        let dirty = std::sync::atomic::AtomicBool::new(false);
-
-        let evict_count = LocalImmutableStore::evict_oldest_bucket(bucket.clone(), &dirty, 3).await;
-
-        assert_eq!(evict_count, 3);
-
-        let bucket = bucket.read().await;
-        for entry in bucket.entry.iter() {
-            assert!(entry.data.last_access > 100);
-            // We marked the entries to be the same last access as size, make sure data was preserved
-            assert_eq!(entry.data.last_access, entry.data.size_payload as u64);
-        }
-    }
-
-    #[tokio::test]
-    async fn compact_bucket() {
-        use std::sync::OnceLock;
-
-        use bytes::Bytes;
-        use tokio::task::JoinSet;
-
-        use crate::local::immutable_store::BUCKET_COUNT;
-        use crate::local::immutable_store::ImmutableData;
-        use crate::local::immutable_store::ImmutableStoreEntry;
-        use crate::local::immutable_store::ImmutableStoreGroup;
-        use crate::packstore::PackStore;
-
-        let tempdir = generate_tempdir();
-        let group = Arc::new(ImmutableStoreGroup {
-            bucket: [const { OnceLock::new() }; BUCKET_COUNT],
-            dirty: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
-            bucket_count: std::sync::atomic::AtomicUsize::new(
-                crate::local::fan_out::FAN_OUT_LEVEL_MAX,
-            ),
-            serialize_version: std::sync::atomic::AtomicU32::new(
-                crate::local::immutable_store::ImmutableStoreVersion::LazyFanOut as u32,
-            ),
-            fan_out_threshold: crate::local::fan_out::FAN_OUT_THRESHOLD_DEFAULT,
-            committed_level: std::sync::atomic::AtomicUsize::new(
-                crate::local::fan_out::FAN_OUT_LEVEL_MAX,
-            ),
-            packstore: PackStore::new(Some(tempdir.to_path_buf()), 1, None),
-            flush: tokio::sync::Mutex::new(JoinSet::new()),
-        });
-
-        // Buffer lengths are primes to ensure test actually verify the correct thing
-        let first_buffer = Bytes::copy_from_slice(&[0, 1, 2, 3, 4, 5, 6]);
-        let second_buffer = Bytes::copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        let third_buffer = Bytes::copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-
-        let first_hash = crate::Hash::hash_buffer(first_buffer.as_ref());
-        let second_hash = crate::Hash::hash_buffer(second_buffer.as_ref());
-        let third_hash = crate::Hash::hash_buffer(third_buffer.as_ref());
-
-        let mut hashed = [
-            (first_hash, first_buffer),
-            (second_hash, second_buffer),
-            (third_hash, third_buffer),
-        ];
-        hashed.sort_by_key(|a| a.0);
-
-        let (smaller_hash, smaller_buffer) = hashed[0].clone();
-        let (mid_hash, mid_buffer) = hashed[1].clone();
-        let (greater_hash, greater_buffer) = hashed[2].clone();
-
-        {
-            let smaller_packdata = group
-                .packstore
-                .store(smaller_buffer.clone())
-                .await
-                .expect("Failed to store packdata");
-
-            let mid_packdata = group
-                .packstore
-                .store(mid_buffer.clone())
-                .await
-                .expect("Failed to store packdata");
-
-            let greater_packdata = group
-                .packstore
-                .store(greater_buffer.clone())
-                .await
-                .expect("Failed to store packdata");
-
-            let mut bucket = group.bucket(0).write().await;
-
-            let mut mid_context: crate::Context = rand::random();
-            let mut mid_repository: crate::Partition = rand::random();
-
-            // Ensure some order
-            mid_context.data_mut()[0] = 1;
-            mid_repository.data_mut()[0] = 1;
-
-            let mut smaller_context = mid_context;
-            smaller_context.data_mut()[0] = 0;
-
-            let mut smaller_repository = mid_repository;
-            smaller_repository.data_mut()[0] = 0;
-
-            let mut greater_context = mid_context;
-            greater_context.data_mut()[0] = 2;
-
-            let mut greater_repository = mid_repository;
-            greater_repository.data_mut()[0] = 2;
-
-            // index 0, sort order 2, Deduplicated, should be compacted to same packfile as previous
-            bucket.entry.push(ImmutableStoreEntry {
-                address: crate::Address {
-                    hash: mid_hash,
-                    context: mid_context,
-                },
-                partition: greater_repository,
-                data: ImmutableData {
-                    flags: 0,
-                    size_payload: mid_buffer.len() as u32,
-                    size_content: mid_buffer.len() as u64,
-                    pack_offset: mid_packdata.offset,
-                    pack_file: mid_packdata.id,
-                    last_access: 0,
-                },
-            });
-
-            // index 1, sort order 4, Should be compacted to a new packfile
-            bucket.entry.push(ImmutableStoreEntry {
-                address: crate::Address {
-                    hash: greater_hash,
-                    context: greater_context,
-                },
-                partition: greater_repository,
-                data: ImmutableData {
-                    flags: 0,
-                    size_payload: greater_buffer.len() as u32,
-                    size_content: greater_buffer.len() as u64,
-                    pack_offset: greater_packdata.offset,
-                    pack_file: greater_packdata.id,
-                    last_access: 0,
-                },
-            });
-
-            // index 2, sort order 0, This should remain due to other packfile
-            bucket.entry.push(ImmutableStoreEntry {
-                address: crate::Address {
-                    hash: smaller_hash,
-                    context: mid_context,
-                },
-                partition: mid_repository,
-                data: ImmutableData {
-                    flags: 0,
-                    size_payload: smaller_buffer.len() as u32,
-                    size_content: smaller_buffer.len() as u64,
-                    pack_offset: smaller_packdata.offset,
-                    pack_file: smaller_packdata.id + 1,
-                    last_access: 0,
-                },
-            });
-
-            // index 3, sort order 1, This should be compacted to new packfile
-            bucket.entry.push(ImmutableStoreEntry {
-                address: crate::Address {
-                    hash: mid_hash,
-                    context: smaller_context,
-                },
-                partition: smaller_repository,
-                data: ImmutableData {
-                    flags: 0,
-                    size_payload: mid_buffer.len() as u32,
-                    size_content: mid_buffer.len() as u64,
-                    pack_offset: mid_packdata.offset,
-                    pack_file: mid_packdata.id,
-                    last_access: 0,
-                },
-            });
-
-            // index 4, sort order 3, This should remain, different packfile
-            bucket.entry.push(ImmutableStoreEntry {
-                address: crate::Address {
-                    hash: greater_hash,
-                    context: mid_context,
-                },
-                partition: mid_repository,
-                data: ImmutableData {
-                    flags: 0,
-                    size_payload: greater_buffer.len() as u32,
-                    size_content: greater_buffer.len() as u64,
-                    pack_offset: greater_packdata.offset,
-                    pack_file: greater_packdata.id + 2,
-                    last_access: 0,
-                },
-            });
-
-            bucket.sorted_index.push(2);
-            bucket.sorted_index.push(3);
-            bucket.sorted_index.push(0);
-            bucket.sorted_index.push(4);
-            bucket.sorted_index.push(1);
-        }
-
-        group
-            .packstore
-            .stop_write(1)
-            .await
-            .expect("Failed to stop write");
-
-        let compacted_size =
-            LocalImmutableStore::compact_bucket_packfile_impl(&group, 0, 0, 1, false).await;
-
-        // Two instances of the data should have been rewritten to new packfiles
-        assert_eq!(compacted_size, mid_buffer.len() + greater_buffer.len());
     }
 }

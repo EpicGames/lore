@@ -9,6 +9,7 @@ autobins = false
 
 [dependencies]
 anyhow = { workspace = true }
+async-channel = { workspace = true }
 async-stream = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
@@ -22,13 +23,18 @@ enum_dispatch = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
+hyper = { workspace = true, features = ["server", "http2"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 jsonwebtoken = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-semantic-conventions = { workspace = true }
 parking_lot = { workspace = true }
+percent-encoding = { workspace = true }
 pin-project = { workspace = true }
 prost-types = { workspace = true }
 quinn = { workspace = true }
+quinn-proto = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
@@ -48,6 +54,7 @@ tokio-stream = { workspace = true }
 toml = { workspace = true }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+tonic-types = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true, features = ["timeout", "trace"] }
 tracing = { workspace = true }
@@ -61,6 +68,7 @@ opentelemetry_sdk = { workspace = true }
 lore-base = { workspace = true }
 lore-aws = { workspace = true }
 lore-hashicorp = { workspace = true }
+lore-io = { workspace = true }
 lore-storage = { workspace = true }
 lore-revision = { workspace = true }
 lore-transport = { workspace = true }
@@ -72,24 +80,38 @@ lore-telemetry = { workspace = true }
 uuid = { workspace = true }
 x509-parser = { workspace = true }
 zerocopy = { workspace = true }
+# Stands in for the replication client in this crate's own tests, behind `test-util`.
+mockall = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = { workspace = true }
 
 [build-dependencies]
-anyhow = { workspace = true }
 tonic-prost-build = { workspace = true }
-vergen = { workspace = true }
 
 [dev-dependencies]
+# The unit-test binary's store policies, set before the harness starts; see tests/unit/main.rs.
 ctor = { workspace = true }
-axum-test = "18.1.0"
-http-body = "1.0.1"
+lore-base = { workspace = true, features = ["test-util"] }
+lore-credential = { workspace = true }
+lore-storage = { workspace = true, features = ["test-util"] }
+lore-transport = { workspace = true, features = ["test-util"] }
+axum-test = { version = "18.1.0", default-features = false }
+rcgen = { workspace = true }
 http-body-util = "0.1.3"
 indexmap = { workspace = true }
 mockall = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 temp-env = { workspace = true }
+# `start_paused` for the tests that time push phases on a virtual clock.
+tokio = { workspace = true, features = ["test-util"] }
+lore-server = { workspace = true, features = ["test-util"] }
+# The points where a test stops a branch write, to leave a restore stopped part way.
+lore-revision = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []
+test-util = ["dep:mockall"]
 oodle = ["lore-revision/oodle"]
 integration_tests = []
 test_random = []
@@ -97,12 +119,26 @@ seeding = ["lore-revision/seeding"]
 # Enables fault-injection in the storage layer (e.g. LORE_MISS_FRAGMENT_WRITES).
 # Used by smoke tests that exercise missing-fragment recovery paths.
 failure_generator = ["lore-storage/failure_generator"]
+# Builds the `uds-bench` example, which the container tests drive.
+uds-bench = []
 
 [[bin]]
 name = "loreserver"
+# The binary holds no unit tests; the library it drives does.
+test = false
+
+[[example]]
+name = "uds-bench"
+path = "examples/uds_bench.rs"
+required-features = ["uds-bench"]
+
+[[example]]
+name = "quic-peer-bench"
+path = "examples/quic_peer_bench.rs"
 
 [lib]
 name = "lore_server"
+test = false
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+[lints]
+workspace = true

@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: MIT
 import logging
 import os
+import shutil
+import sys
+from pathlib import Path
 
 import pytest
-from test_utils import posix_join, to_posix
+from test_utils import is_executable, posix_join, to_posix
 
 from lore import Lore
 from lore_parsers import parse_status_count_json, parse_status_json
@@ -19,9 +22,21 @@ def _status_files_by_path(repo: Lore, **kwargs) -> dict[str, dict]:
     interfere with file-level assertions.
     """
     entries = parse_status_json(repo.status(json=True, offline=True, **kwargs))
-    return {
-        to_posix(e.get("path", "")): e for e in entries if e.get("type") == "file"
-    }
+    return {to_posix(e.get("path", "")): e for e in entries if e.get("type") == "file"}
+
+
+def _status_sections(output: str) -> dict[str, list[str]]:
+    """The paths each section of plain `status` output lists, in the order listed."""
+    sections: dict[str, list[str]] = {}
+    current = None
+    for line in output.splitlines():
+        if line.endswith(":"):
+            current = sections.setdefault(line, [])
+        elif current is not None and line[:1] in "AMDVC!" and line[1:2] == " ":
+            current.append(line[2:].split(" ")[0].rstrip("/"))
+        else:
+            current = None
+    return sections
 
 
 @pytest.mark.smoke
@@ -307,7 +322,7 @@ def _status_entries(repo: Lore, **kwargs) -> dict[str, dict]:
 
 
 @pytest.mark.smoke
-def test_status_scan_view_filter(new_lore_repo, tmp_path_factory):
+def test_status_scan_view_filter(new_lore_repo, scratch_dir):
     """`status --scan` reconciles a view-filtered clone against the filesystem
     reporting exactly the changes to materialized (in-view) content and nothing
     for content the view filter excluded.
@@ -352,7 +367,7 @@ def test_status_scan_view_filter(new_lore_repo, tmp_path_factory):
     repo.commit()
     repo.push()
 
-    view_dir = tmp_path_factory.mktemp("view")
+    view_dir = scratch_dir("view", create=True)
     view_path = os.path.join(view_dir, "view.txt")
     with open(view_path, "w+") as view_file:
         view_file.write("**\n")
@@ -366,13 +381,17 @@ def test_status_scan_view_filter(new_lore_repo, tmp_path_factory):
     for p in in_view:
         assert clone.file_exists(p), f"view filter dropped an in-view file: {p}"
     for p in excluded:
-        assert not clone.path_exists(p), f"view filter materialized an excluded file: {p}"
+        assert not clone.path_exists(p), (
+            f"view filter materialized an excluded file: {p}"
+        )
 
     # A pristine clone is in sync with the filesystem: --scan reports nothing.
     # Excluded subtrees (plain/, drop/) were never written, so they must not
     # surface as phantom directory deletes.
     clean = _status_entries(clone, scan=True)
-    assert clean == {}, f"--scan on a pristine view-filtered clone reported changes: {sorted(clean)}"
+    assert clean == {}, (
+        f"--scan on a pristine view-filtered clone reported changes: {sorted(clean)}"
+    )
 
     # Genuinely change three in-view files across depths.
     deep = posix_join("assets", "d0", "d1", "d2", "d3", "deep.txt")
@@ -404,7 +423,9 @@ def test_status_scan_view_filter(new_lore_repo, tmp_path_factory):
         for p, e in scanned.items()
         if e.get("type") != "file" and e.get("action") == "delete"
     }
-    assert strays == {}, f"--scan reported stray deletes for excluded directories: {strays}"
+    assert strays == {}, (
+        f"--scan reported stray deletes for excluded directories: {strays}"
+    )
 
     # Suppressing phantom deletes must not hide a real one: removing an entire
     # materialized in-view directory still reports the directory as deleted.
@@ -430,11 +451,13 @@ def test_status_scan_view_filter(new_lore_repo, tmp_path_factory):
     clone.stage()
     clone.commit()
     post = _status_entries(clone, scan=True)
-    assert post == {}, f"--scan after committing the deletion reported changes: {sorted(post)}"
+    assert post == {}, (
+        f"--scan after committing the deletion reported changes: {sorted(post)}"
+    )
 
 
 @pytest.mark.smoke
-def test_status_scan_view_pure_exclusion(new_lore_repo, tmp_path_factory):
+def test_status_scan_view_pure_exclusion(new_lore_repo, scratch_dir):
     """`status --scan` on a pristine clone under a pure-exclusion view reports
     no changes.
 
@@ -458,7 +481,7 @@ def test_status_scan_view_pure_exclusion(new_lore_repo, tmp_path_factory):
     repo.commit()
     repo.push()
 
-    view_dir = tmp_path_factory.mktemp("view")
+    view_dir = scratch_dir("view", create=True)
     view_path = os.path.join(view_dir, "view.txt")
     with open(view_path, "w+") as view_file:
         view_file.write("some/path/**/with/*/*\n")
@@ -507,7 +530,7 @@ def test_status_revision_only(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_status_count(new_lore_repo, tmp_path_factory):
+def test_status_count(new_lore_repo, scratch_dir):
     """`status --count` reports the directory and file totals of the tree.
 
     Covers: the full-tree total; agreement between `--count` and `--count
@@ -549,7 +572,7 @@ def test_status_count(new_lore_repo, tmp_path_factory):
         "Count event emitted without --count"
     )
 
-    view_dir = tmp_path_factory.mktemp("view")
+    view_dir = scratch_dir("view", create=True)
     view_path = os.path.join(view_dir, "view.txt")
     with open(view_path, "w+") as view_file:
         view_file.write("**\n")
@@ -579,8 +602,9 @@ def test_status_count(new_lore_repo, tmp_path_factory):
     )
 
 
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
 @pytest.mark.smoke
-def test_status_count_link(new_lore_repo, tmp_path_factory):
+def test_status_count_link(new_lore_repo, scratch_dir):
     """`status --count` counts a link mount as a directory, descends only into
     the linked subtree (honoring path remapping), and applies the local view
     filter to the linked content via the remapped mount path.
@@ -643,7 +667,7 @@ def test_status_count_link(new_lore_repo, tmp_path_factory):
         repo.status(posix_join("lk", "keep", "k.txt"), count=True, json=True)
     ) == {"directories": 0, "files": 1}
 
-    view_dir = tmp_path_factory.mktemp("link-view")
+    view_dir = scratch_dir("link-view", create=True)
     view_path = os.path.join(view_dir, "view.txt")
     with open(view_path, "w+") as view_file:
         view_file.write("**\n")
@@ -710,6 +734,7 @@ def test_status_count_paths(new_lore_repo):
     ) == {"directories": 0, "files": 1}
 
 
+@pytest.mark.own_vfs("layers a repository, which a virtual clone does not hold")
 @pytest.mark.smoke
 def test_status_count_layer(new_lore_repo):
     """`status --count` includes layer content (a standalone state tree mounted
@@ -763,9 +788,10 @@ def test_status_count_layer(new_lore_repo):
     assert parse_status_count_json(
         repo.status(posix_join("lay", "keep"), count=True, json=True)
     ) == {"directories": 1, "files": 1}
-    assert parse_status_count_json(
-        repo.status("root.txt", count=True, json=True)
-    ) == {"directories": 0, "files": 1}
+    assert parse_status_count_json(repo.status("root.txt", count=True, json=True)) == {
+        "directories": 0,
+        "files": 1,
+    }
 
     with repo.open_file(posix_join(repo.dot_dir(), "view"), "w+") as view_file:
         view_file.write("**\n")
@@ -779,6 +805,7 @@ def test_status_count_layer(new_lore_repo):
     }
 
 
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
 @pytest.mark.smoke
 def test_status_count_link_and_layers(new_lore_repo):
     """`status --count` sums the parent tree, an in-tree link, and multiple
@@ -852,6 +879,7 @@ def test_status_count_link_and_layers(new_lore_repo):
     ) == {"directories": 4, "files": 6}
 
 
+@pytest.mark.own_vfs("marks unchanged files dirty and reads them back from a plain status, where a status on a virtual clone always scans, its provider's diff being exact")
 @pytest.mark.smoke
 def test_status_check_dirty(new_lore_repo):
     """`status --check-dirty` clears dirty flags that no longer reflect a real
@@ -1004,3 +1032,137 @@ def test_status_check_dirty_rehashes_same_size(new_lore_repo):
     assert set(after) == {"modified.bin"}, (
         f"reverted file must remain cleared on a later status, got {sorted(after)}"
     )
+
+
+@pytest.mark.smoke
+def test_status_scan_lists_each_section_in_path_order(new_lore_repo):
+    """A scan of several paths walks them at once and reports changes in
+    whatever order the walks find them. The client lists each section in path
+    order regardless.
+    """
+    repo: Lore = new_lore_repo()
+    directories = [f"d{i}" for i in range(8)]
+    for directory in directories:
+        repo.make_dirs(directory)
+        for j in range(8):
+            with repo.open_file(
+                posix_join(directory, f"f{j}.txt"), "w+b"
+            ) as output_file:
+                output_file.write(os.urandom(64))
+    repo.stage(scan=True)
+    repo.commit()
+
+    for directory in directories:
+        for j in range(8):
+            with repo.open_file(
+                posix_join(directory, f"f{j}.txt"), "w+b"
+            ) as output_file:
+                output_file.write(os.urandom(65))
+            with repo.open_file(
+                posix_join(directory, f"new{j}.txt"), "w+b"
+            ) as output_file:
+                output_file.write(os.urandom(64))
+
+    sections = _status_sections(repo.status(directories, scan=True, offline=True))
+    for header in ("Changes not staged for commit:", "Untracked files:"):
+        paths = sections.get(header, [])
+        assert len(paths) == 64, f"{header} lists {len(paths)} paths, not 64: {paths}"
+        assert paths == sorted(paths), f"{header} lists paths out of order: {paths}"
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows holds no executable bit")
+def test_status_scan_reports_a_mode_only_change(new_lore_repo):
+    """The executable bit is part of what a file is, so a chmod alone is a
+    modification. It moves neither the size nor the modification time of the
+    file, so the scan has to compare the bit to see it, staging has to take it,
+    and the revision has to carry it to a fresh clone.
+    """
+    repo: Lore = new_lore_repo()
+
+    with repo.open_file("script.sh", "w+b") as output_file:
+        output_file.write(b"#!/bin/sh\necho unchanged\n")
+    repo.stage(scan=True)
+    repo.commit()
+    repo.push()
+
+    os.chmod(os.path.join(repo.path, "script.sh"), 0o755)
+
+    scanned = _status_files_by_path(repo, scan=True)
+    assert set(scanned) == {"script.sh"}, (
+        f"a chmod with no content change must be reported, got {sorted(scanned)}"
+    )
+    assert scanned["script.sh"]["action"] == "keep"
+
+    repo.stage(scan=True)
+    staged = _status_files_by_path(repo)
+    assert set(staged) == {"script.sh"}, (
+        f"the staged mode change must still be reported, got {sorted(staged)}"
+    )
+
+    repo.commit()
+    repo.push()
+
+    assert not _status_files_by_path(repo, scan=True), (
+        "the committed mode must leave nothing to report"
+    )
+
+    clone = repo.clone()
+    assert is_executable(clone, "script.sh"), (
+        "the revision must carry the executable bit to a clone"
+    )
+
+
+@pytest.mark.smoke
+def test_status_scan_over_a_file_replaced_by_a_directory_keeps_the_file(new_lore_repo):
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push(None, {"entry": b"file"})
+    file_id = repo.file_info("entry", offline=True)[0].context
+
+    os.remove(repo._fix_path("entry"))
+    os.makedirs(repo._fix_path("entry/sub"))
+    Path(repo._fix_path("entry/inner")).write_bytes(b"inner")
+    Path(repo._fix_path("entry/sub/deep")).write_bytes(b"deep")
+    repo.status(scan=True, offline=True)
+
+    shutil.rmtree(repo._fix_path("entry"))
+    Path(repo._fix_path("entry")).write_bytes(b"changed")
+    assert _status_files_by_path(repo, scan=True)["entry"]["action"] == "keep"
+
+    repo.stage(".", offline=True)
+    repo.commit("Change the file", offline=True)
+    assert repo.file_info("entry", offline=True)[0].context == file_id
+
+
+@pytest.mark.smoke
+def test_status_lists_staged_changes_to_ignored_paths(new_lore_repo):
+    """Status lists an edit and a delete a forced stage takes of committed
+    files the ignore file matches, since they are what the next commit holds.
+    """
+    repo: Lore = new_lore_repo()
+    for name in ("keep.cfg", "gone.cfg"):
+        with repo.open_file(name, "w+") as f:
+            f.write("committed\n")
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    with repo.open_file(repo.ignore_file(), "w+") as f:
+        f.write("*.cfg\n")
+    repo.stage(repo.ignore_file(), offline=True)
+    with repo.open_file("keep.cfg", "w+") as f:
+        f.write("edited\n")
+    repo.remove_file("gone.cfg")
+    repo.stage(["keep.cfg", "gone.cfg"], force=True, offline=True)
+
+    expected = {repo.ignore_file(): "add", "keep.cfg": "keep", "gone.cfg": "delete"}
+    for scan in (False, True):
+        entries = _status_files_by_path(repo, scan=scan)
+        assert {path: entry["action"] for path, entry in entries.items()} == expected, (
+            f"status --json (scan {scan}) lists {entries}"
+        )
+        assert all(entry["flagStaged"] is True for entry in entries.values())
+
+        sections = _status_sections(repo.status(scan=scan, offline=True))
+        assert sections == {"Changes staged for commit:": sorted(expected)}, (
+            f"status (scan {scan}) lists {sections}"
+        )

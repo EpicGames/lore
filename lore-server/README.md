@@ -75,6 +75,8 @@ Plugins are configured via the `[plugins.X]` sections in your TOML configuration
 # Select the topology provider
 [topology]
 provider = "consul"
+# This server's own address:port, which the fixed and consul topologies require
+self_address = "10.0.1.5:41340"
 
 # Plugin-specific configuration
 [plugins.consul]
@@ -92,8 +94,8 @@ Create a new file in `src/plugins/` (e.g., `my_plugin.rs`):
 ```rust
 use std::sync::Arc;
 use serde::Deserialize;
-use crate::plugins::{PluginRegistry, PluginError, TopologyPluginFactory, plugin_config_error};
-use urccore::cluster::topology::Topology;
+use crate::plugins::{PluginRegistry, PluginError, TopologyPluginContext, TopologyPluginFactory, plugin_config_error};
+use lore_revision::cluster::topology::Topology;
 
 // Configuration structure
 #[derive(Debug, Clone, Deserialize)]
@@ -113,7 +115,9 @@ impl TopologyPluginFactory for MyTopologyPluginFactory {
     fn create(
         &self,
         config: &toml::Value,
+        context: &TopologyPluginContext,
     ) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
+        // `context.self_address` is this server's own address:port, to leave out of the peers.
         let config: MyPluginConfig = config.clone().try_into()
             .map_err(|e| plugin_config_error(self.name(), format!("Config error: {e}")))?;
 

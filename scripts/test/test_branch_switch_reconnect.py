@@ -40,7 +40,6 @@ import socket
 import subprocess
 import sys
 import time
-from pathlib import Path
 
 import pytest
 
@@ -89,9 +88,10 @@ def _force_kill_server(server_proc: subprocess.Popen, server_log_fd) -> None:
 
     Why SIGKILL: the production failure shape is an abrupt connection drop
     (the client gave up on idle timeout). `_kill_server_by_pid` in
-    lore_server.py sends SIGTERM, sleeps 5 s, then SIGKILL — that grace
-    window risks the server cleanly closing its QUIC streams, delivering
-    ApplicationClosed to the client instead of the abrupt drop we want.
+    lore_server.py sends SIGTERM, waits up to 5 s for the server to exit,
+    then sends SIGKILL — that grace window risks the server cleanly closing
+    its QUIC streams, delivering ApplicationClosed to the client instead of
+    the abrupt drop we want.
 
     Why wait: the relaunch's _check_port_free does a TCP connect against
     HTTP/gRPC ports; if we return before the kernel has torn down those
@@ -144,9 +144,11 @@ def _wait_for_port_free(host: str, port: int, deadline_s: float = 10.0) -> None:
 def test_sync_survives_mid_flight_disconnect(
     request,
     tmp_path_factory,
+    scratch_dir,
     global_dir_name,
     lore_executable_path,
     lore_server_executable_path,
+    lore_subprocess_env,
     new_lore_repo,
 ):
     # Dedicated server for this test so we can kill+relaunch freely
@@ -204,12 +206,10 @@ def test_sync_survives_mid_flight_disconnect(
         # Spawn a fresh clone in a subprocess. This drives the multi-file
         # sync we want to interrupt, exercising the same realize_state ->
         # read_into_file -> remote_get_retry path as branch switch.
-        target_path = Path(tmp_path_factory.getbasetemp()) / f"target-{source.name}"
-        target_path.mkdir(exist_ok=True)
+        target_path = scratch_dir(f"target-{source.name}", unique=False, create=True)
 
-        client_env = os.environ.copy()
+        client_env = lore_subprocess_env.copy()
         client_env["LORE_REMOTE_URL"] = test_remote_url
-        client_env["LORE_GLOBAL_PATH"] = global_dir_name
         client_env.setdefault("RUST_LOG", "info")
 
         clone_cmd = [

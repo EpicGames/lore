@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use futures::future::Either;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_revision::branch;
@@ -17,26 +18,30 @@ use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreEventCallback;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreMetadataType;
+use lore_revision::layer;
+use lore_revision::link;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::execution_context;
 use lore_revision::lore_debug;
-use lore_revision::lore_error;
+use lore_revision::lore_warn;
+use lore_revision::metadata::MetadataInherit;
 use lore_revision::metadata::branch::BranchMetadataError;
 use lore_revision::repository;
 use lore_revision::repository::BranchSwitchOptions;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::call::repository_call_read;
 use crate::call::repository_call_write;
 use crate::call_delegation::dispatch_call;
 use crate::interface::Context;
 use crate::interface::LoreString;
+use crate::util::path_messages;
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(create_local)]
 /// Arguments for creating a new branch with the given name and category.
 pub struct LoreBranchCreateArgs {
@@ -46,9 +51,17 @@ pub struct LoreBranchCreateArgs {
     pub category: LoreString,
     /// Optional explicit branch ID (hex-encoded 16-byte context)
     pub id: LoreString,
+    /// Optional scope to create the branch in, by ID or by name; empty for the scope the branch
+    /// inherits from its parent, or keeps where the create restores it
+    pub scope: LoreString,
 }
 
-/// Creates a new branch with the given name and category.
+/// Creates a new branch with the given name and category, in the scope `scope` names or, without
+/// one, in the scope it inherits from its parent. Naming a scope asks the remote for it, and fails
+/// before the branch is created for a scope the remote doesn't hold or an archived scope. A create
+/// whose `id` names an archived branch restores it in the named scope, and without one the branch
+/// keeps its scope. The branch's local metadata records a named scope, and the push that creates or
+/// restores the branch on the remote names it.
 ///
 /// # Events
 ///
@@ -59,7 +72,6 @@ pub struct LoreBranchCreateArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -68,19 +80,26 @@ pub struct LoreBranchCreateArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::BranchCreate`](crate::interface::LoreEvent::BranchCreate) | Emitted when the branch has been successfully created, includes branch name and id |
-pub async fn create(
+/// | [`LoreEvent::BranchScope`](crate::interface::LoreEvent::BranchScope) | Emitted after a create that doesn't restore the branch, with the scope it is created in or inherits, unless the local store fails to read the scope it inherits |
+///
+/// ## Link Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::LinkBranchCreate`](crate::interface::LoreEvent::LinkBranchCreate) | Emitted once per linked repository mount, reporting whether its branch was created or an existing one reused |
+pub fn create(
     globals: LoreGlobalArgs,
     args: LoreBranchCreateArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, create_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, create_local)
 }
 
-async fn create_local(
+fn create_local(
     globals: LoreGlobalArgs,
     args: LoreBranchCreateArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -98,21 +117,25 @@ async fn create_local(
                 branch,
                 id,
                 category,
+                (&args.scope).into(),
                 execution_context().globals().force(),
             )
             .await
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(info_local)]
 /// Arguments for retrieving branch metadata (name, id, category, protection status).
 pub struct LoreBranchInfoArgs {
     /// Name of the branch
     pub branch: LoreString,
+    /// Optional path of a link whose repository the branch belongs to
+    pub link: LoreString,
 }
 
 /// Retrieves metadata for a branch including its name, id, category, and protection status.
@@ -126,7 +149,6 @@ pub struct LoreBranchInfoArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -135,29 +157,42 @@ pub struct LoreBranchInfoArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::BranchInfo`](crate::interface::LoreEvent::BranchInfo) | Emitted with branch metadata (name, id, category, protection status, etc.) |
-pub async fn info(
+/// | [`LoreEvent::BranchScope`](crate::interface::LoreEvent::BranchScope) | Emitted after `BranchInfo`, with the branch's scope, unless the local store fails to read the scope of a branch the remote doesn't hold |
+pub fn info(
     globals: LoreGlobalArgs,
     args: LoreBranchInfoArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, info_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, info_local)
 }
 
-async fn info_local(
+fn info_local(
     globals: LoreGlobalArgs,
     args: LoreBranchInfoArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_read(globals, callback, args, info, move |repository, args| {
         let branch_name = args.branch.to_string();
+        let link_path = args.link.to_string();
 
-        lore_revision::branch::info::info(repository, branch_name)
+        async move {
+            let repository = if link_path.is_empty() {
+                repository
+            } else {
+                lore_revision::link::link_context_at_path(repository, link_path.as_str())
+                    .await
+                    .forward::<lore_revision::branch::info::InfoError>("resolving link path")?
+            };
+
+            lore_revision::branch::info::info_boxed(repository, branch_name).await
+        }
     })
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(diff_local)]
 /// Arguments for diffing two branches, reporting changed and conflicting files.
 pub struct LoreBranchDiffArgs {
@@ -169,6 +204,14 @@ pub struct LoreBranchDiffArgs {
     pub path: LoreString,
     /// Attempt to auto resolve conflicts
     pub auto_resolve: u8,
+    /// Send each listed file's patch, where it has one, after the file's event
+    pub file_diff: u8,
+    /// Number of unchanged context lines per unified-diff hunk
+    pub context_lines: u32,
+    /// Treat lines that differ only in trailing whitespace as equal
+    pub ignore_whitespace_eol: u8,
+    /// Collapse runs of internal whitespace to a single space for comparison
+    pub ignore_whitespace_inline: u8,
 }
 
 /// Computes the diff between two branches, reporting changed and conflicting files.
@@ -182,7 +225,6 @@ pub struct LoreBranchDiffArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -190,49 +232,73 @@ pub struct LoreBranchDiffArgs {
 ///
 /// | Event | Description |
 /// |-------|-------------|
-/// | [`LoreEvent::BranchDiffBegin`](crate::interface::LoreEvent::BranchDiffBegin) | Emitted before diff results begin streaming |
+/// | [`LoreEvent::BranchDiffBegin`](crate::interface::LoreEvent::BranchDiffBegin) | Emitted before diff results begin streaming. Includes the resolved branch names and revisions being compared |
 /// | [`LoreEvent::BranchDiffChangeBegin`](crate::interface::LoreEvent::BranchDiffChangeBegin) | Emitted before the list of changed files begins |
 /// | [`LoreEvent::BranchDiffChange`](crate::interface::LoreEvent::BranchDiffChange) | Emitted for each changed file between the two branches |
 /// | [`LoreEvent::BranchDiffChangeEnd`](crate::interface::LoreEvent::BranchDiffChangeEnd) | Emitted after all changed files have been reported |
 /// | [`LoreEvent::BranchDiffConflictBegin`](crate::interface::LoreEvent::BranchDiffConflictBegin) | Emitted before the list of conflicting files begins |
 /// | [`LoreEvent::BranchDiffConflict`](crate::interface::LoreEvent::BranchDiffConflict) | Emitted for each file that has a conflict between the two branches |
+/// | [`LoreEvent::FileDiff`](crate::interface::LoreEvent::FileDiff) | Emitted after a file's `BranchDiffChange` or `BranchDiffConflict` event with its patch, when `file_diff` is set and the file has a patch |
 /// | [`LoreEvent::BranchDiffConflictEnd`](crate::interface::LoreEvent::BranchDiffConflictEnd) | Emitted after all conflict files have been reported |
 /// | [`LoreEvent::BranchDiffEnd`](crate::interface::LoreEvent::BranchDiffEnd) | Emitted after all diff results have been streamed |
-pub async fn diff(
+pub fn diff(
     globals: LoreGlobalArgs,
     args: LoreBranchDiffArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, diff_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, diff_local)
 }
 
-async fn diff_local(
+/// Runs [`diff`] in this process. The path with patches is boxed: only a call with `file_diff` set
+/// takes it, once per call.
+fn diff_local(
     globals: LoreGlobalArgs,
     args: LoreBranchDiffArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_read(globals, callback, args, diff, move |repository, args| {
-        lore_revision::branch::diff::diff(
-            repository,
-            args.source.to_string(),
-            args.target.to_string(),
-            args.path.to_string(),
-            args.auto_resolve != 0,
-        )
+        let source = args.source.to_string();
+        let target = args.target.to_string();
+        let path = args.path.to_string();
+        let auto_resolve = args.auto_resolve != 0;
+        if args.file_diff == 0 {
+            Either::Left(lore_revision::branch::diff::diff(
+                repository,
+                source,
+                target,
+                path,
+                auto_resolve,
+            ))
+        } else {
+            Either::Right(Box::pin(lore_revision::branch::diff::diff_with_patches(
+                repository,
+                source,
+                target,
+                path,
+                auto_resolve,
+                crate::file::diff_options(
+                    args.context_lines,
+                    args.ignore_whitespace_eol,
+                    args.ignore_whitespace_inline,
+                ),
+            )))
+        }
     })
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(list_local)]
-/// Arguments for listing all branches in the repository.
+/// Arguments for listing the branches of the repository.
 pub struct LoreBranchListArgs {
     /// Include archived local branches in listing
     pub archived: u8,
 }
 
-/// Lists all branches in the repository.
+/// Lists the local branches of the repository, or the remote's branches when the `remote` global
+/// option is set.
 ///
 /// # Events
 ///
@@ -243,7 +309,6 @@ pub struct LoreBranchListArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -252,34 +317,34 @@ pub struct LoreBranchListArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::BranchListBegin`](crate::interface::LoreEvent::BranchListBegin) | Emitted before branch list entries begin streaming |
-/// | [`LoreEvent::BranchListEntry`](crate::interface::LoreEvent::BranchListEntry) | Emitted for each branch in the repository |
+/// | [`LoreEvent::BranchListEntry`](crate::interface::LoreEvent::BranchListEntry) | Emitted for each listed branch |
 /// | [`LoreEvent::BranchListEnd`](crate::interface::LoreEvent::BranchListEnd) | Emitted after all branch entries have been streamed |
-pub async fn list(
+pub fn list(
     globals: LoreGlobalArgs,
     args: LoreBranchListArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, list_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, list_local)
 }
 
-async fn list_local(
+fn list_local(
     globals: LoreGlobalArgs,
     args: LoreBranchListArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_read(globals, callback, args, list, move |repository, args| {
         branch::list_output(
             repository,
-            execution_context().globals().local(),
             execution_context().globals().remote(),
             args.archived != 0,
         )
     })
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(merge_start_local)]
 /// Arguments for merging a source branch into the current branch.
 pub struct LoreBranchMergeStartArgs {
@@ -293,6 +358,14 @@ pub struct LoreBranchMergeStartArgs {
     pub link: LoreString,
     /// Merge only the main repository, skipping all linked repositories
     pub ignore_links: u8,
+    /// Metadata keys to carry from the source revision onto the merge
+    /// revision. Empty carries nothing; the single entry `*` carries every
+    /// key that is not reserved to the merge itself.
+    pub inherit_metadata: LoreArray<LoreString>,
+    /// Array of link relative paths that have specific auto commit messages
+    pub link_paths: LoreArray<LoreString>,
+    /// Array of messages corresponding to each link path (parallel array with `link_paths`)
+    pub link_messages: LoreArray<LoreString>,
 }
 
 /// Begins merging a source branch into the current branch, auto-committing if there are no conflicts.
@@ -306,7 +379,6 @@ pub struct LoreBranchMergeStartArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -326,19 +398,19 @@ pub struct LoreBranchMergeStartArgs {
 /// | [`LoreEvent::RevisionCommitRevision`](crate::interface::LoreEvent::RevisionCommitRevision) | Emitted with the committed revision details |
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata entry of the committed revision |
 /// | [`LoreEvent::FragmentWrite`](crate::interface::LoreEvent::FragmentWrite) | Emitted for each fragment written during auto-commit |
-pub async fn merge_start(
+pub fn merge_start(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeStartArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, merge_start_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, merge_start_local)
 }
 
-async fn merge_start_local(
+fn merge_start_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeStartArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -354,13 +426,21 @@ async fn merge_start_local(
                 MergeScope::Link(link_str)
             };
 
-            let options = MergeStartOptions {
-                message: args.message.to_string(),
-                no_commit: args.no_commit != 0,
-                scope,
-            };
-
             async move {
+                let options = MergeStartOptions {
+                    message: args.message.to_string(),
+                    link_messages: path_messages("link", &args.link_paths, &args.link_messages)
+                        .forward::<MergeError>("Invalid link message path")?,
+                    no_commit: args.no_commit != 0,
+                    scope,
+                    inherit_metadata: MetadataInherit::from_keys(
+                        args.inherit_metadata
+                            .as_slice()
+                            .iter()
+                            .map(LoreString::as_str),
+                    ),
+                };
+
                 let branch = branch::resolve(repository.clone(), args.branch.as_str())
                     .await
                     .forward::<MergeError>("resolving branch")?;
@@ -369,11 +449,12 @@ async fn merge_start_local(
             }
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(merge_abort_local)]
 /// Arguments for aborting an in-progress branch merge.
 pub struct LoreBranchMergeAbortArgs {
@@ -394,7 +475,6 @@ pub struct LoreBranchMergeAbortArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -405,19 +485,32 @@ pub struct LoreBranchMergeAbortArgs {
 /// | [`LoreEvent::BranchMergeAbortBegin`](crate::interface::LoreEvent::BranchMergeAbortBegin) | Emitted when aborting a branch merge, includes staged and current revision hashes |
 /// | [`LoreEvent::BranchMergeAbortEnd`](crate::interface::LoreEvent::BranchMergeAbortEnd) | Emitted after the merge abort has been completed |
 /// | [`LoreEvent::RevisionSyncProgress`](crate::interface::LoreEvent::RevisionSyncProgress) | Emitted during file realization while reverting merge changes |
-pub async fn merge_abort(
+///
+/// ## Unstage Events
+///
+/// A link the abort restores to the pin the current revision holds is unstaged, with the events
+/// of an unstage of its path.
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::FileUnstageBegin`](crate::interface::LoreEvent::FileUnstageBegin) | Emitted when unstaging the link begins |
+/// | [`LoreEvent::FileUnstageProgress`](crate::interface::LoreEvent::FileUnstageProgress) | Emitted periodically during unstaging |
+/// | [`LoreEvent::FileUnstageFile`](crate::interface::LoreEvent::FileUnstageFile) | Emitted for each file that was unstaged |
+/// | [`LoreEvent::FileUnstageEnd`](crate::interface::LoreEvent::FileUnstageEnd) | Emitted when unstaging the link completes |
+/// | [`LoreEvent::FileUnstageRevision`](crate::interface::LoreEvent::FileUnstageRevision) | Emitted with the resulting staged revision, where one remains |
+pub fn merge_abort(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeAbortArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, merge_abort_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, merge_abort_local)
 }
 
-async fn merge_abort_local(
+fn merge_abort_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeAbortArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -436,11 +529,62 @@ async fn merge_abort_local(
             }
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(merge_conflicts_list_local)]
+/// Arguments for listing the conflicts an open merge holds.
+pub struct LoreBranchMergeConflictsListArgs {}
+
+/// Lists every conflict the open merge still holds, files and link rows alike.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## Merge Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::BranchMergeConflictFile`](crate::interface::LoreEvent::BranchMergeConflictFile) | Emitted for each file still in conflict |
+/// | [`LoreEvent::BranchMergeLinkPinConflict`](crate::interface::LoreEvent::BranchMergeLinkPinConflict) | Emitted for each link row still awaiting a side |
+pub fn merge_conflicts_list(
+    globals: LoreGlobalArgs,
+    args: LoreBranchMergeConflictsListArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, merge_conflicts_list_local)
+}
+
+fn merge_conflicts_list_local(
+    globals: LoreGlobalArgs,
+    args: LoreBranchMergeConflictsListArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    repository_call_read(
+        globals,
+        callback,
+        args,
+        merge_conflicts_list,
+        move |repository, _args| async move { branch::merge::merge_conflicts_list(repository).await },
+    )
+}
+
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(merge_unresolve_local)]
 /// Arguments for marking resolved merge paths as unresolved again.
 pub struct LoreBranchMergeUnresolveArgs {
@@ -459,7 +603,6 @@ pub struct LoreBranchMergeUnresolveArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -469,19 +612,19 @@ pub struct LoreBranchMergeUnresolveArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::BranchMergeUnresolveFile`](crate::interface::LoreEvent::BranchMergeUnresolveFile) | Emitted for each file that was marked as unresolved |
 /// | [`LoreEvent::BranchMergeUnresolveRevision`](crate::interface::LoreEvent::BranchMergeUnresolveRevision) | Emitted with the updated staged revision after unresolve completes |
-pub async fn merge_unresolve(
+pub fn merge_unresolve(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeUnresolveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, merge_unresolve_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, merge_unresolve_local)
 }
 
-async fn merge_unresolve_local(
+fn merge_unresolve_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeUnresolveArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -491,11 +634,12 @@ async fn merge_unresolve_local(
             branch::merge::branch_merge_unresolve(repository, &token, args.paths).await
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(merge_into_local)]
 /// Arguments for merging the current branch's staged changes into a target branch.
 pub struct LoreBranchMergeIntoArgs {
@@ -509,6 +653,10 @@ pub struct LoreBranchMergeIntoArgs {
     pub link: LoreString,
     /// Merge only the main repository, skipping all linked repositories
     pub ignore_links: u8,
+    /// Metadata keys to carry from the current branch onto the revision
+    /// created on the target branch. Empty carries nothing; the single entry
+    /// `*` carries every key that is not reserved to the merge itself.
+    pub inherit_metadata: LoreArray<LoreString>,
 }
 
 /// Merges the current branch's staged changes into a target branch and auto-commits if conflict-free.
@@ -522,7 +670,6 @@ pub struct LoreBranchMergeIntoArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -543,19 +690,19 @@ pub struct LoreBranchMergeIntoArgs {
 /// | [`LoreEvent::RevisionCommitRevision`](crate::interface::LoreEvent::RevisionCommitRevision) | Emitted with the committed revision details |
 /// | [`LoreEvent::Metadata`](crate::interface::LoreEvent::Metadata) | Emitted for each metadata entry of the committed revision |
 /// | [`LoreEvent::FragmentWrite`](crate::interface::LoreEvent::FragmentWrite) | Emitted for each file fragment written or deduplicated during commit |
-pub async fn merge_into(
+pub fn merge_into(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeIntoArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, merge_into_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, merge_into_local)
 }
 
-async fn merge_into_local(
+fn merge_into_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeIntoArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -572,6 +719,12 @@ async fn merge_into_local(
                     Some(link_str)
                 },
                 ignore_links,
+                inherit_metadata: MetadataInherit::from_keys(
+                    args.inherit_metadata
+                        .as_slice()
+                        .iter()
+                        .map(LoreString::as_str),
+                ),
             };
 
             async move {
@@ -583,11 +736,12 @@ async fn merge_into_local(
             }
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(merge_restart_local)]
 /// Arguments for re-applying merge conflict resolution for the given paths.
 pub struct LoreBranchMergeRestartArgs {
@@ -606,7 +760,6 @@ pub struct LoreBranchMergeRestartArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -617,19 +770,19 @@ pub struct LoreBranchMergeRestartArgs {
 /// | [`LoreEvent::BranchMergeConflictFile`](crate::interface::LoreEvent::BranchMergeConflictFile) | Emitted for each file with a remaining merge conflict |
 /// | [`LoreEvent::RevisionSyncProgress`](crate::interface::LoreEvent::RevisionSyncProgress) | Emitted during file realization during restart |
 /// | [`LoreEvent::RevisionSyncFile`](crate::interface::LoreEvent::RevisionSyncFile) | Emitted for each file re-materialized during restart |
-pub async fn merge_restart(
+pub fn merge_restart(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeRestartArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, merge_restart_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, merge_restart_local)
 }
 
-async fn merge_restart_local(
+fn merge_restart_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeRestartArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -639,11 +792,12 @@ async fn merge_restart_local(
             branch::merge::merge_restart(repository, &token, args.paths).await
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(merge_resolve_local)]
 /// Arguments for marking conflicted paths as resolved.
 pub struct LoreBranchMergeResolveArgs {
@@ -662,7 +816,6 @@ pub struct LoreBranchMergeResolveArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -672,19 +825,19 @@ pub struct LoreBranchMergeResolveArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::BranchMergeResolveFile`](crate::interface::LoreEvent::BranchMergeResolveFile) | Emitted for each file that was marked as resolved |
 /// | [`LoreEvent::BranchMergeResolveRevision`](crate::interface::LoreEvent::BranchMergeResolveRevision) | Emitted with the updated staged revision after resolve completes |
-pub async fn merge_resolve(
+pub fn merge_resolve(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeResolveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, merge_resolve_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, merge_resolve_local)
 }
 
-async fn merge_resolve_local(
+fn merge_resolve_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeResolveArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -694,11 +847,12 @@ async fn merge_resolve_local(
             branch::merge::branch_merge_resolve(repository, &token, args.paths).await
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(merge_resolve_mine_local)]
 /// Arguments for resolving conflicts by accepting the local ("mine") version.
 pub struct LoreBranchMergeResolveMineArgs {
@@ -717,7 +871,6 @@ pub struct LoreBranchMergeResolveMineArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -727,19 +880,19 @@ pub struct LoreBranchMergeResolveMineArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::BranchMergeResolveFile`](crate::interface::LoreEvent::BranchMergeResolveFile) | Emitted for each file resolved by keeping "mine" |
 /// | [`LoreEvent::BranchMergeResolveRevision`](crate::interface::LoreEvent::BranchMergeResolveRevision) | Emitted with the updated staged revision |
-pub async fn merge_resolve_mine(
+pub fn merge_resolve_mine(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeResolveMineArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, merge_resolve_mine_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, merge_resolve_mine_local)
 }
 
-async fn merge_resolve_mine_local(
+fn merge_resolve_mine_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeResolveMineArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -749,11 +902,12 @@ async fn merge_resolve_mine_local(
             branch::merge::merge_resolve_mine(repository, &token, args.paths).await
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(merge_resolve_theirs_local)]
 /// Arguments for resolving conflicts by accepting the incoming ("theirs") version.
 pub struct LoreBranchMergeResolveTheirsArgs {
@@ -772,7 +926,6 @@ pub struct LoreBranchMergeResolveTheirsArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -782,19 +935,19 @@ pub struct LoreBranchMergeResolveTheirsArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::BranchMergeResolveFile`](crate::interface::LoreEvent::BranchMergeResolveFile) | Emitted for each file resolved by keeping "theirs" |
 /// | [`LoreEvent::BranchMergeResolveRevision`](crate::interface::LoreEvent::BranchMergeResolveRevision) | Emitted with the updated staged revision |
-pub async fn merge_resolve_theirs(
+pub fn merge_resolve_theirs(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeResolveTheirsArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, merge_resolve_theirs_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, merge_resolve_theirs_local)
 }
 
-async fn merge_resolve_theirs_local(
+fn merge_resolve_theirs_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMergeResolveTheirsArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -804,11 +957,12 @@ async fn merge_resolve_theirs_local(
             branch::merge::merge_resolve_theirs(repository, &token, args.paths).await
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(push_local)]
 /// Arguments for pushing a branch and its revisions to the remote.
 pub struct LoreBranchPushArgs {
@@ -829,7 +983,6 @@ pub struct LoreBranchPushArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -848,19 +1001,20 @@ pub struct LoreBranchPushArgs {
 /// | [`LoreEvent::BranchPushRevisionPushBegin`](crate::interface::LoreEvent::BranchPushRevisionPushBegin) | Emitted when pushing a revision to the remote begins |
 /// | [`LoreEvent::BranchPushRevisionPushUpdate`](crate::interface::LoreEvent::BranchPushRevisionPushUpdate) | Emitted with progress updates during revision push |
 /// | [`LoreEvent::BranchPushRevisionPushEnd`](crate::interface::LoreEvent::BranchPushRevisionPushEnd) | Emitted when revision push completes |
-pub async fn push(
+/// | [`LoreEvent::BranchPushStats`](crate::interface::LoreEvent::BranchPushStats) | Emitted once when the push finishes, with fragment dedup/copy/upload totals for the whole push. Requires `stats >= 1` on the global arguments |
+pub fn push(
     globals: LoreGlobalArgs,
     args: LoreBranchPushArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, push_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, push_local)
 }
 
-async fn push_local(
+fn push_local(
     globals: LoreGlobalArgs,
     args: LoreBranchPushArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -868,7 +1022,6 @@ async fn push_local(
         push,
         |repository, token, args| async move { push_impl(repository, &token, args).await },
     )
-    .await
 }
 
 async fn push_impl(
@@ -889,11 +1042,13 @@ async fn push_impl(
     // Push is never local
     repository.set_disable_upload(false);
 
-    lore_revision::branch::push::push(repository, token, options).await
+    lore_revision::branch::push::push_boxed(repository, token, options).await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(switch_local)]
 /// Arguments for switching the working directory to a different branch or revision.
 pub struct LoreBranchSwitchArgs {
@@ -918,7 +1073,6 @@ pub struct LoreBranchSwitchArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -933,20 +1087,20 @@ pub struct LoreBranchSwitchArgs {
 /// | [`LoreEvent::RevisionSyncProgress`](crate::interface::LoreEvent::RevisionSyncProgress) | Emitted periodically during file realization |
 /// | [`LoreEvent::RevisionSyncRevision`](crate::interface::LoreEvent::RevisionSyncRevision) | Emitted with the resulting revision after switch |
 /// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path excluded by view or ignore filters |
-/// | [`LoreEvent::RevisionResolve`](crate::interface::LoreEvent::RevisionResolve) | Emitted when resolving a partial revision reference |
-pub async fn switch(
+/// | [`LoreEvent::RevisionResolve`](crate::interface::LoreEvent::RevisionResolve) | Emitted when resolving a revision number |
+pub fn switch(
     globals: LoreGlobalArgs,
     args: LoreBranchSwitchArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, switch_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, switch_local)
 }
 
-async fn switch_local(
+fn switch_local(
     globals: LoreGlobalArgs,
     args: LoreBranchSwitchArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -968,11 +1122,12 @@ async fn switch_local(
             repository::branch_switch(repository, &token, branch, options).await
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(protect_local)]
 /// Arguments for applying write protection to a branch.
 pub struct LoreBranchProtectArgs {
@@ -991,7 +1146,6 @@ pub struct LoreBranchProtectArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1000,19 +1154,19 @@ pub struct LoreBranchProtectArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::BranchProtect`](crate::interface::LoreEvent::BranchProtect) | Emitted when the branch has been successfully protected |
-pub async fn protect(
+pub fn protect(
     globals: LoreGlobalArgs,
     args: LoreBranchProtectArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, protect_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, protect_local)
 }
 
-async fn protect_local(
+fn protect_local(
     globals: LoreGlobalArgs,
     args: LoreBranchProtectArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1024,11 +1178,12 @@ async fn protect_local(
             branch::protect(repository, branch.id).await
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(unprotect_local)]
 /// Arguments for removing write protection from a branch.
 pub struct LoreBranchUnprotectArgs {
@@ -1047,7 +1202,6 @@ pub struct LoreBranchUnprotectArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1056,19 +1210,19 @@ pub struct LoreBranchUnprotectArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::BranchUnprotect`](crate::interface::LoreEvent::BranchUnprotect) | Emitted when the branch has been successfully unprotected |
-pub async fn unprotect(
+pub fn unprotect(
     globals: LoreGlobalArgs,
     args: LoreBranchUnprotectArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, unprotect_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, unprotect_local)
 }
 
-async fn unprotect_local(
+fn unprotect_local(
     globals: LoreGlobalArgs,
     args: LoreBranchUnprotectArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1080,19 +1234,35 @@ async fn unprotect_local(
             branch::unprotect(repository, branch.id).await
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(archive_local)]
 /// Arguments for archiving a branch locally and (unless local mode) on the remote.
 pub struct LoreBranchArchiveArgs {
     /// Name of the branch
     pub branch: LoreString,
+    /// If set, archive only in this layer (mount path relative to repo root)
+    pub layer: LoreString,
+    /// Also archive the branch in every configured layer
+    pub include_layers: u8,
+    /// If set, archive only in this link (mount path relative to repo root)
+    pub link: LoreString,
+    /// Also archive the branch in every configured link
+    pub include_links: u8,
 }
 
 /// Archives a branch locally and, unless running in local mode, on the remote.
+///
+/// Archiving a remote branch that was never pushed or that another client already
+/// archived is not an error. Any other remote failure, such as a missing
+/// authorization, fails the call.
+///
+/// The current branch is refused with `DeleteCurrent`. A layer or link that fails to archive
+/// the branch is logged as a warning naming its repository, and the call does not fail for it.
 ///
 /// # Events
 ///
@@ -1103,7 +1273,6 @@ pub struct LoreBranchArchiveArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1112,19 +1281,19 @@ pub struct LoreBranchArchiveArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::BranchArchive`](crate::interface::LoreEvent::BranchArchive) | Emitted when the branch has been successfully archived |
-pub async fn archive(
+pub fn archive(
     globals: LoreGlobalArgs,
     args: LoreBranchArchiveArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, archive_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, archive_local)
 }
 
-async fn archive_local(
+fn archive_local(
     globals: LoreGlobalArgs,
     args: LoreBranchArchiveArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1132,66 +1301,196 @@ async fn archive_local(
         archive,
         |repository, _token, args| archive_impl(repository, args),
     )
-    .await
 }
 
+#[lore_macro::test_pub]
 async fn archive_impl(
     repository: Arc<RepositoryContext>,
     args: LoreBranchArchiveArgs,
 ) -> Result<(), BranchError> {
-    let execution = execution_context();
-
     let branch = branch::resolve(repository.clone(), args.branch.as_str()).await?;
 
-    let mut local_fail = false;
+    let layer_scope =
+        CascadeScope::new(&args.layer, args.include_layers, "layer", "include_layers")?;
+    let link_scope = CascadeScope::new(&args.link, args.include_links, "link", "include_links")?;
 
-    // Make sure branch is not current
-    let mut local_current = false;
+    // `branch::delete` refuses the current branch too, but the remote archive and the cascade
+    // would still run after it, so the refusal comes first.
     if let Ok((_revision, current_branch)) =
-        lore_revision::instance::load_current_anchor(&repository).await
+        lore_revision::instance::load_current_anchor_boxed(&repository).await
         && current_branch == branch.id
     {
-        lore_error!("Cannot archive the current branch");
-        execution
-            .dispatcher
-            .send_error(BranchError::from(lore_base::error::DeleteCurrent {
-                branch: branch.id.to_string(),
-            }));
-        local_fail = true;
-        local_current = true;
-    }
-
-    if !local_fail {
-        // Archive branch
-        lore_debug!("Attempt archive of local branch");
-        if let Err(err) = branch::delete(repository.clone(), branch.id).await {
-            execution.dispatcher.send_error(err);
-            local_fail = true;
-        }
-    }
-
-    if !local_current
-        && !execution_context().globals().local()
-        && let Ok(remote) = repository.remote().await
-    {
-        // Archive remote branch
-        lore_debug!("Attempt archive of remote branch");
-        if let Err(err) = branch::delete_remote(remote.clone(), repository.id, branch.id).await {
-            execution.dispatcher.send_error(err);
-        }
-    }
-
-    if local_fail {
-        return Err(BranchError::from(lore_base::error::BranchNotFound {
+        return Err(BranchError::from(lore_base::error::DeleteCurrent {
             branch: branch.id.to_string(),
         }));
     }
 
+    lore_debug!("Attempt archive of local branch");
+    let local_archive = branch::delete(repository.clone(), branch.id).await;
+
+    let remote_archive = if execution_context().globals().local() {
+        Ok(())
+    } else {
+        archive_on_remote(&repository, branch.id).await
+    };
+
+    // Runs even when the outer archive failed, so that a repeat of a partially
+    // applied archive still converges on the layers and links.
+    let cascade = match archive_layers(repository.clone(), branch.id, layer_scope).await {
+        Ok(()) => archive_links(repository, branch.id, link_scope).await,
+        Err(err) => Err(err),
+    };
+
+    // The local failure takes precedence over the remote's, and both over the cascade's.
+    local_archive?;
+    remote_archive?;
+    cascade
+}
+
+/// Archives `branch` on the remote of `repository`. A repository with no remote, or whose remote
+/// does not have the branch, has nothing to archive there.
+async fn archive_on_remote(
+    repository: &RepositoryContext,
+    branch: BranchId,
+) -> Result<(), BranchError> {
+    lore_debug!(
+        "Attempt archive of branch {branch} on the remote of {}",
+        repository.id
+    );
+    let archive = match repository
+        .remote()
+        .await
+        .forward::<BranchError>("Failed to connect to remote")
+    {
+        Ok(remote) => branch::delete_remote(remote, repository.id, branch).await,
+        Err(err) => Err(err),
+    };
+    match archive {
+        Err(err) if err.is_no_remote() || err.is_branch_not_found() => {
+            lore_debug!("No remote branch to archive: {err}");
+            Ok(())
+        }
+        archive => archive,
+    }
+}
+
+/// A layer or link is a separate repository owning its own branch lifecycle, and
+/// archiving deletes, so the cascade is asked for rather than assumed.
+#[lore_macro::test_pub]
+#[derive(Debug)]
+enum CascadeScope {
+    OuterOnly,
+    Single(String),
+    All,
+}
+
+impl CascadeScope {
+    /// The CLI rejects the pair at the parser, but the IPC and C ABI callers
+    /// reach these fields directly, where silently preferring one would archive
+    /// somewhere the caller did not ask for.
+    #[lore_macro::test_pub]
+    fn new(
+        path: &LoreString,
+        include_all: u8,
+        path_field: &str,
+        include_field: &str,
+    ) -> Result<Self, BranchError> {
+        let path: Option<&str> = path.into();
+        match (path, include_all) {
+            (Some(_), 1..) => Err(lore_base::error::InvalidArguments {
+                reason: format!("{path_field} and {include_field} cannot both be set"),
+            }
+            .into()),
+            (Some(path), _) => Ok(Self::Single(path.to_string())),
+            (None, 1..) => Ok(Self::All),
+            (None, 0) => Ok(Self::OuterOnly),
+        }
+    }
+}
+
+async fn archive_layers(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+    scope: CascadeScope,
+) -> Result<(), BranchError> {
+    let layers = match scope {
+        CascadeScope::OuterOnly => return Ok(()),
+        CascadeScope::All => layer::list_with_context(repository)
+            .await
+            .forward::<BranchError>("Failed to list layers")?
+            .into_iter()
+            .map(|(_layer, context)| context)
+            .collect(),
+        CascadeScope::Single(path) => {
+            let layer = layer::list(repository.clone())
+                .await
+                .forward::<BranchError>("Failed to list layers")?
+                .into_iter()
+                .find(|layer| layer.target_path == path)
+                .ok_or_else(|| -> BranchError { lore_base::error::NotALayer { path }.into() })?;
+            vec![repository.to_layer_context(layer.repository).await]
+        }
+    };
+
+    archive_in_repositories(layers, branch).await;
     Ok(())
 }
 
+async fn archive_links(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+    scope: CascadeScope,
+) -> Result<(), BranchError> {
+    let links = match scope {
+        CascadeScope::OuterOnly => return Ok(()),
+        CascadeScope::All => link::list_with_context(repository)
+            .await
+            .forward::<BranchError>("Failed to list links")?
+            .into_iter()
+            .map(|target| target.context)
+            .collect(),
+        CascadeScope::Single(path) => vec![
+            link::find_with_context(repository, &path)
+                .await
+                .forward::<BranchError>("Failed to resolve link")?
+                .context,
+        ],
+    };
+
+    archive_in_repositories(links, branch).await;
+    Ok(())
+}
+
+/// A repository that never had the branch, or has no remote, has nothing to archive, which is the
+/// cascade converging rather than a failure, so it is not reported. Any other failure is a
+/// warning naming the repository: the outer archive stands.
+async fn archive_in_repositories(repositories: Vec<Arc<RepositoryContext>>, branch: BranchId) {
+    let archive_remote = !execution_context().globals().local();
+
+    for repository in repositories {
+        lore_debug!("Attempt archive of branch in {}", repository.id);
+        if let Err(err) = branch::delete(repository.clone(), branch).await
+            && !err.is_branch_not_found()
+        {
+            lore_warn!(
+                "Failed to archive branch {branch} in repository {}: {err}",
+                repository.id
+            );
+        }
+
+        if archive_remote && let Err(err) = archive_on_remote(&repository, branch).await {
+            lore_warn!(
+                "Failed to archive branch {branch} on the remote of repository {}: {err}",
+                repository.id
+            );
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(reset_local)]
 /// Arguments for resetting a branch's local LATEST pointer to a specific revision.
 pub struct LoreBranchResetArgs {
@@ -1212,7 +1511,6 @@ pub struct LoreBranchResetArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1221,19 +1519,19 @@ pub struct LoreBranchResetArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::BranchReset`](crate::interface::LoreEvent::BranchReset) | Emitted when the branch has been reset to the target revision |
-pub async fn reset(
+pub fn reset(
     globals: LoreGlobalArgs,
     args: LoreBranchResetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, reset_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, reset_local)
 }
 
-async fn reset_local(
+fn reset_local(
     globals: LoreGlobalArgs,
     args: LoreBranchResetArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1241,7 +1539,6 @@ async fn reset_local(
         reset,
         |repository, token, args| async move { reset_impl(repository, &token, args).await },
     )
-    .await
 }
 
 async fn reset_impl(
@@ -1259,7 +1556,10 @@ async fn reset_impl(
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(latest_list_local)]
 /// Arguments for listing a branch's LATEST revision history.
 pub struct LoreBranchLatestListArgs {
     /// Branch to list, current branch if empty
@@ -1268,11 +1568,38 @@ pub struct LoreBranchLatestListArgs {
     pub limit: u32,
 }
 
-pub async fn latest_list(
+/// Lists a branch's LATEST revision history, most recent first.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## Branch Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::BranchLatestListEntry`](crate::interface::LoreEvent::BranchLatestListEntry) | Emitted for each revision the branch LATEST has held, most recent first |
+pub fn latest_list(
     globals: LoreGlobalArgs,
     args: LoreBranchLatestListArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, latest_list_local)
+}
+
+fn latest_list_local(
+    globals: LoreGlobalArgs,
+    args: LoreBranchLatestListArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1280,7 +1607,6 @@ pub async fn latest_list(
         latest_list,
         |repository, _token, args| latest_list_impl(repository, args),
     )
-    .await
 }
 
 async fn latest_list_impl(
@@ -1298,7 +1624,16 @@ async fn latest_list_impl(
 // --- Branch metadata commands ---
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(metadata_get_local)]
 /// Arguments for retrieving branch metadata (one key or all).
 pub struct LoreBranchMetadataGetArgs {
@@ -1316,37 +1651,41 @@ async fn resolve_branch_id_or_current(
     branch: &str,
 ) -> Result<BranchId, BranchMetadataError> {
     if branch.is_empty() {
-        let (_revision, current_branch) = lore_revision::instance::load_current_anchor(&repository)
-            .await
-            .map_err(|_err| lore_base::error::InvalidArguments {
-                reason: "no current branch to operate on; specify --branch".into(),
-            })?;
+        let (_revision, current_branch) =
+            lore_revision::instance::load_current_anchor_boxed(&repository)
+                .await
+                .map_err(|_err| lore_base::error::InvalidArguments {
+                    reason: "no current branch to operate on; specify --branch".into(),
+                })?;
         return Ok(current_branch);
     }
 
-    let status = branch::resolve(repository, branch).await.map_err(|_err| {
-        lore_base::error::InvalidArguments {
-            reason: format!("branch '{branch}' not found"),
-        }
-    })?;
-    Ok(status.id)
+    match branch::resolve(repository, branch).await {
+        Ok(status) => Ok(status.id),
+        Err(err) if lore_base::error::is_refusal(&err) => Err(err).forward_any("resolving branch"),
+        Err(_err) => Err(BranchMetadataError::from(
+            lore_base::error::InvalidArguments {
+                reason: format!("branch '{branch}' not found"),
+            },
+        )),
+    }
 }
 
 /// Retrieves branch metadata. If `key` is non-empty, returns that single key's value.
 /// If `key` is empty, returns all metadata entries.
-pub async fn metadata_get(
+pub fn metadata_get(
     globals: LoreGlobalArgs,
     args: LoreBranchMetadataGetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_get_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_get_local)
 }
 
-async fn metadata_get_local(
+fn metadata_get_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMetadataGetArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1363,7 +1702,7 @@ async fn metadata_get_local(
                 let branch_id =
                     resolve_branch_id_or_current(repository.clone(), &branch_name).await?;
 
-                lore_revision::metadata::branch::get(
+                lore_revision::metadata::branch::get_boxed(
                     repository,
                     branch_id,
                     key.as_deref(),
@@ -1373,11 +1712,19 @@ async fn metadata_get_local(
             }
         },
     )
-    .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(metadata_set_local)]
 /// Arguments for setting one or more key-value pairs on branch metadata.
 pub struct LoreBranchMetadataSetArgs {
@@ -1385,26 +1732,28 @@ pub struct LoreBranchMetadataSetArgs {
     pub branch: LoreString,
     /// Metadata keys to set (parallel with `values`/`formats`)
     pub keys: LoreArray<LoreString>,
-    /// Values to set, one per key (decoded per the matching `formats` entry)
+    /// Values to set, one per key (decoded per the matching `formats` entry). A value with the format
+    /// `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+    /// records its address as a `LORE_METADATA_TYPE_ADDRESS` value
     pub values: LoreArray<LoreString>,
     /// Value type for each key, one per key
     pub formats: LoreArray<LoreMetadataType>,
 }
 
 /// Sets one or more metadata key-value pairs on the branch metadata.
-pub async fn metadata_set(
+pub fn metadata_set(
     globals: LoreGlobalArgs,
     args: LoreBranchMetadataSetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_set_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_set_local)
 }
 
-async fn metadata_set_local(
+fn metadata_set_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMetadataSetArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1412,9 +1761,10 @@ async fn metadata_set_local(
         metadata_set,
         |repository, _token, args| metadata_set_impl(repository, args),
     )
-    .await
 }
 
+/// Sets the metadata `args` names on the branch it names, or on the current branch.
+#[lore_macro::test_pub]
 async fn metadata_set_impl(
     repository: Arc<RepositoryContext>,
     args: LoreBranchMetadataSetArgs,
@@ -1439,7 +1789,7 @@ async fn metadata_set_impl(
         .iter()
         .zip(args.formats.as_slice().iter())
     {
-        let metadata_type = (*f).into();
+        let metadata_type = *f;
         encoded_values.push(
             Metadata::decode_to_value(v.as_str(), &metadata_type).map_err(|e| {
                 lore_base::error::InvalidArguments {
@@ -1451,11 +1801,21 @@ async fn metadata_set_impl(
     }
     let values: Vec<&[u8]> = encoded_values.iter().map(|v| v.as_slice()).collect();
 
-    lore_revision::metadata::branch::set(repository, branch_id, &keys, &values, &formats).await
+    lore_revision::metadata::branch::set_boxed(repository, branch_id, &keys, &values, &formats)
+        .await
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(metadata_clear_local)]
 /// Arguments for removing keys from branch metadata.
 pub struct LoreBranchMetadataClearArgs {
@@ -1466,19 +1826,19 @@ pub struct LoreBranchMetadataClearArgs {
 }
 
 /// Removes metadata keys from the branch metadata.
-pub async fn metadata_clear(
+pub fn metadata_clear(
     globals: LoreGlobalArgs,
     args: LoreBranchMetadataClearArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_clear_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_clear_local)
 }
 
-async fn metadata_clear_local(
+fn metadata_clear_local(
     globals: LoreGlobalArgs,
     args: LoreBranchMetadataClearArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1492,9 +1852,8 @@ async fn metadata_clear_local(
                     resolve_branch_id_or_current(repository.clone(), &branch_name).await?;
 
                 let key_refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-                lore_revision::metadata::branch::clear(repository, branch_id, &key_refs).await
+                lore_revision::metadata::branch::clear_boxed(repository, branch_id, &key_refs).await
             }
         },
     )
-    .await
 }

@@ -1,23 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
-use aws_sdk_dynamodb::operation::put_item::PutItemError;
-use aws_sdk_dynamodb::types::AttributeValue;
-use aws_smithy_types::Blob;
 use lore_base::error::AddressNotFound;
-use lore_base::error::SlowDown;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::KeyType;
 use lore_base::types::Partition;
-use lore_storage::ImmutableStore;
+use lore_storage::FlushOptions;
 use lore_storage::KeyValueStream;
 use lore_storage::MutableStore as MutableStoreTrait;
+use lore_storage::ReadConsistency;
 use lore_storage::StoreError;
 use lore_telemetry::InstrumentProvider;
 use lore_telemetry::LabelArray;
@@ -35,13 +31,26 @@ use tracing::info;
 use tracing::warn;
 use zerocopy::IntoBytes;
 
+use crate::aws::error::AwsCallError;
+use crate::aws::error::ErrorPayload;
+use crate::aws::item::AttributeValue;
+use crate::aws::item::Item;
+use crate::aws::item::from_item;
+use crate::aws::item::to_attribute_value;
+use crate::aws::item::to_item;
 use crate::aws_error::AwsError;
 use crate::default_aws_timeout_millis;
 use crate::dynamodb::ConditionParts;
 use crate::dynamodb::DynamoDb;
-use crate::dynamodb::DynamoDbPutCondition;
+use crate::dynamodb::DynamoDbCondition;
 use crate::dynamodb::DynamoDbQuery;
-use crate::dynamodb::error::SdkError as DynamoDbSdkError;
+use crate::dynamodb::DynamoError;
+use crate::dynamodb::ExprNames;
+use crate::dynamodb::ExprValues;
+use crate::dynamodb::ensure_cursor_advanced;
+use crate::store::is_store_overloaded;
+use crate::store::store_failure;
+use crate::store::with_backoff;
 
 pub const MUTABLE_STORE_DYNAMO_PARTITION_KEY_ATTRIBUTE: &str = "repository_id";
 pub const MUTABLE_STORE_DYNAMO_SORT_KEY_ATTRIBUTE: &str = "key";
@@ -77,6 +86,7 @@ impl DynamoDbMutableStoreSettings {
     }
 }
 
+#[lore_macro::test_pub]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct MutableStoreEntry {
     repository_id: Context,
@@ -86,6 +96,7 @@ struct MutableStoreEntry {
 }
 
 impl MutableStoreEntry {
+    #[lore_macro::test_pub]
     fn new(repository_id: Context, key: Hash) -> Self {
         Self {
             repository_id,
@@ -94,49 +105,54 @@ impl MutableStoreEntry {
         }
     }
 
+    #[lore_macro::test_pub]
     fn with_value(mut self, value: Hash) -> Self {
         self.value = Some(value);
         self
     }
+
+    /// This entry as a `DynamoDB` item.
+    fn to_item(&self) -> Result<Item, StoreError> {
+        to_item(self).map_err(|e| {
+            warn!(entry = ?self, error = ?e, "Failed to convert mutable store entry to a DynamoDB item");
+            StoreError::internal_with_context(
+                e,
+                "failed to convert mutable store entry to dynamo attribute value map",
+            )
+        })
+    }
 }
 
+#[lore_macro::test_pub]
 #[derive(Debug, PartialEq)]
 struct CompareAndSwapCondition {
-    condition_expression: String,
-    expression_names: HashMap<String, String>,
-    expression_values: HashMap<String, AttributeValue>,
+    condition_expression: &'static str,
+    expression_names: ExprNames,
+    expression_values: ExprValues,
 }
 
 impl CompareAndSwapCondition {
+    #[lore_macro::test_pub]
     fn new(expected: Hash) -> Result<Self, StoreError> {
-        const KEY_ALIAS: &str = "#k";
         const VALUE_ATTRIBUTE_ALIAS: &str = "#v";
         const VALUE_PLACEHOLDER: &str = ":value";
 
-        let mut expression_names: HashMap<String, String> = HashMap::new();
-        let mut expression_values: HashMap<String, AttributeValue> = HashMap::new();
+        let mut expression_names = ExprNames::new();
+        let mut expression_values = ExprValues::new();
 
+        let expected_value = to_attribute_value(expected).map_err(|e| {
+            warn!("Failed to convert expected value: {expected:?} to dynamo attribute value map: {e:?}");
+            StoreError::internal_with_context(e, "Failed to serialize expected hash for DynamoDB condition")
+        })?;
+
+        expression_names.push((VALUE_ATTRIBUTE_ALIAS, MUTABLE_STORE_VALUE_ATTRIBUTE));
+        expression_values.push((VALUE_PLACEHOLDER, expected_value));
+
+        // A zero `expected` treats an absent value and a stored zero as the same starting state.
         let condition_expression = if expected.is_zero() {
-            expression_names.insert(
-                KEY_ALIAS.to_string(),
-                MUTABLE_STORE_DYNAMO_SORT_KEY_ATTRIBUTE.to_string(),
-            );
-            format!(
-                "attribute_not_exists({MUTABLE_STORE_DYNAMO_PARTITION_KEY_ATTRIBUTE}) and attribute_not_exists({KEY_ALIAS})"
-            )
+            "attribute_not_exists(#v) OR #v = :value"
         } else {
-            let expected_value: AttributeValue = serde_dynamo::to_attribute_value(expected).map_err(|e| {
-                warn!("Failed to convert expected value: {expected:?} to dynamo attribute value map: {e:?}");
-                StoreError::internal_with_context(e, "Failed to serialize expected hash for DynamoDB condition")
-            })?;
-
-            expression_names.insert(
-                VALUE_ATTRIBUTE_ALIAS.to_string(),
-                MUTABLE_STORE_VALUE_ATTRIBUTE.to_string(),
-            );
-            expression_values.insert(VALUE_PLACEHOLDER.to_string(), expected_value);
-
-            format!("{VALUE_ATTRIBUTE_ALIAS} = {VALUE_PLACEHOLDER}")
+            "#v = :value"
         };
 
         Ok(Self {
@@ -147,7 +163,7 @@ impl CompareAndSwapCondition {
     }
 }
 
-impl DynamoDbPutCondition for CompareAndSwapCondition {
+impl DynamoDbCondition for CompareAndSwapCondition {
     fn into_parts(self) -> ConditionParts {
         ConditionParts {
             condition_expression: self.condition_expression,
@@ -157,9 +173,12 @@ impl DynamoDbPutCondition for CompareAndSwapCondition {
     }
 }
 
+#[lore_macro::test_pub]
+#[derive(Clone, Copy)]
 struct ListQuery {
     repository: Context,
     key_type: KeyType,
+    consistency: ReadConsistency,
 }
 
 impl DynamoDbQuery for ListQuery {
@@ -167,42 +186,26 @@ impl DynamoDbQuery for ListQuery {
         "#repo = :repo AND #key BETWEEN :ks AND :ke"
     }
 
-    fn expression_attribute_names(&self) -> HashMap<String, String> {
-        HashMap::from([
-            ("#repo".to_string(), "repository_id".to_string()),
-            ("#key".to_string(), "key".to_string()),
-        ])
+    fn expression_attribute_names(&self) -> ExprNames {
+        ExprNames::from_slice(&[("#repo", "repository_id"), ("#key", "key")])
     }
 
-    fn expression_attribute_values(&self) -> HashMap<String, AttributeValue> {
+    fn expression_attribute_values(&self) -> ExprValues {
         // Construct the start and end values to include all entries of a given type
         let mut key_start = [0u8; 32];
         key_start[0] = self.key_type as u8;
         let mut key_end = [0xFFu8; 32];
         key_end[0] = self.key_type as u8;
 
-        HashMap::from([
-            (
-                ":repo".to_string(),
-                AttributeValue::B(Blob::from(self.repository.as_bytes())),
-            ),
-            (
-                ":ks".to_string(),
-                AttributeValue::B(Blob::from(key_start.as_slice())),
-            ),
-            (
-                ":ke".to_string(),
-                AttributeValue::B(Blob::from(key_end.as_slice())),
-            ),
-        ])
-    }
-
-    fn filter_expression(&self) -> Option<String> {
-        None
+        smallvec::smallvec![
+            (":repo", AttributeValue::blob(self.repository.as_bytes())),
+            (":ks", AttributeValue::blob(key_start)),
+            (":ke", AttributeValue::blob(key_end)),
+        ]
     }
 
     fn consistent_read(&self) -> bool {
-        true
+        self.consistency == ReadConsistency::Strong
     }
 }
 
@@ -210,16 +213,11 @@ impl DynamoDbQuery for ListQuery {
 #[serde(bound(deserialize = "'de: 'static"))]
 pub struct AwsMutableStoreSettings {
     pub dynamodb: DynamoDbMutableStoreSettings,
-    #[serde(default)]
-    pub force_write: bool,
 }
 
 impl AwsMutableStoreSettings {
-    pub fn new(dynamodb: DynamoDbMutableStoreSettings, force_write: bool) -> Self {
-        Self {
-            dynamodb,
-            force_write,
-        }
+    pub fn new(dynamodb: DynamoDbMutableStoreSettings) -> Self {
+        Self { dynamodb }
     }
 }
 
@@ -229,12 +227,7 @@ pub struct AwsMutableStore {
 }
 
 impl AwsMutableStore {
-    #[allow(unused)]
-    pub fn new(
-        dynamodb: DynamoDb,
-        settings: &AwsMutableStoreSettings,
-        immutable_store: Arc<dyn ImmutableStore>,
-    ) -> Self {
+    pub fn new(dynamodb: DynamoDb, settings: &AwsMutableStoreSettings) -> Self {
         info!("Creating AWS mutable store");
         Self {
             dynamodb,
@@ -242,6 +235,7 @@ impl AwsMutableStore {
         }
     }
 
+    #[lore_macro::test_pub]
     fn typed_key(mut key: Hash, key_type: KeyType) -> Hash {
         key.data_mut()[0] = key_type as u8;
         key
@@ -253,52 +247,35 @@ impl AwsMutableStore {
         repository: Context,
         key: Hash,
     ) -> Result<Hash, StoreError> {
-        let entry = MutableStoreEntry::new(repository, key);
-        let key_item = serde_dynamo::to_item(&entry).map_err(|e| {
-            warn!("Failed to convert mutable store entry: {entry:?} to dynamo attribute value map: {e:?}");
-            StoreError::internal_with_context(e, "failed to convert mutable store entry {entry:?} to dynamo attribute value map")
-        })?;
+        let key_item = MutableStoreEntry::new(repository, key).to_item()?;
 
-        let response = self
+        let output = self
             .dynamodb
             .get_item(
                 &self.mutable_store_table_name,
                 key_item,
                 true, /* consistent read */
             )
-            .await;
+            .await
+            .map_err(|err| store_failure(err, "failed to read a mutable store entry"))?;
 
-        match response {
-            Ok(output) if output.item().is_some() => {
-                let av_map = output.item().unwrap();
-                let item: MutableStoreEntry = serde_dynamo::from_item(av_map.to_owned()).map_err(|e| {
-                    warn!("Failed to deserialize dynamodb item: {av_map:?} into mutable store entry: {e:?}");
-                    StoreError::internal_with_context(e, "failed to deserialize dynamodb item into mutable store entry")
-                })?;
-                if let Some(value) = item.value {
-                    Ok(value)
-                } else {
-                    Err(StoreError::from(AddressNotFound::from(
-                        Address::zero_context_hash(key),
-                    )))
-                }
-            }
-            Ok(_) => Err(StoreError::from(AddressNotFound::from(
-                Address::zero_context_hash(key),
-            ))),
-            Err(err) => {
-                warn!(
-                    "Got unexpected error from AWS sdk while loading {key} from the mutable store for repository: {repository}: {err:?}"
-                );
-                Err(match err {
-                    AwsError::AwsSdkError(_sdk_error) => StoreError::from(SlowDown),
-                    _ => StoreError::internal_with_context(
-                        err,
-                        "Got unexpected error from AWS sdk while loading {key} from the mutable store for repository: {repository}",
-                    ),
-                })
-            }
-        }
+        let not_found = || StoreError::from(AddressNotFound::from(Address::zero_context_hash(key)));
+        let Some(av_map) = output.item else {
+            return Err(not_found());
+        };
+
+        let item: MutableStoreEntry = from_item(av_map).map_err(|e| {
+            warn!("Failed to deserialize dynamodb item into mutable store entry: {e:?}");
+            StoreError::internal_with_context(
+                e,
+                "failed to deserialize dynamodb item into mutable store entry",
+            )
+        })?;
+
+        // A stored zero reads as absent, as it does in the local store.
+        item.value
+            .filter(|value| !value.is_zero())
+            .ok_or_else(not_found)
     }
 
     async fn store_typed(
@@ -309,116 +286,94 @@ impl AwsMutableStore {
     ) -> Result<(), StoreError> {
         let entry = MutableStoreEntry::new(repository, key);
         if value.is_zero() {
-            let item = serde_dynamo::to_item(&entry).map_err(|e| {
-                warn!("Failed to convert mutable store entry: {entry:?} to dynamo attribute value map: {e:?}");
-                StoreError::internal_with_context(e, "Failed to convert mutable store entry: {entry:?} to dynamo attribute value map")
-            })?;
+            let item = entry.to_item()?;
 
-            self.dynamodb.delete_item(&self.mutable_store_table_name, item).await.map(|_| ())
+            self.dynamodb
+                .delete_item(&self.mutable_store_table_name, item)
+                .await
+                .map(|_| ())
                 .map_err(|err| {
-                    warn!("Failed to delete item while storing empty value to mutable store for key: {key} in repository: {repository}: {err:?}");
-                    match err {
-                        AwsError::AwsSdkError(_sdk_error) => StoreError::from(SlowDown),
-                        _ => StoreError::internal_with_context(err, "Failed to delete item while storing empty value to mutable store for key: {key} in repository: {repository}: {err:?}"),
-                    }
+                    store_failure(
+                        err,
+                        "failed to delete a mutable store entry while storing an empty value",
+                    )
                 })
         } else {
-            let entry = entry.with_value(value);
-            let item = serde_dynamo::to_item(&entry).map_err(|e| {
-                warn!("Failed to convert mutable store entry: {entry:?} to dynamo attribute value map: {e:?}");
-                StoreError::internal_with_context(e, "Failed to serialize mutable entry for DynamoDB compare-and-swap")
-            })?;
+            let item = entry.with_value(value).to_item()?;
             self.dynamodb
                 .put_item(&self.mutable_store_table_name, item)
                 .await
                 .map(|_| ())
-                .map_err(|err| {
-                    debug!({REPOSITORY_ID} = %repository, key = %key, error = ?err,
-                        "Failed to put item while storing mutable value for key");
-                    match err {
-                        AwsError::AwsSdkError(_sdk_error) => StoreError::from(SlowDown),
-                        _ => StoreError::internal_with_context(
-                            err,
-                            "Failed to put item while storing mutable value for key",
-                        ),
-                    }
-                })
+                .map_err(|err| store_failure(err, "failed to write a mutable store entry"))
         }
     }
 
-    async fn compare_and_swap_typed(
+    /// Swaps `key` from `expected` to `value` as [`MutableStoreTrait::compare_and_swap`] describes:
+    /// by a put on the swap's condition, by a delete on it for a zero `value`, and by a read for
+    /// a `value` equal to a non-zero `expected`, which has nothing to write.
+    ///
+    /// A put refused against an item that already holds `value` answers `expected`, as a swap that
+    /// applied does. A resend after a lost answer finds this call's own write there, and an item
+    /// another writer set to the same value is the state this call asked for. A delete leaves no
+    /// item to tell its own resend by, so a refused one answers what the refusal found, zero for no
+    /// item, as a swap to zero of an absent key does.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments. The delete is written
+    /// out here for the same reason: a function of its own would hold another.
+    #[allow(clippy::manual_async_fn)]
+    fn compare_and_swap_typed(
         self: Arc<Self>,
         repository: Context,
         key: Hash,
         expected: Hash,
         value: Hash,
-    ) -> Result<Hash, StoreError> {
-        let entry = MutableStoreEntry::new(repository, key).with_value(value);
-
-        let item = serde_dynamo::to_item(&entry).map_err(|e| {
-            warn!("Failed to convert mutable store entry: {entry:?} to dynamo attribute value map: {e:?}");
-            StoreError::internal_with_context(e, "failed to convert mutable store entry {entry:?} to dynamo attribute value map")
-        })?;
-
-        let result = self
-            .dynamodb
-            .put_item_conditional(
-                &self.mutable_store_table_name,
-                item,
-                CompareAndSwapCondition::new(expected)?,
-            )
-            .await;
-
-        match result {
-            Ok(_) => Ok(expected),
-            Err(AwsError::AwsSdkError(DynamoDbSdkError::ServiceError(err)))
-                if err.err().is_conditional_check_failed_exception() =>
-            {
-                if let PutItemError::ConditionalCheckFailedException(e) = err.err() {
-                    match e.item() {
-                        Some(item) => {
-                            let entry: MutableStoreEntry =
-                                    serde_dynamo::from_item(item.to_owned()).map_err(|e| {
-                                        warn!("Failed to parse mutable store value from item: {item:?}: {e}");
-                                        StoreError::internal_with_context(e, "Failed to convert mutable store value from item: {item:?}")
-                                    })?;
-                            entry.value.ok_or_else(|| {
-                                warn!("Could not extract value from existing item");
-                                StoreError::internal("Could not extract value from existing item")
-                            })
-                        }
-                        None => {
-                            if expected.is_zero() {
-                                // We expected no value to exist, and the request failed the
-                                // precondition, but returned no existing item. This shouldn't ever
-                                // happen.
-                                warn!(
-                                    "Precondition failed when compare and swap to insert new value, but no existing value found?"
-                                );
-                                Err(StoreError::internal(
-                                    "Precondition failed when compare and swap to insert new value, but no existing value found?",
-                                ))
-                            } else {
-                                // We expected a value to exist, the precondition failed with no
-                                // value, meaning the item did not exist at all, so we just return
-                                // an empty hash.
-                                Ok(Hash::default())
-                            }
-                        }
-                    }
-                } else {
-                    unreachable!()
-                }
+    ) -> impl Future<Output = Result<Hash, StoreError>> {
+        async move {
+            if value.is_zero() {
+                let item = MutableStoreEntry::new(repository, key).to_item()?;
+                let condition = CompareAndSwapCondition::new(expected)?;
+                let result = self
+                    .dynamodb
+                    .delete_item_conditional(&self.mutable_store_table_name, item, condition)
+                    .await;
+                return match result {
+                    Ok(_) => Ok(expected),
+                    Err(err) => match condition_refusal(err) {
+                        Ok(refused) => held_on_refusal(repository, key, expected, refused),
+                        Err(err) => Err(store_failure(
+                            err,
+                            "DynamoDB conditional delete failed for a mutable store compare-and-swap",
+                        )),
+                    },
+                };
             }
-            Err(err) => {
-                warn!("DynamoDB conditional put failed for compare and swap of {entry:?}: {err:?}");
-                Err(match err {
-                    AwsError::AwsSdkError(_sdk_error) => StoreError::from(SlowDown),
-                    _ => StoreError::internal_with_context(
+            if value == expected {
+                return match self.load_typed(repository, key).await {
+                    Err(err) if err.is_address_not_found() => Ok(Hash::default()),
+                    held => held,
+                };
+            }
+
+            let item = MutableStoreEntry::new(repository, key)
+                .with_value(value)
+                .to_item()?;
+            let condition = CompareAndSwapCondition::new(expected)?;
+            let result = self
+                .dynamodb
+                .put_item_conditional(&self.mutable_store_table_name, item, condition)
+                .await;
+            match result {
+                Ok(_) => Ok(expected),
+                Err(err) => match condition_refusal(err) {
+                    Ok(refused) => match held_on_refusal(repository, key, expected, refused) {
+                        Ok(held) if held == value => Ok(expected),
+                        held => held,
+                    },
+                    Err(err) => Err(store_failure(
                         err,
-                        "DynamoDB conditional put failed for compare and swap of {entry:?}",
-                    ),
-                })
+                        "DynamoDB conditional put failed for a mutable store compare-and-swap",
+                    )),
+                },
             }
         }
     }
@@ -427,6 +382,7 @@ impl AwsMutableStore {
         self: Arc<Self>,
         repository: Context,
         key_type: KeyType,
+        consistency: ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         let (stream, sender) = KeyValueStream::new();
 
@@ -437,78 +393,176 @@ impl AwsMutableStore {
         let query = ListQuery {
             repository,
             key_type,
+            consistency,
         };
         let table_name = self.mutable_store_table_name.clone();
-        let client = self.dynamodb.sdk_client().clone();
+        let store = self.clone();
 
-        lore_base::lore_spawn!(async move {
-            let attribute_names = query.expression_attribute_names();
-            let attribute_values = query.expression_attribute_values();
-            let mut last_evaluated_key = None;
-            loop {
-                let result = client
-                    .query()
-                    .table_name(&*table_name)
-                    .consistent_read(query.consistent_read())
-                    .key_condition_expression(query.key_condition_expression())
-                    .set_expression_attribute_names(Some(attribute_names.clone()))
-                    .set_expression_attribute_values(Some(attribute_values.clone()))
-                    .set_exclusive_start_key(last_evaluated_key)
-                    .send()
-                    .await;
+        lore_base::lore_spawn!(
+            async move {
+                let mut last_evaluated_key = None;
+                let mut pages = 0u64;
+                'pages: loop {
+                    pages += 1;
 
-                match result {
-                    Ok(output) => {
-                        if let Some(items) = output.items {
-                            for item in items {
-                                if let Ok(entry) = serde_dynamo::from_item::<_, MutableStoreEntry>(
-                                    item,
-                                )
-                                .map_err(|e| {
-                                    warn!("Error converting DDB item to MutableStoreEntry: {e}");
-                                }) && let Some(value) = entry.value
-                                    && !value.is_zero()
-                                    && let Err(err) = sender.send((entry.key, value))
-                                {
-                                    debug!(err = %err, "Failed sending mutable list result");
-                                    return;
-                                }
+                    // A ladder per page rather than one for the whole listing: a listing is as many
+                    // requests as it has pages, and a budget shared across them would spend itself
+                    // on the first congested page and then cut the rest of the stream short.
+                    let mut backoff = lore_storage::store_retry();
+
+                    let output = loop {
+                        match store
+                            .dynamodb
+                            .query_page(&table_name, query, &last_evaluated_key)
+                            .await
+                        {
+                            Ok(output) => break output,
+                            Err(err) if is_store_overloaded(&err) && backoff.wait().await => {
+                                debug!(
+                                    {REPOSITORY_ID} = %repository,
+                                    error = ?err,
+                                    "A mutable store listing page was shed, backing off"
+                                );
+                            }
+                            Err(err) => {
+                                // The stream carries values and nothing else, so a consumer cannot
+                                // tell a listing that ended from one that gave up. That makes this
+                                // the only record that the answer was incomplete.
+                                warn!(
+                                    {REPOSITORY_ID} = %repository,
+                                    error = ?err,
+                                    "Mutable store listing gave up part way; the stream ends short \
+                                     of the full answer"
+                                );
+                                break 'pages;
                             }
                         }
+                    };
 
-                        match output.last_evaluated_key {
-                            Some(key) if !key.is_empty() => {
-                                last_evaluated_key = Some(key);
+                    if let Some(items) = output.items {
+                        for item in items {
+                            if let Ok(entry) = from_item::<MutableStoreEntry>(item).map_err(|e| {
+                                warn!(error = ?e, "Error converting DDB item to MutableStoreEntry");
+                            }) && let Some(value) = entry.value
+                                && !value.is_zero()
+                                && let Err(err) = sender.send((entry.key, value))
+                            {
+                                debug!(err = %err, "Failed sending mutable list result");
+                                return;
                             }
-                            _ => break,
                         }
                     }
-                    Err(err) => {
-                        warn!(error = ?err, "Error querying DDB for list");
-                        break;
+
+                    let Some(key) = output.last_evaluated_key.filter(|key| !key.is_empty()) else {
+                        break 'pages;
+                    };
+                    if ensure_cursor_advanced(&table_name, pages, last_evaluated_key.as_ref(), &key)
+                        .is_err()
+                    {
+                        break 'pages;
                     }
+                    last_evaluated_key = Some(key);
                 }
             }
-        }.in_current_span());
+            .in_current_span()
+        );
 
         Ok(stream)
     }
 }
 
+/// The item `DynamoDB` returned with its refusal of a write on the write's condition, `None` for a
+/// refusal that returned no item, or `err` back for any other failure.
+fn condition_refusal(err: DynamoError) -> Result<Option<Item>, DynamoError> {
+    match err {
+        AwsError::Aws(AwsCallError::Service(service))
+            if service.code.is_conditional_check_failed_exception() =>
+        {
+            Ok(match service.payload {
+                ErrorPayload::Item(item) => Some(*item),
+                _ => None,
+            })
+        }
+        err => Err(err),
+    }
+}
+
+/// The value a swap of `key` in `repository` from `expected` answers when `DynamoDB` refused its
+/// write and returned `item`, the item as the swap's condition found it: the value the item holds,
+/// or zero for no item or an item with no value.
+///
+/// # Errors
+///
+/// An internal error when the item cannot be read, or when it holds `expected`, which the
+/// condition matches: answered, `expected` would read as a swap made.
+fn held_on_refusal(
+    repository: Context,
+    key: Hash,
+    expected: Hash,
+    item: Option<Item>,
+) -> Result<Hash, StoreError> {
+    let held = match item {
+        Some(item) => {
+            let entry: MutableStoreEntry = from_item(item).map_err(|e| {
+                warn!(
+                    {REPOSITORY_ID} = %repository,
+                    %key,
+                    error = %e,
+                    "Failed to parse the item a compare-and-swap was refused against"
+                );
+                StoreError::internal_with_context(
+                    e,
+                    "failed to convert mutable store value from item",
+                )
+            })?;
+            entry.value.unwrap_or_default()
+        }
+        None => Hash::default(),
+    };
+    if held == expected {
+        warn!(
+            {REPOSITORY_ID} = %repository,
+            %key,
+            %expected,
+            "DynamoDB refused a compare and swap from the value the key holds"
+        );
+        return Err(StoreError::internal(
+            "DynamoDB refused a compare and swap from the value the key holds",
+        ));
+    }
+    Ok(held)
+}
+
 #[async_trait]
 impl MutableStoreTrait for AwsMutableStore {
+    /// Nothing on disk to claim.
+    async fn hold_for_command(
+        self: std::sync::Arc<Self>,
+    ) -> std::result::Result<
+        Option<lore_storage::local::store_lock::StoreGuard>,
+        lore_storage::StoreError,
+    > {
+        Ok(None)
+    }
+
+    /// Marks the key type in byte 0, so the keys of one type form one range of the table's sort key.
+    fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+        Self::typed_key(key, key_type)
+    }
+
     #[lore_macro::lore_instrument]
     #[tracing::instrument(name= "AwsMutableStore::list" skip(self))]
     async fn list(
         self: Arc<Self>,
         partition: Partition,
         key_type: KeyType,
+        consistency: ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         let repository: Context = partition.into();
         timed!(
             self.latency_histogram_ms(METRICS_OPERATION_LATENCY_METRIC_NAME),
             &self.get_labels_for_operation_context("list"),
-            { self.clone().list_typed(repository, key_type) }
+            { self.clone().list_typed(repository, key_type, consistency) }
         )
         .into()
     }
@@ -527,7 +581,12 @@ impl MutableStoreTrait for AwsMutableStore {
         timed!(
             self.latency_histogram_ms(METRICS_OPERATION_LATENCY_METRIC_NAME),
             &self.get_labels_for_operation_context("load"),
-            { self.clone().load_typed(repository, typed_key).await }
+            {
+                with_backoff(StoreError::is_slow_down, || {
+                    self.clone().load_typed(repository, typed_key)
+                })
+                .await
+            }
         )
         .into()
     }
@@ -547,7 +606,12 @@ impl MutableStoreTrait for AwsMutableStore {
         timed!(
             self.latency_histogram_ms(METRICS_OPERATION_LATENCY_METRIC_NAME),
             &self.get_labels_for_operation_context("store"),
-            { self.clone().store_typed(repository, typed_key, value).await }
+            {
+                with_backoff(StoreError::is_slow_down, || {
+                    self.clone().store_typed(repository, typed_key, value)
+                })
+                .await
+            }
         )
         .into()
     }
@@ -569,15 +633,17 @@ impl MutableStoreTrait for AwsMutableStore {
             self.latency_histogram_ms(METRICS_OPERATION_LATENCY_METRIC_NAME),
             &self.get_labels_for_operation_context("compare_and_swap"),
             {
-                self.clone()
-                    .compare_and_swap_typed(repository, typed_key, expected, value)
-                    .await
+                with_backoff(StoreError::is_slow_down, || {
+                    self.clone()
+                        .compare_and_swap_typed(repository, typed_key, expected, value)
+                })
+                .await
             }
         )
         .into()
     }
 
-    async fn flush(self: Arc<Self>, _sync_data: bool) -> Result<(), StoreError> {
+    async fn flush(self: Arc<Self>, _options: FlushOptions) -> Result<(), StoreError> {
         // Noop for AWS
         Ok(())
     }
@@ -590,397 +656,5 @@ impl InstrumentProvider for AwsMutableStore {
 
     fn labels(&self) -> &[KeyValue] {
         STORE_ATTRIBUTES.as_slice()
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use aws_sdk_dynamodb::operation::delete_item::DeleteItemOutput;
-    use aws_sdk_dynamodb::operation::get_item::GetItemOutput;
-    use aws_sdk_dynamodb::operation::put_item::PutItemError;
-    use aws_sdk_dynamodb::operation::put_item::PutItemOutput;
-    use aws_sdk_dynamodb::types::AttributeValue;
-    use aws_sdk_dynamodb::types::error::ConditionalCheckFailedException;
-    use aws_sdk_s3::primitives::SdkBody;
-    use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
-    use aws_smithy_runtime_api::client::result::SdkError;
-    use lore_base::types::Context;
-    use lore_base::types::Hash;
-    use lore_base::types::KeyType;
-    use lore_storage::MutableStore;
-    use lore_storage::local::immutable_store::ImmutableStoreSettings;
-    use mockall::predicate::eq;
-    use rand::random;
-
-    use crate::aws_error::AwsError;
-    use crate::dynamodb::DynamoDb;
-    use crate::dynamodb::MockDynamoDb;
-    use crate::store::mutable_store::AwsMutableStore;
-    use crate::store::mutable_store::AwsMutableStoreSettings;
-    use crate::store::mutable_store::CompareAndSwapCondition;
-    use crate::store::mutable_store::DynamoDbMutableStoreSettings;
-    use crate::store::mutable_store::MutableStoreEntry;
-
-    const MUTABLE_STORE_TABLE_NAME: &str = "mutable-store";
-
-    async fn initialize_mutable_store(dynamodb: DynamoDb) -> AwsMutableStore {
-        let immutable_store = lore_storage::local::immutable_store::LocalImmutableStore::new(
-            None,
-            ImmutableStoreSettings::default(),
-        )
-        .await
-        .expect("Failed to create temporary immutable store");
-
-        let settings = AwsMutableStoreSettings {
-            dynamodb: DynamoDbMutableStoreSettings::new(MUTABLE_STORE_TABLE_NAME.to_string()),
-            force_write: false,
-        };
-
-        AwsMutableStore::new(dynamodb, &settings, immutable_store)
-    }
-
-    #[tokio::test]
-    async fn test_load_mutable() {
-        let hash = random::<Hash>();
-        let value = random::<Hash>();
-        let repository = random::<Context>();
-
-        let mut dynamodb_mock = MockDynamoDb::default();
-
-        let key_type = KeyType::RepositoryId;
-        let typed_hash = AwsMutableStore::typed_key(hash, key_type);
-        let typed_key = MutableStoreEntry::new(repository, typed_hash);
-
-        let item = typed_key.clone().with_value(value);
-        let item = serde_dynamo::to_item(item).unwrap();
-
-        let typed_key: HashMap<String, AttributeValue> = serde_dynamo::to_item(typed_key).unwrap();
-
-        dynamodb_mock
-            .expect_get_item()
-            .with(
-                eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)),
-                eq(typed_key),
-                eq(true),
-            )
-            .return_once(move |_, _, _| Ok(GetItemOutput::builder().set_item(Some(item)).build()));
-
-        let store = initialize_mutable_store(dynamodb_mock).await;
-        let store = Arc::new(store);
-
-        assert_eq!(
-            value,
-            store
-                .load(repository.into(), hash, key_type)
-                .await
-                .expect("failed to load from store")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_load_mutable_not_found() {
-        let hash = random::<Hash>();
-        let repository = random::<Context>();
-
-        let mut dynamodb_mock = MockDynamoDb::default();
-
-        let key_type = KeyType::BranchId;
-        let typed_hash = AwsMutableStore::typed_key(hash, key_type);
-        let typed_key = MutableStoreEntry::new(repository, typed_hash);
-        let typed_key: HashMap<String, AttributeValue> = serde_dynamo::to_item(typed_key).unwrap();
-        dynamodb_mock
-            .expect_get_item()
-            .with(
-                eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)),
-                eq(typed_key),
-                eq(true),
-            )
-            .return_once(move |_, _, _| Ok(GetItemOutput::builder().set_item(None).build()));
-
-        // Expect the fallback read
-        let fallback_key = MutableStoreEntry::new(repository, hash);
-        let fallback_key: HashMap<String, AttributeValue> =
-            serde_dynamo::to_item(fallback_key).unwrap();
-        dynamodb_mock
-            .expect_get_item()
-            .with(
-                eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)),
-                eq(fallback_key),
-                eq(true),
-            )
-            .return_once(move |_, _, _| Ok(GetItemOutput::builder().set_item(None).build()));
-
-        let store = initialize_mutable_store(dynamodb_mock).await;
-        let store = Arc::new(store);
-
-        assert!(
-            store
-                .load(repository.into(), hash, key_type)
-                .await
-                .expect_err("should have gotten an error")
-                .is_address_not_found()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_store_mutable() {
-        let hash = random::<Hash>();
-        let value = random::<Hash>();
-        let repository = random::<Context>();
-
-        let mut dynamodb_mock = MockDynamoDb::default();
-
-        let key_type = KeyType::Untyped;
-        let typed_hash = AwsMutableStore::typed_key(hash, key_type);
-
-        let item: HashMap<String, AttributeValue> =
-            serde_dynamo::to_item(MutableStoreEntry::new(repository, typed_hash).with_value(value))
-                .unwrap();
-
-        dynamodb_mock
-            .expect_put_item()
-            .with(
-                eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)),
-                eq(item.clone()),
-            )
-            .return_once(move |_, _| {
-                Ok(PutItemOutput::builder().set_attributes(Some(item)).build())
-            });
-
-        let store = initialize_mutable_store(dynamodb_mock).await;
-        let store = Arc::new(store);
-
-        store
-            .store(repository.into(), hash, value, key_type)
-            .await
-            .expect("should not have returned an error");
-    }
-
-    #[tokio::test]
-    async fn test_store_mutable_zeroed_value() {
-        let hash = random::<Hash>();
-        let value = Hash::default();
-        let repository = random::<Context>();
-
-        let mut dynamodb_mock = MockDynamoDb::default();
-
-        let key_type = KeyType::Untyped;
-        let typed_hash = AwsMutableStore::typed_key(hash, key_type);
-        let item: HashMap<String, AttributeValue> =
-            serde_dynamo::to_item(MutableStoreEntry::new(repository, typed_hash)).unwrap();
-
-        dynamodb_mock
-            .expect_delete_item()
-            .with(eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)), eq(item))
-            .return_once(move |_, _| Ok(DeleteItemOutput::builder().build()));
-
-        let store = initialize_mutable_store(dynamodb_mock).await;
-        let store = Arc::new(store);
-
-        store
-            .store(repository.into(), hash, value, key_type)
-            .await
-            .expect("should not have returned an error");
-    }
-
-    #[tokio::test]
-    async fn test_compare_and_swap_mutable() {
-        let hash = random::<Hash>();
-        let value = random::<Hash>();
-        let current = random::<Hash>();
-
-        let repository = random::<Context>();
-
-        let mut dynamodb_mock = MockDynamoDb::default();
-
-        let key_type = KeyType::RepositoryMetadata;
-        let typed_hash = AwsMutableStore::typed_key(hash, key_type);
-
-        let item: HashMap<String, AttributeValue> =
-            serde_dynamo::to_item(MutableStoreEntry::new(repository, typed_hash).with_value(value))
-                .unwrap();
-
-        dynamodb_mock
-            .expect_put_item_conditional()
-            .with(
-                eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)),
-                eq(item.clone()),
-                eq(CompareAndSwapCondition::new(current)
-                    .expect("failed to create CompareAndSwap condition")),
-            )
-            .return_once(move |_, _, _| {
-                Ok(PutItemOutput::builder().set_attributes(Some(item)).build())
-            });
-
-        let store = initialize_mutable_store(dynamodb_mock).await;
-        let store = Arc::new(store);
-
-        assert_eq!(
-            current,
-            store
-                .compare_and_swap(repository.into(), hash, current, value, key_type)
-                .await
-                .expect("should not have returned an error")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_compare_and_swap_mutable_mismatch() {
-        let hash = random::<Hash>();
-        let value = random::<Hash>();
-        let current = random::<Hash>();
-        let expected = random::<Hash>();
-
-        let repository = random::<Context>();
-
-        let mut dynamodb_mock = MockDynamoDb::default();
-
-        let key_type = KeyType::BranchId;
-        let typed_hash = AwsMutableStore::typed_key(hash, key_type);
-
-        let item: HashMap<String, AttributeValue> =
-            serde_dynamo::to_item(MutableStoreEntry::new(repository, typed_hash).with_value(value))
-                .unwrap();
-
-        let actual: HashMap<String, AttributeValue> = serde_dynamo::to_item(
-            MutableStoreEntry::new(repository, typed_hash).with_value(current),
-        )
-        .unwrap();
-
-        dynamodb_mock
-            .expect_put_item_conditional()
-            .with(
-                eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)),
-                eq(item.clone()),
-                eq(CompareAndSwapCondition::new(expected)
-                    .expect("failed to create CompareAndSwap condition")),
-            )
-            .return_once(move |_, _, _| {
-                Err(AwsError::AwsSdkError(SdkError::ServiceError(
-                    aws_smithy_runtime_api::client::result::ServiceError::builder()
-                        .source(PutItemError::ConditionalCheckFailedException(
-                            ConditionalCheckFailedException::builder()
-                                .set_item(Some(actual))
-                                .build(),
-                        ))
-                        .raw(HttpResponse::new(
-                            404u16.try_into().unwrap(),
-                            SdkBody::empty(),
-                        ))
-                        .build(),
-                )))
-            });
-
-        let store = initialize_mutable_store(dynamodb_mock).await;
-        let store = Arc::new(store);
-
-        assert_eq!(
-            current,
-            store
-                .compare_and_swap(repository.into(), hash, expected, value, key_type)
-                .await
-                .expect("should not have returned an error")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_compare_and_swap_mutable_not_found() {
-        let hash = random::<Hash>();
-        let value = random::<Hash>();
-        let expected = random::<Hash>();
-
-        let repository = random::<Context>();
-
-        let mut dynamodb_mock = MockDynamoDb::default();
-
-        let key_type = KeyType::Untyped;
-        let typed_hash = AwsMutableStore::typed_key(hash, key_type);
-
-        let item: HashMap<String, AttributeValue> =
-            serde_dynamo::to_item(MutableStoreEntry::new(repository, typed_hash).with_value(value))
-                .unwrap();
-
-        dynamodb_mock
-            .expect_put_item_conditional()
-            .with(
-                eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)),
-                eq(item.clone()),
-                eq(CompareAndSwapCondition::new(expected)
-                    .expect("failed to create CompareAndSwap condition")),
-            )
-            .return_once(move |_, _, _| {
-                Err(AwsError::AwsSdkError(SdkError::ServiceError(
-                    aws_smithy_runtime_api::client::result::ServiceError::builder()
-                        .source(PutItemError::ConditionalCheckFailedException(
-                            ConditionalCheckFailedException::builder()
-                                .set_item(None)
-                                .build(),
-                        ))
-                        .raw(HttpResponse::new(
-                            404u16.try_into().unwrap(),
-                            SdkBody::empty(),
-                        ))
-                        .build(),
-                )))
-            });
-
-        let store = initialize_mutable_store(dynamodb_mock).await;
-        let store = Arc::new(store);
-
-        // If we try to compare and swap a non-existent key with an expected value, we should just
-        // get back an empty hash.
-        assert_eq!(
-            Hash::default(),
-            store
-                .compare_and_swap(repository.into(), hash, expected, value, key_type)
-                .await
-                .expect("should not have returned an error")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_compare_and_swap_mutable_not_found_expected() {
-        let hash = random::<Hash>();
-        let value = random::<Hash>();
-        let expected = Hash::default();
-
-        let repository = random::<Context>();
-
-        let mut dynamodb_mock = MockDynamoDb::default();
-
-        let key_type = KeyType::Untyped;
-        let typed_hash = AwsMutableStore::typed_key(hash, key_type);
-
-        let item: HashMap<String, AttributeValue> =
-            serde_dynamo::to_item(MutableStoreEntry::new(repository, typed_hash).with_value(value))
-                .unwrap();
-
-        dynamodb_mock
-            .expect_put_item_conditional()
-            .with(
-                eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)),
-                eq(item.clone()),
-                eq(CompareAndSwapCondition::new(expected)
-                    .expect("failed to create CompareAndSwap condition")),
-            )
-            .return_once(move |_, _, _| {
-                Ok(PutItemOutput::builder().set_attributes(Some(item)).build())
-            });
-
-        let store = initialize_mutable_store(dynamodb_mock).await;
-        let store = Arc::new(store);
-
-        // If we try to compare and swap a non-existent key with an empty expected value, we should
-        // perform the write and get back the written value.
-        assert_eq!(
-            expected,
-            store
-                .compare_and_swap(repository.into(), hash, expected, value, key_type)
-                .await
-                .expect("should not have returned an error")
-        );
     }
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Helpers shared by `lore.thin_client.v1` RPC handlers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -14,12 +15,15 @@ use lore_proto::lore::thin_client::v1::revision_tree_request;
 use lore_revision::branch;
 use lore_revision::change::FileAction;
 use lore_revision::change::NodeChange;
+use lore_revision::interface::LoreNodeType;
+use lore_revision::link::LinkPinChange;
 use lore_revision::lore::BranchId;
+use lore_revision::lore::RepositoryId;
+use lore_revision::metadata;
 use lore_revision::metadata::Metadata;
+use lore_revision::metadata::MetadataType;
 use lore_revision::node::NodeFlags;
 use lore_revision::repository::RepositoryContext;
-use lore_revision::revision;
-use lore_revision::revision::ResolveSearchLocation;
 use lore_revision::state::State;
 use lore_telemetry::tracing::fields::BRANCH_ID;
 use lore_telemetry::tracing::fields::METADATA;
@@ -29,6 +33,7 @@ use tonic::Status;
 use tracing::debug;
 use tracing::warn;
 
+use crate::grpc::FilterCancelledExt;
 use crate::grpc::FilterSlowDownExt;
 use crate::grpc::warn_error_to_status;
 
@@ -80,22 +85,25 @@ impl From<revision_diff_request::QueryTo> for RevisionSpec {
 ///
 /// Signature queries pass through; identifier queries with `number == 0`
 /// resolve to the branch's latest revision via `branch::load_latest`;
-/// non-zero numbers resolve via `revision::resolve("branch@N")`. The
-/// `is_not_found` / non-not-found split routes user-input misses to
-/// `Status::not_found` (quiet) and server-side faults to
-/// `Status::internal` (with structured warn).
+/// non-zero numbers resolve through the step acceleration structures,
+/// falling back to a full history walk. The `is_not_found` / non-not-found
+/// split routes user-input misses to `Status::not_found` (quiet) and
+/// server-side faults to `Status::internal` (with structured warn).
 pub(super) async fn resolve_signature(
     repository: &Arc<RepositoryContext>,
     spec: RevisionSpec,
+    history_step_size: u64,
+    acceleration: crate::grpc::server::RevisionListAcceleration,
 ) -> Result<Hash, Status> {
     match spec {
-        RevisionSpec::Signature(signature) => Ok(Hash::from(signature)),
+        RevisionSpec::Signature(signature) => crate::grpc::revision_signature(signature),
         RevisionSpec::Identifier(identifier) => {
             let branch_id = BranchId::from(&identifier.branch_id);
             if identifier.number == 0 {
                 debug!({BRANCH_ID} = %branch_id, "Resolving branch latest");
                 branch::load_latest(repository.clone(), branch_id)
                     .await
+                    .filter_slow_down()?
                     .map_err(|err| {
                         if err.is_branch_not_found() {
                             Status::not_found(format!("Branch {branch_id} not found"))
@@ -108,14 +116,16 @@ pub(super) async fn resolve_signature(
                         }
                     })
             } else {
-                let signature = format!("{branch_id}@{}", identifier.number);
-                revision::resolve(
-                    repository.clone(),
-                    signature,
-                    None,
-                    ResolveSearchLocation::Local,
+                crate::cache::revision::resolve_revision_number(
+                    repository,
+                    branch_id,
+                    identifier.number,
+                    history_step_size,
+                    acceleration,
                 )
                 .await
+                .filter_slow_down()?
+                .filter_cancelled()?
                 .map_err(|err| {
                     if err.is_not_found() || err.is_revision_not_found() {
                         Status::not_found(format!(
@@ -146,8 +156,10 @@ pub(super) async fn resolve_signature(
 pub(super) async fn resolve_to_identifier(
     repository: &Arc<RepositoryContext>,
     spec: RevisionSpec,
+    history_step_size: u64,
+    acceleration: crate::grpc::server::RevisionListAcceleration,
 ) -> Result<(Hash, model_v1::RevisionIdentifier), Status> {
-    let signature = resolve_signature(repository, spec).await?;
+    let signature = resolve_signature(repository, spec, history_step_size, acceleration).await?;
     debug!({REVISION} = %signature, "Loaded resolved signature");
     let identifier = identifier_for_signature(repository, signature).await?;
     Ok((signature, identifier))
@@ -185,6 +197,7 @@ pub(super) async fn identifier_for_signature(
     let metadata_hash = state.metadata_hash();
     let metadata = Metadata::deserialize(repository.clone(), metadata_hash)
         .await
+        .filter_slow_down()?
         .map_err(|err| {
             warn!(
                 {REPOSITORY_ID} = %repository.id,
@@ -215,35 +228,34 @@ pub(super) async fn identifier_for_signature(
 /// Maps internal `NodeFlags` to the v1 `NodeType` enum used by
 /// `TreeNode` and `DiffChange`.
 pub(super) fn node_flags_to_node_type(flags: NodeFlags) -> thin_client_v1::NodeType {
-    if flags.contains(NodeFlags::File) {
-        thin_client_v1::NodeType::File
-    } else if flags.contains(NodeFlags::Link) {
-        thin_client_v1::NodeType::Link
-    } else {
-        thin_client_v1::NodeType::Directory
+    match flags.node_type() {
+        LoreNodeType::File => thin_client_v1::NodeType::File,
+        LoreNodeType::Link => thin_client_v1::NodeType::Link,
+        LoreNodeType::Directory => thin_client_v1::NodeType::Directory,
     }
 }
 
 /// Maps internal `FileAction` to the v1 `Action` enum.
 fn file_action_to_v1_action(action: FileAction) -> thin_client_v1::Action {
     match action {
-        FileAction::Keep => thin_client_v1::Action::Keep,
         FileAction::Add => thin_client_v1::Action::Add,
         FileAction::Delete => thin_client_v1::Action::Delete,
         FileAction::Move => thin_client_v1::Action::Move,
         FileAction::Copy => thin_client_v1::Action::Copy,
+        // A graft is internal to the merge walk, so this is unreachable on the
+        // diff paths. Report a modification rather than widen the wire enum.
+        FileAction::Keep | FileAction::Graft => thin_client_v1::Action::Keep,
     }
 }
 
 /// Convert an internal `NodeChange` into a v1 `DiffChange`. The
 /// `to.flags` drive `node_type` for non-delete actions; for deletes
 /// `from.flags` is the surviving record of what the path used to be.
-/// `content_from` / `content_to` carry the from / to side's CAS hash,
-/// or empty bytes for ADD (no from) and DELETE (no to).
 ///
 /// `link_repository_index` is passed through verbatim; the handler
 /// resolves it, since the per-stream partition table lives there.
-pub(super) fn node_change_to_diff_change(
+#[lore_macro::test_pub]
+pub(super) async fn node_change_to_diff_change(
     change: &NodeChange,
     link_repository_index: u32,
 ) -> thin_client_v1::DiffChange {
@@ -252,23 +264,11 @@ pub(super) fn node_change_to_diff_change(
         thin_client_v1::Action::Delete => node_flags_to_node_type(change.from.flags),
         _ => node_flags_to_node_type(change.to.flags),
     };
-    let path_from = change
-        .from_path
-        .as_ref()
-        .map(|p| p.to_string())
-        .unwrap_or_default();
-    let content_from = if action == thin_client_v1::Action::Add {
-        Bytes::new()
-    } else {
-        change.from.address.hash.into()
-    };
-    let content_to = if action == thin_client_v1::Action::Delete {
-        Bytes::new()
-    } else {
-        change.to.address.hash.into()
-    };
+    let path_from = change.move_source().map_or_default(|p| p.to_string());
+    let content_from = (action != thin_client_v1::Action::Add).then(|| change.from.address.into());
+    let content_to = (action != thin_client_v1::Action::Delete).then(|| change.to.address.into());
     thin_client_v1::DiffChange {
-        path: change.path.to_string(),
+        path: change.path().to_string(),
         path_from,
         action: action as i32,
         node_type: node_type as i32,
@@ -276,6 +276,31 @@ pub(super) fn node_change_to_diff_change(
         content_to,
         automerged: change.flags.is_conflict_automerged(),
         link_repository_index,
+        tracking: change.is_tracking_link().await,
+    }
+}
+
+/// A link's content is the revision it is pinned to, which lives in the
+/// linked repository rather than this one.
+#[lore_macro::test_pub]
+pub(super) fn link_pin_change_to_diff_change(
+    pin_change: &LinkPinChange,
+    link_repository_index: u32,
+) -> thin_client_v1::DiffChange {
+    let pinned_address = |revision: Hash| model_v1::Address {
+        hash: revision.into(),
+        context: pin_change.link_repository.into(),
+    };
+    thin_client_v1::DiffChange {
+        path: pin_change.link_path.clone(),
+        path_from: String::new(),
+        action: thin_client_v1::Action::Keep as i32,
+        node_type: thin_client_v1::NodeType::Link as i32,
+        content_from: Some(pinned_address(pin_change.revision_from)),
+        content_to: Some(pinned_address(pin_change.revision_to)),
+        automerged: false,
+        link_repository_index,
+        tracking: pin_change.tracking_to,
     }
 }
 
@@ -284,147 +309,96 @@ pub(super) fn node_change_to_diff_change(
 /// common-ancestor content for that path, so `change_from.content_from
 /// == change_to.content_from` per the proto contract. The two halves
 /// take separate indices: they can land in different partitions.
-pub(super) fn diff_conflict_from_pair(
+#[lore_macro::test_pub]
+pub(super) async fn diff_conflict_from_pair(
     pair: &(NodeChange, NodeChange),
     link_repository_index_from: u32,
     link_repository_index_to: u32,
 ) -> thin_client_v1::DiffConflict {
     thin_client_v1::DiffConflict {
-        change_from: Some(node_change_to_diff_change(
-            &pair.0,
-            link_repository_index_from,
-        )),
-        change_to: Some(node_change_to_diff_change(
-            &pair.1,
-            link_repository_index_to,
-        )),
+        change_from: Some(node_change_to_diff_change(&pair.0, link_repository_index_from).await),
+        change_to: Some(node_change_to_diff_change(&pair.1, link_repository_index_to).await),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use std::str::FromStr;
-
-    use lore_proto::lore::thin_client::v1 as thin_client_v1;
-    use lore_revision::change::Flags;
-    use lore_revision::change::NodeChange;
-    use lore_revision::change::NodeChangeState;
-    use lore_revision::lore::RepositoryId;
-    use lore_revision::node::NodeFlags;
-    use lore_revision::repository::RepositoryContext;
-    use lore_revision::repository::RepositoryFormat;
-    use lore_revision::state;
-    use lore_revision::util::path::RelativePath;
-    use lore_storage::Address;
-    use lore_storage::Context;
-    use lore_storage::Hash;
-    use lore_transport::ProtocolError;
-
-    use super::*;
-
-    async fn test_context() -> Arc<RepositoryContext> {
-        let immutable = lore_storage::local::immutable_store::LocalImmutableStore::new(
-            None,
-            lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
-        )
-        .await
-        .expect("immutable store");
-        let mutable = Arc::new(
-            lore_storage::local::mutable_store::LocalMutableStore::new(
-                None::<&std::path::Path>,
-                lore_storage::MutableStoreSettings::default(),
-                immutable.clone(),
-            )
-            .await
-            .expect("mutable store"),
-        );
-        Arc::new(RepositoryContext::new(
-            Some(PathBuf::default()),
-            immutable,
-            mutable,
-            RepositoryId::from(uuid::Uuid::now_v7()),
-            lore_revision::instance::InstanceId::generate(),
-            Err(ProtocolError::from(lore_base::error::NoRemote)),
-            Arc::default(),
-            RepositoryFormat::Lore,
-        ))
-    }
-
-    fn make_change(action: lore_revision::change::FileAction) -> NodeChange {
-        let ctx = futures::executor::block_on(test_context());
-        let state = Arc::new(state::State::new());
-        let address = Address {
-            hash: Hash::hash_buffer(&[1, 2, 3]),
-            context: Context::default(),
+/// The `Revision` record of revision `signature`, number `number` on branch `branch_id`, with the
+/// commit message, timestamp and committer its `metadata` holds. A text field that is not valid
+/// UTF-8 is left empty. Every other entry whose key is valid UTF-8 goes to `other`.
+#[lore_macro::test_pub]
+pub(super) fn revision_record(
+    signature: Hash,
+    number: u64,
+    branch_id: BranchId,
+    metadata: &Metadata,
+    mut other: impl FnMut(&str, &[u8], MetadataType),
+) -> thin_client_v1::Revision {
+    let mut revision = thin_client_v1::Revision {
+        signature: signature.into(),
+        identifier: Some(model_v1::RevisionIdentifier {
+            branch_id: branch_id.into(),
+            number,
+        }),
+        number,
+        ..Default::default()
+    };
+    metadata.walk(|key, value, value_type| {
+        let Ok(key) = std::str::from_utf8(key) else {
+            return;
         };
-        NodeChange {
-            action,
-            path: RelativePath::from_str("dir/file.txt").unwrap(),
-            from_path: None,
-            flags: Flags::None,
-            from: NodeChangeState {
-                node: 1,
-                repository: ctx.clone(),
-                state: state.clone(),
-                address,
-                flags: NodeFlags::File,
-            },
-            to: NodeChangeState {
-                node: 2,
-                repository: ctx,
-                state,
-                address,
-                flags: NodeFlags::File,
-            },
+        match key {
+            metadata::MESSAGE => {
+                revision.commit_message = std::str::from_utf8(value).unwrap_or_default().to_owned();
+            }
+            metadata::TIMESTAMP => {
+                if let Ok(timestamp) = <[u8; 8]>::try_from(value) {
+                    revision.timestamp = u64::from_le_bytes(timestamp);
+                }
+            }
+            metadata::COMMITTED_BY => {
+                revision.committed_by = std::str::from_utf8(value).unwrap_or_default().to_owned();
+            }
+            _ => other(key, value, value_type),
+        }
+    });
+    revision
+}
+
+/// Per-stream map of linked-repository `RepositoryId` to its assigned index. The parent repository
+/// is index 0 and never stored here.
+#[lore_macro::test_pub]
+pub(super) struct PartitionTable {
+    parent_repository_id: RepositoryId,
+    entries: HashMap<RepositoryId, u32>,
+}
+
+impl PartitionTable {
+    #[lore_macro::test_pub]
+    pub(super) fn new(parent_repository_id: RepositoryId) -> Self {
+        Self {
+            parent_repository_id,
+            entries: HashMap::new(),
         }
     }
 
-    /// `node_change_to_diff_change` is a pure projection — it copies the
-    /// caller-supplied `link_repository_index` into the wire message
-    /// unchanged. Partition-id → index resolution lives in the handler
-    /// (`PartitionTable`); this helper does not look at `repository.id`.
-    #[tokio::test]
-    async fn node_change_propagates_index_as_given() {
-        let change = make_change(lore_revision::change::FileAction::Add);
-
-        let mapped = node_change_to_diff_change(&change, 0);
-        assert_eq!(mapped.link_repository_index, 0);
-        assert_eq!(mapped.path, "dir/file.txt");
-        assert_eq!(mapped.action, thin_client_v1::Action::Add as i32);
-
-        let mapped = node_change_to_diff_change(&change, 7);
-        assert_eq!(mapped.link_repository_index, 7);
-    }
-
-    /// `node_type` reflects the surviving side: `to.flags` for non-delete
-    /// actions, `from.flags` for deletes. The index passed in is opaque
-    /// to the helper, but the surviving-side rule still drives `node_type`.
-    #[tokio::test]
-    async fn node_change_delete_node_type_comes_from_from_side() {
-        let mut change = make_change(lore_revision::change::FileAction::Delete);
-        change.from.flags = NodeFlags::Link;
-        change.to.flags = NodeFlags::NoFlags;
-
-        let mapped = node_change_to_diff_change(&change, 0);
-        assert_eq!(mapped.node_type, thin_client_v1::NodeType::Link as i32);
-    }
-
-    #[tokio::test]
-    async fn diff_conflict_pair_carries_per_half_indices() {
-        let from = make_change(lore_revision::change::FileAction::Keep);
-        let to = make_change(lore_revision::change::FileAction::Keep);
-
-        let mapped = diff_conflict_from_pair(&(from, to), 0, 3);
-        assert_eq!(
-            mapped.change_from.as_ref().unwrap().link_repository_index,
-            0,
-            "from-half carries its own index",
-        );
-        assert_eq!(
-            mapped.change_to.as_ref().unwrap().link_repository_index,
-            3,
-            "to-half carries its own index, distinct from from-half",
-        );
+    /// The index of `partition` on the stream: 0 for the parent repository, or the index it was
+    /// first given. On first sight it takes the next index, and the `DiffPartition` announcing it is
+    /// returned for the stream to send before the index.
+    pub(super) fn resolve(
+        &mut self,
+        partition: RepositoryId,
+    ) -> (u32, Option<thin_client_v1::DiffPartition>) {
+        if partition == self.parent_repository_id {
+            return (0, None);
+        }
+        if let Some(&index) = self.entries.get(&partition) {
+            return (index, None);
+        }
+        let index = (self.entries.len() as u32) + 1;
+        self.entries.insert(partition, index);
+        let announcement = thin_client_v1::DiffPartition {
+            index,
+            link_partition: Bytes::from(partition),
+        };
+        (index, Some(announcement))
     }
 }

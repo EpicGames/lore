@@ -1,31 +1,15 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
-import json
 import logging
 import os
 
 import pytest
-from test_utils import to_posix
+from test_utils import get_unstage_counts, has_staged_anchor, to_posix
 from lore_parsers import parse_jsonl, parse_status_json
 
 from lore import Lore
 
 logger = logging.getLogger(__name__)
-
-def has_staged_anchor(repo: Lore) -> bool:
-    """Check whether the repository has a staged revision by querying status."""
-    output = repo.status(json=True, offline=True)
-    zero_hash = "0" * 64
-    for line in output.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        data = event.get("data", {})
-        revision_staged = data.get("revisionStaged", "")
-        if revision_staged and revision_staged != zero_hash:
-            return True
-    return False
 
 
 @pytest.mark.smoke
@@ -64,10 +48,14 @@ def test_unstage_clears_stage_flags_keeps_dirty(new_lore_repo):
         "anchor preserved after unstage — the unstaged add remains as a dirty add"
     )
     s1 = parse_status_json(repo.status(json=True))
-    s1_file = next((e for e in s1 if to_posix(e["path"]) == to_posix(new_dir_file)), None)
-    assert s1_file is not None and s1_file["flagStaged"] is False and s1_file["flagDirty"] is True, (
-        "unstage clears the stage flag but keeps the dirty flag on the add"
+    s1_file = next(
+        (e for e in s1 if to_posix(e["path"]) == to_posix(new_dir_file)), None
     )
+    assert (
+        s1_file is not None
+        and s1_file["flagStaged"] is False
+        and s1_file["flagDirty"] is True
+    ), "unstage clears the stage flag but keeps the dirty flag on the add"
 
     repo.branch_switch("main")
     repo.branch_switch("test-unstage")
@@ -90,10 +78,14 @@ def test_unstage_clears_stage_flags_keeps_dirty(new_lore_repo):
     )
 
     s2 = parse_status_json(repo.status(json=True))
-    s2_file = next((e for e in s2 if to_posix(e["path"]) == to_posix(another_file)), None)
-    assert s2_file is not None and s2_file["flagStaged"] is False and s2_file["flagDirty"] is True, (
-        "unstaged file becomes a dirty add (stage flag cleared, dirty kept)"
+    s2_file = next(
+        (e for e in s2 if to_posix(e["path"]) == to_posix(another_file)), None
     )
+    assert (
+        s2_file is not None
+        and s2_file["flagStaged"] is False
+        and s2_file["flagDirty"] is True
+    ), "unstaged file becomes a dirty add (stage flag cleared, dirty kept)"
     s2_dir = next((e for e in s2 if to_posix(e["path"]) == to_posix(another_dir)), None)
     assert s2_dir is not None and s2_dir["flagStaged"] is True, (
         "parent directory stays staged when only its child is unstaged"
@@ -134,9 +126,11 @@ def test_unstage_clears_stage_flags_keeps_dirty(new_lore_repo):
 
     s3 = parse_status_json(repo.status(json=True))
     s3_fa = next((e for e in s3 if to_posix(e["path"]) == to_posix(file_a)), None)
-    assert s3_fa is not None and s3_fa["flagStaged"] is False and s3_fa["flagDirty"] is True, (
-        "file A is a dirty add after unstaging dirA"
-    )
+    assert (
+        s3_fa is not None
+        and s3_fa["flagStaged"] is False
+        and s3_fa["flagDirty"] is True
+    ), "file A is a dirty add after unstaging dirA"
     s3_fb = next((e for e in s3 if to_posix(e["path"]) == to_posix(file_b)), None)
     assert s3_fb is not None and s3_fb["flagStaged"] is True, "file B remains staged"
 
@@ -148,13 +142,6 @@ def test_unstage_clears_stage_flags_keeps_dirty(new_lore_repo):
     )
 
     repo.branch_switch("main")
-
-
-def get_unstage_counts(output: str) -> dict:
-    """Extract the count object from the fileUnstageEnd event in JSON output."""
-    events = parse_jsonl(output, "fileUnstageEnd")
-    assert len(events) == 1, f"Expected 1 fileUnstageEnd event, got {len(events)}"
-    return events[0]["count"]
 
 
 def get_unstage_file_events(output: str) -> list[dict]:
@@ -299,7 +286,9 @@ def test_unstage_discard_counts(new_lore_repo):
 
     file_events = get_unstage_file_events(output)
     event_paths = sorted([e["path"] for e in file_events])
-    expected_paths = sorted([to_posix(os.path.join(dir2, f"file{i}.txt")) for i in range(3)])
+    expected_paths = sorted(
+        [to_posix(os.path.join(dir2, f"file{i}.txt")) for i in range(3)]
+    )
     assert event_paths == expected_paths, (
         f"Scenario 5: expected events for {expected_paths}, got {event_paths}"
     )
@@ -404,6 +393,32 @@ def test_unstage_discard_counts(new_lore_repo):
 
 
 @pytest.mark.smoke
+def test_stage_and_unstage_of_a_removed_dirty_add_leave_nothing(new_lore_repo):
+    """A file created, marked dirty and removed again was never tracked, so
+    staging stages nothing for it and unstaging leaves no entry behind for a
+    path that does not exist."""
+
+    repo: Lore = new_lore_repo()
+    with repo.open_file("initial.txt", "w+") as f:
+        f.write("initial content\n")
+    repo.stage(scan=True)
+    repo.commit()
+
+    with repo.open_file("phantom.txt", "w+") as f:
+        f.write("never tracked\n")
+    repo.dirty("phantom.txt")
+    repo.remove_file("phantom.txt")
+
+    repo.stage(".")
+    after_stage = parse_status_json(repo.status(json=True))
+    assert after_stage == [], f"stage recorded a never-tracked path: {after_stage}"
+
+    repo.unstage(".")
+    after_unstage = parse_status_json(repo.status(json=True))
+    assert after_unstage == [], f"unstage left an entry behind: {after_unstage}"
+
+
+@pytest.mark.smoke
 def test_restage_after_unstage_promotes_dirty_add_back_to_staged_add(new_lore_repo):
     """A staged add that is unstaged becomes a dirty add (the file is still
     pending — the user just dropped the intent to include it in the next
@@ -422,18 +437,20 @@ def test_restage_after_unstage_promotes_dirty_add_back_to_staged_add(new_lore_re
     entry = next(
         (e for e in after_stage if to_posix(e["path"]) == to_posix("file.txt")), None
     )
-    assert entry is not None and entry["flagStaged"] is True and entry["flagDirty"] is True, (
-        f"baseline: file.txt should be a staged dirty add after `stage`, got {entry}"
-    )
+    assert (
+        entry is not None and entry["flagStaged"] is True and entry["flagDirty"] is True
+    ), f"baseline: file.txt should be a staged dirty add after `stage`, got {entry}"
 
     repo.unstage(".")
     after_unstage = parse_status_json(repo.status(json=True))
     entry = next(
         (e for e in after_unstage if to_posix(e["path"]) == to_posix("file.txt")), None
     )
-    assert entry is not None and entry["flagStaged"] is False and entry["flagDirty"] is True, (
-        f"baseline: file.txt should be a dirty add after `unstage`, got {entry}"
-    )
+    assert (
+        entry is not None
+        and entry["flagStaged"] is False
+        and entry["flagDirty"] is True
+    ), f"baseline: file.txt should be a dirty add after `unstage`, got {entry}"
 
     output = repo.stage("file.txt", json=True)
     stage_events = parse_jsonl(output, "fileStageFile")
@@ -446,7 +463,123 @@ def test_restage_after_unstage_promotes_dirty_add_back_to_staged_add(new_lore_re
     entry = next(
         (e for e in after_restage if to_posix(e["path"]) == to_posix("file.txt")), None
     )
-    assert entry is not None and entry["flagStaged"] is True and entry["flagDirty"] is True, (
+    assert (
+        entry is not None and entry["flagStaged"] is True and entry["flagDirty"] is True
+    ), (
         "after re-stage, file.txt should be a staged dirty add again "
         f"(equivalent to its post-original-stage state), got {entry}"
     )
+
+
+REPLACEMENTS = {
+    "file_to_directory": (
+        {"entry": "committed\n"},
+        {"entry/inner.txt": "inner\n"},
+        {
+            ("entry", "add", False),
+            ("entry/inner.txt", "add", True),
+            ("entry", "delete", True),
+        },
+    ),
+    "directory_to_file": (
+        {"entry/inner.txt": "committed\n"},
+        {"entry": "replaced\n"},
+        {
+            ("entry", "add", True),
+            ("entry", "delete", False),
+            ("entry/inner.txt", "delete", True),
+        },
+    ),
+}
+
+
+def replace_committed_entry(repo: Lore, committed: dict, replacement: dict) -> None:
+    repo.write_files(committed)
+    repo.stage(scan=True, offline=True)
+    repo.commit("base", offline=True)
+    if repo.file_exists("entry"):
+        repo.remove_file("entry")
+    else:
+        repo.rmtree("entry")
+    repo.write_files(replacement)
+
+
+def scanned_changes(repo: Lore) -> list[tuple]:
+    entries = parse_status_json(repo.status(scan=True, json=True, offline=True))
+    return sorted((to_posix(e["path"]), e["action"], e["type"]) for e in entries)
+
+
+def committed_delta(repo: Lore) -> set[tuple]:
+    deltas = parse_jsonl(
+        repo.revision_info(delta=True, json=True, offline=True), "revisionInfoDelta"
+    )
+    return {(to_posix(d["path"]), d["action"], d["flagFile"]) for d in deltas}
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("target", [".", "entry"])
+@pytest.mark.parametrize("replacement", REPLACEMENTS.keys())
+def test_unstage_of_a_staged_replacement_leaves_it_untracked(
+    new_lore_repo, replacement, target
+):
+    """Unstaging a path replaced by one of the other kind returns it to the
+    never-staged state, so staging the path again commits the replacement."""
+    committed, replaced, delta = REPLACEMENTS[replacement]
+    repo: Lore = new_lore_repo()
+    replace_committed_entry(repo, committed, replaced)
+    never_staged = scanned_changes(repo)
+
+    repo.stage("entry", scan=True, offline=True)
+    repo.unstage(target, offline=True)
+    assert scanned_changes(repo) == never_staged
+
+    repo.stage("entry", scan=True, offline=True)
+    repo.commit("replace", offline=True)
+    assert committed_delta(repo) == delta
+
+
+BELOW_A_STAGED_DELETION = {
+    "r/a": (
+        {("r", "keep", False), ("r/keep", "delete", True)},
+        [("r/a", "delete", "directory")],
+        {"other.txt", "r/a/y", "r/a/z"},
+    ),
+    "r/a/y": (
+        {
+            ("r", "keep", False),
+            ("r/a", "keep", False),
+            ("r/a/z", "delete", True),
+            ("r/keep", "delete", True),
+        },
+        [("r/a/y", "delete", "file")],
+        {"other.txt", "r/a/y"},
+    ),
+}
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("unstaged", BELOW_A_STAGED_DELETION.keys())
+def test_unstage_below_a_staged_deletion_keeps_the_path(new_lore_repo, unstaged):
+    """Unstaging a path below a directory staged for deletion keeps the path and
+    each directory above it: the commit deletes the rest, status shows the path
+    as a deletion not staged, and an instance of the revision holds the path."""
+    delta, not_staged, synced = BELOW_A_STAGED_DELETION[unstaged]
+    repo: Lore = new_lore_repo()
+    repo.write_files(
+        {"r/a/y": b"y\n", "r/a/z": b"z\n", "r/keep": b"keep\n", "other.txt": b"o\n"}
+    )
+    repo.stage(scan=True, offline=True)
+    repo.commit("base", offline=True)
+    repo.rmtree("r")
+    repo.stage("r", scan=True, offline=True)
+    repo.unstage(unstaged, offline=True)
+    repo.commit("delete", offline=True)
+
+    assert committed_delta(repo) == delta
+    entries = parse_status_json(repo.status(json=True, offline=True))
+    assert not any(e["flagStaged"] for e in entries)
+    assert [(to_posix(e["path"]), e["action"], e["type"]) for e in entries] == (
+        not_staged
+    )
+    repo.push()
+    assert set(repo.clone().read_files()) == synced

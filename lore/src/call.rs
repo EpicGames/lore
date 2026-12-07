@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use lore_base::env::CallEnvironment;
 use lore_base::error::RepositoryNotFound;
+use lore_base::error::ServiceUnavailable;
+use lore_base::error::WouldBlock;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_error_set::FfiError;
 use lore_error_set::HasTrace;
-use lore_revision::event::EventError;
+use lore_error_set::prelude::*;
 use lore_revision::event::LoreErrorDetail;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreGlobalArgs;
@@ -16,30 +20,173 @@ use lore_revision::lore::execution_context;
 use lore_revision::lore_warn;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository;
+use lore_revision::repository::ImmutableStoreHold;
 use lore_revision::repository::RepositoryAccess;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryError;
-use lore_revision::repository::RepositoryFormat;
 pub use lore_revision::repository::RepositoryWriteToken;
+use lore_revision::repository::get_dot_lore_path;
 use lore_revision::util;
 
 use crate::interface::LoreEventCallback;
+use crate::remote::call::EXTERNAL_ROOT_MOVING;
+use crate::remote::call::ServiceCallError;
 use crate::util::log_command_done;
 use crate::util::log_command_info;
 
+tokio::task_local! {
+    /// The environment of the process a call running in this task was relayed from.
+    static RELAYED_ENVIRONMENT: CallEnvironment;
+    /// Set for a call the service socket answered with a move of the external root, which runs in
+    /// this process instead.
+    static EXTERNAL_ROOT_MOVE: ();
+    /// Set for a call whose function takes a cancel while it runs.
+    static ARMED: ();
+}
+
+/// Runs `call`, the future of a function's wrapper, armed: the command runs with the call's
+/// cancellation on its execution context, so its checks stop it once its token or shutdown
+/// cancels it. A function is armed at its entry point once it is audited.
+#[lore_macro::test_pub]
+#[cfg_attr(not(feature = "test-util"), expect(dead_code))]
+pub(crate) fn armed<F: Future>(call: F) -> impl Future<Output = F::Output> {
+    ARMED.scope((), call)
+}
+
+/// Runs `call`, handed back by the move reply, here: an open that finds no Lore directory fails
+/// with the move's `ServiceUnavailable`, as the stopped service has unmounted its instances.
+pub(crate) fn during_external_root_move<F: Future>(call: F) -> impl Future<Output = F::Output> {
+    EXTERNAL_ROOT_MOVE.scope((), call)
+}
+
+/// Whether the running call is one the move reply handed back, which runs here.
+pub(crate) fn runs_during_external_root_move() -> bool {
+    EXTERNAL_ROOT_MOVE.try_with(|()| ()).is_ok()
+}
+
+/// Runs `call`, relayed from a process with `environment`, so that the execution context it sets
+/// up reads that environment in place of this process's.
+#[lore_macro::test_pub]
+pub(crate) fn with_relayed_environment<F: Future>(
+    environment: CallEnvironment,
+    call: F,
+) -> impl Future<Output = F::Output> {
+    RELAYED_ENVIRONMENT.scope(environment, call)
+}
+
+/// Refusal of a call made with `no_block` where opening the instance would wait.
+#[error_set]
+pub(crate) enum NoBlockError {
+    WouldBlock,
+}
+
+/// The detail a call made with `no_block` completes with where opening the instance would wait.
+fn would_block() -> LoreErrorDetail {
+    LoreErrorDetail::from_error(&NoBlockError::from(WouldBlock))
+}
+
+/// An open prepared up to the step where it takes the lock of the immutable store it opens.
+pub(crate) trait PreparedStoreOpen {
+    /// What the open opens.
+    type Opened;
+    /// The error of the open.
+    type Error: FfiError + HasTrace + std::fmt::Display;
+
+    /// The directory that holds the immutable store on disk the open opens, `None` where it opens
+    /// none.
+    fn immutable_store_directory(&self) -> Option<&Path>;
+
+    /// The rest of the open, from the step where it takes the immutable store's lock.
+    fn finish(self) -> impl Future<Output = Result<Self::Opened, Self::Error>>;
+}
+
+impl PreparedStoreOpen for repository::PreparedOpen<'_> {
+    type Opened = Arc<RepositoryContext>;
+    type Error = RepositoryError;
+
+    fn immutable_store_directory(&self) -> Option<&Path> {
+        repository::PreparedOpen::immutable_store_directory(self)
+    }
+
+    fn finish(self) -> impl Future<Output = Result<Self::Opened, Self::Error>> {
+        repository::PreparedOpen::finish(self)
+    }
+}
+
+/// Opens what `prepare` prepares, for a call made with `no_block`. Where the prepared open opens
+/// stores on disk, takes a hold on the lock of its immutable store without waiting, at the step
+/// where the open takes that lock, and finishes the open only where it got the hold or there is
+/// nothing to hold, keeping the hold until the open returns, by when the open's own claims keep the
+/// store. Fails with `WouldBlock` where the store is busy: held by another process, or its lock
+/// being taken by another task of this process at that moment. The detail on failure is
+/// `WouldBlock` or the open's.
+///
+/// Boxed by its callers, as only a call made with `no_block` opens through it: inline, it would add
+/// the hold to the future of every call.
+pub(crate) async fn open_without_waiting<P, Fut>(
+    prepare: impl FnOnce() -> Fut,
+) -> Result<P::Opened, LoreErrorDetail>
+where
+    P: PreparedStoreOpen,
+    Fut: Future<Output = Result<P, P::Error>>,
+{
+    let prepared = prepare()
+        .await
+        .map_err(|err| LoreErrorDetail::from_error(&err))?;
+    let hold = match prepared.immutable_store_directory() {
+        Some(directory) => repository::try_hold_immutable_store(directory).await,
+        None => ImmutableStoreHold::Nothing,
+    };
+    if matches!(hold, ImmutableStoreHold::Busy) {
+        return Err(would_block());
+    }
+    let opened = prepared.finish().await;
+    drop(hold);
+    opened.map_err(|err| LoreErrorDetail::from_error(&err))
+}
+
+/// Whether the running call opens the instance through [`open_without_waiting`]: it is made with
+/// `no_block`, on stores on disk.
+pub(crate) fn opens_without_waiting() -> bool {
+    let execution = execution_context();
+    let globals = execution.globals();
+    globals.no_block() && !globals.in_memory()
+}
+
+/// The client execution context for a call whose events all go to `callback`.
 pub fn setup_execution(
     globals: LoreGlobalArgs,
     callback: LoreEventCallback,
 ) -> Arc<ExecutionContext> {
-    Arc::new(ExecutionContext::new_client(
-        globals,
-        EventDispatcher::new(callback),
-    ))
+    setup_execution_with(globals, EventDispatcher::new(callback))
+}
+
+/// The client execution context for a call whose events go through `dispatcher`. It reads the
+/// environment of the process the call was relayed from, if any, in place of this process's. An
+/// [`armed`] call's context carries the call's cancellation: a child of its token's, or of the
+/// library's.
+pub fn setup_execution_with(
+    globals: LoreGlobalArgs,
+    dispatcher: EventDispatcher,
+) -> Arc<ExecutionContext> {
+    let token = globals.cancel_token;
+    let execution = ExecutionContext::new_client(globals, dispatcher);
+    let execution = match ARMED.try_with(|()| ()) {
+        Ok(()) => execution.with_cancellation(crate::cancel::stopping(token).child()),
+        Err(_) => execution,
+    };
+    Arc::new(match RELAYED_ENVIRONMENT.try_with(Clone::clone) {
+        Ok(environment) => execution.with_environment(environment),
+        Err(_) => execution,
+    })
 }
 
 /// Read-only repository call. No `RepositoryWriteToken` is minted, so
 /// closures cannot name one — write-gated leaf operations fail at compile
 /// time.
+///
+/// With `no_block` and stores on disk, the instance is opened through [`open_without_waiting`], and
+/// the call completes with `WouldBlock` where its immutable store is busy.
 ///
 /// ```compile_fail
 /// # use std::sync::Arc;
@@ -62,7 +209,7 @@ pub async fn repository_call_read<Arg, T, F, Fut, ResT, ErrT>(
     command: F,
 ) -> i32
 where
-    ErrT: EventError + FfiError + HasTrace,
+    ErrT: FfiError + HasTrace + std::fmt::Display,
     Arg: std::fmt::Debug,
     F: FnOnce(Arc<RepositoryContext>, Arg) -> Fut,
     Fut: Future<Output = Result<ResT, ErrT>> + 'static,
@@ -77,23 +224,32 @@ where
             log_command_info(&caller, &args);
             let time_start = Instant::now();
 
-            let detail;
-            let mut weak_repository = None;
-            match repository::load_and_connect_with_token(
-                &repository_path,
-                RepositoryAccess::ReadOnly,
-                None,
-            )
-            .await
-            {
-                Ok(repository) => {
-                    detail = LoreErrorDetail::from_result(command(repository.clone(), args).await);
-                    weak_repository = Some(post_command_cleanup(repository).await);
-                }
-                Err(err) => {
-                    detail = LoreErrorDetail::from_error(&err);
-                }
-            }
+            let (detail, weak_repository) = 'call: {
+                let repository = if opens_without_waiting() {
+                    match Box::pin(open_without_waiting(|| {
+                        repository::prepare_open(&repository_path, RepositoryAccess::ReadOnly, None)
+                    }))
+                    .await
+                    {
+                        Ok(repository) => repository,
+                        Err(detail) => break 'call (detail, None),
+                    }
+                } else {
+                    match repository::load_and_connect_with_token(
+                        &repository_path,
+                        RepositoryAccess::ReadOnly,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(repository) => repository,
+                        Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
+                    }
+                };
+                let detail = LoreErrorDetail::from_result(&command(repository.clone(), args).await);
+                let detail = held_back_writes_outcome(&repository, detail).await;
+                (detail, Some(post_command_cleanup(repository)))
+            };
 
             check_no_lingering_repository(weak_repository);
 
@@ -108,8 +264,12 @@ where
 /// leaf-fetch writes (mtime cache, status flush) still see it.
 ///
 /// Acquiring the token serializes writes in-process on a per-path
-/// `tokio::sync::Mutex`; reads skip this. Cross-process exclusion is the
-/// `FSLock` in `load_and_connect`.
+/// `tokio::sync::Mutex`; reads skip this. Cross-process exclusion is the store
+/// claims `load_and_connect` takes, and the repository `FSLock` it takes inside them.
+///
+/// With `no_block` the token is taken without waiting, and with stores on disk the instance is then
+/// opened through [`open_without_waiting`]. The call completes with `WouldBlock` where the token or
+/// the immutable store is busy, releasing the token before it completes.
 pub async fn repository_call_write<Arg, T, F, Fut, ResT, ErrT>(
     globals: LoreGlobalArgs,
     callback: LoreEventCallback,
@@ -118,7 +278,7 @@ pub async fn repository_call_write<Arg, T, F, Fut, ResT, ErrT>(
     command: F,
 ) -> i32
 where
-    ErrT: EventError + FfiError + HasTrace,
+    ErrT: FfiError + HasTrace + std::fmt::Display,
     Arg: std::fmt::Debug,
     F: FnOnce(Arc<RepositoryContext>, RepositoryWriteToken, Arg) -> Fut,
     Fut: Future<Output = Result<ResT, ErrT>> + 'static,
@@ -128,35 +288,165 @@ where
         Err(status) => return status,
     };
 
-    let token = RepositoryWriteToken::acquire(&repository_path).await;
-    let context_token = token.share();
+    LORE_CONTEXT
+        .scope(execution, async move {
+            log_command_info(&caller, &args);
+            let token = if execution_context().globals().no_block() {
+                match RepositoryWriteToken::try_acquire(&repository_path) {
+                    Some(token) => token,
+                    None => return execution_context().dispatcher.complete(would_block()).await,
+                }
+            } else {
+                RepositoryWriteToken::acquire(&repository_path).await
+            };
+            let context_token = token.share();
+
+            let time_start = Instant::now();
+
+            let (detail, weak_repository) = 'call: {
+                let repository = if opens_without_waiting() {
+                    match Box::pin(open_without_waiting(|| {
+                        repository::prepare_open(
+                            &repository_path,
+                            RepositoryAccess::ReadWrite,
+                            Some(context_token),
+                        )
+                    }))
+                    .await
+                    {
+                        Ok(repository) => repository,
+                        Err(detail) => {
+                            // Released before the call completes, so a call retried at once finds
+                            // the token free.
+                            drop(token);
+                            break 'call (detail, None);
+                        }
+                    }
+                } else {
+                    match repository::load_and_connect_with_token(
+                        &repository_path,
+                        RepositoryAccess::ReadWrite,
+                        Some(context_token),
+                    )
+                    .await
+                    {
+                        Ok(repository) => repository,
+                        Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
+                    }
+                };
+                let detail =
+                    LoreErrorDetail::from_result(&command(repository.clone(), token, args).await);
+                let detail = held_back_writes_outcome(&repository, detail).await;
+                (detail, Some(post_command_cleanup(repository)))
+            };
+
+            check_no_lingering_repository(weak_repository);
+
+            log_command_done(&caller, time_start);
+            execution_context().dispatcher.complete(detail).await
+        })
+        .await
+}
+
+/// Write repository call that holds the instance's repository lock alone, in three steps.
+///
+/// - `plan` runs on the instance opened without stores, before the instance's repository lock
+///   is taken, and keeps nothing of that opened instance. `None` ends the call there.
+///   An instance whose instance file is missing is first opened with its stores, which recovers
+///   its ID as a write command does. That step is boxed, as only that cold path makes it large, so
+///   the call's future holds its box alone.
+/// - `command` runs with the plan, holding the lock alone: it waits for the other commands of
+///   this process that hold the instance's repository lock to finish and keeps them out until
+///   it is done, as the lock keeps out other processes. Otherwise as [`repository_call_write`].
+/// - `finish` runs with the plan after `command`, whatever it returned, and where the instance
+///   could not be opened for it, without the call's hold of the lock. The flush that ends
+///   `command` may still hold it. Where the call's future is dropped first, `finish` does not
+///   run, so what it cleans up needs another way to be cleaned up too.
+///
+/// The locked steps repeat [`repository_call_write`]'s body rather than sharing a helper with it:
+/// a helper holds the call's arguments a second time, which grew the future of every write
+/// command by 72 to 136 bytes.
+pub async fn repository_call_exclusive_planned<Arg, T, P, FutP, FutF, ResT, ErrT>(
+    globals: LoreGlobalArgs,
+    callback: LoreEventCallback,
+    args: Arg,
+    caller: T,
+    plan: impl FnOnce(Arc<RepositoryContext>, Arg) -> FutP,
+    command: impl AsyncFnOnce(Arc<RepositoryContext>, RepositoryWriteToken, &P) -> Result<ResT, ErrT>,
+    finish: impl FnOnce(P) -> FutF,
+) -> i32
+where
+    ErrT: FfiError + HasTrace + std::fmt::Display,
+    Arg: std::fmt::Debug,
+    FutP: Future<Output = Result<Option<P>, ErrT>> + 'static,
+    FutF: Future<Output = ()> + 'static,
+{
+    let (repository_path, execution) = match prepare_repository_call(globals, callback).await {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
 
     LORE_CONTEXT
         .scope(execution, async move {
             log_command_info(&caller, &args);
             let time_start = Instant::now();
 
-            let detail;
-            let mut weak_repository = None;
-            match repository::load_and_connect_with_token(
-                &repository_path,
-                RepositoryAccess::ReadWrite,
-                Some(context_token),
-            )
-            .await
-            {
-                Ok(repository) => {
-                    detail = LoreErrorDetail::from_result(
-                        command(repository.clone(), token, args).await,
-                    );
-                    weak_repository = Some(post_command_cleanup(repository).await);
+            let detail = 'call: {
+                if let Err(err) =
+                    Box::pin(repository::recover_missing_instance_file(&repository_path)).await
+                {
+                    break 'call LoreErrorDetail::from_error(&err);
                 }
-                Err(err) => {
-                    detail = LoreErrorDetail::from_error(&err);
-                }
-            }
+                let planned = {
+                    let unlocked = match repository::load_and_connect_with_token(
+                        &repository_path,
+                        RepositoryAccess::NoStore,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(repository) => repository,
+                        Err(err) => break 'call LoreErrorDetail::from_error(&err),
+                    };
+                    let planned = plan(unlocked.clone(), args).await;
+                    let weak = Arc::downgrade(&unlocked);
+                    drop(unlocked);
+                    check_no_lingering_repository(Some(weak));
+                    planned
+                };
+                let plan = match planned {
+                    Ok(Some(plan)) => plan,
+                    Ok(None) => break 'call LoreErrorDetail::default(),
+                    Err(err) => break 'call LoreErrorDetail::from_error(&err),
+                };
 
-            check_no_lingering_repository(weak_repository);
+                let token = RepositoryWriteToken::acquire(&repository_path).await;
+                let (detail, weak_repository) = 'locked: {
+                    let context_token = token.share();
+                    let repository = match repository::load_and_connect_exclusive(
+                        &repository_path,
+                        context_token,
+                    )
+                    .await
+                    {
+                        Ok(repository) => repository,
+                        Err(err) => {
+                            // Released before `finish`, as the command releases it when it ends.
+                            drop(token);
+                            break 'locked (LoreErrorDetail::from_error(&err), None);
+                        }
+                    };
+                    let detail = LoreErrorDetail::from_result(
+                        &command(repository.clone(), token, &plan).await,
+                    );
+                    let detail = held_back_writes_outcome(&repository, detail).await;
+                    (detail, Some(post_command_cleanup(repository)))
+                };
+                check_no_lingering_repository(weak_repository);
+
+                finish(plan).await;
+                detail
+            };
 
             log_command_done(&caller, time_start);
             execution_context().dispatcher.complete(detail).await
@@ -175,7 +465,7 @@ pub async fn repository_call_no_store<Arg, T, F, Fut, ResT, ErrT>(
     command: F,
 ) -> i32
 where
-    ErrT: EventError + FfiError + HasTrace,
+    ErrT: FfiError + HasTrace + std::fmt::Display,
     Arg: std::fmt::Debug,
     F: FnOnce(Arc<RepositoryContext>, Arg) -> Fut,
     Fut: Future<Output = Result<ResT, ErrT>> + 'static,
@@ -190,23 +480,20 @@ where
             log_command_info(&caller, &args);
             let time_start = Instant::now();
 
-            let detail;
-            let mut weak_repository = None;
-            match repository::load_and_connect_with_token(
-                &repository_path,
-                RepositoryAccess::NoStore,
-                None,
-            )
-            .await
-            {
-                Ok(repository) => {
-                    detail = LoreErrorDetail::from_result(command(repository.clone(), args).await);
-                    weak_repository = Some(post_command_cleanup(repository).await);
-                }
-                Err(err) => {
-                    detail = LoreErrorDetail::from_error(&err);
-                }
-            }
+            let (detail, weak_repository) = 'call: {
+                let repository = match repository::load_and_connect_with_token(
+                    &repository_path,
+                    RepositoryAccess::NoStore,
+                    None,
+                )
+                .await
+                {
+                    Ok(repository) => repository,
+                    Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
+                };
+                let detail = LoreErrorDetail::from_result(&command(repository.clone(), args).await);
+                (detail, Some(post_command_cleanup(repository)))
+            };
 
             check_no_lingering_repository(weak_repository);
 
@@ -216,59 +503,86 @@ where
         .await
 }
 
+/// Resolves `globals.repository_path` against the call's working directory and records the result
+/// in `globals`. Left as given when it cannot be resolved.
+pub(crate) fn resolve_repository_path(globals: &mut LoreGlobalArgs) -> PathBuf {
+    match util::path::make_absolute_from(
+        globals.repository_path.as_str(),
+        globals.working_directory().map(Path::new),
+    ) {
+        Ok(path) => {
+            globals.repository_path = path.display().to_string().into();
+            path
+        }
+        Err(_) => PathBuf::from(globals.repository_path.as_str()),
+    }
+}
+
 /// On `Err`, the error has already been dispatched to the callback.
 async fn prepare_repository_call(
     mut globals: LoreGlobalArgs,
     callback: LoreEventCallback,
 ) -> Result<(PathBuf, Arc<ExecutionContext>), i32> {
-    let repository_path =
-        if let Ok(path) = util::path::make_absolute(globals.repository_path.as_str()) {
-            globals.repository_path = path.display().to_string().into();
-            path
-        } else {
-            PathBuf::from(globals.repository_path.as_str())
-        };
+    let repository_path = resolve_repository_path(&mut globals);
 
     let execution = setup_execution(globals, callback);
 
-    let format = RepositoryFormat::detect(&repository_path);
-    let dot_dir = format.dot_dir();
-    if !repository_path.join(dot_dir).is_dir() {
-        let err = RepositoryError::from(RepositoryNotFound {
+    // Inside the call's scope, so the external root of a virtual instance is the one of the global
+    // data directory the call carries: a service relaying calls for another global data directory
+    // would otherwise look in its own.
+    let found = LORE_CONTEXT
+        .scope(execution.clone(), async {
+            get_dot_lore_path(&repository_path)
+        })
+        .await;
+    let failure = match found {
+        Ok(dotpath) if dotpath.is_dir() => return Ok((repository_path, execution)),
+        Ok(_) if runs_during_external_root_move() => {
+            LoreErrorDetail::from_error(&ServiceCallError::from(ServiceUnavailable {
+                reason: format!(
+                    "{} holds no Lore directory, and {EXTERNAL_ROOT_MOVING}",
+                    repository_path.display()
+                ),
+            }))
+        }
+        Ok(_) => LoreErrorDetail::from_error(&RepositoryError::from(RepositoryNotFound {
             repository: repository_path.display().to_string(),
-        });
-        // A pre-command failure reports the same status, return value, and
-        // detail as a command failure. Complete inside the execution scope so
-        // the failure log routes to the dispatcher.
-        let status = LORE_CONTEXT
-            .scope(execution, async move {
-                execution_context()
-                    .dispatcher
-                    .complete(LoreErrorDetail::from_error(&err))
-                    .await
-            })
-            .await;
-        return Err(status);
-    }
-
-    Ok((repository_path, execution))
+        })),
+        Err(err) => LoreErrorDetail::from_error(&err),
+    };
+    // A pre-command failure reports the same status, return value, and
+    // detail as a command failure. Complete inside the execution scope so
+    // the failure log routes to the dispatcher.
+    let status = LORE_CONTEXT
+        .scope(execution, async move {
+            execution_context().dispatcher.complete(failure).await
+        })
+        .await;
+    Err(status)
 }
 
-async fn post_command_cleanup(
-    repository: Arc<RepositoryContext>,
-) -> std::sync::Weak<RepositoryContext> {
-    // Snapshot the state so we don't force a pending connect to resolve
-    // just for teardown. session_stop fires when the last Arc ref drops;
-    // local-only commands never connect and have nothing to release.
-    if let lore_revision::repository::RemoteStatus::Connected(remote) =
-        repository.remote_status().await
-    {
-        let correlation_id = execution_context().globals().correlation_id.to_string();
-        remote.release_session(repository.id, &correlation_id);
+/// The outcome of a call whose command on `repository` ended in `detail`, once the index writes
+/// the command held back ([`RepositoryContext::flush_held_back`]) are written, whatever the command
+/// returned: `detail` where the command failed, with a failure of the flush logged
+/// ([`RepositoryContext::flush_held_back_after_failure`]), and otherwise the error of the flush
+/// where it fails.
+async fn held_back_writes_outcome(
+    repository: &RepositoryContext,
+    detail: LoreErrorDetail,
+) -> LoreErrorDetail {
+    let options = execution_context().globals().flush_options();
+    if detail.error_code != 0 {
+        repository.flush_held_back_after_failure(options).await;
+        return detail;
     }
+    match repository.flush_held_back(options).await {
+        Err(err) => LoreErrorDetail::from_error(&err),
+        Ok(()) => detail,
+    }
+}
 
-    let sync_data = execution_context().globals().sync_data();
-    repository.try_spawn_post_command_flush(sync_data);
+fn post_command_cleanup(repository: Arc<RepositoryContext>) -> std::sync::Weak<RepositoryContext> {
+    repository.try_spawn_post_command_flush(execution_context().globals().flush_options());
 
     if let Some(duration) = execution_context().globals().store_keep_alive_duration() {
         repository.spawn_keep_alive(duration);
@@ -299,7 +613,7 @@ pub async fn no_repository_call<Arg, T, F, Fut, ResT, ErrT>(
     command: F,
 ) -> i32
 where
-    ErrT: EventError + FfiError + HasTrace,
+    ErrT: FfiError + HasTrace + std::fmt::Display,
     Arg: std::fmt::Debug,
     F: FnOnce(Arg) -> Fut,
     Fut: Future<Output = Result<ResT, ErrT>> + 'static,
@@ -312,289 +626,10 @@ where
 
             let time_start = Instant::now();
 
-            let detail = LoreErrorDetail::from_result(command(args).await);
+            let detail = LoreErrorDetail::from_result(&command(args).await);
 
             log_command_done(&caller, time_start);
             execution_context().dispatcher.complete(detail).await
         })
         .await
-}
-
-/// Shared test harness for the dispatch wrappers. The storage and
-/// revision-tree dispatch helpers capture the same callback event shape, so
-/// the capture enum and sink helpers live here once.
-#[cfg(test)]
-pub(crate) mod test_support {
-    use std::sync::Arc;
-    use std::sync::Mutex;
-
-    use lore_revision::event::LoreCompleteEventData;
-    use lore_revision::event::LoreEvent;
-
-    use crate::interface::LoreEventCallback;
-
-    /// The full event a callback receives, kept verbatim so a test can read the
-    /// `Complete` detail (code, message, trace) a real consumer would see.
-    #[derive(Clone)]
-    pub(crate) enum CapturedEvent {
-        Error,
-        Complete(LoreCompleteEventData),
-        Other,
-    }
-
-    impl CapturedEvent {
-        pub(crate) fn from_event(event: &LoreEvent) -> Self {
-            match event {
-                LoreEvent::Error(_) => Self::Error,
-                LoreEvent::Complete(data) => Self::Complete(data.clone()),
-                _ => Self::Other,
-            }
-        }
-    }
-
-    /// Build a callback that pushes each event into the shared sink.
-    pub(crate) fn make_callback(sink: Arc<Mutex<Vec<CapturedEvent>>>) -> LoreEventCallback {
-        Some(Box::new(move |event: &LoreEvent| {
-            sink.lock().unwrap().push(CapturedEvent::from_event(event));
-        }))
-    }
-
-    /// Collect just the `Complete` event payloads from a captured sink.
-    pub(crate) fn completes(events: &[CapturedEvent]) -> Vec<LoreCompleteEventData> {
-        events
-            .iter()
-            .filter_map(|e| match e {
-                CapturedEvent::Complete(data) => Some(data.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub(crate) fn has_error_event(events: &[CapturedEvent]) -> bool {
-        events.iter().any(|e| matches!(e, CapturedEvent::Error))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-
-    use lore_base::error::NotFound;
-    use lore_error_set::Location;
-    use lore_error_set::prelude::*;
-    use lore_revision::event::LoreEvent;
-    use lore_revision::interface::LoreGlobalArgs;
-
-    use super::*;
-
-    // A concrete `#[error_set]` error for the wrapper closures. Its `NotFound`
-    // variant wraps `lore_base::error::NotFound`, which carries error code 13, so
-    // the failure path has a known non-internal code to assert against.
-    #[error_set]
-    enum SampleError {
-        NotFound,
-    }
-
-    impl EventError for SampleError {}
-
-    // The full event a callback receives, kept verbatim so a test can read the
-    // `Complete` detail (code, message, trace) a real consumer would see.
-    #[derive(Clone)]
-    enum CapturedEvent {
-        Error,
-        Complete(lore_revision::event::LoreCompleteEventData),
-        Other,
-    }
-
-    impl CapturedEvent {
-        fn from_event(event: &LoreEvent) -> Self {
-            match event {
-                LoreEvent::Error(_) => Self::Error,
-                LoreEvent::Complete(data) => Self::Complete(data.clone()),
-                _ => Self::Other,
-            }
-        }
-    }
-
-    fn make_callback(sink: Arc<Mutex<Vec<CapturedEvent>>>) -> LoreEventCallback {
-        Some(Box::new(move |event: &LoreEvent| {
-            sink.lock().unwrap().push(CapturedEvent::from_event(event));
-        }))
-    }
-
-    #[tokio::test]
-    async fn failing_op_completes_with_error_code_and_no_error_event() {
-        let sink: Arc<Mutex<Vec<CapturedEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let status = no_repository_call(
-            LoreGlobalArgs::default(),
-            make_callback(sink.clone()),
-            (),
-            "failing_op",
-            |()| async move { Err::<(), SampleError>(NotFound.into()) },
-        )
-        .await;
-
-        let events = sink.lock().unwrap().clone();
-
-        assert!(
-            !events.iter().any(|e| matches!(e, CapturedEvent::Error)),
-            "no Error event must be emitted on terminal failure"
-        );
-
-        // Exactly one `Complete` event.
-        let completes: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                CapturedEvent::Complete(data) => Some(data.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(completes.len(), 1, "exactly one Complete event");
-
-        // The status holds the error code (13 for `NotFound`) and the detail is
-        // populated with that code and the error's message.
-        let data = &completes[0];
-        let expected_code = SampleError::from(NotFound).ffi_code();
-        // The synchronous return equals the error code, matching `Complete.status`.
-        assert_eq!(status, expected_code);
-        assert_eq!(data.status, expected_code);
-        assert_eq!(data.error.error_code, expected_code);
-        assert_eq!(
-            data.error.message.as_str(),
-            SampleError::from(NotFound).to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn succeeding_op_completes_with_status_zero_and_empty_detail() {
-        let sink: Arc<Mutex<Vec<CapturedEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let status = no_repository_call(
-            LoreGlobalArgs::default(),
-            make_callback(sink.clone()),
-            (),
-            "succeeding_op",
-            |()| async move { Ok::<(), SampleError>(()) },
-        )
-        .await;
-
-        assert_eq!(status, 0);
-
-        let events = sink.lock().unwrap().clone();
-        let completes: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                CapturedEvent::Complete(data) => Some(data.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(completes.len(), 1, "exactly one Complete event");
-
-        let data = &completes[0];
-        assert_eq!(data.status, 0);
-        assert_eq!(data.error.error_code, 0);
-        assert!(data.error.message.is_empty());
-        assert!(data.error.trace_locations.is_empty());
-    }
-
-    #[tokio::test]
-    async fn missing_repository_completes_with_real_ffi_code() {
-        // A path with no repository fails in `prepare_repository_call` before
-        // any command runs. The failure must report the real
-        // repository-not-found error code (45), not the old flat `1`.
-        let temp = std::env::temp_dir().join(format!(
-            "lore-missing-repo-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let globals = LoreGlobalArgs {
-            repository_path: temp.display().to_string().into(),
-            ..LoreGlobalArgs::default()
-        };
-
-        let sink: Arc<Mutex<Vec<CapturedEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let status = repository_call_read(
-            globals,
-            make_callback(sink.clone()),
-            (),
-            "missing_repo",
-            |_repo, ()| async move { Ok::<(), SampleError>(()) },
-        )
-        .await;
-
-        let events = sink.lock().unwrap().clone();
-        let completes: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                CapturedEvent::Complete(data) => Some(data.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(completes.len(), 1, "exactly one Complete event");
-
-        let expected_code = RepositoryError::from(RepositoryNotFound {
-            repository: temp.display().to_string(),
-        })
-        .ffi_code();
-        assert_ne!(expected_code, 1, "must report a real code, not the flat 1");
-        assert_ne!(expected_code, 0);
-
-        let data = &completes[0];
-        // status, the synchronous return, and the detail all carry the real code.
-        assert_eq!(status, expected_code);
-        assert_eq!(data.status, expected_code);
-        assert_eq!(data.error.error_code, expected_code);
-        assert!(
-            !data.error.message.is_empty(),
-            "the detail must carry the error message"
-        );
-    }
-
-    #[tokio::test]
-    async fn failing_op_lets_consumer_read_trace_locations() {
-        let sink: Arc<Mutex<Vec<CapturedEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let _status = no_repository_call(
-            LoreGlobalArgs::default(),
-            make_callback(sink.clone()),
-            (),
-            "trace_op",
-            |()| async move {
-                // Add a known trace entry so the consumer can read it back from
-                // the `Complete` detail.
-                let mut err: SampleError = NotFound.into();
-                err.push_trace(Location::with_context(
-                    "src/trace_op.rs",
-                    7,
-                    3,
-                    std::sync::Arc::from("running trace op"),
-                ));
-                Err::<(), SampleError>(err)
-            },
-        )
-        .await;
-
-        let events = sink.lock().unwrap().clone();
-        let data = events
-            .iter()
-            .find_map(|e| match e {
-                CapturedEvent::Complete(data) => Some(data.clone()),
-                _ => None,
-            })
-            .expect("a Complete event must be emitted");
-
-        // The pushed location is reconstructable from the trace; with
-        // `track-locations` on, the `From` conversion prepends its own caller
-        // location, so the entry we pushed is the last one.
-        let locations = data.error.trace_locations.as_slice();
-        assert!(
-            !locations.is_empty(),
-            "trace must carry at least one location"
-        );
-        let last = locations.last().unwrap();
-        assert_eq!(last.file.as_str(), "src/trace_op.rs");
-        assert_eq!(last.line, 7);
-        assert_eq!(last.column, 3);
-        assert_eq!(last.context.as_str(), "running trace op");
-    }
 }

@@ -1,21 +1,24 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use clap::Args;
 use clap::Subcommand;
+use lore::call_delegation::run_command;
 use lore::interface::LoreEvent;
 use lore::interface::LoreGlobalArgs;
 use lore::interface::LoreLinkChangeEventData;
+use lore::interface::LoreLinkEntryEventData;
 use lore::interface::LoreString;
-use lore::link;
 use lore::link::LinkFlags;
 use lore::link::LoreLinkAddArgs;
+use lore::link::LoreLinkInfoArgs;
 use lore::link::LoreLinkListArgs;
+use lore::link::LoreLinkListStagedArgs;
 use lore::link::LoreLinkRemoveArgs;
+use lore::link::LoreLinkStagedState;
 use lore::link::LoreLinkUpdateArgs;
-use lore::runtime;
+use parking_lot::Mutex;
 
 use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
@@ -41,15 +44,16 @@ pub struct LinkAddArgs {
     #[clap(value_name = "link_path")]
     link_path: String,
 
-    /// Repository URL
-    #[clap(value_name = "link_url")]
+    /// Name, ID or URL of a repository on this repository's remote
+    #[clap(value_name = "repository")]
     link: String,
 
     /// Path in the link repository that should be linked in
     #[clap(value_name = "source_path")]
     source_path: String,
 
-    /// Branch or specific revision to pin the link to, defaulting to latest on the main branch
+    /// Branch or specific revision to pin the link to, defaulting to latest on the main branch, or
+    /// to the revision the other mounts of the repository pin
     #[clap(long, value_name = "pin")]
     pin: Option<String>,
 
@@ -77,6 +81,13 @@ pub struct LinkUpdateArgs {
 }
 
 #[derive(Args)]
+pub struct LinkInfoArgs {
+    /// Path in the repository of the link to describe
+    #[clap(value_name = "link_path")]
+    link_path: String,
+}
+
+#[derive(Args)]
 pub struct LinkListArgs {
     /// Only show links with staged changes
     #[clap(long, action)]
@@ -91,25 +102,20 @@ pub enum LinkCommands {
     /// Remove the link at the given point in the repository
     Remove(LinkRemoveArgs),
 
-    /// Update the link to a new pin
+    /// Update every mount of the linked repository to a new pin
     Update(LinkUpdateArgs),
 
     /// List all links in the repository
     List(LinkListArgs),
+
+    /// Show detailed information about the link at the given path
+    Info(LinkInfoArgs),
 }
 
 fn handle_link_add(globals: LoreGlobalArgs, args: &LinkAddArgs) -> u8 {
-    let repository_identifier = if !args.link.contains("/") {
-        let Ok(mut url) = std::env::var("LORE_REMOTE_URL") else {
-            eprintln!("Link URL must include a host name");
-            return 1;
-        };
-        url.push('/');
-        url.push_str(args.link.as_str());
-        url
-    } else {
-        args.link.clone()
-    };
+    // Passed through as given: a full URL, or a bare name or ID that the core resolves
+    // against this repository's own remote.
+    let repository_identifier = args.link.clone();
 
     let link_args = LoreLinkAddArgs {
         link: LoreString::from(&repository_identifier),
@@ -148,7 +154,7 @@ fn handle_link_add(globals: LoreGlobalArgs, args: &LinkAddArgs) -> u8 {
                     crate::util::format_bytes_to_string(data.count.bytes_transferred),
                     crate::util::format_bytes_to_string(data.count.bytes_total),
                 );
-                println!("Clone complete in {:.2}s", start.elapsed().as_secs_f32());
+                println!("Cloned in {:.2}s", start.elapsed().as_secs_f32());
             }
             LoreEvent::LinkChange(data) => {
                 println!(
@@ -174,7 +180,7 @@ fn handle_link_add(globals: LoreGlobalArgs, args: &LinkAddArgs) -> u8 {
             .with_defaults(),
     ));
 
-    return runtime().block_on(link::add(globals, link_args, callback)) as u8;
+    return run_command(globals, link_args.into(), callback) as u8;
 }
 
 fn handle_link_remove(globals: LoreGlobalArgs, args: &LinkRemoveArgs) -> u8 {
@@ -207,82 +213,148 @@ fn handle_link_remove(globals: LoreGlobalArgs, args: &LinkRemoveArgs) -> u8 {
             .with_defaults(),
     ));
 
-    return runtime().block_on(link::remove(globals, unlink_args, callback)) as u8;
+    return run_command(globals, unlink_args.into(), callback) as u8;
 }
 
-fn handle_link_list(globals: LoreGlobalArgs, args: &LinkListArgs) -> u8 {
-    if args.staged {
-        return handle_link_list_staged(globals);
+fn format_link_staged_state(state: LoreLinkStagedState) -> &'static str {
+    match state {
+        LoreLinkStagedState::None => "none",
+        LoreLinkStagedState::Added => "added",
+        LoreLinkStagedState::Removed => "removed",
+        LoreLinkStagedState::Modified => "modified",
     }
+}
 
-    let list_args = LoreLinkListArgs {};
+/// Prints a link's rows for `link info`, which adds its own below.
+fn print_link_entry(data: &LoreLinkEntryEventData, branch_name: &str) {
+    println!(
+        "{}Link {}{}",
+        CommonStyles::HEADERS,
+        data.link,
+        anstyle::Reset
+    );
+    println!(
+        "  {}Link path:{} {} (node {})",
+        CommonStyles::HEADERS,
+        anstyle::Reset,
+        data.link_path,
+        data.link_node
+    );
+    println!(
+        "  {}Source path:{} {} (node {})",
+        CommonStyles::HEADERS,
+        anstyle::Reset,
+        data.source_path,
+        data.source_node
+    );
+    print_link_branch(data, branch_name);
+    print_link_revision(data);
+    print_link_flags(data);
+}
 
-    let has_entries = Arc::new(AtomicBool::new(false));
-    let has_entries_flag = has_entries.clone();
+/// Prints each repository `entries` link once per branch and flags its mounts share, in the order
+/// they first appear: its pin, then those mounts, each with the revision it pins where they
+/// disagree.
+fn print_linked_repositories(
+    entries: &[LoreLinkEntryEventData],
+    branches: &mut util::BranchNameResolver,
+) {
+    let shared =
+        |entry: &LoreLinkEntryEventData| (entry.link, entry.branch, entry.tracking, entry.flags);
+    let mut groups = Vec::new();
+    for entry in entries {
+        if !groups.contains(&shared(entry)) {
+            groups.push(shared(entry));
+        }
+    }
+    for group in groups {
+        let mounts: Vec<_> = entries
+            .iter()
+            .filter(|entry| shared(entry) == group)
+            .collect();
+        let first = mounts[0];
+        let agreed = mounts.iter().all(|mount| mount.revision == first.revision);
+        println!(
+            "{}Link {}{}",
+            CommonStyles::HEADERS,
+            first.link,
+            anstyle::Reset
+        );
+        print_link_branch(
+            first,
+            &branches.name(first.branch, first.link_path.as_str()),
+        );
+        if agreed {
+            print_link_revision(first);
+        }
+        print_link_flags(first);
+        println!("  {}Mounts:{}", CommonStyles::HEADERS, anstyle::Reset);
+        for mount in mounts {
+            let pin = if agreed {
+                String::new()
+            } else {
+                format!(" @ {}", mount.revision)
+            };
+            println!("    {} <- {}{pin}", mount.link_path, mount.source_path);
+        }
+        println!("");
+    }
+}
 
+fn print_link_branch(data: &LoreLinkEntryEventData, branch_name: &str) {
+    let branch_id = data.branch.to_string();
+    let branch = if branch_name.is_empty() || branch_name == branch_id {
+        branch_id
+    } else {
+        format!("{branch_name} ({branch_id})")
+    };
+    println!(
+        "  {}Branch:{} {} [{}]",
+        CommonStyles::HEADERS,
+        anstyle::Reset,
+        branch,
+        if data.tracking != 0 {
+            "tracking"
+        } else {
+            "pinned"
+        }
+    );
+}
+
+fn print_link_revision(data: &LoreLinkEntryEventData) {
+    println!(
+        "  {}Revision:{} {}",
+        CommonStyles::HEADERS,
+        anstyle::Reset,
+        data.revision
+    );
+}
+
+fn print_link_flags(data: &LoreLinkEntryEventData) {
+    println!(
+        "  {}Flags:{} {}",
+        CommonStyles::HEADERS,
+        anstyle::Reset,
+        format_link_flags(data.flags)
+    );
+}
+
+fn handle_link_info(globals: LoreGlobalArgs, args: &LinkInfoArgs) -> u8 {
+    let info_args = LoreLinkInfoArgs {
+        link_path: LoreString::from(&args.link_path),
+    };
+
+    // Collected rather than printed in the callback: naming the branch is
+    // another interface call, which cannot run while this one is in flight.
+    let info = Arc::new(Mutex::new(None));
+    let info_cb = info.clone();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::LinkEntry(data) => {
-                println!(
-                    "{}Link {}{}",
-                    CommonStyles::HEADERS,
-                    data.link,
-                    anstyle::Reset
-                );
-                println!(
-                    "  {}Link path:{} {} (node {})",
-                    CommonStyles::HEADERS,
-                    anstyle::Reset,
-                    data.link_path,
-                    data.link_node
-                );
-                println!(
-                    "  {}Source path:{} {} (node {})",
-                    CommonStyles::HEADERS,
-                    anstyle::Reset,
-                    data.source_path,
-                    data.source_node
-                );
-                let branch_name = data.branch_name.to_string();
-                let branch_id = data.branch.to_string();
-                if !branch_name.is_empty() && branch_name != branch_id {
-                    println!(
-                        "  {}Branch:{} {} ({})",
-                        CommonStyles::HEADERS,
-                        anstyle::Reset,
-                        branch_name,
-                        branch_id
-                    );
-                } else {
-                    println!(
-                        "  {}Branch:{} {}",
-                        CommonStyles::HEADERS,
-                        anstyle::Reset,
-                        branch_id
-                    );
-                }
-                println!(
-                    "  {}Revision:{} {}",
-                    CommonStyles::HEADERS,
-                    anstyle::Reset,
-                    data.revision
-                );
-                println!(
-                    "  {}Flags:{} {}",
-                    CommonStyles::HEADERS,
-                    anstyle::Reset,
-                    format_link_flags(data.flags)
-                );
-                println!("");
-                has_entries_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            LoreEvent::LinkInfo(data) => {
+                *info_cb.lock() = Some(data.clone());
             }
-            LoreEvent::Complete(data) => {
-                if !has_entries.load(std::sync::atomic::Ordering::Relaxed) {
-                    println!("No links found in this repository");
-                }
-                if data.status != 0 {
-                    eprintln!("Failed to list links");
-                }
+            LoreEvent::Complete(data) if data.status != 0 => {
+                eprintln!("Failed to read link info");
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -292,16 +364,88 @@ fn handle_link_list(globals: LoreGlobalArgs, args: &LinkListArgs) -> u8 {
             .with_defaults(),
     ));
 
-    return runtime().block_on(link::list(globals, list_args, callback)) as u8;
+    let status = run_command(globals.clone(), info_args.into(), callback) as u8;
+
+    if let Some(data) = info.lock().take() {
+        let mut branches = util::BranchNameResolver::new(globals);
+        let branch_name = branches.name(data.entry.branch, data.entry.link_path.as_str());
+        print_link_entry(&data.entry, &branch_name);
+        if !data.remote_revision.is_zero() {
+            println!(
+                "  {}Remote revision:{} {}",
+                CommonStyles::HEADERS,
+                anstyle::Reset,
+                data.remote_revision
+            );
+        }
+        println!(
+            "  {}Staged:{} {}",
+            CommonStyles::HEADERS,
+            anstyle::Reset,
+            format_link_staged_state(data.staged_state)
+        );
+        println!(
+            "  {}Staged files:{} {}",
+            CommonStyles::HEADERS,
+            anstyle::Reset,
+            data.staged_file_count
+        );
+    }
+
+    return status;
+}
+
+fn handle_link_list(globals: LoreGlobalArgs, args: &LinkListArgs) -> u8 {
+    if args.staged {
+        return handle_link_list_staged(globals);
+    }
+
+    let list_args = LoreLinkListArgs {};
+
+    // Collected rather than printed in the callback: naming the branch is
+    // another interface call, which cannot run while this one is in flight.
+    let entries = Arc::new(Mutex::new(Vec::new()));
+    let entries_cb = entries.clone();
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::LinkEntry(data) => {
+                entries_cb.lock().push(data.clone());
+            }
+            LoreEvent::Complete(data) if data.status != 0 => {
+                eprintln!("Failed to list links");
+            }
+            LoreEvent::Maintenance(data) => {
+                util::handle_maintenance_event(data);
+            }
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+
+    let status = run_command(globals.clone(), list_args.into(), callback) as u8;
+    if formatted {
+        return status;
+    }
+
+    let entries = entries.lock().split_off(0);
+    if entries.is_empty() {
+        println!("No links found in this repository");
+        return status;
+    }
+
+    print_linked_repositories(&entries, &mut util::BranchNameResolver::new(globals));
+
+    return status;
 }
 
 fn handle_link_list_staged(globals: LoreGlobalArgs) -> u8 {
-    use lore::interface::LoreEventCallback;
-    use parking_lot::Mutex;
-
     let discovered_links: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::default()));
     let discovered_links_clone = discovered_links.clone();
-    let callback: LoreEventCallback = Some(
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| {
             if let LoreEvent::LinkStagedEntry(data) = event {
                 discovered_links_clone
@@ -310,9 +454,12 @@ fn handle_link_list_staged(globals: LoreGlobalArgs) -> u8 {
             }
         }) as EventCallbackFn)
             .with_defaults(),
-    );
+    ));
 
-    runtime().block_on(lore::link::list_staged(globals, callback));
+    let status = run_command(globals, LoreLinkListStagedArgs {}.into(), callback) as u8;
+    if status != 0 || formatted {
+        return status;
+    }
 
     let links = discovered_links.lock();
     if links.is_empty() {
@@ -347,7 +494,10 @@ fn handle_link_update(globals: LoreGlobalArgs, args: &LinkUpdateArgs) -> u8 {
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::LinkChange(data) => {
                 if data.branch.is_zero() && data.revision.is_zero() {
-                    println!("Link is already up to date");
+                    println!(
+                        "{} is already up to date; not pinned",
+                        data.link_path.as_str()
+                    );
                 } else {
                     println!(
                         "{}Updated link and staged for commit{}",
@@ -358,21 +508,19 @@ fn handle_link_update(globals: LoreGlobalArgs, args: &LinkUpdateArgs) -> u8 {
                     print_link_change(data);
                 }
             }
-            LoreEvent::Complete(data) => {
-                if data.status != 0 {
-                    println!(
-                        "{}Failed to update link{}",
-                        CommonStyles::FAILURE,
-                        anstyle::Reset
-                    );
-                }
+            LoreEvent::Complete(data) if data.status != 0 => {
+                println!(
+                    "{}Failed to update link{}",
+                    CommonStyles::FAILURE,
+                    anstyle::Reset
+                );
             }
             _ => revision::handle_sync_event(event, &progress_bar, debug),
         }) as EventCallbackFn)
             .with_defaults(),
     ));
 
-    return runtime().block_on(link::update(globals, update_args, callback)) as u8;
+    return run_command(globals, update_args.into(), callback) as u8;
 }
 
 fn print_link_pin(data: &LoreLinkChangeEventData) {
@@ -407,7 +555,7 @@ fn print_link_change(data: &LoreLinkChangeEventData) {
     );
 }
 
-fn format_link_flags(flags: u32) -> String {
+pub(crate) fn format_link_flags(flags: u32) -> String {
     let flags = LinkFlags::from_bits_truncate(flags);
     let name = if flags.is_empty() {
         "None".to_string()
@@ -434,6 +582,9 @@ pub fn handle_link_commands(cmd: &LinkCommands, globals: LoreGlobalArgs) -> u8 {
         }
         LinkCommands::List(args) => {
             return handle_link_list(globals, args);
+        }
+        LinkCommands::Info(args) => {
+            return handle_link_info(globals, args);
         }
     }
 }

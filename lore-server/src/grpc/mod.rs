@@ -1,15 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use futures::FutureExt;
+use crate::authnz::repository_authorizer::Action;
 pub mod admin_service;
 pub mod environment;
 pub mod environment_service;
+pub mod forwarded_lock_service;
+pub mod forwarded_repository;
 pub mod forwarded_requests;
 pub mod forwarded_revision;
 pub mod handlers;
 pub mod lock_service;
 pub mod notification_service;
 pub mod repository;
+pub mod repository_metadata;
 pub mod repository_service;
 pub mod revision;
 pub mod revision_service;
@@ -18,8 +21,10 @@ pub mod storage;
 pub mod storage_service;
 pub mod thinclient;
 
-use std::str::FromStr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context as TaskContext;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -29,24 +34,46 @@ mod replication_service;
 pub mod tower;
 
 pub use admin_service::LoreAdminService;
+use futures::FutureExt;
+use futures::Stream;
 pub use grpc_internal_server::GrpcInternalServerBuilder;
+use lore_base::error::Cancelled;
 use lore_base::types::Context;
+use lore_base::types::Hash;
+use lore_revision::branch::BranchError;
+use lore_revision::commit::CommitError;
+use lore_revision::diff::DiffError;
+use lore_revision::find::FindError;
+use lore_revision::immutable::ImmutableError;
+use lore_revision::link::LinkError;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataError;
+use lore_revision::metadata::branch::BranchMetadataError;
+use lore_revision::metadata::repository::RepositoryMetadataError;
+use lore_revision::notification::NotificationSender;
+use lore_revision::repository::RepositoryError;
 use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::repository::ServerContext;
+use lore_revision::runtime::Cancellation;
+use lore_revision::scope::ScopeError;
 use lore_revision::state::StateError;
+use lore_storage::StoreError;
+use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::CORRELATION_ID_HEADER;
 use lore_transport::grpc::PARTITION_ID_KEY;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
+use pin_project::pin_project;
 pub use repository::LoreRepositoryV1Service;
 pub use revision::LoreRevisionV1Service;
 pub use revision_service::LoreRevisionService;
 pub use server::GrpcServerBuilder;
+pub use server::GrpcServiceSettings;
+pub use server::GrpcTimeouts;
 pub use storage_service::LoreStorageService;
 pub use thinclient::LoreThinClientV1Service;
 use tokio::sync::mpsc::Sender;
-use tokio::time::timeout;
+use tokio::time::Sleep;
+use tokio::time::sleep;
 use tonic::Code;
 use tonic::Extensions;
 use tonic::Status;
@@ -56,19 +83,33 @@ use tracing::info;
 use tracing::warn;
 
 use crate::auth::jwt::AuthorizationToken;
-use crate::auth::jwt::ResourcePermission;
-use crate::auth::jwt::verify_authorization;
+use crate::authnz::repository_authorizer::PartitionGrants;
+use crate::authnz::repository_authorizer::RawToken;
+use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::authnz::repository_authorizer::VerifiedToken;
+use crate::authnz::repository_authorizer::VerifiedTokenOwned;
+use crate::authnz::repository_authorizer::is_denial;
+use crate::authnz::repository_authorizer::permits_with;
+use crate::hooks::HookContext;
+use crate::hooks::HookDispatcher;
+use crate::hooks::HookPoint;
 use crate::hooks::traits::HookError;
 use crate::hooks::traits::StatusCode;
 use crate::protocol::attribute_map::AttributeMap;
 use crate::protocol::storage::messages::MessageHandleError;
+use crate::util::core_hop::poll_with_request_cancellation;
+use crate::util::core_hop::request_cancellation;
+use crate::util::core_hop::request_is_cancelled;
 use crate::util::get_user_id_from_token_ref;
-use crate::util::resources_from_token;
 
-/// Matches the Infrastructure alerting rule regex
-/// for what counts as an internal status code error
+/// The status codes the server logs as a server fault.
+///
+/// `CANCELLED` is not one: a client that leaves or times out causes it.
 pub fn is_code_considered_server_error(code: &Code) -> bool {
-    matches!(code, Code::Internal | Code::Unavailable | Code::Cancelled)
+    matches!(
+        code,
+        Code::Internal | Code::Unavailable | Code::DeadlineExceeded
+    )
 }
 
 pub(crate) fn simple_map_message_handle_error(error: MessageHandleError) -> Status {
@@ -173,6 +214,10 @@ pub fn map_message_handle_error_to_status(
             Code::Unavailable,
             message.unwrap_or_else(|| "Session limit reached".into()),
         ),
+        MessageHandleError::InvalidArgument(err) => (
+            Code::InvalidArgument,
+            message.unwrap_or_else(|| format!("Invalid argument: {err}")),
+        ),
     };
 
     Status::with_details(code, message, details.unwrap_or_default())
@@ -192,6 +237,19 @@ pub fn get_repository(metadata: &MetadataMap) -> Result<RepositoryId, Status> {
     Ok(context.into())
 }
 
+/// Decodes a repository id carried in a request body.
+///
+/// The all-zero id is refused because it identifies the namespace-root
+/// partition, which holds the deployment's repository name table rather than
+/// a repository.
+pub fn requested_repository_id(id: &[u8]) -> Result<RepositoryId, Status> {
+    let id = Context::from(id);
+    if id.is_zero() {
+        return Err(Status::invalid_argument("Repository id must not be zero"));
+    }
+    Ok(id.into())
+}
+
 pub fn get_authorization(extensions: &Extensions) -> Result<AuthorizationToken, Status> {
     match extensions.get::<AuthorizationToken>() {
         Some(auth) => Ok(auth.clone()),
@@ -199,20 +257,52 @@ pub fn get_authorization(extensions: &Extensions) -> Result<AuthorizationToken, 
     }
 }
 
+/// Rebuild the interceptor-verified token from request extensions. `None`
+/// when no interceptor ran (no verifier configured) or when either half is
+/// missing.
+pub fn get_verified_token(extensions: &Extensions) -> Option<VerifiedToken<'_>> {
+    let claims = extensions.get::<AuthorizationToken>()?;
+    let raw = extensions.get::<RawToken>()?;
+    Some(VerifiedToken {
+        raw: &raw.0,
+        claims,
+    })
+}
+
+/// The cross-partition link-read check for a revision-graph traversal: may
+/// the caller behind `extensions` reach a partition a link points into?
+///
+/// Asked synchronously, potentially many times per request, so it consults
+/// [`RepositoryAuthorizer::check_repository_access_sync`] with the verified
+/// token and denies when the authorizer cannot answer without I/O. The
+/// partition-access layer's `PartitionGrants` extension does not apply: it
+/// answers for the request's own partition, and a link points elsewhere.
 pub fn link_read_authorizer(
-    authorization: Option<AuthorizationToken>,
+    authorizer: &Arc<dyn RepositoryAuthorizer>,
+    extensions: &Extensions,
 ) -> lore_revision::state::CanReadRepository {
-    match authorization {
-        Some(token) => {
-            Arc::new(move |repository_id| verify_authorization(&token, repository_id).is_ok())
-        }
-        None => lore_revision::state::allow_all_repositories(),
-    }
+    let authorizer = authorizer.clone();
+    let token = get_verified_token(extensions).map(|token| token.owned());
+    Arc::new(move |repository_id| {
+        let token = token.as_ref().map(VerifiedTokenOwned::as_token);
+        authorizer
+            .check_repository_access_sync(token.as_ref(), repository_id, Action::Read)
+            .is_some_and(|verdict| verdict.is_ok())
+    })
 }
 
 pub fn get_user_id(extensions: &Extensions) -> String {
     let auth = extensions.get::<AuthorizationToken>();
     get_user_id_from_token_ref(auth)
+}
+
+/// Whether the caller's verified token marks it as a service account. False
+/// without a token.
+pub fn get_is_service_account(extensions: &Extensions) -> bool {
+    extensions
+        .get::<AuthorizationToken>()
+        .and_then(|token| token.is_service_account)
+        .unwrap_or(false)
 }
 
 /// Marker that opts the gRPC server crate into [`RepositoryWriteToken::server`].
@@ -231,6 +321,172 @@ pub fn get_write_token() -> RepositoryWriteToken {
     RepositoryWriteToken::server(&LORE_SERVER)
 }
 
+/// The notification sender, the post hooks' dispatcher and context, and the instrument provider a
+/// branch create or delete uses once its write succeeds.
+pub(crate) struct BranchWriteFollowUp<P> {
+    pub(crate) notification_sender: Arc<dyn NotificationSender>,
+    pub(crate) hook_dispatcher: Arc<HookDispatcher>,
+    pub(crate) hook_context: HookContext,
+    pub(crate) instrument_provider: P,
+}
+
+/// Creates `branch` in `repository`, as `lore_revision::branch::create_at` does without a dry run
+/// or linked repositories, in the scope [`new_branch_scope`] resolves from `scope`, the scope the
+/// request names, in a task that runs to its end ([`run_detached`]). The create is given that scope
+/// where it isn't the default scope, and `None` for the default scope, so a default-scope branch
+/// stores no `scope` key, whether the request named the default scope or the branch inherited it.
+/// A create that restores the branch records the scope the request names, and keeps the branch's
+/// scope where it names none. The scope is resolved after the create's argument checks
+/// ([`lore_revision::branch::check_create_arguments`]) and before it writes anything: where the
+/// scope is refused, the task answers that refusal and writes nothing. Once the create succeeds,
+/// the task sends its notification, spawns its post hooks and counts it, with what `follow_up`
+/// holds. A request dropped part way stops neither the create between its writes nor what follows
+/// it.
+///
+/// Not an `async fn`, which would hold its arguments until its first poll, and spawn only then.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_branch_detached(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+    branch: lore_revision::lore::BranchId,
+    name: String,
+    category: String,
+    creator: String,
+    created: u64,
+    stack: Vec<lore_base::types::BranchPoint>,
+    scope: Option<lore_revision::scope::ScopeId>,
+    follow_up: BranchWriteFollowUp<impl InstrumentProvider + Send + 'static>,
+) -> impl Future<Output = Result<Result<Context, BranchError>, Status>> {
+    let task = run_detached("branch create", async move {
+        if let Err(err) = lore_revision::branch::check_create_arguments(branch, &name) {
+            return Ok(Err(err));
+        }
+        let named = scope.is_some();
+        let scope = new_branch_scope(&repository, scope, &stack).await?;
+        let repository_id = repository.id;
+        let scope =
+            (scope != lore_revision::scope::default_scope_id(repository_id)).then_some(scope);
+        let scope = if named {
+            lore_revision::branch::CreateScope::Named(scope)
+        } else {
+            lore_revision::branch::CreateScope::Inherited(scope)
+        };
+        let created = lore_revision::branch::create_at(
+            repository,
+            &get_write_token(),
+            branch,
+            name.as_str(),
+            category.as_str(),
+            creator.as_str(),
+            created,
+            stack,
+            scope,
+            false,
+            false,
+        )
+        .await;
+        let branch = match created {
+            Ok(created) => created.branch,
+            Err(err) => return Ok(Err(err)),
+        };
+        follow_up
+            .notification_sender
+            .branch_created(repository_id, branch)
+            .await;
+        follow_up
+            .hook_dispatcher
+            .spawn_post(HookPoint::BranchCreate, follow_up.hook_context);
+        follow_up
+            .instrument_provider
+            .counter("num_branches_created")
+            .add(1, &[]);
+        Ok(Ok(branch))
+    });
+    task.map(Result::flatten)
+}
+
+/// The scope a create with `stack` in `repository` gives its branch: `named`, where the request
+/// names one, which must be a live scope of the repository, as the default scope is, and otherwise
+/// the scope the branch inherits from `stack` ([`lore_revision::branch::inherited_scope`]).
+///
+/// Answers `FailedPrecondition` where `named` is an unknown or archived scope, `ResourceExhausted`
+/// where a read is throttled, and `Internal` where a read fails. Writes nothing.
+async fn new_branch_scope(
+    repository: &Arc<lore_revision::repository::RepositoryContext>,
+    named: Option<lore_revision::scope::ScopeId>,
+    stack: &[lore_base::types::BranchPoint],
+) -> Result<lore_revision::scope::ScopeId, Status> {
+    let Some(named) = named else {
+        return lore_revision::branch::inherited_scope(repository.clone(), stack)
+            .await
+            .filter_slow_down()?
+            .warn_map_err(|err| Status::internal(err.to_string()));
+    };
+    let live = lore_revision::scope::is_live(repository.clone(), named)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| Status::internal(err.to_string()))?;
+    if live {
+        Ok(named)
+    } else {
+        Err(Status::failed_precondition(format!(
+            "The scope {named} is not a live scope of the repository"
+        )))
+    }
+}
+
+/// Archives `branch` in `repository`, as `lore_revision::branch::delete` does, in a task that runs
+/// to its end ([`run_detached`]). Once the archive succeeds, the task sends its notification,
+/// spawns its post hooks and counts it, with what `follow_up` holds. A request dropped part way
+/// stops neither a settle nor an archive between its writes, nor what follows them.
+///
+/// Not an `async fn`, which would hold its arguments until its first poll, and spawn only then.
+pub(crate) fn delete_branch_detached(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+    branch: lore_revision::lore::BranchId,
+    follow_up: BranchWriteFollowUp<impl InstrumentProvider + Send + 'static>,
+) -> impl Future<Output = Result<Result<(), BranchError>, Status>> {
+    run_detached("branch delete", async move {
+        let repository_id = repository.id;
+        lore_revision::branch::delete(repository, branch).await?;
+        follow_up
+            .notification_sender
+            .branch_deleted(repository_id, branch)
+            .await;
+        follow_up
+            .hook_dispatcher
+            .spawn_post(HookPoint::BranchDelete, follow_up.hook_context);
+        follow_up
+            .instrument_provider
+            .counter("num_branches_deleted")
+            .add(1, &[]);
+        Ok::<_, BranchError>(())
+    })
+}
+
+/// Spawns `task`, named `what` in errors, in the current span, and answers its output. A request
+/// dropped part way, at its deadline or by its client, drops only the task's `JoinHandle`, which
+/// detaches the task, so the task isn't stopped between its writes. A task that panics fails as
+/// internal, with a warning.
+///
+/// Not an `async fn`, which would hold `task` in its future as well as spawn it: the task starts
+/// at the call, and the answer holds only its handle.
+#[lore_macro::test_pub]
+pub(crate) fn run_detached<T: Send + 'static>(
+    what: &'static str,
+    task: impl Future<Output = T> + Send + 'static,
+) -> impl Future<Output = Result<T, Status>> {
+    let handle = lore_base::lore_spawn!(tracing::Instrument::in_current_span(
+        crate::util::core_hop::outliving_request(task)
+    ));
+    async move {
+        handle.await.map_err(|err| {
+            warn_error_to_status(&err, |err| {
+                Status::internal(format!("The {what}'s task failed: {err}"))
+            })
+        })
+    }
+}
+
 pub(crate) fn metadata_to_attribute(
     metadata: &MetadataMap,
     extensions: &Extensions,
@@ -239,8 +495,13 @@ pub(crate) fn metadata_to_attribute(
     let attr_map = AttributeMap::default();
     attr_map.insert(repository);
 
+    // Both halves of the verified token, so a handler working from the
+    // attribute map (copy's source check) can rebuild a `VerifiedToken`.
     if let Ok(token) = get_authorization(extensions) {
         attr_map.insert(token);
+    }
+    if let Some(raw) = extensions.get::<RawToken>() {
+        attr_map.insert(raw.clone());
     }
 
     Ok(attr_map)
@@ -281,63 +542,213 @@ pub(crate) fn log_server_error(status: &Status) {
     }
 }
 
-pub fn is_owner_or_admin(extensions: &Extensions, repository: RepositoryId) -> bool {
-    let user_permissions = user_permissions(extensions, repository);
-    user_permissions.contains(&"owner".to_string())
-        || user_permissions.contains(&"admin".to_string())
+/// What the caller's grants allow for administering a repository, before
+/// the recorded creator is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepositoryAdministration {
+    /// `owner` or `admin`; also `write` without a verified token, where there
+    /// is no identity to compare with the creator: every caller is
+    /// `<unknown>` while the recorded creator is whatever identity the client
+    /// sent at create.
+    Permitted,
+    /// `write`: permitted only to the recorded creator.
+    CreatorOnly,
+    Denied,
+    /// The caller's enumerated grants do not reach the repository at all. A
+    /// handler whose refusal would tell an existing repository from a missing
+    /// one answers this as the missing one.
+    Unreachable,
 }
 
-pub fn can_obliterate(extensions: &Extensions, repository: RepositoryId) -> bool {
-    user_permissions(extensions, repository).contains(&"obliterate".to_string())
+impl RepositoryAdministration {
+    pub fn permits(self, creator: &str, user_id: &str) -> bool {
+        match self {
+            Self::Permitted => true,
+            Self::CreatorOnly => creator == user_id,
+            Self::Denied | Self::Unreachable => false,
+        }
+    }
 }
 
-pub fn can_admin_lock(extensions: &Extensions, repository: RepositoryId) -> bool {
-    has_required_permission(extensions, repository, "migrate")
-}
-
-pub fn get_matching_permissions(
+/// Answered from the grants the partition-access layer enumerated for
+/// `repository` when the request carries them, else from one enumeration,
+/// else per action. `Err` when a check failed rather than denied.
+pub async fn repository_administration(
+    authorizer: &Arc<dyn RepositoryAuthorizer>,
     extensions: &Extensions,
     repository: RepositoryId,
-) -> Vec<ResourcePermission> {
-    let user_resources = resources_from_token(get_authorization(extensions).ok());
-    let repository_to_match = format!("urc-{repository}");
-
-    user_resources
-        .into_iter()
-        .filter(|resource| resource.matches_repository(&repository_to_match))
-        .collect()
+) -> Result<RepositoryAdministration, Status> {
+    let token = get_verified_token(extensions);
+    let enumerated;
+    let grants = if let Some(grants) = extensions
+        .get::<PartitionGrants>()
+        .filter(|grants| grants.repository_id == repository)
+    {
+        Some(&grants.grants)
+    } else {
+        match authorizer.granted_actions(token.as_ref(), repository).await {
+            Ok(grants) => enumerated = grants,
+            Err(status) if is_denial(&status) => return Ok(RepositoryAdministration::Denied),
+            Err(status) => return Err(status),
+        }
+        enumerated.as_ref()
+    };
+    if grants.is_some_and(|grants| !grants.reachable()) {
+        return Ok(RepositoryAdministration::Unreachable);
+    }
+    let permits = async |action| {
+        permits_with(&**authorizer, grants, token.as_ref(), repository, action).await
+    };
+    Ok(
+        if permits(Action::Owner).await? || permits(Action::Admin).await? {
+            RepositoryAdministration::Permitted
+        } else if !permits(Action::Write).await? {
+            RepositoryAdministration::Denied
+        } else if token.is_none() {
+            RepositoryAdministration::Permitted
+        } else {
+            RepositoryAdministration::CreatorOnly
+        },
+    )
 }
 
-pub fn has_required_permission(
+/// Whether `user_id` may administer `repository`, recorded as created by
+/// `creator`, per [`RepositoryAdministration`]. `Err` when a check failed
+/// rather than denied.
+pub async fn may_administer_repository(
+    authorizer: &Arc<dyn RepositoryAuthorizer>,
     extensions: &Extensions,
-    repository_to_check: RepositoryId,
-    permission_to_check: &str,
-) -> bool {
-    get_matching_permissions(extensions, repository_to_check)
-        .into_iter()
-        .any(|resource_permission| {
-            resource_permission
-                .permission
-                .contains(&permission_to_check.to_string())
+    repository: RepositoryId,
+    creator: &str,
+    user_id: &str,
+) -> Result<bool, Status> {
+    Ok(
+        repository_administration(authorizer, extensions, repository)
+            .await?
+            .permits(creator, user_id),
+    )
+}
+
+/// The metadata of `repository`, refused with `not_found` where the repository or its metadata
+/// doesn't exist. Reads only, so it does not repair the name mapping and may run before the
+/// caller is authorized.
+pub async fn read_repository_metadata(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+) -> Result<lore_revision::metadata::Metadata, Status> {
+    let not_found = || Status::not_found("Repository does not exist");
+    let internal = |err: &dyn std::fmt::Display| {
+        Status::internal(format!("Failed to read repository metadata: {err}"))
+    };
+    let hash = lore_revision::repository::metadata_hash(repository.clone())
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            if err.is_not_found() || err.is_repository_not_found() || err.is_address_not_found() {
+                not_found()
+            } else {
+                internal(err)
+            }
+        })?;
+    lore_revision::metadata::Metadata::deserialize(repository, hash)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            if err.is_not_found() || err.is_address_not_found() {
+                not_found()
+            } else {
+                internal(err)
+            }
         })
 }
 
-pub fn user_permissions(extensions: &Extensions, repository: RepositoryId) -> Vec<String> {
-    let user_resources = resources_from_token(get_authorization(extensions).ok());
-    for resource in user_resources {
-        let resource_repository = resource
-            .resource_id
-            .strip_prefix("urc-")
-            .unwrap_or_default();
-        let resource_repository: RepositoryId = Context::from_str(resource_repository)
-            .unwrap_or_default()
-            .into();
-        if resource_repository == repository {
-            return resource.permission;
-        }
-    }
+/// The metadata blob `hash` names in `repository`, which a metadata write proposes to store,
+/// refused with `invalid_argument` where it doesn't read as metadata or [`refuse_doubled_keys`]
+/// refuses it.
+///
+/// Returns the read's future with the checks mapped onto its output, so it holds nothing beside
+/// the read.
+#[inline]
+pub fn read_proposed_metadata(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+    hash: Hash,
+) -> impl Future<Output = Result<lore_revision::metadata::Metadata, Status>> {
+    lore_revision::metadata::Metadata::deserialize(repository, hash).map(|read| {
+        let metadata = read.filter_slow_down()?.map_err(|err| {
+            warn_error_to_status(&err, |err| {
+                Status::invalid_argument(format!("failed to deserialize proposed metadata: {err}"))
+            })
+        })?;
+        refuse_doubled_keys(&metadata)?;
+        Ok(metadata)
+    })
+}
 
-    Vec::new()
+/// Refuses `metadata`, which a client offers to be stored, with `invalid_argument` where it holds
+/// a key more than once.
+pub fn refuse_doubled_keys(metadata: &lore_revision::metadata::Metadata) -> Result<(), Status> {
+    metadata
+        .check_unique_keys()
+        .map_err(|err| Status::invalid_argument(err.to_string()))
+}
+
+/// The creator recorded in `repository`'s metadata, read as [`read_repository_metadata`] reads.
+pub async fn repository_creator(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+) -> Result<String, Status> {
+    let metadata = read_repository_metadata(repository).await?;
+    metadata
+        .get_string(lore_revision::repository::CREATOR)
+        .map(str::to_string)
+        .warn_map_err(|err| Status::internal(format!("Failed to read repository metadata: {err}")))
+}
+
+/// Refuses with `permission_denied` unless the caller may administer
+/// `repository` or holds [`Action::SetProtected`]. The recorded creator is
+/// read only when the decision rests on it.
+pub async fn require_branch_protection_administration(
+    authorizer: &Arc<dyn RepositoryAuthorizer>,
+    extensions: &Extensions,
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+    user_id: &str,
+) -> Result<(), Status> {
+    if authorizer
+        .permits(extensions, repository.id, Action::SetProtected)
+        .await?
+    {
+        return Ok(());
+    }
+    let permitted = match repository_administration(authorizer, extensions, repository.id).await? {
+        RepositoryAdministration::Permitted => true,
+        RepositoryAdministration::CreatorOnly => repository_creator(repository).await? == user_id,
+        RepositoryAdministration::Denied | RepositoryAdministration::Unreachable => false,
+    };
+    if permitted {
+        Ok(())
+    } else {
+        info!(user_id, "Repository administration refused");
+        Err(Status::permission_denied(
+            "Not permitted to change branch protection",
+        ))
+    }
+}
+
+/// Whether the caller may perform `action` on the partition the request's
+/// metadata names, answered from the partition-access layer's grants when
+/// present. Denial is the uniform [`no_repository_access_status`].
+pub async fn require_action<T>(
+    authorizer: &Arc<dyn RepositoryAuthorizer>,
+    request: &tonic::Request<T>,
+    action: Action,
+) -> Result<(), Status> {
+    let repository = get_repository(request.metadata())?;
+    if authorizer
+        .permits(request.extensions(), repository, action)
+        .await?
+    {
+        Ok(())
+    } else {
+        Err(no_repository_access_status())
+    }
 }
 
 pub fn extract_correlation_id<B>(request: &tonic::Request<B>) -> Option<String> {
@@ -345,6 +756,14 @@ pub fn extract_correlation_id<B>(request: &tonic::Request<B>) -> Option<String> 
         Some(val) => val.to_str().map(|s| s.to_string()).ok(),
         None => None,
     }
+}
+
+pub fn extract_authorization_header<B>(request: &tonic::Request<B>) -> Option<String> {
+    request
+        .metadata()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .map(|s| s.to_string())
 }
 
 pub fn rpc_code_to_str(code: &Code) -> &'static str {
@@ -416,8 +835,9 @@ where
 
 /// Converts a [`HookError`] into a [`tonic::Status`].
 ///
-/// Maps [`StatusCode`] variants to their corresponding gRPC status codes.
-/// Non-rejection errors (timeout, panic, execution failure) map to `INTERNAL`.
+/// Maps [`StatusCode`] variants to their corresponding gRPC status codes. A
+/// timeout maps to `UNAVAILABLE`, so the client may retry. Other non-rejection
+/// errors (panic, execution failure) map to `INTERNAL`.
 pub fn hook_error_to_status(error: HookError) -> Status {
     match &error {
         HookError::Rejected {
@@ -429,427 +849,280 @@ pub fn hook_error_to_status(error: HookError) -> Status {
             StatusCode::InvalidArgument => Status::invalid_argument(message),
             StatusCode::Aborted => Status::aborted(message),
             StatusCode::Internal => Status::internal(message),
+            StatusCode::Unavailable => Status::unavailable(message),
         },
+        HookError::Timeout { .. } => Status::unavailable(error.to_string()),
         _ => Status::internal(error.to_string()),
     }
 }
 
-pub fn timeout_grpc<T>(
+pub fn no_repository_access_status() -> Status {
+    Status::permission_denied("Unauthorized")
+}
+
+/// What an authorization check answers with when its own bound elapses,
+/// wherever that check is made. A server condition rather than a denial, and
+/// worded apart from a handler timeout so that which of the two elapsed stays
+/// legible in logs and metrics.
+pub fn authorization_timeout_status() -> Status {
+    Status::deadline_exceeded("Authorization timeout exceeded")
+}
+
+/// Runs a request handler with a deadline.
+///
+/// At the deadline the handler is cancelled, not dropped: it runs on to its next cancellation
+/// check, so a write it has started is never cut off part way. A handler that still fails as
+/// cancelled reports the timeout as `DEADLINE_EXCEEDED`, unless its request was cancelled before
+/// the deadline, and one that completes regardless keeps its result.
+pub fn timeout_grpc<T, F>(duration: Duration, fut: F) -> TimeoutGrpc<F>
+where
+    F: Future<Output = Result<T, Status>>,
+{
+    TimeoutGrpc {
+        handler: fut,
+        sleep: sleep(duration),
+        duration,
+        deadline: None,
+        elapsed: false,
+    }
+}
+
+/// The future [`timeout_grpc`] returns. It holds the handler future once, in place.
+#[pin_project]
+pub struct TimeoutGrpc<F> {
+    #[pin]
+    handler: F,
+    #[pin]
+    sleep: Sleep,
     duration: Duration,
-    fut: impl Future<Output = Result<T, Status>>,
-) -> impl Future<Output = Result<T, Status>> {
-    timeout(duration, fut).map(|result| {
-        result.unwrap_or_else(|_| Err(Status::cancelled("Request handler timeout exceeded")))
-    })
+    /// The handler's cancellation: a child of the request's, made on first poll.
+    deadline: Option<Cancellation>,
+    elapsed: bool,
+}
+
+impl<T, F> Future for TimeoutGrpc<F>
+where
+    F: Future<Output = Result<T, Status>>,
+{
+    type Output = Result<T, Status>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let deadline = this.deadline.get_or_insert_with(|| {
+            request_cancellation().map_or_else(Cancellation::new, |request| request.child())
+        });
+        let handler = this.handler;
+        if let Poll::Ready(result) =
+            poll_with_request_cancellation(deadline.clone(), || handler.poll(cx))
+        {
+            return Poll::Ready(match result {
+                // The deadline fired first, so the timeout is reported even if the client has
+                // also gone: nobody receives the status then, but metrics and logs record it.
+                Err(status) if *this.elapsed && status.code() == Code::Cancelled => Err(
+                    Status::deadline_exceeded("Request handler timeout exceeded"),
+                ),
+                result => result,
+            });
+        }
+        // A request its client has already left has no deadline left to miss, so the client's
+        // own status stands. Only this future cancels `deadline` alone.
+        if !*this.elapsed && !deadline.is_cancelled() && this.sleep.poll(cx).is_ready() {
+            warn!(
+                timeout_ms = this.duration.as_millis(),
+                "Request handler timeout exceeded, cancelling"
+            );
+            *this.elapsed = true;
+            // Wakes the handler if it waits for cancellation, so it is polled again to see it.
+            deadline.cancel();
+        }
+        Poll::Pending
+    }
 }
 
 pub trait FilterSlowDownExt<T, E> {
     fn filter_slow_down(self) -> Result<Result<T, E>, Status>;
 }
 
-impl<T> FilterSlowDownExt<T, StateError> for Result<T, StateError> {
-    fn filter_slow_down(self) -> Result<Result<T, StateError>, Status> {
-        if let Err(err) = &self
-            && err.is_slow_down()
-        {
-            return Err(Status::resource_exhausted(err.to_string()));
-        }
-        Ok(self)
+/// Implements [`FilterSlowDownExt`] for error sets that declare a `SlowDown`
+/// variant: the backpressure signal becomes `RESOURCE_EXHAUSTED`, and every
+/// other outcome passes through for the caller to match on.
+macro_rules! impl_filter_slow_down {
+    ($($error:ty),+ $(,)?) => {
+        $(
+            impl<T> FilterSlowDownExt<T, $error> for Result<T, $error> {
+                fn filter_slow_down(self) -> Result<Result<T, $error>, Status> {
+                    if let Err(err) = &self
+                        && err.is_slow_down()
+                    {
+                        return Err(Status::resource_exhausted(err.to_string()));
+                    }
+                    Ok(self)
+                }
+            }
+        )+
+    };
+}
+
+impl_filter_slow_down!(
+    BranchError,
+    BranchMetadataError,
+    CommitError,
+    DiffError,
+    FindError,
+    ImmutableError,
+    LinkError,
+    MetadataError,
+    RepositoryError,
+    RepositoryMetadataError,
+    ScopeError,
+    StateError,
+    StoreError,
+);
+
+/// Fails with `CANCELLED` once the request being served has been cancelled, whether or not the
+/// caller has entered the request's execution context yet.
+///
+/// Call it only where returning leaves no partial write behind, as with
+/// [`lore_revision::runtime::check_cancelled`].
+pub fn check_request_cancelled() -> Result<(), Status> {
+    if request_is_cancelled() {
+        return Err(Status::cancelled(Cancelled.to_string()));
+    }
+    Ok(())
+}
+
+/// `stream`, ending once the request being served is cancelled rather than at its next message.
+pub fn until_request_cancelled<S: Stream>(stream: S) -> UntilCancelled<S> {
+    UntilCancelled {
+        stream,
+        cancellation: request_cancellation(),
+        waiting: None,
+        ended: false,
     }
 }
 
-impl<T> FilterSlowDownExt<T, MetadataError> for Result<T, MetadataError> {
-    fn filter_slow_down(self) -> Result<Result<T, MetadataError>, Status> {
-        if let Err(err) = &self
-            && err.is_slow_down()
-        {
-            return Err(Status::resource_exhausted(err.to_string()));
+/// The stream [`until_request_cancelled`] returns. Each poll reads the cancellation's flags
+/// before polling the inner stream, and only an inner stream that is waiting also waits on the
+/// cancellation, so a message costs no lock.
+#[pin_project]
+pub struct UntilCancelled<S> {
+    #[pin]
+    stream: S,
+    cancellation: Option<Cancellation>,
+    #[pin]
+    waiting: Option<lore_revision::runtime::CancellationWait>,
+    ended: bool,
+}
+
+impl<S: Stream> Stream for UntilCancelled<S> {
+    type Item = S::Item;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<S::Item>> {
+        let mut this = self.project();
+        if *this.ended {
+            return Poll::Ready(None);
         }
-        Ok(self)
+        if this
+            .cancellation
+            .as_ref()
+            .is_some_and(Cancellation::is_cancelled)
+        {
+            *this.ended = true;
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(item) = this.stream.poll_next(cx) {
+            *this.ended = item.is_none();
+            return Poll::Ready(item);
+        }
+        let Some(cancellation) = this.cancellation.as_ref() else {
+            return Poll::Pending;
+        };
+        if this.waiting.is_none() {
+            this.waiting.set(Some(cancellation.cancelled()));
+        }
+        if let Some(waiting) = this.waiting.as_pin_mut()
+            && waiting.poll(cx).is_ready()
+        {
+            *this.ended = true;
+            return Poll::Ready(None);
+        }
+        Poll::Pending
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub trait FilterCancelledExt<T, E> {
+    fn filter_cancelled(self) -> Result<Result<T, E>, Status>;
+}
 
-    #[test]
-    fn get_authorization_extracts_auth() {
-        let mut extensions = Extensions::new();
-        let test_authz_token = AuthorizationToken::default();
-        extensions.insert(test_authz_token.clone());
+/// Implements [`FilterCancelledExt`] for error sets that declare a `Cancelled` variant: an
+/// operation that stopped because nobody waits for it any more becomes `CANCELLED`, and every
+/// other outcome passes through for the caller to match on.
+macro_rules! impl_filter_cancelled {
+    ($($error:ty),+ $(,)?) => {
+        $(
+            impl<T> FilterCancelledExt<T, $error> for Result<T, $error> {
+                fn filter_cancelled(self) -> Result<Result<T, $error>, Status> {
+                    if let Err(err) = &self
+                        && err.is_cancelled()
+                    {
+                        return Err(Status::cancelled(err.to_string()));
+                    }
+                    Ok(self)
+                }
+            }
+        )+
+    };
+}
 
-        let authz_data = get_authorization(&extensions).ok().unwrap();
-        assert_eq!(authz_data, test_authz_token);
+impl_filter_cancelled!(
+    BranchError,
+    DiffError,
+    LinkError,
+    RepositoryError,
+    StateError
+);
+
+/// Converts a failed result into `Ok(None)` when `discard` accepts the error,
+/// and into a [`Status`] otherwise.
+///
+/// The failing path routes through [`FilterSlowDownExt::filter_slow_down`]
+/// first, so an error that carries its own status keeps it and only the
+/// remainder is reported as internal. A caller that can act on `None` keeps
+/// that path without also discarding the errors it cannot act on.
+pub fn none_or_status<T, E>(
+    result: Result<T, E>,
+    discard: impl FnOnce(&E) -> bool,
+) -> Result<Option<T>, Status>
+where
+    Result<T, E>: FilterSlowDownExt<T, E>,
+    E: std::error::Error,
+{
+    match result.filter_slow_down()? {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if discard(&err) => Ok(None),
+        Err(err) => Err(warn_error_to_status(&err, |err| {
+            Status::internal(err.to_string())
+        })),
+    }
+}
+
+/// Reads a revision hash out of a request's `signature` field, refusing a
+/// signature that is not a whole one.
+///
+/// A partial hash signature is a request the server cannot act on rather than a
+/// revision it looked for and did not find, so it is refused as
+/// `FAILED_PRECONDITION`: retrying it unchanged fails the same way.
+///
+/// An empty field is not a partial signature but an unset one, and is left to
+/// the zero hash its callers already handle.
+pub fn revision_signature(signature: Bytes) -> Result<Hash, Status> {
+    if !signature.is_empty() && signature.len() != size_of::<Hash>() {
+        return Err(Status::failed_precondition(format!(
+            "partial revision hash signature of {} byte(s) - give the whole {} byte signature, or a branch and revision number",
+            signature.len(),
+            size_of::<Hash>(),
+        )));
     }
 
-    #[test]
-    fn get_matching_permissions_includes_matched_repo_permissions() {
-        let mut extensions = Extensions::new();
-        let test_repository_id = "urc-0194b726b34e72b0b45550b88a967076".to_string();
-        let unrelated_repository_id = "urc-0192ae48ccf17060bc1ba9d04f6acb2f".to_string();
-        let mut test_authz_token = AuthorizationToken::default();
-
-        let test_resource_permission = ResourcePermission {
-            resource_id: test_repository_id.clone(),
-            permission: vec!["test_permission".to_string()],
-        };
-
-        test_authz_token.resources = Some(vec![test_resource_permission.clone()]);
-        extensions.insert(test_authz_token.clone());
-
-        let test_repository_context: RepositoryId =
-            Context::from_str(test_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-        let test_unrelated_repository_context: RepositoryId =
-            Context::from_str(unrelated_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-        let matched_resources = get_matching_permissions(&extensions, test_repository_context);
-        let no_matched_resources =
-            get_matching_permissions(&extensions, test_unrelated_repository_context);
-        assert_eq!(matched_resources, vec![test_resource_permission]);
-        assert_eq!(no_matched_resources, vec![]);
-    }
-
-    #[test]
-    fn get_matching_permissions_includes_wildcard_resource() {
-        let mut extensions = Extensions::new();
-        let test_repository_id = "urc-0194b726b34e72b0b45550b88a967076".to_string();
-        let unrelated_repository_id = "urc-0192ae48ccf17060bc1ba9d04f6acb2f".to_string();
-        let mut test_authz_token = AuthorizationToken::default();
-
-        let test_resource_permission = ResourcePermission {
-            resource_id: test_repository_id.clone(),
-            permission: vec!["test_permission".to_string()],
-        };
-        let test_wildcard_resource_permission = ResourcePermission {
-            resource_id: "urc-*".to_string().clone(),
-            permission: vec!["test_wildcard_permission".to_string()],
-        };
-
-        test_authz_token.resources = Some(vec![
-            test_resource_permission.clone(),
-            test_wildcard_resource_permission.clone(),
-        ]);
-        extensions.insert(test_authz_token.clone());
-
-        let test_repository_context: RepositoryId =
-            Context::from_str(test_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-        let test_unrelated_repository_context: RepositoryId =
-            Context::from_str(unrelated_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-        let matched_resources = get_matching_permissions(&extensions, test_repository_context);
-        let no_matched_resources =
-            get_matching_permissions(&extensions, test_unrelated_repository_context);
-        assert_eq!(
-            matched_resources,
-            vec![
-                test_resource_permission,
-                test_wildcard_resource_permission.clone()
-            ]
-        );
-        assert_eq!(
-            no_matched_resources,
-            vec![test_wildcard_resource_permission]
-        );
-    }
-
-    #[test]
-    fn finds_existing_matching_permission_with_regular_repo() {
-        let mut extensions = Extensions::new();
-        let test_repository_id = "urc-0194b726b34e72b0b45550b88a967076".to_string();
-        let unrelated_repository_id = "urc-0192ae48ccf17060bc1ba9d04f6acb2f".to_string();
-        let mut test_authz_token = AuthorizationToken::default();
-
-        let test_resource_permission = ResourcePermission {
-            resource_id: test_repository_id.clone(),
-            permission: vec![
-                "test_permission".to_string(),
-                "other_permission".to_string(),
-            ],
-        };
-
-        test_authz_token.resources = Some(vec![test_resource_permission.clone()]);
-        extensions.insert(test_authz_token.clone());
-
-        let test_repository_context: RepositoryId =
-            Context::from_str(test_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-        let test_unrelated_repository_context: RepositoryId =
-            Context::from_str(unrelated_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-
-        // user has test_permission for a given repo in their token
-        assert!(has_required_permission(
-            &extensions,
-            test_repository_context,
-            "test_permission"
-        ));
-        // user has other_permission for a given repo in their token
-        assert!(has_required_permission(
-            &extensions,
-            test_repository_context,
-            "other_permission"
-        ));
-        // user doesn't have test_permission2 for a given repo in their token
-        assert!(!has_required_permission(
-            &extensions,
-            test_repository_context,
-            "test_permission2"
-        ),);
-        // user doesn't have test_permission for an unrelated repository
-        assert!(!has_required_permission(
-            &extensions,
-            test_unrelated_repository_context,
-            "test_permission"
-        ),);
-        // user doesn't have other_permission for an unrelated repository
-        assert!(!has_required_permission(
-            &extensions,
-            test_unrelated_repository_context,
-            "other_permission"
-        ));
-    }
-
-    #[test]
-    fn finds_existing_matching_permission_with_wildcard_repo() {
-        let mut extensions = Extensions::new();
-        let test_repository_id = "urc-0194b726b34e72b0b45550b88a967076".to_string();
-        let unrelated_repository_id = "urc-0192ae48ccf17060bc1ba9d04f6acb2f".to_string();
-        let mut test_authz_token = AuthorizationToken::default();
-
-        let test_resource_permission = ResourcePermission {
-            resource_id: test_repository_id.clone(),
-            permission: vec![
-                "test_permission".to_string(),
-                "unique_permission".to_string(),
-            ],
-        };
-        let test_wildcard_resource_permission = ResourcePermission {
-            resource_id: "urc-*".to_string().clone(),
-            permission: vec![
-                "test_permission".to_string(),
-                "test_wildcard_permission".to_string(),
-                "another_wildcard_permission".to_string(),
-            ],
-        };
-
-        test_authz_token.resources = Some(vec![
-            test_resource_permission.clone(),
-            test_wildcard_resource_permission.clone(),
-        ]);
-        extensions.insert(test_authz_token.clone());
-
-        let test_repository_context: RepositoryId =
-            Context::from_str(test_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-        let test_unrelated_repository_context: RepositoryId =
-            Context::from_str(unrelated_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-
-        // user has test_permission for a given repo in their token
-        assert!(has_required_permission(
-            &extensions,
-            test_repository_context,
-            "test_permission"
-        ));
-        // user has unique_permission for a given repo in their token
-        assert!(has_required_permission(
-            &extensions,
-            test_repository_context,
-            "unique_permission"
-        ));
-        // user has test_wildcard_permission for a given repo — through the wildcard resource
-        assert!(has_required_permission(
-            &extensions,
-            test_repository_context,
-            "test_wildcard_permission"
-        ));
-        // user also has test_permission for an unrelated repository — through the wildcard resource
-        assert!(has_required_permission(
-            &extensions,
-            test_unrelated_repository_context,
-            "test_permission"
-        ));
-
-        // user doesn't have unique_permission for an unrelated repository
-        assert!(!has_required_permission(
-            &extensions,
-            test_unrelated_repository_context,
-            "unique_permission"
-        ));
-    }
-
-    #[test]
-    fn can_admin_lock_with_direct_permission_claim() {
-        let mut extensions = Extensions::new();
-        let test_repository_id = "urc-0194b726b34e72b0b45550b88a967076".to_string();
-        let unrelated_repository_id = "urc-0192ae48ccf17060bc1ba9d04f6acb2f".to_string();
-        let mut test_authz_token = AuthorizationToken::default();
-
-        let test_resource_permission = ResourcePermission {
-            resource_id: test_repository_id.clone(),
-            permission: vec!["test_permission".to_string(), "migrate".to_string()],
-        };
-
-        test_authz_token.resources = Some(vec![test_resource_permission.clone()]);
-        extensions.insert(test_authz_token.clone());
-
-        let test_repository_context: RepositoryId =
-            Context::from_str(test_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-        let test_unrelated_repository_context: RepositoryId =
-            Context::from_str(unrelated_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-
-        // as user has "migrate" permission for a given repo, they CAN admin lock that repo
-        assert!(can_admin_lock(&extensions, test_repository_context));
-
-        // as user doesn't have "migrate" permission for an unrelated repo, they CAN'T admin lock that repo
-        assert!(!can_admin_lock(
-            &extensions,
-            test_unrelated_repository_context
-        ));
-    }
-
-    #[test]
-    fn can_admin_lock_with_wildcard_permission_claim() {
-        let mut extensions = Extensions::new();
-        let test_repository_id = "urc-0194b726b34e72b0b45550b88a967076".to_string();
-        let unrelated_repository_id = "urc-0192ae48ccf17060bc1ba9d04f6acb2f".to_string();
-        let mut test_authz_token = AuthorizationToken::default();
-
-        let test_resource_permission = ResourcePermission {
-            resource_id: test_repository_id.clone(),
-            permission: vec!["test_permission".to_string(), "migrate".to_string()],
-        };
-
-        let test_wildcard_resource_permission = ResourcePermission {
-            resource_id: "urc-*".to_string().clone(),
-            permission: vec![
-                "migrate".to_string(),
-                "test_wildcard_permission".to_string(),
-            ],
-        };
-
-        test_authz_token.resources = Some(vec![
-            test_resource_permission.clone(),
-            test_wildcard_resource_permission.clone(),
-        ]);
-        extensions.insert(test_authz_token.clone());
-
-        let test_repository_context: RepositoryId =
-            Context::from_str(test_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-        let test_unrelated_repository_context: RepositoryId =
-            Context::from_str(unrelated_repository_id.strip_prefix("urc-").unwrap())
-                .unwrap()
-                .into();
-
-        // as user has "migrate" permission for a given repo, they CAN admin lock that repo
-        assert!(can_admin_lock(&extensions, test_repository_context));
-
-        // user doesn't have direct "migrate" permission for an unrelated repo
-        // but they have a wildcard token with "migrate", so they should be able to admin lock arbitrary repo
-        assert!(can_admin_lock(
-            &extensions,
-            test_unrelated_repository_context
-        ));
-    }
-
-    mod timeout_grpc_tests {
-        use std::time::Duration;
-
-        use super::*;
-
-        #[tokio::test]
-        async fn returns_ok_when_future_succeeds_within_timeout() {
-            let fut = async { Ok::<_, Status>(42) };
-            let result = timeout_grpc(Duration::from_secs(1), fut).await;
-            assert_eq!(result.unwrap(), 42);
-        }
-
-        #[tokio::test]
-        async fn preserves_original_error_when_future_fails_within_timeout() {
-            let fut = async { Err::<i32, _>(Status::not_found("missing")) };
-            let result = timeout_grpc(Duration::from_secs(1), fut).await;
-            let status = result.unwrap_err();
-            assert_eq!(status.code(), Code::NotFound);
-            assert_eq!(status.message(), "missing");
-        }
-
-        #[tokio::test]
-        async fn returns_cancelled_when_future_exceeds_timeout() {
-            let fut = async {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                Ok::<_, Status>(42)
-            };
-            let result = timeout_grpc(Duration::from_millis(10), fut).await;
-            let status = result.unwrap_err();
-            assert_eq!(status.code(), Code::Cancelled);
-            assert!(status.message().contains("timeout"));
-        }
-    }
-
-    mod filter_slow_down_tests {
-        use lore_base::error::SlowDown;
-
-        use super::*;
-
-        #[test]
-        fn state_ok_passes_through() {
-            let result: Result<i32, StateError> = Ok(42);
-            let filtered = result.filter_slow_down().unwrap();
-            assert_eq!(filtered.unwrap(), 42);
-        }
-
-        #[test]
-        fn state_slow_down_returns_resource_exhausted() {
-            let result: Result<i32, StateError> = Err(StateError::from(SlowDown));
-            let status = result.filter_slow_down().unwrap_err();
-            assert_eq!(status.code(), Code::ResourceExhausted);
-        }
-
-        #[test]
-        fn state_error_passes_through() {
-            let result: Result<i32, StateError> = Err(StateError::internal("other error"));
-            let filtered = result.filter_slow_down().unwrap();
-            let underlying_error = filtered.expect_err("Should be err");
-            assert!(!underlying_error.is_slow_down());
-        }
-
-        #[test]
-        fn metadata_ok_passes_through() {
-            let result: Result<i32, MetadataError> = Ok(42);
-            let filtered = result.filter_slow_down().unwrap();
-            assert_eq!(filtered.unwrap(), 42);
-        }
-
-        #[test]
-        fn metadata_slow_down_returns_resource_exhausted() {
-            let result: Result<i32, MetadataError> = Err(MetadataError::from(SlowDown));
-            let status = result.filter_slow_down().unwrap_err();
-            assert_eq!(status.code(), Code::ResourceExhausted);
-        }
-
-        #[test]
-        fn metadata_error_passes_through() {
-            let result: Result<i32, MetadataError> = Err(MetadataError::internal("other error"));
-            let filtered = result.filter_slow_down().unwrap();
-            let underlying_error = filtered.expect_err("Should be err");
-            assert!(!underlying_error.is_slow_down());
-        }
-    }
+    Ok(Hash::from(signature))
 }

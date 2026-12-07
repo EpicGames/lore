@@ -1,0 +1,388 @@
+// SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-License-Identifier: MIT
+//! The cancellation of the call a task serves, which the code it runs checks to stop early.
+//!
+//! The cancellation is carried on the call's [`LORE_CONTEXT`] value, whose type the crate that
+//! defines it names. That crate registers how to find the cancellation in it with
+//! [`find_context_cancellation_with`].
+use std::any::Any;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
+use std::task::Context;
+use std::task::Poll;
+use std::task::ready;
+
+use pin_project::pin_project;
+use tokio::sync::Notify;
+use tokio::sync::futures::OwnedNotified;
+use tokio_util::sync::CancellationToken;
+use tokio_util::sync::WaitForCancellationFutureOwned;
+
+use crate::error::Cancelled;
+use crate::runtime::LORE_CONTEXT;
+
+/// Finds the cancellation a [`LORE_CONTEXT`] value carries.
+pub type ContextCancellation = fn(&(dyn Any + Send + Sync)) -> Option<&Cancellation>;
+
+static CONTEXT_CANCELLATION: OnceLock<ContextCancellation> = OnceLock::new();
+
+/// Sets how the current call's cancellation is found in a [`LORE_CONTEXT`] value, for the crate
+/// that defines the value: this crate propagates the context without knowing its type.
+pub fn find_context_cancellation_with(find: ContextCancellation) {
+    CONTEXT_CANCELLATION.get_or_init(|| find);
+}
+
+/// Calls `read` with the cancellation of the call the current task serves, if anything can cancel
+/// it.
+fn with_current<T>(read: impl FnOnce(&Cancellation) -> T) -> Option<T> {
+    let find = CONTEXT_CANCELLATION.get()?;
+    LORE_CONTEXT
+        .try_with(|context| find(context.as_ref()).map(read))
+        .ok()
+        .flatten()
+}
+
+/// Fails once the current call has been cancelled.
+///
+/// Call it only where returning leaves no partial write behind: before an operation's first
+/// write, or between steps of read-only work. Never call it after a write that later steps must
+/// follow up, such as storing a branch's latest revision, which a notification has to report. A
+/// task inherits its spawner's context, so this also holds for code a spawned task runs.
+///
+/// Under a [`no_cancel`] guard it passes.
+#[cfg_attr(feature = "test-util", track_caller)]
+pub fn check_cancelled() -> Result<(), Cancelled> {
+    #[cfg(feature = "test-util")]
+    let site = std::panic::Location::caller();
+    let stops = with_current(|cancellation| {
+        #[cfg(feature = "test-util")]
+        test_util::at_check(cancellation, site);
+        cancellation.stops()
+    });
+    if stops.unwrap_or(false) {
+        Err(Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// The current call's cancellation, looked up once for a loop that checks it at every step.
+#[derive(Clone, Debug, Default)]
+pub struct CancellationCheck(Option<Cancellation>);
+
+impl CancellationCheck {
+    /// The cancellation of the call the current task serves. Nothing cancels it outside a call.
+    pub fn current() -> Self {
+        Self(current_cancellation())
+    }
+
+    /// Fails once the call has been cancelled, under the same rules as [`check_cancelled`].
+    #[cfg_attr(feature = "test-util", track_caller)]
+    pub fn check(&self) -> Result<(), Cancelled> {
+        let Some(cancellation) = &self.0 else {
+            return Ok(());
+        };
+        #[cfg(feature = "test-util")]
+        test_util::at_check(cancellation, std::panic::Location::caller());
+        if cancellation.stops() {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// The current call's cancellation, if anything can cancel it.
+pub fn current_cancellation() -> Option<Cancellation> {
+    with_current(Cancellation::clone)
+}
+
+/// Marks the work of the current call as taking no cancel until the returned guard is dropped.
+///
+/// Every check of the call made after the guard is taken passes while it lives, in shared code
+/// and in the tasks spawned under the guard included, and every wait for its cancellation goes on
+/// waiting. Guards nest: the call takes a
+/// cancel again once each has been dropped. Outside a call that anything can cancel, the guard
+/// does nothing.
+pub fn no_cancel() -> NoCancel {
+    NoCancel(current_cancellation().inspect(|cancellation| {
+        cancellation.0.held.fetch_add(1, Ordering::Relaxed);
+    }))
+}
+
+/// Keeps the work of a call from taking a cancel while it lives. See [`no_cancel`].
+#[must_use = "the work takes a cancel again once the guard is dropped"]
+#[derive(Debug)]
+pub struct NoCancel(Option<Cancellation>);
+
+impl Drop for NoCancel {
+    fn drop(&mut self) {
+        if let Some(cancellation) = &self.0
+            && cancellation.0.held.fetch_sub(1, Ordering::SeqCst) == 1
+        {
+            fence(Ordering::SeqCst);
+            if let Some(released) = cancellation.0.released.get() {
+                released.notify_waiters();
+            }
+        }
+    }
+}
+
+/// Whether a call has been cancelled, and a way to wait until it is.
+///
+/// A check reads the count of [`no_cancel`] guards held on the cancellation, then one atomic flag
+/// per level: the call's own and those of the cancellations it was made a child of, and takes no
+/// lock. A guard applies to the cancellation it was taken on, not to its children. Code that waits
+/// for cancellation rather than polling for it waits on a token, made by the first wait, as most
+/// calls never wait. Cloning it shares the same cancellation.
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation(Arc<CancellationNode>);
+
+#[derive(Debug, Default)]
+struct CancellationNode {
+    cancelled: AtomicBool,
+    /// The [`NoCancel`] guards held on this cancellation.
+    held: AtomicU32,
+    /// Woken when the last [`NoCancel`] guard held on this cancellation is dropped. Made by the
+    /// first wait that finds a guard held, as waits under a guard are rare.
+    released: OnceLock<Arc<Notify>>,
+    parent: Option<Arc<CancellationNode>>,
+    /// Cancelled along with `cancelled` once it exists. A child's is a child of its parent's.
+    token: OnceLock<CancellationToken>,
+}
+
+impl CancellationNode {
+    fn token(&self) -> &CancellationToken {
+        let token = self.token.get_or_init(|| match &self.parent {
+            Some(parent) => parent.token().child_token(),
+            None => CancellationToken::new(),
+        });
+        // A cancel that ran before the token existed found no token to cancel. The fence pairs
+        // with the one in `cancel`, so one of the two sees the other's write.
+        fence(Ordering::SeqCst);
+        if self.cancelled.load(Ordering::Relaxed) {
+            token.cancel();
+        }
+        token
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+            || self
+                .parent
+                .as_deref()
+                .is_some_and(CancellationNode::is_cancelled)
+    }
+}
+
+impl Cancellation {
+    /// A cancellation that nothing has cancelled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A cancellation that is cancelled along with this one, and can also be cancelled alone.
+    pub fn child(&self) -> Self {
+        Self(Arc::new(CancellationNode {
+            parent: Some(self.0.clone()),
+            ..CancellationNode::default()
+        }))
+    }
+
+    /// Cancels this, and with it every cancellation that is a child of it.
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        if let Some(token) = self.0.token.get() {
+            token.cancel();
+        }
+    }
+
+    /// Whether this or a cancellation it is a child of has been cancelled, under a [`no_cancel`]
+    /// guard or not.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    /// Whether a check of this cancellation fails: it is cancelled, and no [`no_cancel`] guard is
+    /// held on it.
+    fn stops(&self) -> bool {
+        self.0.held.load(Ordering::Relaxed) == 0 && self.0.is_cancelled()
+    }
+
+    /// A token cancelled along with this cancellation, whether or not a [`no_cancel`] guard is
+    /// held on it, and that can also be cancelled alone.
+    pub fn child_token(&self) -> CancellationToken {
+        self.0.token().child_token()
+    }
+
+    /// Resolves once this is cancelled and no [`no_cancel`] guard is held on it.
+    #[cfg_attr(feature = "test-util", track_caller)]
+    pub fn cancelled(&self) -> CancellationWait {
+        #[cfg(feature = "test-util")]
+        test_util::at_check(self, std::panic::Location::caller());
+        CancellationWait {
+            cancellation: self.clone(),
+            token: self.0.token().clone().cancelled_owned(),
+            fired: false,
+            released: None,
+        }
+    }
+
+    /// Cancels this when the returned guard is dropped.
+    pub fn cancel_on_drop(self) -> CancelOnDrop {
+        CancelOnDrop(self)
+    }
+}
+
+/// The future of [`Cancellation::cancelled`].
+#[pin_project]
+pub struct CancellationWait {
+    cancellation: Cancellation,
+    #[pin]
+    token: WaitForCancellationFutureOwned,
+    /// Whether `token` has resolved.
+    fired: bool,
+    /// The wait for the last [`NoCancel`] guard to be dropped, once `token` has resolved while one
+    /// was held. Boxed, as only a wait under a guard makes it.
+    released: Option<Pin<Box<OwnedNotified>>>,
+}
+
+impl Future for CancellationWait {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        if !*this.fired {
+            ready!(this.token.poll(cx));
+            *this.fired = true;
+        }
+        loop {
+            if let Some(released) = this.released.as_mut() {
+                ready!(released.as_mut().poll(cx));
+                *this.released = None;
+            }
+            let node = &this.cancellation.0;
+            if node.held.load(Ordering::SeqCst) == 0 {
+                return Poll::Ready(());
+            }
+            let released = node.released.get_or_init(Arc::default).clone();
+            fence(Ordering::SeqCst);
+            let mut released = Box::pin(released.notified_owned());
+            released.as_mut().enable();
+            *this.released = Some(released);
+            if node.held.load(Ordering::SeqCst) == 0 {
+                return Poll::Ready(());
+            }
+        }
+    }
+}
+
+/// Cancels its [`Cancellation`] when dropped.
+#[derive(Debug)]
+pub struct CancelOnDrop(Cancellation);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// A sweep over the places a call can stop, for the tests that stop a call at each of them.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use std::panic::Location;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use parking_lot::Mutex;
+
+    use super::Cancellation;
+
+    /// Counts every check and every cancellable wait of the calls whose cancellation descends from
+    /// `within`, and at the `stop_at`th cancels the call it belongs to, so every other task of the
+    /// call sees the cancel as it would in production.
+    #[derive(Debug, Default)]
+    pub struct Sweep {
+        within: Cancellation,
+        stop_at: usize,
+        seen: AtomicUsize,
+        sites: Mutex<Vec<&'static Location<'static>>>,
+        stopped_at: Mutex<Option<&'static Location<'static>>>,
+    }
+
+    impl Sweep {
+        /// Where each check and wait counted so far was made, in the order counted.
+        pub fn sites(&self) -> Vec<&'static Location<'static>> {
+            self.sites.lock().clone()
+        }
+
+        /// Where the sweep cancelled the call, `None` where it counted fewer than `stop_at`.
+        pub fn stopped_at(&self) -> Option<&'static Location<'static>> {
+            *self.stopped_at.lock()
+        }
+    }
+
+    static SWEEP: Mutex<Option<Arc<Sweep>>> = Mutex::new(None);
+
+    /// Whether a sweep runs, read before [`SWEEP`]'s lock so a check outside a sweep takes none.
+    static SWEEPING: AtomicBool = AtomicBool::new(false);
+
+    /// Starts a sweep over the calls whose cancellation descends from `within`, which cancels at
+    /// the `stop_at`th check or wait, and only counts where `stop_at` is zero. Ends the sweep
+    /// before it.
+    pub fn start_sweep(within: &Cancellation, stop_at: usize) -> Arc<Sweep> {
+        let sweep = Arc::new(Sweep {
+            within: within.clone(),
+            stop_at,
+            ..Sweep::default()
+        });
+        *SWEEP.lock() = Some(sweep.clone());
+        SWEEPING.store(true, Ordering::Release);
+        sweep
+    }
+
+    /// Ends the sweep, after which no check is counted.
+    pub fn end_sweep() {
+        SWEEPING.store(false, Ordering::Release);
+        *SWEEP.lock() = None;
+    }
+
+    /// Counts a check or wait at `site` of `cancellation`, and cancels it where it is the one the
+    /// sweep stops at.
+    pub(crate) fn at_check(cancellation: &Cancellation, site: &'static Location<'static>) {
+        if !SWEEPING.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(sweep) = SWEEP.lock().clone() else {
+            return;
+        };
+        if !descends_from(cancellation, &sweep.within) {
+            return;
+        }
+        sweep.sites.lock().push(site);
+        if sweep.seen.fetch_add(1, Ordering::Relaxed) + 1 == sweep.stop_at {
+            *sweep.stopped_at.lock() = Some(site);
+            cancellation.cancel();
+        }
+    }
+
+    /// Whether `cancellation` is `ancestor` or a child of it, at any depth.
+    fn descends_from(cancellation: &Cancellation, ancestor: &Cancellation) -> bool {
+        let mut node = Some(&cancellation.0);
+        while let Some(current) = node {
+            if Arc::ptr_eq(current, &ancestor.0) {
+                return true;
+            }
+            node = current.parent.as_ref();
+        }
+        false
+    }
+}

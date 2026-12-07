@@ -6,6 +6,12 @@ pub mod repository_get;
 pub mod repository_list;
 pub mod repository_metadata_get;
 pub mod repository_metadata_set;
+pub mod repository_rename;
+pub mod scope_archive;
+pub mod scope_create;
+pub mod scope_get;
+pub mod scope_rename;
 pub mod service;
 
 mod record;
+pub(crate) mod scope;

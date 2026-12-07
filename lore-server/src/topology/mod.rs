@@ -20,8 +20,15 @@
 //!    - **A Built-in provider** (e.g. "fixed" uses `[topology.fixed])`
 //!    - **A Plugin based provider** (e.g. "consul" uses `[plugins.consul])`
 //!
+//! `[topology] self_address` names this server's own `address:port`, which every topology
+//! that can list the server leaves out of its peer list. The fixed and Consul topologies
+//! require it.
+//!
 
+#[cfg(not(feature = "test-util"))]
 mod composite;
+#[cfg(feature = "test-util")]
+pub mod composite;
 pub mod fixed;
 pub mod rotating_id_fixed;
 
@@ -33,6 +40,7 @@ use lore_base::error::PluginInitError;
 use lore_base::error::PluginNotFound;
 use lore_error_set::prelude::*;
 use lore_revision::cluster::peer::Locality;
+use lore_revision::cluster::self_address::SelfAddress;
 use lore_revision::cluster::topology::Topology;
 use serde::Deserialize;
 use tracing::info;
@@ -40,6 +48,7 @@ use tracing::info_span;
 use tracing::warn;
 
 use crate::plugins::PluginRegistry;
+use crate::plugins::TopologyPluginContext;
 use crate::topology::composite::CompositeTopology;
 use crate::topology::fixed::FixedTopology;
 use crate::topology::rotating_id_fixed::RotatingIdFixedTopology;
@@ -89,6 +98,13 @@ pub struct TopologySettings {
     ///
     /// See [`TopologyProvider`] for available options.
     pub provider: TopologyProvider,
+
+    /// This server's own internal address, as `address:port`. The fixed and Consul topologies
+    /// require it and leave the peer at this address and port out of their peer lists, and a
+    /// composite topology passes it to its sources. Read only from the outermost `[topology]`,
+    /// not from a composite topology's sources.
+    #[serde(default)]
+    pub self_address: Option<String>,
 
     /// Fixed topology configuration (built-in).
     #[serde(default)]
@@ -182,7 +198,8 @@ fn topology_config_error(
 /// # Returns
 ///
 /// Returns `Ok(Some(topology))` if topology was configured, `Ok(None)` if provider is `none`,
-/// or an error if configuration failed.
+/// or an error if configuration failed, including a `self_address` that is not a valid
+/// `address:port`, or that is missing for a fixed or Consul topology.
 ///
 /// # Example
 ///
@@ -197,6 +214,7 @@ fn topology_config_error(
 /// // Configure with no topology (single-node mode)
 /// let settings = TopologySettings {
 ///     provider: TopologyProvider::None,
+///     self_address: None,
 ///     fixed: None,
 ///     rotating_id_fixed: None,
 ///     composite: None,
@@ -220,6 +238,51 @@ pub fn configure_topology_with_registry(
         return Ok(None);
     };
 
+    let self_address = parse_self_address(settings.self_address.as_deref())?;
+    configure_topology(registry, settings, plugin_configs, self_address.as_ref())
+}
+
+/// Parses `[topology] self_address`, naming the setting and the value when it is not a valid
+/// `address:port`.
+fn parse_self_address(value: Option<&str>) -> Result<Option<SelfAddress>, ConfigureTopologyError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value.parse::<SelfAddress>() {
+        Ok(self_address) => Ok(Some(self_address)),
+        Err(error) => Err(topology_config_error(
+            "topology",
+            format!("[topology] self_address = \"{value}\" is not a valid address:port: {error}"),
+        )),
+    }
+}
+
+/// The `self_address` a `provider` topology requires, or an error that names the setting.
+///
+/// A fixed or Consul topology can list this server, and without `self_address` the server
+/// would treat itself as a peer with no sign of it.
+fn require_self_address<'a>(
+    provider: &str,
+    self_address: Option<&'a SelfAddress>,
+) -> Result<&'a SelfAddress, ConfigureTopologyError> {
+    self_address.ok_or_else(|| {
+        topology_config_error(
+            "topology",
+            format!(
+                "[topology] self_address is required for the {provider} topology. \
+                Set it to this server's own address:port.",
+            ),
+        )
+    })
+}
+
+/// Configures the topology `settings` select, leaving out `self_address` from its peers.
+fn configure_topology(
+    registry: &PluginRegistry,
+    settings: &TopologySettings,
+    plugin_configs: &HashMap<String, toml::Value>,
+    self_address: Option<&SelfAddress>,
+) -> Result<Option<Arc<dyn Topology + Send + Sync>>, ConfigureTopologyError> {
     match &settings.provider {
         TopologyProvider::None => {
             info!("Topology provider set to 'none', running in single-node mode");
@@ -227,12 +290,13 @@ pub fn configure_topology_with_registry(
         }
         TopologyProvider::Fixed => {
             // Fixed topology is built-in - handle directly, not via plugin
-            configure_fixed_topology(settings)
+            configure_fixed_topology(settings, require_self_address("fixed", self_address)?)
         }
         TopologyProvider::RotatingIdFixed => configure_rotating_id_fixed_topology(settings),
         TopologyProvider::Consul => {
             // Consul uses the plugin system exclusively
             let plugin_name = settings.provider.plugin_name().unwrap_or_default();
+            let self_address = require_self_address(plugin_name, self_address)?;
             let plugin_config = plugin_configs.get(plugin_name);
 
             let Some(config) = plugin_config else {
@@ -251,13 +315,17 @@ pub fn configure_topology_with_registry(
                 "Using topology plugin with configuration from [plugins.{}]", plugin_name
             );
 
+            let context = TopologyPluginContext {
+                self_address: self_address.clone(),
+            };
             let topology = registry
-                .create_topology(plugin_name, config)
+                .create_topology(plugin_name, config, &context)
                 .forward::<ConfigureTopologyError>("creating topology plugin")?;
             Ok(Some(topology))
         }
         TopologyProvider::Composite => {
-            let composite = configure_composite_topology(registry, settings, plugin_configs)?;
+            let composite =
+                configure_composite_topology(registry, settings, plugin_configs, self_address)?;
             Ok(Some(composite))
         }
     }
@@ -267,6 +335,7 @@ fn configure_composite_topology(
     registry: &PluginRegistry,
     settings: &TopologySettings,
     plugin_configs: &HashMap<String, toml::Value>,
+    self_address: Option<&SelfAddress>,
 ) -> Result<Arc<CompositeTopology>, ConfigureTopologyError> {
     if let Some(settings) = &settings.composite {
         let root_span = info_span!("composite_topology_settings");
@@ -283,8 +352,14 @@ fn configure_composite_topology(
             let source_span = info_span!("source", provider = source_provider);
             let _source_guard = source_span.enter();
 
+            if source_settings.self_address.is_some() {
+                warn!(
+                    setting = "topology.composite.sources.self_address",
+                    "Ignoring self_address in a composite topology source; set [topology] self_address instead"
+                );
+            }
             let source =
-                configure_topology_with_registry(registry, Some(source_settings), plugin_configs)?;
+                configure_topology(registry, source_settings, plugin_configs, self_address)?;
             if let Some(source) = source {
                 sources.push(source);
             } else {
@@ -305,12 +380,13 @@ fn configure_composite_topology(
 /// Fixed topology is handled directly without going through the plugin system.
 fn configure_fixed_topology(
     settings: &TopologySettings,
+    self_address: &SelfAddress,
 ) -> Result<Option<Arc<dyn Topology + Send + Sync>>, ConfigureTopologyError> {
     // Try predefined format ([topology.fixed])
     if let Some(fixed_settings) = &settings.fixed {
         info!("Creating fixed topology from [topology.fixed] configuration");
 
-        let topology = FixedTopology::from_settings(fixed_settings);
+        let topology = FixedTopology::from_settings(fixed_settings, self_address);
         return Ok(Some(topology));
     }
 
@@ -337,383 +413,4 @@ fn configure_rotating_id_fixed_topology(
         "rotating_id_fixed",
         "No configuration found for Rotating Id Fixed topology",
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use async_trait::async_trait;
-    use lore_base::lore_spawn;
-    use lore_base::runtime::LORE_CONTEXT;
-    use lore_revision::cluster::peer::PeerInfo;
-    use lore_revision::cluster::topology::RefreshLoopError;
-    use lore_revision::cluster::topology::Topology;
-    use tokio::sync::broadcast;
-
-    use super::*;
-    use crate::plugins::PluginError;
-    use crate::plugins::PluginRegistry;
-    use crate::plugins::traits::TopologyPluginFactory;
-    use crate::util::setup_test_execution;
-
-    #[test]
-    fn test_topology_provider_plugin_name() {
-        assert_eq!(TopologyProvider::None.plugin_name(), None);
-        assert_eq!(TopologyProvider::Consul.plugin_name(), Some("consul"));
-        // Fixed is built-in, returns None for plugin_name
-        assert_eq!(TopologyProvider::Fixed.plugin_name(), None);
-    }
-
-    #[test]
-    fn test_configure_topology_with_registry_none_provider() {
-        let registry = PluginRegistry::new();
-        let settings = TopologySettings {
-            provider: TopologyProvider::None,
-            fixed: None,
-            rotating_id_fixed: None,
-            composite: None,
-        };
-
-        let result =
-            configure_topology_with_registry(&registry, Some(&settings), &HashMap::default());
-        assert!(result.is_ok());
-        assert!(result.expect("should succeed").is_none());
-    }
-
-    #[test]
-    fn test_configure_topology_with_registry_no_settings() {
-        let registry = PluginRegistry::new();
-
-        let result = configure_topology_with_registry(&registry, None, &HashMap::default());
-        assert!(result.is_ok());
-        assert!(result.expect("should succeed").is_none());
-    }
-
-    #[test]
-    fn test_configure_topology_fixed_builtin_with_inline_config() {
-        // Fixed topology is now built-in, so it works without registering a plugin
-        let registry = PluginRegistry::new();
-
-        let settings = TopologySettings {
-            provider: TopologyProvider::Fixed,
-            fixed: Some(FixedTopologySettings {
-                peers: vec![PeerSettings {
-                    address: "192.168.1.10".to_string(),
-                    port: 9090,
-                    locality: Locality::SameRegion,
-                }],
-            }),
-            rotating_id_fixed: None,
-            composite: None,
-        };
-
-        // No plugin config - should use inline config
-        let result =
-            configure_topology_with_registry(&registry, Some(&settings), &HashMap::default());
-        assert!(result.is_ok());
-        assert!(result.expect("should succeed").is_some());
-    }
-
-    #[test]
-    fn test_configure_topology_fixed_no_config_fails() {
-        let registry = PluginRegistry::new();
-
-        let settings = TopologySettings {
-            provider: TopologyProvider::Fixed,
-            fixed: None,
-            rotating_id_fixed: None,
-            composite: None,
-        };
-
-        // No config at all should fail
-        let result =
-            configure_topology_with_registry(&registry, Some(&settings), &HashMap::default());
-        assert!(result.is_err());
-
-        let err = result.expect_err("should fail");
-        let config_err = err
-            .as_plugin_config_error()
-            .expect("should be PluginConfigError");
-        assert_eq!(config_err.plugin_name, "fixed");
-        assert!(config_err.message.contains("No configuration found"));
-    }
-
-    #[test]
-    fn test_configure_topology_rotating_fixed_builtin_with_inline_config() {
-        let registry = PluginRegistry::new();
-
-        let settings = TopologySettings {
-            provider: TopologyProvider::RotatingIdFixed,
-            rotating_id_fixed: Some(RotatingIdFixedTopologySettings {
-                peers: vec![PeerSettings {
-                    address: "192.168.1.10".to_string(),
-                    port: 9090,
-                    locality: Locality::SameRegion,
-                }],
-                rotation_interval_seconds: 1,
-            }),
-            fixed: None,
-            composite: None,
-        };
-
-        let result =
-            configure_topology_with_registry(&registry, Some(&settings), &HashMap::default())
-                .expect("should succeed");
-        assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_configure_topology_rotating_fixed_no_config_fails() {
-        let registry = PluginRegistry::new();
-
-        let settings = TopologySettings {
-            provider: TopologyProvider::RotatingIdFixed,
-            fixed: None,
-            rotating_id_fixed: None,
-            composite: None,
-        };
-
-        // No config at all should fail
-        let result =
-            configure_topology_with_registry(&registry, Some(&settings), &HashMap::default());
-        assert!(result.is_err());
-
-        let err = result.expect_err("should fail");
-        let config_err = err
-            .as_plugin_config_error()
-            .expect("should be PluginConfigError");
-        assert_eq!(config_err.plugin_name, "rotating_id_fixed");
-        assert!(config_err.message.contains("No configuration found"));
-    }
-
-    #[test]
-    fn test_configure_topology_consul_missing_plugin() {
-        let registry = PluginRegistry::new(); // Empty registry
-
-        let settings = TopologySettings {
-            provider: TopologyProvider::Consul,
-            fixed: None,
-            rotating_id_fixed: None,
-            composite: None,
-        };
-
-        let config: toml::Value =
-            toml::from_str("address = 'http://localhost:8500'").expect("valid toml");
-        let mut configs = HashMap::new();
-        configs.insert("consul".to_string(), config);
-
-        let result = configure_topology_with_registry(&registry, Some(&settings), &configs);
-        assert!(result.is_err());
-
-        let err = result.expect_err("should fail");
-        let not_found = err.as_plugin_not_found().expect("should be PluginNotFound");
-        assert_eq!(not_found.plugin_name, "consul");
-    }
-
-    #[test]
-    fn test_configure_topology_consul_missing_config() {
-        let registry = PluginRegistry::new();
-
-        let settings = TopologySettings {
-            provider: TopologyProvider::Consul,
-            fixed: None,
-            rotating_id_fixed: None,
-            composite: None,
-        };
-
-        // No plugin config should fail with appropriate error
-        let result =
-            configure_topology_with_registry(&registry, Some(&settings), &HashMap::default());
-        assert!(result.is_err());
-
-        let err = result.expect_err("should fail");
-        let config_err = err
-            .as_plugin_config_error()
-            .expect("should be PluginConfigError");
-        assert_eq!(config_err.plugin_name, "consul");
-        assert!(config_err.message.contains("[plugins.consul]"));
-    }
-
-    #[test]
-    fn test_topology_settings_deserialization() {
-        let config_str = r#"
-            provider = "fixed"
-        "#;
-
-        let settings: TopologySettings = toml::from_str(config_str).expect("valid toml");
-        assert_eq!(settings.provider, TopologyProvider::Fixed);
-        assert!(settings.fixed.is_none());
-    }
-
-    #[test]
-    fn test_topology_settings_deserialization_with_fixed_config() {
-        let config_str = r#"
-            provider = "fixed"
-
-            [fixed]
-            peers = [
-                { address = "192.168.1.10", port = 9090, locality = "SameRegion" },
-                { address = "192.168.1.11", port = 9091, locality = "OtherRegion" },
-            ]
-        "#;
-
-        let settings: TopologySettings = toml::from_str(config_str).expect("valid toml");
-        assert_eq!(settings.provider, TopologyProvider::Fixed);
-        assert!(settings.fixed.is_some());
-
-        let fixed = settings.fixed.as_ref().expect("should have fixed");
-        assert_eq!(fixed.peers.len(), 2);
-        assert_eq!(fixed.peers[0].address, "192.168.1.10");
-        assert_eq!(fixed.peers[0].port, 9090);
-    }
-
-    mod composite {
-        use super::*;
-
-        #[derive(Debug)]
-        struct StubTopology {
-            sender: broadcast::Sender<HashSet<PeerInfo>>,
-        }
-
-        impl StubTopology {
-            fn new() -> Self {
-                let (sender, _) = broadcast::channel(1);
-                Self { sender }
-            }
-        }
-
-        #[async_trait]
-        impl Topology for StubTopology {
-            fn supports_refresh_loop(&self) -> bool {
-                false
-            }
-
-            async fn refresh_loop(self: Arc<Self>) -> Result<(), RefreshLoopError> {
-                Err(RefreshLoopError::internal("not supported"))
-            }
-
-            fn subscribe_to_peer_refreshes(
-                self: Arc<Self>,
-            ) -> broadcast::Receiver<HashSet<PeerInfo>> {
-                let subscriber = self.sender.subscribe();
-                let mut stub_peers = HashSet::new();
-                stub_peers.insert(PeerInfo {
-                    id: "stub_consul_peer".to_string(),
-                    address: "stub_consul_peer.example.com".to_string(),
-                    port: 1234,
-                    locality: Locality::SameRegion,
-                    metric_id: "stub_consul_peer".into(),
-                });
-                self.sender.send(stub_peers).expect("should not fail");
-                subscriber
-            }
-        }
-
-        struct StubConsulTopologyFactory;
-
-        impl TopologyPluginFactory for StubConsulTopologyFactory {
-            fn validate_config(&self, _config: &toml::Value) -> Result<(), PluginError> {
-                Ok(())
-            }
-
-            fn create(
-                &self,
-                _config: &toml::Value,
-            ) -> Result<Arc<dyn Topology + Send + Sync>, PluginError> {
-                Ok(Arc::new(StubTopology::new()))
-            }
-
-            fn name(&self) -> &'static str {
-                "consul"
-            }
-        }
-
-        #[tokio::test]
-        async fn test_configure_composite_with_rotating_id_fixed_and_consul() {
-            let execution = setup_test_execution();
-            LORE_CONTEXT
-                .scope(execution, async {
-                    let mut registry = PluginRegistry::new();
-                    registry.register_topology_plugin(Box::new(StubConsulTopologyFactory));
-
-                    let settings = TopologySettings {
-                        provider: TopologyProvider::Composite,
-                        fixed: None,
-                        rotating_id_fixed: None,
-                        composite: Some(CompositeTopologySettings {
-                            sources: vec![
-                                TopologySettings {
-                                    provider: TopologyProvider::RotatingIdFixed,
-                                    fixed: None,
-                                    rotating_id_fixed: Some(RotatingIdFixedTopologySettings {
-                                        peers: vec![PeerSettings {
-                                            address: "fixed.example.com".to_string(),
-                                            port: 41340,
-                                            locality: Locality::OtherRegion,
-                                        }],
-                                        rotation_interval_seconds: 300,
-                                    }),
-                                    composite: None,
-                                },
-                                TopologySettings {
-                                    provider: TopologyProvider::Consul,
-                                    fixed: None,
-                                    rotating_id_fixed: None,
-                                    composite: None,
-                                },
-                            ],
-                        }),
-                    };
-
-                    let consul_config: toml::Value = toml::from_str(
-                        r#"
-                        address = "http://consul.example.com:8500"
-                        service_name = "urc-server"
-                    "#,
-                    )
-                    .expect("valid toml");
-                    let mut plugin_configs = HashMap::new();
-                    plugin_configs.insert("consul".to_string(), consul_config);
-
-                    let result = configure_topology_with_registry(
-                        &registry,
-                        Some(&settings),
-                        &plugin_configs,
-                    )
-                    .expect("composite topology should configure successfully");
-                    let topology = result.expect("topology should be set");
-
-                    let mut receiver = topology.clone().subscribe_to_peer_refreshes();
-
-                    let loop_topology = topology.clone();
-                    let _task = lore_spawn!(async move {
-                        let _ = loop_topology.refresh_loop().await;
-                    });
-
-                    let mut last_peers: Option<HashSet<PeerInfo>> = None;
-                    // clear out the initial notifications from first time registrations
-                    // emitted by each fixed topology and get to a stable empty receive
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    while let Ok(peer) = receiver.try_recv() {
-                        last_peers = Some(peer);
-                    }
-                    let last_peers = last_peers.expect("last_peers should be set");
-                    assert_eq!(last_peers.len(), 2);
-
-                    last_peers
-                        .iter()
-                        .find(|p| p.id == "stub_consul_peer")
-                        .expect("missing stub_consul_peer");
-
-                    last_peers
-                        .iter()
-                        .find(|p| p.address == "fixed.example.com")
-                        .expect("missing stub_consul_peer");
-                })
-                .await;
-        }
-    }
 }

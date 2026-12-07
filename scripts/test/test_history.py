@@ -6,6 +6,7 @@ import time
 import pytest
 
 from lore import Lore
+from lore_parsers import parse_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,7 @@ def test_history(new_lore_repo):
     # Push changes
     repo.push()
     # Clone repository
-    clone = repo.clone(direct_file_io=True)
+    clone = repo.clone()
 
     # Add some more revisions
     for i in range(5):
@@ -84,8 +85,12 @@ def test_file_history_oneline(new_lore_repo):
         parts = line.split(maxsplit=1)
         assert len(parts) == 2, f"Expected 'revision message' format, got: {line}"
         revision_number, message = parts
-        assert revision_number.isdigit(), f"Revision should be numeric, got: {revision_number}"
-        assert len(message) > 0, f"Message should not be empty for revision {revision_number}"
+        assert revision_number.isdigit(), (
+            f"Revision should be numeric, got: {revision_number}"
+        )
+        assert len(message) > 0, (
+            f"Message should not be empty for revision {revision_number}"
+        )
 
     # Verify the messages match what we committed (newest first)
     parts = [line.split(maxsplit=1) for line in lines]
@@ -182,7 +187,7 @@ def test_history_only_branch(new_lore_repo):
         "Case 5: First entry (branch point) should match main head"
     )
 
-    # --- Case 6: Empty branch (no commits, anchor at branch point) ---
+    # --- Case 6: Empty branch (no revisions, anchor at branch point) ---
     repo.branch_create("empty-branch")
     repo.branch_switch("empty-branch")
 
@@ -211,6 +216,67 @@ def test_history_only_branch(new_lore_repo):
     assert branch_history[0].signature == main_head_signature, (
         "Case 8: Single entry should be the branch point (main head)"
     )
+
+
+@pytest.mark.smoke
+def test_history_branch_remote_fallback(new_lore_repo):
+    repo: Lore = new_lore_repo()
+
+    text_file = "text.txt"
+
+    # A couple of revisions on main so the branch has a branch point
+    for i in range(2):
+        with repo.open_file(text_file, "w+") as f:
+            f.write(f"Main content {i}\n")
+        repo.stage(scan=True)
+        repo.commit(f"Main commit {i + 1}", local=True)
+
+    repo.push()
+
+    # A branch that the clone below will only ever know from the remote
+    repo.branch_create("remote-only")
+    repo.branch_switch("remote-only")
+
+    for i in range(3):
+        with repo.open_file(text_file, "w+") as f:
+            f.write(f"Remote content {i}\n")
+        repo.stage(scan=True)
+        repo.commit(f"Remote commit {i + 1}", local=True)
+
+    repo.push()
+
+    remote_head = repo.history(branch="remote-only")[-1].signature
+
+    # The clone only syncs main, so it has no local history for "remote-only"
+    clone = repo.clone()
+
+    # --local pins the lookup to the local branch, which does not exist here
+    assert clone.history(branch="remote-only", local=True) == [], (
+        "--local should not fall back to the remote branch"
+    )
+
+    # Without a location flag the missing local branch falls back to the remote
+    fallback = clone.history(branch="remote-only")
+    assert fallback, "expected remote history for a branch missing locally"
+    assert fallback[-1].signature == remote_head
+    assert clone.history(branch="remote-only", remote=True)[-1].signature == remote_head
+
+    # `history --branch <name>` matches `branch switch <name>; history`
+    clone.branch_switch("remote-only")
+    assert [entry.signature for entry in clone.history()] == [
+        entry.signature for entry in fallback
+    ]
+
+    # Now that the branch exists locally the local tip wins over the remote tip
+    with clone.open_file(text_file, "w+") as f:
+        f.write("Local only content\n")
+    clone.stage(scan=True)
+    clone.commit("Local only commit", local=True)
+
+    local_head = clone.history(branch="remote-only")[-1].signature
+    assert local_head != remote_head, "expected the unpushed local revision"
+    assert clone.history(branch="remote-only", remote=True)[-1].signature == remote_head
+    assert clone.history(branch="remote-only", local=True)[-1].signature == local_head
 
 
 @pytest.mark.smoke
@@ -255,3 +321,165 @@ def test_history_date_filter(new_lore_repo):
     # A far-future timestamp should return nothing
     future_ts = (time.time_ns() // 1_000_000) + 99_999_999
     assert repo.history(date=future_ts) == []
+
+
+@pytest.mark.smoke
+def test_file_history_move_entry_carries_the_source_path(new_lore_repo):
+    """The move entry in a file's history must name the path the file moved
+    from. The path only shows up on the following entry, so a consumer reading
+    one entry cannot tell where the file came from without it."""
+    repo: Lore = new_lore_repo()
+
+    original_path = "original-file.txt"
+    moved_path = "renamed-file.txt"
+
+    with repo.open_file(original_path, "w+") as f:
+        f.write("Initial content\n")
+    repo.stage(scan=True)
+    repo.commit("Add the file", local=True)
+
+    repo.move(original_path, moved_path)
+    repo.file_stage_move(original_path, moved_path, offline=True)
+    repo.commit("Move the file", local=True)
+
+    output = repo.file_history(moved_path, json=True, offline=True)
+    entries = parse_jsonl(output, "fileHistory")
+
+    assert len(entries) >= 2, f"Expected the move and the add, got {entries}"
+    assert entries[0]["action"] == "move", (
+        f"The newest entry should be the move, got {entries[0]}"
+    )
+    assert entries[0]["path"] == moved_path, (
+        f"The move entry should be at {moved_path}, got {entries[0]}"
+    )
+    assert entries[0]["fromPath"] == original_path, (
+        f"The move entry should report fromPath={original_path!r}, got {entries[0]}"
+    )
+
+    # Only a move has a source path to report.
+    assert entries[1]["action"] == "add", (
+        f"The oldest entry should be the add, got {entries[1]}"
+    )
+    assert entries[1]["fromPath"] == "", (
+        f"The add entry must not report a source path, got {entries[1]}"
+    )
+
+    # The listing names both ends of the move, the add only its own path.
+    output = repo.file_history(moved_path, offline=True)
+    lines = [line.strip() for line in output.splitlines()]
+    assert f"V {original_path} -> {moved_path}" in lines, (
+        f"File history did not print the move source path, got:\n{output}"
+    )
+    assert f"A {original_path}" in lines, (
+        f"File history did not print the add entry, got:\n{output}"
+    )
+
+
+@pytest.mark.smoke
+def test_file_history_of_a_file_a_merge_brings_in_shows_the_merged_branch(new_lore_repo):
+    """A file another branch added and `lore branch merge` brings in has its history on that
+    branch: the revision that added it, and not the merge revision, which records the file as
+    merged. A revision committed on the merge revision keeps that history."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"base.txt": "base\n"}, offline=True)
+    repo.branch_create("feature", offline=True)
+    repo.write_commit_push("Add a file", {"feature.txt": "feature\n"}, offline=True)
+    added = repo.branch_info("feature").local_latest
+    repo.write_commit_push("Edit the file", {"feature.txt": "edited\n"}, offline=True)
+    edited = repo.branch_info("feature").local_latest
+    repo.branch_switch("main", offline=True)
+    repo.write_commit_push("Change main", {"base.txt": "main\n"}, offline=True)
+    repo.branch_merge("feature", message="Merge the feature", offline=True)
+
+    expected = [(edited, "keep"), (added, "add")]
+    entries = parse_jsonl(
+        repo.file_history("feature.txt", json=True, offline=True), "fileHistory"
+    )
+    assert [(entry["revision"], entry["action"]) for entry in entries] == expected, entries
+    repo.write_commit_push("Change main again", {"base.txt": "next\n"}, offline=True)
+    entries = parse_jsonl(
+        repo.file_history("feature.txt", json=True, offline=True), "fileHistory"
+    )
+    assert [(entry["revision"], entry["action"]) for entry in entries] == expected, entries
+
+
+@pytest.mark.smoke
+def test_file_history_of_a_file_a_cherry_pick_adds_starts_at_the_cherry_pick(new_lore_repo):
+    """A file `lore revision cherry-pick` adds has no history before the revision it commits,
+    though the revision records the add as merged: its history is that revision's add."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"base.txt": "base\n"}, offline=True)
+    repo.branch_create("feature", offline=True)
+    repo.write_commit_push("Add a file", {"picked.txt": "picked\n"}, offline=True)
+    picked = repo.branch_info("feature").local_latest
+    repo.branch_switch("main", offline=True)
+    repo.revision_cherry_pick(picked, message="Pick the file", offline=True)
+    revision = repo.branch_info("main").local_latest
+    assert revision != picked
+
+    entries = parse_jsonl(
+        repo.file_history("picked.txt", json=True, offline=True), "fileHistory"
+    )
+    assert [(entry["revision"], entry["action"]) for entry in entries] == [
+        (revision, "add")
+    ], entries
+
+
+def _delete_a_file_with_history(repo: Lore) -> None:
+    """Commits the add, an edit and the deletion of `old.txt`, which frees its node's slot for the
+    next file the tree adds, with the history of `old.txt` left in it."""
+    repo.write_commit_push("Add old", {"old.txt": "old\n"}, offline=True)
+    repo.write_commit_push("Edit old", {"old.txt": "edited\n"}, offline=True)
+    repo.remove_file("old.txt")
+    repo.stage(["old.txt"], offline=True)
+    repo.commit("Delete old", offline=True)
+
+
+@pytest.mark.smoke
+def test_file_history_of_a_merged_file_in_a_reused_slot_shows_its_own_history(new_lore_repo):
+    """A file `lore branch merge` brings in, in a node slot a deleted file freed, has the history of
+    the merged branch, and none of the deleted file's, at the merge revision and at a revision
+    committed on it."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"base.txt": "base\n"}, offline=True)
+    _delete_a_file_with_history(repo)
+    repo.branch_create("feature", offline=True)
+    repo.write_commit_push("Add a file", {"feature.txt": "feature\n"}, offline=True)
+    added = repo.branch_info("feature").local_latest
+    repo.branch_switch("main", offline=True)
+    repo.write_commit_push("Change main", {"base.txt": "main\n"}, offline=True)
+    repo.branch_merge("feature", message="Merge the feature", offline=True)
+
+    for next_content in ("next\n", None):
+        entries = parse_jsonl(
+            repo.file_history("feature.txt", json=True, offline=True), "fileHistory"
+        )
+        assert [(entry["revision"], entry["action"]) for entry in entries] == [
+            (added, "add")
+        ], entries
+        if next_content:
+            repo.write_commit_push("Change main again", {"base.txt": next_content}, offline=True)
+
+
+@pytest.mark.smoke
+def test_file_history_of_a_cherry_picked_file_in_a_reused_slot_starts_at_the_cherry_pick(
+    new_lore_repo,
+):
+    """A file `lore revision cherry-pick` adds, in a node slot a deleted file freed, has the add of
+    the revision it commits as its history, and none of the deleted file's."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"base.txt": "base\n"}, offline=True)
+    repo.branch_create("feature", offline=True)
+    repo.write_commit_push("Add a file", {"picked.txt": "picked\n"}, offline=True)
+    picked = repo.branch_info("feature").local_latest
+    repo.branch_switch("main", offline=True)
+    _delete_a_file_with_history(repo)
+    repo.revision_cherry_pick(picked, message="Pick the file", offline=True)
+    revision = repo.branch_info("main").local_latest
+
+    entries = parse_jsonl(
+        repo.file_history("picked.txt", json=True, offline=True), "fileHistory"
+    )
+    assert [(entry["revision"], entry["action"]) for entry in entries] == [
+        (revision, "add")
+    ], entries

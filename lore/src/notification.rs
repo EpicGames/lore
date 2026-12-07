@@ -4,15 +4,15 @@ use std::sync::Once;
 
 use lore_macro::LoreArgs;
 use lore_revision::interface::LoreGlobalArgs;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::call::repository_call_no_store;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(subscribe_local)]
 /// Arguments for subscribing to repository notifications (no parameters).
 pub struct LoreNotificationSubscribeArgs {}
@@ -28,7 +28,6 @@ pub struct LoreNotificationSubscribeArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -42,16 +41,19 @@ pub struct LoreNotificationSubscribeArgs {}
 /// | [`LoreEvent::NotificationBranchPushed`](crate::interface::LoreEvent::NotificationBranchPushed) | Emitted when a branch is pushed to (push notification) |
 /// | [`LoreEvent::NotificationResourceLocked`](crate::interface::LoreEvent::NotificationResourceLocked) | Emitted when a resource is locked (push notification) |
 /// | [`LoreEvent::NotificationResourceUnlocked`](crate::interface::LoreEvent::NotificationResourceUnlocked) | Emitted when a resource is unlocked (push notification) |
-pub async fn subscribe(
+/// | [`LoreEvent::NotificationRepositoryRenamed`](crate::interface::LoreEvent::NotificationRepositoryRenamed) | Emitted when the repository is renamed (push notification) |
+pub fn subscribe(
     globals: LoreGlobalArgs,
     args: LoreNotificationSubscribeArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, subscribe_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, subscribe_local)
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(unsubscribe_local)]
 /// Arguments for unsubscribing from repository notifications (no parameters).
 pub struct LoreNotificationUnsubscribeArgs {}
@@ -67,7 +69,6 @@ pub struct LoreNotificationUnsubscribeArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -76,12 +77,12 @@ pub struct LoreNotificationUnsubscribeArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::NotificationUnsubscribed`](crate::interface::LoreEvent::NotificationUnsubscribed) | Emitted when successfully unsubscribed from repository notifications |
-pub async fn unsubscribe(
+pub fn unsubscribe(
     globals: LoreGlobalArgs,
     args: LoreNotificationUnsubscribeArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, unsubscribe_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, unsubscribe_local)
 }
 
 static INITIALIZER: Once = Once::new();
@@ -97,22 +98,23 @@ async fn subscribe_local(
         lore_notification::initialize();
     });
 
+    let ended = crate::cancel::stopping(globals.cancel_token);
     repository_call_no_store(
         globals,
         callback,
         args,
         subscribe,
-        move |repository, _args| lore_revision::notification::subscribe(repository),
+        move |repository, _args| lore_revision::notification::subscribe(repository, ended),
     )
     .await
 }
 
 /// Unsubscribe to events for the repository.
-async fn unsubscribe_local(
+fn unsubscribe_local(
     globals: LoreGlobalArgs,
     args: LoreNotificationUnsubscribeArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_no_store(
         globals,
         callback,
@@ -120,5 +122,4 @@ async fn unsubscribe_local(
         unsubscribe,
         move |repository, _args| lore_revision::notification::unsubscribe(repository),
     )
-    .await
 }

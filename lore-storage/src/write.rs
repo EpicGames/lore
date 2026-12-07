@@ -1,22 +1,33 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use bytes::BytesMut;
 use dashmap::DashMap;
 use dashmap::Entry;
+use futures::FutureExt;
+use lore_base::types::KeyType;
 use lore_error_set::prelude::*;
 use lore_transport::StorageSession;
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zerocopy::FromZeros;
 
-use crate::STORE_RETRY_ATTEMPTS;
 use crate::compress::COMPRESSION_MODE;
 use crate::concurrency::file_count_limit_acquire;
+use crate::content::ContentHandle;
+use crate::content::ContentSource;
+use crate::content::VirtualContent;
+use crate::content::WindowRead;
 use crate::error::StorageError;
 use crate::errors::SlowDown;
 use crate::fragment_engine::write_fragmented;
@@ -24,11 +35,14 @@ use crate::fragment_flags::FragmentFlags;
 use crate::hash;
 use crate::immutable_store::ImmutableStore;
 use crate::immutable_store::StoreError;
+use crate::immutable_store::query_one;
+use crate::mutable_store::MutableStore;
 use crate::options::ReadOptions;
 use crate::options::WriteOptions;
 use crate::read::load_fragment;
+use crate::store_types::StoreGetData;
 use crate::store_types::StoreMatch;
-use crate::store_types::StoreQueryResult;
+use crate::store_types::StoreMatchResult;
 use crate::typed_bytes::TypedBytes;
 use crate::types::Address;
 use crate::types::Context;
@@ -36,17 +50,9 @@ use crate::types::Fragment;
 use crate::types::FragmentReference;
 use crate::types::Hash;
 use crate::types::Partition;
+use crate::write_stats::FragmentWriteStats;
+use crate::write_tracker::WriteContext;
 use crate::write_tracker::WriteTracker;
-
-fn store_retry() -> crate::Retry {
-    crate::retry(
-        50,
-        10_000,
-        *STORE_RETRY_ATTEMPTS.get_or_init(|| {
-            60 //default try 60 times
-        }),
-    )
-}
 
 /// Write a single raw fragment to the local store with retry backoff.
 pub async fn write_raw(
@@ -56,7 +62,7 @@ pub async fn write_raw(
     fragment: Fragment,
     payload: Option<Bytes>,
 ) -> Result<(), StorageError> {
-    let mut retry = store_retry();
+    let mut retry = crate::store_retry();
     loop {
         match store
             .clone()
@@ -78,14 +84,66 @@ pub async fn write_raw(
     }
 }
 
-// This map holds the set of unique (partition, address) pairs that are currently
-// in flight to be stored locally, and a token to wait for completion
-static STORE_IN_FLIGHT: OnceLock<DashMap<StoreInFlightKey, CancellationToken>> = OnceLock::new();
+/// Writes in flight, keyed by the store object, partition and address: each entry holds the token
+/// cancelled when its guard drops, landed or not, and the store object it writes, so that no other
+/// store object takes the object address its key holds while the entry exists.
+static STORE_IN_FLIGHT: OnceLock<DashMap<StoreInFlightKey, StoreInFlight>> = OnceLock::new();
 
+/// A write in flight: the token cancelled when its guard drops, and the store object it writes.
+struct StoreInFlight {
+    token: CancellationToken,
+    _store: Arc<dyn ImmutableStore>,
+}
+
+/// The store a single-flight writes or reads into, by the address of the store object.
+#[lore_macro::test_pub]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) struct FlightStore(std::num::NonZeroUsize);
+
+impl FlightStore {
+    /// The identity of `store`.
+    #[lore_macro::test_pub]
+    pub(crate) fn of(store: &dyn ImmutableStore) -> Self {
+        Self(std::ptr::NonNull::from(store).cast::<()>().addr())
+    }
+}
+
+/// A store object, partition and address: the key of a write in flight, and the association a
+/// read single-flight reads into.
+#[lore_macro::test_pub]
 #[derive(Clone, Eq, Hash, PartialEq)]
-pub struct StoreInFlightKey {
+pub(crate) struct StoreInFlightKey {
+    pub store: FlightStore,
     pub partition: Partition,
     pub address: Address,
+}
+
+impl StoreInFlightKey {
+    /// The key of `address` in `partition` of `store`.
+    fn of(store: &dyn ImmutableStore, partition: Partition, address: Address) -> Self {
+        Self {
+            store: FlightStore::of(store),
+            partition,
+            address,
+        }
+    }
+}
+
+/// Stores that have left [`STORE_IN_FLIGHT`], counted per bucket of addresses before each entry
+/// goes: a reader that read its bucket's count before a local probe that missed, and finds no
+/// entry afterwards, tells from the count whether a store may have landed in between.
+static STORES_LANDED: [AtomicU64; LANDED_BUCKETS] = [const { AtomicU64::new(0) }; LANDED_BUCKETS];
+const LANDED_BUCKETS: usize = 1024;
+
+fn landed_bucket(address: Address) -> &'static AtomicU64 {
+    let hash = address.hash.as_ref();
+    &STORES_LANDED[u16::from_le_bytes([hash[0], hash[1]]) as usize % LANDED_BUCKETS]
+}
+
+/// How many stores of addresses in `address`'s bucket have left [`STORE_IN_FLIGHT`].
+#[lore_macro::test_pub]
+pub(crate) fn stores_landed(address: Address) -> u64 {
+    landed_bucket(address).load(Ordering::SeqCst)
 }
 
 /// RAII guard that removes the in-flight entry and notifies waiters on drop.
@@ -95,22 +153,31 @@ pub struct StoreInFlightGuard {
 
 impl Drop for StoreInFlightGuard {
     fn drop(&mut self) {
+        // Before the entry goes, so a reader that finds it gone sees the count moved.
+        landed_bucket(self.key.address).fetch_add(1, Ordering::SeqCst);
+        #[cfg(feature = "test-util")]
+        crate::test_util::guard_midpoint(self.key.address, || {
+            STORE_IN_FLIGHT
+                .get()
+                .is_some_and(|in_flight| in_flight.contains_key(&self.key))
+        });
         if let Some(in_flight) = STORE_IN_FLIGHT.get()
-            && let Some((_, token)) = in_flight.remove(&self.key)
+            && let Some((_, flight)) = in_flight.remove(&self.key)
         {
             // Let waiters know we have finished the request that was in flight
-            token.cancel();
+            flight.token.cancel();
         }
     }
 }
 
-// Either returns a new in-flight token if request was not in flight, or waits for the request
-// to finish and then return none if already in-flight
+/// The guard of a write of `address` in `partition` of `store`, where no other write of it is in
+/// flight; otherwise waits for the one in flight to land and answers `None`.
 pub async fn stored_in_flight(
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
 ) -> Option<StoreInFlightGuard> {
-    match try_acquire_in_flight(partition, address) {
+    match try_acquire_in_flight(store, partition, address) {
         Ok(guard) => Some(guard),
         Err(token) => {
             token.cancelled().await;
@@ -119,70 +186,353 @@ pub async fn stored_in_flight(
     }
 }
 
-/// Non-blocking attempt to acquire the in-flight guard for `(partition, address)`.
+/// Non-blocking attempt to acquire the in-flight guard for `address` in `partition` of `store`.
 ///
-/// Returns `Ok(guard)` if no one else is currently writing this address — the
-/// caller becomes the leader and must drop the guard when the terminal store
-/// entry is written.
+/// Returns `Ok(guard)` if no one else is currently writing this address to this store — the
+/// caller becomes the leader and must drop the guard when the terminal store entry is written.
 ///
 /// Returns `Err(token)` if another task already holds the guard. The token is
 /// cancelled when that task drops its guard; callers that want to observe the
 /// leader's outcome should await the token and then query the store.
 pub fn try_acquire_in_flight(
+    store: &Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
 ) -> Result<StoreInFlightGuard, CancellationToken> {
-    let key = StoreInFlightKey { partition, address };
+    let key = StoreInFlightKey::of(store.as_ref(), partition, address);
     let in_flight = STORE_IN_FLIGHT.get_or_init(DashMap::new);
     // `DashMap::entry` is safe here as it is not held across any awaits and no other locks are acquired while held
     #[allow(clippy::disallowed_methods)]
     match in_flight.entry(key.clone()) {
-        Entry::Occupied(entry) => Err(entry.get().clone()),
+        Entry::Occupied(entry) => Err(entry.get().token.clone()),
         Entry::Vacant(entry) => {
-            entry.insert(CancellationToken::new());
+            entry.insert(StoreInFlight {
+                token: CancellationToken::new(),
+                _store: store.clone(),
+            });
             Ok(StoreInFlightGuard { key })
         }
     }
 }
 
-/// If another task is currently writing `(partition, address)` via the tracker
-/// path, wait for its cancellation token so subsequent reads observe the
-/// terminal store entry the leader produces. Returns immediately when no
-/// write is in flight.
-///
-/// Readers call this before hitting the store so a same-operation commit that
-/// dispatches a leader and then reads the just-written fragment back (e.g.,
-/// `weave_history` loading the delta block that `generate_delta_block` just
-/// handed to the tracker) doesn't race ahead of the background write.
-pub async fn wait_if_in_flight(partition: Partition, address: Address) {
-    let Some(in_flight) = STORE_IN_FLIGHT.get() else {
-        return;
-    };
-    let key = StoreInFlightKey { partition, address };
-    let token = in_flight.get(&key).map(|entry| entry.value().clone());
-    if let Some(token) = token {
-        token.cancelled().await;
-    }
+/// If another task is currently writing `address` in `partition` of `store`, wait for its
+/// cancellation token so subsequent reads observe the terminal store entry the leader produces,
+/// and answer true. Returns false immediately when no write is in flight. Looks for the write at
+/// the call, so the future holds none of the arguments.
+pub fn wait_if_in_flight(
+    store: &dyn ImmutableStore,
+    partition: Partition,
+    address: Address,
+) -> impl Future<Output = bool> + use<> {
+    let key = StoreInFlightKey::of(store, partition, address);
+    let token = STORE_IN_FLIGHT
+        .get()
+        .and_then(|in_flight| in_flight.get(&key).map(|entry| entry.value().token.clone()));
+    futures::future::OptionFuture::from(token.map(CancellationToken::cancelled_owned))
+        .map(|waited| waited.is_some())
 }
 
 /// Result of a [`store_fragment`] operation.
+///
+/// The stored representation is deliberately not reported. A dispatched write returns before its
+/// leader has compressed anything, so the only representation available at that point is the one
+/// the caller passed in, and handing that back says nothing the caller did not already know. What
+/// the caller cannot know is where the payload ended up, which is what this carries instead.
+///
+/// The two storage flags describe the state as of this call returning, so a dispatched write
+/// reports both as `false`: its leader has not run yet.
 pub struct StoreResult {
     pub address: Address,
-    pub fragment: Fragment,
+    /// Size of the uncompressed and reassembled content the address stands for. Invariant across
+    /// compression, chunking and deduplication, so it is the one size worth reporting.
+    pub size_content: u64,
+    /// Whether the local store holds the payload.
+    pub stored_local: bool,
+    /// Whether the payload reached durable storage.
+    pub stored_durable: bool,
+    /// Whether the content was already stored, so no upload was needed.
     pub deduplicated: bool,
+    /// Whether a `KeyType::Resolve` mapping was published in the same remote command that
+    /// uploaded the content. Only a write that asked to publish can set this, and only when it
+    /// performed the upload itself -- content already durable uploads nothing, so its key still
+    /// needs a mapping write of its own.
+    pub published: bool,
+}
+
+/// [`write_content`] plus publication of `key` as a `KeyType::Resolve` mapping to the content's
+/// hash — the write [`crate::read::read_resolved`] reads back.
+///
+/// The local store always receives both the content and the mapping. A `remote_session` also
+/// publishes them remotely — supplying one *is* the request to go remote, decided by the caller
+/// one layer up rather than by any flag in `flags`. Publication costs no round trip of its own
+/// where there is an upload for it to ride on; see [`write_resolved_content`] for the routing and
+/// [`publish_resolved_mapping`] for the case there is not.
+///
+/// The mapping is only published remotely once the content it names is there, so a key never
+/// resolves to content the server does not hold. A content upload that fails still leaves a
+/// successful local write: the remote leg is best-effort, so its failure is warned rather than
+/// returned, and the caller reads `stored_durable == false` to tell the difference. The local
+/// mapping is stored regardless, which is what makes the content readable back on this host.
+///
+/// An empty `buffer` **removes** the mapping rather than publishing one, which is the same
+/// operation with no content: the zero hash is the mutable store's tombstone, and
+/// [`crate::read::read_resolved`] already reports a zero resolved value as a miss. A delete
+/// clears the local mapping first, inverting the publish ordering: if the remote call then
+/// fails, the read falls through to the remote, which still holds the live mapping, rather than
+/// this store serving a mapping the server has already dropped.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_resolved(
+    store: Arc<dyn ImmutableStore>,
+    mutable: Arc<dyn MutableStore>,
+    partition: Partition,
+    key: Hash,
+    context: Context,
+    buffer: Bytes,
+    flags: WriteOptions,
+    remote_session: Option<Arc<StorageSession>>,
+    writes: WriteContext,
+) -> Result<StoreResult, StorageError> {
+    if key.is_zero() {
+        return Err(StorageError::internal(
+            "a zero key cannot be published; it is the mutable store's tombstone value",
+        ));
+    }
+
+    if flags.hash_only {
+        return Err(StorageError::internal(
+            "a resolved write publishes a mapping, so it cannot address content without storing it",
+        ));
+    }
+
+    if buffer.is_empty() {
+        return retract_resolved_mapping(mutable, partition, key, context, remote_session).await;
+    }
+
+    let written = write_resolved_content(
+        store,
+        partition,
+        key,
+        context,
+        buffer,
+        flags,
+        remote_session.clone(),
+        writes,
+        None,
+    )
+    .await?;
+
+    publish_resolved_mapping(mutable, partition, key, written, remote_session).await
+}
+
+/// Store `buffer`, fusing a `KeyType::Resolve` mapping to `key` into whichever remote command
+/// carries the content's top-level fragment. The content half of [`write_resolved`], shared with
+/// [`write_resolved_from_file`] for a file small enough to become one fragment; the caller
+/// publishes the mapping afterwards.
+///
+/// Three routes, by what the content needs:
+/// - No session: nothing to fuse into, so an ordinary [`write_content`].
+/// - One fragment: a single `put_resolved` carrying content and mapping together — the case
+///   `write_resolved` exists for. The upload happens inside the ordinary write pipeline rather
+///   than after it, so the content is compressed once and the local store is written once,
+///   already carrying the durable flag and the `local_cache_priority` retention decision.
+/// - Fragmented: the leaves upload through the ordinary path and the mapping fuses into the
+///   upload of the fragment list's *root*, which is stored last — by then every leaf's placement
+///   is known, and a leaf that missed the remote withdraws the key on the way down. See
+///   [`FusedPublish`].
+///
+/// `permit` is the caller's memory reservation for `buffer`, or `None` to let the write reserve
+/// its own.
+#[allow(clippy::too_many_arguments)]
+async fn write_resolved_content(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    key: Hash,
+    context: Context,
+    buffer: Bytes,
+    flags: WriteOptions,
+    remote_session: Option<Arc<StorageSession>>,
+    writes: WriteContext,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Result<StoreResult, StorageError> {
+    if remote_session.is_none() {
+        return write_content(
+            store, partition, context, buffer, flags, None, writes, permit,
+        )
+        .await;
+    }
+
+    if buffer.len() <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
+        return write_content_publishing(
+            store,
+            partition,
+            context,
+            buffer,
+            flags,
+            remote_session,
+            writes,
+            permit,
+            key,
+        )
+        .await;
+    }
+
+    let size_content = buffer.len() as u64;
+    let publish = FusedPublish::new(key);
+    let (address, stored_local, stored_durable) = write_fragmented(
+        store,
+        partition,
+        context,
+        buffer,
+        flags,
+        remote_session,
+        writes,
+        permit,
+        Some(publish.clone()),
+    )
+    .await?;
+    Ok(StoreResult {
+        address,
+        size_content,
+        stored_local,
+        stored_durable,
+        deduplicated: false,
+        published: publish.published(),
+    })
+}
+
+/// Retract `key` — the publish with nothing to publish, shared by the empty buffer
+/// [`write_resolved`] takes and the empty file [`write_resolved_from_file`] takes.
+///
+/// The zero hash is the mutable store's tombstone, so removal is a store of it rather than a verb
+/// of its own. The local mapping is cleared *first*, inverting the publish ordering deliberately:
+/// if the remote call then fails, a read falls through to the remote — which still holds the live
+/// mapping — instead of this store answering with a mapping the server has already dropped.
+///
+/// `stored_local` is true because the local mapping is gone by the time this returns;
+/// `stored_durable` reports whether the remote was told, which only a caller that supplied a
+/// session can expect.
+async fn retract_resolved_mapping(
+    mutable: Arc<dyn MutableStore>,
+    partition: Partition,
+    key: Hash,
+    context: Context,
+    remote_session: Option<Arc<StorageSession>>,
+) -> Result<StoreResult, StorageError> {
+    let address = Address {
+        hash: Hash::default(),
+        context,
+    };
+    mutable
+        .store(partition, key, Hash::default(), KeyType::Resolve)
+        .await
+        .map_err(|err| {
+            StorageError::internal_with_context(err, "failed to remove local resolve mapping")
+        })?;
+    let mut remote_cleared = false;
+    if let Some(session) = remote_session {
+        session
+            .put_resolved(&key, address, Fragment::default(), None)
+            .await
+            .map_err(|err| crate::error::protocol_error_to_storage(err, address))?;
+        remote_cleared = true;
+    }
+    Ok(StoreResult {
+        address,
+        size_content: 0,
+        stored_local: true,
+        stored_durable: remote_cleared,
+        deduplicated: false,
+        published: false,
+    })
+}
+
+/// Publish `key` as a `KeyType::Resolve` mapping to the content `written` came to rest at — the
+/// tail both [`write_resolved`] and [`write_resolved_from_file`] end in, so a key published from a
+/// buffer and one published from a file are published under the same rules.
+///
+/// Remotely, the mapping is only written once the content it names is there. `published` already
+/// says the mapping rode along with the upload, so nothing more is owed; otherwise a durable
+/// upload earns a `mutable_store` of its own — the case content already on the server takes, since
+/// it uploads nothing for a key to ride on — and content that did not reach the remote earns
+/// nothing but a warning: a failed upload leaves a good local write, so refusing to publish is
+/// better than naming content the server does not hold. The caller reads `stored_durable` to tell
+/// the two apart, and `published` to tell whether the mapping cost a round trip of its own.
+///
+/// The local mapping is stored unconditionally: it is what makes the content readable back on this
+/// host, and it names content the local store took.
+async fn publish_resolved_mapping(
+    mutable: Arc<dyn MutableStore>,
+    partition: Partition,
+    key: Hash,
+    written: StoreResult,
+    remote_session: Option<Arc<StorageSession>>,
+) -> Result<StoreResult, StorageError> {
+    let address = written.address;
+
+    if let Some(session) = remote_session {
+        if written.published {
+            lore_base::lore_trace!("Key {key} published with the upload of {address}");
+        } else if written.stored_durable {
+            session
+                .mutable_store(key, address.hash, KeyType::Resolve)
+                .await
+                .map_err(|err| crate::error::protocol_error_to_storage(err, address))?;
+        } else {
+            lore_base::lore_warn!(
+                "Key {key} not published remotely: content {address} is not stored remotely"
+            );
+        }
+    }
+
+    mutable
+        .store(partition, key, address.hash, KeyType::Resolve)
+        .await
+        .map_err(|err| {
+            StorageError::internal_with_context(err, "failed to publish local resolve mapping")
+        })?;
+
+    Ok(written)
 }
 
 /// Put a fragment to a remote session with retry on `SlowDown`.
 ///
 /// Takes an owned `Arc<StorageSession>` so callers can spawn this into a
 /// background task (the returned future must be `'static`).
+/// [`remote_put_retry`] for the command that uploads a fragment and publishes `key` against it in
+/// one round trip. Same back-off, because a resolved write is throttled by the server exactly as
+/// an ordinary upload is.
+async fn remote_put_resolved_retry(
+    session: Arc<StorageSession>,
+    key: Hash,
+    address: Address,
+    fragment: Fragment,
+    payload: Option<Bytes>,
+) -> Result<(), StorageError> {
+    let mut retry = crate::store_retry();
+    loop {
+        match session
+            .put_resolved(&key, address, fragment, payload.clone())
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(ref e) if e.is_slow_down() => {
+                if !retry.wait().await {
+                    return Err(StorageError::from(SlowDown));
+                }
+            }
+            Err(err) => return Err(crate::error::protocol_error_to_storage(err, address)),
+        }
+    }
+}
+
+#[lore_macro::test_pub]
 async fn remote_put_retry(
     session: Arc<StorageSession>,
     address: Address,
     fragment: Fragment,
     payload: Option<Bytes>,
 ) -> Result<(), StorageError> {
-    let mut retry = store_retry();
+    let mut retry = crate::store_retry();
     loop {
         match session.put(address, fragment, payload.clone()).await {
             Ok(_) => return Ok(()),
@@ -198,27 +548,35 @@ async fn remote_put_retry(
 
 /// Unified fragment store: dedup -> load existing -> compress -> optional remote -> local store.
 ///
-/// When `remote_session` is `Some`, the session is used after compression to
-/// attempt a durable remote write via `session.put()`. The durable status
-/// affects the `PayloadStoredDurable` flag and whether the payload is cached
-/// locally (payload is always cached when not yet durable, as a safety net).
+/// When `remote_session` is `Some`, the fragment is made durable on the peer where
+/// possible, by duplicating an association the peer already holds or else by
+/// uploading the compressed payload. Durability affects the `PayloadStoredDurable`
+/// flag and whether the payload is cached locally. Until the fragment is durable,
+/// the payload is always cached locally so it isn't lost.
 ///
 /// For local-only storage, pass `None` for `remote_session`.
 ///
-/// When `tracker` is `Some`, the work after the synchronous dedup/pre-check is
-/// handed off to a background leader task owned by the tracker; the call
+/// When `writes` carries a tracker, the work after the synchronous dedup/pre-check
+/// is handed off to a background leader task owned by that tracker; the call
 /// returns as soon as the address and input fragment are known. If another
 /// task is already writing the same address, this call registers a lightweight
 /// follower future on the tracker that resolves once the leader finishes.
 ///
-/// When `tracker` is `None`, the work runs inline (backward-compatible
-/// synchronous behavior).
+/// Without a tracker the work runs inline (backward-compatible synchronous
+/// behavior). Counters on `writes` are reported into either way, including from
+/// the leader task, where compression and placement become known.
 ///
 /// `permit` is the caller-held memory permit associated with `buffer`. If a
 /// leader is spawned, the permit moves into the leader task; if the call
 /// becomes a follower or short-circuits, the permit is dropped immediately.
+///
+/// The remote is not asked first whether it holds the address ([`WriteOptions::remote_query`]):
+/// the content writes, such as [`write_content`], are what ask it.
+///
+/// Returns `store_fragment_publishing`'s future itself: a future of its own would hold the
+/// arguments again beside it.
 #[allow(clippy::too_many_arguments)]
-pub async fn store_fragment(
+pub fn store_fragment(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
@@ -226,66 +584,259 @@ pub async fn store_fragment(
     buffer: Bytes,
     cache_local: bool,
     remote_session: Option<Arc<StorageSession>>,
-    tracker: Option<Arc<WriteTracker>>,
+    writes: WriteContext,
     permit: Option<OwnedSemaphorePermit>,
-) -> Result<StoreResult, StorageError> {
-    if address.hash.is_zero() || buffer.is_empty() || fragment.size_payload == 0 {
-        return Err(StorageError::internal(
-            "zero size or zero hash buffers can not be stored",
-        ));
-    }
-    if (fragment.size_payload as usize) > crate::compress::FRAGMENT_SIZE_THRESHOLD {
-        return Err(StorageError::from(crate::errors::Oversized {
-            context: format!(
-                "fragment size_payload {} exceeds FRAGMENT_SIZE_THRESHOLD {} on store_fragment",
-                fragment.size_payload,
-                crate::compress::FRAGMENT_SIZE_THRESHOLD
-            ),
-        }));
-    }
-    if fragment.size_payload as usize != buffer.len() {
-        return Err(StorageError::internal(format!(
-            "store_fragment buffer length mismatch: buffer {} vs size_payload {}",
-            buffer.len(),
-            fragment.size_payload
-        )));
+) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    store_fragment_publishing(
+        store,
+        partition,
+        address,
+        fragment,
+        Payload::Shared(buffer),
+        FragmentOptions::new(cache_local, false),
+        remote_session,
+        writes,
+        permit,
+        None,
+    )
+}
+
+/// What [`WriteOptions`] asks of each fragment a write stores, in one byte: keeping its payload
+/// locally ([`WriteOptions::cache_local`]), and asking the remote first
+/// ([`WriteOptions::remote_query`]). One byte rather than a `bool` each, since every future that
+/// stores a fragment holds it for its whole life.
+#[derive(Clone, Copy)]
+pub(crate) struct FragmentOptions(u8);
+
+impl FragmentOptions {
+    const CACHE_LOCAL: u8 = 1;
+    const REMOTE_QUERY: u8 = 2;
+
+    /// Keep the payload locally where `cache_local`, and ask the remote first where
+    /// `remote_query`.
+    pub(crate) fn new(cache_local: bool, remote_query: bool) -> Self {
+        let cache_local = if cache_local { Self::CACHE_LOCAL } else { 0 };
+        let remote_query = if remote_query { Self::REMOTE_QUERY } else { 0 };
+        Self(cache_local | remote_query)
     }
 
-    let observer = tracker.clone();
-    let result = match tracker {
-        None => {
-            store_fragment_inline(
-                store,
-                partition,
-                address,
-                fragment,
-                buffer,
-                cache_local,
-                remote_session,
-                permit,
-            )
-            .await
+    /// What `flags` asks of each fragment.
+    pub(crate) fn of(flags: WriteOptions) -> Self {
+        Self::new(flags.cache_local(), flags.remote_query)
+    }
+
+    fn cache_local(self) -> bool {
+        self.0 & Self::CACHE_LOCAL != 0
+    }
+
+    fn remote_query(self) -> bool {
+        self.0 & Self::REMOTE_QUERY != 0
+    }
+}
+
+/// The payload a store writes: a buffer the stores and transports can keep, or content its caller
+/// lends for the store's duration.
+///
+/// Lent content is only read in place. The stores and transports take `Bytes` and receive the
+/// compressed payload, the payload loaded back from the local store, or a copy of the content.
+#[lore_macro::test_pub]
+pub(crate) enum Payload<'a> {
+    Shared(Bytes),
+    Lent(&'a [u8]),
+}
+
+impl Payload<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Payload::Shared(buffer) => buffer,
+            Payload::Lent(content) => content,
         }
-        Some(tracker) => {
+    }
+
+    /// A buffer the stores and transports can keep. Lent content is copied into one once, and the
+    /// payload holds that copy from then on.
+    #[lore_macro::test_pub]
+    fn share(&mut self) -> Bytes {
+        let buffer = match self {
+            Payload::Shared(buffer) => return buffer.clone(),
+            Payload::Lent(content) => Bytes::copy_from_slice(content),
+        };
+        *self = Payload::Shared(buffer.clone());
+        buffer
+    }
+
+    /// The payload as a buffer the stores and transports can keep, copying lent content.
+    #[lore_macro::test_pub]
+    fn into_shared(self) -> Bytes {
+        match self {
+            Payload::Shared(buffer) => buffer,
+            Payload::Lent(content) => Bytes::copy_from_slice(content),
+        }
+    }
+}
+
+/// A `KeyType::Resolve` mapping to publish in the same remote command that uploads a tree's
+/// top-level fragment, and the report of whether it got there.
+///
+/// One shared value threaded down the fragmentation recursion, rather than a parameter going down
+/// and a return field coming back: the key travels to whichever frame stores the root, and the
+/// answer has to travel back up through every frame in between — none of which has anything of its
+/// own to say about it.
+///
+/// A level **withdraws** the key instead of passing it on when it finds a child that did not reach
+/// the remote, so the frame that stores the root only ever fuses a key naming a tree the server
+/// holds whole. That is what makes the fusion safe: the root is stored last, and every descendant's
+/// placement is already known by the time it is.
+pub struct FusedPublish {
+    key: Hash,
+    published: AtomicBool,
+}
+
+impl FusedPublish {
+    /// A request to publish `key` with the upload of the tree's top-level fragment.
+    pub fn new(key: Hash) -> Arc<Self> {
+        Arc::new(Self {
+            key,
+            published: AtomicBool::new(false),
+        })
+    }
+
+    /// The key to fuse into the top-level fragment's upload.
+    pub(crate) fn key(&self) -> Hash {
+        self.key
+    }
+
+    /// Record that the upload carried the key, so the caller knows it owes no mapping write.
+    pub(crate) fn mark_published(&self) {
+        self.published.store(true, Ordering::Release);
+    }
+
+    /// Whether the key was published as part of an upload. False when the top-level fragment was
+    /// already durable — no upload happened for the key to ride on — or when a level withdrew the
+    /// key because the tree did not reach the remote whole.
+    pub fn published(&self) -> bool {
+        self.published.load(Ordering::Acquire)
+    }
+}
+
+/// [`store_fragment`] for the one fragment whose upload should also publish `publish` as a
+/// `KeyType::Resolve` mapping naming it: the single fragment of content that does not fragment, or
+/// the top-level fragment of a tree that does. `None` is an ordinary store.
+///
+/// A publishing write is never dispatched into the tracker, whatever the caller's `writes` says. A
+/// dispatched write returns before its leader has uploaded anything, so there would be no upload
+/// for the key to ride on and no placement to report — the two are incompatible by construction
+/// rather than by policy. It does take the in-flight guard, so concurrent writers of one address to
+/// one store collapse onto a single upload; a publishing write whose leader left the content durable reports
+/// `published = false` and its key follows as a `mutable_store`, the same round trip its own upload
+/// would have cost and none of the payload. A leader that left the content *not* durable — one
+/// writing locally, or one whose upload failed — cannot satisfy a publish, so this call uploads
+/// unguarded rather than inherit a placement it needs and the leader never wanted.
+///
+/// `StoreResult::published` is false whenever no upload of this call's own carried the key —
+/// content already durable, or another writer's upload deduplicated this one — so the caller still
+/// owes the key a mapping write of its own.
+///
+/// A lent payload is stored inline too, as the dispatched leader outlives the call.
+///
+/// `options` asks for the payload to be kept locally, and for the remote to be asked whether it
+/// holds the address before the payload is prepared, as [`WriteOptions::remote_query`] describes;
+/// see [`leader_body`].
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+pub(crate) fn store_fragment_publishing(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    fragment: Fragment,
+    buffer: Payload<'_>,
+    options: FragmentOptions,
+    remote_session: Option<Arc<StorageSession>>,
+    writes: WriteContext,
+    permit: Option<OwnedSemaphorePermit>,
+    publish: Option<Hash>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    async move {
+        if address.hash.is_zero() || buffer.as_slice().is_empty() || fragment.size_payload == 0 {
+            return Err(StorageError::internal(
+                "zero size or zero hash buffers can not be stored",
+            ));
+        }
+        if (fragment.size_payload as usize) > crate::compress::FRAGMENT_SIZE_THRESHOLD {
+            return Err(StorageError::from(crate::errors::Oversized {
+                context: format!(
+                    "fragment size_payload {} exceeds FRAGMENT_SIZE_THRESHOLD {} on store_fragment",
+                    fragment.size_payload,
+                    crate::compress::FRAGMENT_SIZE_THRESHOLD
+                ),
+            }));
+        }
+        if fragment.size_payload as usize != buffer.as_slice().len() {
+            return Err(StorageError::internal(format!(
+                "store_fragment buffer length mismatch: buffer {} vs size_payload {}",
+                buffer.as_slice().len(),
+                fragment.size_payload
+            )));
+        }
+
+        writes.count(|stats| stats.fragment_produced(&fragment));
+
+        let tracker = writes.tracker().cloned().filter(|_| publish.is_none());
+        let result = if let Some(tracker) = tracker
+            && let Payload::Shared(buffer) = buffer
+        {
             store_fragment_dispatched(
                 store,
                 partition,
                 address,
                 fragment,
                 buffer,
-                cache_local,
+                options,
                 remote_session,
                 &tracker,
+                &writes,
                 permit,
             )
             .await
-        }
-    };
+        } else {
+            store_fragment_inline(
+                store,
+                partition,
+                address,
+                fragment,
+                buffer,
+                options,
+                remote_session,
+                &writes,
+                permit,
+                publish,
+            )
+            .await
+        };
 
-    if let (Some(tracker), Ok(result)) = (observer, &result) {
-        tracker.notify_fragment(&result.fragment, result.deduplicated);
+        if let (Some(tracker), Ok(result)) = (writes.tracker(), &result) {
+            tracker.notify_fragment(&observed_fragment(fragment, result), result.deduplicated);
+        }
+        result
     }
-    result
+}
+
+/// The fragment to hand a write observer: the caller's representation, marked with where the
+/// payload ended up.
+///
+/// The representation has to come from the caller. An observer is only installed on a tracker, a
+/// tracker always dispatches, and a dispatched write reports before its leader compresses, so
+/// there is no stored representation to report yet.
+fn observed_fragment(fragment: Fragment, result: &StoreResult) -> Fragment {
+    let mut flags = fragment.flags;
+    if result.stored_local {
+        flags |= FragmentFlags::PayloadStoredLocal;
+    }
+    if result.stored_durable {
+        flags |= FragmentFlags::PayloadStoredDurable;
+    }
+    Fragment { flags, ..fragment }
 }
 
 /// Backward-compatible synchronous fragment store. Acquires the in-flight
@@ -293,99 +844,137 @@ pub async fn store_fragment(
 /// inline, and returns only after the terminal store entry is written.
 ///
 /// When `remote_session` is `None`, the in-flight machinery is bypassed entirely: it exists
-/// to coordinate concurrent uploads to the same address (so duplicate uploads collapse onto
-/// one wire call), which is moot for pure-local writes. Concurrent local writers may briefly
-/// do duplicate compression work, but the bucket-level write is content-addressed and
-/// idempotent. Items with no remote consult must not enter the dedup tracker.
-#[allow(clippy::too_many_arguments)]
-async fn store_fragment_inline(
+/// to coordinate concurrent uploads of the same address from one store (so duplicate uploads
+/// collapse onto one wire call), which is moot for pure-local writes. Concurrent local writers
+/// may briefly do duplicate compression work, but the bucket-level write is content-addressed
+/// and idempotent. Items with no remote consult must not enter the dedup tracker.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+fn store_fragment_inline(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
     fragment: Fragment,
-    buffer: Bytes,
-    cache_local: bool,
+    buffer: Payload<'_>,
+    options: FragmentOptions,
     remote_session: Option<Arc<StorageSession>>,
+    writes: &WriteContext,
     permit: Option<OwnedSemaphorePermit>,
-) -> Result<StoreResult, StorageError> {
-    let query = query_match_full(&store, partition, address).await;
-    let deduplicated = query.match_made != StoreMatch::MatchNone;
-    let (stored_local, stored_durable) = stored_flags(&query);
+    publish: Option<Hash>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    async move {
+        let query = resolve_or_absent(&store, partition, address).await;
+        let deduplicated = query.match_made != StoreMatch::MatchNone;
+        let (stored_local, stored_durable) = stored_flags(&query);
 
-    if is_fully_satisfied(
-        &query,
-        cache_local,
-        stored_local,
-        &remote_session,
-        stored_durable,
-    ) {
-        return Ok(StoreResult {
-            address,
-            fragment: query.fragment,
-            deduplicated: true,
-        });
-    }
+        if is_fully_satisfied(
+            &query,
+            options.cache_local(),
+            stored_local,
+            &remote_session,
+            stored_durable,
+        ) {
+            writes.count(|stats| stats.fragment_deduplicated(&fragment));
+            return Ok(StoreResult {
+                address,
+                size_content: fragment.size_content,
+                stored_local,
+                stored_durable,
+                deduplicated: true,
+                published: false,
+            });
+        }
 
-    // Local-only fast path: skip STORE_IN_FLIGHT entirely. No follower notification needed,
-    // no leader-token rendezvous — just compress+write inline.
-    if remote_session.is_none() {
-        let (_, final_fragment) = leader_body(
+        // Local-only fast path: skip STORE_IN_FLIGHT entirely. No follower notification needed,
+        // no leader-token rendezvous — just compress+write inline.
+        if remote_session.is_none() {
+            let placement = leader_body(
+                store,
+                partition,
+                address,
+                fragment,
+                buffer,
+                options,
+                remote_session,
+                query,
+                None,
+                writes.stats(),
+                permit,
+                publish,
+            )
+            .await?;
+            return Ok(StoreResult {
+                address,
+                size_content: fragment.size_content,
+                stored_local: placement.local,
+                stored_durable: placement.durable,
+                deduplicated,
+                published: placement.published,
+            });
+        }
+
+        // Remote-coupled path: acquire the in-flight guard so a concurrent writer of the same
+        // address to this store dedupes onto one upload.
+        let guard = stored_in_flight(&store, partition, address).await;
+        if guard.is_none()
+            && let Some((stored_local, stored_durable)) =
+                inherited_placement(&store, partition, address, publish).await
+        {
+            drop(permit);
+            writes.count(|stats| stats.fragment_deduplicated(&fragment));
+            return Ok(StoreResult {
+                address,
+                size_content: fragment.size_content,
+                stored_local,
+                stored_durable,
+                deduplicated: true,
+                published: false,
+            });
+        }
+
+        let placement = leader_body(
             store,
             partition,
             address,
             fragment,
             buffer,
-            cache_local,
+            options,
             remote_session,
             query,
-            None,
+            guard,
+            writes.stats(),
             permit,
+            publish,
         )
         .await?;
-        return Ok(StoreResult {
+        Ok(StoreResult {
             address,
-            fragment: final_fragment,
+            size_content: fragment.size_content,
+            stored_local: placement.local,
+            stored_durable: placement.durable,
             deduplicated,
-        });
+            published: placement.published,
+        })
     }
+}
 
-    // Remote-coupled path: acquire the in-flight guard so a concurrent writer to the same
-    // address dedupes onto one upload.
-    let guard = stored_in_flight(partition, address).await;
-    let Some(guard) = guard else {
-        // We waited on another task that finished without satisfying our
-        // preconditions (e.g., they wrote durable but we want local).
-        // Preserve legacy behaviour by returning the current store state.
-        drop(permit);
-        return Ok(StoreResult {
-            address,
-            fragment: if query.match_made == StoreMatch::MatchFull {
-                query.fragment
-            } else {
-                fragment
-            },
-            deduplicated: true,
-        });
-    };
-
-    let (_, final_fragment) = leader_body(
-        store,
-        partition,
-        address,
-        fragment,
-        buffer,
-        cache_local,
-        remote_session,
-        query,
-        Some(guard),
-        permit,
-    )
-    .await?;
-    Ok(StoreResult {
-        address,
-        fragment: final_fragment,
-        deduplicated,
-    })
+/// The placement a write inherits from the task that was already storing this address, or `None`
+/// when it has to store the content itself after all.
+///
+/// The flags are read after the wait rather than carried across it: the read taken before describes
+/// a store the leader had not written yet, which reports a tree of identical leaves as partly
+/// absent. A publishing write needs the content durable before its key may name it, and a leader
+/// writing locally or failing its upload cannot supply that, so such a write declines to follow.
+async fn inherited_placement(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    publish: Option<Hash>,
+) -> Option<(bool, bool)> {
+    let (stored_local, stored_durable) =
+        stored_flags(&resolve_or_absent(store, partition, address).await);
+    (publish.is_none() || stored_durable).then_some((stored_local, stored_durable))
 }
 
 /// Tracker-dispatched fragment store: non-blocking in-flight check, spawns a
@@ -397,32 +986,38 @@ async fn store_fragment_dispatched(
     address: Address,
     fragment: Fragment,
     buffer: Bytes,
-    cache_local: bool,
+    options: FragmentOptions,
     remote_session: Option<Arc<StorageSession>>,
     tracker: &WriteTracker,
+    writes: &WriteContext,
     permit: Option<OwnedSemaphorePermit>,
 ) -> Result<StoreResult, StorageError> {
-    let guard = match try_acquire_in_flight(partition, address) {
+    tracker.claim(&store).await;
+    let guard = match try_acquire_in_flight(&store, partition, address) {
         Ok(guard) => guard,
         Err(token) => {
             // Follower path: drop buffer and permit, register on the tracker.
             drop(buffer);
             drop(permit);
             tracker.register_follower(follower_future(store.clone(), partition, address, token));
+            writes.count(|stats| stats.fragment_deduplicated(&fragment));
             return Ok(StoreResult {
                 address,
-                fragment,
+                size_content: fragment.size_content,
+                stored_local: false,
+                stored_durable: false,
                 deduplicated: true,
+                published: false,
             });
         }
     };
 
-    let query = query_match_full(&store, partition, address).await;
+    let query = resolve_or_absent(&store, partition, address).await;
     let (stored_local, stored_durable) = stored_flags(&query);
 
     if is_fully_satisfied(
         &query,
-        cache_local,
+        options.cache_local(),
         stored_local,
         &remote_session,
         stored_durable,
@@ -430,165 +1025,453 @@ async fn store_fragment_dispatched(
         drop(guard);
         drop(buffer);
         drop(permit);
+        writes.count(|stats| stats.fragment_deduplicated(&fragment));
         return Ok(StoreResult {
             address,
-            fragment: query.fragment,
+            size_content: fragment.size_content,
+            stored_local,
+            stored_durable,
             deduplicated: true,
+            published: false,
         });
     }
 
     let deduplicated = query.match_made != StoreMatch::MatchNone;
-    let store_clone = store.clone();
-    tracker.spawn_leader(async move {
-        leader_body(
-            store_clone,
-            partition,
-            address,
-            fragment,
-            buffer,
-            cache_local,
-            remote_session,
-            query,
-            Some(guard),
-            permit,
-        )
-        .await
-    });
-    Ok(StoreResult {
+    // The leader takes the counters alone, never the tracker: the tracker is what
+    // awaits this task, and `await_all` requires its handle to be the only one.
+    let stats = writes.stats();
+    tracker.spawn_leader(leader_body(
+        store,
+        partition,
         address,
         fragment,
+        Payload::Shared(buffer),
+        options,
+        remote_session,
+        query,
+        Some(guard),
+        stats,
+        permit,
+        None,
+    ));
+    Ok(StoreResult {
+        address,
+        size_content: fragment.size_content,
+        stored_local: false,
+        stored_durable: false,
         deduplicated,
+        published: false,
     })
 }
 
-async fn query_match_full(
+async fn resolve_or_absent(
     store: &Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
-) -> StoreQueryResult {
-    store
-        .clone()
-        .query(partition, address, StoreMatch::MatchFull)
+) -> StoreMatchResult {
+    query_one(store, partition, address)
         .await
-        .unwrap_or(StoreQueryResult {
-            fragment: Fragment::default(),
-            match_made: StoreMatch::MatchNone,
-        })
+        .unwrap_or_default()
 }
 
-fn stored_flags(query: &StoreQueryResult) -> (bool, bool) {
-    let stored_local = query.match_made != StoreMatch::MatchNone
-        && query.fragment.flags & FragmentFlags::PayloadStoredLocal != 0;
-    let stored_durable = query.match_made == StoreMatch::MatchFull
-        && query.fragment.flags & FragmentFlags::PayloadStoredDurable != 0;
-    (stored_local, stored_durable)
+/// Uploads never sent, because an association the peer already held was duplicated instead.
+/// Process-wide, like [`CONTENT_WRITE_INFLIGHT`], and counted per fragment.
+static REMOTE_COPIES: AtomicUsize = AtomicUsize::new(0);
+
+/// See [`REMOTE_COPIES`].
+pub fn remote_copies() -> usize {
+    REMOTE_COPIES.load(Ordering::Relaxed)
+}
+
+/// Drops the count to zero, so what follows is measured on its own.
+pub fn reset_remote_copies() {
+    REMOTE_COPIES.store(0, Ordering::Relaxed);
+}
+
+/// An association the peer already holds, which a copy duplicates into the address being written.
+#[lore_macro::test_pub]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct CopySource {
+    partition: Partition,
+    address: Address,
+}
+
+/// The association to copy from, or `None` where the payload has to be transferred instead.
+///
+/// A partial match is the level that names another association; `stored_durable` on it is what says
+/// the peer holds that one and not merely the local store; and a copy cannot be aimed at a
+/// partition nobody named. The context is passed through as found — an exact one the peer confirms
+/// with a keyed read, an unnamed one it searches the partition for.
+#[lore_macro::test_pub]
+fn copy_source(resolved: &StoreMatchResult, address: Address) -> Option<CopySource> {
+    if !matches!(
+        resolved.match_made,
+        StoreMatch::MatchPartition | StoreMatch::MatchHash
+    ) {
+        return None;
+    }
+    if !resolved.stored_durable || resolved.partition.is_zero() {
+        return None;
+    }
+    Some(CopySource {
+        partition: resolved.partition,
+        address: resolved.source_address(address.hash),
+    })
+}
+
+/// The outcome of asking a peer to duplicate an association it already holds.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CopyOutcome {
+    /// The peer now holds the association durably.
+    Copied,
+    /// The request failed, the peer answered with something other than `SlowDown`, or the claim to
+    /// the source partition couldn't be confirmed. Uploading the payload has the same effect as
+    /// copying it.
+    Refused,
+    /// The peer was still answering `SlowDown` when the retries ran out.
+    Throttled,
+}
+
+/// Ask the session's peer to duplicate the association `source_address` names in
+/// `source_partition` into `context` on the session's partition, without transferring a payload.
+///
+/// A `SlowDown` is retried with the same back-off as an upload.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn remote_copy_retry(
+    session: &StorageSession,
+    source_partition: Partition,
+    source_address: Address,
+    context: Context,
+) -> impl Future<Output = CopyOutcome> {
+    async move {
+        if !session.can_copy_from(source_partition).await {
+            lore_base::lore_trace!(
+                "No claim to partition {source_partition} to copy {} into context {context} from",
+                source_address.hash
+            );
+            return CopyOutcome::Refused;
+        }
+
+        let mut retry = crate::store_retry();
+        loop {
+            match session
+                .copy(source_partition, source_address, context)
+                .await
+            {
+                Ok(()) => return CopyOutcome::Copied,
+                Err(ref err) if err.is_slow_down() => {
+                    if !retry.wait().await {
+                        lore_base::lore_debug!(
+                            "Copy of {} into context {context} from partition {source_partition} still throttled after {} retries",
+                            source_address.hash,
+                            retry.counter()
+                        );
+                        return CopyOutcome::Throttled;
+                    }
+                }
+                Err(err) => {
+                    lore_base::lore_debug!(
+                        "Copy of {} into context {context} from partition {source_partition} refused ({err:?})",
+                        source_address.hash
+                    );
+                    return CopyOutcome::Refused;
+                }
+            }
+        }
+    }
+}
+
+/// Durability only counts for this address when this address is what matched. The same content
+/// under another partition is durable without our association being, and an upload skipped on that
+/// basis would leave the address registered nowhere.
+fn stored_flags(resolved: &StoreMatchResult) -> (bool, bool) {
+    let stored_durable = resolved.match_made == StoreMatch::MatchFull && resolved.stored_durable;
+    (resolved.stored_local, stored_durable)
 }
 
 fn is_fully_satisfied(
-    query: &StoreQueryResult,
+    resolved: &StoreMatchResult,
     cache_local: bool,
     stored_local: bool,
     remote_session: &Option<Arc<StorageSession>>,
     stored_durable: bool,
 ) -> bool {
-    query.match_made == StoreMatch::MatchFull
+    resolved.match_made == StoreMatch::MatchFull
         && (!cache_local || stored_local)
         && (remote_session.is_none() || stored_durable)
 }
 
-/// The "work" portion of [`store_fragment`]: optionally load existing local
-/// payload, compress, attempt remote upload, and write the terminal entry.
+/// Where a fragment ended up once the leader finished with it.
+///
+/// `published` is separate from `durable` because a key rides along with an *upload*: content
+/// already durable performs none, so its mapping still has to be written on its own.
+struct Placement {
+    local: bool,
+    durable: bool,
+    published: bool,
+}
+
+/// Performs the work for [`store_fragment`]. Duplicates an association the peer already holds
+/// where the local store knows one. Where `options` asks the remote first and no copy made the
+/// fragment durable or was throttled, asks the peer whether it holds the address
+/// ([`remote_fragment`]), and a hit makes the fragment durable as an upload would. Prepares a
+/// payload where one is still wanted, by loading an existing local payload whose sizes pass
+/// [`crate::read::check_payload_sizes`], or by compressing the content. Uploads the payload unless
+/// the fragment is durable or the peer throttled the copy, then writes the terminal entry.
+///
+/// A hit on a write that does not keep its payload locally records the peer's fragment as a
+/// header-only entry through the terminal write every durable fragment without a local payload
+/// takes, having loaded, compressed and sent nothing. One that keeps it still prepares and keeps
+/// the payload, and only the upload is spared.
+///
+/// Returns where the payload ended up.
 ///
 /// `guard` is the in-flight token the caller acquired before invoking this function. When
 /// `None`, no in-flight machinery is in play (the local-only fast path that bypasses the
 /// dedup token entirely — see [`store_fragment_inline`]). When `Some`, dropping the guard at
 /// the end cancels the token and wakes any followers subscribed to this write.
-#[allow(clippy::too_many_arguments, unused_assignments)]
-async fn leader_body(
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+fn leader_body(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
     address: Address,
     mut fragment: Fragment,
-    mut buffer: Bytes,
-    cache_local: bool,
+    mut buffer: Payload<'_>,
+    options: FragmentOptions,
     remote_session: Option<Arc<StorageSession>>,
-    query: StoreQueryResult,
+    query: StoreMatchResult,
     guard: Option<StoreInFlightGuard>,
+    stats: Option<Arc<FragmentWriteStats>>,
     permit: Option<OwnedSemaphorePermit>,
-) -> Result<(Address, Fragment), StorageError> {
-    let (mut stored_local, mut stored_durable) = stored_flags(&query);
+    publish: Option<Hash>,
+) -> impl Future<Output = Result<Placement, StorageError>> {
+    async move {
+        let (mut stored_local, mut stored_durable) = stored_flags(&query);
+        let mut published = false;
+        let stats = stats.as_deref();
+        let mut registered_remotely = false;
+        let mut copy_throttled = false;
 
-    // For a partial match try loading the payload from local store instead of recompressing
-    if stored_local {
-        if let Ok((stored_fragment, stored_buffer)) = store
-            .clone()
-            .get(partition, address, StoreMatch::MatchHash)
-            .await
+        if let Some(stats) = stats {
+            stats.fragment_processed(&fragment);
+        }
+
+        // Before the payload is prepared: succeeding means neither the load nor the compression below
+        // is work this fragment has to pay for.
+        if !stored_durable
+            && let Some(session) = remote_session.as_ref()
+            && let Some(source) = copy_source(&query, address)
         {
-            let loaded_hash =
-                hash::hash_fragment(stored_fragment, stored_buffer.as_ref()).unwrap_or_default();
-            debug_assert!(
-                loaded_hash == address.hash,
-                "Local store had corrupt data when loading previous representation during store_raw"
-            );
-            if address.hash == loaded_hash {
+            match remote_copy_retry(session, source.partition, source.address, address.context)
+                .await
+            {
+                CopyOutcome::Copied => {
+                    REMOTE_COPIES.fetch_add(1, Ordering::Relaxed);
+                    stored_durable = true;
+                    registered_remotely = true;
+                    if let Some(stats) = stats {
+                        stats.remote_copy();
+                    }
+                }
+                CopyOutcome::Refused => {}
+                CopyOutcome::Throttled => copy_throttled = true,
+            }
+        }
+
+        // After the copy, which sends no payload either: a fragment it made durable costs no round
+        // trip, and one it refused is still asked about. A peer that throttled the copy is not
+        // asked, and the fragment stays local as below. Before the payload: a hit leaves none to
+        // prepare.
+        if options.remote_query()
+            && !stored_durable
+            && !copy_throttled
+            && let Some(session) = remote_session.as_deref()
+        {
+            let held = remote_fragment(session, &address, &fragment).await;
+            if let Some(stats) = stats {
+                stats.remote_query(held.map(|held| u64::from(held.size_payload)));
+            }
+            if let Some(held) = held {
+                stored_durable = true;
+                if !options.cache_local() {
+                    fragment = held;
+                }
+            }
+        }
+
+        let payload_wanted = !stored_durable || options.cache_local();
+
+        // For a partial match try loading the payload from local store instead of recompressing
+        if payload_wanted && stored_local {
+            if let Ok((stored_fragment, stored_buffer)) = store
+                .clone()
+                .get(partition, address)
+                .await
+                .and_then(StoreGetData::into_payload)
+                && crate::read::check_payload_sizes(&stored_fragment, stored_buffer.len()).is_ok()
+            {
                 fragment = stored_fragment;
-                buffer = stored_buffer;
+                buffer = Payload::Shared(stored_buffer);
             } else {
                 stored_local = false;
             }
-
-            // Unless it's a full match, do not inherit existing durable storage flag
-            if query.match_made != StoreMatch::MatchFull {
-                stored_durable = false;
-            }
-        } else {
-            stored_local = false;
         }
-    }
 
-    // If we could not load from local store, try compressing the data
-    let mode = crate::compress::CompressionMode::from_u32(COMPRESSION_MODE.load(Ordering::Relaxed));
-    if !stored_local && mode != crate::compress::CompressionMode::NoCompression {
-        let _compress_permit = crate::concurrency::compress_limit_acquire().await;
-        let compress_buffer = buffer.clone();
-        if let Ok((compressed_fragment, compressed_buffer)) =
-            crate::compress::compress_async(fragment, compress_buffer, mode).await
+        // If we could not load from local store, try compressing the data
+        let mode =
+            crate::compress::CompressionMode::from_u32(COMPRESSION_MODE.load(Ordering::Relaxed));
+        if payload_wanted
+            && !stored_local
+            && mode != crate::compress::CompressionMode::NoCompression
         {
-            lore_base::lore_trace!(
-                "Compressed {} bytes to {} bytes",
-                fragment.size_payload,
-                compressed_fragment.size_payload
-            );
-            fragment = compressed_fragment;
-            buffer = compressed_buffer;
+            let _compress_permit = crate::concurrency::compress_limit_acquire().await;
+            if let Ok((compressed_fragment, compressed_buffer)) = crate::compress::compress(
+                fragment,
+                &buffer.as_slice()[..fragment.size_payload as usize],
+                mode,
+            ) {
+                lore_base::lore_trace!(
+                    "Compressed {} bytes to {} bytes",
+                    fragment.size_payload,
+                    compressed_fragment.size_payload
+                );
+                fragment = compressed_fragment;
+                buffer = Payload::Shared(compressed_buffer);
+            }
         }
-    }
 
-    // Remote upload if session provided and not already durable
-    if !stored_durable && let Some(session) = remote_session.clone() {
-        stored_durable = remote_put_retry(session, address, fragment, Some(buffer.clone()))
-            .await
-            .is_ok();
-    }
+        if let Some(stats) = stats {
+            if payload_wanted {
+                stats.payload_prepared(&fragment);
+            } else {
+                stats.payload_not_prepared(&fragment);
+            }
+        }
 
-    if stored_durable {
-        fragment.flags |= FragmentFlags::PayloadStoredDurable;
-    } else {
-        fragment.flags &= !FragmentFlags::PayloadStoredDurable;
-    }
+        // The peer was still asking for back-off when the copy gave up, and an upload would send
+        // it the whole payload. Keep it local and not durable, as after a failed upload.
+        if !stored_durable
+            && !copy_throttled
+            && let Some(session) = remote_session.clone()
+        {
+            stored_durable = match publish {
+                Some(key) => {
+                    published = remote_put_resolved_retry(
+                        session,
+                        key,
+                        address,
+                        fragment,
+                        Some(buffer.share()),
+                    )
+                    .await
+                    .is_ok();
+                    published
+                }
+                None => remote_put_retry(session, address, fragment, Some(buffer.share()))
+                    .await
+                    .is_ok(),
+            };
+            if stored_durable {
+                registered_remotely = true;
+                if let Some(stats) = stats {
+                    stats.remote_put(u64::from(fragment.size_payload));
+                }
+            }
+        }
 
-    let payload = if !stored_durable || cache_local {
-        Some(buffer)
-    } else {
-        None
+        if let Some(stats) = stats
+            && !registered_remotely
+        {
+            if remote_session.is_none() {
+                stats.local_only_write();
+            } else if stored_durable {
+                stats.remote_already_durable();
+            } else {
+                stats.remote_upload_failed();
+            }
+        }
+
+        if stored_durable {
+            fragment.flags |= FragmentFlags::PayloadStoredDurable;
+        } else {
+            fragment.flags &= !FragmentFlags::PayloadStoredDurable;
+        }
+
+        let (payload, permit) = if !stored_durable || options.cache_local() {
+            (Some(buffer.into_shared()), permit)
+        } else {
+            drop(buffer);
+            drop(permit);
+            (None, None)
+        };
+        stored_local |= payload.is_some();
+
+        let payload_bytes = payload.as_ref().map(|payload| payload.len() as u64);
+        write_raw(store, partition, address, fragment, payload).await?;
+        if let Some(stats) = stats {
+            stats.local_write(payload_bytes);
+        }
+
+        drop(permit);
+        drop(guard);
+        Ok(Placement {
+            local: stored_local,
+            durable: stored_durable,
+            published,
+        })
+    }
+}
+
+/// The fragment the peer holds for `address`, marked stored durable, where it describes the same
+/// content as `fragment`: the same content size, the same kind of payload, and a header a local
+/// store takes. `None` for a miss, a query that failed, or a header that does not describe the
+/// content, each of which leaves the write to make the fragment durable itself. Logs a failed query
+/// and a header that does not describe the content, but not a miss, the expected answer for content
+/// the peer lacks.
+///
+/// Asks for the exact address. A peer serves its own read scope, which for a server is the exact
+/// association.
+///
+/// Asks [`StorageSession::get_metadata`] directly. [`crate::read::fetch_metadata`] maps each miss
+/// into a [`StorageError`], an allocation per fragment the peer lacks on the write's hot path, and,
+/// unless `no_local_write` is set, records the answer before the write checks it. The write records
+/// a hit only after the check, through its terminal write, which fails the write where the local
+/// store refuses the entry.
+async fn remote_fragment(
+    session: &StorageSession,
+    address: &Address,
+    fragment: &Fragment,
+) -> Option<Fragment> {
+    let mut held = match session.get_metadata(address).await {
+        Ok(held) => held,
+        Err(err) => {
+            if !err.is_not_found() {
+                lore_base::lore_debug!(
+                    "Query for {} in context {} failed ({err:?})",
+                    address.hash,
+                    address.context
+                );
+            }
+            return None;
+        }
     };
-
-    write_raw(store, partition, address, fragment, payload).await?;
-
-    drop(permit);
-    drop(guard);
-    Ok((address, fragment))
+    held.flags |= FragmentFlags::PayloadStoredDurable;
+    let describes = held.size_content == fragment.size_content
+        && (held.flags ^ fragment.flags) & FragmentFlags::PayloadFragmented == 0
+        && crate::immutable_store::put_is_valid(&held, None);
+    if !describes {
+        lore_base::lore_debug!(
+            "Remote holds {} in context {} as {held:?}, which does not describe content of {} bytes",
+            address.hash,
+            address.context,
+            fragment.size_content
+        );
+    }
+    describes.then_some(held)
 }
 
 /// Store a raw fragment locally (no remote, no event emission).
@@ -600,7 +1483,7 @@ pub async fn store_raw_local(
     fragment: Fragment,
     buffer: Bytes,
     cache_local: bool,
-) -> Result<(Address, Fragment), StorageError> {
+) -> Result<Address, StorageError> {
     let result = store_fragment(
         store,
         partition,
@@ -609,11 +1492,113 @@ pub async fn store_raw_local(
         buffer,
         cache_local,
         None,
-        None,
+        WriteContext::none(),
         None,
     )
     .await?;
-    Ok((result.address, result.fragment))
+    Ok(result.address)
+}
+
+/// Content writes running now, and the most that have run at once since the peak was reset.
+///
+/// Process-wide across every caller, like `REMOTE_FETCH_INFLIGHT` on the read side: total
+/// pressure rather than one operation's share. Counted per whole content write — one buffer or
+/// one file — not per fragment.
+static CONTENT_WRITE_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+static CONTENT_WRITE_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// See [`CONTENT_WRITE_INFLIGHT`].
+pub fn content_write_inflight() -> usize {
+    CONTENT_WRITE_INFLIGHT.load(Ordering::Relaxed)
+}
+
+/// See [`CONTENT_WRITE_PEAK`].
+pub fn content_write_peak() -> usize {
+    CONTENT_WRITE_PEAK.load(Ordering::Relaxed)
+}
+
+/// Drops the peak to the count in flight now, so what follows is measured on its own.
+pub fn reset_content_write_peak() {
+    CONTENT_WRITE_PEAK.store(content_write_inflight(), Ordering::Relaxed);
+}
+
+/// Counts one content write while it runs, so an early return or a panic cannot leak the count.
+struct ContentWriteGuard;
+
+impl ContentWriteGuard {
+    fn new() -> Self {
+        let in_flight = CONTENT_WRITE_INFLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
+        CONTENT_WRITE_PEAK.fetch_max(in_flight, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ContentWriteGuard {
+    fn drop(&mut self) {
+        CONTENT_WRITE_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The address and fragment header for content that fits one fragment.
+///
+/// Shared by [`write_content`] and [`write_content_publishing`] so the two cannot disagree on what
+/// a single-fragment write is addressed as.
+fn single_fragment(context: Context, buffer: &[u8], flags: WriteOptions) -> (Address, Fragment) {
+    (
+        Address {
+            context,
+            hash: hash::hash_slice(buffer),
+        },
+        Fragment {
+            flags: flags.into(),
+            size_payload: buffer.len() as u32,
+            size_content: buffer.len() as u64,
+        },
+    )
+}
+
+/// [`write_content`] for content that fits one fragment and whose upload should also publish
+/// `key` as a `KeyType::Resolve` mapping — the single round trip `write_resolved` exists for.
+///
+/// The write goes through the same leader body an ordinary upload does, so the content is
+/// compressed once and the local store is written once, with the durable flag and the
+/// `cache_local` retention decision already correct. The alternative — write locally, read the
+/// stored representation back, upload it, then rewrite the entry — costs two extra local store
+/// operations on every published write.
+///
+/// Content larger than one fragment is rejected by [`store_fragment_publishing`] as oversized: it
+/// has no single upload for the key to ride on, and reaches [`write_fragmented`] instead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_content_publishing(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    context: Context,
+    buffer: Bytes,
+    flags: WriteOptions,
+    remote_session: Option<Arc<StorageSession>>,
+    writes: WriteContext,
+    permit: Option<OwnedSemaphorePermit>,
+    key: Hash,
+) -> Result<StoreResult, StorageError> {
+    let _in_flight = ContentWriteGuard::new();
+    let (address, fragment) = single_fragment(context, &buffer, flags);
+    let permit = match permit {
+        Some(permit) => Some(permit),
+        None => crate::concurrency::acquire_fragment_memory_permit(buffer.len()).await,
+    };
+    store_fragment_publishing(
+        store,
+        partition,
+        address,
+        fragment,
+        Payload::Shared(buffer),
+        FragmentOptions::of(flags),
+        remote_session,
+        writes,
+        permit,
+        Some(key),
+    )
+    .await
 }
 
 /// Write content (fragmenting if needed).
@@ -621,341 +1606,1032 @@ pub async fn store_raw_local(
 /// Takes a store, partition, and optional remote session directly instead of a
 /// closure. Internally calls [`store_fragment`] for small buffers or
 /// [`write_fragmented`] for buffers exceeding `FRAGMENT_SIZE_THRESHOLD`.
-#[allow(clippy::too_many_arguments)]
-pub async fn write_content(
+///
+/// Reports where the content came to rest, not just its address. For a fragment tree that is the
+/// intersection across every leaf and intermediate node, so a single leaf that failed to upload
+/// leaves the whole tree reported as not durable — which is what lets a caller publishing a key
+/// refuse to name content the server holds only part of.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+pub fn write_content(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
     context: Context,
     buffer: Bytes,
     flags: WriteOptions,
     remote_session: Option<Arc<StorageSession>>,
-    tracker: Option<Arc<WriteTracker>>,
-) -> Result<(Address, Fragment), StorageError> {
-    // Check if data should be a single fragment
-    if buffer.len() <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
-        let buffer = if flags.clone_buffer {
-            Bytes::copy_from_slice(buffer.as_ref())
+    writes: WriteContext,
+    permit: Option<OwnedSemaphorePermit>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    async move {
+        let _in_flight = (!flags.hash_only).then(ContentWriteGuard::new);
+        // Check if data should be a single fragment
+        if buffer.len() <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
+            write_single_fragment(
+                store,
+                partition,
+                context,
+                Payload::Shared(buffer),
+                flags,
+                remote_session,
+                writes,
+                permit,
+            )
+            .await
         } else {
-            buffer
-        };
-        let address = Address {
-            context,
-            hash: hash::hash_slice(buffer.as_ref()),
-        };
-        let fragment = Fragment {
-            flags: flags.into(),
-            size_payload: buffer.len() as u32,
-            size_content: buffer.len() as u64,
-        };
-        let permit = crate::concurrency::acquire_fragment_memory_permit(buffer.len()).await;
-        let result = store_fragment(
-            store,
-            partition,
-            address,
-            fragment,
-            buffer,
-            flags.local_cache_priority,
-            remote_session,
-            tracker,
-            permit,
-        )
-        .await?;
-        Ok((result.address, result.fragment))
-    } else {
-        write_fragmented(
-            store,
-            partition,
-            context,
-            buffer,
-            flags,
-            false,
-            remote_session,
-            tracker,
-        )
-        .await
-    }
-}
-
-/// Write content from a file.
-///
-/// Takes a store, partition, and optional remote session directly.
-#[allow(clippy::too_many_arguments)]
-pub async fn write_from_file(
-    store: Arc<dyn ImmutableStore>,
-    partition: Partition,
-    path: &Path,
-    context: Context,
-    flags: WriteOptions,
-    remote_session: Option<Arc<StorageSession>>,
-    tracker: Option<Arc<WriteTracker>>,
-) -> Result<(Address, Fragment), StorageError> {
-    let _count_permit = file_count_limit_acquire()
-        .await
-        .forward::<StorageError>("permit failed")?;
-    {
-        let mut retry = crate::retry(10, 10_000, 10);
-        let (buffer, is_mmapped) = loop {
-            match crate::defragment::open_mmap_read(path).await {
-                Ok(result) => break result,
-                Err(err) => {
-                    if !retry.wait().await {
-                        return Err(StorageError::internal_with_context(
-                            err,
-                            &format!("open file: {}", path.display()),
-                        ));
-                    }
-                }
-            }
-        };
-
-        lore_base::lore_trace!(
-            "Opened file to read from for immutable data write: {} size {} mmap {}",
-            path.display(),
-            buffer.len(),
-            is_mmapped
-        );
-
-        if !buffer.is_empty() {
-            // Only mmapped buffers need to be cloned for consistent reads — an
-            // owned heap buffer is already a snapshot.
-            let mut flags = flags;
-            if is_mmapped {
-                flags.clone_buffer = true;
-            }
-
-            let (address, fragment) = write_content(
+            let size_content = buffer.len() as u64;
+            let (address, stored_local, stored_durable) = write_fragmented(
                 store,
                 partition,
                 context,
                 buffer,
                 flags,
                 remote_session,
-                tracker,
+                writes,
+                permit,
+                None,
             )
             .await?;
-
-            Ok((address, fragment))
-        } else {
-            Ok((
-                Address {
-                    context,
-                    hash: Hash::new_zeroed(),
-                },
-                Fragment::new_zeroed(),
-            ))
+            Ok(StoreResult {
+                address,
+                size_content,
+                stored_local,
+                stored_durable,
+                deduplicated: false,
+                published: false,
+            })
         }
     }
 }
 
-/// Hash a file's content, using previous fragmentation hints when available.
+/// [`write_content`] for content that fits one fragment.
 ///
-/// Takes a store, partition, and optional remote session directly. Internally
-/// uses [`load_fragment`] for loading fragments and calls [`store_fragment`] /
-/// [`write_fragmented`] for storing.
-pub async fn hash_file(
+/// [`write_from_file`] calls it directly for a file that fits one fragment, so that its future does
+/// not hold the fragmented write of [`write_content`].
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+fn write_single_fragment(
     store: Arc<dyn ImmutableStore>,
     partition: Partition,
-    path: impl AsRef<Path>,
-    previous: Option<Address>,
+    context: Context,
+    buffer: Payload<'_>,
+    flags: WriteOptions,
+    remote_session: Option<Arc<StorageSession>>,
+    writes: WriteContext,
+    permit: Option<OwnedSemaphorePermit>,
+) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    async move {
+        let (address, fragment) = single_fragment(context, buffer.as_slice(), flags);
+        if flags.hash_only {
+            return Ok(StoreResult {
+                address,
+                size_content: buffer.as_slice().len() as u64,
+                stored_local: false,
+                stored_durable: false,
+                deduplicated: false,
+                published: false,
+            });
+        }
+
+        // Reuse the caller's read reservation if provided, else reserve here.
+        let permit = match permit {
+            Some(permit) => Some(permit),
+            None => {
+                crate::concurrency::acquire_fragment_memory_permit(buffer.as_slice().len()).await
+            }
+        };
+        store_fragment_publishing(
+            store,
+            partition,
+            address,
+            fragment,
+            buffer,
+            FragmentOptions::of(flags),
+            remote_session,
+            writes,
+            permit,
+            None,
+        )
+        .await
+    }
+}
+
+/// [`write_content`] for content its caller lends for the write's duration.
+///
+/// The content is only read in place, and the write holds no reference to it once done: the stores
+/// and transports receive the compressed payload, the payload loaded back from the local store, or a
+/// copy. Content larger than one fragment is copied first, as its chunks are stored by tasks that can
+/// outlive the write; that path is cold, so it is boxed.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_content_borrowed(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    context: Context,
+    buffer: &[u8],
+    flags: WriteOptions,
+    remote_session: Option<Arc<StorageSession>>,
+    writes: WriteContext,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Result<StoreResult, StorageError> {
+    if buffer.len() > crate::compress::FRAGMENT_SIZE_THRESHOLD {
+        return Box::pin(write_content(
+            store,
+            partition,
+            context,
+            Bytes::copy_from_slice(buffer),
+            flags,
+            remote_session,
+            writes,
+            permit,
+        ))
+        .await;
+    }
+    let _in_flight = (!flags.hash_only).then(ContentWriteGuard::new);
+    write_single_fragment(
+        store,
+        partition,
+        context,
+        Payload::Lent(buffer),
+        flags,
+        remote_session,
+        writes,
+        permit,
+    )
+    .await
+}
+
+/// Write content from a file.
+///
+/// Takes a store, partition, and optional remote session directly.
+///
+/// Returns the address and the size of the content behind it. The size is reported because a
+/// caller that hands over a path has no other way to learn what was actually written: stating the
+/// file again afterwards answers for the file as it is then, not for the bytes this address
+/// stands for.
+///
+/// A `path` that does not exist or does not name a regular file is `InvalidArguments`; see
+/// [`ContentSource::open`]. A zero-length file yields the zero-hash address without being read.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
+pub fn write_from_file(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    source: &ContentSource<'_>,
+    context: Context,
+    flags: WriteOptions,
+    remote_session: Option<Arc<StorageSession>>,
+    writes: WriteContext,
+) -> impl Future<Output = Result<StoreResult, StorageError>> {
+    async move {
+        let _in_flight = (!flags.hash_only).then(ContentWriteGuard::new);
+        let _count_permit = file_count_limit_acquire()
+            .await
+            .forward::<StorageError>("permit failed")?;
+        let (handle, size) = source.open().await?;
+
+        lore_base::lore_trace!(
+            "Opened content to read for immutable data write: {source} size {size}"
+        );
+
+        if size == 0 {
+            return Ok(StoreResult {
+                address: Address {
+                    context,
+                    hash: Hash::new_zeroed(),
+                },
+                size_content: 0,
+                stored_local: false,
+                stored_durable: false,
+                deduplicated: false,
+                published: false,
+            });
+        }
+
+        // Anything larger than one fragment streams, so the scan never holds a file resident.
+        let size = size as usize;
+        if size <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
+            let read_permit = crate::concurrency::acquire_fragment_memory_permit(size).await;
+            let buffer = handle.read_all(size).await.map_err(|err| {
+                StorageError::internal_with_context(err, &format!("read content: {source}"))
+            })?;
+            let address = write_single_fragment(
+                store,
+                partition,
+                context,
+                Payload::Shared(buffer),
+                flags,
+                remote_session,
+                writes,
+                read_permit,
+            )
+            .await?;
+            return Ok(StoreResult {
+                size_content: size as u64,
+                ..address
+            });
+        }
+
+        let (address, _stored_local, _stored_durable) =
+            crate::fragment_engine::write_fragmented_from_file(
+                store,
+                partition,
+                context,
+                handle,
+                size,
+                flags,
+                remote_session,
+                writes,
+                None,
+            )
+            .await?;
+        Ok(StoreResult {
+            address,
+            size_content: size as u64,
+            stored_local: _stored_local,
+            stored_durable: _stored_durable,
+            deduplicated: false,
+            published: false,
+        })
+    }
+}
+
+/// [`write_from_file`] plus publication of `key` as a `KeyType::Resolve` mapping to what the file
+/// stored as — [`write_resolved`] taking its content from a path instead of a buffer, so a caller
+/// publishing a file never has to hold it.
+///
+/// Only the fragment being written is resident. A file at or below
+/// [`crate::compress::FRAGMENT_SIZE_THRESHOLD`] is read once into the one fragment it becomes and
+/// takes [`write_resolved_content`]'s routing from there. A larger file chunks straight off disk
+/// through [`crate::fragment_engine::write_fragmented_from_file`], so memory follows the leaf
+/// rather than the file however large it is, and the mapping fuses into the upload of the fragment
+/// list's root under the same rules.
+///
+/// An empty file **retracts** `key`, the same way an empty buffer does in [`write_resolved`]: a
+/// mapping to the zero hash is the mutable store's tombstone, so there is no distinction to draw
+/// between publishing empty content and publishing none.
+///
+/// A `path` that does not exist or does not name a regular file is `InvalidArguments` rather than a
+/// retraction; see [`ContentSource::open`]. That check is what keeps a directory — whose reported size
+/// is whatever the filesystem chooses, and may be zero — from retracting a live key.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_resolved_from_file(
+    store: Arc<dyn ImmutableStore>,
+    mutable: Arc<dyn MutableStore>,
+    partition: Partition,
+    key: Hash,
+    context: Context,
+    path: &Path,
+    flags: WriteOptions,
+    remote_session: Option<Arc<StorageSession>>,
+    writes: WriteContext,
+) -> Result<StoreResult, StorageError> {
+    if key.is_zero() {
+        return Err(StorageError::internal(
+            "a zero key cannot be published; it is the mutable store's tombstone value",
+        ));
+    }
+
+    if flags.hash_only {
+        return Err(StorageError::internal(
+            "a resolved write publishes a mapping, so it cannot address content without storing it",
+        ));
+    }
+
+    let _in_flight = ContentWriteGuard::new();
+    let _count_permit = file_count_limit_acquire()
+        .await
+        .forward::<StorageError>("permit failed")?;
+    let source = ContentSource::file(path);
+    let (handle, size) = source.open().await?;
+
+    lore_base::lore_trace!(
+        "Opened file to publish under key {key}: {} size {size}",
+        path.display(),
+    );
+
+    if size == 0 {
+        return retract_resolved_mapping(mutable, partition, key, context, remote_session).await;
+    }
+
+    let size = size as usize;
+    let written = if size <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
+        let read_permit = crate::concurrency::acquire_fragment_memory_permit(size).await;
+        let buffer = handle.read_all(size).await.map_err(|err| {
+            StorageError::internal_with_context(err, &format!("read content: {source}"))
+        })?;
+        write_resolved_content(
+            store,
+            partition,
+            key,
+            context,
+            buffer,
+            flags,
+            remote_session.clone(),
+            writes,
+            read_permit,
+        )
+        .await?
+    } else {
+        let publish = remote_session.as_ref().map(|_| FusedPublish::new(key));
+        let (address, stored_local, stored_durable) =
+            crate::fragment_engine::write_fragmented_from_file(
+                store,
+                partition,
+                context,
+                handle,
+                size,
+                flags,
+                remote_session.clone(),
+                writes,
+                publish.clone(),
+            )
+            .await?;
+        StoreResult {
+            address,
+            size_content: size as u64,
+            stored_local,
+            stored_durable,
+            deduplicated: false,
+            published: publish.is_some_and(|publish| publish.published()),
+        }
+    };
+
+    publish_resolved_mapping(mutable, partition, key, written, remote_session).await
+}
+
+/// Whether a file on disk holds the content a stored object addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMatch {
+    /// The file is the stored content.
+    Match,
+    /// The file is not the stored content.
+    Differs,
+    /// The stored object could not be described or walked, so nothing was established
+    /// about the file either way.
+    Indeterminate,
+    /// The content could not be read, so the comparison never happened. Distinct from an error,
+    /// which is the comparison itself failing rather than the content being beyond reach.
+    Unreadable,
+}
+
+/// Whether the file `content` answers for still holds the content `previous` addresses.
+///
+/// Transfers fragment metadata only: the stored object's header and, when it is fragmented,
+/// its fragment lists. Content payloads are never fetched — chunks are compared by hashing
+/// the file's own bytes over the ranges the stored list records, so the cost is bounded by
+/// the file and its metadata however large the object is.
+///
+/// Below the minimum cut the content is one fragment whatever cut it, so its own hash is the
+/// address and settles the question without touching the store. Up to the threshold it may be
+/// either, and the stored header says which: one fragment is settled by the content hash, a
+/// list by the chunking it records. Larger content is always a list, which one raw read takes
+/// along with its header.
+///
+/// A stored object that cannot be read falls back to [`hashed_under_current_chunking`],
+/// which reads nothing but the file. Virtual immutable content is settled by the hash of the
+/// address it names, reading nothing. Metadata fetched from the remote is checked on receipt
+/// unless the reader trusts the remote (`trust_remote`).
+#[allow(clippy::too_many_arguments)]
+pub async fn file_matches(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    previous: Address,
     previous_size: Option<usize>,
     remote_session: Option<Arc<StorageSession>>,
-) -> Result<Hash, StorageError> {
+    trust_remote: bool,
+    source: &ContentSource<'_>,
+    established: &ContentHashes,
+) -> Result<FileMatch, StorageError> {
     let _count_permit = file_count_limit_acquire()
         .await
         .forward::<StorageError>("permit failed")?;
 
-    let path = path.as_ref();
-    let Ok(metadata) = tokio::fs::metadata(path).await else {
-        return Err(StorageError::internal(format!(
-            "failed to query file metadata: {}",
-            path.display()
-        )));
+    let content = ContentHashMemo::new(source, established);
+    let Ok(file_size) = source.size().await else {
+        return Ok(FileMatch::Unreadable);
     };
+    let file_size = file_size as usize;
 
-    let file_size = metadata.len() as usize;
-
-    lore_base::lore_trace!("Hash file {} previous address {previous:?}", path.display());
-
-    // Files that fit in a single fragment: just read and hash directly
-    if file_size == 0 {
-        return Ok(Hash::new_zeroed());
-    }
-    if file_size <= crate::compress::FRAGMENT_SIZE_THRESHOLD {
-        let data = tokio::fs::read(path).await.map_err(|e| {
-            StorageError::internal_with_context(e, &format!("read file: {}", path.display()))
-        })?;
-        return Ok(Hash::hash_buffer(data.as_slice()));
+    if let Some(settled) = established.decides(
+        previous,
+        previous_size.map(|size| size as u64),
+        file_size as u64,
+    ) {
+        return Ok(settled);
     }
 
-    // Large files: try loading previous fragmentation to compare chunk hashes.
-    // Only attempt if the previous size matches (or is unknown) — different sizes
-    // require re-fragmentation anyway.
-    // TODO: once write_fragmented supports partial fragment reuse, we could
-    // attempt matching even when sizes differ.
-    let previous = previous.unwrap_or_default();
-    let mut fragment_list = None;
-    let size_matches = previous_size.is_none() || previous_size == Some(file_size);
-    if !previous.is_zero() && size_matches {
-        let options = ReadOptions::default().no_decompress().no_verify();
-        if let Ok((fragment, payload)) = load_fragment(
-            store.clone(),
-            partition,
-            previous,
-            options,
-            remote_session.clone(),
-        )
-        .await
+    if let ContentSource::Virtual(VirtualContent::Immutable { address, .. }) = source {
+        return Ok(if address.hash == previous.hash {
+            FileMatch::Match
+        } else {
+            FileMatch::Differs
+        });
+    }
+
+    if file_size <= crate::concurrency::FRAGMENT_SIZE_MINIMUM
+        || (file_size <= crate::compress::FRAGMENT_SIZE_THRESHOLD
+            && stored_as_one_fragment(&store, partition, previous).await)
+    {
+        return Ok(content
+            .whole_content_matches(file_size, previous.hash)
+            .await);
+    }
+
+    let options = ReadOptions {
+        trust_remote,
+        ..ReadOptions::default()
+    }
+    .no_decompress();
+    let Some((fragment, payload)) = load_fragment(
+        store.clone(),
+        partition,
+        previous,
+        options,
+        remote_session.clone(),
+    )
+    .await
+    .ok() else {
+        if file_size <= crate::compress::FRAGMENT_SIZE_THRESHOLD
+            && content
+                .whole_content_matches(file_size, previous.hash)
+                .await
+                == FileMatch::Match
         {
-            // Double-check that the stored content size matches the current file.
-            // TODO: once write_fragmented supports partial fragment reuse, we
-            // could attempt matching even when sizes differ.
-            if fragment.flags & FragmentFlags::PayloadFragmented != 0
-                && fragment.size_content == file_size as u64
-            {
-                fragment_list = Some(payload.to_aligned::<FragmentReference>());
-            }
+            return Ok(FileMatch::Match);
         }
-        // Failed to load or size mismatch — fall through to re-fragment
-    }
-
-    // Open the file for fragmented hashing (mmap for large files, buffered otherwise)
-    let mut retry = crate::retry(10, 10_000, 10);
-    let (buffer, _is_mmapped) = loop {
-        match crate::defragment::open_mmap_read(path).await {
-            Ok(result) => break result,
-            Err(err) => {
-                if !retry.wait().await {
-                    return Err(StorageError::internal_with_context(
-                        err,
-                        &format!("open file: {}", path.display()),
-                    ));
-                }
-            }
-        }
+        return hashed_under_current_chunking(store, partition, previous, file_size, &content)
+            .await;
     };
 
-    // If we have a non-empty previous fragment list, check if chunks still match
-    if let Some(ref frag_bytes) = fragment_list {
-        let previous_fragmentation = frag_bytes.as_type_slice::<FragmentReference>();
-        if !previous_fragmentation.is_empty() {
-            let mut previous_fragmentation = previous_fragmentation.to_vec();
-            let mut hash_match = true;
-            let mut index = 0;
-            while index < previous_fragmentation.len() {
-                let current = &previous_fragmentation[index];
+    if fragment.size_content != file_size as u64 {
+        return Ok(FileMatch::Differs);
+    }
 
-                let next_offset = if index < (previous_fragmentation.len() - 1) {
-                    previous_fragmentation[index + 1].offset_content
-                } else {
-                    file_size as u64
-                };
-                let chunk_size = (next_offset - current.offset_content) as usize;
+    if fragment.flags & FragmentFlags::PayloadFragmented == 0 {
+        return Ok(content
+            .whole_content_matches(file_size, previous.hash)
+            .await);
+    }
 
-                lore_base::lore_trace!(
-                    "Chunk {index} offset {} to next offset {}, size {} in {}",
-                    current.offset_content,
-                    next_offset,
-                    chunk_size,
-                    path.display()
-                );
-
-                if chunk_size > crate::compress::FRAGMENT_SIZE_THRESHOLD {
-                    // Hash checking if content is recursively fragmented
-                    lore_base::lore_trace!("Hash checking recursively fragmented chunks");
-                    let sub_options = ReadOptions::default().no_decompress().no_verify();
-                    let Ok((sub_fragment, sub_payload)) = load_fragment(
-                        store.clone(),
-                        partition,
-                        Address {
-                            context: previous.context,
-                            hash: current.hash,
-                        },
-                        sub_options,
-                        remote_session.clone(),
-                    )
-                    .await
-                    else {
-                        hash_match = false;
-                        break;
-                    };
-
-                    if sub_fragment.flags & FragmentFlags::PayloadFragmented != 0 {
-                        let sub_payload = sub_payload.to_aligned::<FragmentReference>();
-                        let subfragment_list = sub_payload.as_type_slice::<FragmentReference>();
-                        let mut remain = if index < previous_fragmentation.len() - 1 {
-                            previous_fragmentation.split_off(index + 1)
-                        } else {
-                            vec![]
-                        };
-                        previous_fragmentation.pop();
-                        previous_fragmentation.extend_from_slice(subfragment_list);
-                        previous_fragmentation.append(&mut remain);
-                        lore_base::lore_trace!(
-                            "Added {} chunks for recursive checking",
-                            subfragment_list.len()
-                        );
-                    } else {
-                        lore_base::lore_warn!("Subfragment was not expected fragment list");
-                        hash_match = false;
-                        break;
-                    }
-                } else {
-                    let current_offset = current.offset_content as usize;
-                    let end_offset = current_offset + chunk_size;
-                    if end_offset <= buffer.len() {
-                        let file_hash = Hash::hash_buffer(&buffer[current_offset..end_offset]);
-                        if file_hash != current.hash {
-                            lore_base::lore_trace!(
-                                "Checking previous chunk {index} [{current_offset}..{end_offset}] hash yielded different file hash, abandon {}",
-                                path.display()
-                            );
-                            hash_match = false;
-                            break;
-                        } else {
-                            lore_base::lore_trace!(
-                                "Checking previous chunk {index} [{current_offset}..{end_offset}] hash yielded same file hash, continue {}",
-                                path.display()
-                            );
-                        }
-                    } else {
-                        lore_base::lore_trace!(
-                            "Previous chunk {index} [{current_offset}..{end_offset}] extends beyond buffer end, hash mismatch for {}",
-                            path.display()
-                        );
-                        hash_match = false;
-                        break;
-                    }
-
-                    index += 1;
-                }
+    let fragment_list = payload.to_aligned::<FragmentReference>();
+    let previous_fragmentation = fragment_list.as_type_slice::<FragmentReference>();
+    if !previous_fragmentation.is_empty() {
+        let Ok((file, _)) = source.open().await else {
+            return Ok(FileMatch::Unreadable);
+        };
+        match compare_previous_chunks(
+            SublistSource {
+                store: &store,
+                partition,
+                context: previous.context,
+                remote_session: &remote_session,
+                trust_remote,
+            },
+            source,
+            &file,
+            file_size as u64,
+            previous_fragmentation,
+        )
+        .await?
+        {
+            settled @ (FileMatch::Match | FileMatch::Differs | FileMatch::Unreadable) => {
+                return Ok(settled);
             }
-
-            if hash_match {
-                return Ok(previous.hash);
-            }
+            FileMatch::Indeterminate => {}
         }
     }
 
-    // No usable previous fragmentation or chunks changed — re-fragment and hash
-    let (address, _) = write_fragmented(
+    hashed_under_current_chunking(store, partition, previous, file_size, &content).await
+}
+
+/// Whether the store describes `previous` as one fragment, whose payload is the content
+/// itself. `false` where it is a list or where nothing describes it, both of which the header
+/// alone cannot settle.
+async fn stored_as_one_fragment(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    previous: Address,
+) -> bool {
+    store
+        .clone()
+        .get_metadata(partition, previous)
+        .await
+        .is_ok_and(|described| {
+            described.match_made != StoreMatch::MatchNone
+                && described.fragment.flags & FragmentFlags::PayloadFragmented == 0
+        })
+}
+
+/// What comparing a file established about its content, each computed at most once however many
+/// addresses the file is measured against: the hash of the whole content, which answers for
+/// content stored as a single fragment, and the hash the current chunking produces, which answers
+/// where nothing describes the stored object.
+///
+/// Both are functions of the content alone, so neither is keyed by the address that prompted it.
+/// Neither answers for a list, so a comparison holding one still walks the chunking that list
+/// records.
+///
+/// A caller measuring one file against several addresses holds one of these across them, and
+/// holds nothing it can read: what the cells contain is for the comparison to fill and consult.
+///
+/// Each cell is written by whichever comparison computes it first and read by every comparison
+/// after. Two comparisons racing for the same cell both compute it and agree, since each value is
+/// a function of the content; the memo spares work rather than serialising it, so sharing one
+/// across tasks costs the work it was held to save.
+///
+/// What is established answers for the content as it was read. A caller that writes the file
+/// starts a new one, or the comparisons that follow answer for content that is gone. The file's
+/// size is not among it, so a file deleted under a run of comparisons is still seen.
+#[lore_macro::test_pub]
+#[derive(Default)]
+pub struct ContentHashes {
+    whole: std::sync::OnceLock<Hash>,
+    chunked: std::sync::OnceLock<Hash>,
+}
+
+impl ContentHashes {
+    /// The answer for `previous` where the size, the address or what is already established
+    /// decides it, reaching neither the content nor the store. `None` is the question still worth
+    /// asking.
+    ///
+    /// `file_size` is the size the caller measured, which the answer is only as current as.
+    pub fn decides(
+        &self,
+        previous: Address,
+        previous_size: Option<u64>,
+        file_size: u64,
+    ) -> Option<FileMatch> {
+        if previous_size.is_some_and(|size| size != file_size) {
+            return Some(FileMatch::Differs);
+        }
+        if file_size == 0 {
+            // Empty is empty under any fragmentation.
+            return Some(if previous.hash.is_zero() {
+                FileMatch::Match
+            } else {
+                FileMatch::Differs
+            });
+        }
+        if previous.is_zero() {
+            return Some(FileMatch::Differs);
+        }
+        // Below the minimum cut the content is one chunk however it was stored, so the whole
+        // content's hash answers for any address.
+        if file_size as usize <= crate::concurrency::FRAGMENT_SIZE_MINIMUM {
+            return Some(if *self.whole.get()? == previous.hash {
+                FileMatch::Match
+            } else {
+                FileMatch::Differs
+            });
+        }
+        None
+    }
+}
+
+/// A file's content paired with what comparing it has established, which is what one comparison
+/// reads through.
+struct ContentHashMemo<'a> {
+    source: &'a ContentSource<'a>,
+    established: &'a ContentHashes,
+}
+
+impl<'a> ContentHashMemo<'a> {
+    fn new(source: &'a ContentSource<'a>, established: &'a ContentHashes) -> Self {
+        Self {
+            source,
+            established,
+        }
+    }
+
+    /// The hash of the whole content taken as one buffer, which is what answers for content
+    /// stored as a single fragment. Computed at most once per [`ContentHashes`], and `None` where
+    /// the content could not be read.
+    ///
+    /// The whole content is resident while it is hashed, so the budget for it comes from the
+    /// fragment limiter.
+    async fn whole_content_hash(&self, file_size: usize) -> Option<Hash> {
+        if let Some(hash) = self.established.whole.get() {
+            return Some(*hash);
+        }
+
+        let hash = {
+            let _memory_permit =
+                crate::concurrency::acquire_fragment_memory_permit(file_size).await;
+            Hash::hash_buffer(&self.source.read_all().await.ok()?)
+        };
+        Some(*self.established.whole.get_or_init(|| hash))
+    }
+
+    /// How the whole content compares to `previous`, which is what answers for content stored as
+    /// a single fragment. Unreadable content is no answer rather than either one.
+    async fn whole_content_matches(&self, file_size: usize, previous: Hash) -> FileMatch {
+        match self.whole_content_hash(file_size).await {
+            Some(hash) if hash == previous => FileMatch::Match,
+            Some(_) => FileMatch::Differs,
+            None => FileMatch::Unreadable,
+        }
+    }
+
+    /// The address the current chunking produces from the content, which is what answers where
+    /// nothing describes the stored object. Computed at most once per [`ContentHashes`], and
+    /// `None` where the content could not be opened.
+    ///
+    /// Chunks are read on demand and none is stored, so the cost is the content read once.
+    async fn chunked_content_hash(
+        &self,
+        store: Arc<dyn ImmutableStore>,
+        partition: Partition,
+        context: Context,
+        file_size: usize,
+    ) -> Result<Option<Hash>, StorageError> {
+        if let Some(hash) = self.established.chunked.get() {
+            return Ok(Some(*hash));
+        }
+
+        let Ok((file, _)) = self.source.open().await else {
+            return Ok(None);
+        };
+        let address = crate::fragment_engine::write_fragmented_from_file(
+            store,
+            partition,
+            context,
+            file,
+            file_size,
+            WriteOptions::default().no_remote_write().hash_only(),
+            None,
+            WriteContext::none(),
+            None,
+        )
+        .await?;
+        Ok(Some(
+            *self.established.chunked.get_or_init(|| address.0.hash),
+        ))
+    }
+}
+
+/// Whether hashing the file under the current chunking reproduces `previous`.
+///
+/// The fallback for a stored object that could not be described or walked, which is what a
+/// clone into a directory of existing files sees: nothing is in the local store yet, so
+/// there is no fragmentation to measure against. A file the current chunker was what stored
+/// still hashes to the address it was stored under, and that settles it while reading
+/// nothing but the file. A different hash settles nothing, since the stored object may have
+/// been chunked another way.
+///
+/// Called only above the minimum cut, where the content may be a list.
+async fn hashed_under_current_chunking(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    previous: Address,
+    file_size: usize,
+    content: &ContentHashMemo<'_>,
+) -> Result<FileMatch, StorageError> {
+    let Some(hash) = content
+        .chunked_content_hash(store, partition, previous.context, file_size)
+        .await?
+    else {
+        return Ok(FileMatch::Unreadable);
+    };
+
+    Ok(if hash == previous.hash {
+        FileMatch::Match
+    } else {
+        FileMatch::Indeterminate
+    })
+}
+
+/// The hash of the address the content of `source` would be stored under.
+///
+/// Addressed by the same rule that stores it, so the answer is the address the content has:
+/// [`write_from_file`] with nothing written. Content is cut and hashed either way, since an
+/// address is a function of the chunking as much as of the content.
+///
+/// Whether a file still holds content already stored is [`file_matches`], which measures against
+/// the fragmentation that content was stored under rather than the one cutting it now produces.
+///
+/// Returns [`write_from_file`]'s future mapped to the hash, without a future of its own.
+pub fn hash_file(
+    store: Arc<dyn ImmutableStore>,
+    partition: Partition,
+    source: &ContentSource<'_>,
+    remote_session: Option<Arc<StorageSession>>,
+) -> impl Future<Output = Result<Hash, StorageError>> {
+    write_from_file(
         store,
         partition,
-        previous.context,
-        buffer,
-        WriteOptions::default().no_remote_write(),
-        true,
-        None,
-        None,
+        source,
+        Context::default(),
+        WriteOptions::default().no_remote_write().hash_only(),
+        remote_session,
+        WriteContext::none(),
     )
-    .await?;
+    .map(|written| written.map(|written| written.address.hash))
+}
 
-    Ok(address.hash)
+/// One read covering several consecutive chunks. Sized like the chunker's window and for
+/// the same reason: nothing compared against a window exceeds
+/// [`FRAGMENT_SIZE_THRESHOLD`](crate::compress::FRAGMENT_SIZE_THRESHOLD), so a window
+/// starting on a chunk boundary always holds at least one whole chunk and the walk cannot
+/// stall.
+#[lore_macro::test_pub]
+const HASH_WINDOW_SIZE: usize = 2 * crate::compress::FRAGMENT_SIZE_THRESHOLD;
+
+/// Bytes of the file that are resident, and where they start in it.
+struct HashWindow {
+    offset: u64,
+    data: BytesMut,
+}
+
+/// The buffer for a read of `want` bytes: the window just retired, or a fresh one sized to the
+/// largest this file needs. `capacity` bounds every window, so a retired one always fits.
+fn take_window(spare: &mut Option<BytesMut>, capacity: usize, want: usize) -> BytesMut {
+    let mut buffer = spare
+        .take()
+        // SAFETY: the read below fills the buffer before anything reads a byte of it.
+        .unwrap_or_else(|| unsafe { lore_io::uninit_buffer(capacity) });
+    debug_assert!(buffer.capacity() >= want, "window smaller than the read");
+    // SAFETY: capacity covers `want`, and the read fills all of it before it is hashed.
+    unsafe { buffer.set_len(want) };
+    buffer
+}
+
+/// Start a window read without waiting for it, so it overlaps the hashing of the window
+/// already held. The buffer is filled whole, the walk having no headroom to carry, and the read
+/// hands it back. Dropping the handle detaches the read, which the engine completes and then
+/// frees its buffer.
+fn start_window_read(
+    handle: &ContentHandle,
+    buffer: BytesMut,
+    offset: u64,
+) -> JoinHandle<std::io::Result<BytesMut>> {
+    let handle = handle.clone();
+    let want = buffer.len();
+    lore_base::lore_spawn!(async move {
+        handle
+            .read_window(
+                WindowRead {
+                    buffer,
+                    start: 0,
+                    want,
+                },
+                offset,
+            )
+            .await
+    })
+}
+
+impl HashWindow {
+    /// Whether `[start, end)` is held whole, and so can be hashed without reading.
+    fn holds(&self, start: u64, end: u64) -> bool {
+        start >= self.offset && end <= self.end()
+    }
+
+    fn end(&self) -> u64 {
+        self.offset + self.data.len() as u64
+    }
+
+    fn slice(&self, start: u64, end: u64) -> &[u8] {
+        let base = (start - self.offset) as usize;
+        &self.data[base..base + (end - start) as usize]
+    }
+}
+
+/// Where chunk `index` ends: where the next one starts, or the end of the file for the
+/// last. `None` if the list does not ascend, which means it does not describe this file —
+/// a subtraction that used to underflow instead.
+#[lore_macro::test_pub]
+fn chunk_end(chunks: &[FragmentReference], index: usize, file_size: u64) -> Option<u64> {
+    let end = match chunks.get(index + 1) {
+        Some(next) => next.offset_content,
+        None => file_size,
+    };
+    (end >= chunks[index].offset_content).then_some(end)
+}
+
+/// Where the read after a window ending at `window_end` must start: the first chunk from
+/// `index` on that the window does not hold whole. `None` when the window already reaches
+/// the last chunk, or when that chunk is one this walk will not read — either fragmented
+/// further, so comparing it means loading its sublist, or outside the file, so the walk is
+/// about to stop.
+#[lore_macro::test_pub]
+fn next_window_offset(
+    chunks: &[FragmentReference],
+    index: usize,
+    window_end: u64,
+    file_size: u64,
+) -> Option<u64> {
+    for (position, chunk) in chunks.iter().enumerate().skip(index) {
+        let end = chunk_end(chunks, position, file_size)?;
+        if end <= window_end {
+            continue;
+        }
+        let readable = end <= file_size
+            && end - chunk.offset_content <= crate::compress::FRAGMENT_SIZE_THRESHOLD as u64;
+        return readable.then_some(chunk.offset_content);
+    }
+    None
+}
+
+/// Where a chunk that turns out to be fragmented further has its own list loaded from.
+/// Only the context is taken from the previous address: the walk names each sublist by the
+/// hash recorded for it in the list above.
+#[lore_macro::test_pub]
+struct SublistSource<'a> {
+    store: &'a Arc<dyn ImmutableStore>,
+    partition: Partition,
+    context: Context,
+    remote_session: &'a Option<Arc<StorageSession>>,
+    trust_remote: bool,
+}
+
+/// Measure the file against `previous_fragmentation` chunk for chunk.
+///
+/// Reads cover as many consecutive chunks as a window holds and run one window ahead of
+/// the hashing, which is then taken in place. This is the *unchanged* file path for
+/// `status` and `commit`, so the cost per chunk is paid on every file that has not
+/// changed: one blocking read per chunk would be ~16,384 sequential dispatches per GiB,
+/// each allocating and filling its own buffer.
+///
+/// A chunk that no longer matches returns [`FileMatch::Differs`] immediately, and a walk
+/// that cannot proceed at all — a sublist that fails to load or is not a list, or a hole,
+/// which this walk does not compare — returns [`FileMatch::Indeterminate`]. A list that
+/// merely misdescribes the content reads as a difference rather than as indeterminate, since
+/// the list is what defines the ranges being hashed: wrong offsets simply hash the wrong bytes.
+///
+/// The walk stops having read at most one window more than it compared, where reading per
+/// chunk stopped exactly at the mismatch — the cost of not paying a round trip per chunk on
+/// every unchanged file.
+#[lore_macro::test_pub]
+async fn compare_previous_chunks(
+    sublists: SublistSource<'_>,
+    source: &ContentSource<'_>,
+    handle: &ContentHandle,
+    file_size: u64,
+    previous_fragmentation: &[FragmentReference],
+) -> Result<FileMatch, StorageError> {
+    // Recursive fragmentation is spliced in as it is found, so the list grows.
+    let mut chunks = previous_fragmentation.to_vec();
+
+    // Released here rather than held into the re-fragmentation the caller may fall through
+    // to, which reserves its own windows.
+    let capacity = file_size.min(HASH_WINDOW_SIZE as u64) as usize;
+    let windows = if file_size <= HASH_WINDOW_SIZE as u64 {
+        1
+    } else {
+        2
+    };
+    let _reservation = crate::concurrency::acquire_fragment_memory_permit(windows * capacity).await;
+
+    let window_length = |offset: u64| (file_size - offset).min(HASH_WINDOW_SIZE as u64) as usize;
+
+    let mut window: Option<HashWindow> = None;
+    let mut pending: Option<(JoinHandle<std::io::Result<BytesMut>>, u64)> = None;
+    let mut spare: Option<BytesMut> = None;
+    let mut index = 0;
+
+    while index < chunks.len() {
+        let current = chunks[index];
+        if current.is_hole() {
+            lore_base::lore_trace!("Previous chunk {index} is a hole, cannot compare {source}");
+            return Ok(FileMatch::Indeterminate);
+        }
+        let start = current.offset_content;
+        let Some(end) = chunk_end(&chunks, index, file_size) else {
+            lore_base::lore_trace!(
+                "Previous chunk {index} at offset {start} does not ascend, cannot compare {}",
+                source
+            );
+            return Ok(FileMatch::Indeterminate);
+        };
+        let chunk_size = end - start;
+
+        lore_base::lore_trace!(
+            "Chunk {index} offset {start} to next offset {end}, size {chunk_size} in {}",
+            source
+        );
+
+        if chunk_size > crate::compress::FRAGMENT_SIZE_THRESHOLD as u64 {
+            lore_base::lore_trace!("Hash checking recursively fragmented chunks");
+            let sub_options = ReadOptions {
+                trust_remote: sublists.trust_remote,
+                ..ReadOptions::default()
+            }
+            .no_decompress();
+            let Ok((sub_fragment, sub_payload)) = load_fragment(
+                Arc::clone(sublists.store),
+                sublists.partition,
+                Address {
+                    context: sublists.context,
+                    hash: current.hash,
+                },
+                sub_options,
+                sublists.remote_session.clone(),
+            )
+            .await
+            else {
+                return Ok(FileMatch::Indeterminate);
+            };
+
+            if sub_fragment.flags & FragmentFlags::PayloadFragmented == 0 {
+                lore_base::lore_warn!("Subfragment was not expected fragment list");
+                return Ok(FileMatch::Indeterminate);
+            }
+
+            // A window already covering these bytes stays usable: the sublist tiles the
+            // range the window was filled with.
+            let sub_payload = sub_payload.to_aligned::<FragmentReference>();
+            let subfragment_list = sub_payload.as_type_slice::<FragmentReference>();
+            let mut remain = if index < chunks.len() - 1 {
+                chunks.split_off(index + 1)
+            } else {
+                vec![]
+            };
+            chunks.pop();
+            chunks.extend_from_slice(subfragment_list);
+            chunks.append(&mut remain);
+            lore_base::lore_trace!(
+                "Added {} chunks for recursive checking",
+                subfragment_list.len()
+            );
+            continue;
+        }
+
+        if end > file_size {
+            lore_base::lore_trace!(
+                "Previous chunk {index} [{start}..{end}] extends beyond file end, cannot compare {}",
+                source
+            );
+            return Ok(FileMatch::Indeterminate);
+        }
+
+        let resident = match window.take() {
+            Some(resident) if resident.holds(start, end) => resident,
+            stale_window => {
+                // The window it held is the one the next read fills.
+                if let Some(stale) = stale_window {
+                    spare = Some(stale.data);
+                }
+                let read = match pending.take() {
+                    Some((task, offset)) if offset == start => task,
+                    other => {
+                        // Unreachable while the list ascends, since a spliced sublist tiles
+                        // the range it replaces. Kept because the failure it would allow is
+                        // silent: "unchanged" for a file never compared. The detached read
+                        // takes its buffer with it, so this one starts from a fresh window.
+                        drop(other);
+                        let buffer = take_window(&mut spare, capacity, window_length(start));
+                        start_window_read(handle, buffer, start)
+                    }
+                };
+                let data = read
+                    .await
+                    .map_err(|e| {
+                        StorageError::internal_with_context(e, "hash compare read task failure")
+                    })?
+                    .map_err(|e| {
+                        StorageError::internal_with_context(e, &format!("read file: {source}"))
+                    })?;
+                let resident = HashWindow {
+                    offset: start,
+                    data,
+                };
+
+                // Started before anything in this window is hashed, so the two overlap.
+                if let Some(offset) = next_window_offset(&chunks, index, resident.end(), file_size)
+                {
+                    let buffer = take_window(&mut spare, capacity, window_length(offset));
+                    pending = Some((start_window_read(handle, buffer, offset), offset));
+                }
+                resident
+            }
+        };
+
+        if Hash::hash_buffer(resident.slice(start, end)) != current.hash {
+            lore_base::lore_trace!(
+                "Checking previous chunk {index} [{start}..{end}] hash yielded different file hash, abandon {}",
+                source
+            );
+            return Ok(FileMatch::Differs);
+        }
+        lore_base::lore_trace!(
+            "Checking previous chunk {index} [{start}..{end}] hash yielded same file hash, continue {}",
+            source
+        );
+
+        window = Some(resident);
+        index += 1;
+    }
+
+    Ok(FileMatch::Match)
 }
 
 /// Follower future: waits for the leader token to fire, then observes the
 /// terminal store state for `address`.
 ///
-/// Returns `Ok((address, fragment))` if the store now holds a full-match entry
+/// Returns `Ok(())` if the store now holds a full-match entry
 /// with either [`PayloadStoredDurable`](FragmentFlags::PayloadStoredDurable) or
 /// [`PayloadStoredLocal`](FragmentFlags::PayloadStoredLocal) set. Returns an
 /// internal error if no terminal entry exists — that means the leader errored
@@ -968,1147 +2644,17 @@ pub async fn follower_future(
     partition: Partition,
     address: Address,
     token: CancellationToken,
-) -> Result<(Address, Fragment), StorageError> {
+) -> Result<(), StorageError> {
     token.cancelled().await;
-    match store.query(partition, address, StoreMatch::MatchFull).await {
-        Ok(result)
-            if result.match_made == StoreMatch::MatchFull
-                && (result.fragment.flags
-                    & (FragmentFlags::PayloadStoredDurable.bits()
-                        | FragmentFlags::PayloadStoredLocal.bits()))
-                    != 0 =>
+    match query_one(&store, partition, address).await {
+        Ok(resolved)
+            if resolved.match_made == StoreMatch::MatchFull
+                && (resolved.stored_local || resolved.stored_durable) =>
         {
-            Ok((address, result.fragment))
+            Ok(())
         }
         _ => Err(StorageError::internal(format!(
             "leader upload failed for {address}"
         ))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-    use crate::local::immutable_store::ImmutableStoreSettings;
-    use crate::local::immutable_store::LocalImmutableStore;
-    use crate::test_util::TempDir;
-    use crate::types::Partition;
-
-    #[test]
-    fn remote_put_retry_accepts_arc_storage_session_and_is_send() {
-        // Compile-only: asserts remote_put_retry's signature takes
-        // Arc<StorageSession> and returns a Send + 'static future, which is
-        // required to call it from inside tokio::spawn in a leader task.
-        fn ensure_spawn_ok<F, Fut>(_f: F)
-        where
-            F: FnOnce(Arc<StorageSession>, Address, Fragment, Option<Bytes>) -> Fut,
-            Fut: std::future::Future<Output = Result<(), StorageError>> + Send + 'static,
-        {
-        }
-        ensure_spawn_ok(remote_put_retry);
-    }
-
-    async fn make_test_store() -> (TempDir, Arc<dyn ImmutableStore>) {
-        let dir = TempDir::new("lore-storage-follower-test-");
-        let store = LocalImmutableStore::new(
-            Some(PathBuf::from(dir.as_ref())),
-            ImmutableStoreSettings::default(),
-        )
-        .await
-        .expect("create test store");
-        (dir, store)
-    }
-
-    fn make_address(seed: u8) -> (Partition, Address) {
-        let payload = vec![seed; 64];
-        let hash = crate::hash::hash_slice(&payload);
-        (
-            Partition::from([seed; 16]),
-            Address {
-                hash,
-                context: Context::from([seed; 16]),
-            },
-        )
-    }
-
-    #[tokio::test]
-    async fn follower_returns_ok_when_leader_wrote_terminal_entry() {
-        let (_dir, store) = make_test_store().await;
-        let (partition, address) = make_address(0xAA);
-        let payload = vec![0xAA; 64];
-        let fragment = Fragment {
-            flags: FragmentFlags::PayloadStoredLocal.bits(),
-            size_payload: payload.len() as u32,
-            size_content: payload.len() as u64,
-        };
-        store
-            .clone()
-            .put(
-                partition,
-                address,
-                fragment,
-                Some(Bytes::from(payload)),
-                false,
-            )
-            .await
-            .expect("put terminal entry");
-
-        let token = CancellationToken::new();
-        token.cancel();
-        let result = follower_future(store, partition, address, token).await;
-        let (addr, frag) = result.expect("follower should observe terminal entry");
-        assert_eq!(addr, address);
-        assert_ne!(
-            frag.flags & FragmentFlags::PayloadStoredLocal.bits(),
-            0,
-            "expected PayloadStoredLocal flag"
-        );
-    }
-
-    #[tokio::test]
-    async fn follower_returns_err_when_no_entry_exists() {
-        let (_dir, store) = make_test_store().await;
-        let (partition, address) = make_address(0xBB);
-
-        let token = CancellationToken::new();
-        token.cancel();
-        let err = follower_future(store, partition, address, token)
-            .await
-            .expect_err("follower should fail when no terminal entry");
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("leader upload failed"),
-            "expected leader-fail diagnostic, got: {msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn follower_waits_for_token_before_querying() {
-        let (_dir, store) = make_test_store().await;
-        let (partition, address) = make_address(0xCC);
-        let payload = vec![0xCC; 64];
-        let fragment = Fragment {
-            flags: FragmentFlags::PayloadStoredDurable.bits(),
-            size_payload: payload.len() as u32,
-            size_content: payload.len() as u64,
-        };
-
-        let token = CancellationToken::new();
-        let follower = lore_base::lore_spawn!(follower_future(
-            store.clone(),
-            partition,
-            address,
-            token.clone(),
-        ));
-
-        // Follower is waiting on the token. Write the entry AFTER spawn, THEN cancel.
-        store
-            .clone()
-            .put(
-                partition,
-                address,
-                fragment,
-                Some(Bytes::from(payload)),
-                false,
-            )
-            .await
-            .expect("put terminal entry");
-        token.cancel();
-
-        let (addr, frag) = follower
-            .await
-            .expect("join follower")
-            .expect("follower observed terminal entry");
-        assert_eq!(addr, address);
-        assert_ne!(
-            frag.flags & FragmentFlags::PayloadStoredDurable.bits(),
-            0,
-            "expected PayloadStoredDurable flag"
-        );
-    }
-
-    fn make_input(seed: u8) -> (Partition, Address, Fragment, Bytes) {
-        let payload = vec![seed; 64];
-        let hash = crate::hash::hash_slice(&payload);
-        let partition = Partition::from([seed; 16]);
-        let address = Address {
-            hash,
-            context: Context::from([seed; 16]),
-        };
-        let fragment = Fragment {
-            flags: 0,
-            size_payload: payload.len() as u32,
-            size_content: payload.len() as u64,
-        };
-        (partition, address, fragment, Bytes::from(payload))
-    }
-
-    #[tokio::test]
-    async fn store_fragment_no_tracker_writes_synchronously() {
-        let (_dir, store) = make_test_store().await;
-        let (partition, address, fragment, buffer) = make_input(0x10);
-
-        let result = store_fragment(
-            store.clone(),
-            partition,
-            address,
-            fragment,
-            buffer,
-            true,
-            None,
-            None,
-            None,
-        )
-        .await
-        .expect("synchronous store_fragment");
-
-        assert_eq!(result.address, address);
-        assert!(!result.deduplicated);
-
-        // Entry should be present in the store after the call returns.
-        let query = store
-            .query(partition, address, StoreMatch::MatchFull)
-            .await
-            .expect("query after sync write");
-        assert_eq!(query.match_made, StoreMatch::MatchFull);
-        assert_ne!(
-            query.fragment.flags & FragmentFlags::PayloadStoredLocal.bits(),
-            0,
-            "sync write should leave PayloadStoredLocal set"
-        );
-    }
-
-    #[tokio::test]
-    async fn store_fragment_already_durable_short_circuits() {
-        let (_dir, store) = make_test_store().await;
-        let (partition, address, mut fragment, buffer) = make_input(0x20);
-        // Pre-populate with a durable entry.
-        fragment.flags = FragmentFlags::PayloadStoredDurable.bits();
-        store
-            .clone()
-            .put(partition, address, fragment, Some(buffer.clone()), false)
-            .await
-            .expect("pre-populate durable entry");
-
-        let tracker = Arc::new(WriteTracker::new());
-        let fresh_fragment = Fragment {
-            flags: 0,
-            size_payload: buffer.len() as u32,
-            size_content: buffer.len() as u64,
-        };
-        let result = store_fragment(
-            store.clone(),
-            partition,
-            address,
-            fresh_fragment,
-            buffer.clone(),
-            false,
-            None,
-            Some(tracker.clone()),
-            None,
-        )
-        .await
-        .expect("store_fragment against already-durable entry");
-
-        assert!(result.deduplicated, "should dedup on already-durable");
-        assert_ne!(
-            result.fragment.flags & FragmentFlags::PayloadStoredDurable.bits(),
-            0,
-            "returned fragment should carry PayloadStoredDurable"
-        );
-        // Tracker should have no outstanding work.
-        assert!(tracker.await_all().await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn store_fragment_follower_path_registers_in_tracker() {
-        let (_dir, store) = make_test_store().await;
-        let (partition, address, fragment, buffer) = make_input(0x30);
-
-        // Manually hold a STORE_IN_FLIGHT guard to force the follower path.
-        let held_guard =
-            try_acquire_in_flight(partition, address).expect("acquire in-flight guard");
-
-        let tracker = Arc::new(WriteTracker::new());
-        let result = store_fragment(
-            store.clone(),
-            partition,
-            address,
-            fragment,
-            buffer,
-            false,
-            None,
-            Some(tracker.clone()),
-            None,
-        )
-        .await
-        .expect("store_fragment in follower path");
-        assert!(result.deduplicated, "follower path should report dedup");
-
-        // Drop the guard — this cancels the token. Follower queries the store
-        // and sees no entry → returns an error.
-        drop(held_guard);
-
-        let await_result = tracker.await_all().await;
-        let err = await_result.expect_err("follower sees no entry, errors");
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("leader upload failed"),
-            "expected follower's leader-fail error, got: {msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn store_fragment_leader_path_spawns_into_tracker_no_remote() {
-        let (_dir, store) = make_test_store().await;
-        let (partition, address, fragment, buffer) = make_input(0x40);
-
-        let tracker = Arc::new(WriteTracker::new());
-        let result = store_fragment(
-            store.clone(),
-            partition,
-            address,
-            fragment,
-            buffer,
-            true,
-            None,
-            Some(tracker.clone()),
-            None,
-        )
-        .await
-        .expect("store_fragment leader spawn");
-        assert!(!result.deduplicated);
-
-        // Leader hasn't necessarily finished yet. Await tracker to drain.
-        tracker.await_all().await.expect("tracker await_all");
-
-        // After await_all, the entry should be in the store.
-        let query = store
-            .query(partition, address, StoreMatch::MatchFull)
-            .await
-            .expect("query after leader completed");
-        assert_eq!(query.match_made, StoreMatch::MatchFull);
-        assert_ne!(
-            query.fragment.flags & FragmentFlags::PayloadStoredLocal.bits(),
-            0,
-            "leader (no remote) should leave PayloadStoredLocal set"
-        );
-    }
-
-    /// Wrapper that delegates to an inner `ImmutableStore` but forces `put`
-    /// to fail. Exercises the error-terminal lifecycle state: a leader
-    /// task whose terminal write fails surfaces the error through the
-    /// tracker's `await_all`.
-    struct FailingPutStore {
-        inner: Arc<dyn ImmutableStore>,
-    }
-
-    #[async_trait::async_trait]
-    impl ImmutableStore for FailingPutStore {
-        fn is_local(&self) -> bool {
-            self.inner.clone().is_local()
-        }
-
-        async fn exist(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            match_requested: crate::store_types::StoreMatch,
-        ) -> Result<crate::store_types::StoreMatch, StoreError> {
-            self.inner
-                .clone()
-                .exist(partition, address, match_requested)
-                .await
-        }
-
-        async fn exist_batch(
-            self: Arc<Self>,
-            partition: Partition,
-            addresses: &[Address],
-            match_requested: crate::store_types::StoreMatch,
-        ) -> Result<Vec<crate::store_types::StoreMatch>, StoreError> {
-            self.inner
-                .clone()
-                .exist_batch(partition, addresses, match_requested)
-                .await
-        }
-
-        async fn query(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            match_requested: StoreMatch,
-        ) -> Result<StoreQueryResult, StoreError> {
-            self.inner
-                .clone()
-                .query(partition, address, match_requested)
-                .await
-        }
-
-        async fn get(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            match_required: StoreMatch,
-        ) -> Result<(Fragment, Bytes), StoreError> {
-            self.inner
-                .clone()
-                .get(partition, address, match_required)
-                .await
-        }
-
-        async fn put(
-            self: Arc<Self>,
-            _partition: Partition,
-            _address: Address,
-            _fragment: Fragment,
-            _payload: Option<Bytes>,
-            _force: bool,
-        ) -> Result<(), StoreError> {
-            Err(StoreError::internal("FailingPutStore: put disabled"))
-        }
-
-        async fn obliterate(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            stats: Arc<crate::store_types::StoreObliterateStats>,
-        ) -> Result<(), StoreError> {
-            self.inner
-                .clone()
-                .obliterate(partition, address, stats)
-                .await
-        }
-
-        async fn evict(
-            self: Arc<Self>,
-            max_capacity: usize,
-            sync_data: bool,
-            sink: Option<crate::gc_event::GcEventSinkRef>,
-        ) -> Result<usize, StoreError> {
-            self.inner
-                .clone()
-                .evict(max_capacity, sync_data, sink)
-                .await
-        }
-
-        async fn compact(
-            self: Arc<Self>,
-            max_size: usize,
-            at: Option<usize>,
-            sync_data: bool,
-            sink: Option<crate::gc_event::GcEventSinkRef>,
-        ) -> Result<Option<usize>, StoreError> {
-            self.inner
-                .clone()
-                .compact(max_size, at, sync_data, sink)
-                .await
-        }
-
-        async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-            self.inner.clone().compact_resume_at().await
-        }
-
-        async fn compact_stop(self: Arc<Self>) {
-            self.inner.clone().compact_stop().await;
-        }
-
-        fn max_query_batch(&self) -> Option<usize> {
-            None
-        }
-
-        async fn flush(self: Arc<Self>, sync_data: bool) -> Result<(), StoreError> {
-            self.inner.clone().flush(sync_data).await
-        }
-
-        async fn verify(self: Arc<Self>, heal: bool) -> Result<(), StoreError> {
-            self.inner.clone().verify(heal).await
-        }
-    }
-
-    #[tokio::test]
-    async fn leader_error_surfaces_through_tracker_await_all() {
-        let (_dir, inner) = make_test_store().await;
-        let failing: Arc<dyn ImmutableStore> = Arc::new(FailingPutStore { inner });
-        let (partition, address, fragment, buffer) = make_input(0x60);
-        let tracker = Arc::new(WriteTracker::new());
-
-        // Sync path returns before the leader has run. write_raw (which calls
-        // put) is inside the leader task; its error surfaces via await_all.
-        let result = store_fragment(
-            failing.clone(),
-            partition,
-            address,
-            fragment,
-            buffer,
-            true,
-            None,
-            Some(tracker.clone()),
-            None,
-        )
-        .await
-        .expect("sync path returns Ok — work is deferred to the leader");
-        assert!(!result.deduplicated);
-
-        // Await the tracker. The leader's write_raw must fail and the error
-        // must propagate through the tracker.
-        let err = tracker
-            .await_all()
-            .await
-            .expect_err("leader put fails; tracker surfaces error");
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("FailingPutStore") || msg.contains("put"),
-            "expected diagnostic mentioning the failing put, got: {msg}"
-        );
-
-        // After await_all returns, no terminal entry exists — confirming the
-        // leader's failure left the store in its original empty state.
-        let query = failing
-            .query(partition, address, StoreMatch::MatchFull)
-            .await
-            .expect("query on empty store");
-        assert_eq!(query.match_made, StoreMatch::MatchNone);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn concurrent_writers_of_same_address_dedup_through_tracker() {
-        // Two concurrent store_fragment calls for the same (partition, address)
-        // should produce exactly one leader task and one follower — both calls
-        // must succeed, and the store must end up with one terminal entry.
-        let (_dir, store) = make_test_store().await;
-        let (partition, address, fragment, buffer) = make_input(0x50);
-        let tracker = Arc::new(WriteTracker::new());
-
-        let call = |cache_local| {
-            let store = store.clone();
-            let buffer = buffer.clone();
-            let tracker = tracker.clone();
-            async move {
-                store_fragment(
-                    store,
-                    partition,
-                    address,
-                    fragment,
-                    buffer,
-                    cache_local,
-                    None,
-                    Some(tracker),
-                    None,
-                )
-                .await
-            }
-        };
-
-        let (r1, r2) = tokio::join!(call(true), call(true));
-        let r1 = r1.expect("first writer");
-        let r2 = r2.expect("second writer");
-
-        // Exactly one of the two calls is the leader (deduplicated == false);
-        // the other is a follower (deduplicated == true via the in-flight
-        // short-circuit).
-        let leader_count = usize::from(!r1.deduplicated) + usize::from(!r2.deduplicated);
-        assert_eq!(
-            leader_count, 1,
-            "expected exactly one leader, got {leader_count} (r1.dedup={}, r2.dedup={})",
-            r1.deduplicated, r2.deduplicated
-        );
-
-        // Both calls return the same address.
-        assert_eq!(r1.address, address);
-        assert_eq!(r2.address, address);
-
-        // Drain the tracker so the leader task and follower future complete.
-        tracker
-            .await_all()
-            .await
-            .expect("tracker await_all succeeds");
-
-        // Exactly one terminal entry exists in the store.
-        let query = store
-            .query(partition, address, StoreMatch::MatchFull)
-            .await
-            .expect("query after concurrent writers");
-        assert_eq!(query.match_made, StoreMatch::MatchFull);
-        assert_ne!(
-            query.fragment.flags & FragmentFlags::PayloadStoredLocal.bits(),
-            0,
-            "terminal entry should carry PayloadStoredLocal"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn many_concurrent_writers_all_succeed_with_single_upload() {
-        // Generalisation of the 2-writer case: N concurrent writers on the
-        // same address all succeed, exactly one becomes the leader.
-        let (_dir, store) = make_test_store().await;
-        let (partition, address, fragment, buffer) = make_input(0x51);
-        let tracker = Arc::new(WriteTracker::new());
-
-        const N: usize = 64;
-        let mut handles = Vec::with_capacity(N);
-        for _ in 0..N {
-            let store = store.clone();
-            let buffer = buffer.clone();
-            let tracker = tracker.clone();
-            handles.push(lore_base::lore_spawn!(async move {
-                store_fragment(
-                    store,
-                    partition,
-                    address,
-                    fragment,
-                    buffer,
-                    true,
-                    None,
-                    Some(tracker),
-                    None,
-                )
-                .await
-            }));
-        }
-
-        let mut leader_count = 0usize;
-        for h in handles {
-            let r = h.await.expect("join").expect("store_fragment success");
-            if !r.deduplicated {
-                leader_count += 1;
-            }
-        }
-        assert_eq!(leader_count, 1, "expected 1 leader across {N} writers");
-        tracker
-            .await_all()
-            .await
-            .expect("tracker await_all succeeds");
-
-        let query = store
-            .query(partition, address, StoreMatch::MatchFull)
-            .await
-            .expect("query");
-        assert_eq!(query.match_made, StoreMatch::MatchFull);
-    }
-
-    /// Wrapper that delegates to an inner `ImmutableStore` but sleeps for a
-    /// configured duration inside `put` — simulates a slow backing store (or,
-    /// by analogy, a high-RTT remote). Used to measure the parallelism win
-    /// from dispatching leader tasks through the tracker vs. running them
-    /// inline on the caller's await chain.
-    struct DelayingPutStore {
-        inner: Arc<dyn ImmutableStore>,
-        delay: std::time::Duration,
-    }
-
-    #[async_trait::async_trait]
-    impl ImmutableStore for DelayingPutStore {
-        fn is_local(&self) -> bool {
-            self.inner.clone().is_local()
-        }
-
-        async fn exist(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            match_requested: crate::store_types::StoreMatch,
-        ) -> Result<crate::store_types::StoreMatch, StoreError> {
-            self.inner
-                .clone()
-                .exist(partition, address, match_requested)
-                .await
-        }
-
-        async fn exist_batch(
-            self: Arc<Self>,
-            partition: Partition,
-            addresses: &[Address],
-            match_requested: crate::store_types::StoreMatch,
-        ) -> Result<Vec<crate::store_types::StoreMatch>, StoreError> {
-            self.inner
-                .clone()
-                .exist_batch(partition, addresses, match_requested)
-                .await
-        }
-
-        async fn query(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            match_requested: StoreMatch,
-        ) -> Result<StoreQueryResult, StoreError> {
-            self.inner
-                .clone()
-                .query(partition, address, match_requested)
-                .await
-        }
-
-        async fn get(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            match_required: StoreMatch,
-        ) -> Result<(Fragment, Bytes), StoreError> {
-            self.inner
-                .clone()
-                .get(partition, address, match_required)
-                .await
-        }
-
-        async fn put(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            fragment: Fragment,
-            payload: Option<Bytes>,
-            force: bool,
-        ) -> Result<(), StoreError> {
-            tokio::time::sleep(self.delay).await;
-            self.inner
-                .clone()
-                .put(partition, address, fragment, payload, force)
-                .await
-        }
-
-        async fn obliterate(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            stats: Arc<crate::store_types::StoreObliterateStats>,
-        ) -> Result<(), StoreError> {
-            self.inner
-                .clone()
-                .obliterate(partition, address, stats)
-                .await
-        }
-
-        async fn evict(
-            self: Arc<Self>,
-            max_capacity: usize,
-            sync_data: bool,
-            sink: Option<crate::gc_event::GcEventSinkRef>,
-        ) -> Result<usize, StoreError> {
-            self.inner
-                .clone()
-                .evict(max_capacity, sync_data, sink)
-                .await
-        }
-
-        async fn compact(
-            self: Arc<Self>,
-            max_size: usize,
-            at: Option<usize>,
-            sync_data: bool,
-            sink: Option<crate::gc_event::GcEventSinkRef>,
-        ) -> Result<Option<usize>, StoreError> {
-            self.inner
-                .clone()
-                .compact(max_size, at, sync_data, sink)
-                .await
-        }
-
-        async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-            self.inner.clone().compact_resume_at().await
-        }
-
-        async fn compact_stop(self: Arc<Self>) {
-            self.inner.clone().compact_stop().await;
-        }
-
-        fn max_query_batch(&self) -> Option<usize> {
-            None
-        }
-
-        async fn flush(self: Arc<Self>, sync_data: bool) -> Result<(), StoreError> {
-            self.inner.clone().flush(sync_data).await
-        }
-
-        async fn verify(self: Arc<Self>, heal: bool) -> Result<(), StoreError> {
-            self.inner.clone().verify(heal).await
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn tracker_parallelises_writes_vs_inline_serialisation() {
-        // Compare wall-clock time of N=100 store_fragment calls against a
-        // store whose put() sleeps 10 ms (simulating a slow backing store or,
-        // by analogy, a high-RTT remote).
-        //
-        // Inline (tracker=None): each call waits 10 ms before returning, so
-        // N calls take ~N*10 ms = ~1 s.
-        //
-        // Deferred (tracker=Some): each call returns immediately, leader
-        // tasks run in parallel on the runtime, and tracker.await_all()
-        // joins them. Expected total ~10-50 ms (bounded by the single slow
-        // put plus tokio scheduling overhead, not by N).
-        use std::time::Duration;
-
-        const N: usize = 100;
-        const PUT_DELAY: Duration = Duration::from_millis(10);
-
-        let (_dir, inner) = make_test_store().await;
-        let store: Arc<dyn ImmutableStore> = Arc::new(DelayingPutStore {
-            inner,
-            delay: PUT_DELAY,
-        });
-
-        // Inline baseline.
-        let inline_start = tokio::time::Instant::now();
-        for i in 0..N {
-            let (partition, address, fragment, buffer) = make_input(i as u8);
-            store_fragment(
-                store.clone(),
-                partition,
-                address,
-                fragment,
-                buffer,
-                true,
-                None,
-                None, // tracker: None → inline path awaits the slow put.
-                None,
-            )
-            .await
-            .expect("inline store_fragment");
-        }
-        let inline_elapsed = inline_start.elapsed();
-
-        // Deferred via tracker. Use distinct addresses from the inline run so
-        // STORE_IN_FLIGHT / already-durable short-circuits don't skew the
-        // measurement.
-        let (_dir2, inner2) = make_test_store().await;
-        let store2: Arc<dyn ImmutableStore> = Arc::new(DelayingPutStore {
-            inner: inner2,
-            delay: PUT_DELAY,
-        });
-        let tracker = Arc::new(WriteTracker::new());
-        let deferred_start = tokio::time::Instant::now();
-        for i in 0..N {
-            let (partition, address, fragment, buffer) = make_input(i as u8);
-            store_fragment(
-                store2.clone(),
-                partition,
-                address,
-                fragment,
-                buffer,
-                true,
-                None,
-                Some(tracker.clone()),
-                None,
-            )
-            .await
-            .expect("deferred store_fragment sync return");
-        }
-        let sync_return_elapsed = deferred_start.elapsed();
-        tracker.await_all().await.expect("tracker await_all");
-        let deferred_total_elapsed = deferred_start.elapsed();
-
-        eprintln!(
-            "latency bench N={N} delay={PUT_DELAY:?}: inline={inline_elapsed:?} \
-             deferred_sync_return={sync_return_elapsed:?} deferred_total={deferred_total_elapsed:?}"
-        );
-
-        // Inline path MUST wait through each 10 ms put, so at minimum ~N*delay.
-        assert!(
-            inline_elapsed >= PUT_DELAY * N as u32 / 2,
-            "inline baseline too fast; got {inline_elapsed:?}, expected at least ~{:?}",
-            PUT_DELAY * N as u32 / 2
-        );
-
-        // Deferred total must be at least 5× faster than inline — the plan's
-        // commit-latency acceptance criterion, applied at the store_fragment
-        // layer where the tracker is already fully integrated.
-        assert!(
-            deferred_total_elapsed * 5 <= inline_elapsed,
-            "deferred path not 5x faster than inline: inline={inline_elapsed:?}, \
-             deferred_total={deferred_total_elapsed:?}"
-        );
-
-        // The sync-return latency is the architectural win visible to the
-        // commit caller: time until store_fragment returns. It should be
-        // orders of magnitude below the inline baseline.
-        assert!(
-            sync_return_elapsed * 10 <= inline_elapsed,
-            "deferred sync-return not 10x faster than inline: \
-             inline={inline_elapsed:?}, sync_return={sync_return_elapsed:?}"
-        );
-    }
-
-    /// Wrapper that delegates to an inner `ImmutableStore` and tracks how many
-    /// `put` calls are in flight at any moment, plus the peak. Used by the
-    /// permit-stress test to verify the budget invariant: peak concurrent
-    /// buffers in the put pipeline never exceeds what the semaphore allows.
-    ///
-    /// The sleep inside `put` ensures multiple leaders actually overlap so the
-    /// peak is observable — without it, puts can serialize fast enough that a
-    /// passing test wouldn't prove anything.
-    struct CountingPutStore {
-        inner: Arc<dyn ImmutableStore>,
-        in_flight: Arc<std::sync::atomic::AtomicUsize>,
-        peak: Arc<std::sync::atomic::AtomicUsize>,
-        put_delay: std::time::Duration,
-    }
-
-    #[async_trait::async_trait]
-    impl ImmutableStore for CountingPutStore {
-        fn is_local(&self) -> bool {
-            self.inner.clone().is_local()
-        }
-
-        async fn exist(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            match_requested: StoreMatch,
-        ) -> Result<StoreMatch, StoreError> {
-            self.inner
-                .clone()
-                .exist(partition, address, match_requested)
-                .await
-        }
-
-        async fn exist_batch(
-            self: Arc<Self>,
-            partition: Partition,
-            addresses: &[Address],
-            match_requested: StoreMatch,
-        ) -> Result<Vec<StoreMatch>, StoreError> {
-            self.inner
-                .clone()
-                .exist_batch(partition, addresses, match_requested)
-                .await
-        }
-
-        async fn query(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            match_requested: StoreMatch,
-        ) -> Result<StoreQueryResult, StoreError> {
-            self.inner
-                .clone()
-                .query(partition, address, match_requested)
-                .await
-        }
-
-        async fn get(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            match_required: StoreMatch,
-        ) -> Result<(Fragment, Bytes), StoreError> {
-            self.inner
-                .clone()
-                .get(partition, address, match_required)
-                .await
-        }
-
-        async fn put(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            fragment: Fragment,
-            payload: Option<Bytes>,
-            force: bool,
-        ) -> Result<(), StoreError> {
-            use std::sync::atomic::Ordering as AtomicOrdering;
-            let current = self.in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-            self.peak.fetch_max(current, AtomicOrdering::SeqCst);
-            tokio::time::sleep(self.put_delay).await;
-            let result = self
-                .inner
-                .clone()
-                .put(partition, address, fragment, payload, force)
-                .await;
-            self.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
-            result
-        }
-
-        async fn obliterate(
-            self: Arc<Self>,
-            partition: Partition,
-            address: Address,
-            stats: Arc<crate::store_types::StoreObliterateStats>,
-        ) -> Result<(), StoreError> {
-            self.inner
-                .clone()
-                .obliterate(partition, address, stats)
-                .await
-        }
-
-        async fn evict(
-            self: Arc<Self>,
-            max_capacity: usize,
-            sync_data: bool,
-            sink: Option<crate::gc_event::GcEventSinkRef>,
-        ) -> Result<usize, StoreError> {
-            self.inner
-                .clone()
-                .evict(max_capacity, sync_data, sink)
-                .await
-        }
-
-        async fn compact(
-            self: Arc<Self>,
-            max_size: usize,
-            at: Option<usize>,
-            sync_data: bool,
-            sink: Option<crate::gc_event::GcEventSinkRef>,
-        ) -> Result<Option<usize>, StoreError> {
-            self.inner
-                .clone()
-                .compact(max_size, at, sync_data, sink)
-                .await
-        }
-
-        async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
-            self.inner.clone().compact_resume_at().await
-        }
-
-        async fn compact_stop(self: Arc<Self>) {
-            self.inner.clone().compact_stop().await;
-        }
-
-        fn max_query_batch(&self) -> Option<usize> {
-            None
-        }
-
-        async fn flush(self: Arc<Self>, sync_data: bool) -> Result<(), StoreError> {
-            self.inner.clone().flush(sync_data).await
-        }
-
-        async fn verify(self: Arc<Self>, heal: bool) -> Result<(), StoreError> {
-            self.inner.clone().verify(heal).await
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn memory_permit_stress_caps_concurrent_leaders_under_budget() {
-        // REQ-F-2 (spec / plan task #15): configure the memory budget to a
-        // small value, spawn leader tasks that would collectively need ~10x
-        // the budget, and assert:
-        //   (a) all spawned tasks reach a terminal state,
-        //   (b) peak concurrent `put` calls ≤ budget / per-task permit cost,
-        //   (c) every permit is released by the time await_all returns.
-        //
-        // A dedicated Arc<Semaphore> stands in for the global fragment
-        // limiter (which is a process-wide OnceLock). `store_fragment`
-        // accepts a pre-acquired OwnedSemaphorePermit, so callers can
-        // transparently substitute any semaphore — the leader still owns
-        // the permit for the duration of the buffer, which is what matters.
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::atomic::Ordering as AtomicOrdering;
-
-        use tokio::sync::Semaphore;
-
-        const PER_TASK_COST: u32 = crate::concurrency::FRAGMENT_MINIMUM_COST_KIB;
-        const MAX_CONCURRENT: usize = 16;
-        const BUDGET_PERMITS: usize = MAX_CONCURRENT * PER_TASK_COST as usize;
-        const N: usize = MAX_CONCURRENT * 10;
-        const PUT_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
-
-        let semaphore = Arc::new(Semaphore::new(BUDGET_PERMITS));
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-
-        let (_dir, inner) = make_test_store().await;
-        let store: Arc<dyn ImmutableStore> = Arc::new(CountingPutStore {
-            inner,
-            in_flight: in_flight.clone(),
-            peak: peak.clone(),
-            put_delay: PUT_DELAY,
-        });
-        let tracker = Arc::new(WriteTracker::new());
-
-        // Dedicated per-test partition so the process-global STORE_IN_FLIGHT
-        // map cannot collide with other tests running in parallel. Each task
-        // within this test gets a unique `context` — combined with the
-        // payload-derived hash, that produces N globally-unique addresses.
-        let test_partition = Partition::from([0xA7u8; 16]);
-
-        // Spawn N call-site coroutines. Each acquires its own permit from the
-        // dedicated semaphore before calling store_fragment — mirroring the
-        // production call pattern in write_content / write_fragmented.
-        let mut handles = Vec::with_capacity(N);
-        for i in 0..N {
-            let semaphore = semaphore.clone();
-            let store = store.clone();
-            let tracker = tracker.clone();
-            handles.push(lore_base::lore_spawn!(async move {
-                // 64-byte buffers clamp to PER_TASK_COST permits via
-                // fragment_permit_count. Distinct context per task keeps
-                // addresses unique inside `test_partition`.
-                let seed = i as u8;
-                let payload = vec![seed; 64];
-                let hash = crate::hash::hash_slice(&payload);
-                let address = Address {
-                    hash,
-                    context: Context::from([seed; 16]),
-                };
-                let fragment = Fragment {
-                    flags: 0,
-                    size_payload: payload.len() as u32,
-                    size_content: payload.len() as u64,
-                };
-                let buffer = Bytes::from(payload);
-                let permit = semaphore
-                    .acquire_many_owned(PER_TASK_COST)
-                    .await
-                    .expect("semaphore not closed");
-                store_fragment(
-                    store,
-                    test_partition,
-                    address,
-                    fragment,
-                    buffer,
-                    true,
-                    None,
-                    Some(tracker),
-                    Some(permit),
-                )
-                .await
-            }));
-        }
-
-        // All sync-path returns must succeed — the store hasn't errored, the
-        // semaphore is large enough to eventually admit every task.
-        for h in handles {
-            h.await
-                .expect("join spawner")
-                .expect("store_fragment sync return");
-        }
-
-        // (a) All leaders reach a terminal state.
-        tracker
-            .await_all()
-            .await
-            .expect("await_all drains every leader without error");
-
-        // (b) Peak concurrent `put` calls must not exceed the budget. This is
-        // the safety property: more simultaneous buffers than the budget
-        // allows would mean the permit stopped bounding memory.
-        let observed_peak = peak.load(AtomicOrdering::SeqCst);
-        assert!(
-            observed_peak <= MAX_CONCURRENT,
-            "peak concurrent put ({observed_peak}) exceeded budget ({MAX_CONCURRENT})"
-        );
-        // Sanity check: the test actually stressed the semaphore. If peak is
-        // 1 the sleep/scheduling didn't produce overlap and the upper-bound
-        // assertion above is vacuous.
-        assert!(
-            observed_peak > 1,
-            "peak ({observed_peak}) too low to prove concurrency was exercised; \
-             the test is not meaningfully validating the budget"
-        );
-
-        // (c) All permits are released. Every leader dropped its permit when
-        // it dropped its buffer.
-        assert_eq!(
-            in_flight.load(AtomicOrdering::SeqCst),
-            0,
-            "puts still in flight after await_all"
-        );
-        assert_eq!(
-            semaphore.available_permits(),
-            BUDGET_PERMITS,
-            "all permits must be released back to the semaphore"
-        );
     }
 }

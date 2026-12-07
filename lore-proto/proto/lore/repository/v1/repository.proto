@@ -5,8 +5,8 @@ package lore.repository.v1;
 import "lore/model/v1/model.proto";
 
 // Baseline repository-management service. Carries the lifecycle and
-// metadata-pointer primitives — repository create / delete, lookup, list,
-// and CAS update of the repository metadata pointer. The repository
+// metadata-pointer primitives — repository create / delete, rename, lookup,
+// list, and CAS update of the repository metadata pointer. The repository
 // metadata blob itself is read/written through CAS storage like any other
 // content; this service only mediates the pointer to its current head.
 service RepositoryService {
@@ -19,6 +19,10 @@ service RepositoryService {
   // Hard-delete a repository: clears the name → id mapping, zeroes the
   // metadata pointer, and tears down all branches.
   rpc RepositoryDelete     (RepositoryDeleteRequest)     returns (RepositoryDeleteResponse);
+  // Rename a repository. The id does not change, and the previous name
+  // is freed. Renaming a repository to the name it already has succeeds,
+  // so a caller can complete an interrupted rename by sending it again.
+  rpc RepositoryRename     (RepositoryRenameRequest)     returns (RepositoryRenameResponse);
   // Look up a repository by id or by name.
   rpc RepositoryGet        (RepositoryGetRequest)        returns (RepositoryGetResponse);
   // Stream all repositories the caller is authorised to see.
@@ -28,6 +32,31 @@ service RepositoryService {
   // Compare-and-swap update of a repository's metadata pointer. CAS miss is
   // signalled in-band via the response, never as a non-OK gRPC status.
   rpc RepositoryMetadataSet(RepositoryMetadataSetRequest) returns (RepositoryMetadataSetResponse);
+  // Create a scope in the repository the request metadata names. The caller
+  // pre-generates `id` for retry idempotency. Re-issuing the `id` of a live
+  // scope returns the existing record when `name` is its name, compared
+  // case-sensitively, and ALREADY_EXISTS otherwise, as does a `name` that maps
+  // to another scope. The `id` of an archived scope restores the scope under
+  // `name`. Needs write access.
+  rpc ScopeCreate          (ScopeCreateRequest)          returns (ScopeCreateResponse);
+  // Look up a scope by id or by name. The name `default`, in any case, and
+  // the default scope's derived id answer the default scope.
+  rpc ScopeGet             (ScopeGetRequest)             returns (ScopeGetResponse);
+  // Give a live scope another name. Needs repository administration, or to be
+  // the scope's creator.
+  rpc ScopeRename          (ScopeRenameRequest)          returns (ScopeRenameResponse);
+  // Archive a scope: erase its name → id mapping and keep its record. An
+  // archived scope answers itself. Needs repository administration, or to be
+  // the scope's creator.
+  rpc ScopeArchive         (ScopeArchiveRequest)         returns (ScopeArchiveResponse);
+}
+
+// A service to receive requests forwarded on from another Lore Server,
+// to perform an RPC on behalf of a client
+service ForwardedRepositoryService {
+
+  rpc RepositoryCreate  (RepositoryCreateRequest)  returns (RepositoryCreateResponse);
+  rpc RepositoryGet     (RepositoryGetRequest)     returns (RepositoryGetResponse);
 }
 
 // Request to create a new repository. The caller pre-generates `id` and
@@ -39,7 +68,8 @@ message RepositoryCreateRequest {
   bytes id = 1;
   // Human-readable repository name. Must satisfy the validation rules in
   // `lore-revision::repository::is_valid_name` and must not collide with
-  // any existing repository.
+  // any existing repository: `/`-separated segments of ASCII alphanumerics,
+  // `-`, `_` and `.`, where no segment is empty or starts with `.`.
   string name = 2;
   // Free-form description, stored verbatim in the repository metadata.
   string description = 3;
@@ -75,6 +105,20 @@ message RepositoryDeleteResponse {
   // Repository record as it was immediately before deletion.
   lore.model.v1.Repository repository = 1;
 }
+
+// Request to rename a repository by id. Names are not used here because
+// they may have been recycled after a prior rename or delete.
+message RepositoryRenameRequest {
+  // Repository id.
+  bytes id = 1;
+  // The new name. Must satisfy the validation rules of
+  // `RepositoryCreateRequest.name`, and must not be held by another repository.
+  string name = 2;
+}
+
+// Response to a repository rename. Empty: the caller already holds the id
+// and the new name.
+message RepositoryRenameResponse {}
 
 // Request to look up a repository by id or by name.
 message RepositoryGetRequest {
@@ -144,4 +188,67 @@ message RepositoryMetadataSetRequest {
 message RepositoryMetadataSetResponse {
   // The repository's current metadata pointer after the call.
   bytes metadata = 1;
+}
+
+// Request to create a scope, or to restore an archived one. The caller
+// pre-generates `id` so retries are idempotent — a duplicate `id` of a live
+// scope yields ALREADY_EXISTS unless `name` is its name, compared
+// case-sensitively, in which case the server returns the existing record.
+message ScopeCreateRequest {
+  // Caller-pre-generated scope id (typically a UUIDv7), or an archived
+  // scope's id, which restores the scope under `name`. Must not be zero.
+  bytes id = 1;
+  // Human-readable scope name. Subject to the same validation rules as a
+  // branch name, and must not be `default` in any case.
+  string name = 2;
+}
+
+// Response containing the created or restored scope record.
+message ScopeCreateResponse {
+  // Full Scope record including the server-assigned `created` timestamp,
+  // which a restore keeps.
+  lore.model.v1.Scope scope = 1;
+}
+
+// Request to look up a scope by id or by name.
+message ScopeGetRequest {
+  // Lookup mode.
+  oneof query {
+    // Lookup by scope id. Answers an archived scope too.
+    bytes id = 1;
+    // Lookup by scope name, regardless of case. Answers live scopes only.
+    string name = 2;
+  }
+}
+
+// Response containing the resolved scope record.
+message ScopeGetResponse {
+  // Scope record matching the lookup.
+  lore.model.v1.Scope scope = 1;
+}
+
+// Request to give a live scope another name.
+message ScopeRenameRequest {
+  // Scope id. The default scope's id is refused.
+  bytes id = 1;
+  // The new name, subject to the same rules as ScopeCreateRequest.name.
+  string name = 2;
+}
+
+// Response containing the renamed scope record.
+message ScopeRenameResponse {
+  // Scope record under its new name.
+  lore.model.v1.Scope scope = 1;
+}
+
+// Request to archive a scope.
+message ScopeArchiveRequest {
+  // Scope id. The default scope's id is refused.
+  bytes id = 1;
+}
+
+// Response containing the archived scope record.
+message ScopeArchiveResponse {
+  // Scope record as archived, with an empty name.
+  lore.model.v1.Scope scope = 1;
 }

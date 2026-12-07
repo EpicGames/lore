@@ -1,15 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use enum_dispatch::enum_dispatch;
 use lore_macro::LoreCommand;
-use serde::Deserialize;
-use serde::Serialize;
 
-use crate::args::LoreArgs;
-
-//  LoreCommand derive generates `invoke_local` async method that calls the LoreArgs' invoke_local method.
-#[derive(Debug, Clone, Serialize, Deserialize, LoreCommand)]
-#[enum_dispatch(LoreArgs)]
+// The LoreCommand derive generates `invoke_local`, which runs a variant's handler as a future,
+// `run_local`, which runs it to completion on the calling thread, `ValidateText`, which checks the
+// variant's arguments, and a `From` conversion from each variant's arguments.
+#[derive(Debug, Clone, LoreCommand, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 pub enum LoreCommand {
     AuthUserInfo(crate::auth::LoreAuthUserInfoArgs),
     AuthLoginWithToken(crate::auth::LoreAuthLoginWithTokenArgs),
@@ -35,6 +31,7 @@ pub enum LoreCommand {
     BranchMergeStart(crate::branch::LoreBranchMergeStartArgs),
     BranchSwitch(crate::branch::LoreBranchSwitchArgs),
     BranchReset(crate::branch::LoreBranchResetArgs),
+    BranchLatestList(crate::branch::LoreBranchLatestListArgs),
     BranchPush(crate::branch::LoreBranchPushArgs),
     BranchMetadataGet(crate::branch::LoreBranchMetadataGetArgs),
     BranchMetadataSet(crate::branch::LoreBranchMetadataSetArgs),
@@ -72,12 +69,15 @@ pub enum LoreCommand {
     LockFileRelease(crate::lock::LoreLockFileReleaseArgs),
     LinkAdd(crate::link::LoreLinkAddArgs),
     LinkRemove(crate::link::LoreLinkRemoveArgs),
+    LinkInfo(crate::link::LoreLinkInfoArgs),
     LinkList(crate::link::LoreLinkListArgs),
+    LinkListStaged(crate::link::LoreLinkListStagedArgs),
     LinkUpdate(crate::link::LoreLinkUpdateArgs),
     RepositoryClone(crate::repository::LoreRepositoryCloneArgs),
     RepositoryInfo(crate::repository::LoreRepositoryInfoArgs),
     RepositoryDump(crate::repository::LoreRepositoryDumpArgs),
     RepositoryCreate(crate::repository::LoreRepositoryCreateArgs),
+    RepositoryDelete(crate::repository::LoreRepositoryDeleteArgs),
     RepositoryFlush(crate::repository::LoreRepositoryFlushArgs),
     RepositoryGc(crate::repository::LoreRepositoryGcArgs),
     RepositoryInstanceList(crate::repository::LoreRepositoryInstanceListArgs),
@@ -119,12 +119,16 @@ pub enum LoreCommand {
     RevisionMetadataList(crate::revision::LoreRevisionMetadataListArgs),
     RevisionMetadataSet(crate::revision::LoreRevisionMetadataSetArgs),
     RevisionSync(crate::revision::LoreRevisionSyncArgs),
+    RevisionBisect(crate::revision::LoreRevisionBisectArgs),
     ServiceStart(crate::service::LoreServiceStartArgs),
     ServiceStop(crate::service::LoreServiceStopArgs),
+    ServiceSetExecutable(crate::service::LoreServiceSetExecutableArgs),
+    ServiceSetUseAutomatically(crate::service::LoreServiceSetUseAutomaticallyArgs),
     NotificationSubscribe(crate::notification::LoreNotificationSubscribeArgs),
     NotificationUnsubscribe(crate::notification::LoreNotificationUnsubscribeArgs),
     SharedStoreCreate(crate::shared_store::LoreSharedStoreCreateArgs),
     SharedStoreInfo(crate::shared_store::LoreSharedStoreInfoArgs),
+    SharedStoreList(crate::shared_store::LoreSharedStoreListArgs),
     SharedStoreSetUseAutomatically(crate::shared_store::LoreSharedStoreSetUseAutomaticallyArgs),
     StorageOpen(crate::storage::open::LoreStorageOpenArgs),
     StorageClose(crate::storage::close::LoreStorageCloseArgs),
@@ -143,4 +147,83 @@ pub enum LoreCommand {
         crate::storage::mutable_compare_and_swap::LoreStorageMutableCompareAndSwapArgs,
     ),
     StorageMutableList(crate::storage::mutable_list::LoreStorageMutableListArgs),
+    RevisionTreeLoad(crate::revision_tree::load::LoreRevisionTreeLoadArgs),
+    RevisionTreeClose(crate::revision_tree::close::LoreRevisionTreeCloseArgs),
+    RevisionTreeResolvePath(crate::revision_tree::resolve_path::LoreRevisionTreeResolvePathArgs),
+    RevisionTreeListChildren(crate::revision_tree::list_children::LoreRevisionTreeListChildrenArgs),
+    RevisionTreeNodeInfo(crate::revision_tree::node_info::LoreRevisionTreeNodeInfoArgs),
+    RevisionTreeInfo(crate::revision_tree::info::LoreRevisionTreeInfoArgs),
+    RevisionTreeNodePath(crate::revision_tree::node_path::LoreRevisionTreeNodePathArgs),
+    RevisionTreeAdd(crate::revision_tree::add::LoreRevisionTreeAddArgs),
+    RevisionTreeDelete(crate::revision_tree::delete::LoreRevisionTreeDeleteArgs),
+    RevisionTreeModify(crate::revision_tree::modify::LoreRevisionTreeModifyArgs),
+    RevisionTreeMove(crate::revision_tree::move_node::LoreRevisionTreeMoveArgs),
+    RevisionTreeMetadataSet(crate::revision_tree::metadata_set::LoreRevisionTreeMetadataSetArgs),
+    RevisionTreeMetadataGet(crate::revision_tree::metadata_get::LoreRevisionTreeMetadataGetArgs),
+    RevisionTreeMetadataClear(
+        crate::revision_tree::metadata_clear::LoreRevisionTreeMetadataClearArgs,
+    ),
+    RevisionTreeCommit(crate::revision_tree::commit::LoreRevisionTreeCommitArgs),
+    StorageGetResolved(crate::storage::get_resolved::LoreStorageGetResolvedArgs),
+    StoragePutResolved(crate::storage::put_resolved::LoreStoragePutResolvedArgs),
+    StorageGetFileResolved(crate::storage::get_file_resolved::LoreStorageGetFileResolvedArgs),
+    StoragePutFileResolved(crate::storage::put_file_resolved::LoreStoragePutFileResolvedArgs),
+    ServiceStatus(crate::service::LoreServiceStatusArgs),
+    FileAudit(crate::file::LoreFileAuditArgs),
+    RepositoryInstanceDelete(crate::repository::LoreRepositoryInstanceDeleteArgs),
+    RepositoryInstanceMove(crate::repository::LoreRepositoryInstanceMoveArgs),
+    RepositoryInstanceClone(crate::repository::LoreRepositoryInstanceCloneArgs),
+    RevisionGraphBranchList(crate::revision_graph::branch_list::LoreRevisionGraphBranchListArgs),
+    RevisionGraphRevisionResolve(
+        crate::revision_graph::revision_resolve::LoreRevisionGraphRevisionResolveArgs,
+    ),
+    RevisionGraphBranchResolve(
+        crate::revision_graph::branch_resolve::LoreRevisionGraphBranchResolveArgs,
+    ),
+    RevisionGraphBranchMetadataGet(
+        crate::revision_graph::branch_metadata_get::LoreRevisionGraphBranchMetadataGetArgs,
+    ),
+    RevisionGraphBranchMetadataSet(
+        crate::revision_graph::branch_metadata_set::LoreRevisionGraphBranchMetadataSetArgs,
+    ),
+    RevisionGraphBranchCreate(
+        crate::revision_graph::branch_create::LoreRevisionGraphBranchCreateArgs,
+    ),
+    RevisionGraphBranchArchive(
+        crate::revision_graph::branch_archive::LoreRevisionGraphBranchArchiveArgs,
+    ),
+    RevisionGraphBranchSync(crate::revision_graph::branch_sync::LoreRevisionGraphBranchSyncArgs),
+    BranchMergeConflictsList(crate::branch::LoreBranchMergeConflictsListArgs),
+    ServiceSetExternalDirectory(crate::service::LoreServiceSetExternalDirectoryArgs),
+    RevisionGraphBranchPush(crate::revision_graph::branch_push::LoreRevisionGraphBranchPushArgs),
+    RepositoryRename(crate::repository::LoreRepositoryRenameArgs),
+    ScopeCreate(crate::scope::LoreScopeCreateArgs),
+    ScopeInfo(crate::scope::LoreScopeInfoArgs),
+    ScopeRename(crate::scope::LoreScopeRenameArgs),
+    ScopeArchive(crate::scope::LoreScopeArchiveArgs),
+    FileUnmergeableSet(crate::file::LoreFileUnmergeableSetArgs),
+    FileUnmergeableShow(crate::file::LoreFileUnmergeableShowArgs),
+}
+
+impl LoreCommand {
+    /// Whether the call runs whatever its cancel token says, a cancelled token included: it is
+    /// short and bounded, and stopping it part way would leave something worse than letting it
+    /// finish: the closes, logout, clear and login with a token, the stop of the service and of a
+    /// subscription, and the settings.
+    pub(crate) fn takes_no_cancel(&self) -> bool {
+        matches!(
+            self,
+            Self::StorageClose(_)
+                | Self::RevisionTreeClose(_)
+                | Self::RepositoryRelease(_)
+                | Self::AuthLogout(_)
+                | Self::AuthClear(_)
+                | Self::AuthLoginWithToken(_)
+                | Self::ServiceStop(_)
+                | Self::NotificationUnsubscribe(_)
+                | Self::ServiceSetExecutable(_)
+                | Self::ServiceSetUseAutomatically(_)
+                | Self::SharedStoreSetUseAutomatically(_)
+        )
+    }
 }

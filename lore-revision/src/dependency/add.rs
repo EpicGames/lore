@@ -12,8 +12,10 @@ use super::load_dependency_data;
 use super::resolve;
 use super::store_dependency_data;
 use crate::errors::FileNotFound;
+use crate::errors::NotSupported;
 use crate::lore::Hash;
 use crate::node::NodeID;
+use crate::node::NodeIDExt;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::state;
@@ -47,16 +49,17 @@ pub async fn add_file_dependencies(
 ) -> Result<AddResult, DependencyError> {
     let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)
         .await
-        .internal("deserializing current anchor")?;
+        .forward::<DependencyError>("deserializing current anchor")?;
     let staged_revision = crate::instance::load_staged_revision(&repository)
         .await
         .ok()
         .flatten()
         .unwrap_or(current_revision);
 
-    let state = state::State::deserialize(repository.clone(), staged_revision)
-        .await
-        .internal("deserializing state")?;
+    let state =
+        state::State::deserialize_staged(repository.clone(), staged_revision, current_revision)
+            .await
+            .forward::<DependencyError>("deserializing state")?;
 
     // Resolve all paths to NodeIDs upfront
     type ResolvedDep<'a> = (NodeID, Vec<&'a str>);
@@ -146,18 +149,13 @@ pub async fn add_file_dependencies(
     }
 
     // Serialize state if modified
-    flush_state(
-        &repository,
-        token,
-        &state,
-        current_revision,
-        staged_revision,
-    )
-    .await?;
+    flush_state(&repository, token, &state, current_revision).await?;
 
     Ok(AddResult { added })
 }
 
+/// The node of the file at `path` in `state`'s own tree. Returns `NotSupported` when `path` is
+/// inside a link.
 pub async fn resolve_path(
     repository: &Arc<RepositoryContext>,
     state: &State,
@@ -168,46 +166,65 @@ pub async fn resolve_path(
             resource: path.to_string(),
         })?;
 
-    let node_link = state
-        .find_node_link(repository.clone(), relative_path.as_str())
-        .await
-        .map_err(|_e| FileNotFound {
-            resource: path.to_string(),
-        })?;
+    find_own_node(repository, state, relative_path.as_str())
+        .await?
+        .ok_or_else(|| {
+            NotSupported {
+                operation: format!("file dependencies on `{path}`, which is inside a link"),
+            }
+            .into()
+        })
+}
 
-    if !node_link.is_valid() {
+/// The node at the repository path `path` in `state`'s own tree, or `None` where `path` is inside
+/// a link. A path `state` does not hold is `FileNotFound`, and any other failure of the lookup
+/// keeps its variant.
+pub(crate) async fn find_own_node(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    path: &str,
+) -> Result<Option<NodeID>, DependencyError> {
+    let found = match state.locate_node(repository.clone(), path).await {
+        Ok(found) => found,
+        Err(err) if err.is_node_not_found() => {
+            return Err(DependencyError::FileNotFound(
+                FileNotFound {
+                    resource: path.to_string(),
+                }
+                .chain_err_from(err, "path not found in state"),
+            ));
+        }
+        Err(err) => return Err(err).forward_any::<DependencyError>("finding the path"),
+    };
+    let Some(node) = found.own_node() else {
+        return Ok(None);
+    };
+    if !node.is_valid_node_id() {
         return Err(FileNotFound {
             resource: path.to_string(),
         }
         .into());
     }
-
-    Ok(node_link.node)
+    Ok(Some(node))
 }
 
 pub(super) async fn flush_state(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
-    state: &State,
+    state: &Arc<State>,
     current_revision: Hash,
-    staged_revision: Hash,
 ) -> Result<(), DependencyError> {
     if state.is_dirty() {
-        state.set_revision_number(0);
-        state.set_parent_self(current_revision);
-
-        if staged_revision == current_revision {
-            state.set_parent_other(Hash::default());
-        }
+        state.reparent_onto(current_revision);
 
         let signature = state
             .serialize(repository.clone(), token)
             .await
-            .internal("serializing state")?;
+            .forward::<DependencyError>("serializing state")?;
 
         crate::instance::store_staged_anchor(repository, signature)
             .await
-            .internal("flushing stores and serializing staged anchor")?;
+            .forward::<DependencyError>("flushing stores and serializing staged anchor")?;
     }
 
     Ok(())

@@ -15,6 +15,11 @@
 lore-server/config/local*.toml
 lore-integration-tests/consul-data
 **/.grafana.local.yaml
+contrib/bazel/.rbe-state/
+/context/specs/
+/context/plans/
+contrib/oidc/zitadel/local.toml
+contrib/oidc/zitadel/ci-secret
 
 #################
 ## Visual Studio
@@ -165,10 +170,9 @@ xcuserdata
 
 # claude
 *.local.*
+.claude/settings.local.json
 .claude/skills/review-feedback/
 .claude-worktrees/
-.claude/
-context/
 
 # test report
 ctrf/

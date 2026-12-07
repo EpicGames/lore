@@ -4,6 +4,9 @@ edition = "2024"
 version.workspace = true
 publish = false
 
+[lib]
+test = false
+
 [dependencies]
 async-trait = { workspace = true }
 opentelemetry = { workspace = true }
@@ -14,7 +17,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 lore-revision = { workspace = true }
 lore-telemetry = { workspace = true }
-urlencoding = { workspace = true }
 
 [dev-dependencies]
 lore-base = { workspace = true }
@@ -22,3 +24,6 @@ mockall = { workspace = true }
 rand = { workspace = true }
 temp-env = { workspace = true }
 uuid = { workspace = true }
+
+[lints]
+workspace = true

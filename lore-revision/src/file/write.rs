@@ -1,22 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use lore_error_set::prelude::*;
-use serde::Deserialize;
 use serde::Serialize;
 
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
+use crate::fs::filesystem_provider::FileInfo;
+use crate::fs::filesystem_provider::InstanceOperation;
+use crate::fs::filesystem_provider::set_file_to_node;
+use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lore::Address;
+use crate::lore::Hash;
 use crate::lore::execution_context;
 use crate::node::NodeFileMode;
+use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::revision;
@@ -24,10 +28,11 @@ use crate::state;
 use crate::util;
 use crate::util::path::RelativePath;
 use crate::util::path::is_path_inside_repository;
+use crate::util::path::repository_relative_path;
 
 /// Data for the event emitted when file content is written to a destination.
 #[repr(C)]
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreFileWriteEventData {
     /// Path that was written.
@@ -36,6 +41,8 @@ pub struct LoreFileWriteEventData {
 
 #[error_set]
 pub enum WriteError {
+    Cancelled,
+    LinkPinsDiverge,
     InvalidArguments,
     InvalidPath,
     InvalidAddress,
@@ -83,23 +90,6 @@ pub enum WriteError {
     MissingIdentity,
 }
 
-impl EventError for WriteError {
-    fn translated(&self) -> LoreError {
-        match self {
-            WriteError::InvalidArguments(_)
-            | WriteError::InvalidPath(_)
-            | WriteError::InvalidAddress(_) => LoreError::InvalidArguments,
-            WriteError::RevisionNotFound(_) | WriteError::NotFound(_) => LoreError::NotFound,
-            WriteError::FileNotFound(_) => LoreError::FileNotFound,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct WriteFileOptions {
     /// Optional revision signature
@@ -114,6 +104,7 @@ pub struct WriteAddressOptions {}
 /// destination of `write_{file,address}` is the only thing they mutate, so
 /// the discipline reduces to: token present, OR destination outside the
 /// repository working directory.
+#[lore_macro::test_pub]
 fn check_destination_access(
     repository_path: &Path,
     output: &str,
@@ -128,7 +119,60 @@ fn check_destination_access(
     Ok(())
 }
 
-pub async fn write_file(
+/// Where `output` names, and the path the working tree holds it at where it holds it at all.
+///
+/// A destination the tree holds is written through an operation on it, so a virtual filesystem
+/// answers for it. One outside the root, or under the dot directory, is written to the host
+/// filesystem as named.
+fn write_destination(
+    repository_path: &Path,
+    output: &str,
+) -> Result<(PathBuf, Option<RelativePath>), WriteError> {
+    let destination = if Path::new(output).is_absolute() {
+        PathBuf::from(output)
+    } else {
+        crate::util::path::make_absolute(output).map_err(|_err| InvalidPath {
+            path: output.to_string(),
+        })?
+    };
+    Ok((
+        destination,
+        repository_relative_path(repository_path, output),
+    ))
+}
+
+/// Refuses a destination a write must not replace.
+///
+/// A directory is never one. A file already there is one only under `--force`, so a write never
+/// silently replaces content the user named only the destination of.
+fn require_free_destination(held: FileInfo, destination: &Path) -> Result<(), WriteError> {
+    let occupied = match held {
+        FileInfo::NotExist => false,
+        FileInfo::Directory => true,
+        FileInfo::File { .. } => !execution_context().globals().force(),
+    };
+    if occupied {
+        return Err(InvalidPath {
+            path: destination.display().to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// What the host filesystem holds at `destination`, for a destination no operation covers.
+async fn host_file_info(destination: &Path) -> Result<FileInfo, WriteError> {
+    match lore_io::IoDriver::global().stat(destination).await {
+        Ok(stat) => Ok(FileInfo::from_stat(&stat)),
+        Err(err) if err.kind() == tokio::io::ErrorKind::NotFound => Ok(FileInfo::NotExist),
+        Err(err) => Err(WriteError::internal_with_context(
+            err,
+            "checking output destination",
+        )),
+    }
+}
+
+pub(crate) async fn write_file(
     repository: Arc<RepositoryContext>,
     token: Option<&RepositoryWriteToken>,
     path: String,
@@ -140,95 +184,59 @@ pub async fn write_file(
     let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
         .forward::<WriteError>("resolving user path")?;
 
-    let signature = if let Some(revision) = options.revision {
-        revision::resolve(
+    let (signature, current_revision) = if let Some(revision) = options.revision {
+        let resolved = revision::resolve(
             repository.clone(),
             revision.as_str(),
-            execution_context().globals().search_limit(),
             execution_context().globals().search_location(),
         )
         .await
-        .map_err(|_err| {
-            WriteError::from(RevisionNotFound {
-                revision: revision.clone(),
+        .map_err(|err| {
+            forward_refusal_or(err, "resolving the revision", |_err| {
+                WriteError::from(RevisionNotFound {
+                    revision: revision.clone(),
+                })
             })
-        })?
+        })?;
+        (resolved, Hash::default())
     } else {
         let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)
             .await
             .forward::<WriteError>("Failed to deserialize current revision anchor")?;
-        crate::instance::load_staged_revision(&repository)
+        let staged_revision = crate::instance::load_staged_revision(&repository)
             .await
             .ok()
             .flatten()
-            .unwrap_or(current_revision)
+            .unwrap_or(current_revision);
+        (staged_revision, current_revision)
     };
 
-    let destination = {
-        let mut absolute_path = Path::new(&output).to_path_buf();
-        if !absolute_path.is_absolute() {
-            let Ok(current_path) = std::env::current_dir() else {
-                return Err(InvalidPath {
-                    path: output.clone(),
-                }
-                .into());
-            };
+    let (destination, tracked) = write_destination(repository.require_path()?, output.as_str())?;
 
-            absolute_path = current_path.join(output);
-        }
-        absolute_path
-    };
-
-    match tokio::fs::metadata(&destination).await {
-        Ok(metadata) => {
-            if metadata.is_dir() {
-                return Err(InvalidPath {
-                    path: destination.display().to_string(),
-                }
-                .into());
-            }
-            if metadata.is_file() && !execution_context().globals().force() {
-                return Err(InvalidPath {
-                    path: destination.display().to_string(),
-                }
-                .into());
-            }
-        }
-        Err(err) => {
-            if err.kind() != tokio::io::ErrorKind::NotFound {
-                return Err(WriteError::internal_with_context(
-                    err,
-                    "checking output destination",
-                ));
-            }
-        }
-    }
-
-    let state = state::State::deserialize(repository.clone(), signature)
+    let state = state::State::deserialize_staged(repository.clone(), signature, current_revision)
         .await
         .forward::<WriteError>("Failed to deserialize state")?;
 
-    let node_link = state
-        .find_node_link(repository.clone(), relative_path.as_str())
+    let Some((node_id, (link_repository, link_state))) = state
+        .locate_held_node_below_if_present(repository.clone(), ROOT_NODE, relative_path.as_str())
         .await
-        .map_err(|_err| {
-            WriteError::from(FileNotFound {
-                resource: relative_path.to_string(),
-            })
-        })?;
-    if !node_link.is_valid() {
+        .forward_any::<WriteError>("finding the node")?
+        .map(state::HeldNode::into_parts)
+    else {
         return Err(FileNotFound {
             resource: relative_path.to_string(),
         }
         .into());
-    }
+    };
 
-    let node = state
-        .node(repository.clone(), node_link.node)
+    let node = link_state
+        .node(link_repository.clone(), node_id)
         .await
-        .map_err(|_err| {
-            WriteError::from(FileNotFound {
-                resource: relative_path.to_string(),
+        .map_err(|err| {
+            forward_refusal_or(err, "reading the node", |_err| {
+                WriteError::from(FileNotFound {
+                    resource: relative_path.to_string(),
+                })
             })
         })?;
 
@@ -239,34 +247,54 @@ pub async fn write_file(
         .into());
     }
 
-    if node.size > 0 {
-        let _ = immutable::read_into_file(
-            repository.clone(),
-            node.address,
-            destination.as_path(),
-            immutable::read_options_from_repository(&repository),
-        )
-        .await
-        .forward::<WriteError>("Failed to write file")?;
+    if let Some(tracked) = &tracked {
+        with_operation(repository.file_system(), async |operation| {
+            require_free_destination(
+                operation
+                    .file_info(tracked)
+                    .await
+                    .forward_any::<WriteError>("Failed to check the output destination")?,
+                &destination,
+            )?;
+            set_file_to_node::<WriteError>(&operation, link_repository.clone(), &node, tracked)
+                .await
+                .map(|_written| ())
+        })
+        .await?;
     } else {
-        // Zero sized file, just create
-        tokio::fs::OpenOptions::new()
-            .read(false)
-            .write(true)
-            .truncate(true)
-            .create(true)
-            .open(destination.as_path())
+        require_free_destination(host_file_info(&destination).await?, &destination)?;
+        // Checked only here: the tracked destination is written through a filesystem
+        // operation, which writes nothing in a dry run.
+        if !execution_context().globals().dry_run() {
+            let written_metadata = immutable::read_into_file(
+                link_repository.clone(),
+                node.address,
+                destination.as_path(),
+                None,
+                immutable::read_options_from_repository(&repository),
+            )
             .await
-            .internal("Failed to write file")?;
-    }
+            .forward::<WriteError>("Failed to write file")?
+            .1;
 
-    let metadata = tokio::fs::metadata(destination.as_path())
-        .await
-        .internal("Failed to write file")?;
+            // Taken from the write where it captured one on the open handle. The multi-fragment
+            // path surfaces none, since the handle travels through the defragment pipeline, so
+            // that case is the one that still asks.
+            let metadata = match written_metadata {
+                Some(metadata) => metadata,
+                None => lore_io::IoDriver::global()
+                    .metadata(destination.as_path())
+                    .await
+                    .internal("Failed to write file")?,
+            };
 
-    let node_executable = node.mode & NodeFileMode::Executable == NodeFileMode::Executable;
-    if node_executable != util::fs::file_is_executable(&metadata) {
-        util::fs::metadata_set_executable(destination.as_path(), &metadata, node_executable).await;
+            util::fs::metadata_set_executable(
+                destination.as_path(),
+                Some(&metadata),
+                node.mode & NodeFileMode::Executable == NodeFileMode::Executable,
+            )
+            .await;
+        }
     }
 
     event::LoreEvent::FileWrite(LoreFileWriteEventData {
@@ -275,6 +303,17 @@ pub async fn write_file(
     .send();
 
     Ok(())
+}
+
+/// Boxed version of [`write_file`] for cross-crate use.
+pub fn write_file_boxed(
+    repository: Arc<RepositoryContext>,
+    token: Option<&RepositoryWriteToken>,
+    path: String,
+    output: String,
+    options: WriteFileOptions,
+) -> crate::BoxFuture<'_, Result<(), WriteError>> {
+    Box::pin(write_file(repository, token, path, output, options))
 }
 
 pub async fn write_address(
@@ -292,54 +331,38 @@ pub async fn write_address(
         })
     })?;
 
-    let destination = {
-        let mut absolute_path = Path::new(&output).to_path_buf();
-        if !absolute_path.is_absolute() {
-            let Ok(current_path) = std::env::current_dir() else {
-                return Err(InvalidPath {
-                    path: output.clone(),
-                }
-                .into());
-            };
+    let (destination, tracked) = write_destination(repository.require_path()?, output.as_str())?;
 
-            absolute_path = current_path.join(output);
-        }
-        absolute_path
-    };
-
-    match tokio::fs::metadata(&destination).await {
-        Ok(metadata) => {
-            if metadata.is_dir() {
-                return Err(InvalidPath {
-                    path: destination.display().to_string(),
-                }
-                .into());
-            }
-            if metadata.is_file() && !execution_context().globals().force() {
-                return Err(InvalidPath {
-                    path: destination.display().to_string(),
-                }
-                .into());
-            }
-        }
-        Err(err) => {
-            if err.kind() != tokio::io::ErrorKind::NotFound {
-                return Err(WriteError::internal_with_context(
-                    err,
-                    "checking output destination",
-                ));
-            }
+    if let Some(tracked) = &tracked {
+        with_operation::<_, WriteError, _>(repository.file_system(), async |operation| {
+            require_free_destination(
+                operation
+                    .file_info(tracked)
+                    .await
+                    .forward_any::<WriteError>("Failed to check the output destination")?,
+                &destination,
+            )?;
+            operation
+                .set_file_to_immutable_store_contents(repository.clone(), address_value, tracked)
+                .await
+                .forward_any::<WriteError>("Failed to write file")?;
+            Ok(())
+        })
+        .await?;
+    } else {
+        require_free_destination(host_file_info(&destination).await?, &destination)?;
+        if !execution_context().globals().dry_run() {
+            immutable::read_into_file(
+                repository.clone(),
+                address_value,
+                destination.as_path(),
+                None,
+                immutable::read_options_from_repository(&repository),
+            )
+            .await
+            .forward::<WriteError>("Failed to write file")?;
         }
     }
-
-    let _ = immutable::read_into_file(
-        repository.clone(),
-        address_value,
-        destination.as_path(),
-        immutable::read_options_from_repository(&repository),
-    )
-    .await
-    .forward::<WriteError>("Failed to write file")?;
 
     event::LoreEvent::FileWrite(LoreFileWriteEventData {
         path: destination.into(),
@@ -347,24 +370,4 @@ pub async fn write_address(
     .send();
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    #[cfg(not(target_os = "windows"))]
-    use super::*;
-
-    #[test]
-    #[cfg(not(target_os = "windows"))]
-    fn destination_inside_repo_without_token_is_write_required() {
-        let result = check_destination_access(Path::new("/a/b"), "/a/b/payload.bin", None);
-        assert!(matches!(result, Err(WriteError::WriteRequired(_))));
-    }
-
-    #[test]
-    #[cfg(not(target_os = "windows"))]
-    fn destination_outside_repo_without_token_is_ok() {
-        let result = check_destination_access(Path::new("/a/b"), "/c/payload.bin", None);
-        assert!(result.is_ok());
-    }
 }

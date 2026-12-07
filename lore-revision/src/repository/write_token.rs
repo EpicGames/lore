@@ -8,9 +8,10 @@
 //! repository can run. Read-only commands never touch this registry.
 //!
 //! The registry lives here in `lore-revision` so
-//! [`RepositoryWriteToken::acquire`](super::RepositoryWriteToken::acquire) is
-//! the only way to obtain a guard — callers cannot separately take the mutex
-//! and forget to mint the token, or vice versa.
+//! [`RepositoryWriteToken::acquire`](super::RepositoryWriteToken::acquire) and
+//! [`RepositoryWriteToken::try_acquire`](super::RepositoryWriteToken::try_acquire)
+//! are the only ways to obtain a guard — callers cannot separately take the
+//! mutex and forget to mint the token, or vice versa.
 //!
 //! Server-side code stays outside this system: its `RepositoryContext`
 //! instances carry `write_token: None` and reach the mutable store via the

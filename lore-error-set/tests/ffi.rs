@@ -12,6 +12,36 @@ use std::fmt;
 use lore_error_set::error_set;
 use lore_error_set::FfiError;
 
+/// Opts this test module in to `#[ffi_code(N)]`.
+///
+/// The derive expands to a reference to this name, so only a module that
+/// declares it can allocate a code — in the workspace proper that is
+/// `lore-base/src/error.rs` and nowhere else. These fixtures exercise the
+/// macro itself and their codes never reach an FFI boundary, so they declare
+/// their own marker rather than joining the registry.
+fn __ffi_code_registry_marker() {}
+
+/// The fixtures' codes by name, which the derive checks each fixture against as it checks the
+/// registry's types against `lore_base::error::LoreErrorCode`.
+#[repr(i32)]
+enum LoreErrorCode {
+    Unknown = 0,
+    NotFound = 1,
+    PermissionDenied = 2,
+    Conflict = 3,
+}
+
+impl LoreErrorCode {
+    const fn from_ffi_code(code: i32) -> Self {
+        match code {
+            1 => Self::NotFound,
+            2 => Self::PermissionDenied,
+            3 => Self::Conflict,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Discrete error types with FfiError derive
 // ---------------------------------------------------------------------------

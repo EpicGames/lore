@@ -1,0 +1,702 @@
+// SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-License-Identifier: MIT
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use lore::call::setup_execution;
+use lore::interface::LoreGlobalArgs;
+use lore::revision_tree::handle as rt_handle;
+use lore::revision_tree::handle::LoreRevisionTree;
+use lore::revision_tree::list_children::*;
+use lore_base::error::InvalidArguments;
+use lore_base::runtime::LORE_CONTEXT;
+use lore_base::types::Address;
+use lore_base::types::Context;
+use lore_base::types::Hash;
+use lore_base::types::Partition;
+use lore_base::types::RepositoryId;
+use lore_revision::event::LoreErrorCode;
+use lore_revision::event::LoreEvent;
+use lore_revision::interface::LoreNodeType;
+use lore_revision::node::INVALID_NODE;
+use lore_revision::node::Node;
+use lore_revision::node::NodeFileMode;
+use lore_revision::node::NodeFlags;
+use lore_revision::node::NodeID;
+use lore_revision::node::ROOT_NODE;
+use lore_revision::repository::RepositoryWriteToken;
+use lore_storage::hash::hash_string;
+
+use crate::call::test_support::complete_statuses;
+use crate::call::test_support::recording_callback;
+use crate::call::test_support::take_recorded;
+use crate::revision_tree::support::handle_state;
+use crate::revision_tree::support::load_handle;
+use crate::revision_tree::support::release;
+use crate::revision_tree::support::set_mode_bits;
+
+fn children(events: &[LoreEvent]) -> Vec<(u64, String, u32, LoreErrorCode)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::RevisionTreeChild(data) => Some((
+                data.id,
+                data.name.as_str().to_string(),
+                data.kind,
+                data.error_code,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn begin(events: &[LoreEvent]) -> Option<(u64, RepositoryId, Hash, LoreErrorCode)> {
+    events.iter().find_map(|event| match event {
+        LoreEvent::RevisionTreeListChildrenBegin(data) => {
+            Some((data.id, data.repository, data.revision, data.error_code))
+        }
+        _ => None,
+    })
+}
+
+/// Add a child directly via `State::node_add` (the staging-path allocator)
+/// so `list_children` has a populated tree to read; the revision-tree `add`
+/// verb does not exist yet. Returns the new node id.
+async fn add_child(handle: LoreRevisionTree, name: &str, is_file: bool) -> NodeID {
+    LORE_CONTEXT
+        .scope(
+            setup_execution(LoreGlobalArgs::default(), None),
+            async move {
+                let (state, repository) = {
+                    let entry = rt_handle::REGISTRY
+                        .get(&handle.handle_id)
+                        .expect("handle registered");
+                    (entry.state_for_tests(), entry.repository_context.clone())
+                };
+                let flags = if is_file { NodeFlags::File.bits() } else { 0 };
+                let node = Node {
+                    flags,
+                    name_hash: hash_string(name),
+                    ..Default::default()
+                };
+                state
+                    .node_add(repository, ROOT_NODE, node, name)
+                    .await
+                    .expect("node_add must succeed")
+            },
+        )
+        .await
+}
+
+/// Add a file with explicit metadata so the per-child event's `mode`,
+/// `size`, and `address` can be verified. Returns the new node id.
+async fn add_file_with_metadata(
+    handle: LoreRevisionTree,
+    name: &str,
+    mode: u16,
+    size: u64,
+    address: Address,
+) -> NodeID {
+    LORE_CONTEXT
+        .scope(
+            setup_execution(LoreGlobalArgs::default(), None),
+            async move {
+                let (state, repository) = {
+                    let entry = rt_handle::REGISTRY
+                        .get(&handle.handle_id)
+                        .expect("handle registered");
+                    (entry.state_for_tests(), entry.repository_context.clone())
+                };
+                let node = Node {
+                    flags: NodeFlags::File.bits(),
+                    mode,
+                    size,
+                    address,
+                    name_hash: hash_string(name),
+                    ..Default::default()
+                };
+                state
+                    .node_add(repository, ROOT_NODE, node, name)
+                    .await
+                    .expect("node_add must succeed")
+            },
+        )
+        .await
+}
+
+/// Add a link node under root targeting `(repository, revision, target_node)`.
+/// Returns the link node id.
+async fn add_link(
+    handle: LoreRevisionTree,
+    name: &str,
+    repository: Partition,
+    revision: Hash,
+    target_node: NodeID,
+) -> NodeID {
+    LORE_CONTEXT
+        .scope(
+            setup_execution(LoreGlobalArgs::default(), None),
+            async move {
+                let (state, repository_context) = handle_state(handle);
+                let node = Node {
+                    flags: NodeFlags::Link.bits(),
+                    name_hash: hash_string(name),
+                    child: target_node,
+                    address: Address {
+                        hash: revision,
+                        context: Context::from(repository),
+                    },
+                    ..Default::default()
+                };
+                state
+                    .node_add(repository_context, ROOT_NODE, node, name)
+                    .await
+                    .expect("node_add must succeed")
+            },
+        )
+        .await
+}
+
+/// Add `child_name` under root, then serialize the state to a committed
+/// revision a link can point at. Returns the revision hash.
+///
+/// Serializing reads through the store, so it runs in an execution context of
+/// its own: every other call in these tests gets one from the dispatcher.
+async fn seal_target(handle: LoreRevisionTree, child_name: &str) -> Hash {
+    let (state, repository_context) = handle_state(handle);
+    let child = Node {
+        flags: NodeFlags::File.bits(),
+        name_hash: hash_string(child_name),
+        ..Default::default()
+    };
+    state
+        .node_add(repository_context.clone(), ROOT_NODE, child, child_name)
+        .await
+        .expect("node_add child must succeed");
+    let token = RepositoryWriteToken::acquire(Path::new("link-target")).await;
+    LORE_CONTEXT
+        .scope(
+            setup_execution(LoreGlobalArgs::default(), None),
+            async move {
+                state
+                    .serialize(repository_context, &token)
+                    .await
+                    .expect("serialize must succeed")
+            },
+        )
+        .await
+}
+
+/// Serialize the handle's current live state to a committed revision a link
+/// can point at. Returns the revision hash. Node ids are positional, so an
+/// id added before the seal resolves to the same node in the sealed revision.
+///
+/// Serializing reads through the store, so it runs in an execution context of
+/// its own: every other call in these tests gets one from the dispatcher.
+async fn seal(handle: LoreRevisionTree) -> Hash {
+    let (state, repository_context) = handle_state(handle);
+    let token = RepositoryWriteToken::acquire(Path::new("link-target")).await;
+    LORE_CONTEXT
+        .scope(
+            setup_execution(LoreGlobalArgs::default(), None),
+            async move {
+                state
+                    .serialize(repository_context, &token)
+                    .await
+                    .expect("serialize must succeed")
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn list_children_empty_directory_emits_begin_then_complete() {
+    let (handle, store_handle_id) = load_handle("lc-empty", Partition::from([0x11u8; 16])).await;
+    let (sink, callback) = recording_callback();
+
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 1,
+            handle,
+            parent_node_id: ROOT_NODE,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(status, 0, "listing an empty directory must succeed");
+    let events = take_recorded(&sink);
+    assert!(
+        children(&events).is_empty(),
+        "an empty directory must emit no child events, got {events:?}"
+    );
+    assert!(
+        complete_statuses(&events).contains(&0),
+        "must complete with status=0, got {events:?}"
+    );
+    let (begin_id, begin_repository, _begin_revision, begin_error) =
+        begin(&events).expect("begin event must fire");
+    assert_eq!(begin_id, 1);
+    assert_eq!(begin_repository, Partition::from([0x11u8; 16]));
+    assert_eq!(begin_error, LoreErrorCode::None);
+
+    release(handle, store_handle_id);
+}
+
+#[tokio::test]
+async fn list_children_emits_one_event_per_child() {
+    let (handle, store_handle_id) = load_handle("lc-children", Partition::from([0x22u8; 16])).await;
+    add_child(handle, "alpha", true).await;
+    add_child(handle, "beta", true).await;
+    add_child(handle, "subdir", false).await;
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 2,
+            handle,
+            parent_node_id: ROOT_NODE,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(status, 0);
+    let events = take_recorded(&sink);
+    let observed: BTreeSet<(String, u32)> = children(&events)
+        .into_iter()
+        .map(|(id, name, kind, error_code)| {
+            assert_eq!(id, 2, "child event must carry the caller id");
+            assert_eq!(error_code, LoreErrorCode::None, "child event must succeed");
+            (name, kind)
+        })
+        .collect();
+    let expected: BTreeSet<(String, u32)> = [
+        ("alpha".to_string(), LoreNodeType::File as u32),
+        ("beta".to_string(), LoreNodeType::File as u32),
+        ("subdir".to_string(), LoreNodeType::Directory as u32),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        observed, expected,
+        "every child must be emitted once with its name and kind, got {events:?}"
+    );
+    assert!(complete_statuses(&events).contains(&0));
+    let (begin_id, begin_repository, _begin_revision, begin_error) =
+        begin(&events).expect("begin event must fire");
+    assert_eq!(begin_id, 2);
+    assert_eq!(begin_repository, Partition::from([0x22u8; 16]));
+    assert_eq!(begin_error, LoreErrorCode::None);
+
+    let begin_index = events
+        .iter()
+        .position(|event| matches!(event, LoreEvent::RevisionTreeListChildrenBegin(_)))
+        .expect("begin event must fire");
+    let first_child_index = events
+        .iter()
+        .position(|event| matches!(event, LoreEvent::RevisionTreeChild(_)))
+        .expect("at least one child must fire");
+    assert!(
+        begin_index < first_child_index,
+        "the begin header must precede every child, got {events:?}"
+    );
+
+    release(handle, store_handle_id);
+}
+
+#[tokio::test]
+async fn list_children_leaf_node_returns_invalid_arguments() {
+    let (handle, store_handle_id) = load_handle("lc-leaf", Partition::from([0x33u8; 16])).await;
+    let file_id = add_child(handle, "file", true).await;
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 3,
+            handle,
+            parent_node_id: file_id,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        InvalidArguments::FFI_CODE,
+        "listing a leaf node must fail"
+    );
+    let events = take_recorded(&sink);
+    let (begin_id, _begin_repository, _begin_revision, begin_error) =
+        begin(&events).expect("begin event must fire");
+    assert_eq!(begin_id, 3);
+    assert_eq!(
+        begin_error,
+        LoreErrorCode::InvalidArguments,
+        "a leaf parent must report InvalidArguments on the begin event, got {events:?}"
+    );
+    assert!(
+        children(&events).is_empty(),
+        "a failed listing must emit no children, got {events:?}"
+    );
+    assert!(complete_statuses(&events).contains(&InvalidArguments::FFI_CODE));
+
+    release(handle, store_handle_id);
+}
+
+#[tokio::test]
+async fn list_children_unknown_node_returns_invalid_arguments() {
+    let (handle, store_handle_id) = load_handle("lc-unknown", Partition::from([0x44u8; 16])).await;
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 4,
+            handle,
+            parent_node_id: INVALID_NODE,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        InvalidArguments::FFI_CODE,
+        "listing an unknown node must fail"
+    );
+    let events = take_recorded(&sink);
+    let (begin_id, _begin_repository, _begin_revision, begin_error) =
+        begin(&events).expect("begin event must fire");
+    assert_eq!(begin_id, 4);
+    assert_eq!(
+        begin_error,
+        LoreErrorCode::InvalidArguments,
+        "an unknown parent must report InvalidArguments on the begin event, got {events:?}"
+    );
+    assert!(children(&events).is_empty());
+    assert!(complete_statuses(&events).contains(&InvalidArguments::FFI_CODE));
+
+    release(handle, store_handle_id);
+}
+
+#[tokio::test]
+async fn list_children_streams_every_child_of_a_large_directory() {
+    let (handle, store_handle_id) = load_handle("lc-large", Partition::from([0x55u8; 16])).await;
+    const CHILD_COUNT: usize = 1000;
+    for index in 0..CHILD_COUNT {
+        add_child(handle, &format!("child-{index}"), true).await;
+    }
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 5,
+            handle,
+            parent_node_id: ROOT_NODE,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(status, 0);
+    let events = take_recorded(&sink);
+    let emitted = children(&events);
+    assert_eq!(
+        emitted.len(),
+        CHILD_COUNT,
+        "every child of a large directory must be emitted exactly once"
+    );
+    let names: BTreeSet<String> = emitted
+        .into_iter()
+        .map(|(_, name, _, error_code)| {
+            assert_eq!(error_code, LoreErrorCode::None);
+            name
+        })
+        .collect();
+    assert_eq!(names.len(), CHILD_COUNT, "child names must be distinct");
+
+    release(handle, store_handle_id);
+}
+
+#[tokio::test]
+async fn list_children_child_event_carries_node_metadata() {
+    let (handle, store_handle_id) = load_handle("lc-metadata", Partition::from([0x66u8; 16])).await;
+    let address = Address {
+        hash: Hash::from([0x42u8; 32]),
+        context: Context::default(),
+    };
+    add_file_with_metadata(handle, "doc.md", 0o644, 1234, address).await;
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 6,
+            handle,
+            parent_node_id: ROOT_NODE,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(status, 0);
+    let events = take_recorded(&sink);
+    let entry = events
+        .iter()
+        .find_map(|event| match event {
+            LoreEvent::RevisionTreeChild(data) if data.name.as_str() == "doc.md" => Some((
+                data.kind,
+                data.mode,
+                data.size,
+                data.address,
+                data.error_code,
+            )),
+            _ => None,
+        })
+        .expect("child event for doc.md");
+    let (kind, mode, size, child_address, error_code) = entry;
+    assert_eq!(error_code, LoreErrorCode::None);
+    assert_eq!(kind, LoreNodeType::File as u32);
+    assert_eq!(mode, 0o644, "mode must be forwarded, got {events:?}");
+    assert_eq!(size, 1234, "size must be forwarded, got {events:?}");
+    assert_eq!(
+        child_address, address,
+        "address must be forwarded, got {events:?}"
+    );
+
+    release(handle, store_handle_id);
+}
+
+#[tokio::test]
+async fn list_children_reports_a_link_child_as_a_link() {
+    let repository = Partition::from([0x77u8; 16]);
+    let (handle, store_handle_id) = load_handle("lc-link-child", repository).await;
+    add_link(
+        handle,
+        "link",
+        repository,
+        Hash::from([0xABu8; 32]),
+        ROOT_NODE,
+    )
+    .await;
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 7,
+            handle,
+            parent_node_id: ROOT_NODE,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(status, 0);
+    let events = take_recorded(&sink);
+    let entries: BTreeSet<(String, u32)> = children(&events)
+        .into_iter()
+        .map(|(_, name, kind, _)| (name, kind))
+        .collect();
+    assert!(
+        entries.contains(&("link".to_string(), LoreNodeType::Link as u32)),
+        "a link child must be reported as a link, got {events:?}"
+    );
+    let (_, begin_repository, _begin_revision, begin_error) =
+        begin(&events).expect("begin event must fire");
+    assert_eq!(begin_error, LoreErrorCode::None);
+    assert_eq!(begin_repository, repository);
+
+    release(handle, store_handle_id);
+}
+
+#[tokio::test]
+async fn list_children_through_a_link_lists_the_target_children() {
+    let repository = Partition::from([0x88u8; 16]);
+    let (handle, store_handle_id) = load_handle("lc-link-through", repository).await;
+    let target_revision = seal_target(handle, "doc").await;
+    let link_id = add_link(handle, "link", repository, target_revision, ROOT_NODE).await;
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 8,
+            handle,
+            parent_node_id: link_id,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(status, 0, "listing through a link must succeed");
+    let events = take_recorded(&sink);
+    let (_, begin_repository, begin_revision, begin_error) =
+        begin(&events).expect("begin event must fire");
+    assert_eq!(begin_error, LoreErrorCode::None);
+    assert_eq!(
+        begin_repository, repository,
+        "begin must report the link target's repository, got {events:?}"
+    );
+    assert_eq!(
+        begin_revision, target_revision,
+        "begin must report the link target's revision, got {events:?}"
+    );
+    let names: BTreeSet<String> = children(&events)
+        .into_iter()
+        .map(|(_, name, _, _)| name)
+        .collect();
+    assert!(
+        names.contains("doc"),
+        "must list the link target's children, got {events:?}"
+    );
+
+    release(handle, store_handle_id);
+}
+
+#[tokio::test]
+async fn list_children_on_unknown_handle_emits_begin_with_invalid_arguments() {
+    let (sink, callback) = recording_callback();
+
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 9,
+            handle: LoreRevisionTree::INVALID,
+            parent_node_id: ROOT_NODE,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        InvalidArguments::FFI_CODE,
+        "listing against an unknown handle must fail"
+    );
+    let events = take_recorded(&sink);
+    let (begin_id, _begin_repository, _begin_revision, begin_error) =
+        begin(&events).expect("a handle miss must still emit the begin header carrying the id");
+    assert_eq!(begin_id, 9);
+    assert_eq!(
+        begin_error,
+        LoreErrorCode::InvalidArguments,
+        "a handle miss must report InvalidArguments on the begin event, got {events:?}"
+    );
+    assert!(children(&events).is_empty());
+    assert!(complete_statuses(&events).contains(&InvalidArguments::FFI_CODE));
+}
+
+#[tokio::test]
+async fn list_children_through_a_link_to_a_leaf_returns_invalid_arguments() {
+    let repository = Partition::from([0x99u8; 16]);
+    let (handle, store_handle_id) = load_handle("lc-link-leaf", repository).await;
+    let file_id = add_child(handle, "file", true).await;
+    let target_revision = seal(handle).await;
+    let link_id = add_link(handle, "link", repository, target_revision, file_id).await;
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 10,
+            handle,
+            parent_node_id: link_id,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        InvalidArguments::FFI_CODE,
+        "a link resolving to a leaf must fail"
+    );
+    let events = take_recorded(&sink);
+    let (_, _begin_repository, _begin_revision, begin_error) =
+        begin(&events).expect("begin event must fire");
+    assert_eq!(
+        begin_error,
+        LoreErrorCode::InvalidArguments,
+        "a link resolving to a leaf must report InvalidArguments, got {events:?}"
+    );
+    assert!(children(&events).is_empty());
+
+    release(handle, store_handle_id);
+}
+
+#[tokio::test]
+async fn list_children_through_a_dangling_link_returns_invalid_arguments() {
+    let repository = Partition::from([0xAAu8; 16]);
+    let (handle, store_handle_id) = load_handle("lc-link-dangling", repository).await;
+    let target_revision = seal_target(handle, "doc").await;
+    let link_id = add_link(handle, "link", repository, target_revision, 1_000_000).await;
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 11,
+            handle,
+            parent_node_id: link_id,
+        },
+        callback,
+    )
+    .await;
+
+    assert_eq!(
+        status,
+        InvalidArguments::FFI_CODE,
+        "a link to a missing node must fail"
+    );
+    let events = take_recorded(&sink);
+    let (_, _begin_repository, _begin_revision, begin_error) =
+        begin(&events).expect("begin event must fire");
+    assert_eq!(
+        begin_error,
+        LoreErrorCode::InvalidArguments,
+        "a link to a missing node must report InvalidArguments, got {events:?}"
+    );
+    assert!(children(&events).is_empty());
+
+    release(handle, store_handle_id);
+}
+
+/// A child's mode reports bits 0 to 12, the caller's, and leaves out bits 13 to 15, which Lore
+/// reserves, so a caller writing back the mode it read is not refused.
+#[tokio::test]
+async fn list_children_leaves_out_the_mode_bits_lore_reserves() {
+    let (handle, store_handle_id) =
+        load_handle("lc-reserved-mode", Partition::from([0x8cu8; 16])).await;
+    let node_id = add_file_with_metadata(handle, "art.psd", 0o644, 10, Address::default()).await;
+    set_mode_bits(handle, node_id, NodeFileMode::RESERVED).await;
+
+    let (sink, callback) = recording_callback();
+    let status = list_children(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeListChildrenArgs {
+            id: 7,
+            handle,
+            parent_node_id: ROOT_NODE,
+        },
+        callback,
+    )
+    .await;
+    assert_eq!(status, 0);
+    let events = take_recorded(&sink);
+    let mode = events
+        .iter()
+        .find_map(|event| match event {
+            LoreEvent::RevisionTreeChild(data) if data.node_id == node_id => Some(data.mode),
+            _ => None,
+        })
+        .expect("child event for art.psd");
+    assert_eq!(mode, 0o644, "got {events:?}");
+
+    release(handle, store_handle_id);
+}

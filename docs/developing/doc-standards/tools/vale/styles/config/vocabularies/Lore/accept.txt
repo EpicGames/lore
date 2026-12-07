@@ -32,6 +32,7 @@ Merkle
 lede
 Perforce-isms
 [Rr]ebase
+[Uu]nserved
 
 # English words missing from Vale's bundled Hunspell dictionary:
 allowlist
@@ -110,6 +111,7 @@ Tokio
 Zstd
 
 # Technical terms missing from Vale's bundled Hunspell dictionary:
+[Aa]ntichain
 [Aa]sync
 [Aa]utogenerat(e|es|ion)
 benchmarked
@@ -117,6 +119,7 @@ bitmasks
 composable
 [Dd]eduplicat(ion|ing)
 deps
+interleavings
 lookups
 modularization
 multiplatform
@@ -125,5 +128,8 @@ packfiles
 paginator
 performant
 precompiled
+syscall
+syscalls
 [Tt]iering
 worktree
+worktrees

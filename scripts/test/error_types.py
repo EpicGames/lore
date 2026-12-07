@@ -7,7 +7,10 @@ from subprocess import CalledProcessError
 class ServerException(Exception): ...
 
 
-class LoreException(Exception): ...
+class LoreException(Exception):
+    """A failed Lore command. `returncode` is its exit status where the command ran."""
+
+    returncode: int | None = None
 
 
 class ServerConnectionError(LoreException): ...
@@ -37,6 +40,15 @@ class NotFound(LoreException): ...
 class RevisionNotFound(NotFound): ...
 
 
+class FileNotFound(NotFound):
+    """Raised when a command names a path the revision it reads does not hold,
+    whether the path was never added or was deleted."""
+
+
+class AddressNotFound(NotFound):
+    """Raised when the store holds no content for an address, as after an obliterate."""
+
+
 class BranchBehindLatest(LoreException): ...
 
 
@@ -53,6 +65,46 @@ class LocalModificationsError(LocalChanges):
     """Tracked files have been locally modified and the operation refuses to
     proceed without `--force`. Subclass of `LocalChanges` so existing call
     sites that catch `LocalChanges` keep working."""
+
+
+#: The exit status of a command refused by local modifications.
+LOCAL_MODIFICATIONS = 44
+
+#: The exit status of a command refused by a divergent history.
+DIVERGENT = 42
+
+#: The exit status of a command refused for its arguments.
+INVALID_ARGUMENTS = 3
+
+#: The exit status of a command line the argument parser rejects.
+USAGE_ERROR = 2
+
+#: The exit status of a command naming a path that is not a link.
+NOT_A_LINK = 6
+
+#: The exit status of a command that needs a remote the repository has none of.
+NO_REMOTE = 111
+
+#: The exit status of a command run with `--no-block` that found the instance in use.
+WOULD_BLOCK = 55
+
+#: The exit status of a command refused because the target name or resource already exists.
+ALREADY_EXISTS = 59
+
+#: The exit status of a command that names a resource the remote doesn't hold.
+NOT_FOUND = 79
+
+#: The exit status of a command that names a repository the remote doesn't hold.
+REPOSITORY_NOT_FOUND = 89
+
+#: The exit status of an operation the remote or the environment doesn't support.
+NOT_SUPPORTED = 9
+
+#: The exit status of a command the remote refuses for the caller's permissions.
+NOT_AUTHORIZED = 17
+
+#: The exit status of an internal error, `Internal`: -1 as a `u8`.
+INTERNAL = 255
 
 
 class FileAlreadyExist(LoreException): ...
@@ -115,6 +167,9 @@ class PathExistChildrenLinkError(LoreException): ...
 class NestedLinkError(LoreException): ...
 
 
+class NestedRepositoryError(LoreException): ...
+
+
 class PathExistLinkError(LoreException): ...
 
 
@@ -139,10 +194,24 @@ class NothingStagedError(LoreException): ...
 class LinkConflicts(LoreException): ...
 
 
+class UnresolvedConflictError(CommitFailed): ...
+
+
 class NotALinkError(LoreException): ...
 
 
 class LinkNotFoundError(LoreException): ...
+
+
+class LinkDivergedError(LoreException):
+    """Raised when a push stops at a link whose branch has newer revisions on
+    the remote than the local history holds."""
+
+
+class OverlappingLinkError(LoreException): ...
+
+
+class OverlappingMountError(LoreException): ...
 
 
 class NotALayerError(LoreException): ...
@@ -156,7 +225,43 @@ class MissingIdentityError(LoreException):
     identity (no --identity arg, no config.toml identity, no cached auth)."""
 
 
+class NotAuthenticatedError(LoreException):
+    """Raised when an operation needs authentication the caller does not have,
+    e.g. a server-hitting command run against an auth-configured server with no
+    stored token (logged out)."""
+
+
+class NotSupportedError(LoreException):
+    """Raised when an operation is not supported in the current environment,
+    e.g. an auth command run against a server with no auth endpoint
+    configured."""
+
+
+class VfsOutsideServiceError(LoreException):
+    """A virtual-filesystem instance created or loaded by a process that is not
+    the service, which is the only process allowed to serve its mount."""
+
+
+# The refusal carries one message for SWFS and FUSE alike, so both names catch it.
+SwfsOutsideServiceError = VfsOutsideServiceError
+FuseOutsideServiceError = VfsOutsideServiceError
+
+
+class MountsBusyError(LoreException):
+    """A service stop refused because something holds one of its mounts."""
+
+
+class LinkPinsDivergeError(LoreException):
+    """The mounts of one linked repository disagree on their pin."""
+
+
 ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
+    # A refused revision specifier carries "Failed to find revision" on its
+    # trace, which a pattern below matches, so the refusal is named here by the
+    # one string only it carries rather than by the generic "Operation not
+    # supported" further down.
+    ("partial revision hash signature", NotSupportedError),
+    ("is still in conflict", UnresolvedConflictError),
     ("Unable to commit", CommitFailed),
     (
         "Target branch to merge into has a newer revision, merge target branch first",
@@ -170,6 +275,11 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
     ("Repository not found", UninitializedRepositoryError),
     ("Failed to find revision", RevisionNotFound),
     ("revision not found:", RevisionNotFound),
+    # Matched on the reported error line rather than as a bare substring: the
+    # patterns here are tested against the whole output, and `Root file not
+    # found:` from a clone naming a missing root path would otherwise be
+    # reported as this, which it is not.
+    (re.compile(r"\[Error\] file not found:"), FileNotFound),
     ("Not found", NotFound),
     ("Branch behind latest revision", BranchBehindLatest),
     ("Multiple files with case-only differences", CaseVariantConflict),
@@ -199,6 +309,7 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
     ("Link path already has children", PathExistChildrenLinkError),
     ("Link path is already a link", PathExistLinkError),
     ("Nested link", NestedLinkError),
+    ("path is a nested repository", NestedRepositoryError),
     ("A shared store was supposed to exist at", MissingSharedStore),
     ("Invalid repository path", InvalidRepositoryPath),
     ("Loading the shared store for a repo with remote url", WrongSharedStoreRemote),
@@ -207,14 +318,33 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
         "local mutable store but is configured to use a shared store",
         LocalMutableStoreWithSharedStore,
     ),
-    ("Branch has been advanced by another instance", BranchAdvanced),
+    ("The branch's latest revision has moved on", BranchAdvanced),
     ("Nothing staged for commit", NothingStagedError),
     ("Path is not a link", NotALinkError),
     ("Link not found", LinkNotFoundError),
+    ("Can't push the link at", LinkDivergedError),
+    ("overlaps the link already mounted at", OverlappingLinkError),
+    ("overlaps the link mounted at", OverlappingMountError),
+    ("overlaps the layer mounted at", OverlappingMountError),
     ("Path is not a layer", NotALayerError),
     ("Failed to connect to remote URL", BadSharedStoreRemoteUrl),
     ("Local modifications prevent synchronization", LocalModificationsError),
     ("No commit identity configured", MissingIdentityError),
+    ("Operation not supported", NotSupportedError),
+    ("Not authenticated", NotAuthenticatedError),
+    (
+        "Attempting to create an SWFS instance outside the service",
+        SwfsOutsideServiceError,
+    ),
+    (
+        "Attempting to create a virtual-filesystem instance outside the service",
+        VfsOutsideServiceError,
+    ),
+    ("without using the service", VfsOutsideServiceError),
+    ("Mounts are busy:", MountsBusyError),
+    ("disagree on their revision, branch or flags", LinkPinsDivergeError),
+    ("invalid arguments:", ImproperArgumentsError),
+    ("Address not found", AddressNotFound),
 ]
 
 

@@ -16,8 +16,18 @@ use lore_proto::lore::repository::v1::RepositoryMetadataGetRequest;
 use lore_proto::lore::repository::v1::RepositoryMetadataGetResponse;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetRequest;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetResponse;
+use lore_proto::lore::repository::v1::RepositoryRenameRequest;
+use lore_proto::lore::repository::v1::RepositoryRenameResponse;
+use lore_proto::lore::repository::v1::ScopeArchiveRequest;
+use lore_proto::lore::repository::v1::ScopeArchiveResponse;
+use lore_proto::lore::repository::v1::ScopeCreateRequest;
+use lore_proto::lore::repository::v1::ScopeCreateResponse;
+use lore_proto::lore::repository::v1::ScopeGetRequest;
+use lore_proto::lore::repository::v1::ScopeGetResponse;
+use lore_proto::lore::repository::v1::ScopeRenameRequest;
+use lore_proto::lore::repository::v1::ScopeRenameResponse;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryService;
-use lore_revision::environment::EnvironmentConfig;
+use lore_revision::notification::NotificationSender;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
@@ -30,6 +40,15 @@ use super::repository_get;
 use super::repository_list;
 use super::repository_metadata_get;
 use super::repository_metadata_set;
+use super::repository_rename;
+use super::scope_archive;
+use super::scope_create;
+use super::scope_get;
+use super::scope_rename;
+use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::authnz::repository_catalog::RepositoryCatalog;
+use crate::authnz::repository_registry::RepositoryRegistry;
+use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::timeout_grpc;
 use crate::hooks::HookDispatcher;
 
@@ -53,38 +72,43 @@ impl InstrumentProvider for RepositoryServiceInstrumentProvider {
 /// only holds the dependencies the handlers need.
 #[derive(Clone)]
 pub struct LoreRepositoryV1Service {
-    environment: EnvironmentConfig,
+    registry: RepositoryRegistry,
+    authorizer: Arc<dyn RepositoryAuthorizer>,
+    repository_catalog: Arc<dyn RepositoryCatalog>,
+    notification_sender: Arc<dyn NotificationSender>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     hook_dispatcher: Arc<HookDispatcher>,
+    forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
     rpc_timeout: Duration,
     instrument_provider: RepositoryServiceInstrumentProvider,
 }
 
 impl LoreRepositoryV1Service {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        environment: EnvironmentConfig,
+        registry: RepositoryRegistry,
+        authorizer: Arc<dyn RepositoryAuthorizer>,
+        repository_catalog: Arc<dyn RepositoryCatalog>,
+        notification_sender: Arc<dyn NotificationSender>,
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
         mutable_store: Arc<dyn lore_storage::MutableStore>,
         hook_dispatcher: Arc<HookDispatcher>,
+        forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
         rpc_timeout: Duration,
     ) -> Self {
         Self {
-            environment,
+            registry,
+            authorizer,
+            repository_catalog,
+            notification_sender,
             immutable_store,
             mutable_store,
             hook_dispatcher,
+            forwarded_requests,
             rpc_timeout,
             instrument_provider: RepositoryServiceInstrumentProvider,
         }
-    }
-
-    /// Auth-service URL extracted from the environment, if configured.
-    fn auth_url(&self) -> Option<String> {
-        self.environment
-            .endpoint
-            .clone()
-            .and_then(|endpoint| endpoint.auth_url)
     }
 }
 
@@ -98,9 +122,10 @@ impl RepositoryService for LoreRepositoryV1Service {
             self.rpc_timeout,
             repository_create::handler(
                 request,
-                self.auth_url(),
+                &self.registry,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
+                &self.forwarded_requests,
                 &self.hook_dispatcher,
                 &self.instrument_provider,
             ),
@@ -116,7 +141,27 @@ impl RepositoryService for LoreRepositoryV1Service {
             self.rpc_timeout,
             repository_delete::handler(
                 request,
-                self.auth_url(),
+                &self.registry,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
+    }
+
+    async fn repository_rename(
+        &self,
+        request: Request<RepositoryRenameRequest>,
+    ) -> Result<Response<RepositoryRenameResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            repository_rename::handler(
+                request,
+                &self.registry,
+                &self.authorizer,
+                &self.notification_sender,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
                 &self.instrument_provider,
@@ -133,9 +178,10 @@ impl RepositoryService for LoreRepositoryV1Service {
             self.rpc_timeout,
             repository_get::handler(
                 request,
-                self.auth_url(),
+                self.authorizer.clone(),
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
+                &self.forwarded_requests,
             ),
         )
         .await
@@ -149,7 +195,8 @@ impl RepositoryService for LoreRepositoryV1Service {
     ) -> Result<Response<Self::RepositoryListStream>, Status> {
         repository_list::handler(
             request,
-            self.auth_url(),
+            self.repository_catalog.clone(),
+            self.rpc_timeout,
             self.immutable_store.clone(),
             self.mutable_store.clone(),
         )
@@ -164,6 +211,7 @@ impl RepositoryService for LoreRepositoryV1Service {
             self.rpc_timeout,
             repository_metadata_get::handler(
                 request,
+                self.authorizer.clone(),
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
             ),
@@ -179,27 +227,78 @@ impl RepositoryService for LoreRepositoryV1Service {
             self.rpc_timeout,
             repository_metadata_set::handler(
                 request,
+                self.authorizer.clone(),
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
             ),
         )
         .await
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use lore_proto::lore::repository::v1::repository_service_server::RepositoryServiceServer;
+    async fn scope_create(
+        &self,
+        request: Request<ScopeCreateRequest>,
+    ) -> Result<Response<ScopeCreateResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_create::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
+    }
 
-    use super::*;
+    async fn scope_get(
+        &self,
+        request: Request<ScopeGetRequest>,
+    ) -> Result<Response<ScopeGetResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_get::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+            ),
+        )
+        .await
+    }
 
-    /// Compile-time check that `LoreRepositoryV1Service` fully implements
-    /// the generated `RepositoryService` trait — wrapping it in
-    /// `RepositoryServiceServer` requires the trait bound to hold.
-    #[allow(dead_code)]
-    fn assert_implements_trait(
-        service: LoreRepositoryV1Service,
-    ) -> RepositoryServiceServer<LoreRepositoryV1Service> {
-        RepositoryServiceServer::new(service)
+    async fn scope_rename(
+        &self,
+        request: Request<ScopeRenameRequest>,
+    ) -> Result<Response<ScopeRenameResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_rename::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
+    }
+
+    async fn scope_archive(
+        &self,
+        request: Request<ScopeArchiveRequest>,
+    ) -> Result<Response<ScopeArchiveResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_archive::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
     }
 }

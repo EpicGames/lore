@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,7 +9,10 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::runtime::runtime_flush_guarded;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
+use lore_macro::ValidateText;
+use lore_revision::event::LoreErrorDetail;
 use lore_revision::global::GlobalConfig;
+use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreEventCallback;
 use lore_revision::interface::LoreGlobalArgs;
@@ -16,9 +20,12 @@ use lore_revision::interface::LoreMetadataType;
 use lore_revision::lore::RepositoryId;
 use lore_revision::lore::execution_context;
 use lore_revision::repository;
+use lore_revision::repository::LoreSharedStoreMode;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryError;
 use lore_revision::repository::SharedStoreToUseConfig;
+use lore_revision::repository::VfsConfig;
+use lore_revision::repository::VfsType;
 use lore_revision::repository::clone::CloneError;
 use lore_revision::repository::clone::CloneLayer;
 use lore_revision::repository::clone::CloneOptions;
@@ -28,11 +35,13 @@ use lore_revision::repository::create::CreateOptions;
 use lore_revision::repository::status::StatusOptions;
 use lore_revision::revision;
 use lore_revision::util;
+use lore_revision::util::config::SaveableConfig;
 use lore_revision::util::path::RelativePath;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::call::no_repository_call;
+use crate::call::open_without_waiting;
+use crate::call::opens_without_waiting;
+use crate::call::repository_call_exclusive_planned;
 use crate::call::repository_call_no_store;
 use crate::call::repository_call_read;
 use crate::call::repository_call_write;
@@ -43,10 +52,76 @@ use crate::util::convert_user_paths;
 use crate::util::log_command_done;
 use crate::util::log_command_info;
 
+/// Virtual File System type for repository operations.
+///
+/// When not `None`, the `vfs` field causes the repository to create a Virtual File System
+/// as the repository directory instead of materializing files directly on disk.
+/// cbindgen:prefix-with-name
+/// cbindgen:rename-all=ScreamingSnakeCase
+#[repr(C)]
+#[derive(
+    Clone,
+    PartialEq,
+    Debug,
+    Default,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
+pub enum LoreVfsType {
+    /// Use no VFS, store all files using the regular file system
+    #[default]
+    None = 0,
+    /// Use whichever VFS is suggested based on the user's environment
+    Default = 1,
+    /// Use SWFS as a VFS
+    Swfs = 2,
+    /// Use a Linux FUSE mount served by the Lore service as a VFS
+    Fuse = 3,
+}
+
+impl LoreVfsType {
+    pub fn to_config(&self) -> VfsConfig {
+        VfsConfig {
+            vfs_type: match self {
+                LoreVfsType::None => VfsType::None,
+                LoreVfsType::Swfs => VfsType::Swfs,
+                LoreVfsType::Fuse => VfsType::Fuse,
+                LoreVfsType::Default => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        VfsType::Fuse
+                    }
+                    #[cfg(target_family = "windows")]
+                    {
+                        VfsType::Swfs
+                    }
+                    #[cfg(not(any(target_os = "linux", target_family = "windows")))]
+                    {
+                        VfsType::None
+                    }
+                }
+            },
+            base_time: None,
+        }
+    }
+}
+
 /// Arguments for cloning a remote repository to the local path.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(clone_local)]
+#[requires_service]
 pub struct LoreRepositoryCloneArgs {
     /// URL to the repository
     pub repository_url: LoreString,
@@ -56,25 +131,30 @@ pub struct LoreRepositoryCloneArgs {
     pub view: LoreString,
     /// Clone without any files
     pub bare: u8,
-    /// Clone virtually using split-write filesystem
-    pub virtually: u8,
-    /// Use direct file write
+    /// Use direct file write: on Windows, write files past the file cache. A clone writes every
+    /// file at its own path either way
     pub direct_file_write: u8,
-    /// Use direct file I/O instead of memory mapping files
-    pub direct_file_io: u8,
+    /// Which VFS to use, if any
+    pub vfs: LoreVfsType,
     /// (Optional) Layer module
     pub layer: LoreString,
     /// (Optional) Layer metadata key to link revisions with
     pub layer_metadata: LoreString,
-    /// (Optional) File containing list of files to prefetch
+    /// (Optional) Access recording whose paths a virtual clone warms in the background: one
+    /// repository-relative path per line, a directory ending with `/`, `/` for the root. A
+    /// relative file path resolves against the caller's working directory.
     pub prefetch: LoreString,
-    /// Use the shared store instead of a local immutable store
-    pub use_shared_store: u8,
+    /// Whether to use the shared store instead of a local immutable store. Zero-initialized
+    /// (`LORE_SHARED_STORE_MODE_INHERIT`) follows the machine's global setting, except where `vfs`
+    /// is a virtual one, which always uses a shared store and refuses
+    /// `LORE_SHARED_STORE_MODE_DISABLED` with `InvalidArguments`.
+    pub use_shared_store: LoreSharedStoreMode,
     /// [Optional] Path to use for the shared store, an empty string means to use the default
     pub shared_store_path: LoreString,
     /// Clone without local repository tracking (memory-only stores)
     pub no_tracking: u8,
-    /// Root files for dependency-based selective clone
+    /// Root files for dependency-based selective clone. A root file inside a link is skipped, and
+    /// error code 9 (not supported) is returned when every root file is.
     pub root_files: LoreArray<LoreString>,
     /// Tags to filter dependencies by during resolution
     pub dependency_tags: LoreArray<LoreString>,
@@ -82,9 +162,26 @@ pub struct LoreRepositoryCloneArgs {
     pub dependency_recursive: u8,
     /// Maximum dependency traversal depth. 0 means unlimited.
     pub dependency_depth_limit: u32,
+    /// Fragments the new instance's store holds before eviction removes some; 0 uses the default
+    /// of 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored, with
+    /// a warning, where the instance uses a shared store, whose limits are set in its
+    /// `shared_store.toml`, and where `no_tracking`, or the `in_memory` of `lore_global_args_t`, is
+    /// set
+    pub max_capacity: u64,
+    /// Bytes the new instance's store holds before compaction reclaims space; 0 uses the default of
+    /// 10 GiB. Ignored, with a warning, where the instance uses a shared store, whose limits are set
+    /// in its `shared_store.toml`, and where `no_tracking`, or the `in_memory` of
+    /// `lore_global_args_t`, is set
+    pub max_size: u64,
 }
 
 /// Clones a remote repository to the local path specified in the global arguments.
+///
+/// A clone needs the remote, so the offline flag does not keep it from connecting: it prepares the
+/// clone for working offline instead. With it, as with the cache flag, a clone that writes its
+/// files caches every file metadata block of the cloned revision, which staging and committing
+/// write to, so both work without the remote, and fails if it cannot. A bare or virtual clone writes
+/// no files and reads them from the remote when a command needs them.
 ///
 /// # Events
 ///
@@ -95,7 +192,6 @@ pub struct LoreRepositoryCloneArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -105,19 +201,19 @@ pub struct LoreRepositoryCloneArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::RepositoryCloneBegin`](crate::interface::LoreEvent::RepositoryCloneBegin) | Emitted when clone begins, includes remote URL and target path |
 /// | [`LoreEvent::RepositoryCloneProgress`](crate::interface::LoreEvent::RepositoryCloneProgress) | Emitted periodically during clone with progress data, and at completion with final totals |
-/// | [`LoreEvent::RepositoryCloneEnd`](crate::interface::LoreEvent::RepositoryCloneEnd) | Emitted when clone completes successfully |
+/// | [`LoreEvent::RepositoryCloneEnd`](crate::interface::LoreEvent::RepositoryCloneEnd) | Emitted only when the clone succeeds; [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) reports the outcome of every clone |
 /// | [`LoreEvent::RevisionSyncTarget`](crate::interface::LoreEvent::RevisionSyncTarget) | Emitted after resolving the target revision to sync during clone |
 /// | [`LoreEvent::RevisionSyncRevision`](crate::interface::LoreEvent::RevisionSyncRevision) | Emitted with the resulting revision |
 /// | [`LoreEvent::RevisionSyncProgress`](crate::interface::LoreEvent::RevisionSyncProgress) | Emitted periodically during initial file sync |
 /// | [`LoreEvent::RevisionSyncFile`](crate::interface::LoreEvent::RevisionSyncFile) | Emitted for each file written during initial sync |
 /// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path excluded by view filters |
 /// | [`LoreEvent::FragmentWrite`](crate::interface::LoreEvent::FragmentWrite) | Emitted for each fragment written to the local store |
-pub async fn clone(
+pub fn clone(
     globals: LoreGlobalArgs,
     args: LoreRepositoryCloneArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, clone_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, clone_local)
 }
 
 async fn clone_local(
@@ -125,7 +221,7 @@ async fn clone_local(
     args: LoreRepositoryCloneArgs,
     callback: LoreEventCallback,
 ) -> i32 {
-    let execution = setup_execution(globals, callback);
+    let (execution, prepare_offline) = clone_execution(globals, callback);
 
     LORE_CONTEXT
         .scope(execution, async move {
@@ -133,7 +229,12 @@ async fn clone_local(
 
             let time_start = Instant::now();
 
-            let result = clone_impl(execution_context().globals().repository_path(), &args).await;
+            let result = clone_impl(
+                execution_context().globals().repository_path(),
+                &args,
+                prepare_offline,
+            )
+            .await;
 
             log_command_done(&clone, time_start);
             execution_context().dispatcher.complete_result(result).await
@@ -141,18 +242,33 @@ async fn clone_local(
         .await
 }
 
+/// The execution a clone runs in, with the offline flag cleared since a clone needs the remote,
+/// and whether the flag was set, asking the clone to prepare the repository for working offline.
+///
+/// A function of its own so that `clone_local` moves its globals whole: written in place, they
+/// would take space in its future beside the scope it awaits.
+fn clone_execution(
+    mut globals: LoreGlobalArgs,
+    callback: LoreEventCallback,
+) -> (Arc<ExecutionContext>, bool) {
+    let prepare_offline = globals.offline();
+    globals.offline = 0;
+    (setup_execution(globals, callback), prepare_offline)
+}
+
+/// Clones as [`clone`] describes, preparing the repository for working offline where
+/// `prepare_offline` is set.
 async fn clone_impl(
     repository_path: &str,
     args: &LoreRepositoryCloneArgs,
+    prepare_offline: bool,
 ) -> Result<(), CloneError> {
     let remote_url = args.repository_url.as_str();
     let clone_path = util::path::make_absolute(repository_path)
         .forward_with::<CloneError, _>(|| format!("Invalid path: {repository_path}"))?;
     let bare = args.bare != 0;
     let ignore_existing = false;
-    let virtually = args.virtually != 0;
     let direct_file_write = args.direct_file_write != 0;
-    let direct_file_io = args.direct_file_io != 0;
     let no_tracking = args.no_tracking != 0;
 
     let view_path = if args.view.length > 0 {
@@ -163,17 +279,28 @@ async fn clone_impl(
     } else {
         None
     };
-    let prefetch = args.prefetch.clone().into();
+    let prefetch = if args.prefetch.length > 0 {
+        Some(
+            util::path::make_absolute(args.prefetch.as_str())
+                .forward_with::<CloneError, _>(|| format!("Invalid path: {}", args.prefetch))?
+                .display()
+                .to_string(),
+        )
+    } else {
+        None
+    };
 
     let global_config = GlobalConfig::load()
         .await
         .forward::<CloneError>("Couldn't load global config")?;
-    let shared_store_options = SharedStoreToUseConfig::from_cli_args(
+    let vfs_options = args.vfs.to_config();
+    let shared_store_options = SharedStoreToUseConfig::from_api_args(
         &global_config,
-        args.use_shared_store,
+        args.use_shared_store.for_vfs(vfs_options.vfs_type)?,
         &args.shared_store_path,
     )
     .forward_with::<CloneError, _>(|| format!("Invalid path: {}", args.shared_store_path))?;
+    let vfs_options = Some(vfs_options);
 
     let root_files: Vec<String> = args
         .root_files
@@ -191,23 +318,26 @@ async fn clone_impl(
     let options = CloneOptions {
         bare,
         ignore_existing,
-        virtually,
         direct_file_write,
-        direct_file_io,
         prefetch,
+        tree_prefetch: None,
         shared_store_options,
+        vfs_options,
         no_tracking,
         root_files,
         dependency_tags,
         dependency_recursive: args.dependency_recursive != 0,
         dependency_depth_limit: args.dependency_depth_limit,
+        cache_file_metadata: prepare_offline || execution_context().globals().cache(),
+        max_capacity: args.max_capacity,
+        max_size: args.max_size,
     };
 
     let layer = if !args.layer.is_empty() {
         Some(CloneLayer {
-            module: args.layer.to_string(),
-            module_path: String::default(),
-            layer_path: String::default(),
+            repository: args.layer.to_string(),
+            source_path: String::default(),
+            mount_path: String::default(),
             metadata: args.layer_metadata.clone().into(),
         })
     } else {
@@ -228,7 +358,9 @@ async fn clone_impl(
 
 /// Arguments for retrieving metadata about a remote repository.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(info_local)]
 pub struct LoreRepositoryInfoArgs {
     /// URL of the remote repository to query
@@ -246,7 +378,6 @@ pub struct LoreRepositoryInfoArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -255,14 +386,16 @@ pub struct LoreRepositoryInfoArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::RepositoryData`](crate::interface::LoreEvent::RepositoryData) | Emitted with repository metadata (name, URL, branch info, etc.) |
-pub async fn info(
+pub fn info(
     globals: LoreGlobalArgs,
     args: LoreRepositoryInfoArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, info_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, info_local)
 }
 
+/// Runs [`info`] in this process. With the global `local` flag, `no_block` and stores on disk, the
+/// instance is opened through [`open_without_waiting`], and its info is read from its own stores.
 async fn info_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryInfoArgs,
@@ -276,21 +409,53 @@ async fn info_local(
 
             let time_start = Instant::now();
 
-            let result = repository::info::info(
-                (&args.repository_url).into(),
-                execution_context().globals().identity().unwrap_or_default(),
-            )
-            .await;
+            // The global `--local` flag reads metadata from the working
+            // repository's own stores instead of issuing a remote query.
+            let detail = if execution_context().globals().local() {
+                if opens_without_waiting() {
+                    let execution = execution_context();
+                    let path = Path::new(execution.globals().repository_path());
+                    Box::pin(async {
+                        match open_without_waiting(|| {
+                            repository::prepare_open(
+                                path,
+                                repository::RepositoryAccess::ReadOnly,
+                                None,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(opened) => LoreErrorDetail::from_result(
+                                &repository::info::info_local_of(opened).await,
+                            ),
+                            Err(detail) => detail,
+                        }
+                    })
+                    .await
+                } else {
+                    LoreErrorDetail::from_result(&repository::info::info_local().await)
+                }
+            } else {
+                LoreErrorDetail::from_result(
+                    &repository::info::info(
+                        (&args.repository_url).into(),
+                        execution_context().globals().identity().unwrap_or_default(),
+                    )
+                    .await,
+                )
+            };
 
             log_command_done(&info, time_start);
-            execution_context().dispatcher.complete_result(result).await
+            execution_context().dispatcher.complete(detail).await
         })
         .await
 }
 
 /// Arguments for dumping the internal state tree of the repository.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(dump_local)]
 pub struct LoreRepositoryDumpArgs {
     /// Revision to dump; empty string uses the current revision
@@ -312,7 +477,6 @@ pub struct LoreRepositoryDumpArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -324,20 +488,20 @@ pub struct LoreRepositoryDumpArgs {
 /// | [`LoreEvent::RepositoryDumpEnd`](crate::interface::LoreEvent::RepositoryDumpEnd) | Emitted when dump completes |
 /// | [`LoreEvent::RepositoryStateDump`](crate::interface::LoreEvent::RepositoryStateDump) | Emitted with repository state summary |
 /// | [`LoreEvent::RepositoryStateDumpNode`](crate::interface::LoreEvent::RepositoryStateDumpNode) | Emitted for each node in the state tree |
-pub async fn dump(
+pub fn dump(
     globals: LoreGlobalArgs,
     args: LoreRepositoryDumpArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, dump_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, dump_local)
 }
 
-async fn dump_local(
+fn dump_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryDumpArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    repository_call_read(globals, callback, args, dump, dump_impl).await
+) -> impl Future<Output = i32> {
+    repository_call_read(globals, callback, args, dump, dump_impl)
 }
 
 async fn dump_impl(
@@ -348,10 +512,9 @@ async fn dump_impl(
     let revision = if args.revision.is_empty() {
         None
     } else {
-        revision::resolve(
+        revision::resolve_boxed(
             repository.clone(),
             args.revision.as_str(),
-            execution_context().globals().search_limit(),
             execution_context().globals().search_location(),
         )
         .await
@@ -368,27 +531,37 @@ async fn dump_impl(
         None
     };
 
-    lore_revision::repository::dump::dump(repository, revision, path, args.max_depth).await
+    lore_revision::repository::dump::dump_boxed(repository, revision, path, args.max_depth).await
 }
 
-/// Arguments for creating a new repository at the specified URL.
+/// Arguments for creating a new repository.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(create_local)]
+#[requires_service]
 pub struct LoreRepositoryCreateArgs {
-    /// URL to the repository
+    /// URL to the repository. Treated as the repository name instead when the call is
+    /// offline or local, where an empty value names it after the directory it is
+    /// created in. A URL naming no host is an error otherwise.
     pub repository_url: LoreString,
     /// Optional repository description
     pub description: LoreString,
     /// Optional repository ID, set to empty string to generate a new ID
     pub id: LoreString,
-    /// Use the shared store instead of a local immutable store
-    pub use_shared_store: u8,
+    /// Which VFS to use, if any
+    pub vfs: LoreVfsType,
+    /// Whether to use the shared store instead of a local immutable store. Zero-initialized
+    /// (`LORE_SHARED_STORE_MODE_INHERIT`) follows the machine's global setting, except where `vfs`
+    /// is a virtual one, which always uses a shared store and refuses
+    /// `LORE_SHARED_STORE_MODE_DISABLED` with `InvalidArguments`.
+    pub use_shared_store: LoreSharedStoreMode,
     /// [Optional] Path to use for the shared store, an empty string means to use the default
     pub shared_store_path: LoreString,
 }
 
-/// Creates a new repository at the specified URL.
+/// Creates a new repository.
 ///
 /// # Events
 ///
@@ -399,7 +572,6 @@ pub struct LoreRepositoryCreateArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -408,12 +580,12 @@ pub struct LoreRepositoryCreateArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::RepositoryCreate`](crate::interface::LoreEvent::RepositoryCreate) | Emitted when the repository has been successfully created |
-pub async fn create(
+pub fn create(
     globals: LoreGlobalArgs,
     args: LoreRepositoryCreateArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, create_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, create_local)
 }
 
 async fn create_local(
@@ -451,6 +623,7 @@ async fn create_impl(args: &LoreRepositoryCreateArgs) -> Result<(), CreateError>
         .await
         .forward::<CreateError>("loading global config")?;
 
+    let vfs_options = args.vfs.to_config();
     let options = CreateOptions {
         id: if !id.is_zero() { Some(id) } else { None },
         description: if !args.description.is_empty() {
@@ -458,15 +631,16 @@ async fn create_impl(args: &LoreRepositoryCreateArgs) -> Result<(), CreateError>
         } else {
             None
         },
-        shared_store_options: SharedStoreToUseConfig::from_cli_args(
+        shared_store_options: SharedStoreToUseConfig::from_api_args(
             &global_config,
-            args.use_shared_store,
+            args.use_shared_store.for_vfs(vfs_options.vfs_type)?,
             &args.shared_store_path,
         )
         .forward::<CreateError>("resolving shared store config")?,
+        vfs_options,
     };
 
-    lore_revision::repository::create::create(repository_url, repository_path, options).await
+    lore_revision::repository::create::create_boxed(repository_url, repository_path, options).await
 }
 
 /// Optional creator and creation-time metadata to record on a new repository.
@@ -514,6 +688,7 @@ async fn create_with_metadata_impl(
         .await
         .forward::<CreateError>("loading global config")?;
 
+    let vfs_options = args.vfs.to_config();
     let options = CreateOptions {
         id: if !id.is_zero() { Some(id) } else { None },
         description: if !args.description.is_empty() {
@@ -521,19 +696,20 @@ async fn create_with_metadata_impl(
         } else {
             None
         },
-        shared_store_options: SharedStoreToUseConfig::from_cli_args(
+        shared_store_options: SharedStoreToUseConfig::from_api_args(
             &global_config,
-            args.use_shared_store,
+            args.use_shared_store.for_vfs(vfs_options.vfs_type)?,
             &args.shared_store_path,
         )
         .forward::<CreateError>("resolving shared store config")?,
+        vfs_options,
     };
     let metadata = Some(CreateMetadata {
         creator: metadata.creator.to_string(),
         created: metadata.created,
     });
 
-    lore_revision::repository::create::create_with_metadata(
+    lore_revision::repository::create::create_with_metadata_boxed(
         repository_url,
         repository_path,
         options,
@@ -544,51 +720,18 @@ async fn create_with_metadata_impl(
 
 /// Arguments for deleting a remote repository.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(delete_local)]
 pub struct LoreRepositoryDeleteArgs {
-    /// URL of the remote repository to delete
+    /// URL of the remote repository to delete, or a name or ID resolved against the remote of
+    /// the repository at `repository_path`
     pub repository_url: LoreString,
 }
 
-pub async fn delete(
-    globals: LoreGlobalArgs,
-    args: LoreRepositoryDeleteArgs,
-    callback: LoreEventCallback,
-) -> i32 {
-    let execution = setup_execution(globals, callback);
-
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&delete, &args);
-
-            let time_start = Instant::now();
-
-            let repository_url = args.repository_url.as_str();
-
-            let result = lore_revision::repository::delete::delete(
-                repository_url,
-                execution_context().globals().identity().unwrap_or_default(),
-            )
-            .await;
-
-            log_command_done(&delete, time_start);
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
-}
-
-/// Arguments for releasing cached store references for the repository path.
-#[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
-#[handler(release_local)]
-pub struct LoreRepositoryReleaseArgs {}
-
-/// Release all cached store references for the given repository path.
-///
-/// Frees in-memory store data and releases file-backed store cache entries.
-/// Any active `RepositoryContext` instances for this path remain valid, but
-/// once they are dropped the stores will be freed. Subsequent opens will
-/// create fresh stores.
+/// Deletes a remote repository. With `offline` set in `globals`, fails with `NoRemote` before it
+/// contacts the remote.
 ///
 /// # Events
 ///
@@ -599,22 +742,121 @@ pub struct LoreRepositoryReleaseArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
-pub async fn release(
+pub fn delete(
     globals: LoreGlobalArgs,
-    args: LoreRepositoryReleaseArgs,
+    args: LoreRepositoryDeleteArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, release_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, delete_local)
 }
 
-async fn release_local(
+fn delete_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryDeleteArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    no_repository_call(globals, callback, args, delete, |args| async move {
+        repository::delete::delete(
+            args.repository_url.as_str(),
+            execution_context().globals().identity().unwrap_or_default(),
+        )
+        .await
+    })
+}
+
+/// Arguments for renaming a remote repository.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(rename_local)]
+pub struct LoreRepositoryRenameArgs {
+    /// URL of the remote repository to rename, or a name or ID resolved against the remote of
+    /// the repository at `repository_path`. Empty renames the repository of the instance at
+    /// `repository_path`.
+    pub repository_url: LoreString,
+    /// The new name of the repository.
+    pub name: LoreString,
+}
+
+/// Renames a remote repository. Its ID does not change. With `offline` set in `globals`, a rename
+/// to a valid name fails with `NoRemote` before it contacts the remote.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+pub fn rename(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryRenameArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, rename_local)
+}
+
+fn rename_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryRenameArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    no_repository_call(globals, callback, args, rename, |args| async move {
+        repository::rename::rename(
+            (&args.repository_url).into(),
+            args.name.as_str(),
+            execution_context().globals().identity().unwrap_or_default(),
+        )
+        .await
+    })
+}
+
+/// Arguments for releasing cached store references for the repository path.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(release_local)]
+pub struct LoreRepositoryReleaseArgs {}
+
+/// Release all cached store references for the given repository path.
+///
+/// Frees cached in-memory store data. Disk-backed stores are not forced closed:
+/// each is released once nothing uses it, and a later open reuses one that is still
+/// alive, which the store epoch keeps current with what other processes wrote.
+/// Any active `RepositoryContext` instances for this path remain valid.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+pub fn release(
     globals: LoreGlobalArgs,
     args: LoreRepositoryReleaseArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, release_local)
+}
+
+fn release_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryReleaseArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
     no_repository_call(globals, callback, args, release, move |_args| {
         let path = execution_context().globals().repository_path().to_string();
         async move {
@@ -622,12 +864,13 @@ async fn release_local(
             Ok::<(), RepositoryError>(())
         }
     })
-    .await
 }
 
 /// Arguments for waiting on outstanding asynchronous repository tasks.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(flush_local)]
 pub struct LoreRepositoryFlushArgs {}
 
@@ -642,15 +885,14 @@ pub struct LoreRepositoryFlushArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
-pub async fn flush(
+pub fn flush(
     globals: LoreGlobalArgs,
     args: LoreRepositoryFlushArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, flush_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, flush_local)
 }
 
 async fn flush_local(
@@ -671,7 +913,9 @@ async fn flush_local(
 
 /// Arguments for running garbage collection on the local repository store.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(gc_local)]
 pub struct LoreRepositoryGcArgs {}
 
@@ -686,15 +930,14 @@ pub struct LoreRepositoryGcArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
-pub async fn gc(
+pub fn gc(
     globals: LoreGlobalArgs,
     args: LoreRepositoryGcArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, gc_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, gc_local)
 }
 
 /// Runs a single full GC pass. `repository gc` always runs a full pass, so it
@@ -720,7 +963,9 @@ async fn gc_local(
 
 /// Arguments for listing all repositories available at a remote URL.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(list_local)]
 pub struct LoreRepositoryListArgs {
     /// Remote URL to list repositories from
@@ -738,7 +983,6 @@ pub struct LoreRepositoryListArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -747,12 +991,12 @@ pub struct LoreRepositoryListArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::RepositoryListEntry`](crate::interface::LoreEvent::RepositoryListEntry) | Emitted for each repository found |
-pub async fn list(
+pub fn list(
     globals: LoreGlobalArgs,
     args: LoreRepositoryListArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, list_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, list_local)
 }
 
 async fn list_local(
@@ -784,7 +1028,9 @@ async fn list_local(
 
 /// Arguments for reporting the working directory status.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(status_local)]
 pub struct LoreRepositoryStatusArgs {
     /// Include staged state in the report
@@ -849,7 +1095,6 @@ pub struct LoreRepositoryStatusArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -861,12 +1106,12 @@ pub struct LoreRepositoryStatusArgs {
 /// | [`LoreEvent::RepositoryStatusFile`](crate::interface::LoreEvent::RepositoryStatusFile) | Emitted for each file with pending changes, conflict status, or untracked status |
 /// | [`LoreEvent::RepositoryStatusCount`](crate::interface::LoreEvent::RepositoryStatusCount) | Emitted when `count` is set, with the directory and file count (view-filtered) of the staged state if present, otherwise the current revision |
 /// | [`LoreEvent::PathIgnore`](crate::interface::LoreEvent::PathIgnore) | Emitted for each path excluded by ignore rules |
-pub async fn status(
+pub fn status(
     globals: LoreGlobalArgs,
     args: LoreRepositoryStatusArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, status_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, status_local)
 }
 
 async fn status_local(
@@ -874,12 +1119,6 @@ async fn status_local(
     args: LoreRepositoryStatusArgs,
     callback: LoreEventCallback,
 ) -> i32 {
-    // Avoid store updates during status, which is effectively read only
-    // State fragments are still prioritized in local store, so prioritize
-    // less file system writes of store files over accuracy in eviction/compaction
-    let mut globals = globals;
-    globals.no_atime = 1;
-
     if args.scan != 0 || args.check_dirty != 0 || args.reset != 0 {
         // Scan and check_dirty persist refreshed dirty flags in the staged
         // state and reset drops the staged anchor; all require write capability
@@ -934,12 +1173,14 @@ async fn status_impl(
         None
     };
 
-    lore_revision::repository::status::status(repository, paths, options).await
+    lore_revision::repository::status::status_boxed(repository, paths, options).await
 }
 
 /// Arguments for verifying the integrity of the local repository state.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(verify_state_local)]
 pub struct LoreRepositoryVerifyStateArgs {
     /// Repository-relative path to verify; empty verifies the whole repository
@@ -959,7 +1200,6 @@ pub struct LoreRepositoryVerifyStateArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -971,19 +1211,23 @@ pub struct LoreRepositoryVerifyStateArgs {
 /// | [`LoreEvent::RepositoryVerifyStateEnd`](crate::interface::LoreEvent::RepositoryVerifyStateEnd) | Emitted when verify completes (successfully or with errors) |
 /// | [`LoreEvent::RepositoryVerifyFragment`](crate::interface::LoreEvent::RepositoryVerifyFragment) | Emitted for each fragment verified in the local store |
 /// | [`LoreEvent::RepositoryVerifyFragmentRemote`](crate::interface::LoreEvent::RepositoryVerifyFragmentRemote) | Emitted for each fragment verified against the remote store, and when remote verification fails |
-pub async fn verify_state(
+pub fn verify_state(
     globals: LoreGlobalArgs,
     args: LoreRepositoryVerifyStateArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, verify_state_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, verify_state_local)
 }
 
 async fn verify_state_local(
     globals: LoreGlobalArgs,
-    args: LoreRepositoryVerifyStateArgs,
+    mut args: LoreRepositoryVerifyStateArgs,
     callback: LoreEventCallback,
 ) -> i32 {
+    // A dry run reports what healing would repair, healing nothing.
+    if globals.dry_run() {
+        args.heal = 0;
+    }
     if args.heal != 0 {
         repository_call_write(
             globals,
@@ -1010,12 +1254,14 @@ async fn verify_state_impl(
     } else {
         None
     };
-    lore_revision::repository::verify::verify(repository, path, args.heal != 0).await
+    lore_revision::repository::verify::verify_boxed(repository, path, args.heal != 0).await
 }
 
 /// Arguments for verifying a single fragment in the local store.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(verify_fragment_local)]
 pub struct LoreRepositoryVerifyFragmentArgs {
     /// Fragment hash to verify
@@ -1026,19 +1272,23 @@ pub struct LoreRepositoryVerifyFragmentArgs {
     pub heal: u8,
 }
 
-pub async fn verify_fragment(
+pub fn verify_fragment(
     globals: LoreGlobalArgs,
     args: LoreRepositoryVerifyFragmentArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, verify_fragment_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, verify_fragment_local)
 }
 
-async fn verify_fragment_local(
+fn verify_fragment_local(
     globals: LoreGlobalArgs,
-    args: LoreRepositoryVerifyFragmentArgs,
+    mut args: LoreRepositoryVerifyFragmentArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
+    // A dry run reports what healing would repair, healing nothing.
+    if globals.dry_run() {
+        args.heal = 0;
+    }
     repository_call_read(
         globals,
         callback,
@@ -1046,7 +1296,6 @@ async fn verify_fragment_local(
         verify_fragment,
         verify_fragment_impl,
     )
-    .await
 }
 
 async fn verify_fragment_impl(
@@ -1058,12 +1307,14 @@ async fn verify_fragment_impl(
         context: args.context,
         heal: args.heal != 0,
     };
-    lore_revision::repository::verify::verify_fragment(repository, core_args).await
+    lore_revision::repository::verify::verify_fragment_boxed(repository, core_args).await
 }
 
 /// Arguments for querying the local immutable store by fragment address.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(store_immutable_query_local)]
 pub struct LoreRepositoryStoreImmutableQueryArgs {
     /// Fragment address to query
@@ -1083,7 +1334,6 @@ pub struct LoreRepositoryStoreImmutableQueryArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -1092,19 +1342,19 @@ pub struct LoreRepositoryStoreImmutableQueryArgs {
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::RepositoryStoreImmutableQuery`](crate::interface::LoreEvent::RepositoryStoreImmutableQuery) | Emitted for each fragment entry found in the immutable store |
-pub async fn store_immutable_query(
+pub fn store_immutable_query(
     globals: LoreGlobalArgs,
     args: LoreRepositoryStoreImmutableQueryArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, store_immutable_query_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, store_immutable_query_local)
 }
 
-async fn store_immutable_query_local(
+fn store_immutable_query_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryStoreImmutableQueryArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_read(
         globals,
         callback,
@@ -1119,12 +1369,20 @@ async fn store_immutable_query_local(
             )
         },
     )
-    .await
 }
 
 /// Arguments for retrieving repository metadata.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(metadata_get_local)]
 pub struct LoreRepositoryMetadataGetArgs {
     /// Metadata key to fetch; empty string lists all entries
@@ -1133,19 +1391,19 @@ pub struct LoreRepositoryMetadataGetArgs {
 
 /// Retrieves repository metadata. If `key` is non-empty, returns that single key's value.
 /// If `key` is empty, returns all metadata entries.
-pub async fn metadata_get(
+pub fn metadata_get(
     globals: LoreGlobalArgs,
     args: LoreRepositoryMetadataGetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_get_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_get_local)
 }
 
-async fn metadata_get_local(
+fn metadata_get_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryMetadataGetArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_read(
         globals,
         callback,
@@ -1158,7 +1416,7 @@ async fn metadata_get_local(
                 Some(args.key.to_string())
             };
             async move {
-                lore_revision::metadata::repository::get(
+                lore_revision::metadata::repository::get_boxed(
                     repository,
                     key.as_deref(),
                     execution_context().globals().local(),
@@ -1167,36 +1425,46 @@ async fn metadata_get_local(
             }
         },
     )
-    .await
 }
 
 /// Arguments for setting metadata key-value pairs on the current repository.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(metadata_set_local)]
 pub struct LoreRepositoryMetadataSetArgs {
     /// Metadata keys to set, positionally aligned with `values` and `formats`
     pub keys: LoreArray<LoreString>,
-    /// Values to set, one per key, encoded per the matching `formats` entry
+    /// Values to set, one per key, encoded per the matching `formats` entry. A value with the format
+    /// `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+    /// records its address as a `LORE_METADATA_TYPE_ADDRESS` value
     pub values: LoreArray<LoreString>,
     /// Value format/type for each key-value pair
     pub formats: LoreArray<LoreMetadataType>,
 }
 
 /// Sets one or more metadata key-value pairs on the current repository.
-pub async fn metadata_set(
+pub fn metadata_set(
     globals: LoreGlobalArgs,
     args: LoreRepositoryMetadataSetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_set_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_set_local)
 }
 
-async fn metadata_set_local(
+fn metadata_set_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryMetadataSetArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1204,7 +1472,6 @@ async fn metadata_set_local(
         metadata_set,
         |repository, _token, args| metadata_set_impl(repository, args),
     )
-    .await
 }
 
 async fn metadata_set_impl(
@@ -1229,7 +1496,7 @@ async fn metadata_set_impl(
         .iter()
         .zip(args.formats.as_slice().iter())
     {
-        let metadata_type = (*f).into();
+        let metadata_type = *f;
         encoded_values.push(
             Metadata::decode_to_value(v.as_str(), &metadata_type).map_err(|e| {
                 lore_base::error::InvalidArguments {
@@ -1241,12 +1508,21 @@ async fn metadata_set_impl(
     }
     let values: Vec<&[u8]> = encoded_values.iter().map(|v| v.as_slice()).collect();
 
-    lore_revision::metadata::repository::set(repository, &keys, &values, &formats).await
+    lore_revision::metadata::repository::set_boxed(repository, &keys, &values, &formats).await
 }
 
 /// Arguments for removing metadata keys from the current repository.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Default,
+    LoreArgs,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 #[handler(metadata_clear_local)]
 pub struct LoreRepositoryMetadataClearArgs {
     /// Keys to clear; empty array clears all user-defined keys
@@ -1254,19 +1530,19 @@ pub struct LoreRepositoryMetadataClearArgs {
 }
 
 /// Removes metadata keys from the current repository.
-pub async fn metadata_clear(
+pub fn metadata_clear(
     globals: LoreGlobalArgs,
     args: LoreRepositoryMetadataClearArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, metadata_clear_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, metadata_clear_local)
 }
 
-async fn metadata_clear_local(
+fn metadata_clear_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryMetadataClearArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1276,34 +1552,35 @@ async fn metadata_clear_local(
             let keys: Vec<String> = args.keys.as_slice().iter().map(|k| k.to_string()).collect();
             async move {
                 let key_refs: Vec<&str> = keys.iter().map(|s| s.as_str()).collect();
-                lore_revision::metadata::repository::clear(repository, &key_refs).await
+                lore_revision::metadata::repository::clear_boxed(repository, &key_refs).await
             }
         },
     )
-    .await
 }
 
 // --- Instance management commands ---
 
 /// Arguments for listing the tracked instances of the repository.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(instance_list_local)]
 pub struct LoreRepositoryInstanceListArgs {}
 
-pub async fn instance_list(
+pub fn instance_list(
     globals: LoreGlobalArgs,
     args: LoreRepositoryInstanceListArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, instance_list_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, instance_list_local)
 }
 
-async fn instance_list_local(
+fn instance_list_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryInstanceListArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_read(
         globals,
         callback,
@@ -1311,28 +1588,29 @@ async fn instance_list_local(
         instance_list,
         move |repository, _args| lore_revision::instance::instance_list(repository),
     )
-    .await
 }
 
 /// Arguments for pruning stale instances of the repository.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(instance_prune_local)]
 pub struct LoreRepositoryInstancePruneArgs {}
 
-pub async fn instance_prune(
+pub fn instance_prune(
     globals: LoreGlobalArgs,
     args: LoreRepositoryInstancePruneArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, instance_prune_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, instance_prune_local)
 }
 
-async fn instance_prune_local(
+fn instance_prune_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryInstancePruneArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1340,28 +1618,29 @@ async fn instance_prune_local(
         instance_prune,
         move |repository, _token, _args| lore_revision::instance::instance_prune(repository),
     )
-    .await
 }
 
 /// Arguments for updating the recorded path of the current repository instance.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(update_path_local)]
 pub struct LoreRepositoryUpdatePathArgs {}
 
-pub async fn repository_update_path(
+pub fn repository_update_path(
     globals: LoreGlobalArgs,
     args: LoreRepositoryUpdatePathArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, update_path_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, update_path_local)
 }
 
-async fn update_path_local(
+fn update_path_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryUpdatePathArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_write(
         globals,
         callback,
@@ -1369,31 +1648,164 @@ async fn update_path_local(
         repository_update_path,
         move |repository, _token, _args| lore_revision::instance::update_path(repository),
     )
+}
+
+/// Arguments for deleting the current repository instance.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(instance_delete_local)]
+pub struct LoreRepositoryInstanceDeleteArgs {}
+
+pub fn instance_delete(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryInstanceDeleteArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, instance_delete_local)
+}
+
+async fn instance_delete_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryInstanceDeleteArgs,
+    callback: LoreEventCallback,
+) -> i32 {
+    repository_call_no_store(
+        globals,
+        callback,
+        args,
+        instance_delete,
+        move |repository, _args| lore_revision::instance::instance_delete(repository),
+    )
+    .await
+}
+
+/// Arguments for moving the current repository instance to a new path.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(instance_move_local)]
+pub struct LoreRepositoryInstanceMoveArgs {
+    /// Target path for the instance.
+    pub target_path: LoreString,
+}
+
+pub fn instance_move(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryInstanceMoveArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, instance_move_local)
+}
+
+async fn instance_move_local(
+    globals: LoreGlobalArgs,
+    mut args: LoreRepositoryInstanceMoveArgs,
+    callback: LoreEventCallback,
+) -> i32 {
+    // A relative target is relative to the caller's working directory, which for a call relayed
+    // to a service is not this process's. Left as given when it cannot be resolved.
+    if let Ok(target) = util::path::make_absolute_from(
+        args.target_path.as_str(),
+        globals.working_directory().map(std::path::Path::new),
+    ) {
+        args.target_path = target.display().to_string().into();
+    }
+    repository_call_no_store(
+        globals,
+        callback,
+        args,
+        instance_move,
+        move |repository, args| {
+            let target = args.target_path.as_str().to_string();
+            async move { lore_revision::instance::instance_move(repository, &target).await }
+        },
+    )
+    .await
+}
+
+/// Arguments for cloning the current repository instance to a new path.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(instance_clone_local)]
+pub struct LoreRepositoryInstanceCloneArgs {
+    /// Path the clone is created at, which must not exist; a relative path is resolved against
+    /// `globals->working_directory`, or the process's working directory where that is empty
+    pub target_path: LoreString,
+    /// Nonzero to copy the instance's files where the clone cannot share their data blocks;
+    /// zero refuses such a clone
+    pub allow_copy: u8,
+}
+
+/// Clones the current repository instance as `args` describes, in this process or in the service
+/// the call is relayed to.
+pub fn instance_clone(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryInstanceCloneArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, instance_clone_local)
+}
+
+async fn instance_clone_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryInstanceCloneArgs,
+    callback: LoreEventCallback,
+) -> i32 {
+    // Cloned holding the source's repository lock alone, so no Lore command that takes the
+    // instance's lock changes it while it is copied.
+    repository_call_exclusive_planned(
+        globals,
+        callback,
+        args,
+        instance_clone,
+        move |repository, args| {
+            let target_path = args.target_path.as_str().to_string();
+            async move {
+                lore_revision::instance::instance_clone_plan(
+                    repository,
+                    &target_path,
+                    args.allow_copy != 0,
+                )
+                .await
+            }
+        },
+        async move |repository, _token, plan: &lore_revision::instance::InstanceClonePlan| {
+            lore_revision::instance::instance_clone(repository, plan).await
+        },
+        lore_revision::instance::instance_clone_finish,
+    )
     .await
 }
 
 /// Arguments for reading a value from the repository config.
 #[repr(C)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LoreArgs)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
 #[handler(config_get_local)]
 pub struct LoreRepositoryConfigGetArgs {
     /// Config key to read (`remote_url` or `identity`)
     pub key: LoreString,
 }
 
-pub async fn config_get(
+pub fn config_get(
     globals: LoreGlobalArgs,
     args: LoreRepositoryConfigGetArgs,
     callback: LoreEventCallback,
-) -> i32 {
-    dispatch_call(globals, args, callback, config_get_local).await
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, config_get_local)
 }
 
-async fn config_get_local(
+fn config_get_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryConfigGetArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     repository_call_no_store(
         globals,
         callback,
@@ -1403,14 +1815,16 @@ async fn config_get_local(
             let key = args.key.to_string();
             async move {
                 let config_path = repository
-                    .require_path()?
-                    .join(repository.format.dot_dir())
+                    .dot_dir_path()?
                     .join(lore_revision::repository::CONFIG);
-                let config_str = tokio::fs::read_to_string(&config_path)
+                let config_bytes = lore_io::IoDriver::global()
+                    .read_file_bytes(&config_path)
                     .await
                     .internal("Failed to load config file")?;
+                let config_str =
+                    str::from_utf8(&config_bytes).internal("Failed to load config file")?;
                 let config: lore_revision::repository::RepositoryConfig =
-                    toml::de::from_str(&config_str).internal("Failed to load config file")?;
+                    toml::de::from_str(config_str).internal("Failed to load config file")?;
                 let value = match key.as_str() {
                     "remote_url" => config.remote_url.unwrap_or_default(),
                     "identity" => config.identity.unwrap_or_default(),
@@ -1431,30 +1845,4 @@ async fn config_get_local(
             }
         },
     )
-    .await
-}
-
-#[cfg(test)]
-mod tests {
-    // Scans the handler modules for any `send_error` call on a terminal arm,
-    // so a regression that re-emits a mid-stream `Error` event fails the build.
-    const MIGRATED_SOURCES: &[(&str, &str)] = &[
-        ("repository.rs", include_str!("repository.rs")),
-        ("auth.rs", include_str!("auth.rs")),
-    ];
-
-    #[test]
-    fn migrated_terminal_arms_have_no_send_error_call() {
-        // Build the needle from parts so this scanning test does not match its
-        // own source when it scans `repository.rs`.
-        let needle = format!(".{}(", "send_error");
-        for (name, source) in MIGRATED_SOURCES {
-            assert!(
-                !source.contains(&needle),
-                "{name} still calls the dispatcher error sink on a terminal arm; \
-                 the migrated handler must route the error through `complete` \
-                 instead of emitting a mid-stream `Error` event"
-            );
-        }
-    }
 }

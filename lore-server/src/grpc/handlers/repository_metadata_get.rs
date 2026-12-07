@@ -8,24 +8,31 @@ use lore_proto::RepositoryMetadataGetRequest;
 use lore_proto::RepositoryMetadataGetResponse;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::no_link_traversal;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tracing::warn;
 
+use crate::authnz::repository_authorizer::Action;
+use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::authnz::repository_authorizer::flatten_denial;
+use crate::grpc::FilterSlowDownExt;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_user_id;
+use crate::grpc::get_verified_token;
 use crate::util::setup_execution;
 
 #[tracing::instrument(name = "RepositoryMetadataGet::handle", skip_all)]
 pub async fn handler(
     request: Request<RepositoryMetadataGetRequest>,
+    authorizer: Arc<dyn RepositoryAuthorizer>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
 ) -> Result<Response<RepositoryMetadataGetResponse>, Status> {
     let user_id = get_user_id(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
-    let req = request.into_inner();
+    let (_, extensions, req) = request.into_parts();
 
     let repository_id: Context = req.repository_id.into();
     if repository_id == Context::default() {
@@ -37,14 +44,27 @@ pub async fn handler(
         immutable_store,
         mutable_store,
         repository_id.into(),
+        no_link_traversal(),
     ));
 
     LORE_CONTEXT
         .scope(execution, async move {
-            let metadata_hash = repository::metadata_hash(repository).await.map_err(|err| {
-                warn!(%err, "Failed to load repository metadata hash");
-                Status::not_found(err.to_string())
-            })?;
+            authorizer
+                .check_repository_access(
+                    get_verified_token(&extensions).as_ref(),
+                    repository_id.into(),
+                    Action::Read,
+                )
+                .await
+                .map_err(flatten_denial)?;
+
+            let metadata_hash = repository::metadata_hash(repository)
+                .await
+                .filter_slow_down()?
+                .map_err(|err| {
+                    warn!(%err, "Failed to load repository metadata hash");
+                    Status::not_found(err.to_string())
+                })?;
 
             Ok(Response::new(RepositoryMetadataGetResponse {
                 metadata_hash: metadata_hash.into(),

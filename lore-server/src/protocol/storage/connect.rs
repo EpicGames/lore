@@ -6,11 +6,19 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use lore_revision::lore::RepositoryId;
 use lore_telemetry::tracing::fields::USER_ID;
+use tonic::Status;
 use tracing::debug;
 use tracing::warn;
 
-use crate::auth::jwt::JwtVerifier;
-use crate::auth::jwt::verify_authorization;
+use crate::auth::jwt::AuthorizationToken;
+use crate::auth::jwt::TokenVerification;
+use crate::auth::jwt::decode_unsigned_identity;
+use crate::authnz::repository_authorizer::Action;
+use crate::authnz::repository_authorizer::PartitionGrants;
+use crate::authnz::repository_authorizer::RawToken;
+use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::authnz::repository_authorizer::VerifiedToken;
+use crate::authnz::repository_authorizer::permits_with;
 use crate::correlation::CorrelationId;
 use crate::protocol::attribute_map::AttributeMap;
 use crate::protocol::storage::messages::LoreResponse;
@@ -57,7 +65,8 @@ impl Message for Connect {
     async fn handle_auth(
         &self,
         context: Arc<AttributeMap>,
-        jwt_verifier: Arc<Option<JwtVerifier>>,
+        token_verification: Arc<TokenVerification>,
+        repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     ) -> Result<LoreResponse, MessageHandleError> {
         // Make sure a correlation ID exists
         if context.get::<CorrelationId>().is_none() {
@@ -77,15 +86,40 @@ impl Message for Connect {
 
         debug!("Handling connect request");
 
-        if let Some(jwt_verifier) = jwt_verifier.as_ref() {
+        // Before any verification or context mutation: a rejected Connect must
+        // not touch a connection already bound to another repository, or it
+        // leaves that connection holding this request's token and grants.
+        if let Some(id) = context.get::<RepositoryId>()
+            && *id != self.repository
+        {
+            warn!("Attempted to set repository id for connection, but it was already set!");
+            return Err(MessageHandleError::AlreadyConnected);
+        }
+
+        if let Some(jwt_verifier) = token_verification.verifier() {
             match self.auth_token.as_ref() {
                 Some(auth_token) => {
                     let authorization = jwt_verifier
                         .verify_token(auth_token)
                         .await
                         .map_err(|err| MessageHandleError::AuthorizationFailure(err.to_string()))?;
-                    verify_authorization(&authorization, self.repository)
-                        .map_err(|err| MessageHandleError::AuthorizationFailure(err.to_string()))?;
+                    let token = VerifiedToken {
+                        raw: auth_token,
+                        claims: &authorization,
+                    };
+                    let grants = repository_authorizer
+                        .granted_access(Some(&token), self.repository)
+                        .await
+                        .map_err(MessageHandleError::from_authorization)?;
+                    if let Some(grants) = grants {
+                        context.insert(PartitionGrants {
+                            repository_id: self.repository,
+                            grants,
+                        });
+                    }
+                    // Both halves of the verified token, so a later command's
+                    // check (copy's source) can rebuild a `VerifiedToken`.
+                    context.insert(RawToken(auth_token.clone()));
                     context.insert(authorization.clone());
                     if let Some(span) = context.get::<tracing::Span>() {
                         span.record(USER_ID, get_user_id_from_token(Some(authorization)));
@@ -95,19 +129,35 @@ impl Message for Connect {
                     return Err(MessageHandleError::MissingToken);
                 }
             }
+        } else {
+            if let TokenVerification::TrustUnsigned = *token_verification
+                && let Some(auth_token) = self.auth_token.as_deref().filter(|t| !t.is_empty())
+            {
+                let claims = decode_unsigned_identity(auth_token)
+                    .map_err(|err| MessageHandleError::AuthorizationFailure(err.to_string()))?;
+                if let Some(span) = context.get::<tracing::Span>() {
+                    span.record(USER_ID, claims.identity());
+                }
+                context.insert(claims);
+            }
+            if let Some(grants) = repository_authorizer
+                .granted_access(None, self.repository)
+                .await
+                .map_err(MessageHandleError::from_authorization)?
+            {
+                // Enumerated without a token too, so each command is a set lookup
+                // rather than an authorizer call.
+                context.insert(PartitionGrants {
+                    repository_id: self.repository,
+                    grants,
+                });
+            }
         }
 
-        if let Some(id) = context.get::<RepositoryId>() {
-            if *id != self.repository {
-                warn!("Attempted to set repository id for connection, but it was already set!");
-                Err(MessageHandleError::AlreadyConnected)
-            } else {
-                Ok(LoreResponse::Connect(ConnectResponse::default()))
-            }
-        } else {
-            context.insert(self.repository);
-            Ok(LoreResponse::Connect(ConnectResponse::default()))
-        }
+        // A first connect, or a reconnect to the same repository; the
+        // mismatched case returned above.
+        context.insert(self.repository);
+        Ok(LoreResponse::Connect(ConnectResponse::default()))
     }
 }
 
@@ -120,94 +170,34 @@ impl Response for ConnectResponse {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use rand::random;
-    use zerocopy::IntoBytes;
-
-    use super::*;
-
-    #[test]
-    fn test_parse() {
-        let repository = random::<RepositoryId>();
-        let auth_token: String = "my_auth_token".to_string();
-
-        let message = Connect {
-            repository,
-            auth_token: Some(auth_token.clone()),
-        };
-
-        let mut message_bytes = bytes::BytesMut::new();
-        message_bytes.extend_from_slice(repository.as_bytes());
-        message_bytes.extend_from_slice(auth_token.as_bytes());
-
-        assert_eq!(Connect::parse(message_bytes.freeze()), Ok(message));
+/// [`RepositoryAuthorizer::permits`] for a urc/0.2 connection: answered from
+/// the grants connect stored, asked of the authorizer with the connection's
+/// token otherwise. `Ok(None)` before connect, when no partition is named.
+/// `Err` when the check failed rather than denied.
+pub async fn connection_permits(
+    context: &AttributeMap,
+    authorizer: &dyn RepositoryAuthorizer,
+    action: Action,
+) -> Result<Option<bool>, Status> {
+    let Some(repository) = context.get::<RepositoryId>().map(|repository| *repository) else {
+        return Ok(None);
+    };
+    if let Some(grants) = context
+        .get::<PartitionGrants>()
+        .filter(|grants| grants.repository_id == repository)
+    {
+        return Ok(Some(grants.grants.permits(action)));
     }
-
-    #[tokio::test]
-    async fn test_handle() {
-        let repository = random::<RepositoryId>();
-
-        let message = Connect {
-            repository,
-            auth_token: None,
-        };
-
-        let context = Arc::new(AttributeMap::default());
-
-        assert_eq!(
-            LoreResponse::Connect(ConnectResponse::default()),
-            message
-                .handle_auth(context.clone(), Arc::new(None))
-                .await
-                .unwrap()
-        );
-
-        assert_eq!(repository, *context.get::<RepositoryId>().unwrap());
-    }
-
-    #[test]
-    fn test_set_repository_not_enough_bytes() {
-        let hash = random::<[u8; 12]>();
-        let bytes = Bytes::copy_from_slice(hash.as_bytes());
-        Connect::parse(bytes)
-            .expect_err("Should have failed to parse, provided repo hash was not long enough");
-    }
-
-    #[tokio::test]
-    async fn test_set_repository_already_set() {
-        let message = Connect {
-            repository: random::<RepositoryId>(),
-            auth_token: None,
-        };
-
-        let context = Arc::new(AttributeMap::default());
-        context.insert(random::<RepositoryId>());
-
-        assert!(matches!(
-            message
-                .handle_auth(context, Arc::new(None))
-                .await
-                .expect_err("expected error"),
-            MessageHandleError::AlreadyConnected,
-        ));
-    }
-
-    #[tokio::test]
-    async fn test_set_repository_already_set_value_matched() {
-        let repository = random::<RepositoryId>();
-
-        let context = Arc::new(AttributeMap::default());
-        context.insert(repository);
-
-        let message = Connect {
-            repository,
-            auth_token: None,
-        };
-
-        assert_eq!(
-            LoreResponse::Connect(ConnectResponse::default()),
-            message.handle_auth(context, Arc::new(None)).await.unwrap()
-        );
-    }
+    let raw = context.get::<RawToken>();
+    let claims = context.get::<AuthorizationToken>();
+    let token = match (raw.as_deref(), claims.as_deref()) {
+        (Some(raw), Some(claims)) => Some(VerifiedToken {
+            raw: &raw.0,
+            claims,
+        }),
+        _ => None,
+    };
+    permits_with(authorizer, None, token.as_ref(), repository, action)
+        .await
+        .map(Some)
 }

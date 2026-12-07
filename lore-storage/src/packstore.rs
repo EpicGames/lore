@@ -1,26 +1,32 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use std::fs::File;
-use std::fs::OpenOptions;
-use std::io::Seek;
-use std::io::SeekFrom;
-#[cfg(target_family = "unix")]
-use std::os::unix::fs::FileExt;
-#[cfg(target_family = "windows")]
-use std::os::windows::fs::FileExt;
-#[cfg(target_family = "windows")]
-use std::os::windows::fs::OpenOptionsExt;
+use std::ops::Deref;
+use std::ops::DerefMut;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use bytes::BytesMut;
 use lore_error_set::prelude::*;
+use lore_io::IoDriver;
+use lore_io::IoFile;
+use lore_io::OpenOptions;
+use tokio::sync::Mutex;
+use tokio::sync::OwnedRwLockReadGuard;
 use tokio::sync::RwLock;
+use tokio::sync::RwLockReadGuard;
 use tokio::sync::RwLockWriteGuard;
-use tokio::task::JoinSet;
+use zerocopy::FromBytes;
+use zerocopy::Immutable;
+use zerocopy::IntoBytes;
+
+use crate::caller_buffer::CallerBuffer;
+use crate::local::store_lock::LockAnchor;
+use crate::local::store_lock::StoreLock;
 
 #[error_set]
 pub enum PackfileError {}
@@ -31,157 +37,197 @@ pub struct PackStoreRef {
     pub offset: u32,
 }
 
+/// A packfile's id and the bytes reserved in it, as a bucket file records it, see
+/// [`PackStore::unsettled_sizes`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, IntoBytes, FromBytes, Immutable)]
+pub struct PackfileSize {
+    pub id: u32,
+    pub size: u32,
+}
+
 struct PackFile {
     id: u32,
-    size: usize,
-    file: Option<File>,
-    buffer: Vec<u8>,
+    file: Option<IoFile>,
+    /// The length of the file when the packfile was opened, or emptied.
+    opened: u32,
+    /// Marks writes not yet synced: set by a write once it lands, and claimed by the sync that
+    /// covers it.
     dirty: AtomicBool,
+    /// Set once the packfile takes no more writes and a sync covers every write to it, so that a
+    /// crash cannot leave it shorter than an entry pointing into it. A packfile opened at the
+    /// size limit is taken to be settled, by the sync that followed its last write, unless it was
+    /// closed holding writes no sync covered, see [`PackStore::released`].
+    settled: AtomicBool,
+    /// Set by a failed sync. A later sync could report success without the writes the failed one
+    /// dropped, so every later sync fails, see [`PackStore::sync_packfile`].
+    sync_failed: AtomicBool,
+    syncing: Mutex<()>,
+    contents: RwLock<Contents>,
 }
 
-#[cfg(target_family = "windows")]
-struct Retry {
-    current: u64,
-    maximum: u64,
-    counter: usize,
-    limit: usize,
+/// What a packfile's lock guards.
+struct Contents {
+    /// Bytes reserved, including the ranges of writes still in flight.
+    size: usize,
+    /// The bytes of a packfile held in memory, which has no file.
+    buffer: Vec<u8>,
 }
 
-#[cfg(target_family = "windows")]
-impl Retry {
-    fn new(start: u64, maximum: u64, limit: usize) -> Self {
-        Retry {
-            current: start,
-            maximum,
-            counter: 0,
-            limit,
+/// The packfiles of a packstore, and the anchor of the store directory's lock they keep alive
+/// while any I/O holds them, see [`crate::local::store_lock::FilesInUse`].
+#[derive(Default)]
+struct Packfiles {
+    files: Vec<PackFile>,
+    anchor: Option<LockAnchor>,
+}
+
+impl Deref for Packfiles {
+    type Target = Vec<PackFile>;
+
+    fn deref(&self) -> &Vec<PackFile> {
+        &self.files
+    }
+}
+
+impl DerefMut for Packfiles {
+    fn deref_mut(&mut self) -> &mut Vec<PackFile> {
+        &mut self.files
+    }
+}
+
+impl PackFile {
+    fn new(id: u32, file: Option<IoFile>, size: usize) -> Self {
+        PackFile {
+            id,
+            file,
+            opened: u32::try_from(size).unwrap_or(u32::MAX),
+            dirty: AtomicBool::default(),
+            settled: AtomicBool::new(size as u64 >= PACKSTORE_SIZE_LIMIT),
+            sync_failed: AtomicBool::default(),
+            syncing: Mutex::default(),
+            contents: RwLock::new(Contents {
+                size,
+                buffer: vec![],
+            }),
         }
     }
-
-    async fn wait(&mut self) -> bool {
-        tokio::time::sleep(std::time::Duration::from_millis(self.current)).await;
-        self.current = std::cmp::min(self.current * 2, self.maximum);
-        self.counter += 1;
-        self.counter < self.limit
-    }
 }
 
-#[cfg(target_family = "windows")]
-async fn packfile_read(file: &File, offset: usize, size: usize) -> Result<Bytes, PackfileError> {
-    let mut buffer = BytesMut::with_capacity(size);
-    unsafe { buffer.set_len(size) };
-    let mut retry = Retry::new(10, 10_000, 100);
-    let mut read = 0;
-    let mut offset = offset;
-    loop {
-        match file
-            .seek_read(&mut buffer.as_mut()[read..], offset as u64)
-            .internal("Failed reading from packstore file")
-        {
-            Ok(this_read) => {
-                if this_read == 0 {
-                    break;
-                }
-                read += this_read;
-                offset += this_read;
-                if read == size {
-                    break;
-                }
-            }
-            Err(err) => {
-                if !retry.wait().await {
-                    return Err(err.into());
-                }
-            }
-        }
-    }
-    if read != size {
-        return Err(PackfileError::internal(format!(
-            "Failed reading from packstore file, read {read} of {size} bytes"
-        )));
-    }
-    Ok(buffer.freeze())
+async fn packfile_read(file: &IoFile, offset: usize, size: usize) -> Result<Bytes, PackfileError> {
+    Ok(
+        crate::fs_util::retry_transient(|| file.read_exact_at(size, offset as u64))
+            .await
+            .internal("Failed reading from packstore file")?,
+    )
 }
 
-#[cfg(target_family = "windows")]
-async fn packfile_write(
-    file: &mut File,
-    buffer: Bytes,
+/// Read `len` bytes at `offset` into `dst`, scattering straight into it and allocating nothing.
+async fn packfile_read_into(
+    file: &IoFile,
     offset: usize,
+    dst: &mut CallerBuffer,
+    len: usize,
 ) -> Result<(), PackfileError> {
-    // On Windows the seek_read changes the file pointer so we must
-    // use seek_write to write to the end
-    let mut retry = Retry::new(10, 10_000, 100);
-    let mut wrote = 0;
-    let mut offset = offset;
-    let size = buffer.len();
-    loop {
-        match file
-            .seek_write(&buffer.as_ref()[wrote..], offset as u64)
-            .internal("Failed writing to packstore file")
-        {
-            Ok(this_write) => {
-                if this_write == 0 {
-                    break;
-                }
-                wrote += this_write;
-                offset += this_write;
-                if wrote == size {
-                    break;
-                }
-            }
-            Err(err) => {
-                if !retry.wait().await {
-                    return Err(err.into());
-                }
-            }
-        }
-    }
-    if wrote != size {
-        return Err(PackfileError::internal(format!(
-            "Failed writing to packstore file, wrote {wrote} of {size} bytes"
-        )));
-    }
+    crate::fs_util::retry_transient(|| {
+        // SAFETY: `len` is within `dst`, as the one caller checks. A scattering read keeps the
+        // handle it is given until the read completes, even past a dropped future, so each attempt
+        // takes its own: `retry_transient` never overlaps two, and the holder of `dst` writes
+        // nothing through it while one lives, as `CallerBuffer` requires.
+        file.read_exact_vectored_at(unsafe { dst.prefix(len) }, offset as u64)
+    })
+    .await
+    .internal("Failed reading from packstore file into caller buffer")?;
     Ok(())
 }
 
-#[allow(clippy::unused_async)]
-#[cfg(target_family = "unix")]
-async fn packfile_read(file: &File, offset: usize, size: usize) -> Result<Bytes, PackfileError> {
-    let mut buffer = BytesMut::with_capacity(size);
-    // Safety: Ok to leave uninitialized, read_exact_at will either initialize all data with the read operation, or fail
-    unsafe { buffer.set_len(size) };
-    file.read_exact_at(buffer.as_mut(), offset as u64)
-        .internal("Failed reading from packstore file")?;
-    Ok(buffer.freeze())
+/// A payload being written to a packfile, holding the packfile list read-locked while any copy of
+/// it lives. The driver keeps a copy until the write completes, even when the future that issued
+/// it is dropped, so that no stop, truncate or discard of the packfile overtakes the write.
+#[derive(Clone)]
+struct PackfileWrite(Arc<HeldWrite>);
+
+struct HeldWrite {
+    payload: Bytes,
+    packfiles: OwnedRwLockReadGuard<Packfiles>,
+    index: usize,
 }
 
-#[allow(clippy::unused_async)]
-#[cfg(target_family = "unix")]
-async fn packfile_write(
-    file: &mut File,
-    buffer: Bytes,
-    offset: usize,
-) -> Result<(), PackfileError> {
-    // On Unix based system the read_exact_at does not change file position so the file position
-    // should always be at end of file - but offset is required to replace data (e.g. for obliteration)
-    Ok(file
-        .write_all_at(buffer.as_ref(), offset as u64)
-        .internal("Failed writing to packstore file")?)
+impl PackfileWrite {
+    fn new(payload: Bytes, packfiles: OwnedRwLockReadGuard<Packfiles>, index: usize) -> Self {
+        PackfileWrite(Arc::new(HeldWrite {
+            payload,
+            packfiles,
+            index,
+        }))
+    }
+
+    /// The packfile written to.
+    fn packfile(&self) -> &PackFile {
+        &self.0.packfiles[self.0.index]
+    }
+
+    /// Write the payload at `offset` in the packfile's file.
+    async fn write_at(&self, offset: usize) -> Result<(), PackfileError> {
+        #[cfg(feature = "test-util")]
+        if crate::test_util::take_packfile_write_failure() {
+            return Err(PackfileError::internal("Failed writing to packstore file"));
+        }
+        #[cfg(feature = "test-util")]
+        crate::test_util::park_packfile_write(self).await;
+        let Some(file) = self.packfile().file.as_ref() else {
+            return Err(PackfileError::internal(
+                "Packfile held in memory has no file to write",
+            ));
+        };
+        crate::fs_util::retry_transient(|| file.write_all_at(self.clone(), offset as u64))
+            .await
+            .internal("Failed writing to packstore file")?;
+        Ok(())
+    }
 }
+
+impl AsRef<[u8]> for PackfileWrite {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.payload
+    }
+}
+
+impl lore_io::StableBuf for PackfileWrite {}
 
 /// Maximum size of a single packfile
 const PACKSTORE_SIZE_LIMIT: u64 = 3 * 1024 * 1024 * 1024;
 
+/// The size at which a write marks its packfile full, [`PACKSTORE_SIZE_LIMIT`] unless a test set
+/// it lower.
+#[inline]
+fn size_limit() -> u64 {
+    #[cfg(feature = "test-util")]
+    if let Some(limit) = crate::test_util::packfile_size_limit() {
+        return limit;
+    }
+    PACKSTORE_SIZE_LIMIT
+}
+
 pub struct PackStore {
     path: Option<PathBuf>,
     min_count: usize,
-    packfile: RwLock<Vec<RwLock<PackFile>>>,
+    /// Shared with the writes in flight, see `PackfileWrite`.
+    packfile: Arc<RwLock<Packfiles>>,
+    /// Ids of the packfiles that take writes, ascending.
     writeable: RwLock<Vec<u32>>,
     /// Shared per-store GC counters; `resume()` feeds loaded packfile sizes into them
     /// so an over-cap store fires compaction without a startup scan. `None` for stores
     /// that don't participate in automatic GC (e.g. migration/scratch packstores).
     gc_counters: Option<Arc<crate::maintenance::GcCounters>>,
+    /// What [`Self::resume`] last added to the GC counters, taken out again when the
+    /// packfiles are closed so that the next `resume` does not count them twice.
+    accounted: AtomicU64,
+    /// The packfiles [`Self::release_files`] closed holding writes no sync covered, with the bytes
+    /// reserved in them, until they are loaded again. [`Self::unsettled_sizes`] reports them while
+    /// they are closed, and a load marks them dirty and not settled, so that closing a packfile
+    /// loses neither the size a bucket file records for it nor the sync a later flush owes it.
+    released: parking_lot::Mutex<smallvec::SmallVec<[PackfileSize; 2]>>,
 }
 
 impl PackStore {
@@ -197,285 +243,532 @@ impl PackStore {
                 path
             }),
             min_count,
-            packfile: RwLock::default(),
+            packfile: Arc::default(),
             writeable: RwLock::default(),
             gc_counters,
+            accounted: AtomicU64::new(0),
+            released: parking_lot::Mutex::default(),
         }
     }
 
+    /// Drop the cached packfile set so the next [`Self::resume`] re-reads the
+    /// directory.
+    ///
+    /// For a store that has discovered another process changed it underneath. The
+    /// open files go with the vector, which is the point: they may name packfiles
+    /// that have since been compacted away.
+    ///
+    /// Cannot fail and does no I/O, which is what lets a caller invalidate all 256
+    /// groups without the possibility of stopping half way. Reloading is left to
+    /// `resume()`, which every read and write path already calls, so nothing is read
+    /// back until something actually wants it.
+    ///
+    /// The GC counters are not adjusted here: a reload resets them as a whole before any
+    /// group is forgotten, so what this packstore had added is already gone.
+    pub async fn forget(&self) {
+        let mut packfile = self.packfile.write().await;
+        let mut writeable = self.writeable.write().await;
+        packfile.clear();
+        writeable.clear();
+        self.accounted.store(0, Ordering::Relaxed);
+        self.released.lock().clear();
+    }
+
+    /// Closes the packfiles, so that none is held open while the store's lock is not.
+    ///
+    /// Both vectors are cleared, as [`Self::forget`] does, which re-arms
+    /// [`Self::resume`] for the next operation; what `resume` added to the GC counters
+    /// is taken out again, so the reopen is not counted on top of it. The packfiles holding
+    /// writes no sync covered are kept in [`Self::released`].
+    ///
+    /// Called as the last guard on the store's directory goes, under the lock's state
+    /// mutex, so it does not wait: packfiles an operation or its I/O still holds are left open,
+    /// and the answer `false` keeps the flock until they are not.
+    pub fn release_files(&self) -> bool {
+        if self.path.is_none() {
+            return true;
+        }
+        let (Ok(mut packfile), Ok(mut writeable)) =
+            (self.packfile.try_write(), self.writeable.try_write())
+        else {
+            return false;
+        };
+        if packfile.is_empty() {
+            return true;
+        }
+        self.released
+            .lock()
+            .extend(packfile.iter_mut().filter_map(|closed| {
+                (!*closed.settled.get_mut() && *closed.dirty.get_mut()).then(|| PackfileSize {
+                    id: closed.id,
+                    size: u32::try_from(closed.contents.get_mut().size).unwrap_or(u32::MAX),
+                })
+            }));
+        packfile.clear();
+        writeable.clear();
+        let accounted = self.accounted.swap(0, Ordering::Relaxed);
+        if let Some(gc) = &self.gc_counters {
+            gc.remove_loaded_size(accounted);
+        }
+        true
+    }
+
+    /// Registers the packfiles with the lock of the directory they are in, so that I/O on them
+    /// keeps the flock, past the store's own life included, see [`crate::local::store_lock::FilesInUse`].
+    pub async fn anchor(&self, lock: &StoreLock) {
+        let anchor = lock.anchor(Arc::downgrade(&self.packfile) as _);
+        self.packfile.write().await.anchor = Some(anchor);
+    }
+
+    /// How many packfiles are open, without opening any. Test builds only.
+    #[cfg(feature = "test-util")]
+    pub async fn open_packfiles(&self) -> usize {
+        self.packfile.read().await.len()
+    }
+
+    /// Load the packfiles from disk unless they are loaded, and open packfiles to writes up to
+    /// the minimum count. A load that fails leaves no packfile loaded, so that a later call loads
+    /// them all again.
     pub async fn resume(&self) -> Result<(), PackfileError> {
         let mut packfile = self.packfile.write().await;
         let mut writeable = self.writeable.write().await;
 
-        if !writeable.is_empty() {
-            return Ok(());
-        }
-
-        let mut loaded_size: u64 = 0;
-
-        if let Some(path) = self.path.as_ref() {
-            let path = path.clone();
-            if !path.exists() {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .create(&path)
-                    .internal(&format!(
-                        "Failed to create packstore directory {}",
-                        path.display()
-                    ))?;
-            }
-
-            let paths = std::fs::read_dir(&path).internal(&format!(
-                "Failed to read packstore directory {}",
-                path.display()
-            ))?;
-            let mut packfile_count = 0;
-            for entry in paths {
-                let Ok(entry) = entry else {
-                    continue;
-                };
-                let Ok(file_meta) = std::fs::metadata(entry.path()) else {
-                    continue;
-                };
-                if !file_meta.is_file() {
-                    continue;
-                }
-
-                let file_name = entry.file_name();
-                let Some(file_id) = file_name.to_str() else {
-                    continue;
-                };
-                let Ok(file_id) = file_id.parse::<u32>() else {
-                    continue;
-                };
-                if file_id == 0 {
-                    continue;
-                }
-
-                if file_id > packfile_count {
-                    packfile_count = file_id;
-                }
-            }
-
-            for index in 0..packfile_count {
-                let file_id = index + 1;
-                let file_path = path.join(file_id.to_string());
-                let mut file_options = OpenOptions::new();
-                file_options.read(true).write(true);
-                #[cfg(target_family = "windows")]
+        if packfile.is_empty()
+            && let Some(path) = self.path.as_ref()
+        {
+            let (loaded, loaded_writeable, loaded_size) = Self::load_packfiles(path).await?;
+            packfile.files = loaded;
+            *writeable = loaded_writeable;
+            for closed in self.released.lock().drain(..) {
+                if let Some(reopened) = (closed.id as usize)
+                    .checked_sub(1)
+                    .and_then(|index| packfile.get_mut(index))
                 {
-                    // Prevent any other process from writing the file
-                    file_options
-                        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+                    *reopened.dirty.get_mut() = true;
+                    *reopened.settled.get_mut() = false;
                 }
-                if let Ok(_meta) = std::fs::metadata(file_path.as_path()) {
-                    lore_base::lore_trace!("Resuming packfile {file_id}");
-                    file_options.create(false);
-                } else {
-                    lore_base::lore_trace!("Create packfile {file_id}");
-                    file_options.create(true).truncate(true);
-                }
-                let mut file = file_options.open(file_path.as_path()).internal(&format!(
-                    "Failed opening packstore file {}",
-                    file_path.display()
-                ))?;
-                let file_size = file.seek(SeekFrom::End(0)).internal(&format!(
-                    "Failed seeking to packstore file end {}",
-                    file_path.display()
-                ))?;
-
-                let file = PackFile {
-                    id: file_id,
-                    size: file_size as usize,
-                    file: Some(file),
-                    buffer: vec![],
-                    dirty: AtomicBool::new(false),
-                };
-
-                packfile.push(RwLock::new(file));
-                loaded_size += file_size;
-
-                if file_size < PACKSTORE_SIZE_LIMIT {
-                    lore_base::lore_trace!("Packfile {file_id} is writeable");
-                    writeable.push(file_id);
-                }
+            }
+            lore_base::lore_trace!("{} writable packfiles", writeable.len());
+            self.accounted.store(loaded_size, Ordering::Relaxed);
+            if let Some(gc) = &self.gc_counters {
+                gc.add_loaded_size(loaded_size);
             }
         }
 
-        lore_base::lore_trace!("{} writable packfiles", writeable.len());
-
-        let _ = self.fill_writeable(packfile, writeable);
-
-        if let Some(gc) = &self.gc_counters {
-            gc.add_loaded_size(loaded_size);
-        }
-
+        let _ = self.fill_writeable(packfile, writeable).await;
         Ok(())
     }
 
+    /// The packfiles in `path`, the packfile with id `n` at index `n - 1` up to the highest id
+    /// found, with the ascending ids of those under the size limit and their total size in bytes.
+    /// A packfile missing below the highest id is created empty.
+    async fn load_packfiles(path: &Path) -> Result<(Vec<PackFile>, Vec<u32>, u64), PackfileError> {
+        let exists = crate::fs_util::exists(path)
+            .await
+            .internal_with(|| format!("Failed to read packstore directory {}", path.display()))?;
+        if !exists {
+            IoDriver::global()
+                .create_dir_all(path)
+                .await
+                .internal_with(|| {
+                    format!("Failed to create packstore directory {}", path.display())
+                })?;
+        }
+
+        let paths = std::fs::read_dir(path)
+            .internal_with(|| format!("Failed to read packstore directory {}", path.display()))?;
+        // A packfile that cannot be listed or read fails the load, which a later one retries: left
+        // out, the highest would be taken for one never written, and every payload in it for lost.
+        let mut packfile_count = 0;
+        for entry in paths {
+            let entry = entry.internal_with(|| {
+                format!("Failed to read packstore directory {}", path.display())
+            })?;
+            let file_name = entry.file_name();
+            let Some(file_id) = file_name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+                continue;
+            };
+            let file_path = entry.path();
+            let file_meta = Self::packfile_metadata(&file_path)
+                .await
+                .internal_with(|| {
+                    format!("Failed reading packstore file {}", file_path.display())
+                })?;
+            if !file_meta.is_file() {
+                continue;
+            }
+            packfile_count = packfile_count.max(file_id);
+        }
+
+        let mut packfiles = Vec::with_capacity(packfile_count as usize);
+        let mut writeable = vec![];
+        let mut loaded_size = 0;
+        for file_id in 1..=packfile_count {
+            let mut file = Self::open_packfile(path, file_id).await?;
+            let size = file.contents.get_mut().size;
+            lore_base::lore_trace!("Resuming packfile {file_id}");
+            loaded_size += size as u64;
+            if (size as u64) < PACKSTORE_SIZE_LIMIT {
+                writeable.push(file_id);
+            }
+            packfiles.push(file);
+        }
+        Ok((packfiles, writeable, loaded_size))
+    }
+
+    /// The metadata of the packfile at `path`.
+    async fn packfile_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
+        #[cfg(feature = "test-util")]
+        if crate::test_util::take_packfile_stat_failure() {
+            return Err(std::io::Error::other("packfile stat failed as asked"));
+        }
+        IoDriver::global().metadata(path).await
+    }
+
+    /// Open packfile `id` in `path` with its size, creating it empty when there is no file. An
+    /// existing file is opened as it is, never truncated, since an entry may point into it. A
+    /// packfile is the store's own, and is open only while this process holds the store's flock:
+    /// on Windows nothing outside this process may write it while it is open, where the driver
+    /// shares the files it opens by default.
+    async fn open_packfile(path: &Path, id: u32) -> Result<PackFile, PackfileError> {
+        #[cfg(feature = "test-util")]
+        if crate::test_util::take_packfile_open_failure() {
+            return Err(PackfileError::internal("packfile open failed as asked"));
+        }
+        let file_path = path.join(id.to_string());
+        let file_options = OpenOptions::new().read(true).write(true).create(true);
+        #[cfg(target_family = "windows")]
+        let file_options =
+            file_options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        let file = IoDriver::global()
+            .open(file_path.as_path(), &file_options)
+            .await
+            .internal_with(|| format!("Failed opening packstore file {}", file_path.display()))?;
+        let size = file
+            .metadata()
+            .await
+            .internal_with(|| {
+                format!("Failed reading packstore file size {}", file_path.display())
+            })?
+            .len();
+        Ok(PackFile::new(id, Some(file), size as usize))
+    }
+
+    /// Take packfile `id` off the writeable list, as when it is full or a sync of it failed, which
+    /// more than one caller may do, and open packfiles to keep the minimum count taking writes.
+    /// The caller that takes it off settles it, see [`PackStore::settle`].
     async fn mark_full(&self, id: u32) {
         let packfile = self.packfile.write().await;
         let mut writeable = self.writeable.write().await;
-        for (index, writeable_id) in writeable.iter().enumerate() {
-            if *writeable_id == id {
-                writeable.swap_remove(index);
-                break;
-            }
-        }
+        let taken_off = writeable
+            .iter()
+            .position(|writeable_id| *writeable_id == id)
+            .map(|position| writeable.remove(position))
+            .is_some();
 
-        let _ = self.fill_writeable(packfile, writeable);
+        let _ = self.fill_writeable(packfile, writeable).await;
+        if taken_off {
+            self.settle(id);
+        }
     }
 
-    fn fill_writeable<'a>(
+    /// Sync packfile `id`, taken off the writeable list, in a task of its own, and mark it settled
+    /// once the sync succeeds, see [`PackFile::settled`]. Taking it off waited for every write to
+    /// it in flight, so the sync covers them all. The task holds the packfile list, so that no
+    /// truncate empties the packfile before it is marked.
+    fn settle(&self, id: u32) {
+        let packfiles = self.packfile.clone();
+        lore_base::runtime::outside_call(|| {
+            lore_base::lore_spawn_guarded!(async move {
+                let packfiles = packfiles.read_owned().await;
+                if let Some(packfile) = packfiles.get(id as usize - 1)
+                    && Self::sync_packfile(packfile).await.is_ok()
+                {
+                    packfile.settled.store(true, Ordering::Release);
+                }
+            });
+        });
+    }
+
+    /// Open packfiles after the last until the minimum count take writes. A file already at the
+    /// path of a new packfile is kept and appended to, see [`PackStore::open_packfile`].
+    async fn fill_writeable<'a>(
         &'a self,
-        mut packfile: RwLockWriteGuard<'a, Vec<RwLock<PackFile>>>,
+        mut packfile: RwLockWriteGuard<'a, Packfiles>,
         mut writeable: RwLockWriteGuard<'a, Vec<u32>>,
     ) -> Result<(), PackfileError> {
         while writeable.len() < self.min_count {
-            let index = packfile.len();
-            let id = (index + 1) as u32;
+            let id = (packfile.len() + 1) as u32;
             lore_base::lore_trace!("Create additional packfile {id}");
-
-            let file = if let Some(path) = self.path.as_ref() {
-                let file_path = path.join(id.to_string());
-                let mut file_options = OpenOptions::new();
-                file_options
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true);
-                #[cfg(target_family = "windows")]
-                {
-                    // Prevent any other process from writing the file
-                    file_options
-                        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
-                }
-                let file = file_options.open(file_path.as_path()).internal(&format!(
-                    "Failed opening packstore file {}",
-                    file_path.display()
-                ))?;
-
-                PackFile {
-                    id,
-                    size: 0,
-                    file: Some(file),
-                    buffer: vec![],
-                    dirty: AtomicBool::new(false),
-                }
-            } else {
-                PackFile {
-                    id,
-                    size: 0,
-                    file: None,
-                    buffer: vec![],
-                    dirty: AtomicBool::new(false),
-                }
+            let mut file = match self.path.as_ref() {
+                Some(path) => Self::open_packfile(path, id).await?,
+                None => PackFile::new(id, None, 0),
             };
-
-            packfile.push(RwLock::new(file));
-            writeable.push(id);
-        }
-
-        Ok(())
-    }
-
-    pub async fn stop_write(&self, id: u32) -> Result<usize, PackfileError> {
-        if self.path.is_none() {
-            return Err(PackfileError::internal("No more packfiles"));
-        }
-
-        if id == 0 {
-            return Err(PackfileError::internal("Invalid packfile"));
-        }
-
-        let index = (id as usize) - 1;
-        let current_size = {
-            let mut packfiles = self.packfile.read().await;
-            if packfiles.is_empty() {
-                drop(packfiles);
-                self.resume().await?;
-                packfiles = self.packfile.read().await;
-            }
-            if index >= packfiles.len() {
-                return Err(PackfileError::internal("No more packfiles"));
-            }
-            packfiles[index].read().await.size
-        };
-
-        self.mark_full(id).await;
-
-        Ok(current_size)
-    }
-
-    pub async fn truncate(&self, id: u32) -> Result<(), PackfileError> {
-        if self.path.is_none() {
-            return Err(PackfileError::internal("No more packfiles"));
-        }
-
-        if id == 0 {
-            return Err(PackfileError::internal("Invalid packfile"));
-        }
-
-        // Ensure packfile is not marked as writeable
-        {
-            let writeable = self.writeable.read().await;
-            if writeable.contains(&id) {
-                lore_base::lore_warn!("Tried truncating a writeable packfile {id}");
-                return Err(PackfileError::internal(
-                    "Cannot truncate a writeable packfile",
-                ));
-            }
-        }
-
-        {
-            let mut packfile = self.packfile.write().await;
-
-            let index = (id - 1) as usize;
-            let packfile_count = packfile.len();
-            if index >= packfile_count {
-                return Err(PackfileError::internal("Invalid packfile"));
-            }
-
-            // Retire this packfile, caller guarantees nothing refers to it anymore so truncate it to zero
-            if id as usize == packfile_count && packfile_count > self.min_count {
-                // We can discard this packfile, it is the last packfile and we have enough remaining
-                // packfiles without it to satisfy the min count requested
-                drop(packfile.pop());
-
-                if let Some(path) = self.path.as_ref() {
-                    let file_path = path.join(id.to_string());
-                    lore_base::lore_debug!(
-                        "Discard compacted and truncated packfile {}",
-                        file_path.display()
-                    );
-                    let _ = tokio::fs::remove_file(file_path.as_path()).await;
-                }
-
-                return Ok(());
-            }
-
-            let mut packfile = packfile[index].write().await;
-
-            packfile.dirty.store(false, Ordering::Release);
-            if let Some(file) = packfile.file.as_ref() {
-                let _ = file.set_len(0);
-                let _ = file.sync_all();
-            }
-            packfile.buffer.clear();
-            packfile.size = 0;
-        }
-
-        lore_base::lore_debug!("Truncated compacted packfile {id} to zero");
-
-        // Mark the truncated packfile as writeable again
-        {
-            let mut writeable = self.writeable.write().await;
-            if !writeable.contains(&id) {
+            let takes_writes = (file.contents.get_mut().size as u64) < PACKSTORE_SIZE_LIMIT;
+            packfile.push(file);
+            if takes_writes {
                 writeable.push(id);
             }
         }
 
         Ok(())
+    }
+
+    /// The packfile list, loaded from disk first if it is not yet.
+    async fn loaded_packfiles(&self) -> Result<RwLockReadGuard<'_, Packfiles>, PackfileError> {
+        let packfiles = self.packfile.read().await;
+        if !packfiles.is_empty() {
+            return Ok(packfiles);
+        }
+        drop(packfiles);
+        self.resume().await?;
+        Ok(self.packfile.read().await)
+    }
+
+    /// As [`PackStore::loaded_packfiles`], with a guard that owns its hold on the list.
+    async fn loaded_packfiles_owned(
+        &self,
+    ) -> Result<OwnedRwLockReadGuard<Packfiles>, PackfileError> {
+        let packfiles = self.packfile.clone().read_owned().await;
+        if !packfiles.is_empty() {
+            return Ok(packfiles);
+        }
+        drop(packfiles);
+        self.resume().await?;
+        Ok(self.packfile.clone().read_owned().await)
+    }
+
+    /// The bytes reserved in every packfile, including the ranges of writes still in flight, the
+    /// packfile with id `n` at index `n - 1`.
+    pub async fn sizes(&self) -> Result<Vec<usize>, PackfileError> {
+        if self.path.is_none() {
+            return Err(PackfileError::internal(
+                "Packfile sizes need a packstore on disk",
+            ));
+        }
+
+        let packfiles = self.loaded_packfiles().await?;
+        let mut sizes = Vec::with_capacity(packfiles.len());
+        for packfile in packfiles.iter() {
+            sizes.push(packfile.contents.read().await.size);
+        }
+        Ok(sizes)
+    }
+
+    /// Write the bytes reserved in each packfile not settled, see [`PackFile::settled`], to the
+    /// start of `sizes`, and return how many, or `None` when `sizes` cannot hold them. Every entry
+    /// added before this call points below the size written for its packfile, or into a settled
+    /// packfile, which a crash cannot leave shorter than the entry. Packfiles not yet loaded are
+    /// left out, and not loaded: no write in this process went to them, since a write loads them
+    /// first, and no entry that points into them was loaded from a file recording sizes, since
+    /// loading one compares the sizes with them, see [`PackStore::short_of`]. Packfiles closed
+    /// holding writes no sync covered are written with the sizes they were closed at, see
+    /// [`PackStore::released`].
+    pub async fn unsettled_sizes(&self, sizes: &mut [PackfileSize]) -> Option<usize> {
+        let packfiles = self.packfile.read().await;
+        if packfiles.is_empty() {
+            let released = self.released.lock();
+            sizes.get_mut(..released.len())?.copy_from_slice(&released);
+            return Some(released.len());
+        }
+        let mut count = 0;
+        for packfile in packfiles
+            .iter()
+            .filter(|packfile| !packfile.settled.load(Ordering::Acquire))
+        {
+            let recorded = sizes.get_mut(count)?;
+            let size = packfile.contents.read().await.size;
+            *recorded = PackfileSize {
+                id: packfile.id,
+                size: u32::try_from(size).unwrap_or(u32::MAX),
+            };
+            count += 1;
+        }
+        Some(count)
+    }
+
+    /// Whether the packfile of one of `sizes` was shorter when opened than recorded, a missing
+    /// packfile taken to be empty, as when a crash lost the end of a packfile that a bucket file
+    /// recording `sizes` points into, see [`PackFile::opened`].
+    pub async fn short_of(
+        &self,
+        sizes: impl IntoIterator<Item = PackfileSize>,
+    ) -> Result<bool, PackfileError> {
+        let packfiles = self.loaded_packfiles().await?;
+        Ok(sizes.into_iter().any(|recorded| {
+            let opened = (recorded.id as usize)
+                .checked_sub(1)
+                .and_then(|index| packfiles.get(index))
+                .map_or(0, |packfile| packfile.opened);
+            opened < recorded.size
+        }))
+    }
+
+    /// The length of each packfile's file when it was opened, see [`PackFile::opened`], the
+    /// packfile with id `n` at index `n - 1`.
+    pub async fn opened_lengths(&self) -> Result<Vec<u32>, PackfileError> {
+        let packfiles = self.loaded_packfiles().await?;
+        Ok(packfiles.iter().map(|packfile| packfile.opened).collect())
+    }
+
+    /// Stop writes to the packfiles `ids` and return their sizes in bytes, in the same order,
+    /// opening packfiles to keep the minimum count taking writes. An invalid id stops none.
+    pub async fn stop_writes(&self, ids: &[u32]) -> Result<Vec<usize>, PackfileError> {
+        if self.path.is_none() {
+            return Err(PackfileError::internal(
+                "Stopping writes needs a packstore on disk",
+            ));
+        }
+        drop(self.loaded_packfiles().await?);
+
+        let mut packfile = self.packfile.write().await;
+        let mut writeable = self.writeable.write().await;
+        let mut sizes = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(stopped) = (*id as usize)
+                .checked_sub(1)
+                .and_then(|index| packfile.get_mut(index))
+            else {
+                return Err(PackfileError::internal("Invalid packfile"));
+            };
+            sizes.push(stopped.contents.get_mut().size);
+        }
+        writeable.retain(|id| !ids.contains(id));
+        let _ = self.fill_writeable(packfile, writeable).await;
+        Ok(sizes)
+    }
+
+    /// Truncate packfile `id`, which nothing may reference, to zero bytes and let it take writes
+    /// again, after discarding the empty packfiles at the end, see
+    /// [`PackStore::discard_empty_tail`]. A packfile that is itself discarded is removed once
+    /// truncated. A failed truncate or sync is reported and leaves the packfile out of writes, see
+    /// [`PackStore::empty_packfile`]. `completion` is dropped once the truncate has landed, whether
+    /// or not the call is still awaited, see [`lore_io::IoFile::set_len`]: a store passes a share
+    /// of the group's writes in flight, which keeps the flock and the group's next flush waiting
+    /// for a truncate left in flight.
+    pub async fn truncate<C: Send + 'static>(
+        &self,
+        id: u32,
+        completion: C,
+    ) -> Result<(), PackfileError> {
+        if self.path.is_none() {
+            return Err(PackfileError::internal(
+                "Truncating a packfile needs a packstore on disk",
+            ));
+        }
+
+        if id == 0 {
+            return Err(PackfileError::internal("Invalid packfile"));
+        }
+
+        let mut packfile = self.packfile.write().await;
+        let mut writeable = self.writeable.write().await;
+
+        if writeable.contains(&id) {
+            lore_base::lore_warn!("Tried truncating a writeable packfile {id}");
+            return Err(PackfileError::internal(
+                "Cannot truncate a writeable packfile",
+            ));
+        }
+
+        let index = (id - 1) as usize;
+        if index >= packfile.len() {
+            return Err(PackfileError::internal("Invalid packfile"));
+        }
+
+        Self::empty_packfile(&mut packfile[index], completion).await?;
+        self.discard_empty_tail(&mut packfile, &mut writeable).await;
+        if index < packfile.len() {
+            lore_base::lore_debug!("Truncated compacted packfile {id} to zero");
+            if let Err(position) = writeable.binary_search(&id) {
+                writeable.insert(position, id);
+            }
+        }
+        let _ = self.fill_writeable(packfile, writeable).await;
+
+        Ok(())
+    }
+
+    /// Truncate `packfile`'s file to zero bytes and sync it, then record the packfile empty and not
+    /// settled. A failed truncate leaves the packfile as it was. A failed sync after it records the
+    /// packfile empty, as its file now is, and is reported, and fails later syncs of it, see
+    /// [`PackFile::sync_failed`].
+    async fn empty_packfile<C: Send + 'static>(
+        packfile: &mut PackFile,
+        completion: C,
+    ) -> Result<(), PackfileError> {
+        let synced = match packfile.file.as_ref() {
+            Some(file) => {
+                #[cfg(feature = "test-util")]
+                let completion = crate::test_util::park_store_write(completion).await;
+                file.set_len(0, completion)
+                    .await
+                    .internal("Failed truncating packstore file")?;
+                file.sync_all().await
+            }
+            None => Ok(()),
+        };
+        packfile.opened = 0;
+        *packfile.settled.get_mut() = false;
+        *packfile.sync_failed.get_mut() = synced.is_err();
+        packfile.dirty.store(false, Ordering::Release);
+        let contents = packfile.contents.get_mut();
+        contents.buffer.clear();
+        contents.size = 0;
+        synced.internal("Failed syncing truncated packstore file")?;
+        Ok(())
+    }
+
+    /// Discard the empty packfiles at the end, beyond the minimum count, whether they take writes
+    /// or are stopped, and remove their files, so that emptied packfiles do not accumulate.
+    async fn discard_empty_tail(&self, packfile: &mut Vec<PackFile>, writeable: &mut Vec<u32>) {
+        while packfile.len() > self.min_count
+            && packfile
+                .last_mut()
+                .is_some_and(|last| last.contents.get_mut().size == 0)
+        {
+            let last_id = packfile.len() as u32;
+            writeable.retain(|writeable_id| *writeable_id != last_id);
+            drop(packfile.pop());
+
+            if let Some(path) = self.path.as_ref() {
+                let file_path = path.join(last_id.to_string());
+                lore_base::lore_debug!(
+                    "Discard compacted and truncated packfile {}",
+                    file_path.display()
+                );
+                let _ = IoDriver::global().remove_file(file_path.as_path()).await;
+            }
+        }
+    }
+
+    /// Let those of the packfiles `ids` under the size limit, whose syncs have not failed, take
+    /// writes again after [`PackStore::stop_writes`], then discard the empty packfiles at the end,
+    /// see [`PackStore::discard_empty_tail`]. A packstore not loaded is left alone.
+    pub async fn restart_writes(&self, ids: &[u32]) {
+        let mut packfile = self.packfile.write().await;
+        let mut writeable = self.writeable.write().await;
+        if packfile.is_empty() {
+            return;
+        }
+        for id in ids {
+            let Some(restarted) = (*id as usize)
+                .checked_sub(1)
+                .and_then(|index| packfile.get_mut(index))
+            else {
+                continue;
+            };
+            if restarted.contents.get_mut().size >= PACKSTORE_SIZE_LIMIT as usize
+                || *restarted.sync_failed.get_mut()
+            {
+                continue;
+            }
+            if let Err(position) = writeable.binary_search(id) {
+                writeable.insert(position, *id);
+            }
+        }
+        self.discard_empty_tail(&mut packfile, &mut writeable).await;
+        let _ = self.fill_writeable(packfile, writeable).await;
     }
 
     pub async fn load(&self, id: u32, offset: u32, size: u32) -> Result<Bytes, PackfileError> {
@@ -490,226 +783,378 @@ impl PackStore {
         let size = size as usize;
         let offset = offset as usize;
 
-        let mut packfiles = self.packfile.read().await;
-        if packfiles.is_empty() {
-            drop(packfiles);
-            self.resume().await?;
-            packfiles = self.packfile.read().await;
-        }
+        let packfiles = self.loaded_packfiles().await?;
 
         if index >= packfiles.len() {
             return Err(PackfileError::internal("Invalid packfile"));
         }
 
-        let packfile = packfiles[index].read().await;
+        let packfile = &packfiles[index];
         if packfile.id != id {
             return Err(PackfileError::internal("Packfile ID mismatch index"));
         }
 
-        // We got lock on the right packfile, load data
         if let Some(file) = packfile.file.as_ref() {
             return packfile_read(file, offset, size).await;
         }
 
-        if (offset + size) > packfile.buffer.len() {
+        let contents = packfile.contents.read().await;
+        if (offset + size) > contents.buffer.len() {
             return Err(PackfileError::internal(
                 "Failed reading from packstore buffer, boundary violation",
             ));
         }
 
         Ok(Bytes::copy_from_slice(
-            &packfile.buffer[offset..(offset + size)],
+            &contents.buffer[offset..(offset + size)],
         ))
     }
 
-    pub async fn store(&self, buffer: Bytes) -> Result<PackStoreRef, PackfileError> {
-        let size = buffer.len();
+    /// As [`load`](Self::load), reading into `dst` instead of allocating a buffer.
+    pub async fn load_into(
+        &self,
+        id: u32,
+        offset: u32,
+        size: u32,
+        dst: &mut CallerBuffer,
+    ) -> Result<(), PackfileError> {
+        if size == 0 {
+            return Ok(());
+        }
+        if id == 0 {
+            return Err(PackfileError::internal("Invalid packfile"));
+        }
+        if size as usize > dst.len() {
+            return Err(PackfileError::internal(
+                "Destination buffer is smaller than the payload to read",
+            ));
+        }
+
+        let index = (id - 1) as usize;
+        let size = size as usize;
+        let offset = offset as usize;
+
+        let packfiles = self.loaded_packfiles().await?;
+
+        if index >= packfiles.len() {
+            return Err(PackfileError::internal("Invalid packfile"));
+        }
+
+        let packfile = &packfiles[index];
+        if packfile.id != id {
+            return Err(PackfileError::internal("Packfile ID mismatch index"));
+        }
+
+        if let Some(file) = packfile.file.as_ref() {
+            return packfile_read_into(file, offset, dst, size).await;
+        }
+
+        let contents = packfile.contents.read().await;
+        let Some(stored) = offset
+            .checked_add(size)
+            .and_then(|end| contents.buffer.get(offset..end))
+        else {
+            return Err(PackfileError::internal(
+                "Failed reading from packstore buffer, boundary violation",
+            ));
+        };
+        let Some(target) = dst.as_mut_slice().get_mut(..size) else {
+            return Err(PackfileError::internal(
+                "Destination buffer is smaller than the payload to read",
+            ));
+        };
+
+        // An in-memory packstore holds the bytes already, so this copy is unavoidable.
+        target.copy_from_slice(stored);
+        Ok(())
+    }
+
+    /// Append `payload` to a packfile taking writes, and return where it landed.
+    ///
+    /// The range is reserved under the packfile's lock and written once the lock is released, so
+    /// that loads from the packfile and other writes to it go on during the write. The packfile
+    /// list stays read-locked until the write lands, even when the future is dropped mid-write,
+    /// see `PackfileWrite`, which keeps every stop, truncate and discard of the packfile out of a
+    /// range still being written. The packfile is marked dirty only once the write lands, so that
+    /// a sync claiming the mark meanwhile leaves it for the sync that covers the write. A packfile
+    /// at the size limit takes no reservation, so that no write starts at or past the limit, where
+    /// an offset no longer fits an entry's 32 bits; one held in memory as well. A failed write gives
+    /// its range back unless another was reserved after it, which leaves a hole no entry points
+    /// into.
+    pub async fn store(&self, payload: Bytes) -> Result<PackStoreRef, PackfileError> {
+        let size = payload.len();
         if size == 0 {
             return Err(PackfileError::internal(
                 "Failed to store invalid zero sized buffer",
             ));
         }
 
-        // Note that it is fine if multiple store operations end up on the same writeable packfiles
-        // and both trigger the full-and-remove from writeable in parallel
-        let mut packfiles = self.packfile.read().await;
-        if packfiles.is_empty() {
-            drop(packfiles);
-            self.resume().await?;
-            packfiles = self.packfile.read().await;
-        }
+        loop {
+            let packfiles = self.loaded_packfiles_owned().await?;
+            let Some((index, mut contents)) = self
+                .packfile_to_write(&packfiles, size + payload.as_ptr() as usize)
+                .await
+            else {
+                // None takes writes once opening the next packfile failed, as with no descriptor
+                // left: open one now, failing this store with the reason if that fails again.
+                drop(packfiles);
+                Box::pin(self.refill()).await?;
+                continue;
+            };
+            let packfile = &packfiles[index];
+            let id = packfile.id;
 
-        let mut packfile = {
-            let writeable = self.writeable.read().await;
+            let reserved = u32::try_from(contents.size)
+                .ok()
+                .filter(|offset| u64::from(*offset) < size_limit());
+            let Some(offset) = reserved else {
+                drop(contents);
+                drop(packfiles);
+                self.mark_full(id).await;
+                continue;
+            };
+            contents.size += size;
+            let full = contents.size as u64 >= size_limit();
 
-            if writeable.is_empty() {
-                return Err(PackfileError::internal("No more packfiles"));
-            }
-
-            let mut writeable_index = (size + buffer.as_ptr() as usize) % writeable.len();
-            let mut retry = 0;
-
-            let mut packfile_id = writeable[writeable_index];
-            // Writeable IDs are guaranteed to be valid since packfile list never shrinks
-            let mut packfile_index = (packfile_id - 1) as usize;
-            let mut try_lock = packfiles[packfile_index].try_write();
-            while try_lock.is_err() {
-                retry += 1;
-                writeable_index = (writeable_index + 1) % writeable.len();
-                if retry >= writeable.len() {
-                    break;
+            if packfile.file.is_none() {
+                if (contents.buffer.len() + size) > contents.buffer.capacity() {
+                    contents.buffer.reserve(4 * 1024 * 1024);
                 }
-                packfile_id = writeable[writeable_index];
-                packfile_index = (packfile_id - 1) as usize;
-                try_lock = packfiles[packfile_index].try_write();
+                contents.buffer.extend_from_slice(&payload[..size]);
+                packfile.dirty.store(true, Ordering::Release);
+                drop(contents);
+                drop(packfiles);
+                if full {
+                    self.mark_full(id).await;
+                }
+                return Ok(PackStoreRef { id, offset });
             }
+            drop(contents);
 
-            drop(writeable);
+            let write = PackfileWrite::new(payload, packfiles, index);
+            #[cfg(feature = "test-util")]
+            crate::test_util::pause_point(crate::test_util::PausePoint::Reserved).await;
 
-            match try_lock {
-                Ok(guard) => guard,
-                Err(_) => packfiles[packfile_index].write().await,
+            if let Err(err) = write.write_at(offset as usize).await {
+                let mut contents = write.packfile().contents.write().await;
+                if contents.size == offset as usize + size {
+                    contents.size = offset as usize;
+                }
+                return Err(err);
             }
-        };
+            write.packfile().dirty.store(true, Ordering::Release);
+            drop(write);
 
-        let offset = packfile.size;
-        let id = packfile.id;
-        let mut full = false;
-
-        packfile.dirty.store(true, Ordering::Relaxed);
-
-        if let Some(file) = packfile.file.as_mut() {
-            packfile_write(file, buffer.clone(), offset).await?;
-            packfile.size += size;
-            if packfile.size >= PACKSTORE_SIZE_LIMIT as usize {
-                full = true;
+            if full {
+                self.mark_full(id).await;
             }
-        } else {
-            if (packfile.buffer.len() + size) > packfile.buffer.capacity() {
-                packfile.buffer.reserve(4 * 1024 * 1024);
-            }
-
-            packfile.buffer.extend_from_slice(&buffer[..size]);
-            packfile.size += size;
+            return Ok(PackStoreRef { id, offset });
         }
-
-        drop(packfile);
-        drop(packfiles);
-
-        if full {
-            self.mark_full(id).await;
-        }
-
-        Ok(PackStoreRef {
-            id,
-            offset: offset as u32,
-        })
     }
 
-    pub async fn obliterate(&self, id: u32, offset: u32, size: u32) -> Result<(), PackfileError> {
-        let offset = offset as usize;
-        let size = size as usize;
-        let zeros = BytesMut::zeroed(size).freeze();
-
-        let mut packfiles = self.packfile.read().await;
-        if packfiles.is_empty() {
-            drop(packfiles);
-            self.resume().await?;
-            packfiles = self.packfile.read().await;
+    /// The index of the lowest-numbered writeable packfile whose lock is free, with the lock, so
+    /// that writes fill low packfiles first and high packfiles empty and can be discarded. When
+    /// every one is locked, the one `spread` picks, so that waiting writes spread over them. None
+    /// when no packfile takes writes. Writeable ids name packfiles in `packfiles`: an id leaves the
+    /// packfile list only after leaving the writeable list, under both locks.
+    async fn packfile_to_write<'a>(
+        &self,
+        packfiles: &'a [PackFile],
+        spread: usize,
+    ) -> Option<(usize, RwLockWriteGuard<'a, Contents>)> {
+        let writeable = self.writeable.read().await;
+        if writeable.is_empty() {
+            return None;
         }
+        for id in writeable.iter() {
+            let index = (*id - 1) as usize;
+            if let Ok(contents) = packfiles[index].contents.try_write() {
+                return Some((index, contents));
+            }
+        }
+        let index = (writeable[spread % writeable.len()] - 1) as usize;
+        drop(writeable);
+        Some((index, packfiles[index].contents.write().await))
+    }
+
+    /// Open packfiles until the minimum count take writes, as when opening one failed and left
+    /// fewer.
+    async fn refill(&self) -> Result<(), PackfileError> {
+        let packfile = self.packfile.write().await;
+        let writeable = self.writeable.write().await;
+        self.fill_writeable(packfile, writeable).await
+    }
+
+    /// Overwrite `size` bytes at `offset` in packfile `id` with zeros, then sync the packfile. A
+    /// failed sync is not reported, and takes the packfile off the writeable list, see
+    /// [`PackStore::sync_packfile`], in a call boxed as it runs only after a failure. A packfile
+    /// held in memory is left as it is.
+    pub async fn obliterate(&self, id: u32, offset: u32, size: u32) -> Result<(), PackfileError> {
+        let packfiles = self.loaded_packfiles_owned().await?;
 
         if id == 0 || id as usize > packfiles.len() {
             return Err(PackfileError::internal("Invalid packfile"));
         }
 
         let index = (id - 1) as usize;
-        let mut packfile = packfiles[index].write().await;
+        let packfile = &packfiles[index];
         if packfile.id != id {
             return Err(PackfileError::internal("Packfile ID mismatch index"));
         }
-
-        packfile.dirty.store(true, Ordering::Relaxed);
-
-        if let Some(file) = packfile.file.as_mut() {
-            packfile_write(file, zeros, offset).await?;
-            let _ = file.sync_data();
-        }
-
-        Ok(())
-    }
-
-    pub async fn flush(&self, id: u32, sync_data: bool) -> Result<(), PackfileError> {
-        let packfile = self.packfile.read().await;
-
-        if id == 0 || id as usize > packfile.len() {
-            return Err(PackfileError::internal("Invalid packfile"));
-        }
-
-        let index = (id - 1) as usize;
-        let packfile = packfile[index].read().await;
-        if packfile.id != id {
-            return Err(PackfileError::internal("Packfile ID mismatch index"));
-        }
-
-        if packfile
-            .dirty
-            .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
+        if packfile.file.is_none() {
             return Ok(());
         }
 
-        if sync_data && let Some(file) = &packfile.file {
-            if let Ok(file) = file.try_clone() {
-                let _ = lore_base::lore_spawn_blocking!(move || file.sync_data()).await;
-            } else {
-                let _ = file.sync_data();
-            }
+        let write = PackfileWrite::new(BytesMut::zeroed(size as usize).freeze(), packfiles, index);
+        write.write_at(offset as usize).await?;
+        write.packfile().dirty.store(true, Ordering::Release);
+        if Self::sync_packfile(write.packfile()).await.is_err() {
+            drop(write);
+            Box::pin(self.mark_full(id)).await;
         }
 
         Ok(())
     }
 
-    pub async fn flush_all(&self, sync_data: bool) {
-        let packfile = self.packfile.read().await;
+    /// With `sync_data`, sync packfile `id` when it holds writes not yet synced, see
+    /// [`PackStore::sync_packfile`]. A failed sync takes the packfile off the writeable list, see
+    /// [`PackStore::stop_writes_after_failed_sync`].
+    pub async fn flush(&self, id: u32, sync_data: bool) -> Result<(), PackfileError> {
+        let packfiles = self.packfile.read().await;
 
-        let mut flush_tasks = JoinSet::new();
-        for packfile in packfile.iter() {
-            let packfile = packfile.read().await;
-
-            if packfile
-                .dirty
-                .compare_exchange(true, false, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-            {
-                continue;
-            }
-
-            if sync_data && let Some(file) = &packfile.file {
-                // Try to sync in a blocking thread if possible to duplicate file handle
-                if let Ok(file) = file.try_clone() {
-                    lore_base::lore_spawn_blocking!(flush_tasks, move || file.sync_data());
-                } else {
-                    // Sync in this thread if not
-                    let _ = file.sync_data();
-                }
-            }
+        if id == 0 || id as usize > packfiles.len() {
+            return Err(PackfileError::internal("Invalid packfile"));
         }
 
-        while let Some(_result) = flush_tasks.join_next().await {}
+        let packfile = &packfiles[(id - 1) as usize];
+        if packfile.id != id {
+            return Err(PackfileError::internal("Packfile ID mismatch index"));
+        }
+        if !sync_data {
+            return Ok(());
+        }
+        let Err(err) = Self::sync_packfile(packfile).await else {
+            return Ok(());
+        };
+        drop(packfiles);
+        Err(Box::pin(self.stop_writes_after_failed_sync([id], err)).await)
+    }
+
+    /// With `sync_data`, sync every packfile holding writes not yet synced, see
+    /// [`PackStore::sync_packfile`], loading those closed holding them first, see
+    /// [`PackStore::released`], in a call boxed as it runs only after a release. Returns the first
+    /// error. A failed sync takes its packfile off the writeable list, see
+    /// [`PackStore::stop_writes_after_failed_sync`].
+    pub async fn flush_all(&self, sync_data: bool) -> Result<(), PackfileError> {
+        if !sync_data {
+            return Ok(());
+        }
+        #[cfg(feature = "test-util")]
+        crate::test_util::pause_point(crate::test_util::PausePoint::Syncing).await;
+        if !self.released.lock().is_empty() {
+            Box::pin(self.resume()).await?;
+        }
+        let packfiles = self.packfile.read().await;
+        let synced = futures::future::join_all(packfiles.iter().map(Self::sync_packfile)).await;
+        let failed: Vec<u32> = packfiles
+            .iter()
+            .zip(&synced)
+            .filter(|(_, synced)| synced.is_err())
+            .map(|(packfile, _)| packfile.id)
+            .collect();
+        drop(packfiles);
+        let Err(err) = synced.into_iter().collect::<Result<(), _>>() else {
+            return Ok(());
+        };
+        Err(Box::pin(self.stop_writes_after_failed_sync(failed, err)).await)
+    }
+
+    /// Take the packfiles `ids`, whose sync failed with `err`, off the writeable list, and return
+    /// `err`. Its callers box it, as it runs only after a failure, and pass `ids` and `err` in so
+    /// that they hold nothing across it.
+    async fn stop_writes_after_failed_sync(
+        &self,
+        ids: impl IntoIterator<Item = u32>,
+        err: PackfileError,
+    ) -> PackfileError {
+        for id in ids {
+            self.mark_full(id).await;
+        }
+        err
+    }
+
+    /// Sync `packfile` when it holds writes not yet synced. A sync of it already running is
+    /// waited for, so that a flush finding it clean returns only once the writes before it are
+    /// synced. A write sets the mark once it lands, so a claim sees every write that landed before
+    /// it, and a write landing after it sets the mark again for the next sync. A failed sync
+    /// leaves the packfile dirty and fails every later sync of it, see [`PackFile::sync_failed`],
+    /// and the caller takes the packfile off the writeable list.
+    async fn sync_packfile(packfile: &PackFile) -> Result<(), PackfileError> {
+        let _syncing = packfile.syncing.lock().await;
+        if packfile.sync_failed.load(Ordering::Relaxed) {
+            return Err(PackfileError::internal(
+                "Packstore file failed an earlier sync",
+            ));
+        }
+        if !packfile.dirty.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let Some(file) = packfile.file.as_ref() else {
+            return Ok(());
+        };
+        let synced = file.sync_data().await;
+        #[cfg(feature = "test-util")]
+        let synced = synced.and_then(|()| crate::test_util::packfile_sync_result());
+        if synced.is_err() {
+            packfile.dirty.store(true, Ordering::Relaxed);
+            packfile.sync_failed.store(true, Ordering::Relaxed);
+        }
+        synced.internal("Failed syncing packstore file")?;
+        Ok(())
     }
 
     pub async fn total_size(&self) -> Result<usize, PackfileError> {
         let mut size = 0;
-        let mut packfiles = self.packfile.read().await;
-        if packfiles.is_empty() {
-            drop(packfiles);
-            self.resume().await?;
-            packfiles = self.packfile.read().await;
-        }
+        let packfiles = self.loaded_packfiles().await?;
         for packfile in packfiles.iter() {
-            size += packfile.read().await.size;
+            size += packfile.contents.read().await.size;
         }
         Ok(size)
+    }
+}
+
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use std::sync::atomic::Ordering;
+
+    use super::PackStore;
+
+    impl PackStore {
+        /// Whether packfile `id` holds a write that no sync has claimed, open or closed, see
+        /// `PackStore::released`.
+        pub async fn is_dirty(&self, id: u32) -> bool {
+            match self.packfile.read().await.get((id - 1) as usize) {
+                Some(packfile) => packfile.dirty.load(Ordering::Acquire),
+                None => self.released.lock().iter().any(|closed| closed.id == id),
+            }
+        }
+
+        /// Whether packfile `id` is settled, see `PackFile::settled`.
+        pub async fn is_settled(&self, id: u32) -> bool {
+            self.packfile.read().await[(id - 1) as usize]
+                .settled
+                .load(Ordering::Acquire)
+        }
+
+        /// The ids of the packfiles that take writes, ascending.
+        pub async fn writeable_ids(&self) -> Vec<u32> {
+            self.writeable.read().await.clone()
+        }
+
+        /// Whether a change to the packfile list, such as marking a packfile full, holds the list
+        /// or waits for it.
+        pub fn list_change_pending(&self) -> bool {
+            self.packfile.try_read().is_err()
+        }
     }
 }

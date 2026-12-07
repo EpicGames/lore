@@ -17,6 +17,7 @@ use super::State;
 use super::StateError;
 use crate::event;
 use crate::lore_debug;
+use crate::node::NodeFileMode;
 use crate::repository::RepositoryContext;
 use crate::util::path::RelativePath;
 use crate::util::path::RelativePathBuf;
@@ -28,7 +29,7 @@ pub async fn dump(
     max_depth: usize,
 ) -> Result<(), StateError> {
     // Dump out the merkle tree
-    let tree_hash = state.data.read().hash_tree;
+    let tree_hash = state.data_read().hash_tree;
     let tree = state.tree(repository.clone()).await?;
     event::LoreEvent::RepositoryStateDump(LoreRepositoryStateDumpEventData {
         revision_number: state.revision_number(),
@@ -39,16 +40,16 @@ pub async fn dump(
     .send();
 
     if let Some(path) = path {
-        let node_link = state
-            .find_node_link(repository.clone(), path.as_str())
+        let held = state
+            .locate_held_node_below(repository.clone(), ROOT_NODE, path.as_str())
             .await?;
-        let link_repository = Arc::new(repository.to_link_context(node_link.repository).await);
-        let entry_node = state.node(link_repository.clone(), node_link.node).await?;
+        let entry_node = held.read().await?;
+        let (node_id, (link_repository, link_state)) = held.into_parts();
         let mut cycle = SiblingCycleGuard::new(entry_node.parent);
         dump_node(
-            state.clone(),
+            link_state,
             link_repository,
-            node_link.node,
+            node_id,
             entry_node.parent,
             RelativePathBuf::new(),
             0,
@@ -101,10 +102,13 @@ pub async fn dump_node(
     }
     node.walk_step(node_id, expected_parent, cycle)?;
     {
-        let node_name = state
-            .node_name_ref(repository.clone(), node_id)
+        let Some(node_name) = state
+            .node_name_ref_or_skip(repository.clone(), node_id)
             .await
-            .internal("Failed to get node name")?;
+            .forward::<StateError>("Failed to get node name")?
+        else {
+            return Ok(node.sibling());
+        };
         subpath.push(node_name);
 
         let type_data = if node.is_directory() {
@@ -129,7 +133,7 @@ pub async fn dump_node(
             id: node_id,
             parent: node.parent,
             sibling: node.sibling,
-            mode: node.mode,
+            mode: NodeFileMode::caller_bits(node.mode),
             size: node.size,
             flags: node.flags,
             type_data: type_data.into(),
@@ -138,21 +142,20 @@ pub async fn dump_node(
     }
     if node.is_link() && ((max_depth == 0) || (depth + 1 < max_depth)) {
         let link_node = node.linked_node();
-        let linked_repository = Arc::new(repository.to_link_context(link_node.repository).await);
+        let linked_repository = repository.to_link_context(link_node.repository).await;
         let link_state = State::deserialize(linked_repository.clone(), link_node.revision).await?;
         let link_entry_id = link_node.node as NodeID;
         let link_entry = link_state
             .node(linked_repository.clone(), link_entry_id)
             .await?;
-        let link_expected_parent = link_entry.parent;
-        let mut link_child_node_ref = Some(link_entry_id);
-        let mut link_cycle = SiblingCycleGuard::new(link_expected_parent);
+        let mut link_child_node_ref = link_entry.child();
+        let mut link_cycle = SiblingCycleGuard::new(link_entry_id);
         while let Some(child_node_id) = link_child_node_ref {
             let fut = dump_node_recurse(
                 link_state.clone(),
                 linked_repository.clone(),
                 child_node_id,
-                link_expected_parent,
+                link_entry_id,
                 subpath.clone(),
                 depth + 1,
                 max_depth,

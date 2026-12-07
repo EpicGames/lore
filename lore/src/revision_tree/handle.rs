@@ -17,11 +17,6 @@
 //! wrapper enforces the in-flight counter protocol the same way
 //! [`crate::storage::store::OpGuard`] does.
 
-// Several items here are unread until their owning verbs land. A file-level
-// `expect` keeps the lint quiet now and fires once every item is wired up —
-// at which point this attribute should be removed.
-#![expect(dead_code)]
-
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
@@ -31,15 +26,10 @@ use std::sync::atomic::Ordering;
 use dashmap::DashMap;
 use lore_base::error::NoRemote;
 use lore_base::types::Partition;
-use lore_revision::filter::Filter;
-use lore_revision::instance::InstanceId;
 use lore_revision::metadata::Metadata;
 use lore_revision::repository::RepositoryContext;
-use lore_revision::repository::RepositoryFormat;
 use lore_revision::state::State;
 use lore_transport::ProtocolError;
-use serde::Deserialize;
-use serde::Serialize;
 use tokio::sync::Notify;
 
 use crate::storage::store::StoreInternal;
@@ -49,7 +39,17 @@ use crate::storage::store::StoreInternal;
 /// Treat this as an opaque value; never cast it directly to or from raw
 /// pointers.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
 pub struct LoreRevisionTree {
     /// Registry key; `0` is the reserved invalid/unregistered sentinel (zero-init = null handle)
     pub handle_id: u64,
@@ -59,31 +59,39 @@ impl LoreRevisionTree {
     pub const INVALID: Self = Self { handle_id: 0 };
 }
 
+lore_base::carries_no_text!(LoreRevisionTree);
+
 /// Runtime state for one open revision tree handle.
 ///
 /// Holds an `Arc<StoreInternal>` clone of the parent storage handle so
 /// `lore_storage_close` on the parent does not tear down the underlying
-/// store while a revision tree handle still references it. The
-/// `parent_storage_handle_id` is the registry key of the parent storage
-/// handle at load time and is the matching key used by the IPC dispatcher
-/// to cascade closes on connection teardown.
+/// store while a revision tree handle still references it.
+#[lore_macro::test_pub]
 pub(crate) struct RevisionTreeInternal {
-    /// Shared store reference cloned from the parent storage handle.
+    /// Shared store reference cloned from the parent storage handle: the handle's own state,
+    /// not only its backend, so the connection-teardown cascade matches the tree on the
+    /// connection that opened that handle, whether the handle is still open or not.
     pub(crate) store_internal: Arc<StoreInternal>,
-    /// Registry key of the parent storage handle this revision tree was
-    /// loaded against. Used by the storage-close warning path and the IPC
-    /// connection-teardown cascade to match revision tree handles to
-    /// their parent storage handle.
-    pub(crate) parent_storage_handle_id: u64,
     /// Repository identity (a `Partition`) the loaded revision targets.
     pub(crate) repository: Partition,
     /// Synthesized repository context covering the underlying immutable,
     /// mutable, and (optional) remote stores. Built in the bridge helper
     /// at load time and reused across every verb on this handle.
     pub(crate) repository_context: Arc<RepositoryContext>,
-    /// Loaded revision's in-memory `State`. Internally mutable via the
-    /// `parking_lot` locks `State` holds; no outer lock is required.
-    pub(crate) state: Arc<State>,
+    /// Loaded revision's in-memory `State`.
+    ///
+    /// Private, and reachable only through [`Self::access_shared`],
+    /// [`Self::claim_shared`] or [`Self::access_exclusive`], so a call cannot touch the
+    /// tree without saying whether it can share the handle. `State` is internally
+    /// mutable, so an editing verb mutates it while holding a *shared* guard; `commit`
+    /// takes the exclusive one. That is what makes a commit atomic against the handle —
+    /// no edit lands inside the freeze, and nothing is reading the old state when a
+    /// failed commit puts the restored one back through the same guard.
+    ///
+    /// Async-aware because commit holds it across the freeze's awaits, where a
+    /// `parking_lot` guard is neither `Send` nor safe to hold. Behind an `Arc` for the
+    /// owned guards of [`SharedClaim`].
+    state: Arc<tokio::sync::RwLock<Arc<State>>>,
     /// Accumulator for `metadata_set` edits. Commit clones the buffer,
     /// serializes the clone, and on success replaces this with a fresh
     /// default.
@@ -98,21 +106,146 @@ pub(crate) struct RevisionTreeInternal {
     pub(crate) drained: Notify,
 }
 
+/// A held claim on the handle's tree, shared with other calls.
+///
+/// The verbs that work on the tree work under one of these, but for `commit`, which takes an
+/// [`ExclusiveAccess`], and `add` and `modify`, which hand their tasks shares of a
+/// [`SharedClaim`]. `State` is internally mutable, so an editing verb mutates the tree through a
+/// shared claim; what the claim excludes is a commit, not another edit.
+///
+/// Keep it alive for as long as the state is in use: dropping it and holding on to the
+/// `Arc<State>` leaves a verb mutating a tree a commit believes it has to itself.
+#[lore_macro::test_pub]
+pub(crate) struct SharedAccess<'handle>(tokio::sync::RwLockReadGuard<'handle, Arc<State>>);
+
+impl SharedAccess<'_> {
+    /// The tree this call may work on.
+    pub(crate) fn state(&self) -> Arc<State> {
+        (*self.0).clone()
+    }
+}
+
+/// A held claim on the handle's tree, shared with other calls as [`SharedAccess`] is, whose
+/// shares a call hands to the tasks it spawns: the claim lasts until the last share drops.
+///
+/// A dropped call's spawned tasks are aborted, and tokio drops an aborted task only when it next
+/// polls it, so a task holding the `Arc<State>` alone would go on changing the tree, and drop
+/// what it holds, after the call released its claim, inside a commit. Each such task binds its
+/// share before anything else, so it drops the share last.
+#[lore_macro::test_pub]
+#[derive(Clone)]
+pub(crate) struct SharedClaim(Arc<tokio::sync::OwnedRwLockReadGuard<Arc<State>>>);
+
+impl SharedClaim {
+    /// The tree this call and its tasks may work on.
+    pub(crate) fn state(&self) -> &Arc<State> {
+        &self.0
+    }
+}
+
+/// A held claim on the handle's tree, to the exclusion of every other call.
+///
+/// Only `commit` takes one, because it rewrites the tree in place and replaces it
+/// outright if that fails. A caller whose event callback re-enters the API on the same
+/// handle deadlocks against this rather than corrupting a commit — which the callback
+/// contract already forbids.
+///
+/// Keep it alive for as long as the state is in use: dropping it and holding on to the
+/// `Arc<State>` leaves a commit rewriting a tree other calls can reach.
+#[lore_macro::test_pub]
+pub(crate) struct ExclusiveAccess<'handle>(tokio::sync::RwLockWriteGuard<'handle, Arc<State>>);
+
+impl ExclusiveAccess<'_> {
+    /// The tree this call may work on.
+    pub(crate) fn state(&self) -> Arc<State> {
+        (*self.0).clone()
+    }
+
+    /// Replace the tree the handle serves — a commit restoring its pre-commit snapshot.
+    ///
+    /// Offered on the exclusive claim alone because that is what makes it sound: no
+    /// concurrent call is reading the tree being swapped out.
+    pub(crate) fn replace(&mut self, state: Arc<State>) {
+        *self.0 = state;
+    }
+}
+
 impl RevisionTreeInternal {
+    /// Build a handle's internals around a freshly loaded tree. A constructor rather
+    /// than a struct literal because [`Self::state`] is private, which is what keeps
+    /// every reader on the access methods.
+    #[lore_macro::test_pub]
+    pub(crate) fn new(
+        store_internal: Arc<StoreInternal>,
+        repository: Partition,
+        repository_context: Arc<RepositoryContext>,
+        state: Arc<State>,
+    ) -> Self {
+        Self {
+            store_internal,
+            repository,
+            repository_context,
+            state: Arc::new(tokio::sync::RwLock::new(state)),
+            pending_metadata: parking_lot::RwLock::new(Metadata::default()),
+            in_flight: AtomicU64::new(0),
+            invalid: AtomicBool::new(false),
+            drained: Notify::new(),
+        }
+    }
+
+    /// Claim the handle's tree for a call that can share it — see [`SharedAccess`].
+    #[lore_macro::test_pub]
+    pub(crate) async fn access_shared(&self) -> SharedAccess<'_> {
+        SharedAccess(self.state.read().await)
+    }
+
+    /// Claim the handle's tree for a call that can share it and spawns tasks that work on
+    /// it — see [`SharedClaim`].
+    #[lore_macro::test_pub]
+    pub(crate) async fn claim_shared(&self) -> SharedClaim {
+        SharedClaim(Arc::new(self.state.clone().read_owned().await))
+    }
+
+    /// Claim the handle's tree for a call that cannot — see [`ExclusiveAccess`].
+    #[lore_macro::test_pub]
+    pub(crate) async fn access_exclusive(&self) -> ExclusiveAccess<'_> {
+        ExclusiveAccess(self.state.write().await)
+    }
+
+    /// The handle's tree, for a fixture that builds or inspects it directly.
+    ///
+    /// Deliberately non-blocking and non-async: it stays callable from a synchronous
+    /// helper inside an async test, and a fixture that has in fact raced a verb fails
+    /// here instead of quietly waiting for it.
+    #[cfg(feature = "test-util")]
+    pub fn state_for_tests(&self) -> Arc<State> {
+        self.state
+            .try_read()
+            .expect("a fixture must not race a verb for the handle's tree")
+            .clone()
+    }
+
     /// Close sequence: mark the handle invalid so no new ops enter, then
     /// block until every in-flight op has paired its decrement. Ops that
     /// race in between increment-and-check self-abort because they see
     /// `invalid=true` before proceeding.
+    ///
+    /// Each side stores and then reads what the other stores, so the store of `invalid` and the
+    /// first read of `in_flight` are `SeqCst`, as are an op's increment and its read of `invalid`
+    /// ([`RevisionTreeGuard::join`]): with any weaker order both can read the value from before
+    /// the other's store, and the close returns while the op runs.
+    ///
+    /// The waiter is registered before the re-check, because `notified()` alone
+    /// stays unregistered until first poll and would miss a decrement firing
+    /// between the check and the await.
+    #[lore_macro::test_pub]
     pub(crate) async fn mark_invalid_and_await(&self) {
-        self.invalid.store(true, Ordering::Release);
+        self.invalid.store(true, Ordering::SeqCst);
         loop {
-            if self.in_flight.load(Ordering::Acquire) == 0 {
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
                 return;
             }
             let mut notified = std::pin::pin!(self.drained.notified());
-            // Register before the re-check — `notified()` alone is unregistered until
-            // first poll, which would miss a decrement that fires between the check and
-            // the await.
             notified.as_mut().enable();
             if self.in_flight.load(Ordering::Acquire) == 0 {
                 return;
@@ -122,6 +255,7 @@ impl RevisionTreeInternal {
     }
 }
 
+#[lore_macro::test_pub]
 pub(crate) static REGISTRY: LazyLock<DashMap<u64, Arc<RevisionTreeInternal>>> =
     LazyLock::new(DashMap::new);
 pub(crate) static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -132,13 +266,13 @@ pub(crate) static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// The returned `handle_id` is guaranteed non-zero so it never collides
 /// with [`LoreRevisionTree::INVALID`] — the counter skips the sentinel on
 /// wrap.
+#[lore_macro::test_pub]
 pub(crate) fn register(internal: Arc<RevisionTreeInternal>) -> LoreRevisionTree {
     let handle_id = loop {
         let id = NEXT_ID.fetch_add(1, Ordering::AcqRel);
         if id != LoreRevisionTree::INVALID.handle_id {
             break id;
         }
-        // Counter wrapped to the sentinel (only reachable after 2^64 registrations); skip it.
     };
     REGISTRY.insert(handle_id, internal);
     LoreRevisionTree { handle_id }
@@ -146,6 +280,7 @@ pub(crate) fn register(internal: Arc<RevisionTreeInternal>) -> LoreRevisionTree 
 
 /// Look up the revision tree behind a handle. Returns `None` for unknown
 /// or already-unregistered handles.
+#[lore_macro::test_pub]
 pub(crate) fn lookup(handle: LoreRevisionTree) -> Option<Arc<RevisionTreeInternal>> {
     if handle.handle_id == LoreRevisionTree::INVALID.handle_id {
         return None;
@@ -153,8 +288,49 @@ pub(crate) fn lookup(handle: LoreRevisionTree) -> Option<Arc<RevisionTreeInterna
     REGISTRY.get(&handle.handle_id).map(|entry| entry.clone())
 }
 
+/// Test-only helper: whether `handle` is still registered. `#[doc(hidden)]` keeps it
+/// out of the public surface, mirroring `storage::handle::immutable_for_test`.
+///
+/// `lore/tests/shutdown.rs` reads the registry directly because no verb can report on
+/// it once `lore::shutdown` has taken the runtimes down.
+#[doc(hidden)]
+pub fn is_registered_for_test(handle: LoreRevisionTree) -> bool {
+    lookup(handle).is_some()
+}
+
+/// Drain the registry, returning every `(handle_id, Arc<RevisionTreeInternal>)` pair it
+/// held. Atomic against a concurrent load, which is why shutdown takes the whole set in
+/// one pass rather than iterating.
+pub(crate) fn drain_all() -> Vec<(u64, Arc<RevisionTreeInternal>)> {
+    let mut drained = Vec::new();
+    REGISTRY.retain(|&id, internal| {
+        drained.push((id, internal.clone()));
+        false
+    });
+    drained
+}
+
+/// Drain every registry entry loaded against a storage handle the IPC connection
+/// `connection_id` opened, whether that storage handle is still open or not, for the
+/// connection-teardown cascade: a tree outlives its parent by design, so a connection that
+/// drops without closing it would hold the store for the life of the process.
+#[lore_macro::test_pub]
+pub(crate) fn drain_for_connection(connection_id: u64) -> Vec<(u64, Arc<RevisionTreeInternal>)> {
+    let mut drained = Vec::new();
+    REGISTRY.retain(|&id, internal| {
+        if internal.store_internal.connection_id == Some(connection_id) {
+            drained.push((id, internal.clone()));
+            false
+        } else {
+            true
+        }
+    });
+    drained
+}
+
 /// Remove the handle's entry from the registry, returning the `Arc` the
 /// entry held (for the caller to drive close).
+#[lore_macro::test_pub]
 pub(crate) fn unregister(handle: LoreRevisionTree) -> Option<Arc<RevisionTreeInternal>> {
     if handle.handle_id == LoreRevisionTree::INVALID.handle_id {
         return None;
@@ -169,29 +345,26 @@ pub(crate) fn unregister(handle: LoreRevisionTree) -> Option<Arc<RevisionTreeInt
 ///
 /// The synthesized context has no working-tree path — every op against the
 /// memory-based revision tree API operates only on the underlying stores.
-/// When `store` has a remote endpoint, the helper resolves the
+/// It carries the in-memory write token, since the handle exists to build
+/// revisions. When `store` has a remote endpoint, the helper resolves the
 /// per-partition `Arc<Connection>` so the context lands in the `Connected`
 /// remote state on success; a connection failure propagates as `Failed`.
 /// Absent a remote endpoint the context resolves directly to the `Offline`
 /// terminal state.
+#[lore_macro::test_pub]
 pub(crate) async fn synth_repository_context(
     store: &StoreInternal,
     repository: Partition,
 ) -> Arc<RepositoryContext> {
     let remote_result = match store.remote.as_ref() {
-        Some(endpoint) => endpoint.session_connection(repository).await,
+        Some(endpoint) => endpoint.connection(repository).await,
         None => Err(ProtocolError::from(NoRemote)),
     };
-    Arc::new(RepositoryContext::new(
-        None,
-        store.immutable.clone(),
-        store.mutable.clone(),
-        repository,
-        InstanceId::default(),
-        remote_result,
-        Arc::new(Filter::default()),
-        RepositoryFormat::Lore,
-    ))
+    Arc::new(
+        store
+            .repository_context(repository, remote_result)
+            .with_write_token(StoreInternal::in_memory_write_token()),
+    )
 }
 
 /// RAII guard protecting an in-flight op. Obtained via
@@ -199,6 +372,7 @@ pub(crate) async fn synth_repository_context(
 /// increment with the matching decrement and, when the count reaches
 /// zero, wakes any [`RevisionTreeInternal::mark_invalid_and_await`]
 /// waiter.
+#[lore_macro::test_pub]
 pub(crate) struct RevisionTreeGuard {
     internal: Arc<RevisionTreeInternal>,
 }
@@ -206,10 +380,17 @@ pub(crate) struct RevisionTreeGuard {
 impl RevisionTreeGuard {
     /// Enter an op on the revision tree behind `handle`. Returns `None`
     /// when the handle is unknown or the tree has been marked invalid.
+    #[lore_macro::test_pub]
     pub(crate) fn enter(handle: LoreRevisionTree) -> Option<Self> {
-        let internal = lookup(handle)?;
-        internal.in_flight.fetch_add(1, Ordering::AcqRel);
-        if internal.invalid.load(Ordering::Acquire) {
+        Self::join(lookup(handle)?)
+    }
+
+    /// Enter an op on `internal`, a tree an op already entered holds, as a task that op spawns
+    /// does to outlive it: no second registry lookup. Returns `None` when the tree has been
+    /// marked invalid since.
+    pub(crate) fn join(internal: Arc<RevisionTreeInternal>) -> Option<Self> {
+        internal.in_flight.fetch_add(1, Ordering::SeqCst);
+        if internal.invalid.load(Ordering::SeqCst) {
             Self::release(&internal);
             return None;
         }
@@ -221,13 +402,12 @@ impl RevisionTreeGuard {
     /// spawned work completes before this guard drops; cloning the Arc
     /// only extends the tree's teardown past the guard, not the op's
     /// in-flight counter.
+    #[lore_macro::test_pub]
     pub(crate) fn internal_clone(&self) -> Arc<RevisionTreeInternal> {
         self.internal.clone()
     }
 
     fn release(internal: &RevisionTreeInternal) {
-        // `fetch_sub` returns the previous value; previous == 1 means we just brought it to
-        // zero — wake the closer.
         if internal.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
             internal.drained.notify_waiters();
         }
@@ -237,106 +417,5 @@ impl RevisionTreeGuard {
 impl Drop for RevisionTreeGuard {
     fn drop(&mut self) {
         Self::release(&self.internal);
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod test_support {
-    //! Test-only fixture builder for [`RevisionTreeInternal`]. The
-    //! production constructor lives with the load verb; this fixture
-    //! lets the registry / guard unit tests run against a minimally-
-    //! populated value without depending on `load`.
-    //!
-    //! The fixture builds a real `Arc<StoreInternal>` via the storage
-    //! crate's `in_memory_for_tests` helper and a real `Arc<State>` /
-    //! `Arc<RepositoryContext>` via the `lore-revision` in-memory test
-    //! plumbing, so the registry tests run against the same type shape
-    //! the production load verb produces.
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::AtomicU64;
-
-    use lore_base::error::NoRemote;
-    use lore_base::types::Partition;
-    use lore_revision::filter::Filter;
-    use lore_revision::instance::InstanceId;
-    use lore_revision::metadata::Metadata;
-    use lore_revision::repository::RepositoryContext;
-    use lore_revision::repository::RepositoryFormat;
-    use lore_revision::repository::create_client_memory_stores;
-    use lore_revision::state::State;
-    use lore_transport::ProtocolError;
-    use tokio::sync::Notify;
-
-    use super::RevisionTreeInternal;
-    use crate::storage::store::StoreInternal;
-    use crate::storage::store::in_memory_for_tests;
-
-    /// Build a `RevisionTreeInternal` for tests. Uses in-memory stores so
-    /// no filesystem touch happens and no cleanup is required.
-    pub(crate) async fn new_for_testing() -> Arc<RevisionTreeInternal> {
-        let store_internal: Arc<StoreInternal> = in_memory_for_tests("revision-tree-test").await;
-        let (immutable, mutable) = create_client_memory_stores()
-            .await
-            .expect("create_client_memory_stores");
-        let repository = Partition::default();
-        let repository_context = Arc::new(RepositoryContext::new(
-            None,
-            immutable,
-            mutable,
-            repository,
-            InstanceId::default(),
-            Err(ProtocolError::from(NoRemote)),
-            Arc::new(Filter::default()),
-            RepositoryFormat::Lore,
-        ));
-        let state = Arc::new(State::new());
-        Arc::new(RevisionTreeInternal {
-            store_internal,
-            parent_storage_handle_id: 0,
-            repository,
-            repository_context,
-            state,
-            pending_metadata: parking_lot::RwLock::new(Metadata::default()),
-            in_flight: AtomicU64::new(0),
-            invalid: AtomicBool::new(false),
-            drained: Notify::new(),
-        })
-    }
-}
-
-#[cfg(test)]
-mod synth_repository_context_tests {
-    use lore_base::types::Hash;
-    use lore_base::types::Partition;
-    use lore_revision::repository::RemoteStatus;
-    use lore_revision::state::State;
-
-    use super::synth_repository_context;
-    use crate::storage::store::in_memory_for_tests;
-
-    #[tokio::test]
-    async fn synth_repository_context_round_trips_empty_state_via_zero_hash_deserialize() {
-        let store = in_memory_for_tests("synth-context-test").await;
-        let partition = Partition::from([0x77u8; 16]);
-
-        let repo_context = synth_repository_context(&store, partition).await;
-
-        State::deserialize(repo_context.clone(), Hash::default())
-            .await
-            .expect("zero hash must deserialize to an empty state");
-
-        assert!(
-            repo_context.path.is_none(),
-            "synthesized context must have no working-tree path"
-        );
-        assert_eq!(
-            repo_context.id, partition,
-            "synthesized context must carry the supplied partition"
-        );
-        assert!(
-            matches!(repo_context.remote_status().await, RemoteStatus::Offline),
-            "in-memory store has no remote, so the context must be Offline"
-        );
     }
 }

@@ -7,13 +7,18 @@ scan (--scan) setting dirty flags, and cross-operation sequences.
 All tests use --json structured output to validate event data.
 """
 
-import json
 import logging
 import os
+import shutil
 
 import pytest
-from lore_parsers import parse_jsonl, parse_status_json, parse_status_summary_json
-from test_utils import to_posix
+from lore_parsers import (
+    find_status_entry,
+    parse_jsonl,
+    parse_status_json,
+    parse_status_summary_json,
+)
+from test_utils import has_staged_anchor, to_posix
 
 from lore import Lore
 
@@ -54,31 +59,6 @@ def get_status_files_twice(repo: Lore, **kwargs) -> list[dict]:
     return second
 
 
-def find_status_entry(entries: list[dict], path: str) -> dict | None:
-    """Find a status entry by path (posix-normalized)."""
-    target = to_posix(path)
-    for entry in entries:
-        if to_posix(entry.get("path", "")) == target:
-            return entry
-    return None
-
-
-def has_staged_anchor(repo: Lore) -> bool:
-    """Check whether the repository has a staged revision."""
-    output = repo.status(json=True, offline=True)
-    zero_hash = "0" * 64
-    for line in output.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        data = event.get("data", {})
-        revision_staged = data.get("revisionStaged", "")
-        if revision_staged and revision_staged != zero_hash:
-            return True
-    return False
-
-
 # ===========================================================================
 # Task 18: file dirty API (modify/add/delete/dir/move/copy)
 # ===========================================================================
@@ -108,6 +88,44 @@ def test_dirty_modify(new_lore_repo):
     assert entry is not None, "file.txt should appear in status"
     assert entry["flagDirty"] is True, "file.txt should be flagDirty"
     assert entry["flagStaged"] is False, "file.txt should not be flagStaged"
+
+
+@pytest.mark.own_vfs("reads the marks a dirty walk leaves from a plain status, where a status on a virtual instance always scans")
+@pytest.mark.smoke
+def test_dirty_check_dirty_leaves_files_a_sync_wrote_unmarked(new_lore_repo):
+    """--check-dirty leaves a file a sync wrote unmarked and clears the mark it carried, and
+    marks a file written after the sync at its committed size. A dry run clears nothing."""
+    repo: Lore = new_lore_repo()
+
+    repo.write_files({"synced.txt": "first\n", "edited.txt": "first\n"})
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+    repo.write_files({"synced.txt": "second\n", "edited.txt": "second\n"})
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    repo.sync(revision="@1", offline=True)
+    repo.dirty("synced.txt", offline=True)
+    assert find_status_entry(get_status_files(repo), "synced.txt") is not None, (
+        "synced.txt should be marked before the check"
+    )
+    repo.write_files({"edited.txt": "third\n"})
+
+    repo.check_dirty("synced.txt", dry_run=True, offline=True)
+    assert find_status_entry(get_status_files(repo), "synced.txt") is not None, (
+        "synced.txt should stay marked after a dry run"
+    )
+
+    repo.check_dirty(["synced.txt", "edited.txt"], offline=True)
+
+    entries = get_status_files(repo)
+    assert find_status_entry(entries, "synced.txt") is None, (
+        f"synced.txt matches its modified-time record and should be unmarked, got: {entries}"
+    )
+    edited = find_status_entry(entries, "edited.txt")
+    assert edited is not None and edited["flagDirty"] is True, (
+        f"edited.txt was written after the sync and should be marked, got: {entries}"
+    )
 
 
 @pytest.mark.smoke
@@ -228,6 +246,122 @@ def test_dirty_move(new_lore_repo):
 
 
 @pytest.mark.smoke
+def test_dirty_move_of_uncommitted_source_stays_add(new_lore_repo):
+    """A `file dirty move` whose source is not in the revision state reports
+    the destination as action=add with no fromPath, in both a plain status and
+    a `status --scan`.
+
+    The source was never recorded in a commit — it exists only as a dirty add —
+    so there is nothing to move from: the destination inherits the add instead
+    of becoming a move, and --scan retains that add.
+    """
+    repo: Lore = new_lore_repo()
+
+    with repo.open_file("base.txt", "w+") as f:
+        f.write("base\n")
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    # old.txt is only ever a dirty add, never recorded in a commit
+    with repo.open_file("old.txt", "w+") as f:
+        f.write("movable content\n")
+    repo.dirty("old.txt", offline=True)
+
+    pre_move = find_status_entry(get_status_files(repo), "old.txt")
+    assert pre_move is not None, "old.txt should appear in status as a dirty add"
+    assert pre_move["action"] == "add", (
+        f"old.txt should be action=add before the move, got {pre_move['action']!r}"
+    )
+
+    # Rename on disk, then notify Lore of the move
+    os.rename(
+        os.path.join(repo.path, "old.txt"),
+        os.path.join(repo.path, "new.txt"),
+    )
+    repo.dirty_move("old.txt", "new.txt", offline=True)
+
+    # Status without --scan: still an add, with no move provenance
+    entries = get_status_files(repo)
+    entry = find_status_entry(entries, "new.txt")
+    assert entry is not None, "new.txt should appear in status before scan"
+    assert entry["action"] == "add", (
+        "moving a source that is not in the revision state keeps it an add; "
+        f"got action={entry['action']!r} for new.txt"
+    )
+    assert entry.get("fromPath", "") == "", (
+        "new.txt should carry no move provenance, "
+        f"got fromPath={entry.get('fromPath')!r}"
+    )
+    assert entry["flagDirty"] is True, "new.txt should be flagDirty before scan"
+    assert find_status_entry(entries, "old.txt") is None, (
+        "the vacated source path must not appear before scan"
+    )
+
+    # Status with --scan: the add is retained
+    scanned = get_status_files(repo, scan=True)
+    scanned_entry = find_status_entry(scanned, "new.txt")
+    assert scanned_entry is not None, "new.txt should appear in status after scan"
+    assert scanned_entry["action"] == "add", (
+        f"--scan must retain the add; got action={scanned_entry['action']!r} for new.txt"
+    )
+    assert scanned_entry.get("fromPath", "") == "", (
+        "--scan must not invent move provenance, "
+        f"got fromPath={scanned_entry.get('fromPath')!r}"
+    )
+    assert scanned_entry["flagDirty"] is True, (
+        "new.txt should stay flagDirty after scan"
+    )
+    assert find_status_entry(scanned, "old.txt") is None, (
+        "the vacated source path must not reappear after scan"
+    )
+
+
+@pytest.mark.smoke
+def test_dirty_move_scan_without_prior_status(new_lore_repo):
+    """A file committed at its old path, renamed on disk and marked with
+    `file dirty move`, is reported by `status --scan` as action=move with
+    fromPath=source rather than as a delete of the source plus an add of the
+    destination.
+
+    The scan is the first status run on the working tree, so the filesystem
+    reconciliation has to pick the move up from the dirty marking alone
+    instead of from state a preceding plain status already reported.
+    """
+    repo: Lore = new_lore_repo()
+
+    with repo.open_file("old.txt", "w+") as f:
+        f.write("movable content\n")
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    # Rename on disk, then notify Lore of the move
+    os.rename(
+        os.path.join(repo.path, "old.txt"),
+        os.path.join(repo.path, "new.txt"),
+    )
+    repo.dirty_move("old.txt", "new.txt", offline=True)
+
+    # No plain status in between: --scan is the first status of the tree
+    scanned = get_status_files(repo, scan=True)
+    entry = find_status_entry(scanned, "new.txt")
+    assert entry is not None, "new.txt should appear in status after scan"
+    assert entry["action"] == "move", (
+        "--scan must report the dirty move as a move, not an add; "
+        f"got action={entry['action']!r} for new.txt"
+    )
+    assert to_posix(entry.get("fromPath", "")) == "old.txt", (
+        "--scan must preserve the move provenance; "
+        f"got fromPath={entry.get('fromPath')!r} for new.txt"
+    )
+    assert entry["flagDirty"] is True, "new.txt should be flagDirty after scan"
+    assert find_status_entry(scanned, "old.txt") is None, (
+        "--scan must not report the move source as a separate delete entry; "
+        "a move must not degrade into delete + add"
+    )
+
+
+@pytest.mark.own_vfs("marks a copy the working tree does not hold and reads it from a plain status, where a status on a virtual clone always scans, its provider's diff being exact")
+@pytest.mark.smoke
 def test_dirty_copy(new_lore_repo):
     """Mark a file as dirty-copied and verify status."""
     repo: Lore = new_lore_repo()
@@ -268,6 +402,32 @@ def test_dirty_ignore(new_lore_repo):
     entries = get_status_files(repo)
     ghost_entry = find_status_entry(entries, "ghost.txt")
     assert ghost_entry is None, "ghost.txt should not appear"
+
+
+@pytest.mark.smoke
+def test_dirty_ignore_in_a_directory_that_does_not_exist(new_lore_repo):
+    """A named path in a directory neither the tree nor the disk holds marks nothing.
+
+    Reaching the path means walking down to where it would be added, and the directories that
+    lead there must be created only where something is actually added below them. Marked
+    alongside a real change, so the state is serialized and anything spurious is kept.
+    """
+    repo: Lore = new_lore_repo()
+
+    with repo.open_file("base.txt", "w+") as f:
+        f.write("base\n")
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    with repo.open_file("base.txt", "w+") as f:
+        f.write("modified\n")
+    repo.dirty(["base.txt", os.path.join("ghost_dir", "ghost.txt")], offline=True)
+
+    entries = get_status_files(repo)
+    paths = sorted(entry.get("path") for entry in entries)
+    assert paths == ["base.txt"], (
+        f"Expected only the real change marked, got: {entries}"
+    )
 
 
 # ===========================================================================
@@ -820,6 +980,7 @@ def test_stage_scan_stages_without_dirty(new_lore_repo):
     assert entry["flagStaged"] is True
 
 
+@pytest.mark.own_vfs("tests what a scan of an ordinary working tree finds and forgets, where a virtual clone tracks every write itself")
 @pytest.mark.smoke
 def test_stage_default_only_stages_dirty(new_lore_repo):
     """stage (default) only stages dirty-marked files, ignores unmarked changes."""
@@ -1072,6 +1233,49 @@ def test_dirty_add_in_new_directory(new_lore_repo):
 
 
 @pytest.mark.smoke
+def test_commit_of_a_directory_replacing_a_file_marked_deleted(new_lore_repo):
+    """A file replaced by a directory holding a file, the path marked dirty and staged by name,
+    commits as the directory with its file, after which status is clean."""
+    repo: Lore = new_lore_repo()
+    repo.write_files({"existing.txt": "base\n", "replaced.txt": "file\n"})
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    repo.remove_file("replaced.txt")
+    repo.make_dirs("replaced.txt")
+    repo.write_files({"replaced.txt/x.txt": b"below\n"})
+    repo.dirty("replaced.txt", offline=True)
+    repo.stage("replaced.txt", offline=True)
+    repo.commit(offline=True)
+
+    assert get_status_files(repo) == []
+    assert get_status_files_twice(repo, scan=True) == []
+    assert repo.file_info("replaced.txt/x.txt", offline=True)
+
+
+@pytest.mark.smoke
+def test_stage_named_nested_path_survives_commit(new_lore_repo):
+    """staging a new file by name creates its ancestors, which the commit has to keep."""
+    repo: Lore = new_lore_repo()
+
+    with repo.open_file("existing.txt", "w+") as f:
+        f.write("base\n")
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    repo.make_dirs("new_dir/sub_dir")
+    with repo.open_file("new_dir/sub_dir/new_file.txt", "w+") as f:
+        f.write("new content\n")
+
+    # Named rather than scanned, so the ancestors are created to host the target.
+    repo.stage("new_dir/sub_dir/new_file.txt", offline=True)
+    repo.commit(offline=True)
+
+    committed = repo.file_info("new_dir/sub_dir/new_file.txt", offline=True)
+    assert committed, "a staged file under a new directory must survive the commit"
+
+
+@pytest.mark.smoke
 def test_dirty_nonexistent_path_ignored(new_lore_repo):
     """file dirty on a path that doesn't exist on disk or in state is ignored."""
     repo: Lore = new_lore_repo()
@@ -1116,6 +1320,7 @@ def test_dirty_ignored_path_skipped(new_lore_repo):
     assert entry is None, "file under ignored path should be skipped"
 
 
+@pytest.mark.own_vfs("tests what a scan of an ordinary working tree finds and forgets, where a virtual clone tracks every write itself")
 @pytest.mark.smoke
 def test_commit_excludes_dirty_only_node(new_lore_repo):
     """Dirty-only nodes must not change the committed revision.
@@ -1350,6 +1555,7 @@ def test_sync_with_stale_dirty_flag(new_lore_repo):
         assert f.read() == "v2 longer content\n"
 
 
+@pytest.mark.own_vfs("tests what a scan of an ordinary working tree finds and forgets, where a virtual clone tracks every write itself")
 @pytest.mark.smoke
 def test_status_reset_clears_tracked_state(new_lore_repo):
     """--reset drops the existing tracked state before computing status.
@@ -2313,22 +2519,25 @@ def remove_view_filter(repo: Lore) -> None:
         os.remove(view_path)
 
 
+@pytest.mark.own_vfs("reads the marks a dirty walk leaves through --check-dirty, which a status on a virtual clone replaces with a scan")
 @pytest.mark.smoke
 def test_dirty_delete_respects_view_filter(new_lore_repo):
     """A dirty-delete of a directory must not mark view-filtered descendants.
 
-    Regression guard for the carry-forward dirty recursion: a view pattern like
-    `/Templates/*` excludes the *contents* of `Templates` but not the directory
-    node itself, so `dirty Templates` would previously recurse the whole subtree
-    and mark every (filtered) child as a dirty-delete in the staged anchor.
+    Regression guard for the carry-forward dirty recursion: the view names
+    `Templates` with `!/Templates/` and excludes its *contents* with
+    `/Templates/*`, so the directory is in view while everything below it is
+    not, and `dirty Templates` must not recurse the subtree and mark every
+    (filtered) child as a dirty-delete in the staged anchor.
 
     The marking is hidden by the view (and a fresh scan would re-derive the
     on-disk deletion regardless), so it is observed with `--check-dirty` after
     removing the view: that only re-examines nodes already marked dirty in the
     staged anchor, so the dirty-delete count reflects exactly what the recursion
-    wrote. With the fix only the `Templates` directory node is marked, so the
-    summary reports a single delete; without it, every filtered descendant
-    (`a.txt`, `sub`, `sub/b.txt`) would inflate the count.
+    wrote. The view names `Templates`, so the working tree holds it whatever it
+    holds, and only the `Templates` directory node is marked: the summary reports
+    a single delete. Without the fix, every filtered descendant (`a.txt`, `sub`,
+    `sub/b.txt`) would inflate the count.
     """
     repo: Lore = new_lore_repo()
 
@@ -2343,8 +2552,8 @@ def test_dirty_delete_respects_view_filter(new_lore_repo):
     repo.stage(scan=True, offline=True)
     repo.commit(offline=True)
 
-    # View excludes the contents of Templates but not the Templates node itself.
-    write_view_filter(repo, ["/Templates/*"])
+    # View names Templates and excludes its contents.
+    write_view_filter(repo, ["!/Templates/", "/Templates/*"])
 
     # Remove the now-filtered subtree from disk and mark the directory dirty,
     # reproducing the phantom dirty-delete of a view-only directory. With it
@@ -2361,8 +2570,8 @@ def test_dirty_delete_respects_view_filter(new_lore_repo):
     summary = parse_status_summary_json(output)
     assert summary is not None, "check-dirty must emit a repositoryStatusSummary event"
     assert summary["deletes"] == 1, (
-        "only the Templates directory node should be marked dirty-delete; "
-        f"filtered descendants must not be carried forward, got: {summary}"
+        "only the Templates directory node, which the view names, should be marked "
+        f"dirty-delete; filtered descendants must not be carried forward, got: {summary}"
     )
 
     # And none of the filtered descendants should appear as dirty entries.
@@ -2575,6 +2784,181 @@ def test_dirty_partial_commit_keeps_uncommitted_adds(new_lore_repo):
 
 
 @pytest.mark.smoke
+def test_dirty_sequential_single_file_commits_keep_uncommitted_adds(new_lore_repo):
+    """Dirty-added files keep their add classification while sibling adds are
+    committed one at a time.
+
+    Every new file is flagged dirty in a single `dirty` call, then committed one
+    at a time (`stage` a single file, then `commit`). Files sit both directly in
+    the repository root and under a brand-new subdirectory of an
+    already-committed directory, so an uncommitted new file's parent chain runs
+    through a committed ancestor. After each single-file commit, a plain status
+    (no rescan) must report every not-yet-committed file as a dirty add -- never
+    demoted to a modify and never with the dirty flag cleared -- and each
+    committed file must drop out of status.
+    """
+    repo: Lore = new_lore_repo()
+
+    # Base revision so the root and `existing/` already hold committed content;
+    # the new files below are added alongside already-tracked nodes.
+    repo.write_files(
+        {
+            "existing/base_one.bin": os.urandom(64),
+            "existing/base_two.bin": os.urandom(64),
+        }
+    )
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    # Sibling adds in the repository root plus a brand-new subdirectory of the
+    # committed `existing/` directory, so some new files sit under a committed
+    # ancestor.
+    new_files = [f"root_add_{i:02d}.bin" for i in range(8)] + [
+        f"existing/added/sub_add_{i:02d}.bin" for i in range(4)
+    ]
+    repo.write_files({name: os.urandom(64) for name in new_files})
+
+    # Flag every new file through a single dirty call (not status --scan).
+    repo.dirty(new_files, offline=True)
+
+    def dirty_files(**kwargs) -> dict[str, dict]:
+        return {
+            to_posix(e["path"]): e
+            for e in get_status_files(repo, **kwargs)
+            if e.get("type") == "file"
+        }
+
+    new_posix = {to_posix(p) for p in new_files}
+
+    # Every new file starts life as a dirty add.
+    initial = dirty_files()
+    assert set(initial) == new_posix, (
+        f"dirty + status should report exactly the new files, got {sorted(initial)}"
+    )
+    for p in new_files:
+        entry = initial[to_posix(p)]
+        assert entry["action"] == "add", f"{p} should start as a dirty add: {entry}"
+        assert entry["flagDirty"] is True, f"{p} should start dirty: {entry}"
+
+    # Commit one file at a time in a deliberately non-sorted order, interleaving
+    # the two placements, so the committed file is rarely the lexicographically
+    # first remaining sibling and the new subdirectory is created mid-sequence.
+    commit_order = [
+        "root_add_03.bin",
+        "existing/added/sub_add_01.bin",
+        "root_add_00.bin",
+        "root_add_07.bin",
+        "existing/added/sub_add_03.bin",
+        "root_add_01.bin",
+        "root_add_05.bin",
+        "existing/added/sub_add_00.bin",
+        "root_add_02.bin",
+        "root_add_06.bin",
+        "existing/added/sub_add_02.bin",
+        "root_add_04.bin",
+    ]
+    assert set(commit_order) == set(new_files), (
+        "commit_order must cover every new file exactly once"
+    )
+
+    committed: set[str] = set()
+    for path in commit_order:
+        # Stage exactly one file (scan=False) then commit.
+        repo.stage([path], offline=True)
+        repo.commit(offline=True)
+        committed.add(to_posix(path))
+        remaining = new_posix - committed
+
+        # Plain status (no rescan): the remaining adds must survive the commit.
+        after = dirty_files()
+        assert set(after) == remaining, (
+            f"after committing {path}, plain status should report exactly the "
+            f"still-uncommitted new files {sorted(remaining)}, got {sorted(after)}"
+        )
+        for p in remaining:
+            entry = after[p]
+            assert entry["action"] == "add", (
+                f"committing {path} demoted uncommitted new file {p} from add to "
+                f"{entry['action']!r}: {entry}"
+            )
+            assert entry["flagDirty"] is True, (
+                f"committing {path} cleared the dirty flag on still-uncommitted "
+                f"new file {p}: {entry}"
+            )
+
+    # Every new file is committed: status must be clean of them.
+    assert dirty_files() == {}, (
+        "all new files committed one at a time; status should report none of them"
+    )
+
+    repo.repository_verify(offline=True)
+
+
+@pytest.mark.smoke
+def test_dirty_add_under_dirtied_committed_dir_keeps_add_on_partial_commit(
+    new_lore_repo,
+):
+    """New files added directly inside an already-committed directory keep their
+    add classification when one of them is committed, even when that committed
+    directory is itself flagged dirty alongside the new files.
+
+    A directory is committed so it exists in the revision. New files are then
+    created directly inside it and flagged dirty in a single `dirty` call
+    together with the directory itself. Status reports every new file as a dirty
+    add. After staging and committing exactly one of those files, a plain status
+    must still report each remaining new file as a dirty add -- never
+    reclassified to keep or modify, and never with the dirty flag cleared.
+    """
+    repo: Lore = new_lore_repo()
+
+    # Commit a directory so it exists in the revision.
+    repo.write_files({"folder/seed.bin": os.urandom(32)})
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    # New files directly inside the committed directory, flagged dirty in one
+    # call together with the committed directory itself.
+    new_files = [f"folder/added_{i:02d}.bin" for i in range(6)]
+    repo.write_files({name: os.urandom(64) for name in new_files})
+    repo.dirty(new_files + ["folder"], offline=True)
+
+    def dirty_adds(**kwargs) -> dict[str, dict]:
+        return {
+            to_posix(e["path"]): e
+            for e in get_status_files(repo, **kwargs)
+            if e.get("type") == "file"
+        }
+
+    new_posix = {to_posix(p) for p in new_files}
+
+    # Every new file starts as a dirty add.
+    initial = dirty_adds()
+    for p in new_files:
+        entry = initial.get(to_posix(p))
+        assert entry is not None and entry["action"] == "add", (
+            f"{p} should start as a dirty add: {entry}"
+        )
+
+    # Commit exactly one of the new files.
+    repo.stage([new_files[0]], offline=True)
+    repo.commit(offline=True)
+
+    # Every still-uncommitted new file must remain a dirty add.
+    remaining = new_posix - {to_posix(new_files[0])}
+    after = dirty_adds()
+    for p in sorted(remaining):
+        entry = after.get(p)
+        assert entry is not None, f"{p} dropped from status after a partial commit"
+        assert entry["action"] == "add", (
+            f"partial commit reclassified uncommitted new file {p} from add to "
+            f"{entry['action']!r}: {entry}"
+        )
+        assert entry["flagDirty"] is True, f"{p} should remain dirty: {entry}"
+
+    repo.repository_verify(offline=True)
+
+
+@pytest.mark.smoke
 def test_dirty_add_repeated_is_idempotent(new_lore_repo):
     """Marking the same added files dirty twice reports the same nodes both
     times, in plain status and under --check-dirty.
@@ -2631,3 +3015,283 @@ def test_dirty_add_repeated_is_idempotent(new_lore_repo):
     repo.dirty(added, offline=True)
     check("second dirty, plain status")
     check("second dirty, --check-dirty", check_dirty=True)
+
+
+@pytest.mark.own_vfs("tests what a scan of an ordinary working tree finds and forgets, where a virtual clone tracks every write itself")
+@pytest.mark.smoke
+def test_scan_answers_from_recorded_mtime_after_commit(new_lore_repo):
+    """A commit reads and hashes every file it commits, and records the modified time it
+    read each at. The next scan must answer from those times: a repository that has just
+    been committed has nothing left to measure.
+
+    Without the recording the scan re-hashes the whole tree to reach the answer the commit
+    already had, which the summary reports as a hash check per file.
+    """
+    repo: Lore = new_lore_repo()
+
+    file_count = 8
+    for index in range(file_count):
+        with repo.open_file(f"recorded{index}.bin", "w+b") as f:
+            f.write(os.urandom(4096))
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    summary = parse_status_summary_json(repo.status(scan=True, json=True, offline=True))
+    assert summary is not None, "scan must emit a repositoryStatusSummary event"
+    assert summary["hashChecks"] == 0, (
+        f"a scan straight after a commit must measure no file, got {summary}"
+    )
+    assert summary["mtimeMatches"] == file_count, (
+        f"every committed file should be answered by its recorded time, got {summary}"
+    )
+    assert summary["modifies"] == 0, summary
+
+
+@pytest.mark.own_vfs("tests what a scan of an ordinary working tree finds and forgets, where a virtual clone tracks every write itself")
+@pytest.mark.smoke
+def test_scan_hashes_a_same_size_edit(new_lore_repo):
+    """An edit that keeps the file's size cannot be settled by the size comparison, so the
+    scan has to measure the content against the node to tell it from an untouched file.
+
+    Asserting the hash check happened is what separates this from a size-changing edit,
+    which any comparison would catch.
+    """
+    repo: Lore = new_lore_repo()
+
+    file_count = 8
+    for index in range(file_count):
+        with repo.open_file(f"sized{index}.bin", "w+b") as f:
+            f.write(os.urandom(4096))
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    with repo.open_file("sized3.bin", "w+b") as f:
+        f.write(os.urandom(4096))
+
+    output = repo.status(scan=True, json=True, offline=True)
+    entry = find_status_entry(parse_status_json(output), "sized3.bin")
+    assert entry is not None, "a same-size edit must be reported by the scan"
+    assert entry["flagDirty"] is True, entry
+
+    summary = parse_status_summary_json(output)
+    assert summary is not None, "scan must emit a repositoryStatusSummary event"
+    assert summary["modifies"] == 1, summary
+    assert summary["hashChecks"] == 1, (
+        f"the edited file must be measured, not decided by size, got {summary}"
+    )
+    assert summary["mtimeMatches"] == file_count - 1, (
+        f"the untouched files should still be answered by recorded time, got {summary}"
+    )
+
+
+@pytest.mark.own_vfs("tests what a scan of an ordinary working tree finds and forgets, where a virtual clone tracks every write itself")
+@pytest.mark.smoke
+def test_scan_records_mtime_after_hash_check(new_lore_repo):
+    """A file restored to its committed content has a new modified time, so the recorded
+    one no longer vouches for it and the scan measures it. Establishing the match is what
+    lets the scan record the new time, so the next scan answers without measuring again.
+
+    Without that recording the file is measured on every scan for as long as it is neither
+    written nor committed.
+    """
+    repo: Lore = new_lore_repo()
+
+    original = os.urandom(4096)
+    with repo.open_file("reverted.bin", "w+b") as f:
+        f.write(original)
+    with repo.open_file("untouched.bin", "w+b") as f:
+        f.write(os.urandom(4096))
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    # Same size, different content, then the committed bytes back again. The content
+    # matches the node once more but the modified time has moved on twice.
+    with repo.open_file("reverted.bin", "w+b") as f:
+        f.write(os.urandom(4096))
+    with repo.open_file("reverted.bin", "w+b") as f:
+        f.write(original)
+
+    output = repo.status(scan=True, json=True, offline=True)
+    assert find_status_entry(parse_status_json(output), "reverted.bin") is None, (
+        "a file restored to its committed content is not a change"
+    )
+    summary = parse_status_summary_json(output)
+    assert summary is not None, "scan must emit a repositoryStatusSummary event"
+    assert summary["hashChecks"] == 1, (
+        f"the restored file must be measured to establish the match, got {summary}"
+    )
+
+    summary = parse_status_summary_json(repo.status(scan=True, json=True, offline=True))
+    assert summary["hashChecks"] == 0, (
+        f"the established match must be recorded, sparing the next scan, got {summary}"
+    )
+    assert summary["mtimeMatches"] == 2, summary
+
+
+def write_random_files(repo: Lore, prefix: str, count: int):
+    for index in range(count):
+        with repo.open_file(f"{prefix}{index}.bin", "w+b") as f:
+            f.write(os.urandom(4096))
+
+
+def assert_scan_answers_from_records(repo: Lore, file_count: int):
+    """A scan of `repo` hashes nothing: the instance's records answer for every file."""
+    summary = parse_status_summary_json(repo.status(scan=True, json=True, offline=True))
+    assert summary["hashChecks"] == 0, summary
+    assert summary["mtimeMatches"] >= file_count, summary
+    assert summary["modifies"] == 0, summary
+
+
+@pytest.mark.own_vfs("counts the hash checks and modified-time matches a scan of an ordinary working tree makes, where a virtual clone's status diffs by address")
+@pytest.mark.smoke
+def test_scan_answers_from_instance_records(new_lore_repo):
+    """The modified times a commit records live in the instance's own `.lore/records/`, so the
+    next scan answers from them.
+    """
+    repo: Lore = new_lore_repo()
+    file_count = 8
+    write_random_files(repo, "recorded", file_count)
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    assert_scan_answers_from_records(repo, file_count)
+    records = os.path.join(repo.dot_path(), "records")
+    shards = [name for name in os.listdir(records) if name != "no-store"]
+    assert shards, "the instance's records are written to its dot directory"
+    for shard in shards:
+        with open(os.path.join(records, shard), "rb") as f:
+            assert f.read(4) == b"LOMT", shard
+
+
+@pytest.mark.own_vfs("counts the hash checks and modified-time matches a scan of an ordinary working tree makes, where a virtual clone's status diffs by address")
+@pytest.mark.smoke
+def test_clone_and_sync_record_times_in_the_instance(new_lore_repo):
+    """A clone records the times of the files it writes in the new instance's records, and so
+    does a sync, so the scan after either hashes nothing.
+    """
+    repo: Lore = new_lore_repo()
+    file_count = 8
+    write_random_files(repo, "cloned", file_count)
+    repo.stage(scan=True, offline=True)
+    repo.commit("Seed", offline=True)
+    repo.push()
+
+    clone = repo.clone()
+    assert os.path.exists(os.path.join(clone.dot_path(), "records", "no-store"))
+    assert_scan_answers_from_records(clone, file_count)
+
+    write_random_files(repo, "cloned", file_count)
+    write_random_files(repo, "synced", file_count)
+    repo.stage(scan=True, offline=True)
+    repo.commit("Change", offline=True)
+    repo.push()
+
+    clone.sync()
+    assert_scan_answers_from_records(clone, 2 * file_count)
+
+
+@pytest.mark.own_vfs("copies an instance's directory, where a virtual clone keeps its .lore outside its mount")
+@pytest.mark.smoke
+def test_a_copied_instance_answers_from_the_records_it_carries(new_lore_repo, scratch_dir):
+    """A copy of an instance's directory that keeps modification times carries records that
+    describe its files, so its first scan hashes nothing.
+    """
+    repo: Lore = new_lore_repo()
+    file_count = 8
+    write_random_files(repo, "copied", file_count)
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
+
+    copy_path = scratch_dir("copy")
+    shutil.copytree(repo.path, copy_path, copy_function=shutil.copy2)
+    copy = Lore(
+        base_env=repo.base_env,
+        remote_path=repo.remote_path,
+        remote_url=repo.remote,
+        lore_executable_path=repo.lore_executable_path,
+        path=str(copy_path),
+        name=repo.name,
+        create_repo=False,
+        created_paths=repo.created_paths,
+        environment_vars=repo.environment_vars,
+    )
+    assert_scan_answers_from_records(copy, file_count)
+
+
+@pytest.mark.own_vfs("counts the hash checks and modified-time matches a scan of an ordinary working tree makes, where a virtual clone's status diffs by address")
+@pytest.mark.smoke
+def test_sync_drops_the_marker_of_a_path_it_rewrites_by_the_instance_records(new_lore_repo):
+    """A sync that rewrites a path a scan marked drops the marker against the time it recorded
+    in the instance's records, and the next scan answers from them.
+    """
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Initial commit", {"rewritten.txt": "one\n", "kept.txt": "kept\n"})
+    clone = repo.clone()
+    assert os.path.exists(os.path.join(clone.dot_path(), "records", "no-store"))
+
+    clone.remove_file("rewritten.txt")
+    clone.status(scan=True)
+    assert _dirty_entries(clone) == [("rewritten.txt", "file", "delete")], (
+        "setup: the scan must mark the deletion"
+    )
+
+    repo.write_commit_push("Change", {"rewritten.txt": "two\n"})
+    clone.sync()
+
+    with clone.open_file("rewritten.txt", "r") as input_file:
+        assert input_file.read() == "two\n", "the sync must rewrite the file"
+    assert _dirty_entries(clone) == [], "the sync must drop the marker of what it rewrote"
+    assert_scan_answers_from_records(clone, 2)
+
+
+@pytest.mark.smoke
+def test_switch_drops_the_dirty_markers_of_what_it_restores(new_lore_repo):
+    """A switch that restores what a scan recorded as deleted leaves no marker on
+    it, and keeps the marker of each local change it leaves in place."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push(
+        "Initial commit",
+        {
+            "restored.txt": "one\n",
+            "edited.txt": "edited\n",
+            "folder/changed.txt": "one\n",
+            "folder/missing.txt": "missing\n",
+        },
+    )
+    repo.branch_create("feature")
+    repo.write_commit_push(
+        "Change on feature", {"restored.txt": "two\n", "folder/changed.txt": "two\n"}
+    )
+    repo.branch_switch("main")
+
+    repo.remove_file("restored.txt")
+    # Same size, so only the content tells it apart.
+    repo.write_files({"edited.txt": "EDITED\n"})
+    repo.rmtree("folder")
+    repo.status(scan=True)
+    assert _dirty_entries(repo) == [
+        ("edited.txt", "file", "keep"),
+        ("folder", "directory", "delete"),
+        ("restored.txt", "file", "delete"),
+    ], "setup: the scan must mark every change"
+
+    repo.branch_switch("feature")
+
+    with repo.open_file("restored.txt", "r") as input_file:
+        assert input_file.read() == "two\n", "the switch must restore the file"
+    with repo.open_file("folder/changed.txt", "r") as input_file:
+        assert input_file.read() == "two\n", "the switch must restore the folder"
+    assert _dirty_entries(repo) == [
+        ("edited.txt", "file", "keep"),
+        ("folder/missing.txt", "file", "delete"),
+    ], "only the local changes the switch left in place may stay marked"
+
+
+def _dirty_entries(repo: Lore) -> list[tuple[str, str, str]]:
+    """The dirty entries a plain status reports, sorted: status streams its entries in no set
+    order."""
+    return sorted(
+        (to_posix(entry["path"]), entry.get("type"), entry.get("action"))
+        for entry in get_status_files(repo)
+        if entry.get("flagDirty")
+    )

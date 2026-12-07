@@ -41,7 +41,11 @@ def notification_subscribe(
     logger.info(f"Starting notification subscribe: {' '.join(command_args)}")
 
     process = subprocess.Popen(
-        command_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        command_args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=repo.sandboxed_env(),
     )
 
     collected_output = ""
@@ -90,6 +94,10 @@ def subscribe_and_wait_listening(executor, repo: Lore, timeout: int, expected_me
 
 
 @pytest.mark.smoke
+@pytest.mark.runs_in_process(
+    "a relayed subscription delivers to the subscribe call's connection, which closes "
+    "when the call returns"
+)
 class TestNotifications:
     def test_branch_archive_event(
         self,
@@ -167,3 +175,32 @@ class TestNotifications:
             notification_output = notification_future.result()
 
         assert "Branch created" in notification_output
+
+    def test_repository_renamed_event(
+        self,
+        new_lore_repo,
+    ):
+        """A rename notifies with both names, and a repeat of it, which finds the
+        new name already in place, with the new name alone."""
+        repo: Lore = new_lore_repo("repository_renamed_test")
+        new_name = f"{repo.name}-renamed"
+        after_rename = f": {repo.name} -> {new_name}\n"
+        after_repeat = f": {new_name}\n"
+
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            notification_future = subscribe_and_wait_listening(
+                executor, repo, 30, [after_rename, after_repeat]
+            )
+
+            repo.repository_rename(new_name)
+            repo.repository_rename(new_name)
+
+            notification_output = notification_future.result()
+
+        renamed = [
+            line[len("Repository renamed by ") :]
+            for line in notification_output.splitlines(keepends=True)
+            if line.startswith("Repository renamed by ")
+        ]
+        assert any(line.endswith(after_rename) for line in renamed), renamed
+        assert any(line.endswith(after_repeat) for line in renamed), renamed

@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use lore_revision::cluster::peer::Locality;
 use lore_revision::cluster::peer::PeerInfo;
+use lore_revision::cluster::self_address::SelfAddress;
 use lore_revision::cluster::topology::RefreshLoopError;
 use lore_revision::cluster::topology::Topology;
 use lore_telemetry::InstrumentProvider;
@@ -15,6 +16,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::Histogram;
 use rs_consul::ConsulError;
 use rs_consul::GetServiceNodesRequest;
+use rs_consul::ServiceNode;
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::Receiver;
@@ -23,7 +25,6 @@ use tokio::time::MissedTickBehavior;
 use tracing::debug;
 use tracing::instrument;
 use tracing::warn;
-use urlencoding::encode;
 
 use crate::consul::ConsulClient;
 
@@ -59,7 +60,7 @@ struct PeerDiscoveryInstruments {
 pub struct ServicePeerDiscoveryBuilder {
     consul_client: Box<dyn ConsulClient + Send + Sync>,
     service_name: String,
-    ignore_address: Option<String>,
+    self_address: Option<SelfAddress>,
     poll_interval: Option<Duration>,
 }
 
@@ -68,7 +69,7 @@ impl ServicePeerDiscoveryBuilder {
         Self {
             consul_client,
             service_name,
-            ignore_address: None,
+            self_address: None,
             poll_interval: None,
         }
     }
@@ -94,9 +95,7 @@ impl ServicePeerDiscoveryBuilder {
             instruments,
             consul_client: self.consul_client,
             service_name: self.service_name,
-            address_filter: self.ignore_address.as_ref().map(|ignore_address| {
-                encode(&format!("Node.Address != \"{ignore_address}\"")).into_owned()
-            }),
+            self_address: self.self_address,
             refresh_semaphore: Semaphore::new(1),
             peers_updated_broadcaster,
             poll_interval: self
@@ -105,8 +104,11 @@ impl ServicePeerDiscoveryBuilder {
         }
     }
 
-    pub fn with_ignore_address(mut self, address: String) -> Self {
-        self.ignore_address = Some(address);
+    /// Leaves out the discovered service instance whose address and port are `self_address`.
+    /// The address matched is the service address, or the node address when the service
+    /// registers none.
+    pub fn with_self_address(mut self, self_address: SelfAddress) -> Self {
+        self.self_address = Some(self_address);
         self
     }
 
@@ -122,7 +124,7 @@ pub struct ServicePeerDiscovery {
 
     consul_client: Box<dyn ConsulClient + Send + Sync>,
     service_name: String,
-    address_filter: Option<String>,
+    self_address: Option<SelfAddress>,
 
     refresh_semaphore: Semaphore,
     peers_updated_broadcaster: Sender<HashSet<PeerInfo>>,
@@ -144,13 +146,14 @@ impl ServicePeerDiscovery {
                 service: &self.service_name,
                 near: None,
                 passing: true,
-                filter: self.address_filter.as_deref(),
+                filter: None,
             };
             self.consul_client
                 .get_service_nodes(request, None)
                 .await?
                 .response
                 .drain(..)
+                .filter(|node| !self.is_self(node))
                 .map(|node| PeerInfo {
                     metric_id: format!("consul_node_{}", node.node.id),
                     id: node.node.id,
@@ -166,6 +169,20 @@ impl ServicePeerDiscovery {
         }
 
         Ok(())
+    }
+
+    /// Whether `node` is this server: its service port and its service address, or its node
+    /// address when the service registers none, match `self_address`.
+    fn is_self(&self, node: &ServiceNode) -> bool {
+        let Some(self_address) = &self.self_address else {
+            return false;
+        };
+        let address = if node.service.address.is_empty() {
+            &node.node.address
+        } else {
+            &node.service.address
+        };
+        self_address.matches(address, node.service.port)
     }
 }
 
@@ -197,88 +214,5 @@ impl Topology for ServicePeerDiscovery {
 
     fn subscribe_to_peer_refreshes(self: Arc<Self>) -> Receiver<HashSet<PeerInfo>> {
         self.peers_updated_broadcaster.subscribe()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-
-    use std::error::Error;
-    use std::sync::Arc;
-
-    use rand::random;
-    use rs_consul::ResponseMeta;
-    use rs_consul::ServiceNode;
-
-    use super::*;
-    use crate::consul::factory::ServiceNodeFactory;
-    use crate::consul::mocks::MockClient;
-
-    type TestResult = Result<(), Box<dyn Error>>;
-
-    fn assert_infos_match_source(mut infos: HashSet<PeerInfo>, mut source: Vec<ServiceNode>) {
-        let mut infos_vec: Vec<PeerInfo> = infos.drain().collect();
-        infos_vec.sort_by(|left: &PeerInfo, right: &PeerInfo| left.id.cmp(&right.id));
-        source.sort_by(|left: &ServiceNode, right: &ServiceNode| left.node.id.cmp(&right.node.id));
-
-        assert_eq!(infos_vec.len(), source.len());
-
-        for (index, info) in infos_vec.iter().enumerate() {
-            let source = &source[index];
-            assert_eq!(info.id, source.node.id);
-            assert_eq!(info.address, source.service.address);
-            assert_eq!(info.port, source.service.port);
-        }
-    }
-
-    #[tokio::test]
-    async fn can_refresh_peers_without_subscriber() -> TestResult {
-        // no mocks required because nothing will be called
-        let consul_client = MockClient::new();
-        let discovery =
-            ServicePeerDiscoveryBuilder::new(Box::new(consul_client), "some-service".into())
-                .build();
-        discovery.refresh_peers().await?;
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn can_refresh_peers_with_subscriber() -> TestResult {
-        let mut consul_client = MockClient::new();
-
-        let nodes_in_datacenter: Vec<ServiceNode> = vec![
-            random::<ServiceNodeFactory>().0,
-            random::<ServiceNodeFactory>().0,
-        ];
-        {
-            let service_nodes = nodes_in_datacenter.clone();
-            consul_client
-                .expect_get_service_nodes()
-                .return_once(move |_, _| {
-                    Ok(ResponseMeta {
-                        response: service_nodes.clone(),
-                        index: 0,
-                    })
-                });
-        }
-
-        let discovery: Arc<ServicePeerDiscovery> =
-            ServicePeerDiscoveryBuilder::new(Box::new(consul_client), "some-service".into())
-                .with_poll_interval(Duration::from_millis(100))
-                .build()
-                .into();
-        let mut receiver = discovery.peers_updated_broadcaster.subscribe();
-        let _task = lore_base::lore_spawn!(async move {
-            discovery
-                .refresh_loop()
-                .await
-                .expect("refresh should not fail");
-        });
-
-        let peers_from_receive = receiver.recv().await.expect("receive should work");
-        assert_infos_match_source(peers_from_receive, nodes_in_datacenter.clone());
-
-        Ok(())
     }
 }

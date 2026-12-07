@@ -5,8 +5,10 @@
 pub mod notification;
 
 pub mod environment;
+pub mod error;
 pub mod model;
 pub mod repository;
 pub mod revision;
 pub mod storage;
 pub mod thin_client;
+pub mod user;
