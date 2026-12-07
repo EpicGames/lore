@@ -13,6 +13,9 @@ pub struct User {
     /// this is `preferred_username`. Empty when the directory has none.
     #[prost(string, tag = "3")]
     pub username: ::prost::alloc::string::String,
+    /// The user's email address. Unset when the directory has none.
+    #[prost(string, optional, tag = "4")]
+    pub email: ::core::option::Option<::prost::alloc::string::String>,
 }
 impl ::prost::Name for User {
     const NAME: &'static str = "User";

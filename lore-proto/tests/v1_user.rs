@@ -24,6 +24,7 @@ use lore_proto::lore::user::v1::user_find_request::Query as UserFindQuery;
 use lore_proto::lore::user::v1::user_service_client::UserServiceClient;
 use lore_proto::lore::user::v1::user_service_server::UserService;
 use lore_proto::lore::user::v1::user_service_server::UserServiceServer;
+use prost::Message;
 use tonic::codegen::tokio_stream::Empty;
 
 #[test]
@@ -52,6 +53,7 @@ fn v1_user_field_shapes() {
         id: _,
         display_name: _,
         username: _,
+        email: _,
     } = User::default();
     let UserGetRequest {
         partition: _,
@@ -80,10 +82,24 @@ fn v1_user_field_shapes() {
 
 /// A partition is carried as the repository id bytes, as `Repository.id`
 /// and the partition metadata key are; a `UserFind` query names one field
-/// to match; and an empty `user` list on `UserFind` is the "no such user"
-/// answer, several entries a display-name collision.
+/// to match; an empty `user` list on `UserFind` is the "no such user"
+/// answer, several entries a display-name collision; and a `User`'s `email`
+/// keeps its presence on the wire: a user encoded without it decodes unset,
+/// and a set empty value decodes set.
 #[test]
 fn v1_user_field_types() {
+    let without_email = User {
+        id: "u-1".to_string(),
+        ..User::default()
+    };
+    let decoded = User::decode(without_email.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.email, None);
+    let empty_email = User {
+        email: Some(String::new()),
+        ..without_email
+    };
+    let decoded = User::decode(empty_email.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.email.as_deref(), Some(""));
     let request = UserGetRequest {
         partition: prost::bytes::Bytes::from_static(&[7; 16]),
         id: vec!["u-1".to_string()],

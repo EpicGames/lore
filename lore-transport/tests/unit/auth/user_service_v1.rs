@@ -33,6 +33,7 @@ fn users(matches: impl Fn(&(&str, &str, &str)) -> bool) -> Vec<User> {
             id: id.to_string(),
             display_name: display_name.to_string(),
             username: username.to_string(),
+            email: None,
         })
         .collect()
 }

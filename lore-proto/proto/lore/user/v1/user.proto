@@ -72,6 +72,8 @@ message User {
   // The login name, unique among the directory's users. In OIDC tokens
   // this is `preferred_username`. Empty when the directory has none.
   string username = 3;
+  // The user's email address. Unset when the directory has none.
+  optional string email = 4;
 }
 
 // Request to resolve user IDs within a partition.
