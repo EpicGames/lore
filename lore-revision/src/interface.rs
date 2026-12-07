@@ -1569,6 +1569,18 @@ pub enum LoreNodeType {
     Link = 2,
 }
 
+impl LoreNodeType {
+    /// A directory where `is_directory`, and a file otherwise, for a caller that knows only
+    /// which of the two it holds.
+    pub fn directory_or_file(is_directory: bool) -> Self {
+        if is_directory {
+            Self::Directory
+        } else {
+            Self::File
+        }
+    }
+}
+
 /// cbindgen:prefix-with-name
 /// cbindgen:rename-all=ScreamingSnakeCase
 #[repr(C)]

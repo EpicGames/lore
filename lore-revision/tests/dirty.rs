@@ -15,6 +15,7 @@ mod tests {
     use lore_revision::file;
     use lore_revision::immutable;
     use lore_revision::interface::LoreArray;
+    use lore_revision::interface::LoreNodeType;
     use lore_revision::interface::LoreString;
     use lore_revision::lore::RepositoryId;
     use lore_revision::node::Node;
@@ -5645,6 +5646,102 @@ mod tests {
         let mut reported = std::mem::take(&mut *reported.lock().expect("reported"));
         reported.sort_unstable();
         reported
+    }
+
+    /// The paths `command`, run in an execution of its own, reports the filter leaving out, each
+    /// with the kind of node it reports, in path order.
+    async fn excluded_by<T, E: std::fmt::Debug>(
+        command: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Vec<(String, LoreNodeType)> {
+        let excluded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = excluded.clone();
+        let execution = Arc::new(
+            lore_revision::interface::ExecutionContext::new_client_with_user_id(
+                lore_revision::interface::LoreGlobalArgs::default(),
+                lore_revision::relay::EventDispatcher::new(Some(Box::new(move |event| {
+                    if let lore_revision::event::LoreEvent::FilterExclude(data) = event {
+                        captured
+                            .lock()
+                            .expect("excluded")
+                            .push((data.path.as_str().to_string(), data.r#type));
+                    }
+                }))),
+                "test-user".to_string(),
+            ),
+        );
+        LORE_CONTEXT
+            .scope(execution.clone(), command)
+            .await
+            .expect("The command failed");
+        execution.dispatcher.drain().await;
+        let mut excluded = std::mem::take(&mut *excluded.lock().expect("excluded"));
+        excluded.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        excluded
+    }
+
+    /// The paths a status scan over `paths` of `repository` reports the filter leaving out, each
+    /// with the kind of node it reports, in path order.
+    async fn status_excluded(
+        repository: &Arc<lore_revision::repository::RepositoryContext>,
+        paths: Option<Vec<lore_revision::util::path::RelativePath>>,
+    ) -> Vec<(String, LoreNodeType)> {
+        excluded_by(lore_revision::repository::status::status_boxed(
+            repository.clone(),
+            paths,
+            scan_status_options(),
+        ))
+        .await
+    }
+
+    /// A status scan reports each path the ignore rules leave out with its kind, a file as a file
+    /// and a directory as a directory, whether the scan walks the tree or is named the paths. An
+    /// untracked path named below a directory the rules leave out, in a scan or a dirty mark, is
+    /// left out without the working tree being read, so its kind isn't read: it is reported as a
+    /// directory, even where the working tree holds a file there.
+    #[tokio::test]
+    async fn a_status_scan_or_a_dirty_mark_reports_the_kind_of_each_path_it_leaves_out() {
+        in_execution(async {
+            let (repository, tempdir) = committed_repository("*.log\nbuild/\n", &[]).await;
+            let root = tempdir.to_path_buf();
+            test_file_write(root.join("debug.log").as_path(), b"ignored");
+            std::fs::create_dir_all(root.join("build")).expect("Create directory failed");
+            test_file_write(root.join("build/out.o").as_path(), b"ignored");
+            let expected = [
+                ("build".to_string(), LoreNodeType::Directory),
+                ("debug.log".to_string(), LoreNodeType::File),
+            ];
+
+            assert_eq!(
+                status_excluded(&repository, None).await,
+                expected,
+                "a scan of the whole tree"
+            );
+            assert_eq!(
+                status_excluded(
+                    &repository,
+                    Some(vec![relative_path("debug.log"), relative_path("build")]),
+                )
+                .await,
+                expected,
+                "a scan of the named paths"
+            );
+            let unread = [("build/out.o".to_string(), LoreNodeType::Directory)];
+            assert_eq!(
+                status_excluded(&repository, Some(vec![relative_path("build/out.o")])).await,
+                unread,
+                "a scan of a path below a directory the rules leave out"
+            );
+            assert_eq!(
+                excluded_by(Box::pin(file::dirty::dirty(
+                    repository.clone(),
+                    path_arguments(&root, &["build/out.o"]),
+                )))
+                .await,
+                unread,
+                "a dirty mark of a path below a directory the rules leave out"
+            );
+        })
+        .await;
     }
 
     /// What a walk from `repository`'s current state to its staged one through `mode` finds, as

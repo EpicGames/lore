@@ -50,6 +50,7 @@ use lore_revision::filter::FilterState;
 use lore_revision::filter::FilterStates;
 use lore_revision::filter::INDEXED_LINES;
 use lore_revision::filter::parse_filter;
+use lore_revision::interface::LoreNodeType;
 use lore_revision::util::path::RelativePath;
 
 #[path = "data/gitignore_ground_truth.rs"]
@@ -1664,6 +1665,7 @@ fn a_forced_step_excludes_nothing_and_carries_no_verdict() {
             FilterStates::ROOT,
             &subject,
             is_directory,
+            LoreNodeType::directory_or_file(is_directory),
             FilterMode::Full,
         );
         assert!(
@@ -1716,6 +1718,7 @@ fn a_forced_step_steps_only_the_slots_asked_for_at_a_directory() {
             FilterStates::ROOT,
             &subject,
             is_directory,
+            LoreNodeType::directory_or_file(is_directory),
             FilterMode::Full,
         );
         assert!(

@@ -90,6 +90,7 @@ use crate::fs::fuse::view::view_line;
 use crate::fs::hold;
 use crate::fs::hold::SwapPhase;
 use crate::hash::hash_string;
+use crate::interface::LoreNodeType;
 use crate::lore_warn;
 use crate::node::Node;
 use crate::node::NodeBlock;
@@ -2024,6 +2025,7 @@ impl FuseFilesystem {
                     parent_filter,
                     &parent_path.join(name),
                     true,
+                    LoreNodeType::Directory,
                 );
                 InodeKind::Dir {
                     filter_state: filter_states_to_u8(state),
@@ -3525,7 +3527,7 @@ impl FuseFilesystem {
                     continue;
                 }
                 let view = (ino, filter, &mut dir_path);
-                if !self.hidden_child(served, view, &name, child.is_directory())? {
+                if !self.hidden_child(served, view, &name, &child)? {
                     return Ok(None);
                 }
             }
@@ -3588,7 +3590,7 @@ impl FuseFilesystem {
                 return Ok(None);
             };
             let view = (ino, filter, &mut dir_path);
-            if !self.hidden_child(served, view, &name, child.is_directory())? {
+            if !self.hidden_child(served, view, &name, &child)? {
                 return Ok(None);
             }
         }
@@ -3600,13 +3602,14 @@ impl FuseFilesystem {
     }
 
     /// Whether the view hides the child named `name` of directory `ino` with view state
-    /// `filter`; `dir_path` caches the directory's path across the children of one walk.
+    /// `filter`, `child` being its node; `dir_path` caches the directory's path across the
+    /// children of one walk.
     fn hidden_child(
         &self,
         served: &Served,
         (ino, filter, dir_path): (u64, FilterStates, &mut Option<RelativePath>),
         name: &[u8],
-        is_dir: bool,
+        child: &Node,
     ) -> Result<bool, Errno> {
         let name = std::str::from_utf8(name).map_err(|_invalid| Errno::EIO)?;
         let dir_path = match dir_path {
@@ -3614,7 +3617,13 @@ impl FuseFilesystem {
             None => dir_path.insert(self.path_of(ino)?.0),
         };
         Ok(self
-            .view_filter(&served.repository, filter, &dir_path.join(name), is_dir)
+            .view_filter(
+                &served.repository,
+                filter,
+                &dir_path.join(name),
+                child.is_directory(),
+                child.node_type(),
+            )
             .1)
     }
 

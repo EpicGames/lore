@@ -1144,9 +1144,12 @@ async fn dirty_resolved_path<C: FileCheck>(
     }
 
     if pruned && !tracks(walk, nodes, None).await? {
-        walk.repository
-            .filter
-            .emit_excludes_any_kind(parent, path, FilterMode::Full);
+        walk.repository.filter.emit_excludes_any_kind(
+            parent,
+            path,
+            LoreNodeType::Directory,
+            FilterMode::Full,
+        );
         lore_trace!("Path excluded by filter: {}", path.as_str());
         return Ok(());
     }
@@ -1159,10 +1162,18 @@ async fn dirty_resolved_path<C: FileCheck>(
             .await
             .forward_any::<DirtyError>("Failed to describe a path in the working tree")?;
         let staged = staged_node(walk, nodes).await;
-        let is_directory = if info.exists() {
-            info.is_dir()
+        let (is_directory, r#type) = if info.exists() {
+            (
+                info.is_dir(),
+                LoreNodeType::directory_or_file(info.is_dir()),
+            )
         } else {
-            Node::asked_as_directory(staged.as_ref())
+            (
+                Node::asked_as_directory(staged.as_ref()),
+                staged
+                    .as_ref()
+                    .map_or(LoreNodeType::Directory, Node::node_type),
+            )
         };
         let (states, excluded) = if !force {
             let (states, mut reason, asks) = walk.repository.filter.child_untracked_reason(
@@ -1179,7 +1190,7 @@ async fn dirty_resolved_path<C: FileCheck>(
                     FilterMode::TRACKED,
                 );
             }
-            (states, Filter::emit(path, reason))
+            (states, Filter::emit(path, r#type, reason))
         } else if info.exists() {
             walk.repository.filter.child_emit_unless_forced(
                 true,
@@ -1187,6 +1198,7 @@ async fn dirty_resolved_path<C: FileCheck>(
                 parent,
                 path,
                 is_directory,
+                r#type,
                 FilterMode::TRACKED,
             )
         } else {
@@ -1194,6 +1206,7 @@ async fn dirty_resolved_path<C: FileCheck>(
                 parent,
                 path,
                 is_directory,
+                r#type,
                 FilterMode::TRACKED.absence(true),
             )
         };
@@ -3143,6 +3156,7 @@ fn dirty_directory<'a, C: FileCheck>(
                     states,
                     &child_path,
                     is_directory,
+                    LoreNodeType::directory_or_file(is_directory),
                     FilterMode::TRACKED,
                 )
             } else {
@@ -3162,7 +3176,14 @@ fn dirty_directory<'a, C: FileCheck>(
                         );
                     }
                 }
-                (child_states, Filter::emit(&child_path, reason))
+                (
+                    child_states,
+                    Filter::emit(
+                        &child_path,
+                        LoreNodeType::directory_or_file(is_directory),
+                        reason,
+                    ),
+                )
             };
             if excluded {
                 let replaced = holds_any(child_nodes)

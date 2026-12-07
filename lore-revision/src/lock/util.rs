@@ -6,6 +6,7 @@ use lore_error_set::prelude::*;
 
 use crate::filter::FilterMode;
 use crate::hash;
+use crate::interface::LoreNodeType;
 use crate::lock;
 use crate::lock::LockStore;
 use crate::lore::BranchId;
@@ -81,7 +82,10 @@ pub async fn lock_path_node(
         && Box::pin(tree.relative_path_tracked_as(repository.clone(), ROOT_NODE, path.as_str()))
             .await?
             .is_some();
-    if filter.emit_excludes(path, is_directory, FilterMode::TRACKED.at(tracked)) {
+    let r#type = node
+        .as_ref()
+        .map_or(LoreNodeType::Directory, Node::node_type);
+    if filter.emit_excludes(path, is_directory, r#type, FilterMode::TRACKED.at(tracked)) {
         return Ok(None);
     }
     Ok(Some(node))

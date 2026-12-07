@@ -610,8 +610,13 @@ impl Listing {
             // so doing it before the copy-and-drop below holds no lock across
             // anything it should not.
             let child_path = parent_path.join(&*name_lock);
-            let (child_state, view_excluded) =
-                child_filter(viewed, parent_filter, &child_path, !node.is_file());
+            let (child_state, view_excluded) = child_filter(
+                viewed,
+                parent_filter,
+                &child_path,
+                !node.is_file(),
+                node.node_type(),
+            );
             // A local change stays listed outside the view, as an ordinary working tree keeps a
             // local file a view leaves out: a sync narrowing the view past one refuses unless it
             // forwards local changes, which keeps it.

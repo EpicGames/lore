@@ -795,6 +795,7 @@ impl DirectoryWalk<'_> {
             self.states,
             entry.path(),
             node.is_directory(),
+            node.node_type(),
             FilterMode::View,
         );
         if excluded {

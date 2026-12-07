@@ -110,6 +110,7 @@ use crate::fs::linked::LinkedStates;
 use crate::fs::prefetch::PrefetchTasks;
 use crate::global::external_dir::WRITE_DIR;
 use crate::hash::hash_string;
+use crate::interface::LoreNodeType;
 use crate::lore_warn;
 use crate::node::BLOCK_NODE_COUNT;
 use crate::node::Node;
@@ -1651,6 +1652,7 @@ impl FuseFilesystem {
         parent: FilterStates,
         path: &RelativePath,
         is_directory: bool,
+        r#type: LoreNodeType,
     ) -> (FilterStates, bool) {
         child_filter_in(
             self.context.as_ref(),
@@ -1658,6 +1660,7 @@ impl FuseFilesystem {
             parent,
             path,
             is_directory,
+            r#type,
         )
     }
 
@@ -2092,6 +2095,7 @@ impl FuseFilesystem {
             filter,
             &dir_path.join(spelled_str),
             !record.is_file(),
+            record.node_type(),
         );
         if excluded && !holds_local(&record) {
             return Ok(None);
@@ -2834,6 +2838,7 @@ impl FuseFilesystem {
             parent_filter,
             &self.dir_path(parent)?.join(name),
             is_directory,
+            block.node(index).node_type(),
         );
         if excluded && !holds_local(&block.node(index)) {
             return Ok(Added::Hidden);

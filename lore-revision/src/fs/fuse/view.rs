@@ -13,6 +13,7 @@ use crate::filter::FilterMode;
 use crate::filter::FilterState;
 use crate::filter::FilterStates;
 use crate::filter::Scope;
+use crate::interface::LoreNodeType;
 use crate::repository::RepositoryContext;
 use crate::util::path::RelativePath;
 
@@ -20,17 +21,19 @@ const IGNORE_EXCLUDED: u8 = 1;
 const VIEW_EXCLUDED: u8 = 2;
 
 /// The child's filter state one level below `parent`, and whether the view
-/// slot excludes it -- the bit `Listing::build` records per entry.
+/// slot excludes it -- the bit `Listing::build` records per entry. An exclusion
+/// is reported as a node of kind `r#type`.
 pub fn child_filter(
     repository: &RepositoryContext,
     parent: FilterStates,
     path: &RelativePath,
     is_directory: bool,
+    r#type: LoreNodeType,
 ) -> (FilterStates, bool) {
     let parent = within(&repository.filter, parent);
     repository
         .filter
-        .child_emit_excludes(parent, path, is_directory, FilterMode::View)
+        .child_emit_excludes(parent, path, is_directory, r#type, FilterMode::View)
 }
 
 /// `parent` with its view line no later than `filter`'s last. A verdict packed under one view and
@@ -54,6 +57,7 @@ pub(crate) fn child_filter_in(
     parent: FilterStates,
     path: &RelativePath,
     is_directory: bool,
+    r#type: LoreNodeType,
 ) -> (FilterStates, bool) {
     let parent = within(&repository.filter, parent);
     let (states, reason) = repository.filter.child_exclude_reason(
@@ -66,7 +70,7 @@ pub(crate) fn child_filter_in(
     if reason.is_none() {
         return (states, false);
     }
-    let report = || Filter::emit(path, reason);
+    let report = || Filter::emit(path, r#type, reason);
     match context {
         Some(context) if LORE_CONTEXT.try_with(|_| ()).is_err() => {
             LORE_CONTEXT.sync_scope(context.clone(), report)

@@ -17,6 +17,7 @@ use smallvec::SmallVec;
 use crate::bitflagsops;
 use crate::errors::InvalidArguments;
 use crate::event::LoreEvent;
+use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
 use crate::lore_warn;
 use crate::repository::DOT_LORE;
@@ -2016,6 +2017,10 @@ pub struct LoreFilterExcludeEventData {
     pub reason: u8,
     /// Path that was excluded.
     pub path: LoreString,
+    /// Kind of node: file, directory, or link. A path whose kind isn't read is reported as a
+    /// directory, such as one that neither the working tree nor the tree holds, or an untracked
+    /// one named below a directory the filter leaves out, which is left out unread.
+    pub r#type: LoreNodeType,
 }
 
 #[derive(Clone, Copy)]
@@ -2244,16 +2249,18 @@ impl Filter {
     }
 
     /// Whether the filter leaves out `path` whatever it holds, as a walk does not descend into
-    /// its parent, whose verdict is `parent`, emitting a [`LoreEvent::FilterExclude`] where it
-    /// does. A path its parent leaves open is answered `false`: what it holds decides.
+    /// its parent, whose verdict is `parent`, emitting a [`LoreEvent::FilterExclude`] of kind
+    /// `r#type` where it does. A path its parent leaves open is answered `false`: what it holds
+    /// decides.
     pub fn emit_excludes_any_kind(
         &self,
         parent: FilterStates,
         path: &impl FilterPath,
+        r#type: LoreNodeType,
         mode: FilterMode,
     ) -> bool {
         !self.descends(parent, path.split_lowercase().0, mode)
-            && self.child_emit_excludes(parent, path, true, mode).1
+            && self.child_emit_excludes(parent, path, true, r#type, mode).1
     }
 
     /// One step of a walk in `mode` at the node's tracking ([`FilterMode::at`]): the states `path`'s
@@ -2432,18 +2439,19 @@ impl Filter {
     }
 
     /// [`child_excludes_tree`](Self::child_excludes_tree), emitting a
-    /// [`LoreEvent::FilterExclude`] when it hits, as
+    /// [`LoreEvent::FilterExclude`] of kind `r#type` when it hits, as
     /// [`emit_excludes`](Self::emit_excludes) does for a whole path.
     pub fn child_emit_excludes(
         &self,
         parent: FilterStates,
         path: &impl FilterPath,
         is_directory: bool,
+        r#type: LoreNodeType,
         mode: FilterMode,
     ) -> (FilterStates, bool) {
         let (states, reason) =
             self.child_exclude_reason(parent, path, is_directory, mode, Scope::Tree);
-        (states, Self::emit(path, reason))
+        (states, Self::emit(path, r#type, reason))
     }
 
     /// [`child_emit_excludes`](Self::child_emit_excludes) for the slots in `mode`, unless `force`
@@ -2451,6 +2459,7 @@ impl Filter {
     /// states it hands back step only the slots in `stepped`, at a directory, with every other
     /// slot at its root state. A file, which has nothing below it, takes [`FilterStates::ROOT`].
     /// With `stepped` empty, a forced step reads none of the lines.
+    #[allow(clippy::too_many_arguments)]
     pub fn child_emit_unless_forced(
         &self,
         force: bool,
@@ -2458,10 +2467,11 @@ impl Filter {
         parent: FilterStates,
         path: &impl FilterPath,
         is_directory: bool,
+        r#type: LoreNodeType,
         mode: FilterMode,
     ) -> (FilterStates, bool) {
         if !force {
-            return self.child_emit_excludes(parent, path, is_directory, mode);
+            return self.child_emit_excludes(parent, path, is_directory, r#type, mode);
         }
         if !is_directory {
             return (FilterStates::ROOT, false);
@@ -2778,26 +2788,39 @@ impl Filter {
     }
 
     /// [`excludes_tree`](Self::excludes_tree), emitting a
-    /// [`LoreEvent::FilterExclude`] when it hits.
+    /// [`LoreEvent::FilterExclude`] of kind `r#type` when it hits.
     ///
     /// The walk verdict rather than the node one, because every caller uses the
     /// answer to skip a path and everything under it. Reporting a directory a
     /// walk still has to enter would name a path whose content is in scope.
-    pub fn emit_excludes(&self, path: &RelativePath, is_directory: bool, mode: FilterMode) -> bool {
+    pub fn emit_excludes(
+        &self,
+        path: &RelativePath,
+        is_directory: bool,
+        r#type: LoreNodeType,
+        mode: FilterMode,
+    ) -> bool {
         Self::emit(
             path,
+            r#type,
             self.exclude_reason(path, is_directory, mode, Scope::Tree),
         )
     }
 
     /// Reports the path that was asked about, not the ancestor that matched: it
     /// is what the caller named, and the ancestor is only available lowercased.
-    pub(crate) fn emit(path: &impl FilterPath, reason: Option<FilterReason>) -> bool {
+    /// `r#type` is the kind of node the caller holds at `path`.
+    pub(crate) fn emit(
+        path: &impl FilterPath,
+        r#type: LoreNodeType,
+        reason: Option<FilterReason>,
+    ) -> bool {
         match reason {
             Some(reason) => {
                 LoreEvent::FilterExclude(LoreFilterExcludeEventData {
                     reason: reason as u8,
                     path: path.as_str().into(),
+                    r#type,
                 })
                 .send();
                 true

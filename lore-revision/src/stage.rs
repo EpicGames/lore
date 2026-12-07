@@ -37,6 +37,7 @@ use crate::hash;
 use crate::infer::ConflictMarkers;
 use crate::interface::LoreArray;
 use crate::interface::LoreFileAction;
+use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
 use crate::link;
 use crate::lore::Address;
@@ -708,13 +709,13 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
                             remainder_path.as_str(),
                         )
                         .await
-                        .forward::<StageError>(
-                            "Failed to read the revision the tree was built on",
-                        )?
+                        .forward::<StageError>("Failed to read the revision the tree was built on")?
+                        .map(|kind| kind != LoreNodeType::File)
                         == Some(info.is_dir());
                     repository.filter.emit_excludes(
                         &full_relative_path,
                         info.is_dir(),
+                        LoreNodeType::directory_or_file(info.is_dir()),
                         FilterMode::TRACKED.at(tracked),
                     )
                 };
@@ -867,7 +868,13 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
         .await
         else {
             if filter
-                .child_emit_excludes(parent_states, &full_relative_path, true, mode)
+                .child_emit_excludes(
+                    parent_states,
+                    &full_relative_path,
+                    true,
+                    LoreNodeType::Directory,
+                    mode,
+                )
                 .1
             {
                 lore_trace!("Path excluded by filter: {}", full_relative_path.as_str());
@@ -2075,7 +2082,7 @@ async fn absent_named_node(
         )
         .await
         .forward::<StageError>("Failed to read the revision the tree was built on")?;
-    Ok((!Filter::emit(path, reason)).then_some((node, states)))
+    Ok((!Filter::emit(path, node.node_type(), reason)).then_some((node, states)))
 }
 
 /// Discards `unkept`, the first of the directories a descent added from it down to `node` that
@@ -2542,9 +2549,12 @@ async fn stage_node_below(
 
     let force = execution_context().globals().force();
     if !force
-        && repository
-            .filter
-            .emit_excludes(&relative_path, !node.is_file(), filter_mode)
+        && repository.filter.emit_excludes(
+            &relative_path,
+            !node.is_file(),
+            node.node_type(),
+            filter_mode,
+        )
     {
         lore_trace!("Path excluded by filter: {}", relative_path.as_str());
         return Ok(NodeLink::invalid());
@@ -4138,7 +4148,7 @@ async fn unclaimed_child(
         )
         .await
         .forward::<StageError>("Failed to read the revision the staged tree was built on")?;
-    let excluded = Filter::emit(&filter_path, reason);
+    let excluded = Filter::emit(&filter_path, node.node_type(), reason);
     // A staged add the filter excludes was forced, so it stays
     if excluded && node.is_staged() {
         lore_trace!("Node excluded by filter: {}", filter_path.as_str());
@@ -5237,6 +5247,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             parent_states,
             &filter_path,
             info.is_dir(),
+            LoreNodeType::directory_or_file(info.is_dir()),
             FilterMode::TRACKED,
         )
     } else {
@@ -5265,7 +5276,14 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                 FilterMode::TRACKED,
             );
         }
-        (states, Filter::emit(&filter_path, reason))
+        (
+            states,
+            Filter::emit(
+                &filter_path,
+                LoreNodeType::directory_or_file(info.is_dir()),
+                reason,
+            ),
+        )
     };
     if excluded {
         lore_trace!("Node excluded by filter: {}", filter_path.as_str());
