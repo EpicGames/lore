@@ -52,7 +52,7 @@ can pull. We need a replacement, not another registry.
 
 ## Decision Outcome
 
-Chosen option: **RustFS**, pinned to `rustfs/rustfs:1.0.0` by digest, because it meets the version-listing
+Chosen option: **RustFS**, pinned to `rustfs/rustfs:1.0.7` by digest, because it meets the version-listing
 driver — which eliminates Garage outright — and is the closest thing to a drop-in among the two
 that do: one container, an access key and secret from the environment, and a `/health` endpoint for
 the CI wait loop, so the compose service, the readiness probe and the `contrib/` instructions all
@@ -78,7 +78,7 @@ writable without a bind mount that has to be chowned on every developer's machin
   contract is now less tested than it was under MinIO.
 - Good, because the bucket is empty on every restart, which removes the manual cleanup step the
   integration README used to ask for.
-- Neutral, because the 1.0.0 tag is newer than the code beneath it; see the option analysis below
+- Neutral, because the 1.0 label is newer than the code beneath it; see the option analysis below
   for what that does and does not imply.
 - Neutral, because the console moves from `http://localhost:9001/` to
   `http://localhost:9001/rustfs/console/`, and the readiness probe from
@@ -125,8 +125,8 @@ writable without a bind mount that has to be chowned on every developer's machin
   of writing. Attention proves nothing about S3 correctness, but a project this widely watched is
   unlikely to go unmaintained mid-release — which is the failure mode that ended MinIO's usefulness
   here.
-- Neutral, because the 1.0.0 tag is newer than the code under it. GA landed on 2026-09-16, but the
-  repository dates to November 2023 and shipped 75 alphas, 15 betas
+- Neutral, because the 1.0 label is newer than the code under it. GA (1.0.0) landed on 2026-09-16,
+  but the repository dates to November 2023 and shipped 75 alphas, 15 betas
   (April to July 2026) and 7 release candidates (August to September 2026) on the way there. The
   fresh thing is the label, not the implementation — the risk to weigh is a late regression in a
   maturing project, not unexercised code.
@@ -135,9 +135,10 @@ writable without a bind mount that has to be chowned on every developer's machin
   development. Do NOT use in production environments!". Stale copy on one of them, most likely.
   Neither claim is load-bearing here, since nothing in production depends on this container, but it
   does mean the vendor's own statements are not evidence either way.
-- Neutral, because the post-GA cadence is quick — two 1.0.1 preview builds inside nineteen hours of
-  1.0.0 shipping. Ordinary for a fresh GA, and the reason the fixture tracks a digest rather than a
-  moving tag.
+- Neutral, because the post-GA cadence is quick — seven patch releases, 1.0.1 to 1.0.7, in the ten
+  weeks after 1.0.0 shipped, mostly to the scanner, healing and replication rather than to the
+  single-node S3 path this fixture uses. Ordinary for a fresh GA, and the reason the fixture tracks a
+  digest rather than a moving tag.
 - Neutral, because its MinIO on-disk compatibility is a preview feature. It does not matter for this
   use — there is no MinIO data to migrate, buckets are created by the harness on demand.
 
