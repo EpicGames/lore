@@ -6955,16 +6955,11 @@ async fn commit_link_node(
                     (node_id, relative_path.clone()),
                 )
                 .await?;
-                let link_metadata =
-                    if let Some(link_msg) = link_messages.get(relative_path.as_str()) {
-                        let mut overridden = (*metadata).clone();
-                        overridden
-                            .set_string(metadata::MESSAGE, link_msg)
-                            .forward::<CommitError>("Failed to set metadata")?;
-                        Arc::new(overridden)
-                    } else {
-                        metadata.clone()
-                    };
+                let link_metadata = link_commit_metadata(
+                    &metadata,
+                    branch_id,
+                    link_messages.get(relative_path.as_str()),
+                )?;
                 let (link_latest, link_node_id) = commit_link(
                     operation,
                     link_repository.clone(),
@@ -7036,6 +7031,28 @@ async fn commit_link_node(
     });
 
     Ok(())
+}
+
+/// `metadata` for a linked revision committed onto `branch`, with `message` in place of its own
+/// where given.
+fn link_commit_metadata(
+    metadata: &Arc<Metadata>,
+    branch: BranchId,
+    message: Option<&String>,
+) -> Result<Arc<Metadata>, CommitError> {
+    if message.is_none() && metadata.get_branch().ok() == Some(branch) {
+        return Ok(metadata.clone());
+    }
+    let mut linked = (**metadata).clone();
+    linked
+        .set_branch(branch)
+        .forward::<CommitError>("Failed to set metadata")?;
+    if let Some(message) = message {
+        linked
+            .set_string(metadata::MESSAGE, message)
+            .forward::<CommitError>("Failed to set metadata")?;
+    }
+    Ok(Arc::new(linked))
 }
 
 /// The revision the tree of the linked state `link_state` was built from. A merge of the link's

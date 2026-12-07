@@ -46,6 +46,7 @@ from link_helpers import (
     remote_branch_entries,
     remote_branch_ids,
     remote_branch_names,
+    remote_branches_by_name,
     remove_link,
     stage_a_divergent_merge,
     stage_a_link_add,
@@ -1924,4 +1925,26 @@ def test_syncing_a_dependency_set_off_a_link_refuses_a_local_edit_in_the_mount(
     assert "shared/c.txt" in str(refused.value), "the refusal must name the file"
     assert read_text(parent, "shared/c.txt") == "c edited locally\n", (
         "the local edit must be kept"
+    )
+
+
+@pytest.mark.smoke
+def test_link_push_through_a_link_naming_another_branch_moves_that_branch(
+    new_lore_repo,
+):
+    """A commit through a link naming main, made on the parent's feature branch, is pushed onto
+    the linked repository's main."""
+    parent, source = make_parent_with_link(new_lore_repo)
+    parent.branch_create("feature")
+    source.write_commit_push("Advance", {"advanced.txt": "advanced\n"})
+    update_link(parent, DEFAULT_LINK_MOUNT, pin="main@LATEST")
+    assert not link_tracks(parent, DEFAULT_LINK_MOUNT), "the link must name main"
+    assert_link_on_branch(parent, DEFAULT_LINK_MOUNT, source, "main")
+
+    commit_through_mount(parent, {"linked.txt": "edited through the mount\n"})
+    pin = link_pin_at(parent, DEFAULT_LINK_MOUNT)
+    parent.push()
+
+    assert remote_branches_by_name(source)["main"]["latest"] == pin, (
+        "the push must move the linked main onto the revision the link pins"
     )
