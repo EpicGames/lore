@@ -1057,6 +1057,15 @@ impl std::ops::Deref for InstanceWriteOperationImpl {
 }
 
 impl InstanceReadOperationImpl {
+    /// Sets the state symbolic link nodes are resolved against when they are written, where the
+    /// operation writes to a real filesystem. Providers that answer for the tree itself resolve
+    /// against the tree they serve, and ignore this.
+    pub fn set_symlink_state(&self, state: Arc<State>) {
+        if let StaticDispatchInstanceOperation::Os(this) = &self.dispatch {
+            this.set_symlink_state(state);
+        }
+    }
+
     fn new(dispatch: StaticDispatchInstanceOperation, holds_state: bool) -> Self {
         let lists_through_operation = matches!(dispatch, StaticDispatchInstanceOperation::Swfs(_));
         Self {
