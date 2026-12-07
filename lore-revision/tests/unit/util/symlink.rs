@@ -143,3 +143,59 @@ fn the_root_ignore_file_path_is_recognized_in_any_case() {
         &RelativePath::new().join(".loreignore2")
     ));
 }
+
+#[test]
+fn sentinel_content_carries_tag_reason_and_second_line() {
+    use lore_revision::util::symlink::SentinelReason;
+    use lore_revision::util::symlink::sentinel_content;
+    let content = sentinel_content(SentinelReason::Broken, "Versions/A");
+    let mut lines = content.lines();
+    assert_eq!(lines.next(), Some("lore-symbolic-link/1 broken"));
+    assert_eq!(lines.next(), Some("Versions/A"));
+    assert!(
+        lines
+            .next()
+            .is_some_and(|line| line.starts_with("Lore did not create"))
+    );
+}
+
+#[test]
+fn sentinel_matches_its_node_by_text_or_address() {
+    use lore_base::types::Address;
+    use lore_revision::util::symlink::SentinelReason;
+    use lore_revision::util::symlink::sentinel_content;
+    use lore_revision::util::symlink::sentinel_matches;
+    let address = Address::default();
+    let content = sentinel_content(SentinelReason::Invalid, "../escape");
+    assert!(sentinel_matches(&content, Some("../escape"), &address));
+    assert!(!sentinel_matches(&content, Some("other"), &address));
+    // A sentinel whose second line holds the address matches on the address, and one with an
+    // unknown version still counts.
+    let addressed = "lore-symbolic-link/9 broken\n".to_owned() + &address.to_string() + "\n";
+    assert!(sentinel_matches(&addressed, None, &address));
+    assert!(!sentinel_matches(
+        "not a sentinel\n../escape\n",
+        Some("../escape"),
+        &address
+    ));
+    assert!(!sentinel_matches(
+        "lore-symbolic-link/x broken\n../escape\n",
+        Some("../escape"),
+        &address
+    ));
+}
+
+#[test]
+fn sentinel_second_line_holds_text_or_address() {
+    use lore_base::types::Address;
+    use lore_revision::util::symlink::sentinel_second_line;
+    let address = Address::default();
+    assert_eq!(sentinel_second_line(Some("a/b"), &address), "a/b");
+    // Text with a control character falls back to the address.
+    let with_control = "a\nb";
+    assert_eq!(
+        sentinel_second_line(Some(with_control), &address),
+        address.to_string()
+    );
+    assert_eq!(sentinel_second_line(None, &address), address.to_string());
+}

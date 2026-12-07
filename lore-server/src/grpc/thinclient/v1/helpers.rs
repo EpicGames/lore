@@ -229,7 +229,8 @@ pub(super) async fn identifier_for_signature(
 /// `TreeNode` and `DiffChange`.
 pub(super) fn node_flags_to_node_type(flags: NodeFlags) -> thin_client_v1::NodeType {
     match flags.node_type() {
-        LoreNodeType::File => thin_client_v1::NodeType::File,
+        // The v1 wire has no symbolic-link kind: a versioned symbolic link rides as a file.
+        LoreNodeType::File | LoreNodeType::SymbolicLink => thin_client_v1::NodeType::File,
         LoreNodeType::Link => thin_client_v1::NodeType::Link,
         LoreNodeType::Directory => thin_client_v1::NodeType::Directory,
     }

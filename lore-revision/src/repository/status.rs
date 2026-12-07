@@ -217,13 +217,22 @@ pub struct LoreRepositoryStatusFileEventData {
 
 impl LoreRepositoryStatusFileEventData {
     pub fn from_node_change(change: &NodeChange, size: u64) -> Self {
-        let node_type = if change.action == FileAction::Add
+        let (flags, mode) = if change.action == FileAction::Add
             || change.action == FileAction::Move
             || change.to.mapping.node.is_valid_node_id()
         {
-            change.to.flags
+            (change.to.flags, change.to.mode)
         } else {
-            change.from.flags
+            (change.from.flags, change.from.mode)
+        };
+        // A file node whose mode's symbolic-link bit is set reports as a symbolic link, not a
+        // file.
+        let node_type = if flags.node_type() == LoreNodeType::File
+            && mode & crate::node::NodeFileMode::SYMBOLIC_LINK != 0
+        {
+            LoreNodeType::SymbolicLink
+        } else {
+            flags.node_type()
         };
         LoreRepositoryStatusFileEventData {
             from_path: change.move_source().map(|path| path.as_str()).into(),

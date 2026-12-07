@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 
-use std::sync::Arc;
-
 use bitflags::bitflags;
 use lore_error_set::prelude::*;
 
@@ -13,9 +11,7 @@ use crate::lore::Address;
 use crate::lore::Context;
 use crate::lore::RepositoryId;
 use crate::node::*;
-use crate::repository::RepositoryContext;
 use crate::state::NodeMapping;
-use crate::state::State;
 use crate::state::StateError;
 use crate::util::path::RelativePath;
 
@@ -106,7 +102,8 @@ bitflags! {
         // placing directories, see `DiffFlags::PlacesDirectories`.
         const KeptBeside = 0b1000000000000;
         // The change of a link node whose pin or source differs, noted by a walk under
-        // `DiffFlags::NotesLinkNodes` beside the changes it reports below the link.
+        // `DiffFlags::NotesLinkNodes` beside the changes it reports below the link, for a caller
+        // that replaces the link node whole. No change carrying it is reported.
         const LinkNode = 0b10000000000000;
         // The `from` side's node is in the target revision of the three-way diff that reported
         // the change, rather than in its base.
@@ -210,27 +207,12 @@ pub struct NodeChangeState {
 impl NodeChangeState {
     /// The side a change does not have, standing at `path` and holding nothing there: an add has
     /// no `from` and a delete no `to`. `path` is the change's own, which is not this side's own
-    /// path where it is derived from an ancestor. It keeps `self`'s repository and state, so the
-    /// absent side carries the repository of the present side's tree, which
-    /// [`NodeChange::belongs_to`] relies on.
+    /// path where it is derived from an ancestor.
     pub fn invalid(&self, path: RelativePath) -> Self {
-        Self::absent(
-            self.mapping.repository.clone(),
-            self.mapping.state.clone(),
-            path,
-        )
-    }
-
-    /// [`Self::invalid`] in the tree of `state` of `repository`.
-    pub fn absent(
-        repository: Arc<RepositoryContext>,
-        state: Arc<State>,
-        path: RelativePath,
-    ) -> Self {
         NodeChangeState {
             mapping: NodeMapping {
-                repository,
-                state,
+                repository: self.mapping.repository.clone(),
+                state: self.mapping.state.clone(),
                 path,
                 node: INVALID_NODE,
             },
@@ -243,25 +225,17 @@ impl NodeChangeState {
 
     /// The child `path` names, in the tree this side walks.
     pub fn from_child(&self, child_id: NodeID, child_node: &Node, path: RelativePath) -> Self {
-        Self::of(
-            NodeMapping {
+        NodeChangeState {
+            mapping: NodeMapping {
                 repository: self.mapping.repository.clone(),
                 state: self.mapping.state.clone(),
                 path,
                 node: child_id,
             },
-            child_node,
-        )
-    }
-
-    /// The side holding `node`, which `mapping` names.
-    pub fn of(mapping: NodeMapping, node: &Node) -> Self {
-        NodeChangeState {
-            mapping,
             observed: None,
-            flags: NodeFlags::from_bits_retain(node.flags),
-            address: node.address,
-            mode: node.mode,
+            flags: NodeFlags::from_bits_retain(child_node.flags),
+            address: child_node.address,
+            mode: child_node.mode,
         }
     }
 
@@ -283,28 +257,6 @@ impl NodeChangeState {
     /// repository it mounts rather than a file identity.
     pub fn is_link(&self) -> bool {
         self.flags.contains(NodeFlags::Link)
-    }
-
-    /// True when this side is a link node following its parent's branch. An unresolvable link
-    /// reference falls back to pinned.
-    pub async fn is_tracking_link(&self) -> bool {
-        if !self.is_link() {
-            return false;
-        }
-        self.mapping
-            .state
-            .link_find(
-                self.mapping.repository.clone(),
-                self.address.context.into(),
-                self.mapping.node,
-            )
-            .await
-            .is_ok_and(|link_reference| link_reference.is_tracking())
-    }
-
-    /// Whether this side holds a directory, rather than another node or none.
-    pub fn is_directory(&self) -> bool {
-        self.mapping.node.is_valid_node_id() && self.flags.is_directory()
     }
 }
 
@@ -381,12 +333,6 @@ impl NodeChange {
         }
     }
 
-    /// Whether both sides of the change lie in the tree of `repository`, rather than below a link
-    /// it mounts.
-    pub fn belongs_to(&self, repository: RepositoryId) -> bool {
-        self.from.mapping.repository.id == repository && self.to.mapping.repository.id == repository
-    }
-
     /// The identity a move is keyed on, or zero where the change has none to
     /// offer. A link node's context is shared by every mount of the repository
     /// it names, so it identifies no single node.
@@ -412,8 +358,21 @@ impl NodeChange {
     }
 
     /// True when the resolved side is a link node following its parent's branch.
+    /// An unresolvable link reference falls back to pinned.
     pub async fn is_tracking_link(&self) -> bool {
-        self.resolved_side().is_tracking_link().await
+        let side = self.resolved_side();
+        if !side.is_link() {
+            return false;
+        }
+        side.mapping
+            .state
+            .link_find(
+                side.mapping.repository.clone(),
+                side.address.context.into(),
+                side.mapping.node,
+            )
+            .await
+            .is_ok_and(|link_reference| link_reference.is_tracking())
     }
 
     pub fn reverse(&mut self) {
@@ -524,50 +483,50 @@ fn is_one_file(lhs: &NodeChangeState, rhs: &NodeChangeState) -> bool {
 }
 
 /// The mode a merge gives the file the source's change `source` and the target's change `target`
-/// both leave, as [`merge_modes`] takes it from the modes each changes, a side that puts another
-/// file in place changing none. `None` where the two leave no one file, such as where either
-/// deletes it or puts another file in its place.
+/// both leave, taken in two parts: the rest of the mode with the executable bit, from the side that
+/// changes the bit, and the unmergeability decision, both its flags together, as
+/// [`decision_side`] picks it. One bit from a common base can't be changed two ways, and two
+/// decisions merge to the stronger, so the sides never conflict on the mode. `None` where the two
+/// leave no one file, such as where either deletes it or puts another file in its place.
 pub fn merged_mode(source: &NodeChange, target: &NodeChange) -> Option<u16> {
     if !is_one_file(&source.to, &target.to) {
         return None;
     }
-    let ends = |change: &NodeChange| {
-        let from = if is_one_file(&change.from, &change.to) {
-            change.from.mode
-        } else {
-            change.to.mode
-        };
-        (from, change.to.mode)
-    };
-    Some(merge_modes(ends(source), ends(target)))
-}
-
-/// The mode a merge gives a file whose mode the source changes from `source.0` to `source.1` and
-/// the target from `target.0` to `target.1`, taken in two parts: the rest of the mode with the
-/// executable bit, from the side that changes the bit, and the unmergeability decision, both its
-/// flags together, from the side that changes it, the target where neither does, and where both
-/// change it, the one whose decision resolves stronger, as [`NodeFileMode::unmergeable`] orders
-/// them: unmergeable over mergeable over auto, the target on a tie. One bit from a common base
-/// can't be changed two ways, and two decisions merge to the stronger, so the sides never conflict
-/// on the mode.
-pub fn merge_modes(source: (u16, u16), target: (u16, u16)) -> u16 {
-    let changes = |(from, to): (u16, u16), mask: u16| (from ^ to) & mask != 0;
-    let executable = if changes(source, NodeFileMode::Executable.bits()) {
-        source.1
+    let executable = if changes_mode_flags(source, NodeFileMode::Executable.bits()) {
+        source
     } else {
-        target.1
+        target
     };
     let decision = NodeFileMode::UNMERGEABLE;
-    let decided = match (changes(source, decision), changes(target, decision)) {
-        (true, false) => source.1,
+    // The symbolic link flag never merges by the executable-bit rule: a change of type is a
+    // conflict, so where this runs both sides carry the same flag, taken from the target.
+    let symlink = NodeFileMode::SYMBOLIC_LINK_MASK;
+    Some(
+        (executable.to.mode & !(decision | symlink))
+            | (decision_side(source, target).to.mode & decision)
+            | (target.to.mode & symlink),
+    )
+}
+
+/// The side whose unmergeability decision a merge takes: the side that changes it, the target
+/// where neither does, and where both change it, the one whose decision resolves stronger, as
+/// [`NodeFileMode::unmergeable`] orders them: unmergeable over mergeable over auto, the target on
+/// a tie.
+fn decision_side<'a>(source: &'a NodeChange, target: &'a NodeChange) -> &'a NodeChange {
+    let decision = NodeFileMode::UNMERGEABLE;
+    match (
+        changes_mode_flags(source, decision),
+        changes_mode_flags(target, decision),
+    ) {
+        (true, false) => source,
         (true, true)
-            if NodeFileMode::unmergeable(source.1) > NodeFileMode::unmergeable(target.1) =>
+            if NodeFileMode::unmergeable(source.to.mode)
+                > NodeFileMode::unmergeable(target.to.mode) =>
         {
-            source.1
+            source
         }
-        _ => target.1,
-    };
-    (executable & !decision) | (decided & decision)
+        _ => target,
+    }
 }
 
 /// Whether `change` changes a flag of `mask` in the mode of a file that keeps its identity, as
