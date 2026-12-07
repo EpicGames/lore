@@ -241,6 +241,8 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `-d`, `--debug` — Enable debug output
 * `-f`, `--force` — Force the operation if possible
 * `--dry-run` — Dry run mode, only report what would have been changed and perform no changes to local file system
+* `-j`, `--json` — Write the command's events as JSON instead of formatted text: one object per line, with the event's
+  name in `tagName` and its fields in `data`. Turns off pagination
 * `-P`, `--no-pager` — Disable pagination
 * `--offline` — Force offline mode
 * `--no-block` — Fail at once with exit code 55 where opening the instance would wait for another command or process
