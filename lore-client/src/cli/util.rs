@@ -130,23 +130,32 @@ pub fn cwd_relativizer(globals: &LoreGlobalArgs) -> impl Fn(&str) -> String + 's
     move |path: &str| relativize_for_display(&repo_root, &cwd, path)
 }
 
+/// Read the paths a `--targets` file lists, one per line, skipping lines that
+/// are empty or hold only whitespace.
+///
+/// A relative entry resolves from the directory that holds the targets file.
 pub fn read_targets_file(path: &String) -> Vec<String> {
     let targets_file = std::fs::File::open(path).unwrap();
     let reader = std::io::BufReader::new(targets_file);
+    let base_path = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
 
     reader
         .lines()
-        .map(|line| {
-            if let Ok(line) = line {
-                // TODO(mjansson): If this is a relative path it should be made absolute
-                // using the target_file path as the base path
-                line
-            } else {
-                "".to_owned()
-            }
-        })
-        .filter(|path| !path.is_empty())
+        .map(|line| line.unwrap_or_default())
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| resolve_targets_file_path(base_path, line))
         .collect()
+}
+
+/// Resolve the `target` entry of a targets file from `base_path`, the directory
+/// that holds the file. An absolute entry, or any entry when `base_path` is
+/// empty, is returned as it is.
+#[lore_macro::test_pub]
+fn resolve_targets_file_path(base_path: &Path, target: String) -> String {
+    if base_path.as_os_str().is_empty() || Path::new(&target).is_absolute() {
+        return target;
+    }
+    base_path.join(target).to_string_lossy().into_owned()
 }
 
 pub fn convert_to_lore_string_vec(paths: &[String]) -> Vec<LoreString> {

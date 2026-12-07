@@ -254,7 +254,8 @@ pub struct RevisionDiffArgs {
     #[clap(long)]
     path: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 
@@ -374,7 +375,8 @@ pub struct RevisionCherryPickTargetArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -447,7 +449,8 @@ pub struct RevisionRevertTargetArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     pub paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     pub targets: Option<String>,
 }

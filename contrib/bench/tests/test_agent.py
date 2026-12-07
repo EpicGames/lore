@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +14,7 @@ from bench.adapters.lore import Lore
 from bench.agent import Agent, changed_class, executable, progressed, verified, verify_tree
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 BUSY = "import time\nt = time.time()\nwhile time.time() - t < {}: pass"
 
 
@@ -480,6 +482,21 @@ def test_lore_fetches_one_of_paths_that_differ_only_in_case(tmp_path):
     work = make_tree(tmp_path / "work", {"Docs/README": b"1", "x": b"3"})
     out = verify_tree(info, lambda paths: Lore.expected_files(None, paths), work, str(tmp_path), "all", 1)
     assert verified(out) and out["expected_files"] == 2
+
+
+def test_lore_import_targets_resolve_from_external_manifest(tmp_path):
+    root = tmp_path / "corpus"
+    root.mkdir()
+    manifest = tmp_path / "filelist.txt"
+    manifest.write_bytes(b"asset/file.txt\n\nreturn\rname\n")
+    ctx = SimpleNamespace(settings={}, client_bins={"lore": "lore"}, server_data=str(tmp_path),
+                          server_ip="127.0.0.1", corpus={"root": str(root), "filelist": str(manifest)},
+                          run_dir=str(tmp_path))
+    adapter = Lore(ctx)
+    targets = adapter.import_steps()[0][1][-1]
+    with open(targets, "rb") as f:
+        assert f.read() == b"".join(os.path.join(os.fsencode(root), name) + b"\n"
+                                    for name in (b"asset/file.txt", b"return\rname"))
 
 
 def test_restore_puts_back_modes_and_times_and_refuses_a_resized_file(tmp_path):

@@ -39,7 +39,13 @@ class Lore:
 
     def import_steps(self):
         root = self.ctx.corpus["root"]
-        return [("lore-stage", [self.lore, "stage", "--targets", self.ctx.corpus["filelist"]], root, self.env),
+        targets = os.path.join(self.ctx.run_dir, "lore-targets.txt")
+        prefix = os.path.join(os.fsencode(root), b"")
+        # In bytes: a text read would split a name that holds a carriage return.
+        with open(self.ctx.corpus["filelist"], "rb") as source, open(targets, "wb") as output:
+            # An empty line names no file; with the prefix it would name the whole root.
+            output.writelines(prefix + line for line in source if line != b"\n")
+        return [("lore-stage", [self.lore, "stage", "--targets", targets], root, self.env),
                 ("lore-commit", [self.lore, "commit", "New files"], root, self.env),
                 ("lore-push", [self.lore, "push"], root, self.env)]
 

@@ -109,7 +109,8 @@ pub struct RepositoryStatusArgs {
     /// Optional paths in repository
     path: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }

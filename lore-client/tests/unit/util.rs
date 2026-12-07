@@ -1,5 +1,50 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod targets_file_tests {
+    use std::path::Path;
+
+    use lore_base::test_util::TempDir;
+    use lore_client::util::read_targets_file;
+    use lore_client::util::resolve_targets_file_path;
+
+    #[test]
+    fn resolves_relative_and_preserves_absolute_paths() {
+        let base = Path::new("project/targets");
+        assert_eq!(
+            resolve_targets_file_path(base, "assets/hero".to_owned()),
+            base.join("assets/hero").to_string_lossy()
+        );
+        let dir = TempDir::new("absolute-target-");
+        let target = dir.child("hero").to_string_lossy().into_owned();
+        assert_eq!(resolve_targets_file_path(base, target.clone()), target);
+    }
+
+    /// A targets file named without a directory lies in the working directory,
+    /// which a relative entry already resolves from.
+    #[test]
+    fn preserves_a_relative_path_when_the_base_is_empty() {
+        assert_eq!(
+            resolve_targets_file_path(Path::new(""), "assets/hero".to_owned()),
+            "assets/hero"
+        );
+    }
+
+    #[test]
+    fn reads_targets_relative_to_real_file_and_skips_blank_lines() {
+        let dir = TempDir::new("targets-file-");
+        let file = dir.child("targets.txt");
+        std::fs::write(&file, "assets/hero\n\n  \t\nassets/other\n").unwrap();
+        let actual = read_targets_file(&file.to_string_lossy().into_owned());
+        assert_eq!(
+            actual,
+            vec![
+                dir.child("assets/hero").to_string_lossy().into_owned(),
+                dir.child("assets/other").to_string_lossy().into_owned()
+            ]
+        );
+    }
+}
+
 mod termination_signal_tests {
     #[cfg(unix)]
     use std::time::Duration;
