@@ -478,13 +478,15 @@ impl PackStore {
     /// truncate empties the packfile before it is marked.
     fn settle(&self, id: u32) {
         let packfiles = self.packfile.clone();
-        lore_base::lore_spawn_guarded!(async move {
-            let packfiles = packfiles.read_owned().await;
-            if let Some(packfile) = packfiles.get(id as usize - 1)
-                && Self::sync_packfile(packfile).await.is_ok()
-            {
-                packfile.settled.store(true, Ordering::Release);
-            }
+        lore_base::runtime::outside_call(|| {
+            lore_base::lore_spawn_guarded!(async move {
+                let packfiles = packfiles.read_owned().await;
+                if let Some(packfile) = packfiles.get(id as usize - 1)
+                    && Self::sync_packfile(packfile).await.is_ok()
+                {
+                    packfile.settled.store(true, Ordering::Release);
+                }
+            });
         });
     }
 

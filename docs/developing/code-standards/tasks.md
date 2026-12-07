@@ -15,6 +15,7 @@ described below) to ensure `LORE_CONTEXT` propagation.
 | `lore_spawn!(joinset, "name", task)` | Spawn named task into JoinSet |
 | `lore_spawn_blocking!(task)` | Spawn a short blocking OS call onto the core blocking pool, with context. Not for CPU work: see [Where work runs](#where-work-runs) |
 | `lore_spawn_guarded!(task)` | Spawn task that must complete before runtime shutdown |
+| `lore_spawn_nocontext!(task)`, `lore_spawn_core_nocontext!(task)`, `lore_spawn_net_nocontext!(task)` | Spawn a task that reads no context and belongs to no call, on the current, core or net runtime |
 | `lore_drain_tasks!(tasks, err)` | Drain JoinSet, propagate first error |
 | `lore_limit_drain_tasks!(tasks, max, err)` | Non-blocking drain with bounded concurrency |
 
@@ -97,6 +98,12 @@ carries a guard against a panic, and no test checks what a panic that unwinds le
 
 Stop request work through the request's cancellation rather than by aborting its tasks. A spawned task inherits the
 cancellation with `LORE_CONTEXT`. See [Cancellation](async-futures.md#9-cancellation).
+
+A C API call completes only once every task spawned under its context has ended. Spawn a task that belongs to the
+process rather than to the call, such as a connection's refresher or a delayed flush, outside the call's context: under
+`lore_base::runtime::outside_call`, or, for a task that reads no context, with `lore_spawn_nocontext!`,
+`lore_spawn_net_nocontext!` or `lore_spawn_core_nocontext!`. The rules for cancelling a client call, and the audit a
+command makes before it honors a cancel, are in [Client calls](async-futures.md#client-calls).
 
 ## Error handling
 

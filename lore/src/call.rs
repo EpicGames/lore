@@ -40,6 +40,17 @@ tokio::task_local! {
     /// Set for a call the service socket answered with a move of the external root, which runs in
     /// this process instead.
     static EXTERNAL_ROOT_MOVE: ();
+    /// Set for a call whose function takes a cancel while it runs.
+    static ARMED: ();
+}
+
+/// Runs `call`, the future of a function's wrapper, armed: the command runs with the call's
+/// cancellation on its execution context, so its checks stop it once its token or shutdown
+/// cancels it. A function is armed at its entry point once it is audited.
+#[lore_macro::test_pub]
+#[cfg_attr(not(feature = "test-util"), expect(dead_code))]
+pub(crate) fn armed<F: Future>(call: F) -> impl Future<Output = F::Output> {
+    ARMED.scope((), call)
 }
 
 /// Runs `call`, handed back by the move reply, here: an open that finds no Lore directory fails
@@ -151,12 +162,19 @@ pub fn setup_execution(
 }
 
 /// The client execution context for a call whose events go through `dispatcher`. It reads the
-/// environment of the process the call was relayed from, if any, in place of this process's.
+/// environment of the process the call was relayed from, if any, in place of this process's. An
+/// [`armed`] call's context carries the call's cancellation: a child of its token's, or of the
+/// library's.
 pub fn setup_execution_with(
     globals: LoreGlobalArgs,
     dispatcher: EventDispatcher,
 ) -> Arc<ExecutionContext> {
+    let token = globals.cancel_token;
     let execution = ExecutionContext::new_client(globals, dispatcher);
+    let execution = match ARMED.try_with(|()| ()) {
+        Ok(()) => execution.with_cancellation(crate::cancel::stopping(token).child()),
+        Err(_) => execution,
+    };
     Arc::new(match RELAYED_ENVIRONMENT.try_with(Clone::clone) {
         Ok(environment) => execution.with_environment(environment),
         Err(_) => execution,

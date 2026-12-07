@@ -98,12 +98,13 @@ async fn subscribe_local(
         lore_notification::initialize();
     });
 
+    let ended = crate::cancel::stopping(globals.cancel_token);
     repository_call_no_store(
         globals,
         callback,
         args,
         subscribe,
-        move |repository, _args| lore_revision::notification::subscribe(repository),
+        move |repository, _args| lore_revision::notification::subscribe(repository, ended),
     )
     .await
 }

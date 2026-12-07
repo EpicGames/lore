@@ -8,6 +8,7 @@ pub(crate) mod call;
 #[cfg(feature = "test-util")]
 pub mod call;
 pub mod call_delegation;
+pub mod cancel;
 pub mod dependency;
 pub mod file;
 pub mod interface;
@@ -40,29 +41,67 @@ pub use lore_error_set as error_set;
 pub use lore_revision::global::AuthSettings;
 pub use lore_revision::global::load_auth_settings;
 
-/// Time allowed for each wait shutdown drives from a synchronous caller: the drains before the
-/// runtime shutdown, whose timeout in `lore_revision::interface::shutdown` it matches, and the
-/// reads of calls cut short after it.
+/// Time allowed for each wait shutdown drives from a synchronous caller: the wait for the calls
+/// still running, the drains before the runtime shutdown, whose timeout in
+/// `lore_revision::interface::shutdown` it matches, and the reads of calls cut short after it.
 const SHUTDOWN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Shuts the library down, returning whether this call was the one that did it.
-///
-/// Only the first caller runs the teardown. Every other gets `false`, so a
-/// concurrent caller can report the library as already shut down rather than
-/// racing a second teardown against the first.
-///
-/// Claiming the shutdown also closes admission, so calls that arrive while the
-/// drains below are still running fail instead of being admitted onto runtimes
-/// that are about to go away.
-///
-/// Safe only once every call has completed. Calls still executing are cancelled at best effort: one
-/// not stopped in time may use the memory passed to it after this returns.
-pub fn shutdown() -> bool {
-    if !lore_base::runtime::claim_runtime_shutdown() {
-        lore_base::lore_warn!("Shutdown was already called");
-        return false;
-    }
+/// What [`shutdown`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// Every call had ended, and the library ended.
+    Ended,
+    /// A call was still running when the wait for calls ran out, so nothing ended. A later
+    /// shutdown waits again.
+    CallsStillRunning,
+    /// Asked for from inside an event callback, so nothing changed.
+    InCallback,
+    /// The library had already ended.
+    AlreadyEnded,
+}
 
+/// Set once shutdown has ended the library. Behind a lock that serializes shutdowns.
+static ENDED: parking_lot::Mutex<bool> = parking_lot::Mutex::new(false);
+
+/// Shuts the library down.
+///
+/// Refuses new calls from the first shutdown on, cancels every running call, whether or not it
+/// carries a token, and the library's notification subscriptions with them, and waits up to
+/// [`SHUTDOWN_WAIT`] for every call to deliver `END`. Once every call has, closes the handles a
+/// caller left open, flushes their stores and ends the library. A call that does not take a
+/// cancel, or not yet, runs to its end, so a long one makes shutdown return
+/// [`ShutdownOutcome::CallsStillRunning`] until it has ended.
+pub fn shutdown() -> ShutdownOutcome {
+    if lore_revision::relay::in_callback() {
+        return ShutdownOutcome::InCallback;
+    }
+    let mut ended = ENDED.lock();
+    if *ended {
+        lore_base::lore_warn!("Shutdown was already called");
+        return ShutdownOutcome::AlreadyEnded;
+    }
+    lore_base::runtime::claim_runtime_shutdown();
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    cancel::library_cancellation().cancel();
+    if !lore_base::runtime::shutdown_block_on(
+        lore_base::runtime::running_calls().quiet(),
+        SHUTDOWN_WAIT,
+    ) {
+        lore_base::lore_warn!(
+            "Calls are still running after {} s, so the library was not shut down",
+            SHUTDOWN_WAIT.as_secs()
+        );
+        return ShutdownOutcome::CallsStillRunning;
+    }
+    end_library();
+    cancel::end();
+    *ended = true;
+    ShutdownOutcome::Ended
+}
+
+/// Closes the handles a caller left open, flushes their stores, and ends the runtimes, once no
+/// call runs.
+fn end_library() {
     // Garbage collection stops alongside the drains rather than before them, so neither
     // takes the other's share of the budget. A tree writes through the stores its parent
     // owns, so trees drain before storage handles. The storage drain sequence (mark
@@ -95,8 +134,6 @@ pub fn shutdown() -> bool {
     // service has already exited — stopped by someone else, or died — would
     // hold that child unreaped for however long it outlives its Lore use.
     remote::service_process::collect_exited_services();
-
-    true
 }
 
 pub fn runtime() -> tokio::runtime::Handle {

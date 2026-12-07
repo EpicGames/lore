@@ -159,12 +159,138 @@ pub fn try_lore_context() -> Option<Arc<dyn Any + Send + Sync>> {
     LORE_CONTEXT.try_with(|ctx| ctx.clone()).ok()
 }
 
+/// A count of work that has not ended, and a wait for it to end: the tasks spawned under one call,
+/// which the call waits for before it completes, or the calls the library runs, which shutdown
+/// waits for.
+///
+/// A task spawned under a `LORE_CONTEXT` that carries one is counted until its future is
+/// destroyed, so a task its future's destructor spawns is counted before it ends.
+#[derive(Debug, Default)]
+pub struct Outstanding {
+    count: AtomicUsize,
+    /// Woken when `count` drops to zero.
+    quiet: tokio::sync::Notify,
+}
+
+impl Outstanding {
+    /// Counts one more piece of work until the returned guard is dropped.
+    pub fn enter(self: &Arc<Self>) -> OutstandingGuard {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        OutstandingGuard(self.clone())
+    }
+
+    /// Resolves once every piece of work counted here has ended.
+    pub async fn quiet(&self) {
+        loop {
+            let mut quiet = std::pin::pin!(self.quiet.notified());
+            quiet.as_mut().enable();
+            if self.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            quiet.await;
+        }
+    }
+
+    /// The pieces of work counted here that have not ended.
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+}
+
+/// Counts one piece of work in an [`Outstanding`] while it lives.
+#[derive(Debug)]
+pub struct OutstandingGuard(Arc<Outstanding>);
+
+impl Drop for OutstandingGuard {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.quiet.notify_waiters();
+        }
+    }
+}
+
+/// Finds the [`Outstanding`] tasks of the call a `LORE_CONTEXT` value carries.
+pub type ContextCallTasks = fn(&(dyn Any + Send + Sync)) -> Option<&Arc<Outstanding>>;
+
+static CONTEXT_CALL_TASKS: OnceLock<ContextCallTasks> = OnceLock::new();
+
+/// Sets how a task spawned under a `LORE_CONTEXT` value finds the [`Outstanding`] it counts in, for
+/// the crate that defines the value: this crate propagates the context without knowing its type.
+pub fn find_context_call_tasks_with(find: ContextCallTasks) {
+    CONTEXT_CALL_TASKS.get_or_init(|| find);
+}
+
+thread_local! {
+    /// Set while [`past_completion`] runs, so the tasks it spawns are not counted.
+    static PAST_COMPLETION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `spawn`, which spawns a task of the current call that goes on after the call completes,
+/// such as the delivery of a notification subscription, without counting the task among those the
+/// call's completion waits for. The task keeps the call's context, and with it the call's events.
+pub fn past_completion<T>(spawn: impl FnOnce() -> T) -> T {
+    let outer = PAST_COMPLETION.replace(true);
+    let spawned = spawn();
+    PAST_COMPLETION.set(outer);
+    spawned
+}
+
+/// The count of a task spawned under `context`, where the context carries [`Outstanding`].
+fn counted_task(context: &(dyn Any + Send + Sync)) -> Option<OutstandingGuard> {
+    if PAST_COMPLETION.get() {
+        return None;
+    }
+    CONTEXT_CALL_TASKS.get()?(context).map(Outstanding::enter)
+}
+
+static RUNNING_CALLS: OnceLock<Arc<Outstanding>> = OnceLock::new();
+
+/// The C API calls the library runs that have not delivered their `END`, which shutdown waits for.
+pub fn running_calls() -> &'static Arc<Outstanding> {
+    RUNNING_CALLS.get_or_init(Arc::default)
+}
+
+/// Makes, from a call's `LORE_CONTEXT` value, the context for work the call starts that may
+/// outlive it. `None` for a value that is not a call's.
+pub type DetachedContext = fn(&(dyn Any + Send + Sync)) -> Option<Arc<dyn Any + Send + Sync>>;
+
+static DETACHED_CONTEXT: OnceLock<DetachedContext> = OnceLock::new();
+
+/// Sets how [`outside_call`] makes the context for work a call starts that may outlive it, for the
+/// crate that defines the `LORE_CONTEXT` value.
+pub fn detach_context_with(detach: DetachedContext) {
+    DETACHED_CONTEXT.get_or_init(|| detach);
+}
+
+/// Runs `spawn`, which spawns work that belongs to the process rather than to the current call,
+/// such as a connection's refresher or a delayed flush, outside the call: under a context that
+/// keeps the call's environment and identity, and takes neither the call's cancellation, nor sends
+/// events to the call, nor holds the call's completion back. Outside a call, runs `spawn` as it is.
+pub fn outside_call<T>(spawn: impl FnOnce() -> T) -> T {
+    let detached = DETACHED_CONTEXT.get().and_then(|detach| {
+        LORE_CONTEXT
+            .try_with(|context| detach(context.as_ref()))
+            .ok()
+            .flatten()
+    });
+    match detached {
+        Some(context) => LORE_CONTEXT.sync_scope(context, spawn),
+        None => spawn(),
+    }
+}
+
 /// A spawned task scoped to the `LORE_CONTEXT` it was spawned under, or unscoped if there was none.
 /// Both cases are one type, so the runtime's task machinery is compiled once for each spawned
 /// future type.
+///
+/// A scoped task holds its count after its future, so the task is counted until the scope has
+/// dropped the future.
 #[pin_project(project = ContextTaskProjection)]
 pub enum ContextTask<F> {
-    Scoped(#[pin] TaskLocalFuture<Arc<dyn Any + Send + Sync>, ObservedTask<F>>),
+    Scoped(
+        #[pin] TaskLocalFuture<Arc<dyn Any + Send + Sync>, ObservedTask<F>>,
+        Option<OutstandingGuard>,
+    ),
     Unscoped(#[pin] ObservedTask<F>),
 }
 
@@ -173,18 +299,22 @@ impl<F: Future> Future for ContextTask<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         match self.project() {
-            ContextTaskProjection::Scoped(task) => task.poll(cx),
+            ContextTaskProjection::Scoped(task, _) => task.poll(cx),
             ContextTaskProjection::Unscoped(task) => task.poll(cx),
         }
     }
 }
 
-/// `future` observed and scoped to the current `LORE_CONTEXT`, if one is set, as a [`ContextTask`].
+/// `future` observed and scoped to the current `LORE_CONTEXT`, if one is set, as a [`ContextTask`],
+/// and counted in the context's [`Outstanding`].
 #[track_caller]
 pub fn spawned_task<F: Future>(future: F) -> ContextTask<F> {
     let task = ObservedTask::new(future);
     match try_lore_context() {
-        Some(context) => ContextTask::Scoped(LORE_CONTEXT.scope(context, task)),
+        Some(context) => {
+            let counted = counted_task(context.as_ref());
+            ContextTask::Scoped(LORE_CONTEXT.scope(context, task), counted)
+        }
         None => ContextTask::Unscoped(task),
     }
 }
@@ -203,9 +333,14 @@ where
     #[cfg(feature = "test-util")]
     BLOCKING_SPAWNS.fetch_add(1, Ordering::Relaxed);
     let context = try_lore_context();
-    move || match context {
-        Some(context) => LORE_CONTEXT.sync_scope(context, function),
-        None => function(),
+    let counted = context.as_deref().and_then(counted_task);
+    move || {
+        let output = match context {
+            Some(context) => LORE_CONTEXT.sync_scope(context, function),
+            None => function(),
+        };
+        drop(counted);
+        output
     }
 }
 
@@ -346,6 +481,53 @@ macro_rules! lore_spawn_net_nocontext {
     }};
     ($expression:expr,) => {
         $crate::lore_spawn_net_nocontext!($expression)
+    };
+}
+
+/// Spawns a task on the runtime [`lore_spawn!`] spawns on, **without** propagating `LORE_CONTEXT`,
+/// for a task that belongs to the process rather than to the call that spawns it and reads no
+/// context: it neither takes the call's cancellation, nor sends events to the call, nor holds the
+/// call's completion back. A task that reads the context is spawned under [`outside_call`].
+///
+/// Variants: `lore_spawn_nocontext!(future)` and `lore_spawn_nocontext!(joinset, future)`.
+#[macro_export]
+macro_rules! lore_spawn_nocontext {
+    ($joinset:ident, $expression:expr) => {{
+        #[allow(clippy::disallowed_methods)]
+        {
+            $joinset.spawn_on(
+                $crate::runtime::ObservedTask::new($expression),
+                &$crate::runtime::runtime(),
+            )
+        }
+    }};
+    ($expression:expr) => {{
+        #[allow(clippy::disallowed_methods)]
+        {
+            $crate::runtime::runtime().spawn($crate::runtime::ObservedTask::new($expression))
+        }
+    }};
+    // Trailing-comma forms, so a multi-line call formats like any other.
+    ($joinset:ident, $expression:expr,) => {
+        $crate::lore_spawn_nocontext!($joinset, $expression)
+    };
+    ($expression:expr,) => {
+        $crate::lore_spawn_nocontext!($expression)
+    };
+}
+
+/// Spawns a task on the core runtime **without** propagating `LORE_CONTEXT`, as
+/// [`lore_spawn_nocontext!`] does, pinned to core rather than following the current runtime.
+#[macro_export]
+macro_rules! lore_spawn_core_nocontext {
+    ($expression:expr) => {{
+        #[allow(clippy::disallowed_methods)]
+        {
+            $crate::runtime::core_runtime().spawn($crate::runtime::ObservedTask::new($expression))
+        }
+    }};
+    ($expression:expr,) => {
+        $crate::lore_spawn_core_nocontext!($expression)
     };
 }
 

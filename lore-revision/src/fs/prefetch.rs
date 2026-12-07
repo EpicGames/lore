@@ -180,9 +180,11 @@ struct RecordingWarmed {
 pub fn start<H: PrefetchHost>(host: &Arc<H>, plan: PrefetchPlan) {
     let running = Running::start(host.clone());
     let id = running.id;
-    let task = lore_spawn!(async move {
-        Box::pin(prefetch(&*running.host, plan)).await;
-        drop(running);
+    let task = lore_base::runtime::outside_call(|| {
+        lore_spawn!(async move {
+            Box::pin(prefetch(&*running.host, plan)).await;
+            drop(running);
+        })
     });
     let tasks = host.prefetch_tasks();
     tasks.tasks.insert(id, task.abort_handle());

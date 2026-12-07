@@ -632,34 +632,58 @@ pub enum HeldAnswer {
     Placed,
 }
 
-/// Delegating store holding the memory of every `get_into` of one address, as an I/O operation
-/// holds a read's memory past the read's future: the memory goes to the receiver
-/// [`HoldingStore::wrap`] returns, and the read is answered as its [`HeldAnswer`] says.
+/// Delegating store that holds the memory of every `get_into` of one address past the read's
+/// future, as an I/O operation does, and holds every `put` of that address open. The memory and
+/// the puts go to the [`Holds`] [`HoldingStore::wrap`] returns, and the read is answered as its
+/// [`HeldAnswer`] says.
 pub struct HoldingStore {
     inner: Arc<dyn crate::immutable_store::ImmutableStore>,
     address: Address,
     answer: HeldAnswer,
     held: tokio::sync::mpsc::UnboundedSender<crate::CallerBuffer>,
+    puts: tokio::sync::mpsc::UnboundedSender<HeldPut>,
+}
+
+/// What a [`HoldingStore`] holds: the memory of its reads, and its puts.
+pub struct Holds {
+    /// The memory of each `get_into` of the address.
+    pub buffers: tokio::sync::mpsc::UnboundedReceiver<crate::CallerBuffer>,
+    /// Each `put` of the address.
+    pub puts: tokio::sync::mpsc::UnboundedReceiver<HeldPut>,
+}
+
+/// A `put` a [`HoldingStore`] holds open, with its payload. The put goes on to the store the holder
+/// wraps once this is dropped. A put whose [`Holds::puts`] is dropped goes on at once.
+pub struct HeldPut {
+    /// The payload the put was given.
+    pub payload: Option<Bytes>,
+    _release: tokio::sync::oneshot::Sender<()>,
 }
 
 impl HoldingStore {
-    /// `inner`, holding the memory of every `get_into` of `address`, and where that memory goes.
+    /// `inner`, holding the memory of every `get_into` of `address` and every `put` of it, and
+    /// where they go.
     pub fn wrap(
         inner: Arc<dyn crate::immutable_store::ImmutableStore>,
         address: Address,
         answer: HeldAnswer,
-    ) -> (
-        Arc<dyn crate::immutable_store::ImmutableStore>,
-        tokio::sync::mpsc::UnboundedReceiver<crate::CallerBuffer>,
-    ) {
-        let (held, receiver) = tokio::sync::mpsc::unbounded_channel();
+    ) -> (Arc<dyn crate::immutable_store::ImmutableStore>, Holds) {
+        let (held, buffers) = tokio::sync::mpsc::unbounded_channel();
+        let (puts, held_puts) = tokio::sync::mpsc::unbounded_channel();
         let store = Arc::new(HoldingStore {
             inner,
             address,
             answer,
             held,
+            puts,
         });
-        (store, receiver)
+        (
+            store,
+            Holds {
+                buffers,
+                puts: held_puts,
+            },
+        )
     }
 }
 
@@ -748,6 +772,14 @@ impl crate::immutable_store::ImmutableStore for HoldingStore {
         payload: Option<Bytes>,
         force: bool,
     ) -> Result<(), crate::immutable_store::StoreError> {
+        if address == self.address {
+            let (release, released) = tokio::sync::oneshot::channel();
+            let _ = self.puts.send(HeldPut {
+                payload: payload.clone(),
+                _release: release,
+            });
+            let _ = released.await;
+        }
         self.inner
             .clone()
             .put(partition, address, fragment, payload, force)

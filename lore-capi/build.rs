@@ -153,6 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     std::fs::write(
         source_gen.as_str(),
         "\
+        #include <stddef.h>
         #include \"lore.h\"
         int main(void) {
             const struct lore_global_args_t globals = {0};
@@ -162,6 +163,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             // compile and link after error detail was appended to the struct.
             const struct lore_complete_event_data_t complete = {0};
             (void)complete.status;
+            // The cancel token takes the padding between `stats` and `event_interval_ms`.
+            _Static_assert(sizeof(struct lore_global_args_t) == 192, \"global arguments size\");
+            _Static_assert(offsetof(struct lore_global_args_t, cancel_token)
+                == offsetof(struct lore_global_args_t, stats) + 4, \"cancel token offset\");
+            _Static_assert(offsetof(struct lore_global_args_t, event_interval_ms)
+                == offsetof(struct lore_global_args_t, cancel_token) + 4, \"interval offset\");
+            _Static_assert(LORE_ERROR_CODE_CANCELLED == 33, \"cancelled code\");
             return lore_repository_clone(&globals, &args, callback);
         }
         ",

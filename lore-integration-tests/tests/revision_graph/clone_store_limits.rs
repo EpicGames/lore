@@ -10,7 +10,6 @@ use lore::repository::LoreRepositoryCloneArgs;
 use lore::shared_store::LoreSharedStoreCreateArgs;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
-use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::repository::CONFIG;
 use lore_revision::repository::LoreSharedStoreMode;
@@ -33,24 +32,6 @@ const SHARED_MAX_CAPACITY: u64 = 3_000_000;
 
 /// The bytes a test's shared store holds, 32 GiB: neither the default nor [`MAX_SIZE`].
 const SHARED_MAX_SIZE: u64 = 1 << 35;
-
-/// Clones the fixture repository into `dir` with `args`.
-async fn clone_into(f: &Fixture, dir: &Path, args: LoreRepositoryCloneArgs) {
-    events_of("cloning the repository", |callback| {
-        lore::repository::clone(
-            LoreGlobalArgs {
-                repository_path: dir.into(),
-                ..graph_globals()
-            },
-            LoreRepositoryCloneArgs {
-                repository_url: LoreString::from(format!("{}/{}", f.url, f.repository).as_str()),
-                ..args
-            },
-            callback,
-        )
-    })
-    .await;
-}
 
 /// The `[store]` config of the instance at `dir`.
 fn instance_store_config(dir: &Path) -> StoreConfig {

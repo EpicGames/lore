@@ -177,7 +177,7 @@ async fn failing_op_lets_consumer_read_trace_locations() {
 }
 
 /// A new local repository at `root`, as `lore repository create` leaves it.
-async fn new_local_repository(root: &std::path::Path) {
+pub(crate) async fn new_local_repository(root: &std::path::Path) {
     lore_base::runtime::LORE_CONTEXT
         .scope(setup_execution(LoreGlobalArgs::default(), None), async {
             let token = lore_revision::repository::RepositoryWriteToken::acquire(root).await;
@@ -1295,4 +1295,198 @@ async fn an_exclusive_call_ignores_the_no_block_option() {
 
     assert!(waiting, "the call waits at the store's flock");
     assert_eq!(call.await.expect("join"), 0);
+}
+
+mod quiet {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use lore::call::armed;
+    use lore::call::no_repository_call;
+    use lore_base::cancellation::check_cancelled;
+    use lore_base::lore_spawn;
+    use lore_base::lore_spawn_blocking;
+    use lore_base::types::RepositoryId;
+    use lore_revision::event::LoreEvent;
+    use lore_revision::interface::LoreGlobalArgs;
+    use lore_revision::notification::LoreNotificationSubscribedEventData;
+    use tokio::sync::oneshot;
+
+    /// Runs a call whose command starts work with `start` and returns at once, and answers
+    /// whether `ended` was set by the time the call completed.
+    async fn ended_at_completion(start: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> bool {
+        let ended = Arc::new(AtomicBool::new(false));
+        let started = ended.clone();
+        let status = no_repository_call(
+            LoreGlobalArgs::default(),
+            None,
+            (),
+            "quiet",
+            move |()| async move {
+                start(started);
+                Ok::<(), lore_revision::repository::RepositoryError>(())
+            },
+        )
+        .await;
+        assert_eq!(status, 0);
+        ended.load(Ordering::Acquire)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_that_outlives_the_command_holds_its_completion_back() {
+        let ended = ended_at_completion(|ended| {
+            drop(lore_spawn!(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                ended.store(true, Ordering::Release);
+            }));
+        })
+        .await;
+        assert!(ended, "the call completes once its task has ended");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blocking_task_that_outlives_the_command_holds_its_completion_back() {
+        let ended = ended_at_completion(|ended| {
+            drop(lore_spawn_blocking!(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                ended.store(true, Ordering::Release);
+            }));
+        })
+        .await;
+        assert!(ended, "the call completes once its blocking task has ended");
+    }
+
+    /// Spawns a task that sets its flag after a moment, when dropped.
+    struct SpawnsWhenDropped(Option<Arc<AtomicBool>>);
+
+    impl Drop for SpawnsWhenDropped {
+        fn drop(&mut self) {
+            if let Some(ended) = self.0.take() {
+                drop(lore_spawn!(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    ended.store(true, Ordering::Release);
+                }));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_spawned_as_an_aborted_task_is_destroyed_holds_the_completion_back() {
+        let ended = ended_at_completion(|ended| {
+            let dropped = SpawnsWhenDropped(Some(ended));
+            lore_spawn!(async move {
+                let _dropped = dropped;
+                std::future::pending::<()>().await;
+            })
+            .abort();
+        })
+        .await;
+        assert!(
+            ended,
+            "the task spawned as the aborted task's future is destroyed is counted"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_outside_the_call_does_not_hold_its_completion_back() {
+        let (release, released) = oneshot::channel::<()>();
+        let ended = ended_at_completion(move |ended| {
+            drop(lore_base::runtime::outside_call(|| {
+                lore_spawn!(async move {
+                    drop(released.await);
+                    ended.store(true, Ordering::Release);
+                })
+            }));
+        })
+        .await;
+        assert!(!ended, "the call completes while the task still runs");
+        drop(release);
+    }
+
+    /// A task an armed call spawns under `outside_call` takes neither the call's cancellation nor
+    /// its callback: once the call's token is cancelled, the command's own check reports the
+    /// cancel, while the task's checks pass, before the call ends and after it, and the event the
+    /// task sends while the call runs does not reach the call's callback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_outside_the_call_is_not_reached_by_the_call() {
+        let token = lore::cancel::create();
+        let (events, callback) = super::recording_callback();
+        let (cancelled, on_cancel) = oneshot::channel::<()>();
+        let (sent, on_sent) = oneshot::channel::<bool>();
+        let (ended, on_end) = oneshot::channel::<()>();
+        let (handed, task) = oneshot::channel();
+        let command_cancelled = Arc::new(AtomicBool::new(false));
+        let seen = command_cancelled.clone();
+        let status = armed(no_repository_call(
+            LoreGlobalArgs {
+                cancel_token: token,
+                ..LoreGlobalArgs::default()
+            },
+            callback,
+            (),
+            "outside_call",
+            move |()| async move {
+                let outside = lore_base::runtime::outside_call(|| {
+                    lore_spawn!(async move {
+                        on_cancel.await.expect("the command cancels");
+                        let passed_during = check_cancelled().is_ok();
+                        LoreEvent::NotificationSubscribed(LoreNotificationSubscribedEventData {
+                            repository: RepositoryId::default(),
+                        })
+                        .send();
+                        sent.send(passed_during).expect("the command waits");
+                        on_end.await.expect("the test lets the task go on");
+                        check_cancelled().is_ok()
+                    })
+                });
+                lore::cancel::cancel(token);
+                seen.store(check_cancelled().is_err(), Ordering::Release);
+                cancelled.send(()).expect("the task waits");
+                let passed_during = on_sent.await.expect("the task sends");
+                handed
+                    .send((outside, passed_during))
+                    .unwrap_or_else(|_| panic!("the test waits for the task"));
+                Ok::<(), lore_revision::repository::RepositoryError>(())
+            },
+        ))
+        .await;
+        let (outside, passed_during) = task.await.expect("the command hands over the task");
+        ended.send(()).expect("the task waits for the call's end");
+        let passed_after = outside.await.expect("join the task");
+        lore::cancel::destroy(token);
+
+        assert_eq!(status, 0, "the command finished its work");
+        assert!(
+            command_cancelled.load(Ordering::Acquire),
+            "the command sees the call's cancel"
+        );
+        assert!(passed_during, "the task's check passes while the call runs");
+        assert!(passed_after, "the task's check passes after the call ends");
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, LoreEvent::NotificationSubscribed(_))),
+            "the task's event does not reach the call's callback"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_past_completion_does_not_hold_the_completion_back() {
+        let (release, released) = oneshot::channel::<()>();
+        let ended = ended_at_completion(move |ended| {
+            drop(lore_base::runtime::past_completion(|| {
+                lore_spawn!(async move {
+                    drop(released.await);
+                    ended.store(true, Ordering::Release);
+                })
+            }));
+        })
+        .await;
+        assert!(!ended, "the call completes while the task still runs");
+        drop(release);
+    }
 }

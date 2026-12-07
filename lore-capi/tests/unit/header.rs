@@ -379,3 +379,63 @@ fn error_codes_name_every_registry_code() {
     expected.insert("LORE_ERROR_CODE_INTERNAL".to_string(), -1);
     assert_eq!(declared, expected);
 }
+
+/// Every function that takes a callback says in its reference whether it takes a cancel.
+#[test]
+fn every_call_says_whether_it_takes_a_cancel() {
+    let header = workspace_file("lore-capi/lore.h");
+    let lines: Vec<&str> = header.lines().collect();
+    let mut silent = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(name) = line
+            .strip_prefix("int32_t ")
+            .or_else(|| line.strip_prefix("void "))
+            .and_then(|rest| rest.split_once('('))
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("lore_"))
+        else {
+            continue;
+        };
+        let declaration: String = lines[index..]
+            .iter()
+            .take_while(|line| !line.ends_with(';'))
+            .chain(lines[index..].iter().find(|line| line.ends_with(';')))
+            .copied()
+            .collect();
+        if !declaration.contains("lore_event_callback_config_t") {
+            continue;
+        }
+        let reference: Vec<&str> = lines[..index]
+            .iter()
+            .rev()
+            .take_while(|line| line.starts_with("//"))
+            .copied()
+            .collect();
+        if !reference
+            .iter()
+            .any(|line| line.contains("does not take a cancel"))
+        {
+            silent.push(name.to_string());
+        }
+    }
+    assert!(silent.is_empty(), "{silent:#?}");
+}
+
+/// Every C API function of `lore/src/interface.rs` is declared in the header.
+#[test]
+fn every_c_api_function_is_declared() {
+    let header = workspace_file("lore-capi/lore.h");
+    let interface = workspace_file("lore/src/interface.rs");
+    let missing: Vec<&str> = interface
+        .lines()
+        .filter_map(|line| line.strip_prefix("pub extern \"C\" fn "))
+        .filter_map(|rest| rest.split_once('(').map(|(name, _)| name))
+        .filter(|name| {
+            let call = format!("{name}(");
+            !header
+                .lines()
+                .any(|line| line.split([' ', '*']).any(|word| word.starts_with(&call)))
+        })
+        .collect();
+    assert!(missing.is_empty(), "{missing:#?}");
+}

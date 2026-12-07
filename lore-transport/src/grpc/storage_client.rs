@@ -1003,58 +1003,60 @@ impl StorageService {
         };
 
         let ctx = ctx.clone();
-        lore_spawn_net!(async move {
-            let mut req = tonic::Request::new(requests);
-            inject_metadata(&mut req, &ctx);
+        lore_base::runtime::outside_call(|| {
+            lore_spawn_net!(async move {
+                let mut req = tonic::Request::new(requests);
+                inject_metadata(&mut req, &ctx);
 
-            let drain = |err: ProtocolError| {
-                let ids: Vec<u64> = pending.iter().map(|entry| *entry.key()).collect();
-                for id in ids {
-                    if let Some((_, sender)) = pending.remove(&id) {
-                        let _ = sender.send(Err(err.clone()));
+                let drain = |err: ProtocolError| {
+                    let ids: Vec<u64> = pending.iter().map(|entry| *entry.key()).collect();
+                    for id in ids {
+                        if let Some((_, sender)) = pending.remove(&id) {
+                            let _ = sender.send(Err(err.clone()));
+                        }
                     }
-                }
-            };
+                };
 
-            let mut responses = match client.get_resolved(req).await {
-                Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
-                    response.into_inner()
-                }
-                Err(status) => {
-                    lore_debug!("{} request failed: {status}", Verb::GetResolved.label());
-                    drain(ProtocolError::from(status));
-                    return;
-                }
-            };
-
-            while let Some(response) = responses.next().await {
-                match response {
+                let mut responses = match client.get_resolved(req).await {
                     Ok(response) => {
-                        let Some((_, sender)) = pending.remove(&response.request_id) else {
-                            lore_error!(
-                                "{} unexpected result for request_id {}",
-                                Verb::GetResolved.label(),
-                                response.request_id
-                            );
-                            continue;
-                        };
-                        let result = match item_status_error(response.status.as_ref()) {
-                            Some(err) => Err(err),
-                            None => Ok(Arc::new(response)),
-                        };
-                        let _ = sender.send(result);
+                        state.opened.store(true, Ordering::Relaxed);
+                        response.into_inner()
                     }
                     Err(status) => {
+                        lore_debug!("{} request failed: {status}", Verb::GetResolved.label());
                         drain(ProtocolError::from(status));
                         return;
                     }
-                }
-            }
+                };
 
-            drain(ProtocolError::internal(
-                "get_resolved: stream closed before responding",
-            ));
+                while let Some(response) = responses.next().await {
+                    match response {
+                        Ok(response) => {
+                            let Some((_, sender)) = pending.remove(&response.request_id) else {
+                                lore_error!(
+                                    "{} unexpected result for request_id {}",
+                                    Verb::GetResolved.label(),
+                                    response.request_id
+                                );
+                                continue;
+                            };
+                            let result = match item_status_error(response.status.as_ref()) {
+                                Some(err) => Err(err),
+                                None => Ok(Arc::new(response)),
+                            };
+                            let _ = sender.send(result);
+                        }
+                        Err(status) => {
+                            drain(ProtocolError::from(status));
+                            return;
+                        }
+                    }
+                }
+
+                drain(ProtocolError::internal(
+                    "get_resolved: stream closed before responding",
+                ));
+            })
         });
 
         handle
@@ -1087,58 +1089,60 @@ impl StorageService {
         };
 
         let ctx = ctx.clone();
-        lore_spawn_net!(async move {
-            let mut req = tonic::Request::new(requests);
-            inject_metadata(&mut req, &ctx);
+        lore_base::runtime::outside_call(|| {
+            lore_spawn_net!(async move {
+                let mut req = tonic::Request::new(requests);
+                inject_metadata(&mut req, &ctx);
 
-            let drain = |err: ProtocolError| {
-                let ids: Vec<u64> = pending.iter().map(|entry| *entry.key()).collect();
-                for id in ids {
-                    if let Some((_, sender)) = pending.remove(&id) {
-                        let _ = sender.send(Err(err.clone()));
+                let drain = |err: ProtocolError| {
+                    let ids: Vec<u64> = pending.iter().map(|entry| *entry.key()).collect();
+                    for id in ids {
+                        if let Some((_, sender)) = pending.remove(&id) {
+                            let _ = sender.send(Err(err.clone()));
+                        }
                     }
-                }
-            };
+                };
 
-            let mut responses = match client.put_resolved(req).await {
-                Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
-                    response.into_inner()
-                }
-                Err(status) => {
-                    lore_debug!("{} request failed: {status}", Verb::PutResolved.label());
-                    drain(ProtocolError::from(status));
-                    return;
-                }
-            };
-
-            while let Some(response) = responses.next().await {
-                match response {
+                let mut responses = match client.put_resolved(req).await {
                     Ok(response) => {
-                        let Some((_, sender)) = pending.remove(&response.request_id) else {
-                            lore_error!(
-                                "{} unexpected result for request_id {}",
-                                Verb::PutResolved.label(),
-                                response.request_id
-                            );
-                            continue;
-                        };
-                        let result = match item_status_error(response.status.as_ref()) {
-                            Some(err) => Err(err),
-                            None => Ok(Arc::new(response)),
-                        };
-                        let _ = sender.send(result);
+                        state.opened.store(true, Ordering::Relaxed);
+                        response.into_inner()
                     }
                     Err(status) => {
+                        lore_debug!("{} request failed: {status}", Verb::PutResolved.label());
                         drain(ProtocolError::from(status));
                         return;
                     }
-                }
-            }
+                };
 
-            drain(ProtocolError::internal(
-                "put_resolved: stream closed before responding",
-            ));
+                while let Some(response) = responses.next().await {
+                    match response {
+                        Ok(response) => {
+                            let Some((_, sender)) = pending.remove(&response.request_id) else {
+                                lore_error!(
+                                    "{} unexpected result for request_id {}",
+                                    Verb::PutResolved.label(),
+                                    response.request_id
+                                );
+                                continue;
+                            };
+                            let result = match item_status_error(response.status.as_ref()) {
+                                Some(err) => Err(err),
+                                None => Ok(Arc::new(response)),
+                            };
+                            let _ = sender.send(result);
+                        }
+                        Err(status) => {
+                            drain(ProtocolError::from(status));
+                            return;
+                        }
+                    }
+                }
+
+                drain(ProtocolError::internal(
+                    "put_resolved: stream closed before responding",
+                ));
+            })
         });
 
         handle
@@ -1167,20 +1171,22 @@ impl StorageService {
         };
 
         let ctx = ctx.clone();
-        lore_spawn_net!(async move {
-            let mut req = tonic::Request::new(requests);
-            inject_metadata(&mut req, &ctx);
+        lore_base::runtime::outside_call(|| {
+            lore_spawn_net!(async move {
+                let mut req = tonic::Request::new(requests);
+                inject_metadata(&mut req, &ctx);
 
-            match client.get(req).await {
-                Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
-                    pump_responses(response.into_inner(), inflight, Verb::Get, Some).await;
+                match client.get(req).await {
+                    Ok(response) => {
+                        state.opened.store(true, Ordering::Relaxed);
+                        pump_responses(response.into_inner(), inflight, Verb::Get, Some).await;
+                    }
+                    Err(status) => {
+                        lore_debug!("{} request failed: {status}", Verb::Get.label());
+                        fail_inflight(&inflight, Verb::Get, &ProtocolError::from(status));
+                    }
                 }
-                Err(status) => {
-                    lore_debug!("{} request failed: {status}", Verb::Get.label());
-                    fail_inflight(&inflight, Verb::Get, &ProtocolError::from(status));
-                }
-            }
+            })
         });
 
         handle
@@ -1212,20 +1218,23 @@ impl StorageService {
         };
 
         let ctx = ctx.clone();
-        lore_spawn_net!(async move {
-            let mut req = tonic::Request::new(requests);
-            inject_metadata(&mut req, &ctx);
+        lore_base::runtime::outside_call(|| {
+            lore_spawn_net!(async move {
+                let mut req = tonic::Request::new(requests);
+                inject_metadata(&mut req, &ctx);
 
-            match client.get_metadata(req).await {
-                Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
-                    pump_responses(response.into_inner(), inflight, Verb::GetMetadata, Some).await;
+                match client.get_metadata(req).await {
+                    Ok(response) => {
+                        state.opened.store(true, Ordering::Relaxed);
+                        pump_responses(response.into_inner(), inflight, Verb::GetMetadata, Some)
+                            .await;
+                    }
+                    Err(status) => {
+                        lore_debug!("{} request failed: {status}", Verb::GetMetadata.label());
+                        fail_inflight(&inflight, Verb::GetMetadata, &ProtocolError::from(status));
+                    }
                 }
-                Err(status) => {
-                    lore_debug!("{} request failed: {status}", Verb::GetMetadata.label());
-                    fail_inflight(&inflight, Verb::GetMetadata, &ProtocolError::from(status));
-                }
-            }
+            })
         });
 
         handle
@@ -1260,20 +1269,22 @@ impl StorageService {
         };
 
         let ctx = ctx.clone();
-        lore_spawn_net!(async move {
-            let mut req = tonic::Request::new(requests);
-            inject_metadata(&mut req, &ctx);
+        lore_base::runtime::outside_call(|| {
+            lore_spawn_net!(async move {
+                let mut req = tonic::Request::new(requests);
+                inject_metadata(&mut req, &ctx);
 
-            match client.put(req).await {
-                Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
-                    pump_responses(response.into_inner(), inflight, Verb::Put, Some).await;
+                match client.put(req).await {
+                    Ok(response) => {
+                        state.opened.store(true, Ordering::Relaxed);
+                        pump_responses(response.into_inner(), inflight, Verb::Put, Some).await;
+                    }
+                    Err(status) => {
+                        lore_debug!("put request failed: {status}");
+                        fail_inflight(&inflight, Verb::Put, &ProtocolError::from(status));
+                    }
                 }
-                Err(status) => {
-                    lore_debug!("put request failed: {status}");
-                    fail_inflight(&inflight, Verb::Put, &ProtocolError::from(status));
-                }
-            }
+            })
         });
 
         handle
@@ -1330,20 +1341,22 @@ impl StorageService {
         };
 
         let ctx = ctx.clone();
-        lore_spawn_net!(async move {
-            let mut req = tonic::Request::new(requests);
-            inject_metadata(&mut req, &ctx);
+        lore_base::runtime::outside_call(|| {
+            lore_spawn_net!(async move {
+                let mut req = tonic::Request::new(requests);
+                inject_metadata(&mut req, &ctx);
 
-            match client.copy(req).await {
-                Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
-                    pump_responses(response.into_inner(), inflight, Verb::Copy, route).await;
+                match client.copy(req).await {
+                    Ok(response) => {
+                        state.opened.store(true, Ordering::Relaxed);
+                        pump_responses(response.into_inner(), inflight, Verb::Copy, route).await;
+                    }
+                    Err(status) => {
+                        lore_debug!("copy request failed: {status}");
+                        fail_inflight(&inflight, Verb::Copy, &ProtocolError::from(status));
+                    }
                 }
-                Err(status) => {
-                    lore_debug!("copy request failed: {status}");
-                    fail_inflight(&inflight, Verb::Copy, &ProtocolError::from(status));
-                }
-            }
+            })
         });
 
         handle

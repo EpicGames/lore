@@ -74,7 +74,6 @@ pub use thinclient::LoreThinClientV1Service;
 use tokio::sync::mpsc::Sender;
 use tokio::time::Sleep;
 use tokio::time::sleep;
-use tokio_util::sync::WaitForCancellationFutureOwned;
 use tonic::Code;
 use tonic::Extensions;
 use tonic::Status;
@@ -1011,7 +1010,7 @@ pub struct UntilCancelled<S> {
     stream: S,
     cancellation: Option<Cancellation>,
     #[pin]
-    waiting: Option<WaitForCancellationFutureOwned>,
+    waiting: Option<lore_revision::runtime::CancellationWait>,
     ended: bool,
 }
 

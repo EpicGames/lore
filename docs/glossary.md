@@ -129,6 +129,10 @@ Also see: branch, revision identifier.
 
 ## C
 
+### Cancel token
+
+A handle a program that calls the Lore library creates to ask one or more calls to stop (`lore_cancel_token_create`, `lore_cancel`). A cancelled call stops where stopping is safe and completes with the cancelled status.
+
 ### Case handling
 
 The policy for staging a path whose name changed only in letter case (`lore stage --case`). It decides whether Lore stops, keeps the repository's case, or takes the file system's.

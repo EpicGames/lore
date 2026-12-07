@@ -97,12 +97,14 @@ async fn close_for_connection_within(connection_id: u64, wait: Duration) {
 pub(crate) async fn drain_in_parallel(entries: Vec<(u64, Arc<RevisionTreeInternal>)>) {
     let mut tasks: DetachingJoinSet<()> = DetachingJoinSet::default();
     for (_, internal) in entries {
-        lore_base::lore_spawn!(tasks, async move {
-            internal.mark_invalid_and_await().await;
-            drop(close::spawn_flush_after_storage_close(
-                &internal.store_internal,
-                FlushOptions::default,
-            ));
+        lore_base::runtime::outside_call(|| {
+            lore_base::lore_spawn!(tasks, async move {
+                internal.mark_invalid_and_await().await;
+                drop(close::spawn_flush_after_storage_close(
+                    &internal.store_internal,
+                    FlushOptions::default,
+                ));
+            })
         });
     }
     while tasks.join_next().await.is_some() {}

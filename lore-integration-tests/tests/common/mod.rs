@@ -154,8 +154,17 @@ pub(crate) mod net_common {
         let serve_ended = Arc::new(AtomicBool::new(false));
         let ended = serve_ended.clone();
 
-        let notification_sender: Arc<dyn lore_revision::notification::NotificationSender> =
+        let authorization = Duration::from_secs(30);
+        let local_notification =
             Arc::new(lore_server::notification::local::NotificationSender::default());
+        let notification_service =
+            lore_server::grpc::notification_service::NotificationService::new(
+                local_notification.clone(),
+                authorizer.clone(),
+                authorization,
+            );
+        let notification_sender: Arc<dyn lore_revision::notification::NotificationSender> =
+            local_notification;
         let hook_dispatcher = Arc::new(HookDispatcher::empty());
 
         #[allow(clippy::disallowed_methods)]
@@ -178,7 +187,7 @@ pub(crate) mod net_common {
                 .with_immutable_store(backend_immutable.clone(), backend_immutable, None)
                 .with_mutable_store(backend_mutable)
                 .with_lock_store(None)
-                .with_notification(notification_sender, None)
+                .with_notification(notification_sender, Some(notification_service))
                 .with_hook_dispatcher(hook_dispatcher)
                 .with_tls_config(None, None, None)
                 .unwrap()
@@ -188,7 +197,7 @@ pub(crate) mod net_common {
                     None,
                     GrpcTimeouts {
                         request_handler: Duration::from_secs(30),
-                        authorization: Duration::from_secs(30),
+                        authorization,
                     },
                     Default::default(),
                     Default::default(),

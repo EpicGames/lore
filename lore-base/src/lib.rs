@@ -4,6 +4,7 @@
 extern crate self as lore_base;
 
 pub mod allocator;
+pub mod cancellation;
 pub mod directories;
 pub mod encoding;
 pub mod env;

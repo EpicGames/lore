@@ -122,15 +122,17 @@ impl GRPCAuth {
         }));
 
         let auth_ref = Arc::downgrade(&auth);
-        let refresher = Some(lore_base::lore_spawn_net!(grpc_auth_refresher(
-            auth_ref,
-            auth_endpoint.clone(),
-            remote_domain,
-            resolved_identity,
-            repository,
-            credentials.clone(),
-            rotated,
-        )));
+        let refresher = Some(lore_base::runtime::outside_call(|| {
+            lore_base::lore_spawn_net!(grpc_auth_refresher(
+                auth_ref,
+                auth_endpoint.clone(),
+                remote_domain,
+                resolved_identity,
+                repository,
+                credentials.clone(),
+                rotated,
+            ))
+        }));
 
         {
             let mut auth = auth.write();
@@ -239,8 +241,8 @@ impl GRPCAuth {
         }));
 
         let auth_ref = Arc::downgrade(&auth);
-        let refresher = Some(lore_base::lore_spawn_net!(
-            grpc_auth_refresher_custom_resource(
+        let refresher = Some(lore_base::runtime::outside_call(|| {
+            lore_base::lore_spawn_net!(grpc_auth_refresher_custom_resource(
                 auth_ref,
                 auth_endpoint.clone(),
                 remote_domain,
@@ -248,8 +250,8 @@ impl GRPCAuth {
                 resource_id.to_string(),
                 credentials.clone(),
                 rotated,
-            )
-        ));
+            ))
+        }));
 
         {
             let mut auth = auth.write();

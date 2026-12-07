@@ -189,33 +189,36 @@ impl lore_revision::notification::NotificationClient for NotificationClient {
     async fn subscribe_repository(
         self: Arc<Self>,
         repository: RepositoryId,
+        cancellation_token: CancellationToken,
     ) -> Result<NotificationSubscription, NotificationError> {
         let client = self.connect(repository).await?;
 
         let stream = self.subscribe(client.clone(), repository).await?;
 
-        let cancellation_token = CancellationToken::new();
-
         let stop = cancellation_token.clone();
         let client_ref = client;
         let event_sender = execution_context().dispatcher.keep_open();
-        let task = lore_spawn_net!(async move {
-            LoreEvent::NotificationSubscribed(LoreNotificationSubscribedEventData { repository })
+        let task = lore_base::runtime::past_completion(|| {
+            lore_spawn_net!(async move {
+                LoreEvent::NotificationSubscribed(LoreNotificationSubscribedEventData {
+                    repository,
+                })
                 .send();
 
-            event_loop(repository, stream, stop.clone()).await;
+                event_loop(repository, stream, stop.clone()).await;
 
-            // The loop may have exited on its own, for example because the
-            // stream broke. Cancel so the subscription reads as inactive.
-            stop.cancel();
+                // The loop may have exited on its own, for example because the
+                // stream broke. Cancel so the subscription reads as inactive.
+                stop.cancel();
 
-            LoreEvent::NotificationUnsubscribed(LoreNotificationUnsubscribedEventData {
-                repository,
+                LoreEvent::NotificationUnsubscribed(LoreNotificationUnsubscribedEventData {
+                    repository,
+                })
+                .send();
+
+                drop(event_sender);
+                drop(client_ref);
             })
-            .send();
-
-            drop(event_sender);
-            drop(client_ref);
         });
 
         Ok(NotificationSubscription::new(task, cancellation_token))

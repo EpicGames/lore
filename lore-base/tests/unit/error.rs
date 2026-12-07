@@ -329,6 +329,16 @@ fn registry() -> Vec<(&'static str, Group, i32)> {
             InefficientCompression.ffi_code(),
         ),
         ("ShutDown", Group::LibraryLifecycle, ShutDown.ffi_code()),
+        (
+            "CallsStillRunning",
+            Group::LibraryLifecycle,
+            CallsStillRunning.ffi_code(),
+        ),
+        (
+            "ShutDownInCallback",
+            Group::LibraryLifecycle,
+            ShutDownInCallback.ffi_code(),
+        ),
     ]
 }
 

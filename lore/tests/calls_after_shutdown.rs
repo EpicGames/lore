@@ -97,7 +97,11 @@ fn calls_after_shutdown_fail_instead_of_hanging() {
     );
     drain_events();
 
-    assert!(lore::shutdown(), "the first shutdown must run the teardown");
+    assert_eq!(
+        lore::shutdown(),
+        lore::ShutdownOutcome::Ended,
+        "the first shutdown must run the teardown"
+    );
 
     // A synchronous call reports on both surfaces: the return value and the
     // `Complete` event, which agree.

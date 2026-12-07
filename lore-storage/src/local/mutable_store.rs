@@ -1511,7 +1511,7 @@ impl LocalMutableStore {
         // Clears a finished sweep, which the set would otherwise keep.
         let _ = flush.try_join_next();
         let weak_self = Arc::downgrade(&self);
-        lore_base::lore_spawn!(
+        lore_base::lore_spawn_nocontext!(
             flush,
             Self::flush_delayed(weak_self, group_index, self.flush_delay_seconds)
         );

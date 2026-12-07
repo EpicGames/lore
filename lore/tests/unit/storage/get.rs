@@ -53,7 +53,7 @@ async fn a_get_completes_once_every_buffer_its_items_lent_is_let_go() {
         },
         callback,
     );
-    held::assert_completes_once_the_held_buffer_is_let_go(call, holds, completions).await;
+    held::assert_completes_once_let_go(call, holds, completions, 2, held::fill_and_let_go).await;
 
     assert!(held_buffer.iter().all(|byte| *byte == held::HELD_FILL));
     lore::storage::handle::unregister(handle);

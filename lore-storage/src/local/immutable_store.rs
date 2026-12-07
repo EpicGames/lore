@@ -674,7 +674,7 @@ impl Drop for BackgroundFlushHold {
             && !store.gc_stop_requested()
         {
             atomic::fence(atomic::Ordering::SeqCst);
-            drop(lore_base::lore_spawn!(async move {
+            drop(lore_base::lore_spawn_nocontext!(async move {
                 store.schedule_eviction_flushes(true).await;
             }));
         }
@@ -3773,7 +3773,7 @@ impl LocalImmutableStore {
         }
         let mut flush = group.flush.lock().await;
         let _ = flush.try_join_next();
-        lore_base::lore_spawn!(
+        lore_base::lore_spawn_nocontext!(
             flush,
             ImmutableStoreGroup::flush_delayed(Arc::downgrade(self), group_index, delay)
         );

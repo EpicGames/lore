@@ -18,6 +18,7 @@ mod push_refusals;
 mod read_costs;
 mod resolve;
 mod session_reuse;
+mod subscription;
 mod support;
 mod sync;
 mod write_costs;

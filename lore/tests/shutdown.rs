@@ -98,7 +98,11 @@ async fn shutdown_closes_outstanding_handles_and_flushes_what_they_wrote() {
     let shut_down = std::thread::spawn(lore::shutdown)
         .join()
         .expect("shutdown returns");
-    assert!(shut_down, "this call shuts the library down");
+    assert_eq!(
+        shut_down,
+        lore::ShutdownOutcome::Ended,
+        "this call shuts the library down"
+    );
 
     assert!(
         !lore::revision_tree::handle::is_registered_for_test(tree),

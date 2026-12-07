@@ -204,3 +204,26 @@ pub enum LoreCommand {
     FileUnmergeableSet(crate::file::LoreFileUnmergeableSetArgs),
     FileUnmergeableShow(crate::file::LoreFileUnmergeableShowArgs),
 }
+
+impl LoreCommand {
+    /// Whether the call runs whatever its cancel token says, a cancelled token included: it is
+    /// short and bounded, and stopping it part way would leave something worse than letting it
+    /// finish: the closes, logout, clear and login with a token, the stop of the service and of a
+    /// subscription, and the settings.
+    pub(crate) fn takes_no_cancel(&self) -> bool {
+        matches!(
+            self,
+            Self::StorageClose(_)
+                | Self::RevisionTreeClose(_)
+                | Self::RepositoryRelease(_)
+                | Self::AuthLogout(_)
+                | Self::AuthClear(_)
+                | Self::AuthLoginWithToken(_)
+                | Self::ServiceStop(_)
+                | Self::NotificationUnsubscribe(_)
+                | Self::ServiceSetExecutable(_)
+                | Self::ServiceSetUseAutomatically(_)
+                | Self::SharedStoreSetUseAutomatically(_)
+        )
+    }
+}

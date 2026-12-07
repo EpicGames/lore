@@ -753,7 +753,12 @@ impl<F> Tries<F> {
             return;
         };
         let query = (this.query)(replica.store());
-        *this.current = Some(lore_spawn!(queries, query.map(|result| (false, result))).id());
+        *this.current = Some(
+            lore_base::runtime::outside_call(|| {
+                lore_spawn!(queries, query.map(|result| (false, result)))
+            })
+            .id(),
+        );
         *this.position += 1;
         *this.left -= 1;
         let deadline = (*this.left > 0).then(|| tokio::time::sleep(*this.limit));
@@ -842,7 +847,9 @@ where
         query: impl Future<Output = Result<H, StoreError>> + Send + 'static,
     ) {
         let queries = &mut self.queries;
-        lore_spawn!(queries, query.map(|result| (false, result)));
+        lore_base::runtime::outside_call(|| {
+            lore_spawn!(queries, query.map(|result| (false, result)))
+        });
     }
 
     /// Waits for the next query to finish, yielding whether it came from the durable store
@@ -899,7 +906,9 @@ where
                     // Every spawned query has been returned, and no try is left.
                     let query = this.durable.take()?;
                     let queries = &mut *this.queries;
-                    lore_spawn!(queries, query.map(|result| (true, result)));
+                    lore_base::runtime::outside_call(|| {
+                        lore_spawn!(queries, query.map(|result| (true, result)))
+                    });
                 }
                 OperationEvent::TryLimit => {
                     if let Some(tries) = this.tries.as_mut() {
@@ -909,7 +918,9 @@ where
                 OperationEvent::DurableDelay => {
                     if let Some(query) = this.durable.take() {
                         let queries = &mut *this.queries;
-                        lore_spawn!(queries, query.map(|result| (true, result)));
+                        lore_base::runtime::outside_call(|| {
+                            lore_spawn!(queries, query.map(|result| (true, result)))
+                        });
                     }
                 }
             }
@@ -1175,8 +1186,10 @@ impl CompositeStore {
             .map_or(true, |replicas| !replicas.is_empty())
     }
 
-    /// Detached fan-out of a put to every write replica, skipped where a topology refresh holds the
-    /// list: replicas accelerate reads rather than own content, so waiting on it is not worth a put.
+    /// Fan-out of a put to every write replica, which the put does not wait for, skipped where a
+    /// topology refresh holds the list: replicas accelerate reads rather than own content, so
+    /// waiting on it is not worth a put. Each replica put is a task of the current call, which the
+    /// call's completion waits for, as `payload` can be a buffer the call's caller lends until then.
     fn replicate_put(
         &self,
         partition: Partition,
@@ -1407,22 +1420,27 @@ impl CompositeStore {
             let partition = best_result.inner().partition;
             let cache_counter = self.instruments.counter_local_caching.clone();
             let joined = local_store.try_join_claim();
-            lore_spawn!(async move {
-                let _claim = claim_for_task(&local_store, joined).await;
-                let put_result = local_store
-                    .put(
-                        partition, address, fragment, None,  /* payload */
-                        false, /* force */
-                    )
-                    .await;
-                count_result("put_after_get_metadata", &cache_counter, &put_result);
-                put_result
+            lore_base::runtime::outside_call(|| {
+                lore_spawn!(async move {
+                    let _claim = claim_for_task(&local_store, joined).await;
+                    let put_result = local_store
+                        .put(
+                            partition, address, fragment, None,  /* payload */
+                            false, /* force */
+                        )
+                        .await;
+                    count_result("put_after_get_metadata", &cache_counter, &put_result);
+                    put_result
+                })
             });
         }
 
         best_result.into_counted_result(&self.instruments.counter_get_metadata)
     }
 
+    /// The local record of the copy, and its replication, run as a task of the current call, which
+    /// the call's completion waits for, as a supplied payload can be a buffer the call's caller
+    /// lends until then.
     async fn copy_implementation(
         self: Arc<Self>,
         source_partition: Partition,
@@ -1583,7 +1601,9 @@ impl CompositeStore {
                     Ok((output, Some(fill))) => {
                         let held = Ok(without_content(&output));
                         let result = Ok(output);
-                        lore_spawn!(fill.run(guard.broadcast_and_hold(&result, held)));
+                        lore_base::runtime::outside_call(|| {
+                            lore_spawn!(fill.run(guard.broadcast_and_hold(&result, held)))
+                        });
                         result
                     }
                     result => {
@@ -1812,13 +1832,19 @@ impl ImmutableStore for CompositeStore {
                             let address = *address;
                             let cache_counter = self.instruments.counter_local_caching.clone();
                             let joined = self.local.target.try_join_claim();
-                            lore_spawn!(async move {
-                                let _claim = claim_for_task(&store.local.target, joined).await;
-                                let _permit = permit;
-                                let result = store
-                                    .get_metadata_implementation(match_partition, address, true)
-                                    .await;
-                                count_result("get_metadata_after_query", &cache_counter, &result);
+                            lore_base::runtime::outside_call(|| {
+                                lore_spawn!(async move {
+                                    let _claim = claim_for_task(&store.local.target, joined).await;
+                                    let _permit = permit;
+                                    let result = store
+                                        .get_metadata_implementation(match_partition, address, true)
+                                        .await;
+                                    count_result(
+                                        "get_metadata_after_query",
+                                        &cache_counter,
+                                        &result,
+                                    );
+                                })
                             });
                         }
                     }
@@ -1893,7 +1919,9 @@ impl ImmutableStore for CompositeStore {
     /// so the destination can be recorded without reading the content back. A refused copy is not fallen
     /// back on and fails the put. Recovery is the caller's: it still holds the payload and
     /// retries. The local store and the replicas are sent the destination's content once the
-    /// association exists, the local store only while its tier is above its free-space floor.
+    /// association exists, the local store only while its tier is above its free-space floor. The
+    /// local store's put is a task of the current call, which the call's completion waits for, as
+    /// `payload` can be a buffer the call's caller lends until then.
     async fn put(
         self: Arc<Self>,
         partition: Partition,
@@ -1999,25 +2027,27 @@ impl ImmutableStore for CompositeStore {
             let local = self.local.target.clone();
             let joined = local.try_join_claim();
 
-            lore_spawn!(async move {
-                let _claim = claim_for_task(&local, joined).await;
-                // The overall stats we care about returning are those from the durable store, so we
-                // construct a stats instance dedicated to the local obliteration.
-                let stats = Arc::new(StoreObliterateStats::default());
-                match local.obliterate(partition, address, stats.clone()).await {
-                    Ok(_) => {
-                        lore_debug!(
-                            "Successfully obliterated from local store for address: {address}, stats: {stats:?}"
-                        );
+            lore_base::runtime::outside_call(|| {
+                lore_spawn!(async move {
+                    let _claim = claim_for_task(&local, joined).await;
+                    // The overall stats we care about returning are those from the durable store, so we
+                    // construct a stats instance dedicated to the local obliteration.
+                    let stats = Arc::new(StoreObliterateStats::default());
+                    match local.obliterate(partition, address, stats.clone()).await {
+                        Ok(_) => {
+                            lore_debug!(
+                                "Successfully obliterated from local store for address: {address}, stats: {stats:?}"
+                            );
+                        }
+                        // It's "ok" if the local obliterate fails, because we'll receive an event that
+                        // we can/will retry until successful.
+                        Err(e) => {
+                            lore_error!(
+                                "Failed to obliterate from local store for address: {address}: {e:?}"
+                            );
+                        }
                     }
-                    // It's "ok" if the local obliterate fails, because we'll receive an event that
-                    // we can/will retry until successful.
-                    Err(e) => {
-                        lore_error!(
-                            "Failed to obliterate from local store for address: {address}: {e:?}"
-                        );
-                    }
-                }
+                })
             });
         }
 

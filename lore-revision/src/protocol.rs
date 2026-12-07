@@ -97,21 +97,21 @@ pub type Connect = fn(
 #[lore_macro::test_pub]
 pub(crate) type RemoteFuture = Shared<BoxFuture<'static, Result<Arc<Connection>, ProtocolError>>>;
 
-/// `connect` run as a task of its own on the network runtime and shared by every caller awaiting
-/// it, so it runs to its end whichever of them drop.
+/// `connect` run as a task of its own on the network runtime, outside the call that starts it, and
+/// shared by every caller awaiting it, so it runs to its end whichever of them drop.
 pub(crate) fn shared_connect(
     connect: impl Future<Output = Result<Arc<Connection>, ProtocolError>> + Send + 'static,
 ) -> RemoteFuture {
-    let handle = lore_spawn_net!(connect);
+    let handle = lore_base::runtime::outside_call(|| lore_spawn_net!(connect));
     async move { joined(handle).await }.boxed().shared()
 }
 
-/// [`shared_connect`] started by its first poll rather than now, and run in the `LORE_CONTEXT` of
-/// this call whichever task polls it first.
+/// [`shared_connect`] started by its first poll rather than now, and run outside this call, in the
+/// `LORE_CONTEXT` [`lore_base::runtime::outside_call`] gives it, whichever task polls it first.
 pub(crate) fn lazy_shared_connect(
     connect: impl Future<Output = Result<Arc<Connection>, ProtocolError>> + Send + 'static,
 ) -> RemoteFuture {
-    let context = lore_base::runtime::try_lore_context();
+    let context = lore_base::runtime::outside_call(lore_base::runtime::try_lore_context);
     async move {
         let handle = match context {
             Some(context) => {

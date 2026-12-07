@@ -145,12 +145,16 @@ impl AbsentPaths {
         }
         let in_flight = SaveInFlight::begin(absent_key(&self.repository));
         let this = self.clone();
-        lore_base::lore_spawn_guarded!(async move {
-            let _in_flight = in_flight;
-            this.save_queued.store(false, Ordering::Release);
-            if let Err(error) = this.save().await {
-                lore_warn!("The paths absent from the SWFS instance could not be saved: {error}");
-            }
+        lore_base::runtime::outside_call(|| {
+            lore_base::lore_spawn_guarded!(async move {
+                let _in_flight = in_flight;
+                this.save_queued.store(false, Ordering::Release);
+                if let Err(error) = this.save().await {
+                    lore_warn!(
+                        "The paths absent from the SWFS instance could not be saved: {error}"
+                    );
+                }
+            });
         });
     }
 

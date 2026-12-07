@@ -343,7 +343,9 @@ impl MountManager {
             mounts_registered_swfs: swfs_settings.is_some(),
             swfs: SwfsMountManager::with_mounts(swfs, swfs_settings.unwrap_or_default()).await?,
             #[cfg(target_os = "linux")]
-            fuse: FuseMountManager::new(lore_base::runtime::try_lore_context()),
+            fuse: FuseMountManager::new(lore_base::runtime::outside_call(
+                lore_base::runtime::try_lore_context,
+            )),
         });
         let (mounted, limit) = (
             manager.swfs.mount_count(),

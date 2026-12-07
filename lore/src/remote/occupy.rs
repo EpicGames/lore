@@ -147,11 +147,9 @@ async fn serve(listener: AsyncListener, replies: Arc<Replies>, read_timeout: Dur
         match listener.accept().await {
             Ok(connection) => {
                 // Detached: a connection ends on its own, within its read timeout.
-                drop(lore_spawn!(answer(
-                    connection,
-                    Arc::clone(&replies),
-                    read_timeout
-                )));
+                drop(lore_base::runtime::outside_call(|| {
+                    lore_spawn!(answer(connection, Arc::clone(&replies), read_timeout))
+                }));
             }
             Err(error) => {
                 lore_warn!("Failed to accept a connection on the held service socket: {error}");

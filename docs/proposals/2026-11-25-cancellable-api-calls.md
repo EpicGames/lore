@@ -3,9 +3,9 @@ lep: 2026-11-25-cancellable-api-calls
 title: Cancellable API Calls
 authors:
   - mattias.jansson
-status: Draft
+status: Accepted
 created: 2026-11-25
-updated: 2026-12-04
+updated: 2026-12-07
 ---
 
 # Cancellable API Calls
@@ -142,9 +142,11 @@ Lore doesn't finish a cancelled call for the caller, and doesn't undo it. This p
 
 ### Calls the service process runs
 
-Where a client relays its calls to the service process, the token stays in the client. On `lore_cancel`, the client sends the service a cancel message for that call. The service cancels the call as if its own caller had asked, and the call's remaining events, `COMPLETE` included, travel back as today. All of the properties above hold for the caller: the client completes the call only when the service has. A client that disconnects doesn't cancel its calls, as today.
+This section describes the last step of [Adopting cancellation in steps](#adopting-cancellation-in-steps). Until that step lands, a relayed call doesn't carry its token to the service process, and no cancel message exists. The client checks the token before it relays the call, so a call given a cancelled token completes at once, as it does in the client's own process. A cancel that arrives once the call is relayed has no effect: the service runs the call to its end, and the caller sees a call that ignored the cancel.
 
-The cancel message is an addition to the protocol, and not a new version of it. A service process built before this proposal never reads the message: it runs the call to its end, and the caller sees a call that ignored the cancel.
+With that step, where a client relays its calls to the service process, the token stays in the client. On `lore_cancel`, the client sends the service a cancel message for that call. The service cancels the call as if its own caller had asked, and the call's remaining events, `COMPLETE` included, travel back as today. All of the properties above hold for the caller: the client completes the call only when the service has. A client that disconnects doesn't cancel its calls, as today.
+
+The cancel message is an addition to the protocol, and not a new version of it. A service process built before that step never reads the message: it runs the call to its end, and the caller sees a call that ignored the cancel.
 
 ### Shutdown
 
@@ -170,7 +172,7 @@ Because a cancel is a request, a call that ignores it is correct: it reports its
 3. **The storage calls and the revision tree calls,** which report per item.
 4. **Calls that change the working tree and the instance:** clone, sync, branch switch, commit, reset, merge.
 5. **Calls that change the remote:** push, branch create and delete, locks.
-6. **Relayed calls.**
+6. **Relayed calls.** The cancel message between a client and the service process, as [Calls the service process runs](#calls-the-service-process-runs) describes. Until this step, a cancel reaches only the calls that run in the caller's own process.
 
 Until a function honors cancellation, its reference says that it ignores it. The change that makes a function honor cancellation audits that function: the state it holds in memory, the records it writes and their order, and what holds at each point where it can stop. The points where it stops, the note in its reference and its tests all follow from that audit. The function loses its note only when it meets every property in this proposal, and tests show it. Shutdown gains with each step: a call that doesn't honor cancellation yet can outlast the bound, and shutdown then reports it.
 
@@ -181,7 +183,7 @@ The store stress harness ends a process at a random point and checks what the ne
 ## Compatibility
 
 - **Wire format** — N/A — the client/server wire format doesn't change.
-- **Client/server protocols** — The protocol between a client and a Lore server doesn't change. The protocol between a client and the service process on the same machine gains a cancel message. The protocol's version doesn't change. The service process reads one message on a call's connection, the call itself (`lore/src/remote/connection.rs`), so a service built before this proposal leaves the cancel message unread and runs the call to its end. A newer service given no cancel message behaves as today.
+- **Client/server protocols** — The protocol between a client and a Lore server doesn't change. The protocol between a client and the service process on the same machine doesn't change until the last step of the rollout: the call a client relays doesn't carry its token. That step adds a cancel message. The protocol's version doesn't change. The service process reads one message on a call's connection, the call itself (`lore/src/remote/connection.rs`), so a service built before that step leaves the cancel message unread and runs the call to its end. A newer service given no cancel message behaves as today.
 - **On-disk format** — N/A — cancellation adds nothing to what Lore writes. A state a cancelled call leaves on disk is one a call that ran to its end, or a process that died, can already leave.
 - **CLI and public API** — `lore-capi` gains `lore_cancel_token_t`, `lore_cancel_token_create`, `lore_cancel`, `lore_cancel_token_destroy`, the `cancel_token` field of `lore_global_args_t` and the error code `LORE_ERROR_CODE_CANCELLED`. The field is 32 bits wide and takes padding the structure already has: `stats` is a 32-bit field followed by the 64-bit `event_interval_ms`, which leaves four unused bytes between them where a 64-bit integer aligns to eight bytes. The structure keeps its size, and every existing field keeps its place. `lore.h` already tells callers to zero every byte of a structure, and that a release can add a field in padding: a caller built against an earlier header that did so passes zero, and its calls can't be cancelled, as today. A caller that left the padding unset passes whatever those bytes held as its token, which `lore.h` already excludes from the promise of unchanged behavior. No existing function changes its signature. The rule for a buffer the library writes, a `lore_bytes_mut_t`, moves from `END` to `COMPLETE`: a caller that keeps the buffer until `END` stays correct. A caller that never sets a token receives the same events with the same statuses, except at shutdown. Every call now waits to be quiet before `COMPLETE`, so `COMPLETE` arrives later than today for a call that today sends it while work it started still runs. `lore_shutdown` keeps its signature. A caller that shuts down with calls still running sees three changes: those calls complete as cancelled where they honor cancellation; where one of them outlasts the bound, shutdown returns a value that says so and leaves the library in place for a second call to `lore_shutdown`; and that call is no longer stopped where it stands. Shutdown's non-zero return values become distinct: calls still running, called from a callback, and already shut down. A caller that follows today's documentation, and shuts down once every call has completed, sees no change. The `lore` command line doesn't change. The language bindings don't change: a binding exposes the token when it adopts it.
 

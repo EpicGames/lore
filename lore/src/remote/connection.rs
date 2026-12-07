@@ -71,17 +71,19 @@ pub fn serve_connection(
 ) {
     let counted = accept_state.increment_connections();
     let connection_state = Arc::clone(&accept_state);
-    lore_spawn!(async move {
-        // Moved into the task so the count falls when the task
-        // ends, including on a cancellation that skips the body.
-        let _counted = counted;
-        let connection = IpcConnection::new(id, connection, connection_state.clone());
-        if let Err(err) = connection.handle_connection().await {
-            connection_state.push_log(
-                LoreLogLevel::Error,
-                format!("Failed to handle connection: {err}"),
-            );
-        }
+    lore_base::runtime::outside_call(|| {
+        lore_spawn!(async move {
+            // Moved into the task so the count falls when the task
+            // ends, including on a cancellation that skips the body.
+            let _counted = counted;
+            let connection = IpcConnection::new(id, connection, connection_state.clone());
+            if let Err(err) = connection.handle_connection().await {
+                connection_state.push_log(
+                    LoreLogLevel::Error,
+                    format!("Failed to handle connection: {err}"),
+                );
+            }
+        })
     });
 }
 

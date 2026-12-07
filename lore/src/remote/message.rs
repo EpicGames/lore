@@ -489,6 +489,7 @@ impl MessageToServer {
             Err(error) => Either::Right(crate::call_delegation::reject_call(
                 self.globals,
                 callback,
+                "validate_arguments",
                 error,
             )),
         };

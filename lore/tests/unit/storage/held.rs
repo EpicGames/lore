@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! A storage handle whose store holds the buffer of one item's read past its answer, as an I/O
-//! operation holds a dropped read's, and the checks a call over it must pass.
+//! operation holds a dropped read's, or holds one item's local put open, and the checks a call
+//! over it must pass.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -15,8 +16,11 @@ use lore::storage::store::StoreInternal;
 use lore_base::types::Address;
 use lore_revision::event::LoreBytesMut;
 use lore_revision::event::LoreEvent;
+use lore_revision::store::composite::CompositeStoreBuilder;
 use lore_storage::CallerBuffer;
+use lore_storage::ImmutableStore;
 use lore_storage::test_util::HeldAnswer;
+use lore_storage::test_util::HeldPut;
 use lore_storage::test_util::HoldingStore;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -41,6 +45,29 @@ pub(super) fn holding_handle(
     held: Address,
 ) -> (LoreStore, UnboundedReceiver<CallerBuffer>) {
     let (immutable, holds) = HoldingStore::wrap(bare.immutable.clone(), held, HeldAnswer::Placed);
+    (handle_over(bare, immutable), holds.buffers)
+}
+
+/// A handle over a composite store whose durable store is `durable` and whose local store is
+/// `local`'s, holding every put of `held` open and sending it to the receiver.
+pub(super) fn holding_composite_handle(
+    local: &StoreInternal,
+    durable: Arc<dyn ImmutableStore>,
+    held: Address,
+) -> (LoreStore, UnboundedReceiver<HeldPut>) {
+    let (holding, holds) = HoldingStore::wrap(local.immutable.clone(), held, HeldAnswer::Placed);
+    let composite = CompositeStoreBuilder::default()
+        .with_durable("durable".to_string(), durable)
+        .expect("one durable store")
+        .with_local("local".to_string(), holding)
+        .expect("one local store")
+        .build()
+        .expect("the composite store builds");
+    (handle_over(local, Arc::new(composite)), holds.puts)
+}
+
+/// A handle over `immutable` and `bare`'s mutable store.
+fn handle_over(bare: &StoreInternal, immutable: Arc<dyn ImmutableStore>) -> LoreStore {
     let store = StoreInternal::new(
         bare.identity.clone(),
         immutable,
@@ -50,35 +77,41 @@ pub(super) fn holding_handle(
         false,
         lore_storage::local::store_lock::StoreHold::default(),
     );
-    (handle::register(Arc::new(store)), holds)
+    handle::register(Arc::new(store))
 }
 
-/// A callback sending the id and error code of each item as it completes.
+/// A callback sending the id and error code of each get, put or copy item as it completes.
 pub(super) fn item_completions() -> (LoreEventCallback, UnboundedReceiver<(u64, i32)>) {
     let (sender, completions) = tokio::sync::mpsc::unbounded_channel();
     let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| {
-        if let LoreEvent::StorageGetItemComplete(data) = event {
-            let _ = sender.send((data.id, data.error.error_code));
-        }
+        let completed = match event {
+            LoreEvent::StorageGetItemComplete(data) => (data.id, data.error.error_code),
+            LoreEvent::StoragePutItemComplete(data) => (data.id, data.error.error_code),
+            LoreEvent::StorageCopyItemComplete(data) => (data.id, data.error.error_code),
+            _ => return,
+        };
+        let _ = sender.send(completed);
     }));
     (callback, completions)
 }
 
-/// Run `call`, whose item 1 has its buffer held by the store and whose item 2 fails, and check
-/// that both items are reported as they ended and that the call completes only once the held
-/// buffer, written with [`HELD_FILL`], is let go.
-pub(super) async fn assert_completes_once_the_held_buffer_is_let_go(
+/// Run `call`, whose `items` items are numbered from 1, whose item 1 has an operation held by the
+/// store, which `holds` gives, and whose other items fail, and check that every item is reported
+/// as it ended and that the call completes only once `let_go` has let the held operation go.
+pub(super) async fn assert_completes_once_let_go<H>(
     call: impl Future<Output = i32> + Send + 'static,
-    mut holds: UnboundedReceiver<CallerBuffer>,
+    mut holds: UnboundedReceiver<H>,
     mut completions: UnboundedReceiver<(u64, i32)>,
+    items: u64,
+    let_go: impl FnOnce(H),
 ) {
     let mut call = lore_base::lore_spawn!(call);
-    let mut held = tokio::time::timeout(PATIENCE, holds.recv())
+    let held = tokio::time::timeout(PATIENCE, holds.recv())
         .await
         .expect("the store is asked for item 1")
-        .expect("the store holds item 1's buffer");
+        .expect("the store holds item 1's operation");
     let mut ended = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..items {
         ended.push(
             tokio::time::timeout(PATIENCE, completions.recv())
                 .await
@@ -88,19 +121,25 @@ pub(super) async fn assert_completes_once_the_held_buffer_is_let_go(
     }
     ended.sort_unstable();
     assert_eq!(ended[0], (1, 0), "item 1 is answered");
-    assert_eq!(ended[1].0, 2);
-    assert_ne!(ended[1].1, 0, "item 2 fails");
+    for (expected, (id, code)) in (2..).zip(&ended[1..]) {
+        assert_eq!(*id, expected);
+        assert_ne!(*code, 0, "item {id} fails");
+    }
 
     assert!(
         tokio::time::timeout(Duration::from_millis(10), &mut call)
             .await
             .is_err(),
-        "the call completed while a buffer it lent was held"
+        "the call completed while the store held an operation of it"
     );
-    held.as_mut_slice().fill(HELD_FILL);
-    drop(held);
+    let_go(held);
     tokio::time::timeout(PATIENCE, call)
         .await
-        .expect("the call completes once the buffer is let go")
+        .expect("the call completes once the store lets go")
         .expect("the call's task finishes");
+}
+
+/// Writes [`HELD_FILL`] into the buffer the store holds, and lets it go.
+pub(super) fn fill_and_let_go(mut held: CallerBuffer) {
+    held.as_mut_slice().fill(HELD_FILL);
 }

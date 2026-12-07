@@ -23,6 +23,7 @@ use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore_debug;
 use crate::repository::RepositoryContext;
+use crate::runtime::Cancellation;
 
 #[error_set]
 pub enum NotificationError {
@@ -150,9 +151,12 @@ pub trait NotificationService: Send + Sync {
 
 #[async_trait]
 pub trait NotificationClient {
+    /// Subscribes to `repository`, delivering its notifications to the current call's callback
+    /// until `stop` is cancelled or the stream ends.
     async fn subscribe_repository(
         self: Arc<Self>,
         repository: RepositoryId,
+        stop: CancellationToken,
     ) -> Result<NotificationSubscription, NotificationError>;
 }
 
@@ -191,8 +195,13 @@ fn notification_subscribers() -> &'static DashMap<RepositoryId, NotificationSubs
     NOTIFICATION_SUBSCRIBERS.get_or_init(DashMap::new)
 }
 
-/// Subscribe to notifications for the given repository
-pub async fn subscribe(repository: Arc<RepositoryContext>) -> Result<(), NotificationError> {
+/// Subscribe to notifications for the given repository, until an unsubscribe or until `ended` is
+/// cancelled. Does nothing where a subscription to the repository is in place, which `ended`
+/// then does not end.
+pub async fn subscribe(
+    repository: Arc<RepositoryContext>,
+    ended: Cancellation,
+) -> Result<(), NotificationError> {
     if let Some(subscriber) = notification_subscribers().get(&repository.id)
         && subscriber.is_active()
     {
@@ -231,7 +240,9 @@ pub async fn subscribe(repository: Arc<RepositoryContext>) -> Result<(), Notific
         "Subscribe to repository notifications for {}",
         repository.id
     );
-    let subscriber = client.subscribe_repository(repository.id).await?;
+    let subscriber = client
+        .subscribe_repository(repository.id, ended.child_token())
+        .await?;
     // A concurrent subscribe may have won the race; stop its task rather than
     // detaching it by dropping the join handle.
     if let Some(previous) = notification_subscribers().insert(repository.id, subscriber) {

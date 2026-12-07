@@ -235,11 +235,11 @@ pub struct ServiceUnavailable {
     pub reason: String,
 }
 
-/// The caller left or timed out, so the operation stopped without leaving partially completed
-/// work.
+/// The caller cancelled the call, or left or timed out, so the operation stopped before its end.
+/// What a stopped operation can leave in place is in the reference of its call.
 ///
 /// Unlike [`Disconnected`], which reports a transport failure while the caller is still waiting,
-/// this means nobody is waiting for the result.
+/// this means the caller asked the operation to stop, or nobody is waiting for the result.
 #[derive(Debug, Clone, Error, FfiError)]
 #[error("Operation cancelled")]
 #[ffi_code(33)]
@@ -600,6 +600,19 @@ pub struct InefficientCompression;
 #[ffi_code(193)]
 pub struct ShutDown;
 
+/// A shutdown found calls still running once its wait for them ran out, so it ended nothing.
+#[derive(Debug, Clone, Error, FfiError)]
+#[error("Calls are still running, so the library was not shut down")]
+#[ffi_code(194)]
+pub struct CallsStillRunning;
+
+/// A shutdown was asked for from inside an event callback, where it would wait for the call it was
+/// asked from, so it ended nothing.
+#[derive(Debug, Clone, Error, FfiError)]
+#[error("Shutdown was called from inside an event callback")]
+#[ffi_code(195)]
+pub struct ShutDownInCallback;
+
 // ---------------------------------------------------------------------------
 // The C names of the codes
 // ---------------------------------------------------------------------------
@@ -659,7 +672,7 @@ pub enum LoreErrorCode {
     SlowDown = 31,
     /// No Lore service could be reached or started, so the operation did not run.
     ServiceUnavailable = 32,
-    /// The caller left or timed out, so the operation stopped.
+    /// The caller cancelled the call, or left or timed out, so the operation stopped before its end.
     Cancelled = 33,
     /// Nothing is staged for commit.
     NothingStaged = 40,
@@ -744,6 +757,10 @@ pub enum LoreErrorCode {
     InefficientCompression = 120,
     /// Lore has been shut down.
     ShutDown = 193,
+    /// Calls are still running, so the library was not shut down.
+    CallsStillRunning = 194,
+    /// Shutdown was called from inside an event callback.
+    ShutDownInCallback = 195,
     /// An internal error occurred.
     Internal = -1,
 }
@@ -814,6 +831,8 @@ impl LoreErrorCode {
             MaxHistorySearchDepth::FFI_CODE => Self::MaxHistorySearchDepth,
             InefficientCompression::FFI_CODE => Self::InefficientCompression,
             ShutDown::FFI_CODE => Self::ShutDown,
+            CallsStillRunning::FFI_CODE => Self::CallsStillRunning,
+            ShutDownInCallback::FFI_CODE => Self::ShutDownInCallback,
             _ => Self::Internal,
         }
     }

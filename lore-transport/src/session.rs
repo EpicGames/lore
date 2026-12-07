@@ -493,8 +493,10 @@ impl Drop for StorageSession {
             SessionInner::Resolved(r) => {
                 let storage = r.storage.clone();
                 let session_id = r.session_id;
-                lore_base::lore_spawn_net!(async move {
-                    let _ = storage.session_stop(session_id).await;
+                lore_base::runtime::outside_call(|| {
+                    lore_base::lore_spawn_net!(async move {
+                        let _ = storage.session_stop(session_id).await;
+                    })
                 });
             }
             SessionInner::Pending { current, .. } => {

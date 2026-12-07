@@ -170,7 +170,7 @@ lore_spawn!(tasks, count_worker(shared));
 A server request is cancelled cooperatively. Its handler is not dropped: the request is cancelled when the client goes away or the handler timeout elapses, and the work stops at its next check. The cancellation is carried on the execution context, so every task spawned with `lore_spawn!` inherits it, except work spawned under `outliving_request`.
 
 - Assume a future is dropped at any await all the same. A server shutting down and client code still drop futures. Give work on another thread only memory that work owns, or memory whose release waits for that work. A buffer made by extending a borrow's lifetime, such as `Bytes::from_static` over a borrowed slice, is neither.
-- Check with `lore_revision::runtime::check_cancelled()`, or with `check_request_cancelled()` in a `lore-server` handler. A check reads an atomic flag for the call and one for each cancellation it is a child of, and takes no lock.
+- Check with `lore_base::cancellation::check_cancelled()`, which `lore_revision::runtime` re-exports, or with `check_request_cancelled()` in a `lore-server` handler. A check reads the call's count of `no_cancel` guards, an atomic flag for the call and one for each cancellation it is a child of, and takes no lock.
 - Check at the start of every loop whose iteration count grows with the repository, its history, or client input, and before each phase of a long operation.
 - Check only where returning leaves no partial write: before an operation's first write, or between steps of read-only work. Never check after a write that later steps must follow up, such as storing a branch's latest revision, which a notification reports. Code that runs after such a write must not reach a check, including code in tasks it spawns. Spawn follow-up work that may outlive the response, such as post-handler hooks, under `lore_server::util::core_hop::outliving_request`, which runs it without the request's cancellation.
 - Never check inside a single store read or write.
@@ -191,6 +191,60 @@ while let Some(result) = tasks.join_next().await {
 // The children swallow some of their errors, so a list gathered while cancelled may be short.
 check_cancelled()?;
 ```
+
+### Client calls
+
+A C API call is cancelled the same way, through the token its caller passes
+([ADR-00058](../decisions/00058-client-calls-stop-cooperatively-and-leave-what-a-crash-leaves.md)).
+A cancelled call leaves on disk and on the remote what terminating the process at that point leaves,
+and leaves the library usable: every later call in the process behaves as in a new process started
+on the same disk. The rules above apply, with these:
+
+- A command honors a cancel only once it is armed: its wrapper runs it with the call's cancellation
+  on its execution context. Until then the checks in the code it shares do nothing for it.
+- A command with a part-way outcome may also check between two items of the working tree, between
+  two entries of a batch, and between two requests to the remote, where the records the library
+  keeps (the anchor, the stores, the staged changes, lock records) are consistent at that point.
+  Never between records that belong together.
+- Mark a stretch that must run to its end, such as the records that make a command's result
+  official, with `lore_base::cancellation::no_cancel()`. While the guard lives, every check of
+  the call made after it is taken, in shared code and in the tasks spawned under it included,
+  reports not cancelled, and every wait for the cancellation goes on waiting. Spawn the tasks of
+  the stretch under the guard. The guard applies to the call's own
+  cancellation, not to a cancellation made as its child. State in the command's documentation
+  what bounds the stretch.
+- Check in every stage: in a producer and in each of its consumers.
+- Never check between sending a request that changes the remote and recording its answer.
+- At a swallow site, a place that turns an error into a value or a branch (`.ok()`, `is_err()`,
+  `unwrap_or_default`, `let _ =`), either `Cancelled` cannot arrive, or the site lets it through. A
+  site whose branch starts further work is fixed before the command is armed.
+- A command stops one of its own tasks outright only where the task only reads. A task that can
+  have a file operation, a store write or a request to the remote in flight is drained. The site
+  says why in its documentation and has a test.
+- Spawn work that belongs to the process and not to the call, such as a connection's refresher or
+  a delayed flush, outside the call's context. A call completes only once every task spawned under
+  it has ended, so such a task would hold the call's `LORE_EVENT_COMPLETE` back.
+
+The change that arms a command audits it against the code it is based on, every path and every
+task it spawns included, and answers:
+
+1. What does it load or change in memory, and does that agree with disk at each check?
+2. Which records does it write, in what order, which belong together, and where are its tails?
+3. Is what is on disk at each check a state the next call handles, and one a process that dies
+   there can leave?
+4. Is everything it holds (write access, locks, exclusive access to a store, permits, a virtual
+   filesystem operation, lent buffers) given back on the cancelled path?
+5. Does it wait for every task, file operation and request it has in flight?
+6. Does it send the per-item and batch terminal events, cleanup and flushes it owes?
+7. Is a call that shares its work (a write or read of one address, a connection, a limiter)
+   unaffected?
+8. At each swallow site on its path, can `Cancelled` arrive, and what happens to it?
+9. Where does it stop a task outright today, what can be in flight then, and is that safe?
+10. After a stop at each check, is everything it leaves in the process usable by the next call?
+
+The answers give the command's consistency statement, what holds when it returns cancelled, which
+its documentation and its reference in `lore.h` state, and from which its tests are derived. A
+check goes only where the statement holds.
 
 ## 10. Measurement and tests
 

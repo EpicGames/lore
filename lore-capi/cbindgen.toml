@@ -44,14 +44,33 @@ header = '''// LORE C API
 //
 // The library copies argument data before it starts the call. The caller may
 // free or reuse the argument memory once the call returns. This holds for
-// synchronous and asynchronous calls, except for the memory a lore_bytes_mut_t
-// names, which the library writes while the call runs: see lore_bytes_mut_t.
+// synchronous and asynchronous calls, except for a buffer the caller lends to
+// the call: the memory a lore_bytes_t names for the library to read, and the
+// memory a lore_bytes_mut_t names for it to write. A lent buffer stays the
+// caller's to keep valid until the call delivers COMPLETE, for a cancelled call
+// as for any other. A synchronous call hands it back when it returns.
 //
-// Call lore_shutdown only once every call has completed: a synchronous call has
-// returned, and an asynchronous one has delivered END. The library makes a best
-// effort to cancel calls still executing safely, but a call it does not stop in
-// time may still use the library and the memory passed to it after
-// lore_shutdown returns.
+// Every call delivers COMPLETE, then END, to its callback, exactly once each. By
+// COMPLETE, the call's own work has ended, except the delivery of a
+// notification subscription: see lore_notification_subscribe. Work the library
+// goes on with for itself, such as a delayed flush of the stores, can run on
+// after it.
+//
+// Cancellation
+//
+// A call is cancelled through the cancel token in its lore_global_args_t: see
+// lore_cancel_token_create and lore_cancel. A cancelled call completes with
+// LORE_ERROR_CODE_CANCELLED. A function whose reference says "This call does
+// not take a cancel." runs to its end whatever its token says. A function
+// whose reference says "This call does not take a cancel yet." completes at
+// once as cancelled when its token is cancelled before it starts, and otherwise
+// runs to its end and reports its own status. A call that completes as
+// cancelled before it starts sends no per-item events.
+//
+// Call lore_shutdown once every call has completed: a synchronous call has
+// returned, and an asynchronous one has delivered END. lore_shutdown cancels
+// the calls still running and reports whether they all ended: see
+// lore_shutdown.
 //
 // Structures
 //
@@ -153,6 +172,7 @@ include = [
 "LoreAuthUserInfoEventData" = "lore_auth_user_info_event_data_t"
 "LoreAuthUserTokenEventData" = "lore_auth_user_token_event_data_t"
 "LoreAuthIdentityEventData" = "lore_auth_identity_event_data_t"
+"LoreCancelToken" = "lore_cancel_token_t"
 "LoreEvictionBeginEventData" = "lore_eviction_begin_event_data_t"
 "LoreEvictionProgressEventData" = "lore_eviction_progress_event_data_t"
 "LoreEvictionEndEventData" = "lore_eviction_end_event_data_t"

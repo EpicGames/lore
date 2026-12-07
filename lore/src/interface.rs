@@ -4,7 +4,9 @@ use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use lore_base::error::CallsStillRunning;
 use lore_base::error::ShutDown;
+use lore_base::error::ShutDownInCallback;
 use lore_error_set::FfiError;
 
 pub type LoreEvent = lore_revision::interface::LoreEvent;
@@ -56,6 +58,7 @@ use crate::call_delegation::run_asynchronously;
 use crate::call_delegation::run_command;
 use crate::call_delegation::run_command_locally;
 use crate::call_delegation::run_synchronously;
+use crate::cancel::LoreCancelToken;
 use crate::log;
 
 pub type LoreLogEventData = lore_revision::event::LoreLogEventData;
@@ -121,6 +124,8 @@ pub type LoreAuthUserInfoArgs = crate::auth::LoreAuthUserInfoArgs;
 /// Resolve user IDs to display names using the remote authentication service.
 /// Requires an authenticated connection.
 ///
+/// This call does not take a cancel yet.
+///
 /// The user directory may be asked in several requests. The call fails only
 /// when every request fails; otherwise a user ID whose request failed gets no
 /// event. The `LORE_EVENT_AUTH_USER_INFO` events delivered before a failure
@@ -156,6 +161,8 @@ pub extern "C" fn lore_auth_user_info(
 }
 
 /// Asynchronous version of `lore_auth_user_info`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_auth_user_info_async(
     globals: &LoreGlobalArgs,
@@ -169,6 +176,8 @@ pub type LoreAuthLoginWithTokenArgs = crate::auth::LoreAuthLoginWithTokenArgs;
 
 /// Authenticate using an existing bearer token, or, when `client_id` is set, as the
 /// registered client it names with `client_secret`.
+///
+/// This call does not take a cancel.
 ///
 /// # Events
 ///
@@ -197,6 +206,8 @@ pub extern "C" fn lore_auth_login_with_token(
 }
 
 /// Asynchronous version of `lore_auth_login_with_token`.
+///
+/// This call does not take a cancel.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_auth_login_with_token_async(
     globals: &LoreGlobalArgs,
@@ -209,6 +220,8 @@ pub extern "C" fn lore_auth_login_with_token_async(
 pub type LoreAuthListArgs = crate::auth::LoreAuthListArgs;
 
 /// List all stored authentication identities.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -239,6 +252,8 @@ pub extern "C" fn lore_auth_list(
 }
 
 /// Asynchronous version of `lore_auth_list`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_auth_list_async(
     globals: &LoreGlobalArgs,
@@ -251,6 +266,8 @@ pub extern "C" fn lore_auth_list_async(
 pub type LoreAuthLogoutArgs = crate::auth::LoreAuthLogoutArgs;
 
 /// Remove stored authentication and authorization tokens.
+///
+/// This call does not take a cancel.
 ///
 /// Each login removed with its refresh token is then revoked if the auth service offers
 /// revocation. A failed revocation fails the call after the tokens are removed, so a non-zero
@@ -279,6 +296,8 @@ pub extern "C" fn lore_auth_logout(
 }
 
 /// Asynchronous version of `lore_auth_logout`.
+///
+/// This call does not take a cancel.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_auth_logout_async(
     globals: &LoreGlobalArgs,
@@ -291,6 +310,8 @@ pub extern "C" fn lore_auth_logout_async(
 pub type LoreAuthClearArgs = crate::auth::LoreAuthClearArgs;
 
 /// Clear all stored authentication data.
+///
+/// This call does not take a cancel.
 ///
 /// # Events
 ///
@@ -315,6 +336,8 @@ pub extern "C" fn lore_auth_clear(
 }
 
 /// Asynchronous version of `lore_auth_clear`.
+///
+/// This call does not take a cancel.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_auth_clear_async(
     globals: &LoreGlobalArgs,
@@ -327,6 +350,8 @@ pub extern "C" fn lore_auth_clear_async(
 pub type LoreAuthLocalUserInfoArgs = crate::auth::LoreAuthLocalUserInfoArgs;
 
 /// Resolve user identities to display names from locally stored JWT tokens.
+///
+/// This call does not take a cancel yet.
 ///
 /// Decodes cached JWT tokens to extract display names. For user IDs without a
 /// local token, returns the raw user ID. For remote resolution with proper
@@ -400,6 +425,8 @@ pub extern "C" fn lore_auth_local_user_info(
 }
 
 /// Asynchronous version of `lore_auth_local_user_info`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_auth_local_user_info_async(
     globals: &LoreGlobalArgs,
@@ -412,6 +439,8 @@ pub extern "C" fn lore_auth_local_user_info_async(
 pub type LoreAuthLoginInteractiveArgs = crate::auth::LoreAuthLoginInteractiveArgs;
 
 /// Authenticate interactively via a browser-based login flow.
+///
+/// This call does not take a cancel yet.
 ///
 /// With `reuse_session` set, a stored login whose session is still valid, as
 /// `session_valid` in `lore_auth_user_token_event_data_t` reports it, is
@@ -448,6 +477,8 @@ pub extern "C" fn lore_auth_login_interactive(
 }
 
 /// Asynchronous version of `lore_auth_login_interactive`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -487,6 +518,8 @@ pub type LoreBranchCreateArgs = crate::branch::LoreBranchCreateArgs;
 /// `id` names an archived branch restores it in the scope `scope` names, and without one the branch
 /// keeps its scope.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -523,6 +556,8 @@ pub extern "C" fn lore_branch_create(
 }
 
 /// Asynchronous version of `lore_branch_create`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -563,6 +598,8 @@ pub type LoreBranchInfoArgs = crate::branch::LoreBranchInfoArgs;
 
 /// Retrieve metadata about a specific branch.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -593,6 +630,8 @@ pub extern "C" fn lore_branch_info(
 }
 
 /// Asynchronous version of `lore_branch_info`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -626,6 +665,8 @@ pub extern "C" fn lore_branch_info_async(
 pub type LoreBranchDiffArgs = crate::branch::LoreBranchDiffArgs;
 
 /// Show the changes and conflicts between two branches.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -664,6 +705,8 @@ pub extern "C" fn lore_branch_diff(
 }
 
 /// Asynchronous version of `lore_branch_diff`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -705,6 +748,8 @@ pub type LoreBranchProtectArgs = crate::branch::LoreBranchProtectArgs;
 
 /// Enable write protection on a branch to prevent direct commits.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -734,6 +779,8 @@ pub extern "C" fn lore_branch_protect(
 }
 
 /// Asynchronous version of `lore_branch_protect`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -767,6 +814,8 @@ pub type LoreBranchUnprotectArgs = crate::branch::LoreBranchUnprotectArgs;
 
 /// Remove write protection from a branch.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -796,6 +845,8 @@ pub extern "C" fn lore_branch_unprotect(
 }
 
 /// Asynchronous version of `lore_branch_unprotect`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -828,6 +879,8 @@ pub extern "C" fn lore_branch_unprotect_async(
 pub type LoreBranchArchiveArgs = crate::branch::LoreBranchArchiveArgs;
 
 /// Archive a branch in the repository.
+///
+/// This call does not take a cancel yet.
 ///
 /// The current branch is refused with `LORE_ERROR_CODE_DELETE_CURRENT`. A layer or link that
 /// fails to archive the branch is logged as a warning naming its repository, and the call does
@@ -863,6 +916,8 @@ pub extern "C" fn lore_branch_archive(
 
 /// Asynchronous version of `lore_branch_archive`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -897,6 +952,8 @@ pub type LoreBranchListArgs = crate::branch::LoreBranchListArgs;
 /// `lore_global_args_t`. A remote listing ignores `archived` in `lore_branch_list_args_t`, and a
 /// remote that can't be reached or listed fails the call.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -928,6 +985,8 @@ pub extern "C" fn lore_branch_list(
 }
 
 /// Asynchronous version of `lore_branch_list`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -963,6 +1022,8 @@ pub type LoreBranchMergeAbortArgs = crate::branch::LoreBranchMergeAbortArgs;
 
 /// Abort an in-progress branch merge and restore the pre-merge state.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -994,6 +1055,8 @@ pub extern "C" fn lore_branch_merge_abort(
 }
 
 /// Asynchronous version of `lore_branch_merge_abort`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1034,6 +1097,8 @@ pub type LoreLinkPinResolution = lore_revision::branch::merge::LoreLinkPinResolu
 
 /// List every conflict the open merge still holds, files and link rows alike.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -1064,6 +1129,8 @@ pub extern "C" fn lore_branch_merge_conflicts_list(
 }
 
 /// Asynchronous version of `lore_branch_merge_conflicts_list`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1098,6 +1165,8 @@ pub type LoreBranchMergeUnresolveArgs = crate::branch::LoreBranchMergeUnresolveA
 
 /// Mark conflicting files in a merge as unresolved.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -1128,6 +1197,8 @@ pub extern "C" fn lore_branch_merge_unresolve(
 }
 
 /// Asynchronous version of `lore_branch_merge_unresolve`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1161,6 +1232,8 @@ pub extern "C" fn lore_branch_merge_unresolve_async(
 pub type LoreBranchMergeIntoArgs = crate::branch::LoreBranchMergeIntoArgs;
 
 /// Merge the current branch into a target branch.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1206,6 +1279,8 @@ pub extern "C" fn lore_branch_merge_into(
 }
 
 /// Asynchronous version of `lore_branch_merge_into`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1254,6 +1329,8 @@ pub type LoreBranchMergeResolveArgs = crate::branch::LoreBranchMergeResolveArgs;
 
 /// Mark conflicting files in a merge as resolved.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -1285,6 +1362,8 @@ pub extern "C" fn lore_branch_merge_resolve(
 }
 
 /// Asynchronous version of `lore_branch_merge_resolve`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1320,6 +1399,8 @@ pub type LoreBranchMergeResolveMineArgs = crate::branch::LoreBranchMergeResolveM
 
 /// Resolve a merge conflict by accepting the "mine" version of each conflicting file.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -1351,6 +1432,8 @@ pub extern "C" fn lore_branch_merge_resolve_mine(
 }
 
 /// Asynchronous version of `lore_branch_merge_resolve_mine`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1386,6 +1469,8 @@ pub type LoreBranchMergeResolveTheirsArgs = crate::branch::LoreBranchMergeResolv
 
 /// Resolve a merge conflict by accepting the "theirs" version of each conflicting file.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -1417,6 +1502,8 @@ pub extern "C" fn lore_branch_merge_resolve_theirs(
 }
 
 /// Asynchronous version of `lore_branch_merge_resolve_theirs`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1452,6 +1539,8 @@ pub type LoreBranchMergeRestartArgs = crate::branch::LoreBranchMergeRestartArgs;
 
 /// Restart an in-progress merge, re-materializing conflicted files.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -1483,6 +1572,8 @@ pub extern "C" fn lore_branch_merge_restart(
 }
 
 /// Asynchronous version of `lore_branch_merge_restart`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1517,6 +1608,8 @@ pub extern "C" fn lore_branch_merge_restart_async(
 pub type LoreBranchMergeStartArgs = crate::branch::LoreBranchMergeStartArgs;
 
 /// Start a merge from another branch into the current branch.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1559,6 +1652,8 @@ pub extern "C" fn lore_branch_merge_start(
 }
 
 /// Asynchronous version of `lore_branch_merge_start`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1604,6 +1699,8 @@ pub type LoreBranchSwitchArgs = crate::branch::LoreBranchSwitchArgs;
 
 /// Switch to a different branch and update the working directory.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -1640,6 +1737,8 @@ pub extern "C" fn lore_branch_switch(
 }
 
 /// Asynchronous version of `lore_branch_switch`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1680,6 +1779,8 @@ pub type LoreBranchResetArgs = crate::branch::LoreBranchResetArgs;
 
 /// Reset the current branch to a specific revision.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -1709,6 +1810,8 @@ pub extern "C" fn lore_branch_reset(
 }
 
 /// Asynchronous version of `lore_branch_reset`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1742,6 +1845,8 @@ pub type LoreBranchLatestListArgs = crate::branch::LoreBranchLatestListArgs;
 
 /// List the revisions the LATEST of a branch has held, most recent first.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -1771,6 +1876,8 @@ pub extern "C" fn lore_branch_latest_list(
 }
 
 /// Asynchronous version of `lore_branch_latest_list`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1803,6 +1910,8 @@ pub extern "C" fn lore_branch_latest_list_async(
 pub type LoreBranchPushArgs = crate::branch::LoreBranchPushArgs;
 
 /// Push local branch commits to the remote repository.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1843,6 +1952,8 @@ pub extern "C" fn lore_branch_push(
 }
 
 /// Asynchronous version of `lore_branch_push`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1885,6 +1996,8 @@ pub extern "C" fn lore_branch_push_async(
 pub type LoreBranchMetadataGetArgs = crate::branch::LoreBranchMetadataGetArgs;
 
 /// Retrieve branch metadata.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_branch_metadata_get(
     globals: &LoreGlobalArgs,
@@ -1895,6 +2008,8 @@ pub extern "C" fn lore_branch_metadata_get(
 }
 
 /// Asynchronous version of `lore_branch_metadata_get`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_branch_metadata_get_async(
     globals: &LoreGlobalArgs,
@@ -1907,6 +2022,8 @@ pub extern "C" fn lore_branch_metadata_get_async(
 pub type LoreBranchMetadataSetArgs = crate::branch::LoreBranchMetadataSetArgs;
 
 /// Set branch metadata key-value pairs.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_branch_metadata_set(
     globals: &LoreGlobalArgs,
@@ -1917,6 +2034,8 @@ pub extern "C" fn lore_branch_metadata_set(
 }
 
 /// Asynchronous version of `lore_branch_metadata_set`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_branch_metadata_set_async(
     globals: &LoreGlobalArgs,
@@ -1929,6 +2048,8 @@ pub extern "C" fn lore_branch_metadata_set_async(
 pub type LoreBranchMetadataClearArgs = crate::branch::LoreBranchMetadataClearArgs;
 
 /// Clear branch metadata keys.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_branch_metadata_clear(
     globals: &LoreGlobalArgs,
@@ -1939,6 +2060,8 @@ pub extern "C" fn lore_branch_metadata_clear(
 }
 
 /// Asynchronous version of `lore_branch_metadata_clear`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_branch_metadata_clear_async(
     globals: &LoreGlobalArgs,
@@ -1951,6 +2074,8 @@ pub extern "C" fn lore_branch_metadata_clear_async(
 pub type LoreFileInfoArgs = crate::file::LoreFileInfoArgs;
 
 /// Retrieve metadata for one or more files in the repository.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1981,6 +2106,8 @@ pub extern "C" fn lore_file_info(
 }
 
 /// Asynchronous version of `lore_file_info`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2014,6 +2141,8 @@ pub type LoreFileDiffArgs = crate::file::LoreFileDiffArgs;
 
 /// Show which files differ between two revisions.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2043,6 +2172,8 @@ pub extern "C" fn lore_file_diff(
 }
 
 /// Asynchronous version of `lore_file_diff`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2076,6 +2207,8 @@ pub type LoreFileHashArgs = crate::file::LoreFileHashArgs;
 
 /// Compute the hash of a local file for comparison with repository content.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2105,6 +2238,8 @@ pub extern "C" fn lore_file_hash(
 }
 
 /// Asynchronous version of `lore_file_hash`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2138,6 +2273,8 @@ pub type LoreFileHistoryArgs = crate::file::LoreFileHistoryArgs;
 
 /// Retrieve the revision history for a specific file.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2167,6 +2304,8 @@ pub extern "C" fn lore_file_history(
 }
 
 /// Asynchronous version of `lore_file_history`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2199,6 +2338,8 @@ pub extern "C" fn lore_file_history_async(
 pub type LoreFileAuditArgs = crate::file::LoreFileAuditArgs;
 
 /// Attribute each line of a file to the revision that last changed it.
+///
+/// This call does not take a cancel yet.
 ///
 /// One `LORE_EVENT_FILE_AUDIT` event carries each range of consecutive lines
 /// sharing an attribution. Each range arrives as soon as the step of the walk
@@ -2245,6 +2386,8 @@ pub extern "C" fn lore_file_audit(
 
 /// Asynchronous version of `lore_file_audit`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2277,6 +2420,8 @@ pub type LoreFileMetadataClearArgs = crate::file::LoreFileMetadataClearArgs;
 
 /// Clear all metadata from a file.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2306,6 +2451,8 @@ pub extern "C" fn lore_file_metadata_clear(
 }
 
 /// Asynchronous version of `lore_file_metadata_clear`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2339,6 +2486,8 @@ pub type LoreFileMetadataGetArgs = crate::file::LoreFileMetadataGetArgs;
 
 /// Get a specific metadata key/value pair from a file.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2368,6 +2517,8 @@ pub extern "C" fn lore_file_metadata_get(
 }
 
 /// Asynchronous version of `lore_file_metadata_get`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2401,6 +2552,8 @@ pub type LoreFileMetadataListArgs = crate::file::LoreFileMetadataListArgs;
 
 /// List all metadata key/value pairs associated with a file.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2430,6 +2583,8 @@ pub extern "C" fn lore_file_metadata_list(
 }
 
 /// Asynchronous version of `lore_file_metadata_list`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2463,6 +2618,8 @@ pub type LoreFileMetadataSetArgs = crate::file::LoreFileMetadataSetArgs;
 
 /// Set a metadata key/value pair on a file.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2486,6 +2643,8 @@ pub extern "C" fn lore_file_metadata_set(
 }
 
 /// Asynchronous version of `lore_file_metadata_set`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2528,6 +2687,8 @@ pub type LoreFileUnmergeableSetArgs = crate::file::LoreFileUnmergeableSetArgs;
 /// as `lore_file_unmergeable_show` reports them: for `LORE_UNMERGEABLE_DECISION_AUTO`, the
 /// repository's extension list, read as `lore_file_unmergeable_show` reads it.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2557,6 +2718,8 @@ pub extern "C" fn lore_file_unmergeable_set(
 }
 
 /// Asynchronous version of `lore_file_unmergeable_set`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2597,6 +2760,8 @@ pub type LoreFileUnmergeableShowArgs = crate::file::LoreFileUnmergeableShowArgs;
 /// `lore_file_unmergeable_set` refuses fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
 /// before any `LORE_EVENT_FILE_UNMERGEABLE`. Changes nothing.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2626,6 +2791,8 @@ pub extern "C" fn lore_file_unmergeable_show(
 }
 
 /// Asynchronous version of `lore_file_unmergeable_show`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2658,6 +2825,8 @@ pub extern "C" fn lore_file_unmergeable_show_async(
 pub type LoreFileResetArgs = crate::file::LoreFileResetArgs;
 
 /// Reset files to the state recorded in the current or target revision.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2694,6 +2863,8 @@ pub extern "C" fn lore_file_reset(
 }
 
 /// Asynchronous version of `lore_file_reset`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2733,6 +2904,8 @@ pub type LoreFileResetToLastMergedArgs = crate::file::LoreFileResetToLastMergedA
 
 /// Reset files to their state at the last merged revision.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2767,6 +2940,8 @@ pub extern "C" fn lore_file_reset_to_last_merged(
 }
 
 /// Asynchronous version of `lore_file_reset_to_last_merged`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2805,6 +2980,8 @@ pub type LoreFileStageArgs = crate::file::LoreFileStageArgs;
 
 /// Stage files for the next commit.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2839,6 +3016,8 @@ pub extern "C" fn lore_file_stage(
 }
 
 /// Asynchronous version of `lore_file_stage`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2877,6 +3056,8 @@ pub type LoreFileStageMergeArgs = crate::file::LoreFileStageMergeArgs;
 
 /// Stage files for a merge commit, recording resolved merge content.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2909,6 +3090,8 @@ pub extern "C" fn lore_file_stage_merge(
 }
 
 /// Asynchronous version of `lore_file_stage_merge`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -2945,6 +3128,8 @@ pub type LoreFileStageMoveArgs = crate::file::LoreFileStageMoveArgs;
 
 /// Stage a file move (rename) operation for commit.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -2977,6 +3162,8 @@ pub extern "C" fn lore_file_stage_move(
 }
 
 /// Asynchronous version of `lore_file_stage_move`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3012,6 +3199,8 @@ pub extern "C" fn lore_file_stage_move_async(
 pub type LoreFileDirtyArgs = crate::file::LoreFileDirtyArgs;
 
 /// Mark files as dirty in the staged state without staging their content.
+///
+/// This call does not take a cancel yet.
 ///
 /// Action is determined by checking filesystem existence and current revision state
 /// (modify, add, delete, or revert-add). Respects ignore and view filters. With `check_dirty`, a
@@ -3052,6 +3241,8 @@ pub extern "C" fn lore_file_dirty(
 
 /// Asynchronous version of `lore_file_dirty`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -3084,6 +3275,8 @@ pub extern "C" fn lore_file_dirty_async(
 pub type LoreFileDirtyMoveArgs = crate::file::LoreFileDirtyMoveArgs;
 
 /// Mark a file as dirty-moved from one path to another in the staged state.
+///
+/// This call does not take a cancel yet.
 ///
 /// Updates the source node's parent/name and flags it with `DirtyMove`, propagating
 /// `Dirty` to both the old and new parent directories. For directories, the move
@@ -3131,6 +3324,8 @@ pub extern "C" fn lore_file_dirty_move(
 
 /// Asynchronous version of `lore_file_dirty_move`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -3167,6 +3362,8 @@ pub type LoreFileDirtyCopyArgs = crate::file::LoreFileDirtyCopyArgs;
 
 /// Mark a file as dirty-copied from one path to another in the staged state.
 ///
+/// This call does not take a cancel yet.
+///
 /// Creates a new destination node flagged `DirtyCopy`; the source node is unchanged.
 /// No filesystem access is performed.
 ///
@@ -3194,6 +3391,8 @@ pub extern "C" fn lore_file_dirty_copy(
 
 /// Asynchronous version of `lore_file_dirty_copy`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -3219,6 +3418,8 @@ pub extern "C" fn lore_file_dirty_copy_async(
 pub type LoreFileUnstageArgs = crate::file::LoreFileUnstageArgs;
 
 /// Remove files from the staging area without discarding local changes.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3253,6 +3454,8 @@ pub extern "C" fn lore_file_unstage(
 }
 
 /// Asynchronous version of `lore_file_unstage`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3290,6 +3493,8 @@ pub type LoreFileWriteArgs = crate::file::LoreFileWriteArgs;
 
 /// Write binary content to a file in the repository.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -3319,6 +3524,8 @@ pub extern "C" fn lore_file_write(
 }
 
 /// Asynchronous version of `lore_file_write`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3352,6 +3559,8 @@ pub type LoreFileObliterateArgs = crate::file::LoreFileObliterateArgs;
 
 /// Permanently remove a file and all its history from the repository.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -3381,6 +3590,8 @@ pub extern "C" fn lore_file_obliterate(
 }
 
 /// Asynchronous version of `lore_file_obliterate`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3414,6 +3625,8 @@ pub type LoreFileDumpArgs = crate::file::LoreFileDumpArgs;
 
 /// Retrieve the binary content of a file at a specific revision.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -3443,6 +3656,8 @@ pub extern "C" fn lore_file_dump(
 }
 
 /// Asynchronous version of `lore_file_dump`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3476,6 +3691,8 @@ pub type LoreFileDependencyAddArgs = crate::dependency::LoreFileDependencyAddArg
 
 /// Adds dependency relationships between files.
 ///
+/// This call does not take a cancel yet.
+///
 /// Fails with error code 9 (not supported) when a path is inside a link, and changes nothing.
 ///
 /// # Events
@@ -3505,6 +3722,8 @@ pub extern "C" fn lore_file_dependency_add(
 }
 
 /// Asynchronous version of `lore_file_dependency_add`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3536,6 +3755,8 @@ pub type LoreFileDependencyRemoveArgs = crate::dependency::LoreFileDependencyRem
 
 /// Removes dependency relationships between files.
 ///
+/// This call does not take a cancel yet.
+///
 /// Fails with error code 9 (not supported) when a path is inside a link, and changes nothing.
 ///
 /// # Events
@@ -3566,6 +3787,8 @@ pub extern "C" fn lore_file_dependency_remove(
 
 /// Asynchronous version of `lore_file_dependency_remove`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// ## Standard Events
@@ -3595,6 +3818,8 @@ pub extern "C" fn lore_file_dependency_remove_async(
 pub type LoreFileDependencyListArgs = crate::dependency::LoreFileDependencyListArgs;
 
 /// Queries dependency information for files.
+///
+/// This call does not take a cancel yet.
 ///
 /// Fails with error code 9 (not supported) when a path is inside a link.
 ///
@@ -3628,6 +3853,8 @@ pub extern "C" fn lore_file_dependency_list(
 
 /// Asynchronous version of `lore_file_dependency_list`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// ## Standard Events
@@ -3659,6 +3886,8 @@ pub extern "C" fn lore_file_dependency_list_async(
 pub type LoreLockFileAcquireArgs = crate::lock::LoreLockFileAcquireArgs;
 
 /// Acquire exclusive locks on one or more files in the repository.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3693,6 +3922,8 @@ pub extern "C" fn lore_lock_file_acquire(
 }
 
 /// Asynchronous version of `lore_lock_file_acquire`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3730,6 +3961,8 @@ pub type LoreLockFileStatusArgs = crate::lock::LoreLockFileStatusArgs;
 
 /// Get the lock status of files in the repository.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -3760,6 +3993,8 @@ pub extern "C" fn lore_lock_file_status(
 }
 
 /// Asynchronous version of `lore_lock_file_status`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3793,6 +4028,8 @@ pub extern "C" fn lore_lock_file_status_async(
 pub type LoreLockFileQueryArgs = crate::lock::LoreLockFileQueryArgs;
 
 /// Query which files are currently locked, optionally filtered by user or path.
+///
+/// This call does not take a cancel yet.
 ///
 /// A `path` without a `branch` in `lore_lock_file_query_args_t` queries the current branch. A
 /// query giving both `owner` and `path` fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the
@@ -3829,6 +4066,8 @@ pub extern "C" fn lore_lock_file_query(
 
 /// Asynchronous version of `lore_lock_file_query`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -3862,6 +4101,8 @@ pub type LoreLockFileReleaseArgs = crate::lock::LoreLockFileReleaseArgs;
 
 /// Release file locks previously acquired by this client.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -3892,6 +4133,8 @@ pub extern "C" fn lore_lock_file_release(
 }
 
 /// Asynchronous version of `lore_lock_file_release`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3929,6 +4172,8 @@ pub type LoreScopeCreateArgs = crate::scope::LoreScopeCreateArgs;
 /// can't take, an ID that isn't valid and the default scope's ID fail with
 /// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -3958,6 +4203,8 @@ pub extern "C" fn lore_scope_create(
 }
 
 /// Asynchronous version of `lore_scope_create`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3992,6 +4239,8 @@ pub type LoreScopeInfoArgs = crate::scope::LoreScopeInfoArgs;
 /// Retrieve a scope of the repository by its ID, which names an archived scope too, or by the name
 /// of a live scope.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4021,6 +4270,8 @@ pub extern "C" fn lore_scope_info(
 }
 
 /// Asynchronous version of `lore_scope_info`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4055,6 +4306,8 @@ pub type LoreScopeRenameArgs = crate::scope::LoreScopeRenameArgs;
 /// Rename a live scope of the repository. The default scope's ID fails with
 /// `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4084,6 +4337,8 @@ pub extern "C" fn lore_scope_rename(
 }
 
 /// Asynchronous version of `lore_scope_rename`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4119,6 +4374,8 @@ pub type LoreScopeArchiveArgs = crate::scope::LoreScopeArchiveArgs;
 /// branches in it stay. The default scope's ID fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
 /// before the remote is asked.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4148,6 +4405,8 @@ pub extern "C" fn lore_scope_archive(
 }
 
 /// Asynchronous version of `lore_scope_archive`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4181,6 +4440,8 @@ pub type LoreLinkAddArgs = crate::link::LoreLinkAddArgs;
 
 /// Add a link to another repository.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4213,6 +4474,8 @@ pub extern "C" fn lore_link_add(
 }
 
 /// Asynchronous version of `lore_link_add`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4249,6 +4512,8 @@ pub type LoreLinkRemoveArgs = crate::link::LoreLinkRemoveArgs;
 
 /// Remove a link to another repository.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4278,6 +4543,8 @@ pub extern "C" fn lore_link_remove(
 }
 
 /// Asynchronous version of `lore_link_remove`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4311,6 +4578,8 @@ pub type LoreLinkInfoArgs = crate::link::LoreLinkInfoArgs;
 
 /// Report detailed information about a single repository link.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4340,6 +4609,8 @@ pub extern "C" fn lore_link_info(
 }
 
 /// Asynchronous version of `lore_link_info`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4373,6 +4644,8 @@ pub type LoreLinkListArgs = crate::link::LoreLinkListArgs;
 
 /// List all repository links configured in the current repository.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4402,6 +4675,8 @@ pub extern "C" fn lore_link_list(
 }
 
 /// Asynchronous version of `lore_link_list`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4435,6 +4710,8 @@ pub type LoreLinkListStagedArgs = crate::link::LoreLinkListStagedArgs;
 
 /// List the links whose linked repositories hold staged changes, including nested links.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4464,6 +4741,8 @@ pub extern "C" fn lore_link_list_staged(
 }
 
 /// Asynchronous version of `lore_link_list_staged`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4497,6 +4776,8 @@ pub type LoreLinkUpdateArgs = crate::link::LoreLinkUpdateArgs;
 
 /// Update properties of an existing repository link.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4526,6 +4807,8 @@ pub extern "C" fn lore_link_update(
 }
 
 /// Asynchronous version of `lore_link_update`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4558,6 +4841,8 @@ pub extern "C" fn lore_link_update_async(
 pub type LoreRepositoryCloneArgs = crate::repository::LoreRepositoryCloneArgs;
 
 /// Clone a remote repository to a local path.
+///
+/// This call does not take a cancel yet.
 ///
 /// A clone needs the remote, so the `offline` global argument does not keep it from connecting: it
 /// prepares the clone for working offline instead. With `offline` or `cache`, a clone that writes
@@ -4604,6 +4889,8 @@ pub extern "C" fn lore_repository_clone(
 
 /// Asynchronous version of `lore_repository_clone`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4645,6 +4932,8 @@ pub type LoreRepositoryInfoArgs = crate::repository::LoreRepositoryInfoArgs;
 
 /// Retrieve metadata about the current repository.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4674,6 +4963,8 @@ pub extern "C" fn lore_repository_info(
 }
 
 /// Asynchronous version of `lore_repository_info`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4707,6 +4998,8 @@ pub type LoreRepositoryDumpArgs = crate::repository::LoreRepositoryDumpArgs;
 
 /// Dump the internal state of the repository for diagnostic purposes.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4739,6 +5032,8 @@ pub extern "C" fn lore_repository_dump(
 }
 
 /// Asynchronous version of `lore_repository_dump`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4776,6 +5071,8 @@ pub type LoreRepositoryCreateMetadata = crate::repository::LoreRepositoryCreateM
 
 /// Create a new Lore repository on the remote server.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4805,6 +5102,8 @@ pub extern "C" fn lore_repository_create(
 }
 
 /// Asynchronous version of `lore_repository_create`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4838,6 +5137,8 @@ pub type LoreRepositoryDeleteArgs = crate::repository::LoreRepositoryDeleteArgs;
 
 /// Delete a Lore repository on the remote server.
 ///
+/// This call does not take a cancel yet.
+///
 /// With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote), and the call
 /// does not contact the remote.
 ///
@@ -4865,6 +5166,8 @@ pub extern "C" fn lore_repository_delete(
 
 /// Asynchronous version of `lore_repository_delete`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4891,6 +5194,8 @@ pub type LoreRepositoryRenameArgs = crate::repository::LoreRepositoryRenameArgs;
 
 /// Rename a Lore repository on the remote server to `name` in `lore_repository_rename_args_t`.
 /// The repository keeps its ID.
+///
+/// This call does not take a cancel yet.
 ///
 /// `repository_url` is a URL, or a repository name or ID on the remote of the repository at
 /// `repository_path` in `lore_global_args_t`. An ID is sent as is. When `repository_url` is
@@ -4934,6 +5239,8 @@ pub extern "C" fn lore_repository_rename(
 
 /// Asynchronous version of `lore_repository_rename`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4960,6 +5267,8 @@ pub type LoreRepositoryFlushArgs = crate::repository::LoreRepositoryFlushArgs;
 
 /// Flush pending repository state to persistent storage.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -4983,6 +5292,8 @@ pub extern "C" fn lore_repository_flush(
 }
 
 /// Asynchronous version of `lore_repository_flush`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5010,6 +5321,8 @@ pub type LoreRepositoryGcArgs = crate::repository::LoreRepositoryGcArgs;
 
 /// Run garbage collection to reclaim unreferenced storage in the repository.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5033,6 +5346,8 @@ pub extern "C" fn lore_repository_gc(
 }
 
 /// Asynchronous version of `lore_repository_gc`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5059,6 +5374,8 @@ pub extern "C" fn lore_repository_gc_async(
 pub type LoreRepositoryReleaseArgs = crate::repository::LoreRepositoryReleaseArgs;
 
 /// Release all cached store references for the given repository path.
+///
+/// This call does not take a cancel.
 ///
 /// Frees cached in-memory store data. Disk-backed stores are not forced closed:
 /// each is released once nothing uses it, and a later open reuses one that is still
@@ -5089,6 +5406,8 @@ pub extern "C" fn lore_repository_release(
 
 /// Asynchronous version of `lore_repository_release`.
 ///
+/// This call does not take a cancel.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5114,6 +5433,8 @@ pub extern "C" fn lore_repository_release_async(
 pub type LoreLayerAddArgs = crate::layer::LoreLayerAddArgs;
 
 /// Add a new layer to the repository configuration.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5144,6 +5465,8 @@ pub extern "C" fn lore_layer_add(
 }
 
 /// Asynchronous version of `lore_layer_add`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5177,6 +5500,8 @@ pub type LoreLayerRemoveArgs = crate::layer::LoreLayerRemoveArgs;
 
 /// Remove a layer from the repository configuration.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5200,6 +5525,8 @@ pub extern "C" fn lore_layer_remove(
 }
 
 /// Asynchronous version of `lore_layer_remove`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5226,6 +5553,8 @@ pub extern "C" fn lore_layer_remove_async(
 pub type LoreLayerListArgs = crate::layer::LoreLayerListArgs;
 
 /// List all layers configured in the repository.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5256,6 +5585,8 @@ pub extern "C" fn lore_layer_list(
 }
 
 /// Asynchronous version of `lore_layer_list`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5289,6 +5620,8 @@ pub type LoreRepositoryListArgs = crate::repository::LoreRepositoryListArgs;
 
 /// List all repositories available on the remote server.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5318,6 +5651,8 @@ pub extern "C" fn lore_repository_list(
 }
 
 /// Asynchronous version of `lore_repository_list`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5351,6 +5686,8 @@ pub type LoreRepositoryStatusArgs = crate::repository::LoreRepositoryStatusArgs;
 
 /// Show the working directory status, including staged, dirty, and conflicted files.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5382,6 +5719,8 @@ pub extern "C" fn lore_repository_status(
 }
 
 /// Asynchronous version of `lore_repository_status`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5418,6 +5757,8 @@ pub type LoreRepositoryStoreImmutableQueryArgs =
 
 /// Query the repository's immutable fragment store.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5447,6 +5788,8 @@ pub extern "C" fn lore_repository_store_immutable_query(
 }
 
 /// Asynchronous version of `lore_repository_store_immutable_query`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5481,6 +5824,8 @@ pub type LoreRepositoryVerifyFragmentArgs = crate::repository::LoreRepositoryVer
 
 /// Verify the integrity of the repository's stored fragments.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5513,6 +5858,8 @@ pub extern "C" fn lore_repository_verify_state(
 }
 
 /// Asynchronous version of `lore_repository_verify_state`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5549,6 +5896,8 @@ pub type LoreRevisionCommitArgs = crate::revision::LoreRevisionCommitArgs;
 
 /// Commit staged files to create a new revision.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5583,6 +5932,8 @@ pub extern "C" fn lore_revision_commit(
 }
 
 /// Asynchronous version of `lore_revision_commit`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5621,6 +5972,8 @@ pub type LoreRevisionAmendArgs = crate::revision::LoreRevisionAmendArgs;
 
 /// Amend the most recent revision with updated metadata.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5651,6 +6004,8 @@ pub extern "C" fn lore_revision_amend(
 }
 
 /// Asynchronous version of `lore_revision_amend`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5685,6 +6040,8 @@ pub type LoreRevisionInfoArgs = crate::revision::LoreRevisionInfoArgs;
 
 /// Retrieve metadata and delta information about a specific revision.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5716,6 +6073,8 @@ pub extern "C" fn lore_revision_info(
 }
 
 /// Asynchronous version of `lore_revision_info`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5751,6 +6110,8 @@ pub type LoreRevisionDiffArgs = crate::revision::LoreRevisionDiffArgs;
 
 /// Show files that differ between two revisions.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5782,6 +6143,8 @@ pub extern "C" fn lore_revision_diff(
 }
 
 /// Asynchronous version of `lore_revision_diff`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5817,6 +6180,8 @@ pub type LoreRevisionFindArgs = crate::revision::LoreRevisionFindArgs;
 
 /// Find a revision by metadata or revision number.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5846,6 +6211,8 @@ pub extern "C" fn lore_revision_find(
 }
 
 /// Asynchronous version of `lore_revision_find`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5879,6 +6246,8 @@ pub type LoreRevisionHistoryArgs = crate::revision::LoreRevisionHistoryArgs;
 
 /// Retrieve the revision history of the current branch.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -5909,6 +6278,8 @@ pub extern "C" fn lore_revision_history(
 }
 
 /// Asynchronous version of `lore_revision_history`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5942,6 +6313,8 @@ pub extern "C" fn lore_revision_history_async(
 pub type LoreRevisionRestoreArgs = crate::revision::LoreRevisionRestoreArgs;
 
 /// Restore the working directory to a previously committed revision.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -5987,6 +6360,8 @@ pub extern "C" fn lore_revision_restore(
 }
 
 /// Asynchronous version of `lore_revision_restore`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6035,6 +6410,8 @@ pub type LoreRevisionMetadataClearArgs = crate::revision::LoreRevisionMetadataCl
 
 /// Clear all metadata from the current revision.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6064,6 +6441,8 @@ pub extern "C" fn lore_revision_metadata_clear(
 }
 
 /// Asynchronous version of `lore_revision_metadata_clear`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6097,6 +6476,8 @@ pub type LoreRevisionMetadataGetArgs = crate::revision::LoreRevisionMetadataGetA
 
 /// Get a specific metadata key/value pair from the current revision.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6126,6 +6507,8 @@ pub extern "C" fn lore_revision_metadata_get(
 }
 
 /// Asynchronous version of `lore_revision_metadata_get`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6159,6 +6542,8 @@ pub type LoreRevisionMetadataListArgs = crate::revision::LoreRevisionMetadataLis
 
 /// List all metadata key/value pairs associated with the current revision.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6188,6 +6573,8 @@ pub extern "C" fn lore_revision_metadata_list(
 }
 
 /// Asynchronous version of `lore_revision_metadata_list`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6221,6 +6608,8 @@ pub type LoreRevisionMetadataSetArgs = crate::revision::LoreRevisionMetadataSetA
 
 /// Set a metadata key/value pair on the current revision.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6244,6 +6633,8 @@ pub extern "C" fn lore_revision_metadata_set(
 }
 
 /// Asynchronous version of `lore_revision_metadata_set`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6270,6 +6661,8 @@ pub extern "C" fn lore_revision_metadata_set_async(
 pub type LoreRevisionSyncArgs = crate::revision::LoreRevisionSyncArgs;
 
 /// Synchronize the working directory to a target revision, optionally merging divergent branches.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6315,6 +6708,8 @@ pub extern "C" fn lore_revision_sync(
 }
 
 /// Asynchronous version of `lore_revision_sync`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6364,6 +6759,8 @@ pub type LoreRevisionBisectArgs = crate::revision::LoreRevisionBisectArgs;
 /// Take one step of a bisect between two revisions, synchronizing the working directory to the
 /// revision halfway between them.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6404,6 +6801,8 @@ pub extern "C" fn lore_revision_bisect(
 }
 
 /// Asynchronous version of `lore_revision_bisect`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6448,6 +6847,8 @@ pub type LoreRevisionCherryPickArgs = crate::revision::LoreRevisionCherryPickArg
 
 /// Cherry-pick a revision onto the current branch, applying its changes to the working tree.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6488,6 +6889,8 @@ pub extern "C" fn lore_revision_cherry_pick(
 }
 
 /// Asynchronous version of `lore_revision_cherry_pick`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6532,6 +6935,8 @@ pub type LoreRevisionRevertArgs = crate::revision::LoreRevisionRevertArgs;
 
 /// Revert a revision, applying its inverse changes to the working tree.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6572,6 +6977,8 @@ pub extern "C" fn lore_revision_revert(
 }
 
 /// Asynchronous version of `lore_revision_revert`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6616,6 +7023,8 @@ pub type LoreRevisionRevertAbortArgs = crate::revision::LoreRevisionRevertAbortA
 
 /// Abort an in-progress revert operation and restore the previous state.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6647,6 +7056,8 @@ pub extern "C" fn lore_revision_revert_abort(
 }
 
 /// Asynchronous version of `lore_revision_revert_abort`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6682,6 +7093,8 @@ pub type LoreRevisionRevertUnresolveArgs = crate::revision::LoreRevisionRevertUn
 
 /// Mark conflicting files in a revert operation as unresolved.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6712,6 +7125,8 @@ pub extern "C" fn lore_revision_revert_unresolve(
 }
 
 /// Asynchronous version of `lore_revision_revert_unresolve`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6746,6 +7161,8 @@ pub type LoreRevisionRevertRestartArgs = crate::revision::LoreRevisionRevertRest
 
 /// Restart a revert operation, re-materializing files with conflicts.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6777,6 +7194,8 @@ pub extern "C" fn lore_revision_revert_restart(
 }
 
 /// Asynchronous version of `lore_revision_revert_restart`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6812,6 +7231,8 @@ pub type LoreRevisionRevertResolveArgs = crate::revision::LoreRevisionRevertReso
 
 /// Resolve a revert conflict by marking conflicting files as resolved.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6842,6 +7263,8 @@ pub extern "C" fn lore_revision_revert_resolve(
 }
 
 /// Asynchronous version of `lore_revision_revert_resolve`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6876,6 +7299,8 @@ pub type LoreRevisionRevertResolveMineArgs = crate::revision::LoreRevisionRevert
 
 /// Resolve a revert conflict by accepting the "mine" version of each conflicting file.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6906,6 +7331,8 @@ pub extern "C" fn lore_revision_revert_resolve_mine(
 }
 
 /// Asynchronous version of `lore_revision_revert_resolve_mine`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6940,6 +7367,8 @@ pub type LoreRevisionRevertResolveTheirsArgs = crate::revision::LoreRevisionReve
 
 /// Resolve a revert conflict by accepting the "theirs" version of each conflicting file.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -6970,6 +7399,8 @@ pub extern "C" fn lore_revision_revert_resolve_theirs(
 }
 
 /// Asynchronous version of `lore_revision_revert_resolve_theirs`.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7004,6 +7435,8 @@ pub type LoreSharedStoreCreateArgs = crate::shared_store::LoreSharedStoreCreateA
 
 /// Create a new shared store at the specified path.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7033,6 +7466,8 @@ pub extern "C" fn lore_shared_store_create(
 }
 
 /// Create a new shared store at the specified path (async).
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7066,6 +7501,8 @@ pub type LoreSharedStoreInfoArgs = crate::shared_store::LoreSharedStoreInfoArgs;
 
 /// Retrieve the path of the configured default shared store.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7095,6 +7532,8 @@ pub extern "C" fn lore_shared_store_info(
 }
 
 /// Retrieve the path of the configured default shared store (async).
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7128,6 +7567,8 @@ pub type LoreSharedStoreListArgs = crate::shared_store::LoreSharedStoreListArgs;
 
 /// List every registered shared store.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7157,6 +7598,8 @@ pub extern "C" fn lore_shared_store_list(
 }
 
 /// List every registered shared store (async).
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7191,6 +7634,8 @@ pub type LoreSharedStoreSetUseAutomaticallyArgs =
 
 /// Set whether to automatically use the shared store.
 ///
+/// This call does not take a cancel.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7214,6 +7659,8 @@ pub extern "C" fn lore_shared_store_set_use_automatically(
 }
 
 /// Set whether to automatically use the shared store (async).
+///
+/// This call does not take a cancel.
 ///
 /// # Events
 ///
@@ -7241,6 +7688,8 @@ pub type LoreStorageOpenArgs = crate::storage::open::LoreStorageOpenArgs;
 
 /// Open a content-addressed storage handle.
 ///
+/// This call does not take a cancel yet.
+///
 /// A disk-backed handle claims its stores for this process until it is released, so
 /// another process using the same stores waits until then. The claim ends once
 /// `lore_storage_close`, and `lore_revision_tree_close` of every revision tree
@@ -7262,6 +7711,8 @@ pub extern "C" fn lore_storage_open(
 }
 
 /// Open a content-addressed storage handle (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_open_async(
     globals: &LoreGlobalArgs,
@@ -7275,6 +7726,8 @@ pub type LoreStoragePutItem = crate::storage::put::LoreStoragePutItem;
 pub type LoreStoragePutArgs = crate::storage::put::LoreStoragePutArgs;
 
 /// Store one or more content-addressed buffers.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7293,6 +7746,8 @@ pub extern "C" fn lore_storage_put(
 }
 
 /// Store one or more content-addressed buffers (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_put_async(
     globals: &LoreGlobalArgs,
@@ -7306,6 +7761,8 @@ pub type LoreStorageGetItem = crate::storage::get::LoreStorageGetItem;
 pub type LoreStorageGetArgs = crate::storage::get::LoreStorageGetArgs;
 
 /// Read one or more content-addressed buffers.
+///
+/// This call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7325,6 +7782,8 @@ pub extern "C" fn lore_storage_get(
 }
 
 /// Read one or more content-addressed buffers (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_get_async(
     globals: &LoreGlobalArgs,
@@ -7338,6 +7797,8 @@ pub type LoreStorageGetResolvedItem = crate::storage::get_resolved::LoreStorageG
 pub type LoreStorageGetResolvedArgs = crate::storage::get_resolved::LoreStorageGetResolvedArgs;
 
 /// Resolve one or more mutable keys and read the content they name, in one round trip.
+///
+/// This call does not take a cancel yet.
 ///
 /// `lore_storage_mutable_load` followed by `lore_storage_get`, performed by the server. The keys
 /// are read under the `LORE_KEY_TYPE_RESOLVE` key type, which is what `lore_storage_put_resolved`
@@ -7377,6 +7838,8 @@ pub extern "C" fn lore_storage_get_resolved(
 }
 
 /// Resolve one or more mutable keys and read the content they name (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_get_resolved_async(
     globals: &LoreGlobalArgs,
@@ -7390,6 +7853,8 @@ pub type LoreStoragePutResolvedItem = crate::storage::put_resolved::LoreStorageP
 pub type LoreStoragePutResolvedArgs = crate::storage::put_resolved::LoreStoragePutResolvedArgs;
 
 /// Store one or more buffers and publish a mutable key naming each, in one round trip.
+///
+/// This call does not take a cancel yet.
 ///
 /// `lore_storage_put` followed by `lore_storage_mutable_store`, with the mapping riding on
 /// whichever request carries the content's top-level fragment rather than costing one of its own.
@@ -7440,6 +7905,8 @@ pub extern "C" fn lore_storage_put_resolved(
 }
 
 /// Store one or more buffers and publish a mutable key naming each (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_put_resolved_async(
     globals: &LoreGlobalArgs,
@@ -7452,6 +7919,8 @@ pub extern "C" fn lore_storage_put_resolved_async(
 pub type LoreStorageCloseArgs = crate::storage::close::LoreStorageCloseArgs;
 
 /// Release a content-addressed storage handle.
+///
+/// This call does not take a cancel.
 ///
 /// Subsequent calls against the same handle return `InvalidArguments`.
 /// Close waits for the calls in flight on the handle, then flushes its stores
@@ -7481,6 +7950,8 @@ pub extern "C" fn lore_storage_close(
 }
 
 /// Release a content-addressed storage handle (async variant).
+///
+/// This call does not take a cancel.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_close_async(
     globals: &LoreGlobalArgs,
@@ -7493,6 +7964,8 @@ pub extern "C" fn lore_storage_close_async(
 pub type LoreStorageFlushArgs = crate::storage::flush::LoreStorageFlushArgs;
 
 /// Flush pending writes through the handle's stores.
+///
+/// This call does not take a cancel yet.
 ///
 /// On disk-backed stores this writes as `globals.sync_data` and `globals.fast_flush` ask.
 /// On in-memory stores the underlying flush is a no-op and the call still
@@ -7507,6 +7980,8 @@ pub extern "C" fn lore_storage_flush(
 }
 
 /// Flush pending writes through the handle's stores (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_flush_async(
     globals: &LoreGlobalArgs,
@@ -7525,6 +8000,8 @@ pub type LoreStorageGetMetadataArgs = crate::storage::get_metadata::LoreStorageG
 /// answers is written to the handle's local store as an entry without its payload, marked stored
 /// durable, so a put of the same content uploads nothing.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// | Tag | Data Type | Description |
@@ -7541,6 +8018,8 @@ pub extern "C" fn lore_storage_get_metadata(
 }
 
 /// Fetch fragment metadata for one or more addresses (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_get_metadata_async(
     globals: &LoreGlobalArgs,
@@ -7554,6 +8033,8 @@ pub type LoreStorageObliterateArgs = crate::storage::obliterate::LoreStorageObli
 
 /// Delete one or more `(partition, address)` entries from the store.
 ///
+/// This call does not take a cancel yet.
+///
 /// Idempotent on absent items; emits one `OBLITERATE_ITEM_COMPLETE` event
 /// per item carrying `local_success` / `remote_success` / `error_code`.
 #[unsafe(no_mangle)]
@@ -7566,6 +8047,8 @@ pub extern "C" fn lore_storage_obliterate(
 }
 
 /// Delete content (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_obliterate_async(
     globals: &LoreGlobalArgs,
@@ -7579,6 +8062,8 @@ pub type LoreStorageMutableLoadItem = crate::storage::mutable_load::LoreStorageM
 pub type LoreStorageMutableLoadArgs = crate::storage::mutable_load::LoreStorageMutableLoadArgs;
 
 /// Read one or more mutable key values.
+///
+/// This call does not take a cancel yet.
 ///
 /// Each item acts on the local mutable store by default, or the remote mutable store when
 /// `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -7600,6 +8085,8 @@ pub extern "C" fn lore_storage_mutable_load(
 }
 
 /// Read one or more mutable key values (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_mutable_load_async(
     globals: &LoreGlobalArgs,
@@ -7613,6 +8100,8 @@ pub type LoreStorageMutableStoreItem = crate::storage::mutable_store::LoreStorag
 pub type LoreStorageMutableStoreArgs = crate::storage::mutable_store::LoreStorageMutableStoreArgs;
 
 /// Write one or more mutable key-value pairs. Storing the null value removes the key.
+///
+/// This call does not take a cancel yet.
 ///
 /// Each item acts on the local mutable store by default, or the remote mutable store when
 /// `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -7634,6 +8123,8 @@ pub extern "C" fn lore_storage_mutable_store(
 }
 
 /// Write one or more mutable key-value pairs (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_mutable_store_async(
     globals: &LoreGlobalArgs,
@@ -7650,6 +8141,8 @@ pub type LoreStorageMutableCompareAndSwapArgs =
 
 /// Conditionally swap one or more mutable key values. Each item updates the key to `value` when
 /// its current value matches `expected`, and reports the value the key held before the swap.
+///
+/// This call does not take a cancel yet.
 ///
 /// Each item acts on the local mutable store by default, or the remote mutable store when
 /// `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -7671,6 +8164,8 @@ pub extern "C" fn lore_storage_mutable_compare_and_swap(
 }
 
 /// Conditionally swap one or more mutable key values (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_mutable_compare_and_swap_async(
     globals: &LoreGlobalArgs,
@@ -7684,6 +8179,8 @@ pub type LoreStorageMutableListItem = crate::storage::mutable_list::LoreStorageM
 pub type LoreStorageMutableListArgs = crate::storage::mutable_list::LoreStorageMutableListArgs;
 
 /// List the mutable key-value pairs of a given type for one or more partitions.
+///
+/// This call does not take a cancel yet.
 ///
 /// Acts on the local mutable store only; a remote-targeted call (`globals.remote`, or a
 /// remote-bound handle) is rejected with `INVALID_ARGUMENTS`. A zero/default partition lists
@@ -7706,6 +8203,8 @@ pub extern "C" fn lore_storage_mutable_list(
 }
 
 /// List mutable key-value pairs (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_mutable_list_async(
     globals: &LoreGlobalArgs,
@@ -7718,6 +8217,8 @@ pub extern "C" fn lore_storage_mutable_list_async(
 pub type LoreStorageCopyArgs = crate::storage::copy::LoreStorageCopyArgs;
 
 /// Copy content from one partition to another within the same store.
+///
+/// This call does not take a cancel yet.
 ///
 /// Same-partition source/target rejects with `INVALID_ARGUMENTS`. The
 /// item's content hash is preserved; only the source address is carried
@@ -7732,6 +8233,8 @@ pub extern "C" fn lore_storage_copy(
 }
 
 /// Copy content (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_copy_async(
     globals: &LoreGlobalArgs,
@@ -7744,6 +8247,8 @@ pub extern "C" fn lore_storage_copy_async(
 pub type LoreStoragePutFileArgs = crate::storage::put_file::LoreStoragePutFileArgs;
 
 /// Read one or more files into the content-addressed store.
+///
+/// This call does not take a cancel yet.
 ///
 /// Empty files short-circuit to the zero-hash address without opening for read.
 ///
@@ -7764,6 +8269,8 @@ pub extern "C" fn lore_storage_put_file(
 }
 
 /// Read files into the store (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_put_file_async(
     globals: &LoreGlobalArgs,
@@ -7776,6 +8283,8 @@ pub extern "C" fn lore_storage_put_file_async(
 pub type LoreStorageGetFileArgs = crate::storage::get_file::LoreStorageGetFileArgs;
 
 /// Write content-addressed payloads to filesystem paths.
+///
+/// This call does not take a cancel yet.
 ///
 /// Each item emits `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`. No HEADER or DATA events are produced —
 /// the payload is written straight to disk. A multi-fragment write goes through `<path>.loretmp`,
@@ -7837,6 +8346,8 @@ pub extern "C" fn lore_storage_get_file(
 }
 
 /// Write content to file (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_get_file_async(
     globals: &LoreGlobalArgs,
@@ -7852,6 +8363,8 @@ pub type LoreStoragePutFileResolvedArgs =
     crate::storage::put_file_resolved::LoreStoragePutFileResolvedArgs;
 
 /// Store one or more files and publish a mutable key naming each, in one round trip.
+///
+/// This call does not take a cancel yet.
 ///
 /// `lore_storage_put_resolved` reading its content from a path instead of a buffer, and identical
 /// to it in everything but the source: the key is published under `LORE_KEY_TYPE_RESOLVE`, the
@@ -7888,6 +8401,8 @@ pub extern "C" fn lore_storage_put_file_resolved(
 }
 
 /// Store one or more files and publish a mutable key naming each (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_put_file_resolved_async(
     globals: &LoreGlobalArgs,
@@ -7904,6 +8419,8 @@ pub type LoreStorageGetFileResolvedArgs =
 
 /// Resolve one or more mutable keys and write the content they name to filesystem paths, in one
 /// round trip.
+///
+/// This call does not take a cancel yet.
 ///
 /// `lore_storage_get_resolved` writing to a path instead of to the callback. Nothing is held whole
 /// on either side of the boundary: the resolve and the read of the root fragment share one request,
@@ -7947,6 +8464,8 @@ pub extern "C" fn lore_storage_get_file_resolved(
 }
 
 /// Resolve mutable keys and write the content they name to files (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_get_file_resolved_async(
     globals: &LoreGlobalArgs,
@@ -7959,6 +8478,8 @@ pub extern "C" fn lore_storage_get_file_resolved_async(
 pub type LoreStorageUploadArgs = crate::storage::upload::LoreStorageUploadArgs;
 
 /// Push locally-stored, not-yet-durable content to the remote store.
+///
+/// This call does not take a cancel yet.
 ///
 /// Whole-call pre-dispatch fails when the handle has no remote, when `globals.offline=1`,
 /// or when `globals.local=1`. Per-item: `partition == 0` → `INVALID_ARGUMENTS`; zero hash and
@@ -7983,6 +8504,8 @@ pub extern "C" fn lore_storage_upload(
 }
 
 /// Upload deferred content (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_upload_async(
     globals: &LoreGlobalArgs,
@@ -7995,6 +8518,8 @@ pub extern "C" fn lore_storage_upload_async(
 pub type LoreServiceStartArgs = crate::service::LoreServiceStartArgs;
 
 /// Start the Lore background service, unless one is already running.
+///
+/// This call does not take a cancel yet.
 ///
 /// Connects to the running service, and starts one when nothing is listening,
 /// then asks it for its status. Returns `0` once a service is reachable, whether
@@ -8029,6 +8554,8 @@ pub extern "C" fn lore_service_start(
 
 /// Asynchronous version of `lore_service_start`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8054,6 +8581,8 @@ pub extern "C" fn lore_service_start_async(
 pub type LoreServiceStopArgs = crate::service::LoreServiceStopArgs;
 
 /// Stop the running Lore background service.
+///
+/// This call does not take a cancel.
 ///
 /// Does not start a service in order to stop one. Returns `0` when no service
 /// is running, since that is the state the call asks for. A mount the service
@@ -8086,6 +8615,8 @@ pub extern "C" fn lore_service_stop(
 
 /// Asynchronous version of `lore_service_stop`.
 ///
+/// This call does not take a cancel.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8111,6 +8642,8 @@ pub extern "C" fn lore_service_stop_async(
 pub type LoreServiceStatusArgs = crate::service::LoreServiceStatusArgs;
 
 /// Report whether the Lore background service is running, and its metadata.
+///
+/// This call does not take a cancel yet.
 ///
 /// Answers from inside the service when called there, and otherwise reaches the
 /// one that is listening. Nothing listening is an answer rather than a failure:
@@ -8155,6 +8688,8 @@ pub extern "C" fn lore_service_status(
 
 /// Asynchronous version of `lore_service_status`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8188,6 +8723,8 @@ pub type LoreServiceSetExecutableArgs = crate::service::LoreServiceSetExecutable
 
 /// Name the executable the Lore background service runs from, for this machine.
 ///
+/// This call does not take a cancel.
+///
 /// Written to the user-level global config, so it holds for later commands and
 /// for other clients that read it. An empty `executable` clears the setting.
 /// Naming it decides which build serves the machine, rather than leaving that to
@@ -8217,6 +8754,8 @@ pub extern "C" fn lore_service_set_executable(
 
 /// Asynchronous version of `lore_service_set_executable`.
 ///
+/// This call does not take a cancel.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8243,6 +8782,8 @@ pub type LoreServiceSetExternalDirectoryArgs = crate::service::LoreServiceSetExt
 
 /// Move every virtual instance's external directory to a new external root, `args->path`, and
 /// name it in the setting, for the caller's global data directory.
+///
+/// This call does not take a cancel yet.
 ///
 /// Runs in the calling process, and is never relayed to the service. Stops the running service
 /// and holds its socket until the move ends, then starts the service again. A relative `path`
@@ -8283,6 +8824,8 @@ pub extern "C" fn lore_service_set_external_directory(
 
 /// Asynchronous version of `lore_service_set_external_directory`.
 ///
+/// This call does not take a cancel yet.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8308,6 +8851,8 @@ pub extern "C" fn lore_service_set_external_directory_async(
 pub type LoreServiceSetUseAutomaticallyArgs = crate::service::LoreServiceSetUseAutomaticallyArgs;
 
 /// Set whether commands are carried out by the Lore background service.
+///
+/// This call does not take a cancel.
 ///
 /// Written to the user-level global config, so the service stays in use for
 /// later commands rather than for one command at a time. A non-zero `enabled`
@@ -8337,6 +8882,8 @@ pub extern "C" fn lore_service_set_use_automatically(
 
 /// Asynchronous version of `lore_service_set_use_automatically`.
 ///
+/// This call does not take a cancel.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8362,6 +8909,13 @@ pub extern "C" fn lore_service_set_use_automatically_async(
 pub type LoreNotificationSubscribeArgs = crate::notification::LoreNotificationSubscribeArgs;
 
 /// Subscribe to repository notifications.
+///
+/// `LORE_EVENT_COMPLETE` means the subscription is in place, and the callback and its
+/// `user_context` stay in use until `LORE_EVENT_END`. Cancelling the call's token after
+/// `COMPLETE` ends the subscription, as `lore_notification_unsubscribe` does, and `END` follows.
+/// `lore_shutdown` ends it the same way. Where a subscription to the repository is already in
+/// place, the call changes nothing, `END` follows `COMPLETE`, and its token does not end that
+/// subscription. Until `COMPLETE`, this call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -8398,6 +8952,13 @@ pub extern "C" fn lore_notification_subscribe(
 }
 
 /// Asynchronous version of `lore_notification_subscribe`.
+///
+/// `LORE_EVENT_COMPLETE` means the subscription is in place, and the callback and its
+/// `user_context` stay in use until `LORE_EVENT_END`. Cancelling the call's token after
+/// `COMPLETE` ends the subscription, as `lore_notification_unsubscribe` does, and `END` follows.
+/// `lore_shutdown` ends it the same way. Where a subscription to the repository is already in
+/// place, the call changes nothing, `END` follows `COMPLETE`, and its token does not end that
+/// subscription. Until `COMPLETE`, this call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -8437,6 +8998,8 @@ pub type LoreNotificationUnsubscribeArgs = crate::notification::LoreNotification
 
 /// Unsubscribe from repository notifications.
 ///
+/// This call does not take a cancel.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8466,6 +9029,8 @@ pub extern "C" fn lore_notification_unsubscribe(
 }
 
 /// Asynchronous version of `lore_notification_unsubscribe`.
+///
+/// This call does not take a cancel.
 ///
 /// # Events
 ///
@@ -8504,26 +9069,81 @@ pub extern "C" fn lore_log_configure(config: &LoreLogConfig) -> i32 {
     log::configure(config)
 }
 
+/// Create a cancel token, to set in the `cancel_token` of the global arguments
+/// of one or more calls and cancel them with `lore_cancel`. Destroy it with
+/// `lore_cancel_token_destroy`.
+///
+/// Returns the token, or zero, which is never a token, once `lore_shutdown`
+/// has ended the library or when no more tokens can be created.
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_cancel_token_create() -> LoreCancelToken {
+    crate::cancel::create()
+}
+
+/// Ask every call that carries `token` to stop. Returns at once, without
+/// waiting for any call.
+///
+/// A call that starts with a cancelled token completes at once with
+/// `LORE_ERROR_CODE_CANCELLED`, unless its reference says "This call does not
+/// take a cancel.". A token stays cancelled. A call already running when it is
+/// cancelled stops at a point where stopping is safe, then delivers
+/// `LORE_EVENT_COMPLETE` and `LORE_EVENT_END` as every call does. A call whose
+/// reference says "This call does not take a cancel yet." runs to its end and
+/// reports its own status.
+///
+/// Callable from any thread, more than once, and from inside an event
+/// callback. Not safe to call from a signal handler. Does nothing for zero, for
+/// a value that names no token, and once `lore_shutdown` has ended the library.
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_cancel(token: LoreCancelToken) {
+    crate::cancel::cancel(token);
+}
+
+/// Destroy `token`. Calls that carry it run on, and can no longer be cancelled
+/// with it: cancel the token first for them to stop. Safe at any time and from
+/// any thread. Does nothing for zero and for a value that names no token.
+///
+/// The library can hand out a destroyed handle again, so a caller must not
+/// cancel or pass a token after destroying it.
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_cancel_token_destroy(token: LoreCancelToken) {
+    crate::cancel::destroy(token);
+}
+
 /// Shut the library down, stopping its worker threads and releasing the
-/// resources it holds. Call this once, when no further calls will be made and
-/// every call made has completed. The library makes a best effort to cancel
-/// calls still executing safely, but a call it does not stop in time may still
-/// use the memory passed to it after this returns.
+/// resources it holds. Call this when no further calls will be made.
 ///
-/// Revision tree handles still open are closed first, then storage handles
-/// still open. Closing them flushes, without a sync of what the flush writes,
-/// the stores of each storage handle, and those of each tree whose storage
-/// handle has closed. Shutdown waits for these flushes, and logs one that
-/// fails. It waits at most 10 seconds for the calls in flight on these
-/// handles: a handle it has not closed by then may be left unflushed.
+/// From the moment it starts, the library refuses every new call with
+/// `LORE_ERROR_CODE_SHUT_DOWN`. Shutdown cancels every call still running,
+/// whether or not it carries a cancel token, and ends every notification
+/// subscription, then waits up to 10 seconds for every call, those on open
+/// storage and revision tree handles included, to end. A call that does not
+/// take a cancel, or does not take one yet, runs to its end meanwhile.
 ///
-/// Returns 0 on success and a non-zero value on failure.
+/// Returns:
+///
+/// - `0` once every call has ended. Revision tree handles still open are
+///   closed, then storage handles still open. Closing them flushes, without a
+///   sync of what the flush writes, the stores of each storage handle, and
+///   those of each tree whose storage handle has closed. Shutdown waits for
+///   these flushes, and logs one that fails. The library no longer uses any
+///   memory or callback passed to it, and every cancel token is destroyed.
+/// - `LORE_ERROR_CODE_CALLS_STILL_RUNNING` when a call was still running after
+///   10 seconds. Nothing has ended: each call still running goes on using the
+///   memory and the callback passed to it until it delivers
+///   `LORE_EVENT_COMPLETE` and `LORE_EVENT_END`, and new calls are still
+///   refused. Call `lore_shutdown` again to wait again.
+/// - `LORE_ERROR_CODE_SHUT_DOWN_IN_CALLBACK` when called from inside an event
+///   callback, where it would wait for the call it was called from. Nothing
+///   changes.
+/// - `LORE_ERROR_CODE_SHUT_DOWN` once the library has ended.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_shutdown() -> i32 {
-    if crate::shutdown() {
-        0
-    } else {
-        ShutDown.ffi_code()
+    match crate::shutdown() {
+        crate::ShutdownOutcome::Ended => 0,
+        crate::ShutdownOutcome::CallsStillRunning => CallsStillRunning.ffi_code(),
+        crate::ShutdownOutcome::InCallback => ShutDownInCallback.ffi_code(),
+        crate::ShutdownOutcome::AlreadyEnded => ShutDown.ffi_code(),
     }
 }
 
@@ -8651,6 +9271,8 @@ pub type LoreRepositoryMetadataGetArgs = crate::repository::LoreRepositoryMetada
 
 /// Retrieve repository metadata. Reads a single key, or all entries when no
 /// key is given.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_metadata_get(
     globals: &LoreGlobalArgs,
@@ -8661,6 +9283,8 @@ pub extern "C" fn lore_repository_metadata_get(
 }
 
 /// Asynchronous version of `lore_repository_metadata_get`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_metadata_get_async(
     globals: &LoreGlobalArgs,
@@ -8673,6 +9297,8 @@ pub extern "C" fn lore_repository_metadata_get_async(
 pub type LoreRepositoryMetadataSetArgs = crate::repository::LoreRepositoryMetadataSetArgs;
 
 /// Set repository metadata key-value pairs.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_metadata_set(
     globals: &LoreGlobalArgs,
@@ -8683,6 +9309,8 @@ pub extern "C" fn lore_repository_metadata_set(
 }
 
 /// Asynchronous version of `lore_repository_metadata_set`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_metadata_set_async(
     globals: &LoreGlobalArgs,
@@ -8696,6 +9324,8 @@ pub type LoreRepositoryMetadataClearArgs = crate::repository::LoreRepositoryMeta
 
 /// Clear repository metadata keys. Clears all user-defined keys when none are
 /// given.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_metadata_clear(
     globals: &LoreGlobalArgs,
@@ -8706,6 +9336,8 @@ pub extern "C" fn lore_repository_metadata_clear(
 }
 
 /// Asynchronous version of `lore_repository_metadata_clear`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_metadata_clear_async(
     globals: &LoreGlobalArgs,
@@ -8719,6 +9351,8 @@ pub type LoreRepositoryInstanceListArgs = crate::repository::LoreRepositoryInsta
 
 /// List the registered instances of the repository, each through a
 /// `LORE_EVENT_REPOSITORY_INSTANCE` event.
+///
+/// This call does not take a cancel yet.
 ///
 /// The event's `vfs_type` field gives the instance's VFS. An ordinary instance
 /// reports `LORE_REPOSITORY_INSTANCE_VFS_NONE`. An instance whose VFS can't be
@@ -8746,6 +9380,8 @@ pub extern "C" fn lore_repository_instance_list(
 }
 
 /// Asynchronous version of `lore_repository_instance_list`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_list_async(
     globals: &LoreGlobalArgs,
@@ -8770,6 +9406,8 @@ pub type LoreRepositoryInstancePruneArgs = crate::repository::LoreRepositoryInst
 /// `globals.dry_run`
 /// the call removes and registers nothing and still reports each such
 /// registration.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_prune(
     globals: &LoreGlobalArgs,
@@ -8780,6 +9418,8 @@ pub extern "C" fn lore_repository_instance_prune(
 }
 
 /// Asynchronous version of `lore_repository_instance_prune`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_prune_async(
     globals: &LoreGlobalArgs,
@@ -8795,6 +9435,8 @@ pub type LoreRepositoryInstanceDeleteArgs = crate::repository::LoreRepositoryIns
 /// deregister from the mutable store, and delete associated directories.
 /// With `dry_run` set in `globals`, emits events describing what would be deleted
 /// without performing any changes.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_delete(
     globals: &LoreGlobalArgs,
@@ -8805,6 +9447,8 @@ pub extern "C" fn lore_repository_instance_delete(
 }
 
 /// Asynchronous version of `lore_repository_instance_delete`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_delete_async(
     globals: &LoreGlobalArgs,
@@ -8820,6 +9464,8 @@ pub type LoreRepositoryInstanceMoveArgs = crate::repository::LoreRepositoryInsta
 /// and remap mount (for SWFS in service context) or move directory (for regular
 /// instances).
 /// With `dry_run` set in `globals`, checks that the move can be made without performing it.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_move(
     globals: &LoreGlobalArgs,
@@ -8830,6 +9476,8 @@ pub extern "C" fn lore_repository_instance_move(
 }
 
 /// Asynchronous version of `lore_repository_instance_move`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_move_async(
     globals: &LoreGlobalArgs,
@@ -8854,6 +9502,8 @@ pub type LoreRepositoryInstanceCloneArgs = crate::repository::LoreRepositoryInst
 /// completion. Delivers `LORE_EVENT_REPOSITORY_INSTANCE_CLONE_PROGRESS` per phase, and each event
 /// interval (`globals->event_interval_ms`) while it copies, and
 /// `LORE_EVENT_REPOSITORY_INSTANCE_CLONE_COMPLETE`, which names the new instance.
+///
+/// This call does not take a cancel yet.
 ///
 /// Fails with:
 /// - error code 9 (not supported) for a clone that cannot share blocks while `args->allow_copy`
@@ -8898,6 +9548,8 @@ pub extern "C" fn lore_repository_instance_clone(
 }
 
 /// Asynchronous version of `lore_repository_instance_clone`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_instance_clone_async(
     globals: &LoreGlobalArgs,
@@ -8911,6 +9563,8 @@ pub type LoreRepositoryUpdatePathArgs = crate::repository::LoreRepositoryUpdateP
 
 /// Update the recorded path of the current repository instance to its present
 /// location.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_update_path(
     globals: &LoreGlobalArgs,
@@ -8921,6 +9575,8 @@ pub extern "C" fn lore_repository_update_path(
 }
 
 /// Asynchronous version of `lore_repository_update_path`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_update_path_async(
     globals: &LoreGlobalArgs,
@@ -8933,6 +9589,8 @@ pub extern "C" fn lore_repository_update_path_async(
 pub type LoreRepositoryConfigGetArgs = crate::repository::LoreRepositoryConfigGetArgs;
 
 /// Read a configuration value of the current repository by key.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_config_get(
     globals: &LoreGlobalArgs,
@@ -8943,6 +9601,8 @@ pub extern "C" fn lore_repository_config_get(
 }
 
 /// Asynchronous version of `lore_repository_config_get`.
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_repository_config_get_async(
     globals: &LoreGlobalArgs,
@@ -8957,6 +9617,8 @@ pub type LoreRevisionTreeLoadArgs = crate::revision_tree::load::LoreRevisionTree
 /// Open a memory-based revision tree handle on the given
 /// `(store, repository, revision_hash)` tuple. `revision_hash == 0` opens an
 /// empty tree suitable for committing an initial revision.
+///
+/// This call does not take a cancel yet.
 ///
 /// The tree keeps the storage handle's claim on its stores for as long as it is
 /// open, past `lore_storage_close` on that handle.
@@ -8974,6 +9636,8 @@ pub extern "C" fn lore_revision_tree_load(
 }
 
 /// Open a memory-based revision tree handle (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_load_async(
     globals: &LoreGlobalArgs,
@@ -8986,6 +9650,8 @@ pub extern "C" fn lore_revision_tree_load_async(
 pub type LoreRevisionTreeCloseArgs = crate::revision_tree::close::LoreRevisionTreeCloseArgs;
 
 /// Release a memory-based revision tree handle.
+///
+/// This call does not take a cancel.
 ///
 /// Subsequent calls against the same handle return `InvalidArguments`. The
 /// call blocks until every in-flight op on the handle has paired its
@@ -9012,6 +9678,8 @@ pub extern "C" fn lore_revision_tree_close(
 }
 
 /// Release a memory-based revision tree handle (async variant).
+///
+/// This call does not take a cancel.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_close_async(
     globals: &LoreGlobalArgs,
@@ -9027,6 +9695,8 @@ pub type LoreRevisionTreeResolvePathArgs =
 /// Resolve a UTF-8 path against a loaded revision tree to a node id. An empty
 /// path resolves to the root node.
 ///
+/// This call does not take a cancel yet.
+///
 /// | Terminal event                                       | Payload                                             | Notes                                                       |
 /// |------------------------------------------------------|-----------------------------------------------------|-------------------------------------------------------------|
 /// | `LORE_EVENT_REVISION_TREE_RESOLVE_PATH_COMPLETE`     | `lore_revision_tree_resolve_path_complete_event_data_t` | Carries the resolved node id and the per-call outcome   |
@@ -9040,6 +9710,8 @@ pub extern "C" fn lore_revision_tree_resolve_path(
 }
 
 /// Resolve a UTF-8 path against a loaded revision tree (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_resolve_path_async(
     globals: &LoreGlobalArgs,
@@ -9053,6 +9725,8 @@ pub type LoreRevisionTreeListChildrenArgs =
     crate::revision_tree::list_children::LoreRevisionTreeListChildrenArgs;
 
 /// Stream the children of a directory node in a loaded revision tree.
+///
+/// This call does not take a cancel yet.
 ///
 /// Moves and deletions on the same handle may run beside the listing: a child
 /// moved away meanwhile may be left out, and a child may be reported twice. A
@@ -9073,6 +9747,8 @@ pub extern "C" fn lore_revision_tree_list_children(
 }
 
 /// Stream the children of a directory node (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_list_children_async(
     globals: &LoreGlobalArgs,
@@ -9087,6 +9763,8 @@ pub type LoreRevisionTreeNodeInfoArgs =
 
 /// Fetch the per-node record for a single node id in a loaded revision tree.
 ///
+/// This call does not take a cancel yet.
+///
 /// | Terminal event                          | Payload                                     | Notes                                                          |
 /// |-----------------------------------------|---------------------------------------------|----------------------------------------------------------------|
 /// | `LORE_EVENT_REVISION_TREE_NODE_INFO`    | `lore_revision_tree_node_info_event_data_t` | Carries the node record, uniform across every node id (revision metadata: `lore_revision_tree_info`) |
@@ -9100,6 +9778,8 @@ pub extern "C" fn lore_revision_tree_node_info(
 }
 
 /// Fetch the per-node record for a single node id (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_node_info_async(
     globals: &LoreGlobalArgs,
@@ -9114,6 +9794,8 @@ pub type LoreRevisionTreeInfoArgs = crate::revision_tree::info::LoreRevisionTree
 /// Fetch the loaded revision's record-level metadata (parents, creation
 /// timestamp, author identity, metadata key count). Revision-scoped — no node id.
 ///
+/// This call does not take a cancel yet.
+///
 /// | Terminal event                     | Payload                                | Notes                                                   |
 /// |------------------------------------|----------------------------------------|---------------------------------------------------------|
 /// | `LORE_EVENT_REVISION_TREE_INFO`    | `lore_revision_tree_info_event_data_t` | Carries the revision record metadata for the handle     |
@@ -9127,6 +9809,8 @@ pub extern "C" fn lore_revision_tree_info(
 }
 
 /// Fetch the loaded revision's record-level metadata (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_info_async(
     globals: &LoreGlobalArgs,
@@ -9142,6 +9826,8 @@ pub type LoreRevisionTreeNodePathArgs =
 /// Reconstruct the full UTF-8 path for a node id by walking parent pointers,
 /// relative to the handle's own tree root.
 ///
+/// This call does not take a cancel yet.
+///
 /// | Terminal event                       | Payload                                     | Notes                                                  |
 /// |--------------------------------------|---------------------------------------------|--------------------------------------------------------|
 /// | `LORE_EVENT_REVISION_TREE_NODE_PATH` | `lore_revision_tree_node_path_event_data_t` | Carries the path; the root resolves to the empty path  |
@@ -9155,6 +9841,8 @@ pub extern "C" fn lore_revision_tree_node_path(
 }
 
 /// Reconstruct the full UTF-8 path for a node id (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_node_path_async(
     globals: &LoreGlobalArgs,
@@ -9182,6 +9870,8 @@ pub type LoreRevisionTreeAddArgs = crate::revision_tree::add::LoreRevisionTreeAd
 /// down, and a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN` where
 /// every failed entry did.
 ///
+/// This call does not take a cancel yet.
+///
 /// A link entry's target revision is not resolved here, so a link naming a
 /// revision that cannot be read is accepted and fails only when something later
 /// reads through it. Entries under separate parents are created concurrently,
@@ -9206,6 +9896,8 @@ pub extern "C" fn lore_revision_tree_add(
 }
 
 /// Add a batch of nodes to a loaded revision tree (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_add_async(
     globals: &LoreGlobalArgs,
@@ -9228,6 +9920,8 @@ pub type LoreRevisionTreeDeleteArgs = crate::revision_tree::delete::LoreRevision
 /// on the handle or a store asking it to slow down, reports
 /// `LORE_ERROR_CODE_SLOW_DOWN` instead, which a caller can retry. The batch reports
 /// `LORE_ERROR_CODE_SLOW_DOWN` where every failed entry did.
+///
+/// This call does not take a cancel yet.
 ///
 /// A node the loaded revision holds is **staged** for deletion and stays in the
 /// tree: it keeps its name and its place among its siblings, still lists through
@@ -9278,6 +9972,8 @@ pub extern "C" fn lore_revision_tree_delete(
 }
 
 /// Remove a batch of subtrees from a loaded revision tree (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_delete_async(
     globals: &LoreGlobalArgs,
@@ -9299,6 +9995,8 @@ pub type LoreRevisionTreeModifyArgs = crate::revision_tree::modify::LoreRevision
 /// load, a store asking it to slow down, reports `LORE_ERROR_CODE_SLOW_DOWN`
 /// instead, which a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN`
 /// where every failed entry did.
+///
+/// This call does not take a cancel yet.
 ///
 /// Only a file is modifiable: a directory's size and address are derived at
 /// commit and a link's address is its target. A zero `address.context` preserves
@@ -9330,6 +10028,8 @@ pub extern "C" fn lore_revision_tree_modify(
 }
 
 /// Rewrite a batch of file nodes in a loaded revision tree (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_modify_async(
     globals: &LoreGlobalArgs,
@@ -9354,6 +10054,8 @@ pub type LoreRevisionTreeMoveArgs = crate::revision_tree::move_node::LoreRevisio
 /// instead. The load is heavy concurrent change on the handle, or a store asking the tree
 /// to slow down, and a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN`
 /// where every failed entry did.
+///
+/// This call does not take a cancel yet.
 ///
 /// A move keeps the node: its node id, its `file_id` and its children come along, and
 /// the change is recorded as a move rather than as a deletion and an addition, so the
@@ -9393,6 +10095,8 @@ pub extern "C" fn lore_revision_tree_move(
 }
 
 /// Move a batch of nodes in a loaded revision tree (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_move_async(
     globals: &LoreGlobalArgs,
@@ -9407,6 +10111,8 @@ pub type LoreRevisionTreeMetadataSetArgs =
 
 /// Record a batch of `(key, value)` pairs on a loaded revision tree's in-progress
 /// metadata.
+///
+/// This call does not take a cancel yet.
 ///
 /// `value` is a `lore_metadata_t`, which carries its own kind — set the union's
 /// `tag` and the matching member. There is no separate format field and nothing
@@ -9455,6 +10161,8 @@ pub extern "C" fn lore_revision_tree_metadata_set(
 }
 
 /// Record a batch of metadata pairs on a loaded revision tree (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_metadata_set_async(
     globals: &LoreGlobalArgs,
@@ -9468,6 +10176,8 @@ pub type LoreRevisionTreeMetadataGetArgs =
     crate::revision_tree::metadata_get::LoreRevisionTreeMetadataGetArgs;
 
 /// Read a batch of metadata values from a loaded revision tree.
+///
+/// This call does not take a cancel yet.
 ///
 /// By default this reads only the **revision being built** — what
 /// `lore_revision_tree_metadata_set` recorded on this handle, which is exactly
@@ -9509,6 +10219,8 @@ pub extern "C" fn lore_revision_tree_metadata_get(
 }
 
 /// Read a batch of metadata values from a loaded revision tree (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_metadata_get_async(
     globals: &LoreGlobalArgs,
@@ -9525,6 +10237,8 @@ pub type LoreRevisionTreeMetadataClearArgs =
 /// Every entry is checked before any key is removed, so one bad entry rejects the
 /// call and removes nothing; the reason names the offending entry's batch index,
 /// which a caller leaving `entry_id` at zero has no other way to identify.
+///
+/// This call does not take a cancel yet.
 ///
 /// **Clearing a key that is not set is a no-op success**, not a failure. The
 /// terminal's `removed` field says which happened: `1` when the key was there and
@@ -9551,6 +10265,8 @@ pub extern "C" fn lore_revision_tree_metadata_clear(
 }
 
 /// Remove a batch of metadata keys from a loaded revision tree (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_metadata_clear_async(
     globals: &LoreGlobalArgs,
@@ -9565,6 +10281,8 @@ pub type LoreRevisionTreeCommitOptions =
     crate::revision_tree::commit::LoreRevisionTreeCommitOptions;
 
 /// Freeze a loaded revision tree into a new revision and advance its branch tip.
+///
+/// This call does not take a cancel yet.
 ///
 /// **The branch is not an argument.** It is the revision's own, read from the
 /// `branch` metadata key: set it with `lore_revision_tree_metadata_set` to start a
@@ -9644,6 +10362,8 @@ pub extern "C" fn lore_revision_tree_commit(
 }
 
 /// Freeze a loaded revision tree into a new revision (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_commit_async(
     globals: &LoreGlobalArgs,
@@ -9658,6 +10378,8 @@ pub type LoreRevisionGraphRevisionResolveArgs =
     crate::revision_graph::revision_resolve::LoreRevisionGraphRevisionResolveArgs;
 
 /// Resolve `args->revision` to a revision at each location the call consults.
+///
+/// This call does not take a cancel yet.
 ///
 /// The call consults the remote of `args->store`, if it has one, then the local store: the local
 /// store alone where `local` or `offline` is set in `globals` or was set when `args->store` was
@@ -9714,6 +10436,8 @@ pub extern "C" fn lore_revision_graph_revision_resolve(
 }
 
 /// Resolve a revision identifier at each location the call consults (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_graph_revision_resolve_async(
     globals: &LoreGlobalArgs,
@@ -9727,6 +10451,8 @@ pub type LoreRevisionGraphBranchResolveArgs =
     crate::revision_graph::branch_resolve::LoreRevisionGraphBranchResolveArgs;
 
 /// Resolve `args->name` to the branch it names at each location the call consults.
+///
+/// This call does not take a cancel yet.
 ///
 /// An archived branch's name no longer names it, so the call doesn't resolve an archived branch,
 /// except, in the local store, one an older version of Lore archived whose id derives from its
@@ -9782,6 +10508,8 @@ pub extern "C" fn lore_revision_graph_branch_resolve(
 }
 
 /// Resolve a branch name at each location the call consults (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_graph_branch_resolve_async(
     globals: &LoreGlobalArgs,
@@ -9795,6 +10523,8 @@ pub type LoreRevisionGraphBranchListArgs =
     crate::revision_graph::branch_list::LoreRevisionGraphBranchListArgs;
 
 /// List the branches of `args->repository` at each location the call consults.
+///
+/// This call does not take a cancel yet.
 ///
 /// The call consults the locations, works at each, and fails as
 /// `lore_revision_graph_revision_resolve` describes. It sends a `LORE_EVENT_REVISION_GRAPH_BRANCH`
@@ -9851,6 +10581,8 @@ pub extern "C" fn lore_revision_graph_branch_list(
 }
 
 /// List the branches of a repository at each location the call consults (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_graph_branch_list_async(
     globals: &LoreGlobalArgs,
@@ -9864,6 +10596,8 @@ pub type LoreRevisionGraphBranchMetadataGetArgs =
     crate::revision_graph::branch_metadata_get::LoreRevisionGraphBranchMetadataGetArgs;
 
 /// Read the metadata of `args->branch` at each location the call consults.
+///
+/// This call does not take a cancel yet.
 ///
 /// The call consults the locations, works at each, and fails as
 /// `lore_revision_graph_revision_resolve` describes. It sends a
@@ -9926,6 +10660,8 @@ pub extern "C" fn lore_revision_graph_branch_metadata_get(
 }
 
 /// Read the metadata of a branch at each location the call consults (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_graph_branch_metadata_get_async(
     globals: &LoreGlobalArgs,
@@ -9942,6 +10678,8 @@ pub type LoreRevisionGraphBranchMetadataSetArgs =
 
 /// Edit the metadata of `args->branch` at each location the call consults: set each of
 /// `args->entries`, replacing the value its key holds, and remove each key of `args->remove`.
+///
+/// This call does not take a cancel yet.
 ///
 /// The call consults the locations `lore_revision_graph_revision_resolve` describes, the remote
 /// first, and checks its arguments before it reads either. Neither list may name a read-only key:
@@ -10029,6 +10767,8 @@ pub extern "C" fn lore_revision_graph_branch_metadata_set(
 }
 
 /// Edit the metadata of a branch at each location the call consults (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_graph_branch_metadata_set_async(
     globals: &LoreGlobalArgs,
@@ -10043,6 +10783,8 @@ pub type LoreRevisionGraphBranchCreateArgs =
 
 /// Create a branch named `args->name` in `args->category`, starting at the revision `args->from`
 /// names, at each location the call consults.
+///
+/// This call does not take a cancel yet.
 ///
 /// With no location flag, the call creates the branch at the remote, if `args->store` has one, and
 /// in the local store; `local` or `offline` creates it in the local store alone, and `remote` at
@@ -10135,6 +10877,8 @@ pub extern "C" fn lore_revision_graph_branch_create(
 }
 
 /// Create a branch at each location the call consults (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_graph_branch_create_async(
     globals: &LoreGlobalArgs,
@@ -10148,6 +10892,8 @@ pub type LoreRevisionGraphBranchArchiveArgs =
     crate::revision_graph::branch_archive::LoreRevisionGraphBranchArchiveArgs;
 
 /// Archive `args->branch` at each location the call consults.
+///
+/// This call does not take a cancel yet.
 ///
 /// With no location flag, the call archives the branch at the remote, if `args->store` has one,
 /// and in the local store; `local` or `offline` archives it in the local store alone, and `remote`
@@ -10226,6 +10972,8 @@ pub extern "C" fn lore_revision_graph_branch_archive(
 }
 
 /// Archive a branch at each location the call consults (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_graph_branch_archive_async(
     globals: &LoreGlobalArgs,
@@ -10242,6 +10990,8 @@ pub type LoreRevisionGraphBranchSyncArgs =
     crate::revision_graph::branch_sync::LoreRevisionGraphBranchSyncArgs;
 
 /// Sync the local latest of `args->branch` to the revision `args->target` names.
+///
+/// This call does not take a cancel yet.
 ///
 /// With no location flag or with `remote`, the call looks the target up at the remote, if
 /// `args->store` has one; with `local` or `offline`, or on a storage handle without a remote, it
@@ -10337,6 +11087,8 @@ pub extern "C" fn lore_revision_graph_branch_sync(
 }
 
 /// Sync a branch's local latest to a target revision (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_graph_branch_sync_async(
     globals: &LoreGlobalArgs,
@@ -10353,6 +11105,8 @@ pub type LoreRevisionGraphBranchPushArgs =
     crate::revision_graph::branch_push::LoreRevisionGraphBranchPushArgs;
 
 /// Publish the local history of `args->branch` to the remote of `args->store`.
+///
+/// This call does not take a cancel yet.
 ///
 /// The call always writes to the remote: `local` and `offline`, on the call or on `args->store`,
 /// fail it, and `remote` means the same as no flag. It walks the branch's local history back to
@@ -10442,6 +11196,8 @@ pub extern "C" fn lore_revision_graph_branch_push(
 }
 
 /// Publish a branch's local history to the remote (async variant).
+///
+/// This call does not take a cancel yet.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_graph_branch_push_async(
     globals: &LoreGlobalArgs,

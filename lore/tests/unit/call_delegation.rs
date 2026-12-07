@@ -786,3 +786,146 @@ async fn a_fuse_clone_command_without_a_running_service_reports_the_clone_reason
         "got: {message}"
     );
 }
+
+mod cancelled_token {
+    use lore::call_delegation::run_command;
+    use lore::call_delegation::run_synchronously;
+    use lore::cancel;
+    use lore::interface::LoreArray;
+    use lore::interface::LoreString;
+    use lore_base::error::Cancelled;
+    use lore_base::text::ValidateText;
+    use lore_error_set::FfiError;
+    use lore_revision::interface::LoreGlobalArgs;
+
+    use super::*;
+
+    fn cancelled() -> i32 {
+        Cancelled.ffi_code()
+    }
+
+    /// Global arguments for an instance that does not exist, carrying a cancelled token.
+    fn cancelled_globals() -> LoreGlobalArgs {
+        let token = cancel::create();
+        cancel::cancel(token);
+        LoreGlobalArgs {
+            repository_path: "missing-instance".into(),
+            offline: 1,
+            cancel_token: token,
+            ..Default::default()
+        }
+    }
+
+    /// The status of `args` run as the C entry points run them, with a cancelled token.
+    fn run_cancelled<ArgsType: ValidateText + Clone + Into<LoreCommand>>(args: &ArgsType) -> i32 {
+        let globals = cancelled_globals();
+        let status = run_synchronously(&globals, args, no_callback(), run_command);
+        cancel::destroy(globals.cancel_token);
+        status
+    }
+
+    #[test]
+    fn a_repository_read_completes_cancelled_before_it_opens_the_instance() {
+        let args = lore::repository::LoreRepositoryStatusArgs {
+            staged: 0,
+            scan: 0,
+            check_dirty: 0,
+            reset: 0,
+            sync_point: 0,
+            revision_only: 0,
+            count: 0,
+            paths: LoreArray::default(),
+        };
+        assert_eq!(run_cancelled(&args), cancelled());
+    }
+
+    #[test]
+    fn a_repository_write_completes_cancelled_before_it_opens_the_instance() {
+        let args = lore::file::LoreFileStageArgs {
+            paths: LoreArray::from(vec![LoreString::from_str("file.txt")].into_boxed_slice()),
+            case_change: 0,
+            scan: 0,
+        };
+        assert_eq!(run_cancelled(&args), cancelled());
+    }
+
+    #[test]
+    fn a_storage_call_completes_cancelled_before_it_looks_up_its_handle() {
+        let args = lore::storage::get::LoreStorageGetArgs::default();
+        assert_eq!(run_cancelled(&args), cancelled());
+    }
+
+    #[test]
+    fn a_revision_tree_call_completes_cancelled_before_it_looks_up_its_handle() {
+        let args = lore::revision_tree::info::LoreRevisionTreeInfoArgs::default();
+        assert_eq!(run_cancelled(&args), cancelled());
+    }
+
+    #[test]
+    fn a_call_without_an_instance_completes_cancelled() {
+        let args = lore::auth::LoreAuthListArgs::default();
+        assert_eq!(run_cancelled(&args), cancelled());
+    }
+
+    #[test]
+    fn a_subscription_completes_cancelled_before_it_subscribes() {
+        let args = lore::notification::LoreNotificationSubscribeArgs {};
+        assert_eq!(run_cancelled(&args), cancelled());
+    }
+
+    #[test]
+    fn a_call_that_takes_no_cancel_runs_with_a_cancelled_token() {
+        let args = lore::storage::close::LoreStorageCloseArgs::default();
+        assert_eq!(
+            run_cancelled(&args),
+            rejected_status(),
+            "the close runs, and refuses the handle that is not open"
+        );
+    }
+
+    #[test]
+    fn an_argument_error_is_reported_over_a_cancelled_token() {
+        let args = lore::revision_tree::resolve_path::LoreRevisionTreeResolvePathArgs {
+            id: 1,
+            handle: lore::revision_tree::handle::LoreRevisionTree::INVALID,
+            path: invalid_utf8(),
+        };
+        assert_eq!(run_cancelled(&args), rejected_status());
+    }
+
+    #[test]
+    fn a_destroyed_token_cancels_nothing() {
+        let token = cancel::create();
+        cancel::cancel(token);
+        cancel::destroy(token);
+        let globals = LoreGlobalArgs {
+            cancel_token: token,
+            ..Default::default()
+        };
+        let args = lore::storage::get::LoreStorageGetArgs::default();
+        assert_eq!(
+            run_synchronously(&globals, &args, no_callback(), run_command),
+            rejected_status(),
+            "the call runs, and refuses the handle that is not open"
+        );
+    }
+
+    #[test]
+    fn the_asynchronous_entry_point_completes_cancelled() {
+        let (sink, _callback, done) = recording_callback();
+        let config = LoreEventCallbackConfig {
+            user_context: sink as *const AsyncSink as u64,
+            func: Some(record_event),
+        };
+        let globals = cancelled_globals();
+        run_asynchronously(
+            &globals,
+            &lore::storage::get::LoreStorageGetArgs::default(),
+            config,
+            dispatch_command,
+        );
+        let (status, _) = reported(sink, &done);
+        cancel::destroy(globals.cancel_token);
+        assert_eq!(status, Some(cancelled()));
+    }
+}

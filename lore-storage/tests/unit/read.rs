@@ -1114,7 +1114,7 @@ async fn drop_a_held_read(
             ReadOptions::default().no_remote(),
             None,
         ) => panic!("a held read answered"),
-        piece = holds.recv() => piece.expect("the store holds the read's memory"),
+        piece = holds.buffers.recv() => piece.expect("the store holds the read's memory"),
     };
     drop(dst);
     assert!(

@@ -39,14 +39,33 @@
 //
 // The library copies argument data before it starts the call. The caller may
 // free or reuse the argument memory once the call returns. This holds for
-// synchronous and asynchronous calls, except for the memory a lore_bytes_mut_t
-// names, which the library writes while the call runs: see lore_bytes_mut_t.
+// synchronous and asynchronous calls, except for a buffer the caller lends to
+// the call: the memory a lore_bytes_t names for the library to read, and the
+// memory a lore_bytes_mut_t names for it to write. A lent buffer stays the
+// caller's to keep valid until the call delivers COMPLETE, for a cancelled call
+// as for any other. A synchronous call hands it back when it returns.
 //
-// Call lore_shutdown only once every call has completed: a synchronous call has
-// returned, and an asynchronous one has delivered END. The library makes a best
-// effort to cancel calls still executing safely, but a call it does not stop in
-// time may still use the library and the memory passed to it after
-// lore_shutdown returns.
+// Every call delivers COMPLETE, then END, to its callback, exactly once each. By
+// COMPLETE, the call's own work has ended, except the delivery of a
+// notification subscription: see lore_notification_subscribe. Work the library
+// goes on with for itself, such as a delayed flush of the stores, can run on
+// after it.
+//
+// Cancellation
+//
+// A call is cancelled through the cancel token in its lore_global_args_t: see
+// lore_cancel_token_create and lore_cancel. A cancelled call completes with
+// LORE_ERROR_CODE_CANCELLED. A function whose reference says "This call does
+// not take a cancel." runs to its end whatever its token says. A function
+// whose reference says "This call does not take a cancel yet." completes at
+// once as cancelled when its token is cancelled before it starts, and otherwise
+// runs to its end and reports its own status. A call that completes as
+// cancelled before it starts sends no per-item events.
+//
+// Call lore_shutdown once every call has completed: a synchronous call has
+// returned, and an asynchronous one has delivered END. lore_shutdown cancels
+// the calls still running and reports whether they all ended: see
+// lore_shutdown.
 //
 // Structures
 //
@@ -239,7 +258,7 @@ typedef enum lore_error_code_t {
   LORE_ERROR_CODE_SLOW_DOWN = 31,
   // No Lore service could be reached or started, so the operation did not run.
   LORE_ERROR_CODE_SERVICE_UNAVAILABLE = 32,
-  // The caller left or timed out, so the operation stopped.
+  // The caller cancelled the call, or left or timed out, so the operation stopped before its end.
   LORE_ERROR_CODE_CANCELLED = 33,
   // Nothing is staged for commit.
   LORE_ERROR_CODE_NOTHING_STAGED = 40,
@@ -324,6 +343,10 @@ typedef enum lore_error_code_t {
   LORE_ERROR_CODE_INEFFICIENT_COMPRESSION = 120,
   // Lore has been shut down.
   LORE_ERROR_CODE_SHUT_DOWN = 193,
+  // Calls are still running, so the library was not shut down.
+  LORE_ERROR_CODE_CALLS_STILL_RUNNING = 194,
+  // Shutdown was called from inside an event callback.
+  LORE_ERROR_CODE_SHUT_DOWN_IN_CALLBACK = 195,
   // An internal error occurred.
   LORE_ERROR_CODE_INTERNAL = -1,
 } lore_error_code_t;
@@ -4839,6 +4862,9 @@ typedef struct lore_event_t {
   };
 } lore_event_t;
 
+// A handle to a cancel token. Zero is never a token.
+typedef uint32_t lore_cancel_token_t;
+
 // Common options shared by repository operations.
 //
 // Zero every byte of it, padding included, before setting the fields a call
@@ -4939,6 +4965,9 @@ typedef struct lore_global_args_t {
   //
   // A level above the highest known behaves as the highest known.
   uint32_t stats;
+  // The token that cancels this call, from `lore_cancel_token_create`. With zero, or a value
+  // that names no token, only `lore_shutdown` cancels the call.
+  lore_cancel_token_t cancel_token;
   // How often an operation emits progress events, in milliseconds. Applies
   // whatever `stats` is set to, statistics being reported once at the end
   // rather than on an interval. Zero takes [`DEFAULT_EVENT_INTERVAL_MS`].
@@ -6241,8 +6270,8 @@ typedef struct lore_storage_put_args_t {
 // A null pointer or zero length means no buffer is supplied, which is what a zero-initialized
 // value says, as does a length no allocation can have.
 //
-// The memory must stay valid, and reach nobody else, until the call it is passed to completes: a
-// synchronous call returns, and an asynchronous one delivers `END`. The buffers supplied by the
+// The memory must stay valid, and reach nobody else, until the call it is passed to delivers
+// `COMPLETE`, for a cancelled call as for any other. The buffers supplied by the
 // items of one call must not overlap: the items run alongside each other, so two covering the same
 // byte would write it at once.
 typedef struct lore_bytes_mut_t {
@@ -7555,6 +7584,8 @@ uint32_t lore_event_type(const struct lore_event_t *event);
 // Resolve user IDs to display names using the remote authentication service.
 // Requires an authenticated connection.
 //
+// This call does not take a cancel yet.
+//
 // The user directory may be asked in several requests. The call fails only
 // when every request fails; otherwise a user ID whose request failed gets no
 // event. The `LORE_EVENT_AUTH_USER_INFO` events delivered before a failure
@@ -7585,12 +7616,16 @@ int32_t lore_auth_user_info(const struct lore_global_args_t *globals,
                             struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_user_info`.
+//
+// This call does not take a cancel yet.
 void lore_auth_user_info_async(const struct lore_global_args_t *globals,
                                const struct lore_auth_user_info_args_t *args,
                                struct lore_event_callback_config_t callback);
 
 // Authenticate using an existing bearer token, or, when `client_id` is set, as the
 // registered client it names with `client_secret`.
+//
+// This call does not take a cancel.
 //
 // # Events
 //
@@ -7614,11 +7649,15 @@ int32_t lore_auth_login_with_token(const struct lore_global_args_t *globals,
                                    struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_login_with_token`.
+//
+// This call does not take a cancel.
 void lore_auth_login_with_token_async(const struct lore_global_args_t *globals,
                                       const struct lore_auth_login_with_token_args_t *args,
                                       struct lore_event_callback_config_t callback);
 
 // List all stored authentication identities.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -7644,11 +7683,15 @@ int32_t lore_auth_list(const struct lore_global_args_t *globals,
                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_list`.
+//
+// This call does not take a cancel yet.
 void lore_auth_list_async(const struct lore_global_args_t *globals,
                           const struct lore_auth_list_args_t *args,
                           struct lore_event_callback_config_t callback);
 
 // Remove stored authentication and authorization tokens.
+//
+// This call does not take a cancel.
 //
 // Each login removed with its refresh token is then revoked if the auth service offers
 // revocation. A failed revocation fails the call after the tokens are removed, so a non-zero
@@ -7672,11 +7715,15 @@ int32_t lore_auth_logout(const struct lore_global_args_t *globals,
                          struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_logout`.
+//
+// This call does not take a cancel.
 void lore_auth_logout_async(const struct lore_global_args_t *globals,
                             const struct lore_auth_logout_args_t *args,
                             struct lore_event_callback_config_t callback);
 
 // Clear all stored authentication data.
+//
+// This call does not take a cancel.
 //
 // # Events
 //
@@ -7696,11 +7743,15 @@ int32_t lore_auth_clear(const struct lore_global_args_t *globals,
                         struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_clear`.
+//
+// This call does not take a cancel.
 void lore_auth_clear_async(const struct lore_global_args_t *globals,
                            const struct lore_auth_clear_args_t *args,
                            struct lore_event_callback_config_t callback);
 
 // Resolve user identities to display names from locally stored JWT tokens.
+//
+// This call does not take a cancel yet.
 //
 // Decodes cached JWT tokens to extract display names. For user IDs without a
 // local token, returns the raw user ID. For remote resolution with proper
@@ -7769,11 +7820,15 @@ int32_t lore_auth_local_user_info(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_auth_local_user_info`.
+//
+// This call does not take a cancel yet.
 void lore_auth_local_user_info_async(const struct lore_global_args_t *globals,
                                      const struct lore_auth_local_user_info_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Authenticate interactively via a browser-based login flow.
+//
+// This call does not take a cancel yet.
 //
 // With `reuse_session` set, a stored login whose session is still valid, as
 // `session_valid` in `lore_auth_user_token_event_data_t` reports it, is
@@ -7806,6 +7861,8 @@ int32_t lore_auth_login_interactive(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_auth_login_interactive`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7836,6 +7893,8 @@ void lore_auth_login_interactive_async(const struct lore_global_args_t *globals,
 // the remote doesn't hold, or an archived one, fails before the branch is created. A create whose
 // `id` names an archived branch restores it in the scope `scope` names, and without one the branch
 // keeps its scope.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -7869,6 +7928,8 @@ int32_t lore_branch_create(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_create`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7901,6 +7962,8 @@ void lore_branch_create_async(const struct lore_global_args_t *globals,
 
 // Retrieve metadata about a specific branch.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7927,6 +7990,8 @@ int32_t lore_branch_info(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_info`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -7952,6 +8017,8 @@ void lore_branch_info_async(const struct lore_global_args_t *globals,
                             struct lore_event_callback_config_t callback);
 
 // Show the changes and conflicts between two branches.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -7986,6 +8053,8 @@ int32_t lore_branch_diff(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_diff`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8019,6 +8088,8 @@ void lore_branch_diff_async(const struct lore_global_args_t *globals,
 
 // Enable write protection on a branch to prevent direct commits.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8043,6 +8114,8 @@ int32_t lore_branch_protect(const struct lore_global_args_t *globals,
                             struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_protect`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8069,6 +8142,8 @@ void lore_branch_protect_async(const struct lore_global_args_t *globals,
 
 // Remove write protection from a branch.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8094,6 +8169,8 @@ int32_t lore_branch_unprotect(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_unprotect`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8118,6 +8195,8 @@ void lore_branch_unprotect_async(const struct lore_global_args_t *globals,
                                  struct lore_event_callback_config_t callback);
 
 // Archive a branch in the repository.
+//
+// This call does not take a cancel yet.
 //
 // The current branch is refused with `LORE_ERROR_CODE_DELETE_CURRENT`. A layer or link that
 // fails to archive the branch is logged as a warning naming its repository, and the call does
@@ -8148,6 +8227,8 @@ int32_t lore_branch_archive(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_archive`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8174,6 +8255,8 @@ void lore_branch_archive_async(const struct lore_global_args_t *globals,
 // List the local branches of the repository, or the remote's branches when `remote` is set in
 // `lore_global_args_t`. A remote listing ignores `archived` in `lore_branch_list_args_t`, and a
 // remote that can't be reached or listed fails the call.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8202,6 +8285,8 @@ int32_t lore_branch_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8228,6 +8313,8 @@ void lore_branch_list_async(const struct lore_global_args_t *globals,
                             struct lore_event_callback_config_t callback);
 
 // Abort an in-progress branch merge and restore the pre-merge state.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8256,6 +8343,8 @@ int32_t lore_branch_merge_abort(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_abort`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8283,6 +8372,8 @@ void lore_branch_merge_abort_async(const struct lore_global_args_t *globals,
 
 // List every conflict the open merge still holds, files and link rows alike.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8308,6 +8399,8 @@ int32_t lore_branch_merge_conflicts_list(const struct lore_global_args_t *global
                                          struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_merge_conflicts_list`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8335,6 +8428,8 @@ void lore_branch_merge_conflicts_list_async(const struct lore_global_args_t *glo
 
 // Mark conflicting files in a merge as unresolved.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8361,6 +8456,8 @@ int32_t lore_branch_merge_unresolve(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_unresolve`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8386,6 +8483,8 @@ void lore_branch_merge_unresolve_async(const struct lore_global_args_t *globals,
                                        struct lore_event_callback_config_t callback);
 
 // Merge the current branch into a target branch.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8427,6 +8526,8 @@ int32_t lore_branch_merge_into(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_into`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8467,6 +8568,8 @@ void lore_branch_merge_into_async(const struct lore_global_args_t *globals,
 
 // Mark conflicting files in a merge as resolved.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8493,6 +8596,8 @@ int32_t lore_branch_merge_resolve(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_merge_resolve`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8521,6 +8626,8 @@ void lore_branch_merge_resolve_async(const struct lore_global_args_t *globals,
 
 // Resolve a merge conflict by accepting the "mine" version of each conflicting file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8547,6 +8654,8 @@ int32_t lore_branch_merge_resolve_mine(const struct lore_global_args_t *globals,
                                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_merge_resolve_mine`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8575,6 +8684,8 @@ void lore_branch_merge_resolve_mine_async(const struct lore_global_args_t *globa
 
 // Resolve a merge conflict by accepting the "theirs" version of each conflicting file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8601,6 +8712,8 @@ int32_t lore_branch_merge_resolve_theirs(const struct lore_global_args_t *global
                                          struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_merge_resolve_theirs`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8629,6 +8742,8 @@ void lore_branch_merge_resolve_theirs_async(const struct lore_global_args_t *glo
 
 // Restart an in-progress merge, re-materializing conflicted files.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8656,6 +8771,8 @@ int32_t lore_branch_merge_restart(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_restart`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8682,6 +8799,8 @@ void lore_branch_merge_restart_async(const struct lore_global_args_t *globals,
                                      struct lore_event_callback_config_t callback);
 
 // Start a merge from another branch into the current branch.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8720,6 +8839,8 @@ int32_t lore_branch_merge_start(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_merge_start`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8757,6 +8878,8 @@ void lore_branch_merge_start_async(const struct lore_global_args_t *globals,
 
 // Switch to a different branch and update the working directory.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8788,6 +8911,8 @@ int32_t lore_branch_switch(const struct lore_global_args_t *globals,
                            struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_switch`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8821,6 +8946,8 @@ void lore_branch_switch_async(const struct lore_global_args_t *globals,
 
 // Reset the current branch to a specific revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8845,6 +8972,8 @@ int32_t lore_branch_reset(const struct lore_global_args_t *globals,
                           struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_reset`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8871,6 +9000,8 @@ void lore_branch_reset_async(const struct lore_global_args_t *globals,
 
 // List the revisions the LATEST of a branch has held, most recent first.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8896,6 +9027,8 @@ int32_t lore_branch_latest_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_latest_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8920,6 +9053,8 @@ void lore_branch_latest_list_async(const struct lore_global_args_t *globals,
                                    struct lore_event_callback_config_t callback);
 
 // Push local branch commits to the remote repository.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -8956,6 +9091,8 @@ int32_t lore_branch_push(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_branch_push`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8990,36 +9127,50 @@ void lore_branch_push_async(const struct lore_global_args_t *globals,
                             struct lore_event_callback_config_t callback);
 
 // Retrieve branch metadata.
+//
+// This call does not take a cancel yet.
 int32_t lore_branch_metadata_get(const struct lore_global_args_t *globals,
                                  const struct lore_branch_metadata_get_args_t *args,
                                  struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_metadata_get`.
+//
+// This call does not take a cancel yet.
 void lore_branch_metadata_get_async(const struct lore_global_args_t *globals,
                                     const struct lore_branch_metadata_get_args_t *args,
                                     struct lore_event_callback_config_t callback);
 
 // Set branch metadata key-value pairs.
+//
+// This call does not take a cancel yet.
 int32_t lore_branch_metadata_set(const struct lore_global_args_t *globals,
                                  const struct lore_branch_metadata_set_args_t *args,
                                  struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_metadata_set`.
+//
+// This call does not take a cancel yet.
 void lore_branch_metadata_set_async(const struct lore_global_args_t *globals,
                                     const struct lore_branch_metadata_set_args_t *args,
                                     struct lore_event_callback_config_t callback);
 
 // Clear branch metadata keys.
+//
+// This call does not take a cancel yet.
 int32_t lore_branch_metadata_clear(const struct lore_global_args_t *globals,
                                    const struct lore_branch_metadata_clear_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_branch_metadata_clear`.
+//
+// This call does not take a cancel yet.
 void lore_branch_metadata_clear_async(const struct lore_global_args_t *globals,
                                       const struct lore_branch_metadata_clear_args_t *args,
                                       struct lore_event_callback_config_t callback);
 
 // Retrieve metadata for one or more files in the repository.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9046,6 +9197,8 @@ int32_t lore_file_info(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_info`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9070,6 +9223,8 @@ void lore_file_info_async(const struct lore_global_args_t *globals,
                           struct lore_event_callback_config_t callback);
 
 // Show which files differ between two revisions.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9096,6 +9251,8 @@ int32_t lore_file_diff(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_diff`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9120,6 +9277,8 @@ void lore_file_diff_async(const struct lore_global_args_t *globals,
                           struct lore_event_callback_config_t callback);
 
 // Compute the hash of a local file for comparison with repository content.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9146,6 +9305,8 @@ int32_t lore_file_hash(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_hash`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9170,6 +9331,8 @@ void lore_file_hash_async(const struct lore_global_args_t *globals,
                           struct lore_event_callback_config_t callback);
 
 // Retrieve the revision history for a specific file.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9196,6 +9359,8 @@ int32_t lore_file_history(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_history`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9220,6 +9385,8 @@ void lore_file_history_async(const struct lore_global_args_t *globals,
                              struct lore_event_callback_config_t callback);
 
 // Attribute each line of a file to the revision that last changed it.
+//
+// This call does not take a cancel yet.
 //
 // One `LORE_EVENT_FILE_AUDIT` event carries each range of consecutive lines
 // sharing an attribution. Each range arrives as soon as the step of the walk
@@ -9261,6 +9428,8 @@ int32_t lore_file_audit(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_audit`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9285,6 +9454,8 @@ void lore_file_audit_async(const struct lore_global_args_t *globals,
                            struct lore_event_callback_config_t callback);
 
 // Clear all metadata from a file.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9311,6 +9482,8 @@ int32_t lore_file_metadata_clear(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_metadata_clear`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9335,6 +9508,8 @@ void lore_file_metadata_clear_async(const struct lore_global_args_t *globals,
                                     struct lore_event_callback_config_t callback);
 
 // Get a specific metadata key/value pair from a file.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9361,6 +9536,8 @@ int32_t lore_file_metadata_get(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_metadata_get`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9385,6 +9562,8 @@ void lore_file_metadata_get_async(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // List all metadata key/value pairs associated with a file.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9411,6 +9590,8 @@ int32_t lore_file_metadata_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_metadata_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9436,6 +9617,8 @@ void lore_file_metadata_list_async(const struct lore_global_args_t *globals,
 
 // Set a metadata key/value pair on a file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9454,6 +9637,8 @@ int32_t lore_file_metadata_set(const struct lore_global_args_t *globals,
                                struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_file_metadata_set`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9489,6 +9674,8 @@ void lore_file_metadata_set_async(const struct lore_global_args_t *globals,
 // as `lore_file_unmergeable_show` reports them: for `LORE_UNMERGEABLE_DECISION_AUTO`, the
 // repository's extension list, read as `lore_file_unmergeable_show` reads it.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9513,6 +9700,8 @@ int32_t lore_file_unmergeable_set(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_file_unmergeable_set`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9546,6 +9735,8 @@ void lore_file_unmergeable_set_async(const struct lore_global_args_t *globals,
 // `lore_file_unmergeable_set` refuses fails the call with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
 // before any `LORE_EVENT_FILE_UNMERGEABLE`. Changes nothing.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9571,6 +9762,8 @@ int32_t lore_file_unmergeable_show(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_unmergeable_show`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9595,6 +9788,8 @@ void lore_file_unmergeable_show_async(const struct lore_global_args_t *globals,
                                       struct lore_event_callback_config_t callback);
 
 // Reset files to the state recorded in the current or target revision.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9627,6 +9822,8 @@ int32_t lore_file_reset(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_reset`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9658,6 +9855,8 @@ void lore_file_reset_async(const struct lore_global_args_t *globals,
 
 // Reset files to their state at the last merged revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9687,6 +9886,8 @@ int32_t lore_file_reset_to_last_merged(const struct lore_global_args_t *globals,
                                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_file_reset_to_last_merged`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9718,6 +9919,8 @@ void lore_file_reset_to_last_merged_async(const struct lore_global_args_t *globa
 
 // Stage files for the next commit.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9747,6 +9950,8 @@ int32_t lore_file_stage(const struct lore_global_args_t *globals,
                         struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_file_stage`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9778,6 +9983,8 @@ void lore_file_stage_async(const struct lore_global_args_t *globals,
 
 // Stage files for a merge commit, recording resolved merge content.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9805,6 +10012,8 @@ int32_t lore_file_stage_merge(const struct lore_global_args_t *globals,
                               struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_file_stage_merge`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -9834,6 +10043,8 @@ void lore_file_stage_merge_async(const struct lore_global_args_t *globals,
 
 // Stage a file move (rename) operation for commit.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9862,6 +10073,8 @@ int32_t lore_file_stage_move(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_stage_move`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9889,6 +10102,8 @@ void lore_file_stage_move_async(const struct lore_global_args_t *globals,
                                 struct lore_event_callback_config_t callback);
 
 // Mark files as dirty in the staged state without staging their content.
+//
+// This call does not take a cancel yet.
 //
 // Action is determined by checking filesystem existence and current revision state
 // (modify, add, delete, or revert-add). Respects ignore and view filters. With `check_dirty`, a
@@ -9924,6 +10139,8 @@ int32_t lore_file_dirty(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dirty`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -9949,6 +10166,8 @@ void lore_file_dirty_async(const struct lore_global_args_t *globals,
                            struct lore_event_callback_config_t callback);
 
 // Mark a file as dirty-moved from one path to another in the staged state.
+//
+// This call does not take a cancel yet.
 //
 // Updates the source node's parent/name and flags it with `DirtyMove`, propagating
 // `Dirty` to both the old and new parent directories. For directories, the move
@@ -9991,6 +10210,8 @@ int32_t lore_file_dirty_move(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dirty_move`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10020,6 +10241,8 @@ void lore_file_dirty_move_async(const struct lore_global_args_t *globals,
 
 // Mark a file as dirty-copied from one path to another in the staged state.
 //
+// This call does not take a cancel yet.
+//
 // Creates a new destination node flagged `DirtyCopy`; the source node is unchanged.
 // No filesystem access is performed.
 //
@@ -10042,6 +10265,8 @@ int32_t lore_file_dirty_copy(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dirty_copy`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10060,6 +10285,8 @@ void lore_file_dirty_copy_async(const struct lore_global_args_t *globals,
                                 struct lore_event_callback_config_t callback);
 
 // Remove files from the staging area without discarding local changes.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10090,6 +10317,8 @@ int32_t lore_file_unstage(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_unstage`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10119,6 +10348,8 @@ void lore_file_unstage_async(const struct lore_global_args_t *globals,
 
 // Write binary content to a file in the repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10143,6 +10374,8 @@ int32_t lore_file_write(const struct lore_global_args_t *globals,
                         struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_file_write`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10169,6 +10402,8 @@ void lore_file_write_async(const struct lore_global_args_t *globals,
 
 // Permanently remove a file and all its history from the repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10193,6 +10428,8 @@ int32_t lore_file_obliterate(const struct lore_global_args_t *globals,
                              struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_file_obliterate`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10219,6 +10456,8 @@ void lore_file_obliterate_async(const struct lore_global_args_t *globals,
 
 // Retrieve the binary content of a file at a specific revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10243,6 +10482,8 @@ int32_t lore_file_dump(const struct lore_global_args_t *globals,
                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_file_dump`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10269,6 +10510,8 @@ void lore_file_dump_async(const struct lore_global_args_t *globals,
 
 // Adds dependency relationships between files.
 //
+// This call does not take a cancel yet.
+//
 // Fails with error code 9 (not supported) when a path is inside a link, and changes nothing.
 //
 // # Events
@@ -10294,6 +10537,8 @@ int32_t lore_file_dependency_add(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dependency_add`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // ## Standard Events
@@ -10316,6 +10561,8 @@ void lore_file_dependency_add_async(const struct lore_global_args_t *globals,
                                     struct lore_event_callback_config_t callback);
 
 // Removes dependency relationships between files.
+//
+// This call does not take a cancel yet.
 //
 // Fails with error code 9 (not supported) when a path is inside a link, and changes nothing.
 //
@@ -10342,6 +10589,8 @@ int32_t lore_file_dependency_remove(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dependency_remove`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // ## Standard Events
@@ -10364,6 +10613,8 @@ void lore_file_dependency_remove_async(const struct lore_global_args_t *globals,
                                        struct lore_event_callback_config_t callback);
 
 // Queries dependency information for files.
+//
+// This call does not take a cancel yet.
 //
 // Fails with error code 9 (not supported) when a path is inside a link.
 //
@@ -10392,6 +10643,8 @@ int32_t lore_file_dependency_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_file_dependency_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // ## Standard Events
@@ -10416,6 +10669,8 @@ void lore_file_dependency_list_async(const struct lore_global_args_t *globals,
                                      struct lore_event_callback_config_t callback);
 
 // Acquire exclusive locks on one or more files in the repository.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10446,6 +10701,8 @@ int32_t lore_lock_file_acquire(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_lock_file_acquire`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10475,6 +10732,8 @@ void lore_lock_file_acquire_async(const struct lore_global_args_t *globals,
 
 // Get the lock status of files in the repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10501,6 +10760,8 @@ int32_t lore_lock_file_status(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_lock_file_status`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10526,6 +10787,8 @@ void lore_lock_file_status_async(const struct lore_global_args_t *globals,
                                  struct lore_event_callback_config_t callback);
 
 // Query which files are currently locked, optionally filtered by user or path.
+//
+// This call does not take a cancel yet.
 //
 // A `path` without a `branch` in `lore_lock_file_query_args_t` queries the current branch. A
 // query giving both `owner` and `path` fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the
@@ -10557,6 +10820,8 @@ int32_t lore_lock_file_query(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_lock_file_query`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10583,6 +10848,8 @@ void lore_lock_file_query_async(const struct lore_global_args_t *globals,
 
 // Release file locks previously acquired by this client.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10608,6 +10875,8 @@ int32_t lore_lock_file_release(const struct lore_global_args_t *globals,
                                struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_lock_file_release`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10638,6 +10907,8 @@ void lore_lock_file_release_async(const struct lore_global_args_t *globals,
 // can't take, an ID that isn't valid and the default scope's ID fail with
 // `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10662,6 +10933,8 @@ int32_t lore_scope_create(const struct lore_global_args_t *globals,
                           struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_scope_create`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10689,6 +10962,8 @@ void lore_scope_create_async(const struct lore_global_args_t *globals,
 // Retrieve a scope of the repository by its ID, which names an archived scope too, or by the name
 // of a live scope.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10713,6 +10988,8 @@ int32_t lore_scope_info(const struct lore_global_args_t *globals,
                         struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_scope_info`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10740,6 +11017,8 @@ void lore_scope_info_async(const struct lore_global_args_t *globals,
 // Rename a live scope of the repository. The default scope's ID fails with
 // `LORE_ERROR_CODE_INVALID_ARGUMENTS` before the remote is asked.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10764,6 +11043,8 @@ int32_t lore_scope_rename(const struct lore_global_args_t *globals,
                           struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_scope_rename`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10792,6 +11073,8 @@ void lore_scope_rename_async(const struct lore_global_args_t *globals,
 // branches in it stay. The default scope's ID fails with `LORE_ERROR_CODE_INVALID_ARGUMENTS`
 // before the remote is asked.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10817,6 +11100,8 @@ int32_t lore_scope_archive(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_scope_archive`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10841,6 +11126,8 @@ void lore_scope_archive_async(const struct lore_global_args_t *globals,
                               struct lore_event_callback_config_t callback);
 
 // Add a link to another repository.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10870,6 +11157,8 @@ int32_t lore_link_add(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_link_add`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10898,6 +11187,8 @@ void lore_link_add_async(const struct lore_global_args_t *globals,
 
 // Remove a link to another repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10922,6 +11213,8 @@ int32_t lore_link_remove(const struct lore_global_args_t *globals,
                          struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_link_remove`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10948,6 +11241,8 @@ void lore_link_remove_async(const struct lore_global_args_t *globals,
 
 // Report detailed information about a single repository link.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -10972,6 +11267,8 @@ int32_t lore_link_info(const struct lore_global_args_t *globals,
                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_link_info`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -10998,6 +11295,8 @@ void lore_link_info_async(const struct lore_global_args_t *globals,
 
 // List all repository links configured in the current repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11022,6 +11321,8 @@ int32_t lore_link_list(const struct lore_global_args_t *globals,
                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_link_list`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11048,6 +11349,8 @@ void lore_link_list_async(const struct lore_global_args_t *globals,
 
 // List the links whose linked repositories hold staged changes, including nested links.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11072,6 +11375,8 @@ int32_t lore_link_list_staged(const struct lore_global_args_t *globals,
                               struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_link_list_staged`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11098,6 +11403,8 @@ void lore_link_list_staged_async(const struct lore_global_args_t *globals,
 
 // Update properties of an existing repository link.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11123,6 +11430,8 @@ int32_t lore_link_update(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_link_update`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11147,6 +11456,8 @@ void lore_link_update_async(const struct lore_global_args_t *globals,
                             struct lore_event_callback_config_t callback);
 
 // Clone a remote repository to a local path.
+//
+// This call does not take a cancel yet.
 //
 // A clone needs the remote, so the `offline` global argument does not keep it from connecting: it
 // prepares the clone for working offline instead. With `offline` or `cache`, a clone that writes
@@ -11188,6 +11499,8 @@ int32_t lore_repository_clone(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_clone`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11222,6 +11535,8 @@ void lore_repository_clone_async(const struct lore_global_args_t *globals,
 
 // Retrieve metadata about the current repository.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11247,6 +11562,8 @@ int32_t lore_repository_info(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_info`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11271,6 +11588,8 @@ void lore_repository_info_async(const struct lore_global_args_t *globals,
                                 struct lore_event_callback_config_t callback);
 
 // Dump the internal state of the repository for diagnostic purposes.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11300,6 +11619,8 @@ int32_t lore_repository_dump(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_dump`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11328,6 +11649,8 @@ void lore_repository_dump_async(const struct lore_global_args_t *globals,
 
 // Create a new Lore repository on the remote server.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11352,6 +11675,8 @@ int32_t lore_repository_create(const struct lore_global_args_t *globals,
                                struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_create`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11378,6 +11703,8 @@ void lore_repository_create_async(const struct lore_global_args_t *globals,
 
 // Delete a Lore repository on the remote server.
 //
+// This call does not take a cancel yet.
+//
 // With `offline` set in `lore_global_args_t`, `status` is error code 111 (no remote), and the call
 // does not contact the remote.
 //
@@ -11400,6 +11727,8 @@ int32_t lore_repository_delete(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_delete`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11419,6 +11748,8 @@ void lore_repository_delete_async(const struct lore_global_args_t *globals,
 
 // Rename a Lore repository on the remote server to `name` in `lore_repository_rename_args_t`.
 // The repository keeps its ID.
+//
+// This call does not take a cancel yet.
 //
 // `repository_url` is a URL, or a repository name or ID on the remote of the repository at
 // `repository_path` in `lore_global_args_t`. An ID is sent as is. When `repository_url` is
@@ -11457,6 +11788,8 @@ int32_t lore_repository_rename(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_rename`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11475,6 +11808,8 @@ void lore_repository_rename_async(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Flush pending repository state to persistent storage.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11495,6 +11830,8 @@ int32_t lore_repository_flush(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_flush`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11513,6 +11850,8 @@ void lore_repository_flush_async(const struct lore_global_args_t *globals,
                                  struct lore_event_callback_config_t callback);
 
 // Run garbage collection to reclaim unreferenced storage in the repository.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11533,6 +11872,8 @@ int32_t lore_repository_gc(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_gc`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11551,6 +11892,8 @@ void lore_repository_gc_async(const struct lore_global_args_t *globals,
                               struct lore_event_callback_config_t callback);
 
 // Release all cached store references for the given repository path.
+//
+// This call does not take a cancel.
 //
 // Frees cached in-memory store data. Disk-backed stores are not forced closed:
 // each is released once nothing uses it, and a later open reuses one that is still
@@ -11576,6 +11919,8 @@ int32_t lore_repository_release(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_release`.
 //
+// This call does not take a cancel.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11594,6 +11939,8 @@ void lore_repository_release_async(const struct lore_global_args_t *globals,
                                    struct lore_event_callback_config_t callback);
 
 // Add a new layer to the repository configuration.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11620,6 +11967,8 @@ int32_t lore_layer_add(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_layer_add`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11645,6 +11994,8 @@ void lore_layer_add_async(const struct lore_global_args_t *globals,
 
 // Remove a layer from the repository configuration.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11664,6 +12015,8 @@ int32_t lore_layer_remove(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_layer_remove`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11682,6 +12035,8 @@ void lore_layer_remove_async(const struct lore_global_args_t *globals,
                              struct lore_event_callback_config_t callback);
 
 // List all layers configured in the repository.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11708,6 +12063,8 @@ int32_t lore_layer_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_layer_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11732,6 +12089,8 @@ void lore_layer_list_async(const struct lore_global_args_t *globals,
                            struct lore_event_callback_config_t callback);
 
 // List all repositories available on the remote server.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11758,6 +12117,8 @@ int32_t lore_repository_list(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_list`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11782,6 +12143,8 @@ void lore_repository_list_async(const struct lore_global_args_t *globals,
                                 struct lore_event_callback_config_t callback);
 
 // Show the working directory status, including staged, dirty, and conflicted files.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11810,6 +12173,8 @@ int32_t lore_repository_status(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_status`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11837,6 +12202,8 @@ void lore_repository_status_async(const struct lore_global_args_t *globals,
 
 // Query the repository's immutable fragment store.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11862,6 +12229,8 @@ int32_t lore_repository_store_immutable_query(const struct lore_global_args_t *g
 
 // Asynchronous version of `lore_repository_store_immutable_query`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11886,6 +12255,8 @@ void lore_repository_store_immutable_query_async(const struct lore_global_args_t
                                                  struct lore_event_callback_config_t callback);
 
 // Verify the integrity of the repository's stored fragments.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11915,6 +12286,8 @@ int32_t lore_repository_verify_state(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_repository_verify_state`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -11942,6 +12315,8 @@ void lore_repository_verify_state_async(const struct lore_global_args_t *globals
                                         struct lore_event_callback_config_t callback);
 
 // Commit staged files to create a new revision.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -11973,6 +12348,8 @@ int32_t lore_revision_commit(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_commit`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12003,6 +12380,8 @@ void lore_revision_commit_async(const struct lore_global_args_t *globals,
 
 // Amend the most recent revision with updated metadata.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12029,6 +12408,8 @@ int32_t lore_revision_amend(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_amend`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12054,6 +12435,8 @@ void lore_revision_amend_async(const struct lore_global_args_t *globals,
                                struct lore_event_callback_config_t callback);
 
 // Retrieve metadata and delta information about a specific revision.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12082,6 +12465,8 @@ int32_t lore_revision_info(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_info`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12108,6 +12493,8 @@ void lore_revision_info_async(const struct lore_global_args_t *globals,
                               struct lore_event_callback_config_t callback);
 
 // Show files that differ between two revisions.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12136,6 +12523,8 @@ int32_t lore_revision_diff(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_diff`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12163,6 +12552,8 @@ void lore_revision_diff_async(const struct lore_global_args_t *globals,
 
 // Find a revision by metadata or revision number.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12188,6 +12579,8 @@ int32_t lore_revision_find(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_find`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12212,6 +12605,8 @@ void lore_revision_find_async(const struct lore_global_args_t *globals,
                               struct lore_event_callback_config_t callback);
 
 // Retrieve the revision history of the current branch.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12239,6 +12634,8 @@ int32_t lore_revision_history(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_history`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12264,6 +12661,8 @@ void lore_revision_history_async(const struct lore_global_args_t *globals,
                                  struct lore_event_callback_config_t callback);
 
 // Restore the working directory to a previously committed revision.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12305,6 +12704,8 @@ int32_t lore_revision_restore(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_restore`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12345,6 +12746,8 @@ void lore_revision_restore_async(const struct lore_global_args_t *globals,
 
 // Clear all metadata from the current revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12369,6 +12772,8 @@ int32_t lore_revision_metadata_clear(const struct lore_global_args_t *globals,
                                      struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_metadata_clear`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12395,6 +12800,8 @@ void lore_revision_metadata_clear_async(const struct lore_global_args_t *globals
 
 // Get a specific metadata key/value pair from the current revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12419,6 +12826,8 @@ int32_t lore_revision_metadata_get(const struct lore_global_args_t *globals,
                                    struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_metadata_get`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12445,6 +12854,8 @@ void lore_revision_metadata_get_async(const struct lore_global_args_t *globals,
 
 // List all metadata key/value pairs associated with the current revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12469,6 +12880,8 @@ int32_t lore_revision_metadata_list(const struct lore_global_args_t *globals,
                                     struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_metadata_list`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12495,6 +12908,8 @@ void lore_revision_metadata_list_async(const struct lore_global_args_t *globals,
 
 // Set a metadata key/value pair on the current revision.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12514,6 +12929,8 @@ int32_t lore_revision_metadata_set(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_metadata_set`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12532,6 +12949,8 @@ void lore_revision_metadata_set_async(const struct lore_global_args_t *globals,
                                       struct lore_event_callback_config_t callback);
 
 // Synchronize the working directory to a target revision, optionally merging divergent branches.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12572,6 +12991,8 @@ int32_t lore_revision_sync(const struct lore_global_args_t *globals,
                            struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_sync`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12614,6 +13035,8 @@ void lore_revision_sync_async(const struct lore_global_args_t *globals,
 // Take one step of a bisect between two revisions, synchronizing the working directory to the
 // revision halfway between them.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12649,6 +13072,8 @@ int32_t lore_revision_bisect(const struct lore_global_args_t *globals,
                              struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_bisect`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12686,6 +13111,8 @@ void lore_revision_bisect_async(const struct lore_global_args_t *globals,
 
 // Cherry-pick a revision onto the current branch, applying its changes to the working tree.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12721,6 +13148,8 @@ int32_t lore_revision_cherry_pick(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_cherry_pick`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12758,6 +13187,8 @@ void lore_revision_cherry_pick_async(const struct lore_global_args_t *globals,
 
 // Revert a revision, applying its inverse changes to the working tree.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12793,6 +13224,8 @@ int32_t lore_revision_revert(const struct lore_global_args_t *globals,
                              struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_revert`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12830,6 +13263,8 @@ void lore_revision_revert_async(const struct lore_global_args_t *globals,
 
 // Abort an in-progress revert operation and restore the previous state.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12856,6 +13291,8 @@ int32_t lore_revision_revert_abort(const struct lore_global_args_t *globals,
                                    struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_revert_abort`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12884,6 +13321,8 @@ void lore_revision_revert_abort_async(const struct lore_global_args_t *globals,
 
 // Mark conflicting files in a revert operation as unresolved.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12910,6 +13349,8 @@ int32_t lore_revision_revert_unresolve(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_revert_unresolve`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12935,6 +13376,8 @@ void lore_revision_revert_unresolve_async(const struct lore_global_args_t *globa
                                           struct lore_event_callback_config_t callback);
 
 // Restart a revert operation, re-materializing files with conflicts.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -12963,6 +13406,8 @@ int32_t lore_revision_revert_restart(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_revert_restart`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -12990,6 +13435,8 @@ void lore_revision_revert_restart_async(const struct lore_global_args_t *globals
 
 // Resolve a revert conflict by marking conflicting files as resolved.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -13015,6 +13462,8 @@ int32_t lore_revision_revert_resolve(const struct lore_global_args_t *globals,
                                      struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_revert_resolve`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -13042,6 +13491,8 @@ void lore_revision_revert_resolve_async(const struct lore_global_args_t *globals
 
 // Resolve a revert conflict by accepting the "mine" version of each conflicting file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -13067,6 +13518,8 @@ int32_t lore_revision_revert_resolve_mine(const struct lore_global_args_t *globa
                                           struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_revert_resolve_mine`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -13094,6 +13547,8 @@ void lore_revision_revert_resolve_mine_async(const struct lore_global_args_t *gl
 
 // Resolve a revert conflict by accepting the "theirs" version of each conflicting file.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -13119,6 +13574,8 @@ int32_t lore_revision_revert_resolve_theirs(const struct lore_global_args_t *glo
                                             struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_revision_revert_resolve_theirs`.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -13146,6 +13603,8 @@ void lore_revision_revert_resolve_theirs_async(const struct lore_global_args_t *
 
 // Create a new shared store at the specified path.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -13170,6 +13629,8 @@ int32_t lore_shared_store_create(const struct lore_global_args_t *globals,
                                  struct lore_event_callback_config_t callback);
 
 // Create a new shared store at the specified path (async).
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -13196,6 +13657,8 @@ void lore_shared_store_create_async(const struct lore_global_args_t *globals,
 
 // Retrieve the path of the configured default shared store.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -13220,6 +13683,8 @@ int32_t lore_shared_store_info(const struct lore_global_args_t *globals,
                                struct lore_event_callback_config_t callback);
 
 // Retrieve the path of the configured default shared store (async).
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -13246,6 +13711,8 @@ void lore_shared_store_info_async(const struct lore_global_args_t *globals,
 
 // List every registered shared store.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -13270,6 +13737,8 @@ int32_t lore_shared_store_list(const struct lore_global_args_t *globals,
                                struct lore_event_callback_config_t callback);
 
 // List every registered shared store (async).
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -13296,6 +13765,8 @@ void lore_shared_store_list_async(const struct lore_global_args_t *globals,
 
 // Set whether to automatically use the shared store.
 //
+// This call does not take a cancel.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -13314,6 +13785,8 @@ int32_t lore_shared_store_set_use_automatically(const struct lore_global_args_t 
                                                 struct lore_event_callback_config_t callback);
 
 // Set whether to automatically use the shared store (async).
+//
+// This call does not take a cancel.
 //
 // # Events
 //
@@ -13334,6 +13807,8 @@ void lore_shared_store_set_use_automatically_async(const struct lore_global_args
 
 // Open a content-addressed storage handle.
 //
+// This call does not take a cancel yet.
+//
 // A disk-backed handle claims its stores for this process until it is released, so
 // another process using the same stores waits until then. The claim ends once
 // `lore_storage_close`, and `lore_revision_tree_close` of every revision tree
@@ -13350,11 +13825,15 @@ int32_t lore_storage_open(const struct lore_global_args_t *globals,
                           struct lore_event_callback_config_t callback);
 
 // Open a content-addressed storage handle (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_open_async(const struct lore_global_args_t *globals,
                              const struct lore_storage_open_args_t *args,
                              struct lore_event_callback_config_t callback);
 
 // Store one or more content-addressed buffers.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -13368,11 +13847,15 @@ int32_t lore_storage_put(const struct lore_global_args_t *globals,
                          struct lore_event_callback_config_t callback);
 
 // Store one or more content-addressed buffers (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_put_async(const struct lore_global_args_t *globals,
                             const struct lore_storage_put_args_t *args,
                             struct lore_event_callback_config_t callback);
 
 // Read one or more content-addressed buffers.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -13387,11 +13870,15 @@ int32_t lore_storage_get(const struct lore_global_args_t *globals,
                          struct lore_event_callback_config_t callback);
 
 // Read one or more content-addressed buffers (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_get_async(const struct lore_global_args_t *globals,
                             const struct lore_storage_get_args_t *args,
                             struct lore_event_callback_config_t callback);
 
 // Resolve one or more mutable keys and read the content they name, in one round trip.
+//
+// This call does not take a cancel yet.
 //
 // `lore_storage_mutable_load` followed by `lore_storage_get`, performed by the server. The keys
 // are read under the `LORE_KEY_TYPE_RESOLVE` key type, which is what `lore_storage_put_resolved`
@@ -13426,11 +13913,15 @@ int32_t lore_storage_get_resolved(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Resolve one or more mutable keys and read the content they name (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_get_resolved_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_get_resolved_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Store one or more buffers and publish a mutable key naming each, in one round trip.
+//
+// This call does not take a cancel yet.
 //
 // `lore_storage_put` followed by `lore_storage_mutable_store`, with the mapping riding on
 // whichever request carries the content's top-level fragment rather than costing one of its own.
@@ -13476,11 +13967,15 @@ int32_t lore_storage_put_resolved(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Store one or more buffers and publish a mutable key naming each (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_put_resolved_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_put_resolved_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Release a content-addressed storage handle.
+//
+// This call does not take a cancel.
 //
 // Subsequent calls against the same handle return `InvalidArguments`.
 // Close waits for the calls in flight on the handle, then flushes its stores
@@ -13505,11 +14000,15 @@ int32_t lore_storage_close(const struct lore_global_args_t *globals,
                            struct lore_event_callback_config_t callback);
 
 // Release a content-addressed storage handle (async variant).
+//
+// This call does not take a cancel.
 void lore_storage_close_async(const struct lore_global_args_t *globals,
                               const struct lore_storage_close_args_t *args,
                               struct lore_event_callback_config_t callback);
 
 // Flush pending writes through the handle's stores.
+//
+// This call does not take a cancel yet.
 //
 // On disk-backed stores this writes as `globals.sync_data` and `globals.fast_flush` ask.
 // On in-memory stores the underlying flush is a no-op and the call still
@@ -13519,6 +14018,8 @@ int32_t lore_storage_flush(const struct lore_global_args_t *globals,
                            struct lore_event_callback_config_t callback);
 
 // Flush pending writes through the handle's stores (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_flush_async(const struct lore_global_args_t *globals,
                               const struct lore_storage_flush_args_t *args,
                               struct lore_event_callback_config_t callback);
@@ -13528,6 +14029,8 @@ void lore_storage_flush_async(const struct lore_global_args_t *globals,
 // `size_payload`, `size_content`); on miss `error_code == ADDRESS_NOT_FOUND`. An item the remote
 // answers is written to the handle's local store as an entry without its payload, marked stored
 // durable, so a put of the same content uploads nothing.
+//
+// This call does not take a cancel yet.
 //
 // # Events
 //
@@ -13540,11 +14043,15 @@ int32_t lore_storage_get_metadata(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Fetch fragment metadata for one or more addresses (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_get_metadata_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_get_metadata_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Delete one or more `(partition, address)` entries from the store.
+//
+// This call does not take a cancel yet.
 //
 // Idempotent on absent items; emits one `OBLITERATE_ITEM_COMPLETE` event
 // per item carrying `local_success` / `remote_success` / `error_code`.
@@ -13553,11 +14060,15 @@ int32_t lore_storage_obliterate(const struct lore_global_args_t *globals,
                                 struct lore_event_callback_config_t callback);
 
 // Delete content (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_obliterate_async(const struct lore_global_args_t *globals,
                                    const struct lore_storage_obliterate_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
 // Read one or more mutable key values.
+//
+// This call does not take a cancel yet.
 //
 // Each item acts on the local mutable store by default, or the remote mutable store when
 // `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -13574,11 +14085,15 @@ int32_t lore_storage_mutable_load(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Read one or more mutable key values (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_mutable_load_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_mutable_load_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Write one or more mutable key-value pairs. Storing the null value removes the key.
+//
+// This call does not take a cancel yet.
 //
 // Each item acts on the local mutable store by default, or the remote mutable store when
 // `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -13595,12 +14110,16 @@ int32_t lore_storage_mutable_store(const struct lore_global_args_t *globals,
                                    struct lore_event_callback_config_t callback);
 
 // Write one or more mutable key-value pairs (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_mutable_store_async(const struct lore_global_args_t *globals,
                                       const struct lore_storage_mutable_store_args_t *args,
                                       struct lore_event_callback_config_t callback);
 
 // Conditionally swap one or more mutable key values. Each item updates the key to `value` when
 // its current value matches `expected`, and reports the value the key held before the swap.
+//
+// This call does not take a cancel yet.
 //
 // Each item acts on the local mutable store by default, or the remote mutable store when
 // `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -13617,11 +14136,15 @@ int32_t lore_storage_mutable_compare_and_swap(const struct lore_global_args_t *g
                                               struct lore_event_callback_config_t callback);
 
 // Conditionally swap one or more mutable key values (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_mutable_compare_and_swap_async(const struct lore_global_args_t *globals,
                                                  const struct lore_storage_mutable_compare_and_swap_args_t *args,
                                                  struct lore_event_callback_config_t callback);
 
 // List the mutable key-value pairs of a given type for one or more partitions.
+//
+// This call does not take a cancel yet.
 //
 // Acts on the local mutable store only; a remote-targeted call (`globals.remote`, or a
 // remote-bound handle) is rejected with `INVALID_ARGUMENTS`. A zero/default partition lists
@@ -13639,11 +14162,15 @@ int32_t lore_storage_mutable_list(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // List mutable key-value pairs (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_mutable_list_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_mutable_list_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Copy content from one partition to another within the same store.
+//
+// This call does not take a cancel yet.
 //
 // Same-partition source/target rejects with `INVALID_ARGUMENTS`. The
 // item's content hash is preserved; only the source address is carried
@@ -13653,11 +14180,15 @@ int32_t lore_storage_copy(const struct lore_global_args_t *globals,
                           struct lore_event_callback_config_t callback);
 
 // Copy content (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_copy_async(const struct lore_global_args_t *globals,
                              const struct lore_storage_copy_args_t *args,
                              struct lore_event_callback_config_t callback);
 
 // Read one or more files into the content-addressed store.
+//
+// This call does not take a cancel yet.
 //
 // Empty files short-circuit to the zero-hash address without opening for read.
 //
@@ -13673,11 +14204,15 @@ int32_t lore_storage_put_file(const struct lore_global_args_t *globals,
                               struct lore_event_callback_config_t callback);
 
 // Read files into the store (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_put_file_async(const struct lore_global_args_t *globals,
                                  const struct lore_storage_put_file_args_t *args,
                                  struct lore_event_callback_config_t callback);
 
 // Write content-addressed payloads to filesystem paths.
+//
+// This call does not take a cancel yet.
 //
 // Each item emits `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`. No HEADER or DATA events are produced —
 // the payload is written straight to disk. A multi-fragment write goes through `<path>.loretmp`,
@@ -13734,11 +14269,15 @@ int32_t lore_storage_get_file(const struct lore_global_args_t *globals,
                               struct lore_event_callback_config_t callback);
 
 // Write content to file (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_get_file_async(const struct lore_global_args_t *globals,
                                  const struct lore_storage_get_file_args_t *args,
                                  struct lore_event_callback_config_t callback);
 
 // Store one or more files and publish a mutable key naming each, in one round trip.
+//
+// This call does not take a cancel yet.
 //
 // `lore_storage_put_resolved` reading its content from a path instead of a buffer, and identical
 // to it in everything but the source: the key is published under `LORE_KEY_TYPE_RESOLVE`, the
@@ -13770,12 +14309,16 @@ int32_t lore_storage_put_file_resolved(const struct lore_global_args_t *globals,
                                        struct lore_event_callback_config_t callback);
 
 // Store one or more files and publish a mutable key naming each (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_put_file_resolved_async(const struct lore_global_args_t *globals,
                                           const struct lore_storage_put_file_resolved_args_t *args,
                                           struct lore_event_callback_config_t callback);
 
 // Resolve one or more mutable keys and write the content they name to filesystem paths, in one
 // round trip.
+//
+// This call does not take a cancel yet.
 //
 // `lore_storage_get_resolved` writing to a path instead of to the callback. Nothing is held whole
 // on either side of the boundary: the resolve and the read of the root fragment share one request,
@@ -13814,11 +14357,15 @@ int32_t lore_storage_get_file_resolved(const struct lore_global_args_t *globals,
                                        struct lore_event_callback_config_t callback);
 
 // Resolve mutable keys and write the content they name to files (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_get_file_resolved_async(const struct lore_global_args_t *globals,
                                           const struct lore_storage_get_file_resolved_args_t *args,
                                           struct lore_event_callback_config_t callback);
 
 // Push locally-stored, not-yet-durable content to the remote store.
+//
+// This call does not take a cancel yet.
 //
 // Whole-call pre-dispatch fails when the handle has no remote, when `globals.offline=1`,
 // or when `globals.local=1`. Per-item: `partition == 0` → `INVALID_ARGUMENTS`; zero hash and
@@ -13838,11 +14385,15 @@ int32_t lore_storage_upload(const struct lore_global_args_t *globals,
                             struct lore_event_callback_config_t callback);
 
 // Upload deferred content (async variant).
+//
+// This call does not take a cancel yet.
 void lore_storage_upload_async(const struct lore_global_args_t *globals,
                                const struct lore_storage_upload_args_t *args,
                                struct lore_event_callback_config_t callback);
 
 // Start the Lore background service, unless one is already running.
+//
+// This call does not take a cancel yet.
 //
 // Connects to the running service, and starts one when nothing is listening,
 // then asks it for its status. Returns `0` once a service is reachable, whether
@@ -13872,6 +14423,8 @@ int32_t lore_service_start(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_service_start`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -13890,6 +14443,8 @@ void lore_service_start_async(const struct lore_global_args_t *globals,
                               struct lore_event_callback_config_t callback);
 
 // Stop the running Lore background service.
+//
+// This call does not take a cancel.
 //
 // Does not start a service in order to stop one. Returns `0` when no service
 // is running, since that is the state the call asks for. A mount the service
@@ -13917,6 +14472,8 @@ int32_t lore_service_stop(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_service_stop`.
 //
+// This call does not take a cancel.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -13935,6 +14492,8 @@ void lore_service_stop_async(const struct lore_global_args_t *globals,
                              struct lore_event_callback_config_t callback);
 
 // Report whether the Lore background service is running, and its metadata.
+//
+// This call does not take a cancel yet.
 //
 // Answers from inside the service when called there, and otherwise reaches the
 // one that is listening. Nothing listening is an answer rather than a failure:
@@ -13974,6 +14533,8 @@ int32_t lore_service_status(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_service_status`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -14000,6 +14561,8 @@ void lore_service_status_async(const struct lore_global_args_t *globals,
 
 // Name the executable the Lore background service runs from, for this machine.
 //
+// This call does not take a cancel.
+//
 // Written to the user-level global config, so it holds for later commands and
 // for other clients that read it. An empty `executable` clears the setting.
 // Naming it decides which build serves the machine, rather than leaving that to
@@ -14024,6 +14587,8 @@ int32_t lore_service_set_executable(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_service_set_executable`.
 //
+// This call does not take a cancel.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -14043,6 +14608,8 @@ void lore_service_set_executable_async(const struct lore_global_args_t *globals,
 
 // Move every virtual instance's external directory to a new external root, `args->path`, and
 // name it in the setting, for the caller's global data directory.
+//
+// This call does not take a cancel yet.
 //
 // Runs in the calling process, and is never relayed to the service. Stops the running service
 // and holds its socket until the move ends, then starts the service again. A relative `path`
@@ -14078,6 +14645,8 @@ int32_t lore_service_set_external_directory(const struct lore_global_args_t *glo
 
 // Asynchronous version of `lore_service_set_external_directory`.
 //
+// This call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -14096,6 +14665,8 @@ void lore_service_set_external_directory_async(const struct lore_global_args_t *
                                                struct lore_event_callback_config_t callback);
 
 // Set whether commands are carried out by the Lore background service.
+//
+// This call does not take a cancel.
 //
 // Written to the user-level global config, so the service stays in use for
 // later commands rather than for one command at a time. A non-zero `enabled`
@@ -14120,6 +14691,8 @@ int32_t lore_service_set_use_automatically(const struct lore_global_args_t *glob
 
 // Asynchronous version of `lore_service_set_use_automatically`.
 //
+// This call does not take a cancel.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -14138,6 +14711,13 @@ void lore_service_set_use_automatically_async(const struct lore_global_args_t *g
                                               struct lore_event_callback_config_t callback);
 
 // Subscribe to repository notifications.
+//
+// `LORE_EVENT_COMPLETE` means the subscription is in place, and the callback and its
+// `user_context` stay in use until `LORE_EVENT_END`. Cancelling the call's token after
+// `COMPLETE` ends the subscription, as `lore_notification_unsubscribe` does, and `END` follows.
+// `lore_shutdown` ends it the same way. Where a subscription to the repository is already in
+// place, the call changes nothing, `END` follows `COMPLETE`, and its token does not end that
+// subscription. Until `COMPLETE`, this call does not take a cancel yet.
 //
 // # Events
 //
@@ -14170,6 +14750,13 @@ int32_t lore_notification_subscribe(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_notification_subscribe`.
 //
+// `LORE_EVENT_COMPLETE` means the subscription is in place, and the callback and its
+// `user_context` stay in use until `LORE_EVENT_END`. Cancelling the call's token after
+// `COMPLETE` ends the subscription, as `lore_notification_unsubscribe` does, and `END` follows.
+// `lore_shutdown` ends it the same way. Where a subscription to the repository is already in
+// place, the call changes nothing, `END` follows `COMPLETE`, and its token does not end that
+// subscription. Until `COMPLETE`, this call does not take a cancel yet.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -14201,6 +14788,8 @@ void lore_notification_subscribe_async(const struct lore_global_args_t *globals,
 
 // Unsubscribe from repository notifications.
 //
+// This call does not take a cancel.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -14225,6 +14814,8 @@ int32_t lore_notification_unsubscribe(const struct lore_global_args_t *globals,
                                       struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_notification_unsubscribe`.
+//
+// This call does not take a cancel.
 //
 // # Events
 //
@@ -14255,20 +14846,65 @@ void lore_notification_unsubscribe_async(const struct lore_global_args_t *global
 // was not.
 int32_t lore_log_configure(const struct lore_log_config_t *config);
 
+// Create a cancel token, to set in the `cancel_token` of the global arguments
+// of one or more calls and cancel them with `lore_cancel`. Destroy it with
+// `lore_cancel_token_destroy`.
+//
+// Returns the token, or zero, which is never a token, once `lore_shutdown`
+// has ended the library or when no more tokens can be created.
+lore_cancel_token_t lore_cancel_token_create(void);
+
+// Ask every call that carries `token` to stop. Returns at once, without
+// waiting for any call.
+//
+// A call that starts with a cancelled token completes at once with
+// `LORE_ERROR_CODE_CANCELLED`, unless its reference says "This call does not
+// take a cancel.". A token stays cancelled. A call already running when it is
+// cancelled stops at a point where stopping is safe, then delivers
+// `LORE_EVENT_COMPLETE` and `LORE_EVENT_END` as every call does. A call whose
+// reference says "This call does not take a cancel yet." runs to its end and
+// reports its own status.
+//
+// Callable from any thread, more than once, and from inside an event
+// callback. Not safe to call from a signal handler. Does nothing for zero, for
+// a value that names no token, and once `lore_shutdown` has ended the library.
+void lore_cancel(lore_cancel_token_t token);
+
+// Destroy `token`. Calls that carry it run on, and can no longer be cancelled
+// with it: cancel the token first for them to stop. Safe at any time and from
+// any thread. Does nothing for zero and for a value that names no token.
+//
+// The library can hand out a destroyed handle again, so a caller must not
+// cancel or pass a token after destroying it.
+void lore_cancel_token_destroy(lore_cancel_token_t token);
+
 // Shut the library down, stopping its worker threads and releasing the
-// resources it holds. Call this once, when no further calls will be made and
-// every call made has completed. The library makes a best effort to cancel
-// calls still executing safely, but a call it does not stop in time may still
-// use the memory passed to it after this returns.
+// resources it holds. Call this when no further calls will be made.
 //
-// Revision tree handles still open are closed first, then storage handles
-// still open. Closing them flushes, without a sync of what the flush writes,
-// the stores of each storage handle, and those of each tree whose storage
-// handle has closed. Shutdown waits for these flushes, and logs one that
-// fails. It waits at most 10 seconds for the calls in flight on these
-// handles: a handle it has not closed by then may be left unflushed.
+// From the moment it starts, the library refuses every new call with
+// `LORE_ERROR_CODE_SHUT_DOWN`. Shutdown cancels every call still running,
+// whether or not it carries a cancel token, and ends every notification
+// subscription, then waits up to 10 seconds for every call, those on open
+// storage and revision tree handles included, to end. A call that does not
+// take a cancel, or does not take one yet, runs to its end meanwhile.
 //
-// Returns 0 on success and a non-zero value on failure.
+// Returns:
+//
+// - `0` once every call has ended. Revision tree handles still open are
+//   closed, then storage handles still open. Closing them flushes, without a
+//   sync of what the flush writes, the stores of each storage handle, and
+//   those of each tree whose storage handle has closed. Shutdown waits for
+//   these flushes, and logs one that fails. The library no longer uses any
+//   memory or callback passed to it, and every cancel token is destroyed.
+// - `LORE_ERROR_CODE_CALLS_STILL_RUNNING` when a call was still running after
+//   10 seconds. Nothing has ended: each call still running goes on using the
+//   memory and the callback passed to it until it delivers
+//   `LORE_EVENT_COMPLETE` and `LORE_EVENT_END`, and new calls are still
+//   refused. Call `lore_shutdown` again to wait again.
+// - `LORE_ERROR_CODE_SHUT_DOWN_IN_CALLBACK` when called from inside an event
+//   callback, where it would wait for the call it was called from. Nothing
+//   changes.
+// - `LORE_ERROR_CODE_SHUT_DOWN` once the library has ended.
 int32_t lore_shutdown(void);
 
 // Limits the total number of threads Lore sizes its pools for.
@@ -14351,38 +14987,52 @@ const char *lore_user_directory(void);
 
 // Retrieve repository metadata. Reads a single key, or all entries when no
 // key is given.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_metadata_get(const struct lore_global_args_t *globals,
                                      const struct lore_repository_metadata_get_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_metadata_get`.
+//
+// This call does not take a cancel yet.
 void lore_repository_metadata_get_async(const struct lore_global_args_t *globals,
                                         const struct lore_repository_metadata_get_args_t *args,
                                         struct lore_event_callback_config_t callback);
 
 // Set repository metadata key-value pairs.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_metadata_set(const struct lore_global_args_t *globals,
                                      const struct lore_repository_metadata_set_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_metadata_set`.
+//
+// This call does not take a cancel yet.
 void lore_repository_metadata_set_async(const struct lore_global_args_t *globals,
                                         const struct lore_repository_metadata_set_args_t *args,
                                         struct lore_event_callback_config_t callback);
 
 // Clear repository metadata keys. Clears all user-defined keys when none are
 // given.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_metadata_clear(const struct lore_global_args_t *globals,
                                        const struct lore_repository_metadata_clear_args_t *args,
                                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_metadata_clear`.
+//
+// This call does not take a cancel yet.
 void lore_repository_metadata_clear_async(const struct lore_global_args_t *globals,
                                           const struct lore_repository_metadata_clear_args_t *args,
                                           struct lore_event_callback_config_t callback);
 
 // List the registered instances of the repository, each through a
 // `LORE_EVENT_REPOSITORY_INSTANCE` event.
+//
+// This call does not take a cancel yet.
 //
 // The event's `vfs_type` field gives the instance's VFS. An ordinary instance
 // reports `LORE_REPOSITORY_INSTANCE_VFS_NONE`. An instance whose VFS can't be
@@ -14405,6 +15055,8 @@ int32_t lore_repository_instance_list(const struct lore_global_args_t *globals,
                                       struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_instance_list`.
+//
+// This call does not take a cancel yet.
 void lore_repository_instance_list_async(const struct lore_global_args_t *globals,
                                          const struct lore_repository_instance_list_args_t *args,
                                          struct lore_event_callback_config_t callback);
@@ -14422,11 +15074,15 @@ void lore_repository_instance_list_async(const struct lore_global_args_t *global
 // `globals.dry_run`
 // the call removes and registers nothing and still reports each such
 // registration.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_instance_prune(const struct lore_global_args_t *globals,
                                        const struct lore_repository_instance_prune_args_t *args,
                                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_instance_prune`.
+//
+// This call does not take a cancel yet.
 void lore_repository_instance_prune_async(const struct lore_global_args_t *globals,
                                           const struct lore_repository_instance_prune_args_t *args,
                                           struct lore_event_callback_config_t callback);
@@ -14435,11 +15091,15 @@ void lore_repository_instance_prune_async(const struct lore_global_args_t *globa
 // deregister from the mutable store, and delete associated directories.
 // With `dry_run` set in `globals`, emits events describing what would be deleted
 // without performing any changes.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_instance_delete(const struct lore_global_args_t *globals,
                                         const struct lore_repository_instance_delete_args_t *args,
                                         struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_instance_delete`.
+//
+// This call does not take a cancel yet.
 void lore_repository_instance_delete_async(const struct lore_global_args_t *globals,
                                            const struct lore_repository_instance_delete_args_t *args,
                                            struct lore_event_callback_config_t callback);
@@ -14448,11 +15108,15 @@ void lore_repository_instance_delete_async(const struct lore_global_args_t *glob
 // and remap mount (for SWFS in service context) or move directory (for regular
 // instances).
 // With `dry_run` set in `globals`, checks that the move can be made without performing it.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_instance_move(const struct lore_global_args_t *globals,
                                       const struct lore_repository_instance_move_args_t *args,
                                       struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_instance_move`.
+//
+// This call does not take a cancel yet.
 void lore_repository_instance_move_async(const struct lore_global_args_t *globals,
                                          const struct lore_repository_instance_move_args_t *args,
                                          struct lore_event_callback_config_t callback);
@@ -14470,6 +15134,8 @@ void lore_repository_instance_move_async(const struct lore_global_args_t *global
 // completion. Delivers `LORE_EVENT_REPOSITORY_INSTANCE_CLONE_PROGRESS` per phase, and each event
 // interval (`globals->event_interval_ms`) while it copies, and
 // `LORE_EVENT_REPOSITORY_INSTANCE_CLONE_COMPLETE`, which names the new instance.
+//
+// This call does not take a cancel yet.
 //
 // Fails with:
 // - error code 9 (not supported) for a clone that cannot share blocks while `args->allow_copy`
@@ -14509,27 +15175,37 @@ int32_t lore_repository_instance_clone(const struct lore_global_args_t *globals,
                                        struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_instance_clone`.
+//
+// This call does not take a cancel yet.
 void lore_repository_instance_clone_async(const struct lore_global_args_t *globals,
                                           const struct lore_repository_instance_clone_args_t *args,
                                           struct lore_event_callback_config_t callback);
 
 // Update the recorded path of the current repository instance to its present
 // location.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_update_path(const struct lore_global_args_t *globals,
                                     const struct lore_repository_update_path_args_t *args,
                                     struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_update_path`.
+//
+// This call does not take a cancel yet.
 void lore_repository_update_path_async(const struct lore_global_args_t *globals,
                                        const struct lore_repository_update_path_args_t *args,
                                        struct lore_event_callback_config_t callback);
 
 // Read a configuration value of the current repository by key.
+//
+// This call does not take a cancel yet.
 int32_t lore_repository_config_get(const struct lore_global_args_t *globals,
                                    const struct lore_repository_config_get_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
 // Asynchronous version of `lore_repository_config_get`.
+//
+// This call does not take a cancel yet.
 void lore_repository_config_get_async(const struct lore_global_args_t *globals,
                                       const struct lore_repository_config_get_args_t *args,
                                       struct lore_event_callback_config_t callback);
@@ -14537,6 +15213,8 @@ void lore_repository_config_get_async(const struct lore_global_args_t *globals,
 // Open a memory-based revision tree handle on the given
 // `(store, repository, revision_hash)` tuple. `revision_hash == 0` opens an
 // empty tree suitable for committing an initial revision.
+//
+// This call does not take a cancel yet.
 //
 // The tree keeps the storage handle's claim on its stores for as long as it is
 // open, past `lore_storage_close` on that handle.
@@ -14549,11 +15227,15 @@ int32_t lore_revision_tree_load(const struct lore_global_args_t *globals,
                                 struct lore_event_callback_config_t callback);
 
 // Open a memory-based revision tree handle (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_load_async(const struct lore_global_args_t *globals,
                                    const struct lore_revision_tree_load_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
 // Release a memory-based revision tree handle.
+//
+// This call does not take a cancel.
 //
 // Subsequent calls against the same handle return `InvalidArguments`. The
 // call blocks until every in-flight op on the handle has paired its
@@ -14575,12 +15257,16 @@ int32_t lore_revision_tree_close(const struct lore_global_args_t *globals,
                                  struct lore_event_callback_config_t callback);
 
 // Release a memory-based revision tree handle (async variant).
+//
+// This call does not take a cancel.
 void lore_revision_tree_close_async(const struct lore_global_args_t *globals,
                                     const struct lore_revision_tree_close_args_t *args,
                                     struct lore_event_callback_config_t callback);
 
 // Resolve a UTF-8 path against a loaded revision tree to a node id. An empty
 // path resolves to the root node.
+//
+// This call does not take a cancel yet.
 //
 // | Terminal event                                       | Payload                                             | Notes                                                       |
 // |------------------------------------------------------|-----------------------------------------------------|-------------------------------------------------------------|
@@ -14590,11 +15276,15 @@ int32_t lore_revision_tree_resolve_path(const struct lore_global_args_t *globals
                                         struct lore_event_callback_config_t callback);
 
 // Resolve a UTF-8 path against a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_resolve_path_async(const struct lore_global_args_t *globals,
                                            const struct lore_revision_tree_resolve_path_args_t *args,
                                            struct lore_event_callback_config_t callback);
 
 // Stream the children of a directory node in a loaded revision tree.
+//
+// This call does not take a cancel yet.
 //
 // Moves and deletions on the same handle may run beside the listing: a child
 // moved away meanwhile may be left out, and a child may be reported twice. A
@@ -14610,11 +15300,15 @@ int32_t lore_revision_tree_list_children(const struct lore_global_args_t *global
                                          struct lore_event_callback_config_t callback);
 
 // Stream the children of a directory node (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_list_children_async(const struct lore_global_args_t *globals,
                                             const struct lore_revision_tree_list_children_args_t *args,
                                             struct lore_event_callback_config_t callback);
 
 // Fetch the per-node record for a single node id in a loaded revision tree.
+//
+// This call does not take a cancel yet.
 //
 // | Terminal event                          | Payload                                     | Notes                                                          |
 // |-----------------------------------------|---------------------------------------------|----------------------------------------------------------------|
@@ -14624,12 +15318,16 @@ int32_t lore_revision_tree_node_info(const struct lore_global_args_t *globals,
                                      struct lore_event_callback_config_t callback);
 
 // Fetch the per-node record for a single node id (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_node_info_async(const struct lore_global_args_t *globals,
                                         const struct lore_revision_tree_node_info_args_t *args,
                                         struct lore_event_callback_config_t callback);
 
 // Fetch the loaded revision's record-level metadata (parents, creation
 // timestamp, author identity, metadata key count). Revision-scoped — no node id.
+//
+// This call does not take a cancel yet.
 //
 // | Terminal event                     | Payload                                | Notes                                                   |
 // |------------------------------------|----------------------------------------|---------------------------------------------------------|
@@ -14639,12 +15337,16 @@ int32_t lore_revision_tree_info(const struct lore_global_args_t *globals,
                                 struct lore_event_callback_config_t callback);
 
 // Fetch the loaded revision's record-level metadata (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_info_async(const struct lore_global_args_t *globals,
                                    const struct lore_revision_tree_info_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
 // Reconstruct the full UTF-8 path for a node id by walking parent pointers,
 // relative to the handle's own tree root.
+//
+// This call does not take a cancel yet.
 //
 // | Terminal event                       | Payload                                     | Notes                                                  |
 // |--------------------------------------|---------------------------------------------|--------------------------------------------------------|
@@ -14654,6 +15356,8 @@ int32_t lore_revision_tree_node_path(const struct lore_global_args_t *globals,
                                      struct lore_event_callback_config_t callback);
 
 // Reconstruct the full UTF-8 path for a node id (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_node_path_async(const struct lore_global_args_t *globals,
                                         const struct lore_revision_tree_node_path_args_t *args,
                                         struct lore_event_callback_config_t callback);
@@ -14674,6 +15378,8 @@ void lore_revision_tree_node_path_async(const struct lore_global_args_t *globals
 // down, and a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN` where
 // every failed entry did.
 //
+// This call does not take a cancel yet.
+//
 // A link entry's target revision is not resolved here, so a link naming a
 // revision that cannot be read is accepted and fails only when something later
 // reads through it. Entries under separate parents are created concurrently,
@@ -14693,6 +15399,8 @@ int32_t lore_revision_tree_add(const struct lore_global_args_t *globals,
                                struct lore_event_callback_config_t callback);
 
 // Add a batch of nodes to a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_add_async(const struct lore_global_args_t *globals,
                                   const struct lore_revision_tree_add_args_t *args,
                                   struct lore_event_callback_config_t callback);
@@ -14708,6 +15416,8 @@ void lore_revision_tree_add_async(const struct lore_global_args_t *globals,
 // on the handle or a store asking it to slow down, reports
 // `LORE_ERROR_CODE_SLOW_DOWN` instead, which a caller can retry. The batch reports
 // `LORE_ERROR_CODE_SLOW_DOWN` where every failed entry did.
+//
+// This call does not take a cancel yet.
 //
 // A node the loaded revision holds is **staged** for deletion and stays in the
 // tree: it keeps its name and its place among its siblings, still lists through
@@ -14753,6 +15463,8 @@ int32_t lore_revision_tree_delete(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Remove a batch of subtrees from a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_delete_async(const struct lore_global_args_t *globals,
                                      const struct lore_revision_tree_delete_args_t *args,
                                      struct lore_event_callback_config_t callback);
@@ -14767,6 +15479,8 @@ void lore_revision_tree_delete_async(const struct lore_global_args_t *globals,
 // load, a store asking it to slow down, reports `LORE_ERROR_CODE_SLOW_DOWN`
 // instead, which a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN`
 // where every failed entry did.
+//
+// This call does not take a cancel yet.
 //
 // Only a file is modifiable: a directory's size and address are derived at
 // commit and a link's address is its target. A zero `address.context` preserves
@@ -14793,6 +15507,8 @@ int32_t lore_revision_tree_modify(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Rewrite a batch of file nodes in a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_modify_async(const struct lore_global_args_t *globals,
                                      const struct lore_revision_tree_modify_args_t *args,
                                      struct lore_event_callback_config_t callback);
@@ -14810,6 +15526,8 @@ void lore_revision_tree_modify_async(const struct lore_global_args_t *globals,
 // instead. The load is heavy concurrent change on the handle, or a store asking the tree
 // to slow down, and a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN`
 // where every failed entry did.
+//
+// This call does not take a cancel yet.
 //
 // A move keeps the node: its node id, its `file_id` and its children come along, and
 // the change is recorded as a move rather than as a deletion and an addition, so the
@@ -14844,12 +15562,16 @@ int32_t lore_revision_tree_move(const struct lore_global_args_t *globals,
                                 struct lore_event_callback_config_t callback);
 
 // Move a batch of nodes in a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_move_async(const struct lore_global_args_t *globals,
                                    const struct lore_revision_tree_move_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
 // Record a batch of `(key, value)` pairs on a loaded revision tree's in-progress
 // metadata.
+//
+// This call does not take a cancel yet.
 //
 // `value` is a `lore_metadata_t`, which carries its own kind — set the union's
 // `tag` and the matching member. There is no separate format field and nothing
@@ -14893,11 +15615,15 @@ int32_t lore_revision_tree_metadata_set(const struct lore_global_args_t *globals
                                         struct lore_event_callback_config_t callback);
 
 // Record a batch of metadata pairs on a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_metadata_set_async(const struct lore_global_args_t *globals,
                                            const struct lore_revision_tree_metadata_set_args_t *args,
                                            struct lore_event_callback_config_t callback);
 
 // Read a batch of metadata values from a loaded revision tree.
+//
+// This call does not take a cancel yet.
 //
 // By default this reads only the **revision being built** — what
 // `lore_revision_tree_metadata_set` recorded on this handle, which is exactly
@@ -14934,6 +15660,8 @@ int32_t lore_revision_tree_metadata_get(const struct lore_global_args_t *globals
                                         struct lore_event_callback_config_t callback);
 
 // Read a batch of metadata values from a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_metadata_get_async(const struct lore_global_args_t *globals,
                                            const struct lore_revision_tree_metadata_get_args_t *args,
                                            struct lore_event_callback_config_t callback);
@@ -14942,6 +15670,8 @@ void lore_revision_tree_metadata_get_async(const struct lore_global_args_t *glob
 // Every entry is checked before any key is removed, so one bad entry rejects the
 // call and removes nothing; the reason names the offending entry's batch index,
 // which a caller leaving `entry_id` at zero has no other way to identify.
+//
+// This call does not take a cancel yet.
 //
 // **Clearing a key that is not set is a no-op success**, not a failure. The
 // terminal's `removed` field says which happened: `1` when the key was there and
@@ -14963,11 +15693,15 @@ int32_t lore_revision_tree_metadata_clear(const struct lore_global_args_t *globa
                                           struct lore_event_callback_config_t callback);
 
 // Remove a batch of metadata keys from a loaded revision tree (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_metadata_clear_async(const struct lore_global_args_t *globals,
                                              const struct lore_revision_tree_metadata_clear_args_t *args,
                                              struct lore_event_callback_config_t callback);
 
 // Freeze a loaded revision tree into a new revision and advance its branch tip.
+//
+// This call does not take a cancel yet.
 //
 // **The branch is not an argument.** It is the revision's own, read from the
 // `branch` metadata key: set it with `lore_revision_tree_metadata_set` to start a
@@ -15042,11 +15776,15 @@ int32_t lore_revision_tree_commit(const struct lore_global_args_t *globals,
                                   struct lore_event_callback_config_t callback);
 
 // Freeze a loaded revision tree into a new revision (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_tree_commit_async(const struct lore_global_args_t *globals,
                                      const struct lore_revision_tree_commit_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Resolve `args->revision` to a revision at each location the call consults.
+//
+// This call does not take a cancel yet.
 //
 // The call consults the remote of `args->store`, if it has one, then the local store: the local
 // store alone where `local` or `offline` is set in `globals` or was set when `args->store` was
@@ -15098,11 +15836,15 @@ int32_t lore_revision_graph_revision_resolve(const struct lore_global_args_t *gl
                                              struct lore_event_callback_config_t callback);
 
 // Resolve a revision identifier at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_graph_revision_resolve_async(const struct lore_global_args_t *globals,
                                                 const struct lore_revision_graph_revision_resolve_args_t *args,
                                                 struct lore_event_callback_config_t callback);
 
 // Resolve `args->name` to the branch it names at each location the call consults.
+//
+// This call does not take a cancel yet.
 //
 // An archived branch's name no longer names it, so the call doesn't resolve an archived branch,
 // except, in the local store, one an older version of Lore archived whose id derives from its
@@ -15153,11 +15895,15 @@ int32_t lore_revision_graph_branch_resolve(const struct lore_global_args_t *glob
                                            struct lore_event_callback_config_t callback);
 
 // Resolve a branch name at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_graph_branch_resolve_async(const struct lore_global_args_t *globals,
                                               const struct lore_revision_graph_branch_resolve_args_t *args,
                                               struct lore_event_callback_config_t callback);
 
 // List the branches of `args->repository` at each location the call consults.
+//
+// This call does not take a cancel yet.
 //
 // The call consults the locations, works at each, and fails as
 // `lore_revision_graph_revision_resolve` describes. It sends a `LORE_EVENT_REVISION_GRAPH_BRANCH`
@@ -15209,11 +15955,15 @@ int32_t lore_revision_graph_branch_list(const struct lore_global_args_t *globals
                                         struct lore_event_callback_config_t callback);
 
 // List the branches of a repository at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_graph_branch_list_async(const struct lore_global_args_t *globals,
                                            const struct lore_revision_graph_branch_list_args_t *args,
                                            struct lore_event_callback_config_t callback);
 
 // Read the metadata of `args->branch` at each location the call consults.
+//
+// This call does not take a cancel yet.
 //
 // The call consults the locations, works at each, and fails as
 // `lore_revision_graph_revision_resolve` describes. It sends a
@@ -15271,12 +16021,16 @@ int32_t lore_revision_graph_branch_metadata_get(const struct lore_global_args_t 
                                                 struct lore_event_callback_config_t callback);
 
 // Read the metadata of a branch at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_graph_branch_metadata_get_async(const struct lore_global_args_t *globals,
                                                    const struct lore_revision_graph_branch_metadata_get_args_t *args,
                                                    struct lore_event_callback_config_t callback);
 
 // Edit the metadata of `args->branch` at each location the call consults: set each of
 // `args->entries`, replacing the value its key holds, and remove each key of `args->remove`.
+//
+// This call does not take a cancel yet.
 //
 // The call consults the locations `lore_revision_graph_revision_resolve` describes, the remote
 // first, and checks its arguments before it reads either. Neither list may name a read-only key:
@@ -15359,12 +16113,16 @@ int32_t lore_revision_graph_branch_metadata_set(const struct lore_global_args_t 
                                                 struct lore_event_callback_config_t callback);
 
 // Edit the metadata of a branch at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_graph_branch_metadata_set_async(const struct lore_global_args_t *globals,
                                                    const struct lore_revision_graph_branch_metadata_set_args_t *args,
                                                    struct lore_event_callback_config_t callback);
 
 // Create a branch named `args->name` in `args->category`, starting at the revision `args->from`
 // names, at each location the call consults.
+//
+// This call does not take a cancel yet.
 //
 // With no location flag, the call creates the branch at the remote, if `args->store` has one, and
 // in the local store; `local` or `offline` creates it in the local store alone, and `remote` at
@@ -15452,11 +16210,15 @@ int32_t lore_revision_graph_branch_create(const struct lore_global_args_t *globa
                                           struct lore_event_callback_config_t callback);
 
 // Create a branch at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_graph_branch_create_async(const struct lore_global_args_t *globals,
                                              const struct lore_revision_graph_branch_create_args_t *args,
                                              struct lore_event_callback_config_t callback);
 
 // Archive `args->branch` at each location the call consults.
+//
+// This call does not take a cancel yet.
 //
 // With no location flag, the call archives the branch at the remote, if `args->store` has one,
 // and in the local store; `local` or `offline` archives it in the local store alone, and `remote`
@@ -15530,11 +16292,15 @@ int32_t lore_revision_graph_branch_archive(const struct lore_global_args_t *glob
                                            struct lore_event_callback_config_t callback);
 
 // Archive a branch at each location the call consults (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_graph_branch_archive_async(const struct lore_global_args_t *globals,
                                               const struct lore_revision_graph_branch_archive_args_t *args,
                                               struct lore_event_callback_config_t callback);
 
 // Sync the local latest of `args->branch` to the revision `args->target` names.
+//
+// This call does not take a cancel yet.
 //
 // With no location flag or with `remote`, the call looks the target up at the remote, if
 // `args->store` has one; with `local` or `offline`, or on a storage handle without a remote, it
@@ -15625,11 +16391,15 @@ int32_t lore_revision_graph_branch_sync(const struct lore_global_args_t *globals
                                         struct lore_event_callback_config_t callback);
 
 // Sync a branch's local latest to a target revision (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_graph_branch_sync_async(const struct lore_global_args_t *globals,
                                            const struct lore_revision_graph_branch_sync_args_t *args,
                                            struct lore_event_callback_config_t callback);
 
 // Publish the local history of `args->branch` to the remote of `args->store`.
+//
+// This call does not take a cancel yet.
 //
 // The call always writes to the remote: `local` and `offline`, on the call or on `args->store`,
 // fail it, and `remote` means the same as no flag. It walks the branch's local history back to
@@ -15714,6 +16484,8 @@ int32_t lore_revision_graph_branch_push(const struct lore_global_args_t *globals
                                         struct lore_event_callback_config_t callback);
 
 // Publish a branch's local history to the remote (async variant).
+//
+// This call does not take a cancel yet.
 void lore_revision_graph_branch_push_async(const struct lore_global_args_t *globals,
                                            const struct lore_revision_graph_branch_push_args_t *args,
                                            struct lore_event_callback_config_t callback);

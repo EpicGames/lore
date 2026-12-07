@@ -123,6 +123,7 @@ class LoreGlobalArgs(Structure):
         ("identity_token", LoreString),
         ("access_token", LoreString),
         ("stats", c_uint32),
+        ("cancel_token", c_uint32),
         ("event_interval_ms", c_uint64),
         ("auth_mode", c_int),
         ("trust_remote", c_uint8),
@@ -442,6 +443,12 @@ class LoreLibrary:
 
     def __init__(self, library_path: str | Path):
         self._lib = ctypes.CDLL(str(library_path))
+        self._lib.lore_cancel_token_create.restype = c_uint32
+        self._lib.lore_cancel_token_create.argtypes = []
+        self._lib.lore_cancel.restype = None
+        self._lib.lore_cancel.argtypes = [c_uint32]
+        self._lib.lore_cancel_token_destroy.restype = None
+        self._lib.lore_cancel_token_destroy.argtypes = [c_uint32]
         self._lib.lore_auth_user_info.restype = c_int32
         self._lib.lore_auth_user_info.argtypes = [
             POINTER(LoreGlobalArgs),
@@ -573,16 +580,31 @@ class LoreLibrary:
             LoreEventCallbackConfig(0, None),
         )
 
-    def service_status(self) -> int:
-        """Call `lore_service_status`, returning its FFI code.
+    def service_status(self, cancel_token: int = 0) -> int:
+        """Call `lore_service_status`, carrying `cancel_token`, returning its FFI
+        code.
         `0` whether or not one is running: nothing listening is an answer to
         what was asked rather than a failure to reach anything.
         """
+        globals_args = LoreGlobalArgs()
+        globals_args.cancel_token = cancel_token
         return self._lib.lore_service_status(
-            ctypes.byref(LoreGlobalArgs()),
+            ctypes.byref(globals_args),
             ctypes.byref(LoreServiceStatusArgs()),
             LoreEventCallbackConfig(0, None),
         )
+
+    def cancel_token_create(self) -> int:
+        """Call `lore_cancel_token_create`, returning the token."""
+        return self._lib.lore_cancel_token_create()
+
+    def cancel(self, token: int) -> None:
+        """Call `lore_cancel` with `token`."""
+        self._lib.lore_cancel(token)
+
+    def cancel_token_destroy(self, token: int) -> None:
+        """Call `lore_cancel_token_destroy` with `token`."""
+        self._lib.lore_cancel_token_destroy(token)
 
     def repository_delete(self, repository_path: str, repository_url: str) -> int:
         """Call `lore_repository_delete` for `repository_url`, returning its FFI

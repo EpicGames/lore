@@ -7,6 +7,7 @@
 //! separate `tests/*.rs` file instead.
 
 mod allocator;
+mod cancellation;
 mod error;
 mod fs;
 mod log;

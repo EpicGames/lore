@@ -419,8 +419,8 @@ impl serde::Serialize for LoreBytes {
 /// A null pointer or zero length means no buffer is supplied, which is what a zero-initialized
 /// value says, as does a length no allocation can have.
 ///
-/// The memory must stay valid, and reach nobody else, until the call it is passed to completes: a
-/// synchronous call returns, and an asynchronous one delivers `END`. The buffers supplied by the
+/// The memory must stay valid, and reach nobody else, until the call it is passed to delivers
+/// `COMPLETE`, for a cancelled call as for any other. The buffers supplied by the
 /// items of one call must not overlap: the items run alongside each other, so two covering the same
 /// byte would write it at once.
 #[repr(C)]

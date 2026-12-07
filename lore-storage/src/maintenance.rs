@@ -35,7 +35,7 @@ pub fn spawn_gc(store: &Arc<dyn ImmutableStore>, options: &ImmutableStoreCreateO
             evictor_capacity(max_capacity)
         );
         if !counters.evictor_spawned.swap(true, Ordering::AcqRel) {
-            drop(lore_base::lore_spawn!(evictor(
+            drop(lore_base::lore_spawn_nocontext!(evictor(
                 Arc::downgrade(store),
                 counters.clone(),
                 options.eviction_delay,
@@ -46,7 +46,7 @@ pub fn spawn_gc(store: &Arc<dyn ImmutableStore>, options: &ImmutableStoreCreateO
     if max_size > 0 {
         lore_base::lore_debug!("Store compactor enforcing max size of {max_size}");
         if !counters.compactor_spawned.swap(true, Ordering::AcqRel) {
-            drop(lore_base::lore_spawn!(compactor(
+            drop(lore_base::lore_spawn_nocontext!(compactor(
                 Arc::downgrade(store),
                 counters,
                 options.compaction_delay,
@@ -390,7 +390,7 @@ impl GcCounters {
         // stack, before spawning — correct even when commands run concurrently in one
         // long-running process.
         let sink = crate::gc_event::current_gc_event_sink();
-        drop(lore_base::lore_spawn!(async move {
+        drop(lore_base::lore_spawn_nocontext!(async move {
             gc(store, max_size, max_capacity, sync_data, sink).await;
         }));
     }

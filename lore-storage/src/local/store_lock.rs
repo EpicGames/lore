@@ -1129,7 +1129,7 @@ impl PathLock {
         if !self.release_unless_in_use(&mut state, &mut released) && !state.retrying {
             state.retrying = true;
             let shared = Arc::clone(self);
-            lore_base::lore_spawn!(async move {
+            lore_base::lore_spawn_nocontext!(async move {
                 loop {
                     tokio::time::sleep(RELEASE_RETRY).await;
                     let mut released = None;
