@@ -12,7 +12,7 @@ Once an ADR is accepted, new code follows it. A change that departs from an acce
 
 ## Format
 
-ADRs are append-only and numbered sequentially. Filename pattern: `NNNNN-<slug>.md`. The required header and sections are in the [ADR section of the doc types](../doc-standards/canon/doc-types.md#adr).
+ADRs are append-only and numbered sequentially. Filename pattern: `NNNNN-<slug>.md`. No two ADRs share a number, which `scripts/check-adr-numbers.sh` enforces: a change whose ADR collides with one that merged first takes the next free number before it merges. The required header and sections are in the [ADR section of the doc types](../doc-standards/canon/doc-types.md#adr).
 
 ## Suggested starting points
 

@@ -7,7 +7,7 @@ date: 2026-12-01
 
 ## Context and Problem Statement
 
-An SWFS instance serves its links and layers through its served tree, loaded from what the instance has stored: each link at the pin the stored staged state holds, each layer at the revision its stored configuration holds (ADR-00036). An operation's finalize describes to SWFS each link or layer that differs from what the mount last described, by its mount path (ADR-00037).
+An SWFS instance serves its links and layers through its served tree, loaded from what the instance has stored: each link at the pin the stored staged state holds, each layer at the revision its stored configuration holds (ADR-00036). An operation's finalize describes to SWFS each link or layer that differs from what the mount last described, by its mount path (ADR-00053).
 
 `link add`, `link update`, `link remove`, `layer add` and `layer remove` stored their change after the operation that wrote the working tree had finalized. That finalize found the old served tree. The linked or layered files the operation had written were not served from their own repository, so they were realized on the mount as local changes SWFS holds (ADR-00033), and the link or layer itself was described only by a later operation. Unstaging a link's repin left the mount serving the unstaged pin the same way.
 
@@ -47,4 +47,4 @@ Each command that changes a link or layer runs its working-tree changes and the 
 
 ## More Information
 
-Related: ADR-00033 (results the revision does not hold are written to the mount), ADR-00036 (serving links and layers through the served tree), ADR-00037 (describing link and layer changes by their mount paths).
+Related: ADR-00033 (results the revision does not hold are written to the mount), ADR-00036 (serving links and layers through the served tree), ADR-00053 (describing link and layer changes by their mount paths).

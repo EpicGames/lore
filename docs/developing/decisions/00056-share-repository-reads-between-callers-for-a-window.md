@@ -3,7 +3,7 @@ status: accepted
 date: 2026-11-25
 ---
 
-# ADR-00045: Share a repository's mutable reads between a server's callers for a window
+# ADR-00056: Share a repository's mutable reads between a server's callers for a window
 
 ## Context and Problem Statement
 

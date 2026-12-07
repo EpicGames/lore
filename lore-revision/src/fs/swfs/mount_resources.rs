@@ -152,8 +152,8 @@ pub struct MountResources {
     internal_state: RwLock<InternalState>,
     /// What the mount last described to SWFS: the tree loaded when it was mounted, then the one
     /// each thaw that applied changes described. Links and layers that differ from it are
-    /// described by their mount paths (ADR-00037), whatever moved them in between, such as a
-    /// commit inside a link, which moves its pin without a thaw.
+    /// described by their mount paths, whatever moved them in between, such as a commit inside a
+    /// link, which moves its pin without a thaw.
     described: RwLock<Option<Arc<ServedTree>>>,
     /// The files SWFS has reported as modified. Fed by the `notify_*` callbacks.
     modified: Arc<ModifiedTree>,

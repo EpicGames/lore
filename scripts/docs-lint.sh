@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 #
-# scripts/docs-lint.sh — Run the Lore docs linter trio.
+# scripts/docs-lint.sh — Run the Lore docs linter trio and the ADR number check.
 #
-# Runs Vale, markdownlint-cli2, and lychee against the Lore documentation
-# tree. Continues through all three even when one fails so you see every
-# finding. Warns (on stderr) when a linter is missing locally; the run is
-# considered complete-enough as long as at least one linter ran.
+# Runs the ADR number check (scripts/check-adr-numbers.sh), then Vale,
+# markdownlint-cli2, and lychee against the Lore documentation tree. Continues
+# through all of them even when one fails so you see every finding. Warns (on
+# stderr) when a linter is missing locally; the run is considered
+# complete-enough as long as at least one of the three linters ran. The ADR
+# number check needs only bash, so it always runs.
 #
 # The summary distinguishes three outcomes per tool so a crash is never
 # mistaken for a clean pass or a findings list:
@@ -15,8 +17,8 @@
 #               error, …); its result is not a verdict on your docs.
 #
 # Exit codes:
-#   0  Every linter that ran was clean. Missing linters only warn.
-#   1  At least one linter ran and reported findings, and none errored.
+#   0  Every check that ran was clean. Missing linters only warn.
+#   1  At least one check ran and reported findings, and none errored.
 #   2  At least one linter errored (could not run to completion), or no
 #      linter is installed at all — the run's signal is incomplete.
 #
@@ -93,7 +95,9 @@ run_linter() {
 #   markdownlint  0 = clean, 1 = findings, >=2 = operational error.
 #   lychee        0 = clean, 2 = broken links (findings), 1/>=3 = runtime error.
 #
-# Args: $1 tool key (vale|markdownlint|lychee)  $2 exit code  $3 output
+#   ADR numbers   0 = clean, 1 = findings, >=2 = operational error.
+#
+# Args: $1 tool key (vale|markdownlint|lychee|adr)  $2 exit code  $3 output
 classify() {
     local tool="$1" code="$2" out="$3"
 
@@ -117,7 +121,7 @@ classify() {
                 printf 'clean'
             fi
             ;;
-        markdownlint)
+        markdownlint | adr)
             case "${code}" in
                 0) printf 'clean' ;;
                 1) printf 'findings' ;;
@@ -177,8 +181,12 @@ main() {
 
     # Run each linter, then classify its result from (exit code, output).
     # Capture each REPLY_OUTPUT immediately, before the next run overwrites it.
-    local vale_exit md_exit lychee_exit
-    local vale_state md_state lychee_state
+    local adr_exit vale_exit md_exit lychee_exit
+    local adr_state vale_state md_state lychee_state
+
+    run_linter "ADR numbers (decision records)" bash scripts/check-adr-numbers.sh
+    adr_exit=$?
+    adr_state="$(classify adr "${adr_exit}" "${REPLY_OUTPUT}")"
 
     run_linter "Vale (prose)" vale --glob='!*-template.md' "${vale_args[@]}"
     vale_exit=$?
@@ -194,6 +202,7 @@ main() {
 
     # Final summary, always printed.
     printf '\n=== Summary ===\n'
+    printf 'ADR numbers:  %s\n' "$(state_label "${adr_state}" "${adr_exit}")"
     printf 'Vale:         %s\n' "$(state_label "${vale_state}" "${vale_exit}")"
     printf 'markdownlint: %s\n' "$(state_label "${md_state}" "${md_exit}")"
     printf 'lychee:       %s\n' "$(state_label "${lychee_state}" "${lychee_exit}")"
@@ -214,9 +223,16 @@ main() {
 
     local ran=$(( errored + findings + clean ))
 
+    # The ADR number check always runs, so it counts toward the verdict but
+    # not toward "at least one linter ran".
+    case "${adr_state}" in
+        errored)  errored=$(( errored + 1 )) ;;
+        findings) findings=$(( findings + 1 )) ;;
+    esac
+
     # No linter installed at all: fail loud — the run produced no signal.
     if (( ran == 0 )); then
-        err "No linters are installed locally; the run produced no signal."
+        err "None of Vale, markdownlint-cli2 or lychee is installed locally; the prose, structure and link checks produced no signal."
         printf '%s\n' "${INSTALL_HINT}" >&2
         return 2
     fi
@@ -228,7 +244,7 @@ main() {
 
     # A linter that could not run leaves the check incomplete: exit 2.
     if (( errored > 0 )); then
-        err "${errored} linter(s) could not run to completion — the check is incomplete. Fix the errors above and re-run."
+        err "${errored} check(s) could not run to completion — the check is incomplete. Fix the errors above and re-run."
         return 2
     fi
 

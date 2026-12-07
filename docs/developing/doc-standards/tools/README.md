@@ -1,19 +1,20 @@
 ---
 title: Doc-standards tools
-description: The three linters that maintain Lore documentation quality — Vale (prose), markdownlint (structure), lychee (links) — with usage, install, and rule details.
+description: The three linters that maintain Lore documentation quality — Vale (prose), markdownlint (structure), lychee (links) — and the ADR number check, with usage, install, and rule details.
 ---
 
 # Doc-standards tools
 
-Three linters maintain Lore documentation quality. The tool configs live next to this README under `tools/<tool>/` so editor plugins discover them without configuration; this file documents how to invoke each tool, what it catches, and how to install it.
+Three linters and one check maintain Lore documentation quality. The tool configs live next to this README under `tools/<tool>/` so editor plugins discover them without configuration; this file documents how to invoke each tool, what it catches, and how to install it.
 
 | Tool | What it catches | Config location |
 | --- | --- | --- |
 | [Vale](#vale-prose-linting) | Prose: banned phrases, Git-isms, link text, product naming, sentence-case headings, and more. | `.vale.ini` (repo root) + `tools/vale/styles/` |
 | [markdownlint](#markdownlint-structural-linting) | Structure: heading hierarchy, fence-tag presence, list rules, table mechanics. | `.markdownlint-cli2.jsonc` (repo root) |
 | [lychee](#lychee-link-integrity) | Links: every internal and external link in the docs resolves. | `tools/lychee/lychee.toml` |
+| [ADR number check](#adr-number-check) | Decision records: two records sharing a number, or a file misnamed. | `scripts/check-adr-numbers.sh` |
 
-## Run all three
+## Run all checks
 
 The recommended pre-publish invocation:
 
@@ -21,14 +22,14 @@ The recommended pre-publish invocation:
 bash scripts/docs-lint.sh
 ```
 
-The script runs Vale, markdownlint-cli2, and lychee in sequence with the canonical arguments, prints a section per tool, continues through all three even when one fails (so you see every finding), and prints a summary at the end.
+The script runs the [ADR number check](#adr-number-check), then Vale, markdownlint-cli2, and lychee in sequence with the canonical arguments, prints a section per tool, continues through all of them even when one fails (so you see every finding), and prints a summary at the end.
 
 Behavior on missing linters:
 
 - **Some missing.** The script warns on stderr for each missing linter, runs the others, and exits based on findings — the missing linters don't by themselves cause a non-zero exit. Useful for partial-install community contributors.
 - **All missing.** The script exits non-zero (code 2) — a run with no signal isn't a clean check, and CI must catch a broken image.
 
-Exit codes: `0` if every linter that ran was clean; `1` if a linter reported findings and none errored; `2` if a linter errored (couldn't run to completion) or no linter is installed locally. The end-of-run summary labels each tool `passed`, `FINDINGS`, `ERRORED`, or `missing` so a crash is never mistaken for a clean pass.
+Exit codes: `0` if every check that ran was clean; `1` if a check reported findings and none errored; `2` if a check errored (couldn't run to completion) or no linter is installed locally. The end-of-run summary labels each tool `passed`, `FINDINGS`, `ERRORED`, or `missing` so a crash is never mistaken for a clean pass.
 
 If you want to invoke a tool directly — for a scoped scan, alternate args, or to debug — see the per-tool sections below.
 
@@ -259,6 +260,24 @@ lychee --version
 ```
 
 If link-checking moves into CI, set the `GITHUB_TOKEN` environment variable so the GitHub API isn't rate-limited; lychee picks it up automatically.
+
+## ADR number check
+
+`scripts/check-adr-numbers.sh` fails when two decision records in `docs/developing/decisions` share a number, and names the number and the files. It also fails on a file in that directory whose name doesn't match `NNNNN-<slug>.md`, other than `README.md` and `adr-template.md`. It skips hidden files, such as `.DS_Store`, and subdirectories, and doesn't search hidden directories. It checks every directory named `decisions` under a top-level directory whose name starts with `docs` the same way, which takes in internal doc trees not present in the public repository.
+
+### Recommended invocation
+
+```bash
+bash scripts/check-adr-numbers.sh
+```
+
+It needs only Bash 3.2 or later, `dirname`, `find`, `sort` and `uniq`, so it runs wherever the docs are checked, macOS included: `scripts/docs-lint.sh` runs it first, and the `adr-numbers` pre-commit hook runs it in the CI lint job on every pull request, and on commit in a git clone when a decision record changes. Pass another directory, such as a scratch copy, to check it in place of the repository root.
+
+Exit codes: `0` if every record has a number of its own; `1` if a number is shared or a file is misnamed; `2` if the root or its `docs/developing/decisions` doesn't exist, or the check itself fails.
+
+### Fixing a collision
+
+The record that merged first keeps the number. Rename the later one to the next free number after the highest, with `lore dirty move` (or `git mv` in a git clone) so its history follows it, change the number in its heading, and update every citation of it.
 
 ## Adding a tool
 

@@ -3,7 +3,7 @@ status: accepted
 date: 2026-11-20
 ---
 
-# ADR-00043: Every mount of a linked repository pins one revision
+# ADR-00054: Every mount of a linked repository pins one revision
 
 ## Context and Problem Statement
 

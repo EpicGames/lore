@@ -3,7 +3,7 @@ status: accepted
 date: 2026-11-13
 ---
 
-# ADR-00037: Describe an SWFS instance's link and layer changes by their mount paths
+# ADR-00053: Describe an SWFS instance's link and layer changes by their mount paths
 
 ## Context and Problem Statement
 

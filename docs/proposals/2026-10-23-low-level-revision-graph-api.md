@@ -150,7 +150,7 @@ The amendment "Branch metadata get and set" under "Extensions" changes this rule
 
 **Records per location.** A verb that reports objects emits one record event per object per location consulted, remote first, tagged with `location: LoreBranchLocation` (`Local` or `Remote`, `lore-revision/src/interface.rs:1431-1436`). With no flag the verb reports both locations, and with a flag only that one, so the surface never merges two answers or picks one over the other.
 
-Each location the call consults ends with a `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE` event after its records, which carries the number of records the call emitted for that location and the location's own `LoreErrorDetail`. Each storage item ends with its own complete event the same way ([ADR-00020](../developing/decisions/00020-storage-per-item-error-detail.md)). A caller tells three cases apart:
+Each location the call consults ends with a `LORE_EVENT_REVISION_GRAPH_LOCATION_COMPLETE` event after its records, which carries the number of records the call emitted for that location and the location's own `LoreErrorDetail`. Each storage item ends with its own complete event the same way ([ADR-00052](../developing/decisions/00052-storage-per-item-error-detail.md)). A caller tells three cases apart:
 
 - **The location doesn't hold the object:** Its complete event reports no error and no records.
 - **The call failed at the location:** Its complete event carries the error.

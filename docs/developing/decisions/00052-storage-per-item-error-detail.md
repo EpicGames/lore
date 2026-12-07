@@ -5,7 +5,7 @@ amended: 2026-11-05
 deciders: Raghav Narula
 ---
 
-# ADR-00020: Full error detail on the storage per-item events
+# ADR-00052: Full error detail on the storage per-item events
 
 ## Context and Problem Statement
 

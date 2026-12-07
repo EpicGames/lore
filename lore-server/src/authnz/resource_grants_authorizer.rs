@@ -155,9 +155,9 @@ impl RepositoryAuthorizer for ResourceGrantsAuthorizer {
     /// A token with nothing at the resource claim is a login token, and looks any
     /// repository up: the client does so before it can exchange for a token naming the
     /// repository. A token with anything there is an exchanged access token, and looks up
-    /// only the repositories its entries match, so none when every entry is malformed. Nothing else tells the two apart when one issuer mints both, so
-    /// this relies on the issuer never minting an access token with an empty claim. See
-    /// ADR-00043.
+    /// only the repositories its entries match, so none when every entry is malformed.
+    /// Nothing else tells the two apart when one issuer mints both, so this relies on the
+    /// issuer never minting an access token with an empty claim.
     async fn check_repository_lookup(
         &self,
         token: Option<&VerifiedToken<'_>>,

@@ -367,8 +367,8 @@ pub struct SwfsOperation {
     revision_diffs: AtomicUsize,
     /// The served trees the operation removed whole, user files included, that the thaw describes
     /// as holding nothing: a link or layer mount path, as `link remove` and `layer remove --purge`
-    /// remove (ADR-00037), or a tree the new revision no longer holds. What SWFS holds of the
-    /// user's below them is deleted once the thaw has dropped the rest.
+    /// remove, dropped in one thaw entry, or a tree the new revision no longer holds. What SWFS
+    /// holds of the user's below them is deleted once the thaw has dropped the rest.
     removed_subtrees: parking_lot::Mutex<Vec<RelativePath>>,
     /// The paths [`InstanceOperation::remove`] removed as intents: each alone, not with what lies
     /// below it, as it would have from disk.
@@ -1505,7 +1505,7 @@ impl SwfsOperation {
         if !self.wrote_to_disk(path) {
             // What the mount serves, rather than holds of the operation's own making, is removed
             // as an intent, as `remove_recursive` removes, and so realized when the operation
-            // finalizes or left to the description of a link or layer it lies under (ADR-00037).
+            // finalizes or left to the description of a link or layer it lies under.
             // Removed through the mount now, during the freeze, it is SWFS's own change to a name
             // touched while frozen, which no description in the thaw ending this freeze undoes,
             // hiding a link that comes to serve the name until a later operation's thaw. A
@@ -1573,7 +1573,7 @@ impl SwfsOperation {
         }
         // The links and layers that changed since the mount last described them are described by
         // their mount paths, which refreshes or drops all below them in one entry and keeps the
-        // user's changes there (ADR-00037).
+        // user's changes there, rather than one entry per file the revision holds below it.
         let mut changed_mounts = resources
             .described_tree()
             .map_or_default(|described| mount_changes(&described, &served));
@@ -2044,13 +2044,14 @@ impl SwfsOperation {
 
     /// Where the operation moved a link or layer to another revision, or, having said it leaves
     /// changes unwritten ([`Self::leaves_changes_unwritten`]), the instance, keeps what it did not
-    /// write as the working tree held it (ADR-00034, ADR-00037). On a plain filesystem a file an
-    /// operation does not write stays as it is; an SWFS mount serves what the instance now
-    /// stores, so each path the two served trees differ at that the operation left alone, that the
-    /// view includes and that SWFS holds no change to, is kept: a path the old tree served gets
-    /// that content written to the mount, from the repository that served it, and one only the
-    /// new tree serves is recorded as absent and no longer served. Any other operation that moves
-    /// the instance writes every change of the revision, so the revisions are not diffed.
+    /// write as the working tree held it (ADR-00034), across a link or layer's mount as well. On
+    /// a plain filesystem a file an operation does not write stays as it is; an SWFS mount serves
+    /// what the instance now stores, so each path the two served trees differ at that the
+    /// operation left alone, that the view includes and that SWFS holds no change to, is kept: a
+    /// path the old tree served gets that content written to the mount, from the repository that
+    /// served it, and one only the new tree serves is recorded as absent and no longer served. Any
+    /// other operation that moves the instance writes every change of the revision, so the
+    /// revisions are not diffed.
     async fn keep_unwritten_changes(&self) -> Result<(), FsError> {
         let resources = self.mount.resources();
         let old = self.served_at_begin.clone();
@@ -2149,7 +2150,8 @@ impl SwfsOperation {
     /// ([`Self::hold_state`]): the instance's own. A layer's repository is realized through the
     /// operation's writes, as the mount serves a layer from its own repository (ADR-00036). A
     /// link's is not realized at all: a command changing a link stores the change, and the thaw
-    /// describes the link's mount path (ADR-00037).
+    /// describes the link's mount path, which refreshes or drops what the revision holds below
+    /// it in one thaw entry.
     #[lore_macro::test_pub]
     pub(crate) fn holds_revisions_of(&self, repository: &RepositoryContext) -> bool {
         self.served_at_begin.repository().id == repository.id
@@ -2216,7 +2218,7 @@ impl SwfsOperation {
             read = Some(revision);
         }
         // The changes of the link nodes themselves are not used: a link is left to the description
-        // of its mount (ADR-00037).
+        // of its mount path, as `Self::holds_revisions_of` describes.
         let (applied, _links, before) =
             hold::changes(held, (&repository, &target), &replaced, read)
                 .await
@@ -2289,7 +2291,7 @@ impl SwfsOperation {
     /// the removal, the directory or the stored content a write of it through the operation notes.
     /// With `keep_local`, a path SWFS holds a change at, or below a directory the record holds
     /// added or deleted, is left as the user has it. A link is left to the description of its
-    /// mount (ADR-00037).
+    /// mount path ([`Self::holds_revisions_of`]).
     async fn intend_change(&self, change: &NodeChange, keep_local: bool) -> Result<(), FsError> {
         let removed = match change.action {
             FileAction::Delete => Some(change.path()),

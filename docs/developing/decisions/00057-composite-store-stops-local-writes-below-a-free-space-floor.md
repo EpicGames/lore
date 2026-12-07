@@ -3,7 +3,7 @@ status: accepted
 date: 2026-12-02
 ---
 
-# ADR-00048: The composite store stops writing to its local tier below a free-space floor
+# ADR-00057: The composite store stops writing to its local tier below a free-space floor
 
 ## Context and Problem Statement
 

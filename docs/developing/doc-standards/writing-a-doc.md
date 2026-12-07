@@ -70,7 +70,7 @@ Before submitting:
 bash scripts/docs-lint.sh
 ```
 
-The wrapper runs Vale, markdownlint-cli2, and lychee with the canonical arguments and prints a per-tool summary. If you have only some of the three installed, the wrapper warns about the missing ones and runs the rest — submit anyway, and maintainers will run the full set on review.
+The wrapper runs the ADR number check, then Vale, markdownlint-cli2, and lychee with the canonical arguments and prints a per-tool summary. If you have only some of the three installed, the wrapper warns about the missing ones and runs the rest — submit anyway, and maintainers will run the full set on review.
 
 Depth: [`tools/README.md`](tools/README.md) for install instructions, full rule lists, and per-tool invocations.
 

@@ -37,6 +37,16 @@ repos:
         pass_filenames: false
         always_run: true
 
+      # Two changes that each take the next free ADR number collide when both
+      # merge. The check needs only bash 3.2 or later, dirname, find, sort and
+      # uniq, so it runs where the docs linters aren't installed.
+      - id: adr-numbers
+        name: decision records have unique numbers
+        language: system
+        entry: bash scripts/check-adr-numbers.sh
+        files: ^docs[^/]*/(.*/)?decisions/
+        pass_filenames: false
+
   - repo: https://github.com/EmbarkStudios/cargo-deny
     rev: 0.19.0
     hooks:

@@ -3,7 +3,7 @@ status: accepted
 date: 2026-11-22
 ---
 
-# ADR-00043: Fall back to access token on the repository service
+# ADR-00055: Fall back to access token on the repository service
 
 ## Context and Problem Statement
 

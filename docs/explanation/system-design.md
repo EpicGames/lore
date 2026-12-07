@@ -1806,8 +1806,7 @@ that time, and only for the revision the mount serves, and a file returns to the
 it still shows the time that was read, so no write racing a status, a stage or a commit is missed.
 It holds a link as the link's node, and serves the link read-only with the content of the revision
 it pins, read from the linked repository at the pin the staged state holds, or the current
-revision's where nothing is staged, as an SWFS instance serves it
-([ADR-00036](../developing/decisions/00036-swfs-serve-links-and-layers.md)). A link whose pin cannot
+revision's where nothing is staged, as an SWFS instance serves it. A link whose pin cannot
 be read is served empty. Nothing at or below a link is a change of its working tree, and nothing of
 a link is written through it: a command changing a link, as a merge bringing one or a link's update,
 removal or reset does, places the node or takes it away, and the mount serves the change at once,
@@ -1966,8 +1965,7 @@ the latest pointer (atomic). Committing creates many fragments locally (resumabl
 then writes the new revision state and advances the local latest pointer (atomic). The
 shape recurs. A flush of the local mutable store is not atomic across keys, so a commit
 orders its local writes across several flushes and records the revision it publishes as a
-commit intent, which lets the next commit finish one killed part way
-([ADR-00038](../developing/decisions/00038-commit-intent-orders-anchor-writes.md)).
+commit intent, which lets the next commit finish one killed part way.
 
 #### 16.2 Why immutability makes this tractable
 
@@ -2695,7 +2693,7 @@ produces a new parent revision; the previous parent revision still pins the prev
 linked revision.
 
 A parent may link one repository at several paths, each mount exposing another folder of
-it. The mounts share one pin, branch and flags ([ADR-00043](../developing/decisions/00043-one-pin-per-linked-repository.md)):
+it. The mounts share one pin, branch and flags:
 `link add` of a repository the parent already links takes the pin of its other mounts, and
 `link update` and a commit through any one mount move every mount together, as unstaging
 an update does in the top-level repository. A stage, an unstage or a dirty walk through several
