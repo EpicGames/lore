@@ -4,12 +4,8 @@
 exchange (RFC 8693) against a stub provider, and the server authorizing from
 the `resources` claim the exchanged token carries.
 
-The module launches one lore server per carrier. Each advertises the stub as
-its OIDC issuer and names partitions with `resource_template` or
-`scope_template`, and `[server.auth] resource_claim` selects
-`ResourceGrantsAuthorizer`. The stub (see mock_oidc_provider.py) serves the
-device grant for login and the exchange grant, minting a `resources` claim
-for the partitions a test grants.
+The module launches one lore server per carrier, as oidc_exchange.py
+describes.
 
 The same path against a real RFC 8693 issuer is the fixture repository's job.
 """
@@ -19,17 +15,10 @@ import json
 import time
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from error_types import LocalModificationsError, LoreException
 from lore_parsers import parse_jsonl
-from lore_server import (
-    _kill_server_by_pid,
-    allocate_free_port,
-    generate_server_config,
-    launch_lore_server,
-)
 from mock_oidc_provider import (
     ACCESS_TOKEN_TYPE,
     REFRESH_TOKEN_GRANT,
@@ -37,76 +26,29 @@ from mock_oidc_provider import (
     USER,
     MockOidcProvider,
 )
+from oidc_exchange import (
+    GRANTED,
+    commit_a_file,
+    created_repository,
+    exchange_server,
+    repository_maker,
+    seed_commit_and_push,
+)
 from test_utils import link_entries
 
 from lore import Lore
 
 pytestmark = pytest.mark.xdist_group("auth_oidc_exchange")
 
-RESOURCE_TEMPLATE = "https://lore.test.invalid/partitions/{id}"
-SCOPE_TEMPLATE = "partition:{id}"
-GRANTED = ["admin", "write", "read"]
-
-OIDC_CONFIG = """
-
-# --- appended by test_auth_oidc_exchange.py: Tier 2 over an OIDC issuer ---
-[server.auth]
-jwt_issuer = "{issuer}"
-jwt_audience = ["{audience}"]
-resource_claim = "resources"
-
-[server.auth.oidc]
-client_id = "{client_id}"
-scopes = ["openid"]
-{carrier}_template = "{template}"
-"""
-
 
 @pytest.fixture(scope="module", params=["resource", "scope"])
 def exchange_env(request, tmp_path_factory, lore_server_executable_path):
     """A Tier 2 server advertising the stub, naming partitions with the
     carrier the parameter names."""
-    carrier = request.param
-    template = RESOURCE_TEMPLATE if carrier == "resource" else SCOPE_TEMPLATE
-    provider = MockOidcProvider().start()
-    provider.exchange_carrier = carrier
-    provider.exchange_template = template
-
-    shared_port = allocate_free_port()
-    ports = {
-        "quic": shared_port,
-        "grpc": shared_port,
-        "http": allocate_free_port(),
-        "internal": allocate_free_port(),
-    }
-    server_root, server_env = generate_server_config(request, tmp_path_factory, ports)
-    config_path = server_root / "lore-server" / "config" / "gha.toml"
-    config_path.write_text(
-        config_path.read_text()
-        + OIDC_CONFIG.format(
-            issuer=provider.issuer,
-            audience=provider.audience[0],
-            client_id=provider.client_id,
-            carrier=carrier,
-            template=template,
-        )
-    )
-    server_proc, server_log_path, server_log_fd = launch_lore_server(
-        server_root, server_env, lore_server_executable_path
-    )
-    try:
-        yield SimpleNamespace(
-            provider=provider,
-            carrier=carrier,
-            template=template,
-            remote_url=f"lore://127.0.0.1:{shared_port}/",
-        )
-    finally:
-        _kill_server_by_pid(
-            server_proc.pid, server_log_path, label="auth-oidc-exchange server"
-        )
-        server_log_fd.close()
-        provider.stop()
+    with exchange_server(
+        request, tmp_path_factory, lore_server_executable_path, request.param
+    ) as env:
+        yield env
 
 
 @pytest.fixture(autouse=True)
@@ -118,46 +60,7 @@ def _reset_provider(exchange_env):
 def make_repo(exchange_env, new_lore_repo, scratch_dir):
     """A repository against the Tier 2 server, sharing one token store per
     test, so a login reaches every repository the test makes."""
-    auth_store = scratch_dir("auth-store", create=True)
-
-    def _make_repo(repo_id: str) -> Lore:
-        return new_lore_repo(
-            remote_url=exchange_env.remote_url,
-            repo_id=repo_id,
-            create_repo=False,
-            environment_vars={"LORE_AUTH_PATH": str(auth_store)},
-        )
-
-    return _make_repo
-
-
-def created_repository(
-    exchange_env,
-    make_repo,
-    grant: list[str] | None = GRANTED,
-    token_lifetime: int | None = None,
-) -> tuple[Lore, str]:
-    """A repository created on the server after a login, which the stub
-    grants `grant` on, or nothing when `grant` is None, and its ID. With
-    `token_lifetime`, the tokens the stub mints after the login last that many
-    seconds."""
-    repo_id = uuid.uuid4().hex
-    if grant is not None:
-        exchange_env.provider.grants[repo_id] = grant
-    repo = make_repo(repo_id)
-    repo.run(urc_args=["auth", "login", exchange_env.remote_url, "--no-browser"])
-    if token_lifetime is not None:
-        exchange_env.provider.token_lifetime = token_lifetime
-    repo.repository_create(repo_id=repo_id)
-    return repo, repo_id
-
-
-def seed_commit_and_push(repo: Lore, **kwargs) -> None:
-    with repo.open_file("seed.txt", "w+") as f:
-        f.write("seed\n")
-    repo.stage(scan=True, **kwargs)
-    repo.commit("seed", **kwargs)
-    repo.push(**kwargs)
+    return repository_maker(exchange_env, new_lore_repo, scratch_dir)
 
 
 def client_with_own_token_store(
@@ -581,13 +484,6 @@ def test_listing_staged_links_from_a_repository_no_longer_granted_lists_none(
     assert parse_jsonl(listed, "linkStagedEntry") == [], listed
 
 
-def commit_a_file(repo: Lore, name: str, content: str) -> str:
-    with repo.open_file(name, "w+") as f:
-        f.write(content)
-    repo.stage(name)
-    return repo.commit(f"edit {name}")
-
-
 @pytest.mark.smoke
 def test_a_clone_without_access_to_a_linked_repository_pushes_what_leaves_the_link_alone(
     exchange_env, make_repo, new_lore_repo, scratch_dir
@@ -931,25 +827,25 @@ def test_a_sync_replacing_a_link_with_one_the_clone_cannot_read_removes_the_old_
 
 
 @pytest.mark.smoke
-def test_a_push_repinning_a_link_the_token_cannot_read_is_refused_naming_it(
+def test_a_push_repinning_a_link_the_token_cannot_read_is_refused_naming_the_repository_alone(
     exchange_env, make_repo
 ):
     """A push of a revision that moves a link's pin, with a token granting the
     parent alone, is refused with the authorization failure's exit code before
-    anything is pushed, and names the link and the linked repository."""
+    anything is pushed, and names the linked repository but not the link's path."""
     provider = exchange_env.provider
     linked, linked_id = created_repository(exchange_env, make_repo)
     parent, parent_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(linked)
     seed_commit_and_push(parent)
-    parent.link_add("lib", linked_id, "/")
-    parent.commit("link lib")
+    parent.link_add("vendor/hidden", linked_id, "/")
+    parent.commit("Link a repository")
     parent.push()
     pushed = parent.branch_info().local_latest
     commit_a_file(linked, "next.txt", "next\n")
     linked.push()
-    parent.link_update("lib", pin=linked.branch_info().local_latest)
-    parent.commit("repin lib")
+    parent.link_update("vendor/hidden", pin=linked.branch_info().local_latest)
+    parent.commit("Repin the link")
     scoped = provider.mint_token(
         USER,
         resources=[{"resource_id": f"urc-{parent_id}", "permission": GRANTED}],
@@ -959,8 +855,8 @@ def test_a_push_repinning_a_link_the_token_cannot_read_is_refused_naming_it(
         parent.push(identity_token=scoped, access_token=scoped)
 
     assert refused.value.returncode == 17, "the refusal must keep its exit code"
-    assert "link at lib" in str(refused.value), str(refused.value)
     assert f"linked repository {linked_id}" in str(refused.value), str(refused.value)
+    assert "hidden" not in str(refused.value), str(refused.value)
     assert parent.clone().branch_info().local_latest == pushed
 
 
@@ -971,7 +867,8 @@ def test_a_branch_create_skips_the_linked_repositories_that_refuse_it_and_keeps_
     """A branch create whose token grants nothing on two linked repositories
     switches the parent to the new branch, makes it in the other linked
     repository, takes it back from a repository linked only below a refusing
-    one, and leaves the links to the two at their pins and branch."""
+    one, and leaves the links to the two at their pins, following the parent's
+    branch, with no revision of its own."""
     provider = exchange_env.provider
     parent, parent_id = created_repository(exchange_env, make_repo)
     healthy, healthy_id = created_repository(exchange_env, make_repo)
@@ -996,6 +893,7 @@ def test_a_branch_create_skips_the_linked_repositories_that_refuse_it_and_keeps_
         ],
     )
     branch_id = uuid.uuid4().hex
+    main_latest = parent.branch_info().local_latest
 
     parent.branch_create(
         "feature", id=branch_id, identity_token=scoped, access_token=scoped
@@ -1006,10 +904,10 @@ def test_a_branch_create_skips_the_linked_repositories_that_refuse_it_and_keeps_
     assert "Restoring deleted branch 'feature'" in nested.branch_create(
         "feature", id=branch_id
     ), "the branch made below a refusing repository must have been taken back"
-    main = parent.branch_info("main").id
+    assert parent.branch_info().local_latest == main_latest
     links = link_entries(parent)
     assert {
-        link["link"]: (link["revision"], link["branch"])
+        link["link"]: (link["revision"], link["tracking"])
         for link in links
         if link["link"] in pins
-    } == {repo_id: (pin, main) for repo_id, pin in pins.items()}
+    } == {repo_id: (pin, True) for repo_id, pin in pins.items()}

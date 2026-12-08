@@ -2040,8 +2040,9 @@ typedef struct lore_link_entry_event_data_t {
 typedef struct lore_link_info_event_data_t {
   // The link as `LinkEntry` reports it.
   struct lore_link_entry_event_data_t entry;
-  // Hash of the remote latest revision of the pinned branch, zero when the
-  // remote was not consulted.
+  // Hash of the remote latest revision of the branch the link reads, zero when
+  // the remote was not consulted. Where the linked repository lacks the branch a
+  // link follows, that is the nearest branch it came from that the repository holds.
   struct lore_hash_t remote_revision;
   // Staged change to the link itself.
   enum lore_link_staged_state_t staged_state;

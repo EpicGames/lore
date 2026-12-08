@@ -1381,6 +1381,24 @@ mod place {
         linked: lore_base::types::RepositoryId,
         pinned: Hash,
     ) -> Hash {
+        write_linking_on(
+            repository,
+            parent,
+            revision_number,
+            (linked, branch()),
+            pinned,
+        )
+        .await
+    }
+
+    /// [`write_linking`] of a link on `link_branch` of `linked`, zero for one following the branch.
+    async fn write_linking_on(
+        repository: &Arc<RepositoryContext>,
+        parent: Hash,
+        revision_number: u64,
+        (linked, link_branch): (lore_base::types::RepositoryId, BranchId),
+        pinned: Hash,
+    ) -> Hash {
         let metadata = State::deserialize(repository.clone(), parent)
             .await
             .expect("reading the parent")
@@ -1393,7 +1411,7 @@ mod place {
             .link_add(
                 repository.clone(),
                 linked,
-                branch(),
+                link_branch,
                 pinned,
                 2,
                 lore_revision::link::LinkFlags::NoFlags,
@@ -1449,13 +1467,56 @@ mod place {
             targets: vec![target],
             requests: vec![],
             index: Default::default(),
+            lacking: Default::default(),
+            unbranched: Default::default(),
         };
-        scan_target(&mut collection, 0).await;
+        scan_target(&mut collection, 0)
+            .await
+            .expect("scanning the target");
         collection
             .requests
             .iter()
             .map(|request| request.latest)
             .collect()
+    }
+
+    /// A link following a branch its repository lacks requests no target there, and leaves its pin
+    /// for the check that the remote holds it.
+    #[tokio::test]
+    async fn a_link_following_a_branch_its_repository_lacks_leaves_its_pin_to_check_on_the_remote()
+    {
+        Box::pin(with_execution(async {
+            let stores = client_stores().await;
+            let writer = &stores.writer;
+            store_repository_metadata(writer).await;
+            let base = write_on_branch(writer, Hash::default(), Hash::default(), 1, "base").await;
+            let latest =
+                write_linking_on(writer, base, 2, (linked(), BranchId::default()), changed()).await;
+            let client = client_on(
+                &stores,
+                Arc::new(PagedRemote::new(branch(), base).metadata(Hash::from([1; 32]))),
+            );
+            let plan = plan_target(&client, branch(), latest, false)
+                .await
+                .expect("planning the push");
+            let mut target = target(client, latest, &[], vec![]).await;
+            target.plan = plan;
+            let mut collection = TargetCollection {
+                targets: vec![target],
+                requests: vec![],
+                index: Default::default(),
+                lacking: [((linked(), branch()), true)].into(),
+                unbranched: Default::default(),
+            };
+
+            scan_target(&mut collection, 0)
+                .await
+                .expect("scanning the target");
+
+            assert!(collection.requests.is_empty());
+            assert_eq!(collection.unbranched, vec![(linked(), changed())]);
+        }))
+        .await;
     }
 
     /// A revision whose link pins what the remote latest's link pins reaches no linked repository.

@@ -349,8 +349,9 @@ pub struct LoreLinkEntryEventData {
 pub struct LoreLinkInfoEventData {
     /// The link as `LinkEntry` reports it.
     pub entry: LoreLinkEntryEventData,
-    /// Hash of the remote latest revision of the pinned branch, zero when the
-    /// remote was not consulted.
+    /// Hash of the remote latest revision of the branch the link reads, zero when
+    /// the remote was not consulted. Where the linked repository lacks the branch a
+    /// link follows, that is the nearest branch it came from that the repository holds.
     pub remote_revision: Hash,
     /// Staged change to the link itself.
     pub staged_state: LoreLinkStagedState,

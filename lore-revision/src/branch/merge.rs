@@ -1207,18 +1207,28 @@ async fn merge_start_link(
         ..
     } = &chain.innermost;
 
-    let eligible = EligibleLink {
-        link_path: holder_path.to_string(),
-        mount: Some(mount),
-        link_node,
-        link_context: link_context.clone(),
-        link_reference,
-        resolved_branch: link_reference.resolve_branch(chain.owner_branch(current_branch)),
-    };
+    let owner_branch = chain.owner_branch(current_branch);
+    let eligible_link =
+        |link_path: String, mount, link_node, row: state::LinkReference, read| EligibleLink {
+            link_path,
+            mount,
+            link_node,
+            link_context: link_context.clone(),
+            link_reference: row,
+            resolved_branch: row.resolve_branch(owner_branch),
+            read_branch: branch::row_read_branch(&row, owner_branch, read),
+        };
     match link::check_link_merge_eligible(&link_context, &link_reference, branch).await {
         link::LinkMergeEligibility::Eligible => {}
         link::LinkMergeEligibility::Skip => {
-            skip_link(&eligible, LinkMergeSkipReason::Inaccessible);
+            let skipped = eligible_link(
+                holder_path.to_string(),
+                Some(mount),
+                link_node,
+                link_reference,
+                &HashMap::new(),
+            );
+            skip_link(&skipped, LinkMergeSkipReason::Inaccessible);
             return Ok(state.revision());
         }
         link::LinkMergeEligibility::AutoFollowDisabled => {
@@ -1231,7 +1241,8 @@ async fn merge_start_link(
         .holders()
         .map(|(repository, _)| repository.id)
         .collect();
-    let siblings = sibling_rows(holder, holder_state, &link_reference, &eligible.link_path).await?;
+    let link_path_held = holder_path.to_string();
+    let siblings = sibling_rows(holder, holder_state, &link_reference, &link_path_held).await?;
     let holder_mount = Mount::of_link(
         holder,
         holder_state,
@@ -1255,20 +1266,33 @@ async fn merge_start_link(
             path.as_ref(),
         ));
     }
-    let mut eligible = vec![eligible];
-    eligible.extend(
-        siblings
-            .iter()
-            .zip(sibling_mounts)
-            .map(|((row, path, node), mount)| EligibleLink {
-                link_path: path.to_string(),
-                mount,
-                link_node: *node,
-                link_context: link_context.clone(),
-                link_reference: *row,
-                resolved_branch: row.resolve_branch(chain.owner_branch(current_branch)),
-            }),
-    );
+    let tracking =
+        link_reference.is_tracking() || siblings.iter().any(|(row, _, _)| row.is_tracking());
+    let following = if tracking {
+        branch::following_read_branches(holder, owner_branch, [&link_context])
+            .await
+            .forward_with::<MergeError, _>(|| {
+                format!("reading the branch of the link at {link_path}")
+            })?
+    } else {
+        HashMap::new()
+    };
+    let mut eligible = vec![eligible_link(
+        link_path_held,
+        Some(mount),
+        link_node,
+        link_reference,
+        &following,
+    )];
+    for ((row, path, node), mount) in siblings.iter().zip(sibling_mounts) {
+        eligible.push(eligible_link(
+            path.to_string(),
+            mount,
+            *node,
+            *row,
+            &following,
+        ));
+    }
     let mut reached = FirstReaches::new();
     let Some(planned) = plan_link_merges(
         eligible,
@@ -1480,6 +1504,8 @@ struct EligibleLink {
     link_context: Arc<RepositoryContext>,
     link_reference: state::LinkReference,
     resolved_branch: BranchId,
+    /// The branch its repository is merged on ([`branch::row_read_branch`]).
+    read_branch: BranchId,
 }
 
 impl EligibleLink {
@@ -1789,23 +1815,42 @@ async fn enumerate_eligible_links(
                     .await;
                 let eligibility =
                     link::check_link_merge_eligible(&link_context, &link_reference, branch).await;
-                let Ok(path) = RelativePath::from_str(&link_path);
-                let eligible = EligibleLink {
-                    mount: mount.and_then(|mount| mount.spell(&path)),
+                Ok::<_, MergeError>((
                     link_path,
                     link_node,
                     link_context,
                     link_reference,
-                    resolved_branch: link_reference.resolve_branch(current_branch),
-                };
-                Ok::<_, MergeError>((eligible, eligibility))
+                    eligibility,
+                ))
             })
             .collect(),
     )
     .await?;
 
+    let following = branch::following_read_branches(
+        repository,
+        current_branch,
+        checked
+            .iter()
+            .filter(|(_, _, _, row, eligibility)| {
+                row.is_tracking() && matches!(eligibility, link::LinkMergeEligibility::Eligible)
+            })
+            .map(|(_, _, linked, _, _)| linked),
+    )
+    .await
+    .forward::<MergeError>("reading the branches of the links")?;
     let mut eligible_links = Vec::with_capacity(checked.len());
-    for (eligible, eligibility) in checked {
+    for (link_path, link_node, link_context, link_reference, eligibility) in checked {
+        let Ok(path) = RelativePath::from_str(&link_path);
+        let eligible = EligibleLink {
+            mount: mount.and_then(|mount| mount.spell(&path)),
+            link_path,
+            link_node,
+            link_context,
+            link_reference,
+            resolved_branch: link_reference.resolve_branch(current_branch),
+            read_branch: branch::row_read_branch(&link_reference, current_branch, &following),
+        };
         let reason = match eligibility {
             link::LinkMergeEligibility::Eligible => {
                 eligible_links.push(eligible);
@@ -2468,18 +2513,19 @@ async fn plan_link_merges(
             if eligible.mount.is_some() {
                 unmounted_conflicts.retain(|(unmounted, _)| *unmounted != repository);
             }
-            let CheckedLinkMerge { source, .. } =
-                check_link_merge(&eligible, branch, check).await?;
-            if let Some(path) = eligible
-                .mount
-                .clone()
-                .filter(|_| check == LinkCheck::WorkingTree)
-            {
-                mounts
-                    .entry(repository)
-                    .or_default()
-                    .push(Mount { path, source });
-            }
+            check_mount(&eligible, branch, check, &mut mounts).await?;
+            planned_links.push(PlannedLinkMerge {
+                eligible,
+                own: None,
+            });
+            continue;
+        }
+        if let Some(latest) = fast_forward(&eligible, branch, source_latest).await {
+            check_mount(&eligible, branch, check, &mut mounts).await?;
+            reached.entry(repository).or_insert_with(|| FirstReach {
+                merged: Some(latest),
+                ..FirstReach::of(&eligible, holder, None)
+            });
             planned_links.push(PlannedLinkMerge {
                 eligible,
                 own: None,
@@ -2583,6 +2629,49 @@ async fn plan_link_merges(
     Ok(planned_links)
 }
 
+/// Checks the merge of `branch` into `eligible`, a link whose repository another link's merge or a
+/// fast-forward moves, against the working tree, keeping its mount in `mounts`.
+async fn check_mount(
+    eligible: &EligibleLink,
+    branch: BranchId,
+    check: LinkCheck,
+    mounts: &mut HashMap<RepositoryId, Vec<Mount>>,
+) -> Result<(), MergeError> {
+    let CheckedLinkMerge { source, .. } = check_link_merge(eligible, branch, check).await?;
+    if let Some(path) = eligible
+        .mount
+        .clone()
+        .filter(|_| check == LinkCheck::WorkingTree)
+    {
+        mounts
+            .entry(eligible.link_context.id)
+            .or_default()
+            .push(Mount { path, source });
+    }
+    Ok(())
+}
+
+/// `source_latest`, the latest of `branch`, where `eligible`'s repository lacks the branch the link
+/// follows, reads `branch` instead, and its pin is on the history of `source_latest`: the link has
+/// no revisions of its own there, so it moves to `branch`'s latest with no merge revision, and its
+/// branch is made only by a commit. A merge of any other branch merges as any link's does.
+async fn fast_forward(
+    eligible: &EligibleLink,
+    branch: BranchId,
+    source_latest: Hash,
+) -> Option<Hash> {
+    let pin = eligible.link_reference.signature;
+    (eligible.read_branch != eligible.resolved_branch
+        && eligible.read_branch == branch
+        && !source_latest.is_zero()
+        && pin != source_latest
+        && matches!(
+            find::try_is_on_recent_history(&eligible.link_context, source_latest, pin).await,
+            Ok(true)
+        ))
+    .then_some(source_latest)
+}
+
 /// Why `eligible` takes no merge of `branch`, whose latest is `source_latest`, where it takes none.
 async fn link_merge_skip(
     eligible: &EligibleLink,
@@ -2598,7 +2687,7 @@ async fn link_merge_skip(
         &eligible.link_context,
         branch,
         source_latest,
-        eligible.resolved_branch,
+        eligible.read_branch,
         eligible.link_reference.signature,
     )
     .await)
@@ -2648,7 +2737,7 @@ async fn check_link_merge(
     let merge = check_merge(
         &eligible.link_context,
         branch,
-        eligible.resolved_branch,
+        eligible.read_branch,
         eligible.link_reference.signature,
         current.clone(),
         None,

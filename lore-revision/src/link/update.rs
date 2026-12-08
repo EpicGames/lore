@@ -97,11 +97,15 @@ pub(crate) async fn update(
             .await
             .forward_with::<LinkError, _>(unreachable)?
     } else {
-        let link_latest = branch::load_remote_latest(link_remote.clone(), link.id, resolved_branch)
+        let read_branch =
+            branch::link_read_branch(&inner_repository, &link, &link_reference, owner_branch)
+                .await
+                .forward_with::<LinkError, _>(unreachable)?;
+        let link_latest = branch::load_remote_latest(link_remote.clone(), link.id, read_branch)
             .await
             .forward_with::<LinkError, _>(unreachable)?;
 
-        lore_debug!("Using latest {link_latest} of current branch {resolved_branch} as link pin");
+        lore_debug!("Using latest {link_latest} of branch {read_branch} as link pin");
 
         // A zero remote latest, or a walk that cannot decide, updates as before.
         let position = if link_latest.is_zero()
@@ -122,14 +126,14 @@ pub(crate) async fn update(
         let link_revision = match position {
             None | Some(HistoryPosition::OnHistory) => link_latest,
             Some(HistoryPosition::Ahead) => {
-                let branch = branch::display_name(link.clone(), resolved_branch).await;
+                let branch = branch::display_name(link.clone(), read_branch).await;
                 lore_info!(
                     "Link '{link_path}' is ahead of remote branch '{branch}': its pin {current_link_revision} holds revisions not pushed yet. Push to publish them."
                 );
                 current_link_revision
             }
             Some(HistoryPosition::Diverged) => {
-                let branch = branch::display_name(link.clone(), resolved_branch).await;
+                let branch = branch::display_name(link.clone(), read_branch).await;
                 lore_warn!(
                     "Link '{link_path}' and remote branch '{branch}' have diverged: the pin {current_link_revision} holds revisions not pushed, and the remote branch has new ones. Updating would drop the unpushed revisions from the working tree; they stay reachable as {current_link_revision}. To drop them, run `lore --force link update {link_path}`, or pick a revision with `lore link update {link_path} --pin <revision>`."
                 );

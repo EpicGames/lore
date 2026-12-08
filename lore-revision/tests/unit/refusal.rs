@@ -26,6 +26,7 @@ use lore_base::types::Partition;
 use lore_base::types::TypedBytes;
 use lore_error_set::prelude::*;
 use lore_revision::branch;
+use lore_revision::branch::BranchLatestStatus;
 use lore_revision::branch::RemoteLatest;
 use lore_revision::branch::merge::MergeIntoOptions;
 use lore_revision::branch::push::MountPolicy;
@@ -34,6 +35,7 @@ use lore_revision::branch::push::collect_targets;
 use lore_revision::branch::resolve_remote_latest;
 use lore_revision::commit;
 use lore_revision::commit::CommitOptions;
+use lore_revision::commit::LinkCommits;
 use lore_revision::file::audit::AuditError;
 use lore_revision::file::audit::LoreFileAuditOutcome;
 use lore_revision::file::audit::Reachability;
@@ -52,6 +54,7 @@ use lore_revision::file::stage;
 use lore_revision::file::write;
 use lore_revision::file::write::WriteFileOptions;
 use lore_revision::instance::InstanceId;
+use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::layer;
 use lore_revision::layer::Layer;
@@ -107,6 +110,7 @@ use crate::helper::path_arguments;
 use crate::helper::relative_path;
 use crate::helper::setup_test_execution;
 use crate::helper::stage_paths;
+use crate::helper::test_execution_with;
 use crate::helper::test_file_write;
 use crate::helper::test_repository_create_with_remote;
 use crate::helper::test_store_create;
@@ -637,6 +641,132 @@ async fn a_remote_latest_query_tells_a_missing_branch_from_a_failed_query() {
     .await;
 }
 
+/// Whether a repository holds a branch it holds no copy of is the remote's answer: its not-found
+/// reads as absent, and a lost connection or a refusal fails. A repository with no remote to ask
+/// holds what it holds locally.
+#[tokio::test]
+async fn holding_a_branch_reads_only_the_remotes_not_found_as_absent() {
+    Box::pin(with_execution(async {
+        let repository = RepositoryId::from(uuid::Uuid::now_v7());
+        let branch = BranchId::from([1; 16]);
+        let holds = async |answer| {
+            let remote = Connection::detached_revision(
+                Vec::new(),
+                Ok(()),
+                repository,
+                Arc::new(RefusingRevision {
+                    answer,
+                    ..RefusingRevision::default()
+                }),
+            );
+            let context = context_with_remote(repository, RemoteState::Connected(remote)).await;
+            branch::holds(&context, branch).await
+        };
+
+        assert!(!holds(BranchQueryAnswer::NotFound).await.unwrap());
+        let lost = holds(BranchQueryAnswer::Disconnected)
+            .await
+            .expect_err("a lost connection is no missing branch");
+        assert!(lost.is_disconnected(), "{lost}");
+        let refused = holds(BranchQueryAnswer::Refusal)
+            .await
+            .expect_err("a refusal is no missing branch");
+        assert!(lore_base::error::is_refusal(&refused), "{refused}");
+        let unconnected = context_with_remote(repository, RemoteState::Offline).await;
+        assert!(!branch::holds(&unconnected, branch).await.unwrap());
+    }))
+    .await;
+}
+
+/// A commit through a link makes the branch the link follows in a linked repository that lacks it,
+/// under the name the repository holding the link gives it, and a failed commit takes it back unless
+/// another commit moved it since. Nothing is made in a dry run, nor where the repository holding the
+/// link lacks the branch too.
+#[tokio::test]
+async fn a_commit_through_a_link_makes_the_followed_branch_and_a_failed_one_takes_it_back() {
+    Box::pin(with_execution(async {
+        let (holder, _tempdir) = committed_repository("", &[]).await;
+        let (pin, branch) = lore_revision::instance::load_current_anchor_boxed(&holder)
+            .await
+            .expect("loading the current anchor");
+        let linked = context_with_remote(
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            RemoteState::Offline,
+        )
+        .await;
+
+        let dry_run = LORE_CONTEXT
+            .scope(
+                test_execution_with(LoreGlobalArgs {
+                    dry_run: 1,
+                    ..LoreGlobalArgs::default()
+                }),
+                branch::make_followed_branch(&holder, &linked, branch, pin),
+            )
+            .await
+            .expect("a dry run makes nothing");
+        assert!(!dry_run);
+        assert!(
+            !branch::make_followed_branch(&holder, &linked, BranchId::from([2; 16]), pin)
+                .await
+                .expect("a branch the holder lacks is made nowhere")
+        );
+
+        assert!(
+            branch::make_followed_branch(&holder, &linked, branch, pin)
+                .await
+                .expect("the branch is made where the linked repository lacks it")
+        );
+        let made = branch::metadata_local(linked.clone(), branch)
+            .await
+            .expect("the branch was made in the linked repository");
+        let held = branch::metadata_local(holder.clone(), branch)
+            .await
+            .expect("the holder holds the branch");
+        assert_eq!(branch::name(&made).unwrap(), branch::name(&held).unwrap());
+        assert_eq!(
+            branch::load_latest(linked.clone(), branch).await.unwrap(),
+            pin
+        );
+
+        let other = Hash::from([7; 32]);
+        let move_latest = async |from, to| {
+            branch::store_latest(
+                linked.clone(),
+                branch,
+                from,
+                to,
+                BranchLatestStatus::Divergent,
+            )
+            .await
+            .expect("moving the made branch");
+        };
+        let roll_back = async || {
+            let link_commits = LinkCommits::default();
+            link_commits.record_made(linked.clone(), branch, pin);
+            link_commits.roll_back().await;
+        };
+
+        move_latest(pin, other).await;
+        roll_back().await;
+        assert_eq!(
+            branch::load_latest(linked.clone(), branch).await.unwrap(),
+            other
+        );
+        branch::metadata_local(linked.clone(), branch)
+            .await
+            .expect("a branch another commit moved is left");
+
+        move_latest(other, pin).await;
+        roll_back().await;
+        let taken_back = branch::metadata_local(linked.clone(), branch)
+            .await
+            .expect_err("the branch was taken back");
+        assert!(taken_back.is_branch_not_found(), "{taken_back}");
+    }))
+    .await;
+}
+
 /// The remote latest query reports a refusal of the caller's login, at the connect or at the query,
 /// as one, and a refusal of access to the repository as unauthorized only.
 #[tokio::test]
@@ -957,14 +1087,14 @@ async fn creating_a_branch_the_remote_refuses_writes_nothing() {
 
 /// A create makes the new branch in each linked repository, once the instance's own lookups are
 /// answered. A linked repository the remote refuses the caller is skipped, and its link keeps its
-/// pin and the branch it followed.
+/// pin, following the new branch.
 #[tokio::test]
 async fn creating_a_branch_skips_a_linked_repository_that_refuses_it() {
     Box::pin(with_execution(async {
         let (instance, _linked, _tempdir, protocol, _remote) = served_committed_instance().await;
         // The create reads the pinned revision for nested links before it asks the linked
         // repository for the branch, so the link pins a revision the instance holds.
-        let (revision, branch) = lore_revision::instance::load_current_anchor_boxed(&instance)
+        let (revision, _branch) = lore_revision::instance::load_current_anchor_boxed(&instance)
             .await
             .expect("loading the current anchor");
         let linked = state_linking(&instance, revision).await;
@@ -991,15 +1121,9 @@ async fn creating_a_branch_skips_a_linked_repository_that_refuses_it() {
             .await
             .expect("listing the links")
             .into_iter()
-            .map(|link| {
-                (
-                    link.repository,
-                    link.signature,
-                    link.resolve_branch(BranchId::default()),
-                )
-            })
+            .map(|link| (link.repository, link.signature, link.is_tracking()))
             .collect();
-        assert_eq!(pins, [(linked_repository(), revision, branch)]);
+        assert_eq!(pins, [(linked_repository(), revision, true)]);
     }))
     .await;
 }

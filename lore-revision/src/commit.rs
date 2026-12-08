@@ -1449,13 +1449,6 @@ async fn commit_link_only_moving(
     )
     .await?;
     let link_base = link_branch_base(&link_state_staged, based_on);
-    let link_previous = latest_to_replace(
-        &link_repository,
-        link_branch,
-        &link_state_staged,
-        &link_path_rel,
-    )
-    .await?;
     let link_state_current = State::deserialize(link_repository.clone(), link_base)
         .await
         .forward_with::<CommitError, _>(|| {
@@ -1487,6 +1480,36 @@ async fn commit_link_only_moving(
     )
     .await?;
 
+    for (i, level) in chain.levels.iter().enumerate() {
+        if level.stored_branch.is_zero() {
+            let (child_state, child_repository) = chain.child_at(i);
+            make_followed_branch(
+                &level.repository,
+                &child_repository,
+                level.branch,
+                &child_state,
+                link_commits,
+            )
+            .await?;
+        }
+    }
+    if resolved_staged.link_reference.is_tracking() {
+        make_followed_branch(
+            &owner_repository,
+            &link_repository,
+            link_branch,
+            &link_state_staged,
+            link_commits,
+        )
+        .await?;
+    }
+    let link_previous = latest_to_replace(
+        &link_repository,
+        link_branch,
+        &link_state_staged,
+        &link_path_rel,
+    )
+    .await?;
     let link_built_on = link_state_staged.committed_revision();
     let metadata = build_commit_metadata(
         link_repository.clone(),
@@ -3687,6 +3710,9 @@ pub(crate) struct LinkCommits {
     >,
     /// Each linked branch the commit moved, in the order it moved them.
     moved: parking_lot::Mutex<Vec<MovedLinkBranch>>,
+    /// Each branch the commit made in a linked repository for a link following it, with the pin it
+    /// made it at.
+    made: parking_lot::Mutex<Vec<(Arc<RepositoryContext>, BranchId, Hash)>>,
 }
 
 /// A linked branch a commit moved from `previous` to `signature`, with whether its latest was
@@ -3721,6 +3747,12 @@ impl LinkCommits {
         self.moved.lock().push(moved);
     }
 
+    /// Records `branch`, which the commit made in `linked` at `pin` for a link following it.
+    #[lore_macro::test_pub]
+    pub(crate) fn record_made(&self, linked: Arc<RepositoryContext>, branch: BranchId, pin: Hash) {
+        self.made.lock().push((linked, branch, pin));
+    }
+
     /// [`Self::roll_back`], unless the failed commit published `published`, its revision, as the
     /// latest of `branch` of `repository`.
     #[lore_macro::test_pub]
@@ -3739,7 +3771,7 @@ impl LinkCommits {
     /// Moves each linked branch the commit moved back to the latest it replaced, newest first,
     /// with the latest status it had, for a commit that fails before it publishes the revision
     /// pinning them: a push would otherwise publish revisions no parent pins. A branch moved since
-    /// is left where it is.
+    /// is left where it is. Then takes back each branch the commit made for a link following it.
     #[lore_macro::test_pub]
     pub(crate) async fn roll_back(&self) {
         let moved = std::mem::take(&mut *self.moved.lock());
@@ -3773,6 +3805,10 @@ impl LinkCommits {
                     moved.signature
                 ),
             }
+        }
+        let made = std::mem::take(&mut *self.made.lock());
+        for (linked, branch, pin) in made {
+            branch::take_back_followed_branch(&linked, branch, pin).await;
         }
     }
 }
@@ -6960,6 +6996,16 @@ async fn commit_link_node(
                     branch_id,
                     link_messages.get(relative_path.as_str()),
                 )?;
+                if link_reference.is_tracking() {
+                    make_followed_branch(
+                        &repository,
+                        &link_repository,
+                        branch_id,
+                        &link_state,
+                        &link_commits,
+                    )
+                    .await?;
+                }
                 let (link_latest, link_node_id) = commit_link(
                     operation,
                     link_repository.clone(),
@@ -7217,6 +7263,29 @@ async fn latest_to_replace(
         return Err(advanced);
     }
     Ok(latest)
+}
+
+/// Makes `branch` in `linked` for a commit through a link following it that `holder` holds, where
+/// `state`, the link's staged state, is not committed yet ([`branch::make_followed_branch`]),
+/// recording it in `link_commits`, which takes it back where the commit fails.
+async fn make_followed_branch(
+    holder: &Arc<RepositoryContext>,
+    linked: &Arc<RepositoryContext>,
+    branch: BranchId,
+    state: &State,
+    link_commits: &LinkCommits,
+) -> Result<(), CommitError> {
+    if state.revision_number() != 0 {
+        return Ok(());
+    }
+    let pin = state.committed_revision();
+    if branch::make_followed_branch(holder, linked, branch, pin)
+        .await
+        .forward::<CommitError>("making the branch the link follows")?
+    {
+        link_commits.record_made(linked.clone(), branch, pin);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

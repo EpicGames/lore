@@ -47,6 +47,7 @@ use crate::immutable;
 use crate::interface::LoreGlobalArgs;
 use crate::interface::LoreString;
 use crate::layer;
+use crate::link;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Fragment;
@@ -702,7 +703,7 @@ pub async fn push_branch(
 /// links few repositories, so they are asked one after another.
 #[lore_macro::test_pub]
 async fn check_links_on_remote(target: &PushTarget) -> Result<(), PushError> {
-    let mut linked: Vec<(RepositoryId, Hash)> = target
+    let linked: Vec<(RepositoryId, Hash)> = target
         .plan
         .revisions
         .iter()
@@ -710,19 +711,34 @@ async fn check_links_on_remote(target: &PushTarget) -> Result<(), PushError> {
         .map(|link| (link.repository, link.signature))
         .filter(|pin| !pin.1.is_zero() && !target.plan.held_links.contains(pin))
         .collect();
+    check_pins_on_remote(
+        &target.repository,
+        linked,
+        target.plan.remote.environment.max_query_batch(),
+    )
+    .await
+}
+
+/// Fails the push where the remote lacks one of the revisions `linked` names, of the repository it
+/// pairs it with, or refuses the caller that repository, asking about each repository's once, in
+/// queries of `max_query_batch`, through the storage sessions of its context from `repository`.
+async fn check_pins_on_remote(
+    repository: &Arc<RepositoryContext>,
+    mut linked: Vec<(RepositoryId, Hash)>,
+    max_query_batch: Option<usize>,
+) -> Result<(), PushError> {
     linked.sort_unstable();
     linked.dedup();
-    let max_query_batch = target.plan.remote.environment.max_query_batch();
     for revisions in linked.chunk_by(|left, right| left.0 == right.0) {
-        let repository = revisions[0].0;
-        let link_repository = target.repository.to_link_context(repository).await;
+        let repository_id = revisions[0].0;
+        let link_repository = repository.to_link_context(repository_id).await;
         let session = immutable::pooled_session(
             &link_repository,
             execution_context().globals().correlation_id.as_str(),
         )
         .await
         .forward_with::<PushError, _>(|| {
-            format!("opening a storage session on linked repository {repository}")
+            format!("opening a storage session on linked repository {repository_id}")
         })?;
         let addresses = revisions
             .iter()
@@ -731,11 +747,11 @@ async fn check_links_on_remote(target: &PushTarget) -> Result<(), PushError> {
         let queried = push_query(session, addresses, max_query_batch, &PushStats::new(false))
             .await
             .forward_with::<PushError, _>(|| {
-                format!("querying linked repository {repository} for the revisions linked")
+                format!("querying linked repository {repository_id} for the revisions linked")
             })?;
         if let Some(missing) = absent_linked_revision(&queried) {
             return Err(PushError::from(RevisionNotFound {
-                revision: format!("{repository}@{missing}"),
+                revision: format!("{repository_id}@{missing}"),
             }));
         }
     }
@@ -878,6 +894,12 @@ struct TargetCollection {
     /// The targets to plan in the next round, numbered on from `targets`.
     requests: Vec<TargetRequest>,
     index: HashMap<(RepositoryId, BranchId), usize>,
+    /// Whether each linked repository lacks the branch links following a branch to it resolve to,
+    /// by repository and branch.
+    lacking: HashMap<(RepositoryId, BranchId), bool>,
+    /// The pins of links whose repository lacks the branch they follow, which no target pushes:
+    /// the remote must hold them already.
+    unbranched: Vec<(RepositoryId, Hash)>,
 }
 
 /// The targets a push of `branch` of `repository` at `local_latest` reaches, with the order each
@@ -928,6 +950,8 @@ async fn collect_targets(
         targets: vec![],
         requests,
         index,
+        lacking: HashMap::new(),
+        unbranched: Vec::new(),
     };
 
     plan_requests(&mut collection, run.force).await?;
@@ -945,7 +969,7 @@ async fn collect_targets(
         for target in 0..collection.targets.len() {
             if collection.targets[target].scanned < collection.targets[target].plan.revisions.len()
             {
-                scan_target(&mut collection, target).await;
+                scan_target(&mut collection, target).await?;
                 scanned = true;
             }
         }
@@ -953,6 +977,14 @@ async fn collect_targets(
             break;
         }
         plan_requests(&mut collection, run.force).await?;
+    }
+    if let Some(root) = collection.targets.first() {
+        check_pins_on_remote(
+            &root.repository,
+            std::mem::take(&mut collection.unbranched),
+            root.plan.remote.environment.max_query_batch(),
+        )
+        .await?;
     }
 
     Ok(order_targets(collection.targets))
@@ -1245,9 +1277,10 @@ async fn upload_line(
 /// to the target of the branch it resolves to, leaving out the pins the plan holds.
 ///
 /// Newest first, a target is requested at the newest revision linked, so that the older ones are
-/// in its plan rather than placed against it.
+/// in its plan rather than placed against it. Fails where a linked repository can't say whether it
+/// holds the branch a link follows, other than by refusing the caller.
 #[lore_macro::test_pub]
-async fn scan_target(collection: &mut TargetCollection, target: usize) {
+async fn scan_target(collection: &mut TargetCollection, target: usize) -> Result<(), PushError> {
     let scanning = &mut collection.targets[target];
     let branch = scanning.branch;
     let start = scanning.scanned;
@@ -1267,8 +1300,15 @@ async fn scan_target(collection: &mut TargetCollection, target: usize) {
         })
         .collect();
 
+    collection.ask_lacking(target, &links, branch).await?;
     for (holder, link) in links {
         let link_branch = link.resolve_branch(branch);
+        if collection.lacks(&link, link_branch) {
+            collection
+                .unbranched
+                .push((link.repository, link.signature));
+            continue;
+        }
         let linked = join_target(
             collection,
             target,
@@ -1285,6 +1325,7 @@ async fn scan_target(collection: &mut TargetCollection, target: usize) {
                 .push((linked, link.signature));
         }
     }
+    Ok(())
 }
 
 /// The links `state` holds. A revision pushed without its links names revisions the peer may not
@@ -1323,6 +1364,55 @@ async fn read_target_revision(
 }
 
 impl TargetCollection {
+    /// Asks each repository a tracking link of `links`, held by `target`, follows `branch` in
+    /// whether it holds the branch, where not asked before ([`Self::lacks`]),
+    /// [`link::MAX_CONCURRENT_LINK_TASKS`] repositories at once. A repository that refuses the
+    /// caller is pushed to as any other, so the refusal of its push names the link. Fails with the
+    /// first other lookup that fails.
+    async fn ask_lacking(
+        &mut self,
+        target: usize,
+        links: &[(Hash, LinkReference)],
+        branch: BranchId,
+    ) -> Result<(), PushError> {
+        let mut asked = HashSet::new();
+        let keys: Vec<(RepositoryId, BranchId)> = links
+            .iter()
+            .filter(|(_, link)| link.is_tracking())
+            .map(|(_, link)| (link.repository, link.resolve_branch(branch)))
+            .filter(|key| !self.lacking.contains_key(key) && asked.insert(*key))
+            .collect();
+        let repository = self.repository(target);
+        let answers = link::try_join_links(
+            keys.iter()
+                .map(|&(linked, branch)| async move {
+                    let linked_context = repository.to_link_context(linked).await;
+                    match branch::holds(&linked_context, branch).await {
+                        Err(err) if is_refusal(&err) => Ok(false),
+                        held => held.map(|held| !held),
+                    }
+                    .forward_with::<PushError, _>(|| {
+                        format!("checking whether linked repository {linked} holds branch {branch}")
+                    })
+                })
+                .collect(),
+        )
+        .await?;
+        self.lacking.extend(keys.into_iter().zip(answers));
+        Ok(())
+    }
+
+    /// Whether `link` follows `branch` in a repository that lacks it, as [`Self::ask_lacking`]
+    /// found, so its pin is no revision of a branch the push publishes there.
+    fn lacks(&self, link: &LinkReference, branch: BranchId) -> bool {
+        link.is_tracking()
+            && self
+                .lacking
+                .get(&(link.repository, branch))
+                .copied()
+                .unwrap_or(false)
+    }
+
     fn repository(&self, target: usize) -> &Arc<RepositoryContext> {
         match self.targets.get(target) {
             Some(pushed) => &pushed.repository,
@@ -3371,14 +3461,23 @@ async fn failed_push(err: PushError, targets: &[PushTarget], target: usize) -> (
 
 /// The error and the line reporting a push of `repository` to `branch`, mounted as `mount`, that
 /// failed with `err`, naming the link or layer: its mount path, repository and branch. A link push
-/// [`Divergent`] refused fails as [`LinkDivergent`].
+/// [`Divergent`] refused fails as [`LinkDivergent`]. A link push refused the caller names the
+/// linked repository alone, never the link's path or branch.
 async fn failed_mount_push(
-    err: PushError,
+    mut err: PushError,
     targets: &[PushTarget],
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
     mount: Option<&Mount>,
 ) -> (PushError, String) {
+    if repository.is_link() && is_refusal(&err) {
+        err.push_context(crate::link::unreachable(repository.id));
+        let line = format!(
+            "Failed to push to linked repository {}: {err}",
+            repository.id
+        );
+        return (err, line);
+    }
     let Some(name) = mount_name(targets, repository, branch, mount).await else {
         let line = err.to_string();
         return (err, line);
@@ -3397,10 +3496,6 @@ async fn failed_mount_push(
             PushError::LinkDivergent(divergent.chain_err_from(err, &context)),
             line,
         );
-    }
-    let mut err = err;
-    if repository.is_link() && is_refusal(&err) {
-        err.push_context(crate::link::unreachable(repository.id));
     }
     let line = format!(
         "Failed to push the {} at {} (branch {}): {err}",
