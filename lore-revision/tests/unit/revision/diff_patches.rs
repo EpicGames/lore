@@ -837,6 +837,46 @@ async fn a_patch_whose_side_read_fails_fails_the_diff() {
     .await;
 }
 
+/// A revision diff whose walk cannot read a node block, here one the instance no longer holds
+/// while offline, fails with the read's error. A diff limited to paths whose lookup reads that
+/// block fails the same way, rather than taking a path it cannot look up for absent.
+#[tokio::test]
+async fn a_diff_whose_tree_read_fails_fails_with_the_read_error() {
+    run("tree_read_fails", &["seed.txt"], async |instance| {
+        let base = current(&instance).await;
+        for index in 0..BLOCK_NODE_COUNT {
+            write(&instance, &format!("dir/{index}"), "text\n");
+        }
+        let filled = stage_and_commit(&instance, &instance.path, "Filled").await;
+        let (blocks, _file_metadata) = revision_state(&instance, filled)
+            .await
+            .block_address_lists(instance.repository.clone())
+            .await
+            .expect("the block address lists are held locally");
+        drop_fragment(&instance.repository, blocks.as_type_slice::<Hash>()[1]).await;
+
+        let err = revision::diff::diff_boxed(instance.repository.clone(), base, filled, None)
+            .await
+            .expect_err("the read of the node block the instance lacks fails the diff");
+        assert!(err.is_address_not_found(), "{err:?}");
+
+        let files: Vec<String> = (0..BLOCK_NODE_COUNT)
+            .map(|index| format!("dir/{index}"))
+            .collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let err = revision::diff::diff_boxed(
+            instance.repository.clone(),
+            base,
+            filled,
+            Some(relative_paths(&files)),
+        )
+        .await
+        .expect_err("the lookup of a path in the node block the instance lacks fails the diff");
+        assert!(err.is_address_not_found(), "{err:?}");
+    })
+    .await;
+}
+
 const PINNED_TREE: [&str; 10] = [
     "clean.txt",
     "conflict.txt",

@@ -10,8 +10,17 @@ use tokio::task::JoinSet;
 
 use crate::change;
 use crate::change::NodeChange;
+use crate::errors::AddressNotFound;
 use crate::errors::Cancelled;
+use crate::errors::Disconnected;
 use crate::errors::InvalidArguments;
+use crate::errors::Maintenance;
+use crate::errors::NoRemote;
+use crate::errors::NotAuthenticated;
+use crate::errors::NotAuthorized;
+use crate::errors::NotConnected;
+use crate::errors::NotFound;
+use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
@@ -28,8 +37,17 @@ use crate::util::path::RelativePath;
 
 #[error_set]
 pub enum DiffError {
+    AddressNotFound,
     Cancelled,
+    Disconnected,
     InvalidArguments,
+    Maintenance,
+    NoRemote,
+    NotAuthenticated,
+    NotAuthorized,
+    NotConnected,
+    NotFound,
+    PayloadNotFound,
     SlowDown,
 }
 

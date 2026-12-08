@@ -9506,6 +9506,10 @@ async fn scoped_roots(
 /// A diff of the whole trees fetches the node blocks they differ in ahead of
 /// its walk where the walk reads them (`may_warm_differing_blocks`), and
 /// answers once the fetches in flight when its walk ended have ended.
+///
+/// A diff limited to `path` takes a side that does not hold the path as
+/// holding nothing there, and fails where the lookup of the path fails
+/// otherwise, such as a read of a node block.
 #[allow(clippy::too_many_arguments)]
 pub async fn diff(
     repository_from: Arc<RepositoryContext>,
@@ -9518,18 +9522,20 @@ pub async fn diff(
     filter_mode: FilterMode,
 ) -> Result<DiffWalkStats, StateError> {
     if let Some(path) = path {
-        let (from_node, (repository_from, state_from)) = state_from
-            .locate_node(repository_from.clone(), path.as_str())
-            .await
-            .unwrap_or_default()
-            .held((repository_from, state_from))
-            .into_parts();
-        let (to_node, (repository_to, state_to)) = state_to
-            .locate_node(repository_to.clone(), path.as_str())
-            .await
-            .unwrap_or_default()
-            .held((repository_to, state_to))
-            .into_parts();
+        let (from_node, (repository_from, state_from)) = found_or_absent(
+            state_from
+                .locate_node(repository_from.clone(), path.as_str())
+                .await,
+        )?
+        .held((repository_from, state_from))
+        .into_parts();
+        let (to_node, (repository_to, state_to)) = found_or_absent(
+            state_to
+                .locate_node(repository_to.clone(), path.as_str())
+                .await,
+        )?
+        .held((repository_to, state_to))
+        .into_parts();
 
         let from = node_change_state(&repository_from, &state_from, from_node, path.clone()).await;
         let to = node_change_state(&repository_to, &state_to, to_node, path.clone()).await;
@@ -9547,6 +9553,15 @@ pub async fn diff(
             filter_mode,
         )
         .await
+    }
+}
+
+/// `found`, or the node found nowhere where the tree searched does not hold the path. Any other
+/// failure of the lookup, such as a read of a node block, stands.
+fn found_or_absent(found: Result<FoundNode, StateError>) -> Result<FoundNode, StateError> {
+    match found {
+        Err(err) if err.is_node_not_found() => Ok(FoundNode::default()),
+        found => found,
     }
 }
 
