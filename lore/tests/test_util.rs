@@ -150,6 +150,14 @@ impl Replier {
                         Calls::Answered { replies, framed } => (replies, *framed),
                         Calls::Refused => {
                             answered.fetch_add(1, Ordering::SeqCst);
+                            // The call is read before the refusal is written, so that the
+                            // connection closes with none of the client's data unread. Windows
+                            // resets a connection closed with data unread, and the client can
+                            // then fail to read all of the refusal.
+                            let _ = lore::remote::message::blocking_read_message::<
+                                lore::remote::message::MessageToServer,
+                                _,
+                            >(stream.reader());
                             let _ = lore::remote::message::write_refusal(
                                 stream.writer(),
                                 "the Lore service is of another build",
@@ -247,4 +255,64 @@ pub async fn hold_store(store: &std::path::Path) -> lore_base::fs::lock::FSLock 
 #[allow(dead_code)]
 pub fn listed_path(store: &std::path::Path) -> String {
     lore_revision::util::path::clean(store.display().to_string())
+}
+
+/// An event a callback received, reduced to what a caller reads from it. It is a `Complete`, an
+/// `End`, or an event of another kind after the first `End`.
+#[allow(dead_code)]
+#[derive(Debug, PartialEq)]
+pub enum Delivered {
+    Complete {
+        status: i32,
+        error_code: i32,
+        has_message: bool,
+        has_trace: bool,
+    },
+    End,
+    AfterEnd,
+}
+
+/// Reduces the events a callback receives, given in the order it receives them, to
+/// [`Delivered`].
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct Classifier {
+    ended: bool,
+}
+
+#[allow(dead_code)]
+impl Classifier {
+    /// `event` as a [`Delivered`], where `event` is a `Complete`, an `End`, or an event after the
+    /// first `End` given to this classifier. `None` for any other event.
+    pub fn classify(&mut self, event: &lore_revision::event::LoreEvent) -> Option<Delivered> {
+        use lore_revision::event::LoreEvent;
+        let delivered = match event {
+            LoreEvent::Complete(data) => Delivered::Complete {
+                status: data.status,
+                error_code: data.error.error_code,
+                has_message: !data.error.message.is_empty(),
+                has_trace: !data.error.trace_locations.as_slice().is_empty(),
+            },
+            LoreEvent::End(_) => Delivered::End,
+            _ if self.ended => Delivered::AfterEnd,
+            _ => return None,
+        };
+        self.ended |= delivered == Delivered::End;
+        Some(delivered)
+    }
+}
+
+/// What a call that failed with `code` delivers: one `Complete` carrying the code and the detail,
+/// then `End`.
+#[allow(dead_code)]
+pub fn failed_with(code: i32) -> [Delivered; 2] {
+    [
+        Delivered::Complete {
+            status: code,
+            error_code: code,
+            has_message: true,
+            has_trace: true,
+        },
+        Delivered::End,
+    ]
 }

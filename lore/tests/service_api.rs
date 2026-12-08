@@ -9,12 +9,14 @@
 //! What is here is the settings, the decision they feed, a stop with nothing to
 //! stop, and the error a relayed call fails with when no service can be reached.
 //! It also runs the service in this process with `service::run` and ends it with
-//! `service::quit`, which only a Rust embedder can do. Starting a service as a
-//! separate process, and stopping one, stay with the smoke suite.
+//! `service::quit`, which only a Rust embedder can do. Starting the service
+//! from its executable, and stopping it from the CLI, stay with the smoke
+//! suite. One test relays calls to a service that runs in a child of this binary.
 //!
-//! One process, so `LORE_GLOBAL_PATH`, the socket and the process-wide decision
-//! are shared: every test is `#[serial]`, and each sets the settings it depends
-//! on rather than inheriting them from whichever ran first.
+//! The tests share one process, so they share `LORE_GLOBAL_PATH`, the socket and
+//! the process-wide decision. Every test that changes them is `#[serial]`, and
+//! each sets the settings it depends on rather than inheriting them from
+//! whichever ran first.
 #![allow(clippy::disallowed_methods)]
 
 mod test_util;
@@ -56,11 +58,14 @@ mod tests {
     use rand::distr::SampleString;
     use serial_test::serial;
 
+    use super::test_util::Classifier;
+    use super::test_util::Delivered;
     use super::test_util::Replier;
     use super::test_util::TempDir;
+    use super::test_util::failed_with;
 
-    /// Names the executable for one call, which is what these tests set rather
-    /// than writing the config the machine shares.
+    /// Names the executable a service is started from. It takes precedence over the global config's
+    /// `[service] executable`.
     const EXECUTABLE_VAR: &str = "LORE_SERVICE_EXECUTABLE";
 
     /// Bound on reporting a service that exited instead of listening. Above the
@@ -74,10 +79,10 @@ mod tests {
     ///
     /// `stop` connects to whatever is listening whether or not calls relay, so
     /// turning relaying off is no protection from it: on the default per-user
-    /// socket this target would stop a developer's service and report success.
-    /// `.cargo/config.toml` moves everything cargo runs off that socket already;
-    /// this makes the name unique so that two runs of this target at once do not
-    /// stop each other's.
+    /// socket, a `stop` from a test would stop a developer's service and report
+    /// success. `.cargo/config.toml` moves everything cargo runs off that socket
+    /// already. This name is unique to the test process and its children. Two test
+    /// binaries that run at once do not stop each other's service.
     ///
     /// Nothing is left behind to clean up: the tests that run a service end it
     /// before they finish, and a name no service ever bound has no socket to
@@ -87,18 +92,14 @@ mod tests {
             "lore_service-api-test-{}",
             Alphanumeric.sample_string(&mut rand::rng(), 12)
         );
-        // Safety: runs once, under the `#[serial]` lock every test in this target
-        // holds, before that test makes any call.
+        // Safety: runs once, before the calling test makes any call. That test holds
+        // the `#[serial]` lock.
         unsafe { std::env::set_var(lore::remote::LORE_SERVICE_SOCKET_VAR, &name) };
         name
     });
 
-    /// Names this process's own socket, returning it, having set it.
-    ///
-    /// Separate from reading it back so the setting happens first: forcing
-    /// [`SOCKET_NAME`] is what sets the variable, and doing that inside an
-    /// assertion left the first test to run comparing against the name the
-    /// variable held before it was forced.
+    /// Sets this process's socket name and returns it. [`machine_settings`] calls it before reading
+    /// the name back.
     fn use_a_socket_of_our_own() -> &'static str {
         SOCKET_NAME.as_str()
     }
@@ -142,7 +143,7 @@ mod tests {
     fn machine_settings(prefix: &str) -> TempDir {
         let ours = use_a_socket_of_our_own();
         let directory = TempDir::new_in(&SCRATCH, prefix);
-        // Safety: `#[serial]` on every test in this target, and the runtime is
+        // Safety: the calling test holds the `#[serial]` lock, and the runtime is
         // not reading the environment concurrently.
         unsafe {
             std::env::set_var("LORE_GLOBAL_PATH", directory.path());
@@ -152,13 +153,13 @@ mod tests {
             std::env::remove_var(EXECUTABLE_VAR);
         }
 
-        // Asserted rather than assumed, and asserted before any call: a name that
-        // did not take effect leaves every test here pointed at the machine's
-        // service, where the one that stops a service would end it.
+        // Asserted before any call. A name that did not take effect leaves this
+        // process on the machine's socket, where a `stop` would end the machine's
+        // service.
         assert_eq!(
             lore::remote::service_socket_name(),
             ours,
-            "this target must act on a socket of its own"
+            "this test process must act on a socket of its own"
         );
         directory
     }
@@ -272,59 +273,112 @@ mod tests {
         (collected, callback)
     }
 
-    /// An event a C callback received, reduced to what a caller reads from it.
-    #[derive(Debug, PartialEq)]
-    enum Delivered {
-        Complete {
-            status: i32,
-            error_code: i32,
-            has_message: bool,
-            has_trace: bool,
-        },
-        End,
+    /// Where [`record`] sends what it records, and the [`Classifier`] it gives each event to.
+    struct Recording {
+        sender: mpsc::Sender<Delivered>,
+        classifier: Classifier,
     }
 
-    /// Where [`record`] sends what it receives. Set by [`delivered`], which the
-    /// `#[serial]` lock every test here holds keeps to one caller at a time.
-    static RECORDED: Mutex<Option<mpsc::Sender<Delivered>>> = Mutex::new(None);
+    /// The [`Recording`] that [`record`] uses. `record` does nothing while it is `None`.
+    /// [`recording`] sets it. Every test that records through [`delivered`] or
+    /// [`delivered_asynchronously`] holds the `#[serial]` lock, so no two tests record at once.
+    static RECORDED: Mutex<Option<Recording>> = Mutex::new(None);
 
+    /// Records every `Complete` and `End`, and every event after the first `End`.
     unsafe extern "C" fn record(event: &LoreEvent, _user_context: u64) {
-        let delivered = match event {
-            LoreEvent::Complete(data) => Delivered::Complete {
-                status: data.status,
-                error_code: data.error.error_code,
-                has_message: !data.error.message.is_empty(),
-                has_trace: !data.error.trace_locations.as_slice().is_empty(),
-            },
-            LoreEvent::End(_) => Delivered::End,
-            _ => return,
+        let mut recorded = RECORDED.lock().expect("the recording lock is not poisoned");
+        let Some(recording) = recorded.as_mut() else {
+            return;
         };
-        if let Some(sender) = RECORDED
-            .lock()
-            .expect("the sender lock is not poisoned")
-            .as_ref()
-        {
-            let _ = sender.send(delivered);
-        }
+        let Some(delivered) = recording.classifier.classify(event) else {
+            return;
+        };
+        let _ = recording.sender.send(delivered);
     }
 
-    /// Runs `call` with a C callback and returns what the callback received, up
-    /// to and including `End`.
-    fn delivered(call: impl FnOnce(LoreEventCallbackConfig)) -> Vec<Delivered> {
-        delivered_and_after(call).0
-    }
-
-    /// [`delivered`], with the receiver of whatever the callback receives after `End`.
-    fn delivered_and_after(
-        call: impl FnOnce(LoreEventCallbackConfig),
-    ) -> (Vec<Delivered>, mpsc::Receiver<Delivered>) {
+    /// Runs `call` with [`record`] as its C callback, and returns the receiver of what the
+    /// callback receives.
+    fn recording(call: impl FnOnce(LoreEventCallbackConfig)) -> mpsc::Receiver<Delivered> {
         let (sender, receiver) = mpsc::channel();
-        *RECORDED.lock().expect("the sender lock is not poisoned") = Some(sender);
+        *RECORDED.lock().expect("the recording lock is not poisoned") = Some(Recording {
+            sender,
+            classifier: Classifier::default(),
+        });
         call(LoreEventCallbackConfig {
             user_context: 0,
             func: Some(record),
         });
+        receiver
+    }
 
+    /// Runs `call` with [`record`] as its C callback, and returns what `record` recorded. `call`
+    /// must return only after its callback has received its last event.
+    fn delivered(call: impl FnOnce(LoreEventCallbackConfig)) -> Vec<Delivered> {
+        recording(call).try_iter().collect()
+    }
+
+    /// The signature of an asynchronous C API entry point, such as `lore_revision_info_async`.
+    type AsyncEntryPoint<Args> = extern "C" fn(&LoreGlobalArgs, &Args, LoreEventCallbackConfig);
+
+    /// Runs the call of `args` twice with [`record`] as its C callback, and returns what `record`
+    /// recorded the second time. Panics where the two runs differ up to the first `End`.
+    ///
+    /// The first run calls `entry` and records up to the first `End`. `entry` must pass
+    /// `dispatch_command` to `run_asynchronously`. `run_asynchronously` drops the handle of the
+    /// task it starts, and nothing signals the end of that task. The second run passes
+    /// `dispatch_command` to `run_asynchronously` itself.
+    ///
+    /// The second run waits up to 30 seconds for the future that `dispatch_command` returns to
+    /// resolve, and panics if it does not resolve by then. It returns what `record` has recorded
+    /// when the wait ends. The future of a call that holds no `KeepOpen` resolves only after the
+    /// callback has received `End`. The future of a call that holds one, such as a notification
+    /// subscription, can resolve before `End`.
+    fn delivered_asynchronously<Args>(
+        entry: AsyncEntryPoint<Args>,
+        globals: &LoreGlobalArgs,
+        args: &Args,
+    ) -> Vec<Delivered>
+    where
+        Args: lore_base::text::ValidateText + Clone + Into<lore::remote::command::LoreCommand>,
+    {
+        let through_entry = delivered_up_to_end(|callback| entry(globals, args, callback));
+        let (ended, task_ended) = mpsc::channel();
+        let receiver = recording(|callback| {
+            lore::call_delegation::run_asynchronously(
+                globals,
+                args,
+                callback,
+                move |globals, command, callback| {
+                    let call = lore::call_delegation::dispatch_command(globals, command, callback);
+                    async move {
+                        let status = call.await;
+                        let _ = ended.send(());
+                        status
+                    }
+                },
+            );
+        });
+        task_ended
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the call's task ends");
+        let delivered: Vec<Delivered> = receiver.try_iter().collect();
+        let up_to_end = delivered
+            .iter()
+            .position(|event| *event == Delivered::End)
+            .map_or(delivered.len(), |end| end + 1);
+        assert_eq!(
+            through_entry.as_slice(),
+            &delivered[..up_to_end],
+            "the entry point delivers what its call delivers, up to the first End"
+        );
+        delivered
+    }
+
+    /// Runs `call` with [`record`] as its C callback, and returns what `record` recorded up to and
+    /// including the first `End`. Waits up to 30 seconds for each event, and panics if none arrives
+    /// in that time.
+    fn delivered_up_to_end(call: impl FnOnce(LoreEventCallbackConfig)) -> Vec<Delivered> {
+        let receiver = recording(call);
         let mut received = Vec::new();
         while received.last() != Some(&Delivered::End) {
             received.push(
@@ -333,25 +387,165 @@ mod tests {
                     .expect("every call ends with an End event"),
             );
         }
-        (received, receiver)
+        received
     }
 
-    /// What a call that failed with `code` delivers: one `Complete` carrying the
-    /// code and the detail, then `End`.
-    fn failed_with(code: i32) -> [Delivered; 2] {
-        [
+    /// A call that returns what its callback received.
+    type Delivering<'a> = Box<dyn FnOnce() -> Vec<Delivered> + 'a>;
+
+    /// Set in the child of this binary that runs the service.
+    const RUN_THE_SERVICE_VAR: &str = "LORE_TEST_RUN_THE_SERVICE";
+
+    /// A child of this binary that runs the service.
+    ///
+    /// Dropping it kills the child if the child still runs. A failed test then leaves no service
+    /// running.
+    struct ServiceInAChild(std::process::Child);
+
+    impl Drop for ServiceInAChild {
+        fn drop(&mut self) {
+            if let Ok(None) = self.0.try_wait() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    /// Runs the service in a child of this binary, on this process's socket and global
+    /// directory, and waits until it accepts connections.
+    ///
+    /// A call relayed to a service in this process waits on blocking threads that the service also
+    /// needs, and this process has too few for both.
+    fn run_the_service_in_a_child() -> ServiceInAChild {
+        let service = ServiceInAChild(child(
+            "tests::a_relayed_call_delivers_one_end",
+            &[
+                (RUN_THE_SERVICE_VAR, "1".as_ref()),
+                ("LORE_USE_SERVICE", "0".as_ref()),
+            ],
+        ));
+        assert!(
+            lore::runtime()
+                .block_on(lore::remote::service_process::wait_until_a_service_is_listening())
+                .expect("waiting for the service must not fail"),
+            "the service must begin listening"
+        );
+        service
+    }
+
+    /// Runs the service on the socket and in the global directory this process inherited, until the
+    /// service is stopped.
+    fn run_the_service() {
+        let status = lore::runtime().block_on(lore::service::run(
+            globals(),
+            LoreServiceRunArgs {},
+            lore_revision::event::convert_event_callback(no_callback()),
+        ));
+        assert_eq!(status, 0, "the service ends without a failure");
+    }
+
+    /// A call relayed to a service in another process delivers one `Complete` with the call's
+    /// outcome, then one `End`. The test makes a synchronous and an asynchronous call that succeed,
+    /// and a synchronous and an asynchronous call that fail in the service. In the child that
+    /// [`RUN_THE_SERVICE_VAR`] marks, the test runs the service instead.
+    #[test]
+    #[serial]
+    fn a_relayed_call_delivers_one_end() {
+        if std::env::var_os(RUN_THE_SERVICE_VAR).is_some() {
+            run_the_service();
+            return;
+        }
+        let settings = relaying_to_no_service("service-api-relayed-one-end-");
+        assert!(lore::will_use_service(), "relaying is on");
+        let mut service = run_the_service_in_a_child();
+        let outside_any_repository = LoreGlobalArgs {
+            repository_path: settings.path().into(),
+            offline: 1,
+            ..LoreGlobalArgs::default()
+        };
+        let info = lore::revision::LoreRevisionInfoArgs::default();
+        let listing = LoreSharedStoreListArgs::default();
+        let succeeded = [
             Delivered::Complete {
-                status: code,
-                error_code: code,
-                has_message: true,
-                has_trace: true,
+                status: 0,
+                error_code: 0,
+                has_message: false,
+                has_trace: false,
             },
             Delivered::End,
-        ]
+        ];
+        let not_found = failed_with(
+            lore_base::error::RepositoryNotFound {
+                repository: String::new(),
+            }
+            .ffi_code(),
+        );
+
+        let calls: [(&str, Delivering<'_>, &[Delivered]); 4] = [
+            (
+                "a synchronous call that succeeds",
+                Box::new(|| {
+                    delivered(|callback| {
+                        assert_eq!(
+                            lore::interface::lore_shared_store_list(&globals(), &listing, callback),
+                            0
+                        );
+                    })
+                }),
+                &succeeded,
+            ),
+            (
+                "an asynchronous call that succeeds",
+                Box::new(|| {
+                    delivered_asynchronously(
+                        lore::interface::lore_shared_store_list_async,
+                        &globals(),
+                        &listing,
+                    )
+                }),
+                &succeeded,
+            ),
+            (
+                "a synchronous call that fails",
+                Box::new(|| {
+                    delivered(|callback| {
+                        assert_ne!(
+                            lore::interface::lore_revision_info(
+                                &outside_any_repository,
+                                &info,
+                                callback
+                            ),
+                            0
+                        );
+                    })
+                }),
+                &not_found,
+            ),
+            (
+                "an asynchronous call that fails",
+                Box::new(|| {
+                    delivered_asynchronously(
+                        lore::interface::lore_revision_info_async,
+                        &outside_any_repository,
+                        &info,
+                    )
+                }),
+                &not_found,
+            ),
+        ];
+        for (path, call, expected) in calls {
+            assert_eq!(call(), expected, "{path}");
+        }
+
+        assert_eq!(lore::runtime().block_on(stop()), 0);
+        assert!(
+            service.0.wait().expect("the service exits").success(),
+            "the service ends without a failure"
+        );
     }
 
-    /// Turns relaying on and names an executable that does not exist, so a
-    /// relayed call reaches no service and none is started.
+    /// Turns relaying on and names an executable that does not exist, so no
+    /// relayed call starts a service.
     fn relaying_to_no_service(prefix: &str) -> TempDir {
         let settings = machine_settings(prefix);
         let missing = settings.path().join("no-such-lore");
@@ -1176,9 +1370,6 @@ mod tests {
         });
     }
 
-    /// A call made with the C callback it is handed.
-    type CallWith<'a> = Box<dyn FnOnce(LoreEventCallbackConfig) + 'a>;
-
     /// The arguments of a status that reports the tracked state alone.
     fn plain_status() -> lore::repository::LoreRepositoryStatusArgs {
         lore::repository::LoreRepositoryStatusArgs {
@@ -1196,7 +1387,8 @@ mod tests {
     /// A relayed call in an ordinary instance that the service socket answers with the move
     /// reply runs in this process with its own callback, through each relayed path: the
     /// synchronous and the asynchronous C API, and the Rust API. Each delivers one `Complete`
-    /// and one `End`, and nothing after it.
+    /// and one `End`. [`delivered_asynchronously`] runs the asynchronous call twice. The socket
+    /// answers four calls.
     #[test]
     #[serial]
     fn a_call_answered_with_the_move_reply_runs_in_this_process() {
@@ -1220,43 +1412,50 @@ mod tests {
             Delivered::End,
         ];
 
-        let calls: [(&str, CallWith<'_>); 3] = [
+        let calls: [(&str, Delivering<'_>); 3] = [
             (
                 "synchronous",
-                Box::new(|callback| {
-                    assert_eq!(
-                        lore::interface::lore_repository_status(&globals, &args, callback),
-                        0
-                    );
+                Box::new(|| {
+                    delivered(|callback| {
+                        assert_eq!(
+                            lore::interface::lore_repository_status(&globals, &args, callback),
+                            0
+                        );
+                    })
                 }),
             ),
             (
                 "asynchronous",
-                Box::new(|callback| {
-                    lore::interface::lore_repository_status_async(&globals, &args, callback);
+                Box::new(|| {
+                    delivered_asynchronously(
+                        lore::interface::lore_repository_status_async,
+                        &globals,
+                        &args,
+                    )
                 }),
             ),
             (
                 "Rust",
-                Box::new(|callback| {
-                    let status = lore::runtime().block_on(lore::repository::status(
-                        globals.clone(),
-                        args.clone(),
-                        lore_revision::event::convert_event_callback(callback),
-                    ));
-                    assert_eq!(status, 0);
+                Box::new(|| {
+                    delivered(|callback| {
+                        let status = lore::runtime().block_on(lore::repository::status(
+                            globals.clone(),
+                            args.clone(),
+                            lore_revision::event::convert_event_callback(callback),
+                        ));
+                        assert_eq!(status, 0);
+                    })
                 }),
             ),
         ];
         for (path, call) in calls {
-            let (received, after) = delivered_and_after(call);
-            assert_eq!(received, ran, "{path}");
-            assert!(
-                after.recv_timeout(Duration::from_millis(300)).is_err(),
-                "{path}: nothing follows the End"
-            );
+            assert_eq!(call(), ran, "{path}");
         }
-        assert_eq!(replier.answered(), 3, "each call reached the socket");
+        assert_eq!(
+            replier.answered(),
+            4,
+            "the socket answers the synchronous call, the asynchronous call twice and the Rust call"
+        );
     }
 
     /// A relayed call outside any instance that the service socket answers with the move reply
@@ -1352,13 +1551,11 @@ mod tests {
     fn an_asynchronous_relayed_call_that_reaches_no_service_completes_with_the_failure() {
         let _settings = relaying_to_no_service("service-api-relay-complete-async-");
 
-        let received = delivered(|callback| {
-            lore::interface::lore_revision_info_async(
-                &globals(),
-                &lore::revision::LoreRevisionInfoArgs::default(),
-                callback,
-            );
-        });
+        let received = delivered_asynchronously(
+            lore::interface::lore_revision_info_async,
+            &globals(),
+            &lore::revision::LoreRevisionInfoArgs::default(),
+        );
 
         assert_eq!(received, failed_with(unavailable_code()));
     }
@@ -1372,20 +1569,30 @@ mod tests {
     /// What a child of this binary prints once it holds shared access.
     const HELD_LINE: &str = "shared access held";
 
-    /// A child of this binary running `test` alone, with `env` set.
-    fn child(test: &str, env: &[(&str, &std::ffi::OsStr)]) -> std::process::Child {
+    /// The command that runs `test` alone in a child of this binary, with `env` set. Its standard
+    /// input is empty. Its standard error is discarded. It does not set standard output. The caller
+    /// sets it.
+    fn child_command(test: &str, env: &[(&str, &std::ffi::OsStr)]) -> std::process::Command {
         let mut command = std::process::Command::new(
             std::env::current_exe().expect("this test binary's path is known"),
         );
         command
             .args(["--exact", test, "--nocapture", "--test-threads=1"])
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         for (name, value) in env {
             command.env(name, value);
         }
-        command.spawn().expect("the child starts")
+        command
+    }
+
+    /// A child of this binary running `test` alone, with `env` set. Its standard output is
+    /// discarded.
+    fn child(test: &str, env: &[(&str, &std::ffi::OsStr)]) -> std::process::Child {
+        child_command(test, env)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("the child starts")
     }
 
     /// A child that runs for `milliseconds`, then exits.
@@ -1521,10 +1728,13 @@ mod tests {
     fn exclusive_access_waits_for_the_stopped_process_and_refuses_a_holder() {
         let settings = machine_settings("service-api-exclusive-");
         let global = global_data_dir(&settings);
-        let mut holder = child(
+        let mut holder = child_command(
             "tests::a_child_that_holds_shared_access",
             &[(HOLD_SHARED_ACCESS_VAR, global.as_os_str())],
-        );
+        )
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the child starts");
         let mut handle = lore::service::external_root::ServiceProcess::open(holder.id())
             .expect("the handle opens");
         let mut output = std::io::BufReader::new(holder.stdout.take().expect("the child's output"));

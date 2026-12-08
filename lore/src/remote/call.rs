@@ -311,7 +311,7 @@ async fn reach_service(connection: Option<UdsStream>) -> Result<UdsStream, Servi
     }
 }
 
-/// Hands each event the service sends to `event_dispatcher`, once `sent` has written the request
+/// Hands each message the service sends to [`handle_message`], once `sent` has written the request
 /// and read the first answer, and returns the call's result, or the call handed back.
 async fn relay_events(
     event_dispatcher: &EventDispatcher,
@@ -341,7 +341,7 @@ async fn relay_events(
     }
 }
 
-/// Hands the first message of `answer` to `event_dispatcher`, and answers the connection to read
+/// Hands the first message of `answer` to [`handle_message`], and answers the connection to read
 /// the rest from, or what came of the call where nothing more is to be read.
 fn handle_answer(
     event_dispatcher: &EventDispatcher,
@@ -367,12 +367,16 @@ fn closed_without_result() -> ServiceCallError {
 
 /// Hands an event to the callback, keeping `payload`, which holds any `LoreBytes` it carries,
 /// alive until the callback has run. A move reply after the first message fails the call.
+///
+/// Drops the service's `End`, which ends the events of the service's own dispatcher.
+/// `event_dispatcher` sends the call's one `End` after the call's last event.
 pub fn handle_message(
     event_dispatcher: &EventDispatcher,
     message: MessageToClient,
     payload: Bytes,
 ) -> Result<Option<i32>, ServiceCallError> {
     match message {
+        MessageToClient::Event(LoreEvent::End(_)) => Ok(None),
         MessageToClient::Event(event) => {
             event_dispatcher.send_with_bytes(event, payload);
             Ok(None)
