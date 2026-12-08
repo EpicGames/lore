@@ -258,7 +258,7 @@ fn audit_rows_read_each_distinct_revision_once() {
     let read = RefCell::new(Vec::new());
     let rows = audit_rows(
         &ranges,
-        |revision| {
+        |_repository, revision| {
             read.borrow_mut().push(revision);
             Some(AuditAttribution::default())
         },
@@ -272,23 +272,31 @@ fn audit_rows_read_each_distinct_revision_once() {
     );
 }
 
-/// One revision hash in two repositories is two revisions, so each is read.
+/// One revision hash in two repositories is two revisions, so each is read, in the repository
+/// its range names.
 #[test]
 fn audit_rows_read_one_hash_in_two_repositories_twice() {
     let attributed = LoreFileAuditOutcome::Attributed;
     let ranges = [range(1, 7, 1, 1, attributed), range(2, 7, 2, 2, attributed)];
 
-    let mut reads = 0;
+    let mut read = Vec::new();
     audit_rows(
         &ranges,
-        |_revision| {
-            reads += 1;
+        |repository, revision| {
+            read.push((repository, revision));
             Some(AuditAttribution::default())
         },
         no_names,
     );
 
-    assert_eq!(reads, 2);
+    read.sort();
+    assert_eq!(
+        read,
+        vec![
+            (ranges[0].repository, Hash::from([7; 32])),
+            (ranges[1].repository, Hash::from([7; 32])),
+        ]
+    );
 }
 
 #[test]
@@ -297,7 +305,7 @@ fn an_attributed_row_shows_the_revision_author_and_date() {
 
     let rows = audit_rows(
         &ranges,
-        |_revision| {
+        |_repository, _revision| {
             Some(AuditAttribution {
                 author: "ben".to_string(),
                 timestamp: 1_758_585_600_000,
@@ -327,7 +335,7 @@ fn an_attributed_row_without_an_author_or_date_prints_placeholders() {
 
     let rows = audit_rows(
         &ranges,
-        |_revision| Some(AuditAttribution::default()),
+        |_repository, _revision| Some(AuditAttribution::default()),
         no_names,
     );
 
@@ -344,7 +352,7 @@ fn an_attributed_row_without_an_author_or_date_prints_placeholders() {
 fn an_attributed_row_whose_revision_cannot_be_read_marks_author_and_date_unresolved() {
     let ranges = [range(1, 7, 1, 38, LoreFileAuditOutcome::Attributed)];
 
-    let rows = audit_rows(&ranges, |_revision| None, no_names);
+    let rows = audit_rows(&ranges, |_repository, _revision| None, no_names);
 
     assert_eq!(
         rows,
@@ -366,7 +374,7 @@ fn an_author_the_auth_service_knows_prints_as_its_name() {
 
     let rows = audit_rows(
         &ranges,
-        |_revision| Some(attribution("019294c9dfaa7cd98f87283a30d1b1f6")),
+        |_repository, _revision| Some(attribution("019294c9dfaa7cd98f87283a30d1b1f6")),
         |_ids| {
             HashMap::from([(
                 "019294c9dfaa7cd98f87283a30d1b1f6".to_string(),
@@ -395,7 +403,7 @@ fn an_author_with_no_name_prints_as_the_stored_id() {
 
     let rows = audit_rows(
         &ranges,
-        |revision| {
+        |_repository, revision| {
             Some(attribution(if revision == Hash::from([7; 32]) {
                 "known-id"
             } else {
@@ -424,7 +432,7 @@ fn authors_are_resolved_in_one_call_with_the_distinct_ids() {
     let calls = RefCell::new(Vec::new());
     audit_rows(
         &ranges,
-        |revision| {
+        |_repository, revision| {
             Some(if revision == Hash::from([8; 32]) {
                 attribution("second-id")
             } else if revision == Hash::from([10; 32]) {
@@ -460,7 +468,7 @@ fn rows_without_an_author_do_not_ask_for_names() {
     let asked = Cell::new(false);
     audit_rows(
         &ranges,
-        |revision| (revision == Hash::from([7; 32])).then(AuditAttribution::default),
+        |_repository, revision| (revision == Hash::from([7; 32])).then(AuditAttribution::default),
         |_ids| {
             asked.set(true);
             HashMap::new()
@@ -479,7 +487,7 @@ fn a_row_whose_revision_cannot_be_read_is_unaffected_by_name_resolution() {
 
     let rows = audit_rows(
         &ranges,
-        |revision| (revision == Hash::from([7; 32])).then(|| attribution("known-id")),
+        |_repository, revision| (revision == Hash::from([7; 32])).then(|| attribution("known-id")),
         |_ids| HashMap::from([("known-id".to_string(), "ada".to_string())]),
     );
 
@@ -614,7 +622,7 @@ fn a_row_no_revision_holds_shows_its_outcome() {
         range(1, 0, 3, 5, LoreFileAuditOutcome::BinaryInHistory),
     ];
 
-    let rows = audit_rows(&ranges, |_revision| None, no_names);
+    let rows = audit_rows(&ranges, |_repository, _revision| None, no_names);
 
     assert_eq!(
         rows,

@@ -116,3 +116,74 @@ def test_revision_info_delta_move_carries_the_source_path(new_lore_repo):
     assert f"V {original_path} -> {moved_path}" in lines, (
         f"Revision info did not print the move source path, got:\n{output}"
     )
+
+
+@pytest.mark.own_vfs("links a repository, which a virtual clone does not hold")
+@pytest.mark.smoke
+def test_revision_info_reads_another_repository_by_its_id(new_lore_repo):
+    """`--repository-id` reads a revision of a linked repository through the
+    instance that links it. With no revision it reads the latest revision of
+    that repository's default branch, a number naming no branch is taken on
+    that branch, and delta paths print as that repository holds them, not
+    against the working directory."""
+    outer: Lore = new_lore_repo("InfoRepositoryOuter")
+    linked: Lore = new_lore_repo("InfoRepositoryLinked")
+
+    source = "shared/one.txt"
+    linked.write_commit_push("First", {source: ["alpha\n"]})
+    first = linked.revision_info().signature
+    linked.write_commit_push("Second", {source: ["bravo\n"]})
+    second = linked.revision_info().signature
+
+    outer.link_add("vendor", linked.get_id(), "shared")
+    outer.commit("Link the shared repository")
+    outer.push()
+
+    in_mount = os.path.join(outer.path, "vendor")
+    reported = parse_jsonl(
+        outer.run(
+            ["revision", "info", "--repository-id", linked.get_id()],
+            cwd=in_mount,
+            json=True,
+        ),
+        "revisionInfo",
+    )
+    assert [(entry["repository"], entry["revision"]) for entry in reported] == [
+        (linked.get_id(), second)
+    ], f"no revision reads the default branch latest: {reported}"
+
+    reported = parse_jsonl(
+        outer.run(
+            ["revision", "info", "@1", "--repository-id", linked.get_id()],
+            json=True,
+        ),
+        "revisionInfo",
+    )
+    assert [entry["revision"] for entry in reported] == [first], reported
+
+    default_branch = linked.revision_info().branch
+    reported = parse_jsonl(
+        outer.run(
+            [
+                "revision",
+                "info",
+                f"{default_branch}@2",
+                "--repository-id",
+                linked.get_id(),
+            ],
+            json=True,
+        ),
+        "revisionInfo",
+    )
+    assert [entry["revision"] for entry in reported] == [second], (
+        f"a branch named in the linked repository resolves there: {reported}"
+    )
+
+    output = outer.run(
+        ["revision", "info", "--delta", "--repository-id", linked.get_id()],
+        cwd=in_mount,
+    )
+    lines = [" ".join(line.split()) for line in output.splitlines()]
+    assert f"M {source}" in lines, (
+        f"the delta path prints as the linked repository holds it:\n{output}"
+    )

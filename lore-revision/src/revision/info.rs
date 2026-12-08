@@ -26,6 +26,7 @@ use crate::node;
 use crate::node::NodeDelta;
 use crate::node::NodeFileMetadata;
 use crate::node::NodeID;
+use crate::repository;
 use crate::repository::RepositoryContext;
 use crate::revision;
 use crate::runtime::CancellationCheck;
@@ -183,6 +184,10 @@ pub struct InfoOptions {
     pub delta: bool,
     /// Optional include of file metadata information, implies --delta
     pub metadata: bool,
+    /// Repository to read, through the instance; `None` or the instance's own ID reads the
+    /// instance's repository. Another repository's revision that names no branch, or no revision,
+    /// is taken on its default branch.
+    pub repository: Option<RepositoryId>,
 }
 
 /// Report the revision `options` names, the metadata it records, and the delta it
@@ -196,19 +201,28 @@ pub(crate) async fn info(
     repository: Arc<RepositoryContext>,
     options: InfoOptions,
 ) -> Result<(), InfoError> {
-    let signature = if let Some(signature) = options.signature {
-        revision::resolve(
-            repository.clone(),
-            signature,
-            execution_context().globals().search_location(),
-        )
-        .await
-        .forward::<InfoError>("invalid revision")?
-    } else {
-        let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)
+    let (repository, implied_branch) = repository::read_target(repository, options.repository);
+
+    let signature = match (options.signature.as_deref(), implied_branch) {
+        (None, revision::ImpliedBranch::Current) => {
+            let (current_revision, _current_branch) =
+                crate::instance::load_current_anchor(&repository)
+                    .await
+                    .forward::<InfoError>("deserializing current anchor")?;
+            current_revision
+        }
+        // Another repository has no current revision in the instance to default to.
+        (signature, implied_branch) => {
+            revision::resolve_revision(
+                repository.clone(),
+                signature.unwrap_or("@LATEST"),
+                implied_branch,
+                execution_context().globals().search_location(),
+            )
             .await
-            .forward::<InfoError>("deserializing current anchor")?;
-        current_revision
+            .forward::<InfoError>("invalid revision")?
+            .0
+        }
     };
 
     let state = state::State::deserialize(repository.clone(), signature)

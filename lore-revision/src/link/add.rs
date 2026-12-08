@@ -12,7 +12,6 @@ use super::LinkError;
 use crate::branch;
 use crate::errors::FileNotFound;
 use crate::errors::InvalidArguments;
-use crate::errors::is_refusal;
 use crate::event;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FileInfo;
@@ -788,42 +787,12 @@ async fn pin_on_created_branch(
     let (revision, _named) = revision::resolve_revision(
         link.clone(),
         format!("@{target}"),
-        Some(parent),
+        revision::ImpliedBranch::Given(parent),
         execution_context().globals().search_location(),
     )
     .await
     .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
     Ok(Some((revision, parent)))
-}
-
-async fn default_branch(link: &Arc<RepositoryContext>) -> Result<BranchId, LinkError> {
-    let metadata_failed = || format!("Failed to load metadata of linked repository {}", link.id);
-    let hash = match repository::metadata_hash(link.clone()).await {
-        Ok(hash) => hash,
-        Err(err) => {
-            // `metadata_hash` reports any failure of its remote query as the local miss, which
-            // hides a refusal of the caller's credentials.
-            let answer = async {
-                link.remote()
-                    .await?
-                    .repository()
-                    .await?
-                    .query(Some(link.id), None)
-                    .await
-            }
-            .await;
-            return match answer {
-                Err(refusal) if is_refusal(&refusal) => {
-                    Err(refusal).forward_with::<LinkError, _>(metadata_failed)
-                }
-                _ => Err(err).forward_with::<LinkError, _>(metadata_failed),
-            };
-        }
-    };
-    let metadata = repository::metadata(link.clone(), hash)
-        .await
-        .forward_with::<LinkError, _>(metadata_failed)?;
-    Ok(metadata.default_branch)
 }
 
 /// How `link add` treats the branch of this repository in the linked repository.
@@ -847,7 +816,11 @@ async fn default_branch_latest(
     link: &Arc<RepositoryContext>,
     link_remote: &Arc<Connection>,
 ) -> Result<(Hash, BranchId), LinkError> {
-    let default_branch_id = default_branch(link).await?;
+    let default_branch_id = repository::default_branch(link)
+        .await
+        .forward_with::<LinkError, _>(|| {
+            format!("Failed to load metadata of linked repository {}", link.id)
+        })?;
     let latest = branch::load_remote_latest(link_remote.clone(), link.id, default_branch_id)
         .await
         .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;

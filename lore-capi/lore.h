@@ -5981,6 +5981,10 @@ typedef struct lore_revision_info_args_t {
   uint8_t delta;
   // Include file metadata entries
   uint8_t metadata;
+  // Repository to read, through this instance; zero, or this instance's own ID, reads this
+  // instance's repository. Another repository's revision that names no branch, or an empty
+  // `revision`, is taken on that repository's default branch
+  struct lore_partition_t repository;
 } lore_revision_info_args_t;
 
 // Arguments for computing file-level differences between two revisions.
@@ -9405,7 +9409,8 @@ void lore_file_history_async(const struct lore_global_args_t *globals,
 // may stop reading; the events already delivered stand.
 //
 // A range names its revision and repository, not the revision's metadata. Read
-// the metadata with `lore_revision_info`, once per distinct revision.
+// the metadata with `lore_revision_info`, once per distinct revision and
+// repository, passing the range's `repository` as its `repository`.
 //
 // An error that ends the walk, such as a lost connection to the remote, ends
 // the audit: every line is still delivered, those the walk did not reach with

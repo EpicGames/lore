@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::FutureExt;
+use futures::future::Either;
 use lore_base::env::CallEnvironment;
 use lore_base::error::RepositoryNotFound;
 use lore_base::error::ServiceUnavailable;
@@ -188,6 +190,8 @@ pub fn setup_execution_with(
 /// With `no_block` and stores on disk, the instance is opened through [`open_without_waiting`], and
 /// the call completes with `WouldBlock` where its immutable store is busy.
 ///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+///
 /// ```compile_fail
 /// # use std::sync::Arc;
 /// # use lore::call::repository_call_read;
@@ -201,62 +205,79 @@ pub fn setup_execution_with(
 /// ).await;
 /// # }
 /// ```
-pub async fn repository_call_read<Arg, T, F, Fut, ResT, ErrT>(
+pub fn repository_call_read<Arg, T, F, Fut, ResT, ErrT>(
     globals: LoreGlobalArgs,
     callback: LoreEventCallback,
     args: Arg,
     caller: T,
     command: F,
-) -> i32
+) -> impl Future<Output = i32>
 where
     ErrT: FfiError + HasTrace + std::fmt::Display,
     Arg: std::fmt::Debug,
     F: FnOnce(Arc<RepositoryContext>, Arg) -> Fut,
     Fut: Future<Output = Result<ResT, ErrT>> + 'static,
 {
-    let (repository_path, execution) = match prepare_repository_call(globals, callback).await {
-        Ok(v) => v,
-        Err(status) => return status,
-    };
+    prepare_repository_call(globals, callback).then(move |prepared| match prepared {
+        Ok((repository_path, execution)) => Either::Left(
+            LORE_CONTEXT.scope(execution, read_call(repository_path, args, caller, command)),
+        ),
+        Err(status) => Either::Right(std::future::ready(status)),
+    })
+}
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&caller, &args);
-            let time_start = Instant::now();
+/// The command of [`repository_call_read`], run in the call's execution context.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn read_call<Arg, T, F, Fut, ResT, ErrT>(
+    repository_path: PathBuf,
+    args: Arg,
+    caller: T,
+    command: F,
+) -> impl Future<Output = i32>
+where
+    ErrT: FfiError + HasTrace + std::fmt::Display,
+    Arg: std::fmt::Debug,
+    F: FnOnce(Arc<RepositoryContext>, Arg) -> Fut,
+    Fut: Future<Output = Result<ResT, ErrT>> + 'static,
+{
+    async move {
+        log_command_info(&caller, &args);
+        let time_start = Instant::now();
 
-            let (detail, weak_repository) = 'call: {
-                let repository = if opens_without_waiting() {
-                    match Box::pin(open_without_waiting(|| {
-                        repository::prepare_open(&repository_path, RepositoryAccess::ReadOnly, None)
-                    }))
-                    .await
-                    {
-                        Ok(repository) => repository,
-                        Err(detail) => break 'call (detail, None),
-                    }
-                } else {
-                    match repository::load_and_connect_with_token(
-                        &repository_path,
-                        RepositoryAccess::ReadOnly,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(repository) => repository,
-                        Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
-                    }
-                };
-                let detail = LoreErrorDetail::from_result(&command(repository.clone(), args).await);
-                let detail = held_back_writes_outcome(&repository, detail).await;
-                (detail, Some(post_command_cleanup(repository)))
+        let (detail, weak_repository) = 'call: {
+            let repository = if opens_without_waiting() {
+                match Box::pin(open_without_waiting(|| {
+                    repository::prepare_open(&repository_path, RepositoryAccess::ReadOnly, None)
+                }))
+                .await
+                {
+                    Ok(repository) => repository,
+                    Err(detail) => break 'call (detail, None),
+                }
+            } else {
+                match repository::load_and_connect_with_token(
+                    &repository_path,
+                    RepositoryAccess::ReadOnly,
+                    None,
+                )
+                .await
+                {
+                    Ok(repository) => repository,
+                    Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
+                }
             };
+            let detail = LoreErrorDetail::from_result(&command(repository.clone(), args).await);
+            let detail = held_back_writes_outcome(&repository, detail).await;
+            (detail, Some(post_command_cleanup(repository)))
+        };
 
-            check_no_lingering_repository(weak_repository);
+        check_no_lingering_repository(weak_repository);
 
-            log_command_done(&caller, time_start);
-            execution_context().dispatcher.complete(detail).await
-        })
-        .await
+        log_command_done(&caller, time_start);
+        execution_context().dispatcher.complete(detail).await
+    }
 }
 
 /// Write repository call. Mints a [`RepositoryWriteToken`] for the callback

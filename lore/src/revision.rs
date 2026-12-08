@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use lore_base::types::Partition;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_revision::branch::merge::MergeError;
@@ -284,6 +285,10 @@ pub struct LoreRevisionInfoArgs {
     pub delta: u8,
     /// Include file metadata entries
     pub metadata: u8,
+    /// Repository to read, through this instance; zero, or this instance's own ID, reads this
+    /// instance's repository. Another repository's revision that names no branch, or an empty
+    /// `revision`, is taken on that repository's default branch
+    pub repository: Partition,
 }
 
 /// Retrieves metadata and file information for the specified revision.
@@ -325,6 +330,7 @@ fn info_local(
             signature: args.revision.into(),
             delta: args.delta != 0,
             metadata: args.metadata != 0,
+            repository: Some(args.repository).filter(|id| !id.is_zero()),
         };
         lore_revision::revision::info::info_boxed(repository, options)
     })

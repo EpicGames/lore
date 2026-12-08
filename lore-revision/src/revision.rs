@@ -60,6 +60,7 @@ use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
+use crate::repository;
 use crate::repository::RepositoryContext;
 use crate::runtime::CancellationCheck;
 use crate::runtime::check_cancelled;
@@ -3966,9 +3967,14 @@ pub(crate) async fn resolve(
     signature: impl AsRef<str>,
     search_location: ResolveSearchLocation,
 ) -> Result<Hash, StateError> {
-    resolve_revision(repository, signature, None, search_location)
-        .await
-        .map(|(revision, _named_branch)| revision)
+    resolve_revision(
+        repository,
+        signature,
+        ImpliedBranch::Current,
+        search_location,
+    )
+    .await
+    .map(|(revision, _named_branch)| revision)
 }
 
 /// Boxed version of [`resolve`] for cross-crate use.
@@ -3998,8 +4004,13 @@ pub async fn resolve_in_branch(
     signature: impl AsRef<str>,
     search_location: ResolveSearchLocation,
 ) -> Result<ResolvedRevision, StateError> {
-    let (revision, named_branch) =
-        resolve_revision(repository.clone(), signature, None, search_location).await?;
+    let (revision, named_branch) = resolve_revision(
+        repository.clone(),
+        signature,
+        ImpliedBranch::Current,
+        search_location,
+    )
+    .await?;
 
     // Taken for the revision reached rather than the one named, since a `~<count>`
     // walk can cross the branch point into the branch this one was created from.
@@ -4008,16 +4019,30 @@ pub async fn resolve_in_branch(
     Ok(ResolvedRevision { revision, branch })
 }
 
+/// The branch a revision specifier that names no branch is taken on.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ImpliedBranch {
+    /// The branch the instance is on.
+    Current,
+    /// The given branch.
+    Given(BranchId),
+    /// The repository's default branch, which is read only for a specifier that names no
+    /// branch.
+    Default,
+}
+
 /// The revision a specifier names, and the branch it named to find it in.
 ///
 /// See [`resolve_in_branch`] for the specifier forms. A target given without a
-/// branch is taken on `implied_branch`, or on the branch the instance is on
-/// where that is `None`. The branch is reported as named rather than as the
-/// revision is taken on, which reads the revision.
+/// branch is taken on `implied_branch`. The branch is reported as named rather
+/// than as the revision is taken on, which reads the revision.
+///
+/// The read of [`ImpliedBranch::Default`] is boxed: a cold path, taken only by
+/// another repository's specifier that names no branch.
 pub(crate) async fn resolve_revision(
     repository: Arc<RepositoryContext>,
     signature: impl AsRef<str>,
-    implied_branch: Option<BranchId>,
+    implied_branch: ImpliedBranch,
     search_location: ResolveSearchLocation,
 ) -> Result<(Hash, Option<(BranchId, Hash)>), StateError> {
     let original_input = signature.as_ref();
@@ -4065,10 +4090,14 @@ pub(crate) async fn resolve_revision(
 
         lore_debug!("Resolving branch {prefix} signature {signature}");
         let (branch, branch_metadata) = if prefix.is_empty() {
-            let branch = match implied_branch {
-                Some(branch) => branch,
-                None => current_anchor_branch(&repository).await?,
-            };
+            let branch =
+                match implied_branch {
+                    ImpliedBranch::Current => current_anchor_branch(&repository).await?,
+                    ImpliedBranch::Given(branch) => branch,
+                    ImpliedBranch::Default => Box::pin(repository::default_branch(&repository))
+                        .await
+                        .forward::<StateError>("reading the repository's default branch")?,
+                };
             (branch, Hash::default())
         } else {
             let branch_status = branch::resolve(repository.clone(), prefix)

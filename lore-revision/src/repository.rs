@@ -4956,7 +4956,7 @@ async fn branch_switch_target(
         let (revision, _named_branch) = revision::resolve_revision(
             repository.clone(),
             revision,
-            Some(branch_id),
+            revision::ImpliedBranch::Given(branch_id),
             global.search_location(),
         )
         .await
@@ -5530,6 +5530,59 @@ pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, R
     }
 
     result
+}
+
+/// The default branch of `repository`, read from the local store or the remote.
+///
+/// A refusal of the caller's credentials fails as that refusal: [`metadata_hash`] reports any
+/// failure of its remote query as the local miss.
+pub(crate) async fn default_branch(
+    repository: &Arc<RepositoryContext>,
+) -> Result<BranchId, RepositoryError> {
+    let hash = match metadata_hash(repository.clone()).await {
+        Ok(hash) => hash,
+        Err(err) => {
+            let answer = async {
+                repository
+                    .remote()
+                    .await?
+                    .repository()
+                    .await?
+                    .query(Some(repository.id), None)
+                    .await
+            }
+            .await;
+            return match answer {
+                Err(refusal) if is_refusal(&refusal) => {
+                    Err(refusal).forward::<RepositoryError>("querying repository metadata")
+                }
+                _ => Err(err),
+            };
+        }
+    };
+    Ok(metadata(repository.clone(), hash).await?.default_branch)
+}
+
+/// The repository a read names, read through the instance of `repository`, and the branch a
+/// revision specifier naming no branch is taken on in it.
+///
+/// No ID, or the instance's own, reads the instance's repository, where such a specifier is taken
+/// on the branch the instance is on. Any other repository has no current branch in the instance,
+/// so the specifier is taken on its default branch. The ID is not checked against the links.
+///
+/// The context for another repository connects at its first use, so a read the local store
+/// serves doesn't wait for the remote.
+pub(crate) fn read_target(
+    repository: Arc<RepositoryContext>,
+    id: Option<RepositoryId>,
+) -> (Arc<RepositoryContext>, revision::ImpliedBranch) {
+    match id {
+        Some(id) if id != repository.id => (
+            repository.to_mounted_context_on_first_use(id, MountKind::Link),
+            revision::ImpliedBranch::Default,
+        ),
+        _ => (repository, revision::ImpliedBranch::Current),
+    }
 }
 
 pub async fn metadata_store(

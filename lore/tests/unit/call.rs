@@ -1297,6 +1297,30 @@ async fn an_exclusive_call_ignores_the_no_block_option() {
     assert_eq!(call.await.expect("join"), 0);
 }
 
+/// The size of the future of a read call on `args`, built and not polled.
+fn read_call_size<A: std::fmt::Debug>(args: A) -> usize {
+    let call = repository_call_read(
+        LoreGlobalArgs::default(),
+        None,
+        args,
+        "size",
+        |_repository, _args: A| async { Ok::<(), SampleError>(()) },
+    );
+    size_of_val(&call)
+}
+
+/// A read call holds its arguments once, so a larger argument grows its future by that
+/// argument's size, not by twice it.
+#[test]
+fn a_read_call_holds_its_arguments_once() {
+    let unit = read_call_size(());
+    let large = read_call_size([0u8; 1024]);
+    assert!(
+        large - unit < 2 * 1024,
+        "1024 bytes of arguments grow the future from {unit} to {large} bytes"
+    );
+}
+
 mod quiet {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;

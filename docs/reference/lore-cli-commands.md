@@ -1226,6 +1226,7 @@ Get info about a revision
 
 * `--delta` — Show delta information
 * `--metadata` — Show file metadata information
+* `--repository-id <id>` — Read the revision in the repository with this ID, through this instance. In another repository, a revision that names no branch, or no revision, is taken on its default branch
 
 ## `lore revision commit`
 

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -59,6 +60,7 @@ use lore_revision::link::refuse_link_cycle;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::node::BLOCK_NODE_COUNT;
+use lore_revision::repository::MountKind;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
@@ -1875,5 +1877,77 @@ async fn a_link_cycle_check_skips_a_repository_refusing_the_caller() {
             .await
             .expect("the refusing repository is skipped");
     })
+    .await;
+}
+
+/// `revision info` in another repository fails as refused when the remote refuses the connect or
+/// the connect of its services, whether it reads the repository's default branch or not.
+///
+/// The services are refused over a [`connected`] remote, which hands the other repository's
+/// context the connection it holds, as a remote does for a link.
+#[tokio::test]
+async fn revision_info_in_another_repository_over_a_refusing_remote_is_refused() {
+    Box::pin(with_execution(async {
+        let other = RepositoryId::from(uuid::Uuid::now_v7());
+        let instance_id = RepositoryId::from(uuid::Uuid::now_v7());
+        let cached = connected(Arc::new(RefusingProtocol::default()), instance_id).await;
+        for (name, remote) in [
+            ("refused connect", RemoteState::Failed(refusal())),
+            ("refused service", RemoteState::Connected(cached.0.clone())),
+        ] {
+            let instance = context_with_remote(instance_id, remote).await;
+            for signature in [None, Some(Hash::from([3; 32]).to_string())] {
+                let error = lore_revision::revision::info::info_boxed(
+                    instance.clone(),
+                    lore_revision::revision::info::InfoOptions {
+                        signature: signature.clone(),
+                        delta: false,
+                        metadata: false,
+                        repository: Some(other),
+                    },
+                )
+                .await
+                .expect_err(name);
+                assert!(
+                    error.is_not_authorized(),
+                    "{name}, {signature:?}: {error:?}"
+                );
+            }
+        }
+    }))
+    .await;
+}
+
+/// A whole hash the local store holds reads in another repository without waiting for the remote,
+/// as it does in the instance's own repository: here the remote's connect never completes.
+#[tokio::test]
+async fn revision_info_reads_a_local_hash_in_another_repository_without_connecting() {
+    Box::pin(with_execution(async {
+        let hanging = lore_revision::protocol::lazy_shared_connect(std::future::pending());
+        let instance = context_with_remote(
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            RemoteState::Pending(hanging),
+        )
+        .await;
+        let other = RepositoryId::from(uuid::Uuid::now_v7());
+        let stored = instance.to_mounted_context_on_first_use(other, MountKind::Link);
+        let line = crate::branch::write_line(&stored, Hash::default(), 1, 1).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            lore_revision::revision::info::info_boxed(
+                instance,
+                lore_revision::revision::info::InfoOptions {
+                    signature: Some(line[0].to_string()),
+                    delta: false,
+                    metadata: false,
+                    repository: Some(other),
+                },
+            ),
+        )
+        .await
+        .expect("the read doesn't wait for the remote")
+        .expect("the local store holds the revision");
+    }))
     .await;
 }

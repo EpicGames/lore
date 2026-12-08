@@ -1750,7 +1750,7 @@ fn audit_row(
     format!("{span:>12}  {detail}")
 }
 
-/// The rows of the audit summary, reading each revision's attribution through
+/// The rows of the audit summary, reading each revision's attribution in its repository through
 /// `read_attribution`, which answers `None` for a revision it cannot read, and
 /// the authors' names through `resolve_names`, which maps each ID it knows to a
 /// name.
@@ -1762,7 +1762,7 @@ fn audit_row(
 #[lore_macro::test_pub]
 fn audit_rows(
     ranges: &[LoreFileAuditEventData],
-    mut read_attribution: impl FnMut(Hash) -> Option<AuditAttribution>,
+    mut read_attribution: impl FnMut(Partition, Hash) -> Option<AuditAttribution>,
     resolve_names: impl FnOnce(Vec<LoreString>) -> HashMap<String, String>,
 ) -> Vec<String> {
     let mut attributions: HashMap<(Partition, Hash), Option<AuditAttribution>> = HashMap::new();
@@ -1772,7 +1772,7 @@ fn audit_rows(
     {
         attributions
             .entry((data.repository, data.revision))
-            .or_insert_with(|| read_attribution(data.revision));
+            .or_insert_with(|| read_attribution(data.repository, data.revision));
     }
 
     let authors: Vec<LoreString> = attributions
@@ -1841,13 +1841,18 @@ fn audit_attribution(reported: &[LoreMetadataEventData]) -> Option<AuditAttribut
     Some(AuditAttribution { author, timestamp })
 }
 
-/// Read a revision's attribution through `lore revision info`, and `None` where
+/// Read a revision's attribution in `repository` through `lore revision info`, and `None` where
 /// the call fails or its metadata cannot be read.
-fn read_audit_attribution(globals: LoreGlobalArgs, revision: Hash) -> Option<AuditAttribution> {
+fn read_audit_attribution(
+    globals: LoreGlobalArgs,
+    repository: Partition,
+    revision: Hash,
+) -> Option<AuditAttribution> {
     let info_args = LoreRevisionInfoArgs {
         revision: LoreString::from(revision.to_string()),
         delta: 0,
         metadata: 0,
+        repository,
     };
 
     let reported: Arc<Mutex<Vec<LoreMetadataEventData>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1932,7 +1937,7 @@ pub fn handle_file_audit(globals: LoreGlobalArgs, args: &FileAuditArgs) -> u8 {
     ranges.sort_unstable_by_key(|data| data.line_first);
     for row in audit_rows(
         &ranges,
-        |revision| read_audit_attribution(globals.clone(), revision),
+        |repository, revision| read_audit_attribution(globals.clone(), repository, revision),
         |user_ids| auth::resolve_user_ids(globals.clone(), user_ids),
     ) {
         println!("{row}");

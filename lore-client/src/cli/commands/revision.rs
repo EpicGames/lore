@@ -42,10 +42,12 @@ use lore::interface::LoreRevisionSyncArgs;
 use lore::interface::LoreRevisionSyncFileEventData;
 use lore::interface::LoreRevisionSyncRevisionEventData;
 use lore::interface::LoreString;
+use lore::interface::Partition;
 use lore::interface::metadata;
 use lore::remote::command::LoreCommand;
 use lore::revision;
 use lore::revision::LoreRevisionFindArgs;
+use lore_base::types::parse_repository_id;
 use parking_lot::Mutex;
 
 use super::file::FileDiffPatchArgs;
@@ -163,6 +165,10 @@ pub struct RevisionInfoArgs {
     /// Show file metadata information
     #[clap(long, action)]
     metadata: bool,
+    /// Read the revision in the repository with this ID, through this instance. In another
+    /// repository, a revision that names no branch, or no revision, is taken on its default branch
+    #[clap(long, value_name = "id", value_parser = parse_repository_id)]
+    repository_id: Option<Partition>,
 }
 
 #[derive(Args)]
@@ -687,6 +693,7 @@ pub fn handle_revision_info(globals: LoreGlobalArgs, args: &RevisionInfoArgs) ->
         revision: LoreString::from(&args.revision),
         delta: args.delta.into(),
         metadata: args.metadata.into(),
+        repository: args.repository_id.unwrap_or_default(),
     };
 
     enum SearchHighlight {
@@ -736,7 +743,13 @@ pub fn handle_revision_info(globals: LoreGlobalArgs, args: &RevisionInfoArgs) ->
         return info_result;
     }
 
-    let display_path = util::cwd_relativizer(&globals);
+    // The CLI doesn't know the instance's own ID, so any `--repository-id` prints paths relative to
+    // the root of the repository read: another repository's paths are not in the working tree.
+    let display_path: Box<dyn Fn(&str) -> String> = if args.repository_id.is_some() {
+        Box::new(str::to_string)
+    } else {
+        Box::new(util::cwd_relativizer(&globals))
+    };
 
     let auth_data = resolve_revision_user_ids(globals, info_entry_data.clone());
 
@@ -2623,6 +2636,7 @@ fn fetch_branch_id_for_revision(globals: LoreGlobalArgs, revision: Hash) -> Opti
         revision: LoreString::from(revision.to_string()),
         delta: 0,
         metadata: 0,
+        repository: Partition::default(),
     };
 
     let captured: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));

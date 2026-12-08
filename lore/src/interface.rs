@@ -2353,7 +2353,8 @@ pub type LoreFileAuditArgs = crate::file::LoreFileAuditArgs;
 /// may stop reading; the events already delivered stand.
 ///
 /// A range names its revision and repository, not the revision's metadata. Read
-/// the metadata with `lore_revision_info`, once per distinct revision.
+/// the metadata with `lore_revision_info`, once per distinct revision and
+/// repository, passing the range's `repository` as its `repository`.
 ///
 /// An error that ends the walk, such as a lost connection to the remote, ends
 /// the audit: every line is still delivered, those the walk did not reach with
