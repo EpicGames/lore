@@ -544,7 +544,7 @@ class LoreLibrary:
         )
 
     def branch_latest_list(
-        self, repository_path: str, keep_store_alive_seconds: int
+            self, repository_path: str, keep_store_alive_seconds: int
     ) -> int:
         """Call `lore_branch_latest_list` for the current branch, returning its
         FFI code. The stores stay open for `keep_store_alive_seconds` after the
@@ -704,7 +704,7 @@ class LoreLibrary:
         )
 
     def revision_bisect(
-        self, repository_path: str, start: str, end: str, keep_store_alive_seconds: int
+            self, repository_path: str, start: str, end: str, keep_store_alive_seconds: int
     ) -> int:
         """Call `lore_revision_bisect` over the range from `start` to `end`,
         returning its FFI code. The stores stay open for

@@ -5264,6 +5264,12 @@ typedef struct lore_branch_merge_start_args_t {
   struct lore_string_array_t link_messages;
   // The caller's own metadata keys for the auto commit when the merge has
   // no conflicts; empty leaves that revision as a plain commit would make it
+  // (`created-by` names the author). Arrays of different lengths, a key the
+  // commit writes itself (`message`, `timestamp`, `branch`, `committed-by`,
+  // `merged-by`, `cherry-picked-from`, `reverted-from`, `restored-from`,
+  // `fast-forward-merge`), a binary format, or a value its format cannot
+  // hold fail with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before anything
+  // changes
   struct lore_string_array_t metadata_keys;
   // Metadata values, one per key
   struct lore_string_array_t metadata_values;
@@ -6097,6 +6103,12 @@ typedef struct lore_revision_sync_args_t {
   struct lore_string_t view;
   // The caller's own metadata keys for the merge revision a diverged sync
   // commits; empty leaves that revision as a plain commit would make it
+  // (`created-by` names the author). Arrays of different lengths, a key the
+  // commit writes itself (`message`, `timestamp`, `branch`, `committed-by`,
+  // `merged-by`, `cherry-picked-from`, `reverted-from`, `restored-from`,
+  // `fast-forward-merge`), a binary format, or a value its format cannot
+  // hold fail with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before anything
+  // changes
   struct lore_string_array_t metadata_keys;
   // Metadata values, one per key
   struct lore_string_array_t metadata_values;

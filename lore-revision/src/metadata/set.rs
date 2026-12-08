@@ -70,17 +70,7 @@ pub(crate) async fn set_revision(
     values: &[&[u8]],
     formats: &[MetadataType],
 ) -> Result<(), SetError> {
-    if keys.len() != values.len() || keys.len() != formats.len() {
-        return Err(InvalidArguments {
-            reason: format!(
-                "metadata requires matching keys, values, and formats (got {} keys, {} values, {} formats)",
-                keys.len(),
-                values.len(),
-                formats.len()
-            ),
-        }
-        .into());
-    }
+    crate::metadata::matching_lengths(keys.len(), values.len(), formats.len())?;
 
     let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)
         .await

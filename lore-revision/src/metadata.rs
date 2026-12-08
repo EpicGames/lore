@@ -145,6 +145,29 @@ pub const RESERVED_ERASE: [&str; 4] = [
     FAST_FORWARD_MERGE,
 ];
 
+/// Whether `key` is written only by the operation that creates a revision:
+/// one of [`RESERVED_STAMP`] or [`RESERVED_ERASE`].
+pub fn is_reserved(key: &str) -> bool {
+    RESERVED_STAMP.contains(&key) || RESERVED_ERASE.contains(&key)
+}
+
+/// Refuses parallel metadata arrays whose lengths differ: each key takes the
+/// value and the format at its own index.
+pub(crate) fn matching_lengths(
+    keys: usize,
+    values: usize,
+    formats: usize,
+) -> Result<(), InvalidArguments> {
+    if keys == values && keys == formats {
+        return Ok(());
+    }
+    Err(InvalidArguments {
+        reason: format!(
+            "metadata requires matching keys, values, and formats (got {keys} keys, {values} values, {formats} formats)"
+        ),
+    })
+}
+
 /// The address the file a user named as a binary metadata value was stored at.
 ///
 /// A path inside the repository is read through an operation on it, so a virtual filesystem
@@ -284,7 +307,7 @@ impl MetadataInherit {
 
     /// Whether `key` survives onto the new revision.
     pub fn permits(&self, key: &str) -> bool {
-        if RESERVED_STAMP.contains(&key) || RESERVED_ERASE.contains(&key) {
+        if is_reserved(key) {
             return false;
         }
         match self {

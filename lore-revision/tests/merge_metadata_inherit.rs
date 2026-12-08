@@ -332,6 +332,19 @@ mod tests {
             .expect("test task panicked");
     }
 
+    /// Caller metadata of one key, value, and format.
+    fn stated(
+        key: &str,
+        value: &str,
+        format: lore_revision::interface::LoreMetadataType,
+    ) -> lore_revision::commit::CommitMetadata {
+        lore_revision::commit::CommitMetadata {
+            keys: LoreArray::from_vec(vec![LoreString::from(key)]),
+            values: LoreArray::from_vec(vec![LoreString::from(value)]),
+            formats: LoreArray::from_vec(vec![format]),
+        }
+    }
+
     /// Caller metadata laid out as a C caller could get it wrong: one key, with
     /// neither a value nor a format.
     fn mismatched_metadata() -> lore_revision::commit::CommitMetadata {
@@ -342,11 +355,77 @@ mod tests {
         }
     }
 
-    /// A merge given caller metadata whose arrays differ in length is refused
-    /// as invalid arguments before it changes anything, so the same merge
-    /// goes through once its metadata is valid.
+    /// Caller metadata each operation that commits on the caller's behalf
+    /// refuses: arrays of different lengths, a key the commit writes itself
+    /// from each reserved class, and a value its format cannot hold.
+    fn invalid_metadata() -> Vec<(&'static str, lore_revision::commit::CommitMetadata)> {
+        use lore_revision::interface::LoreMetadataType as Format;
+        vec![
+            ("arrays of different lengths", mismatched_metadata()),
+            (
+                "the committer",
+                stated(metadata::COMMITTED_BY, "someone else", Format::String),
+            ),
+            (
+                "the merger",
+                stated(metadata::MERGED_BY, "someone else", Format::String),
+            ),
+            (
+                "the message",
+                stated(metadata::MESSAGE, "other", Format::String),
+            ),
+            (
+                "the cherry-pick source",
+                stated(metadata::CHERRY_PICKED_FROM, "rev", Format::String),
+            ),
+            ("a binary value", stated("note", "file.bin", Format::Binary)),
+            (
+                "a number that does not parse",
+                stated("note", "abc", Format::Numeric),
+            ),
+            (
+                "an address that does not parse",
+                stated("note", "abc", Format::Address),
+            ),
+            (
+                "a context that does not parse",
+                stated("note", "abc", Format::Context),
+            ),
+            (
+                "a hash that does not parse",
+                stated("note", "abc", Format::Hash),
+            ),
+        ]
+    }
+
+    #[test]
+    fn validate_refuses_each_kind_of_invalid_metadata() {
+        for (case, metadata) in invalid_metadata() {
+            assert!(metadata.validate().is_err(), "{case} must be refused");
+        }
+    }
+
+    #[test]
+    fn validate_accepts_the_author_and_values_their_format_holds() {
+        use lore_revision::interface::LoreMetadataType as Format;
+        for (case, metadata) in [
+            (
+                "the author",
+                stated(metadata::CREATED_BY, "Display Name", Format::String),
+            ),
+            ("a number", stated("note", "42", Format::Numeric)),
+            ("a boolean", stated("note", "true", Format::Boolean)),
+            ("nothing", lore_revision::commit::CommitMetadata::default()),
+        ] {
+            assert!(metadata.validate().is_ok(), "{case} must be accepted");
+        }
+    }
+
+    /// A merge given invalid caller metadata is refused as invalid arguments
+    /// before it changes anything, so the same merge goes through once its
+    /// metadata is valid.
     #[tokio::test]
-    async fn a_merge_refuses_metadata_whose_arrays_differ_in_length() {
+    async fn a_merge_refuses_invalid_metadata_before_it_changes_anything() {
         let execution = offline_execution().await;
 
         runtime()
@@ -373,17 +452,19 @@ mod tests {
                     }
                 };
 
-                let refused = Box::pin(branch::merge::merge_start(
-                    fixture.repository.clone(),
-                    &fixture.write_token,
-                    feature_branch,
-                    options(mismatched_metadata()),
-                ))
-                .await;
-                assert!(
-                    matches!(refused, Err(branch::merge::MergeError::InvalidArguments(_))),
-                    "the merge is refused as invalid arguments, got {refused:?}"
-                );
+                for (case, metadata) in invalid_metadata() {
+                    let refused = Box::pin(branch::merge::merge_start(
+                        fixture.repository.clone(),
+                        &fixture.write_token,
+                        feature_branch,
+                        options(metadata),
+                    ))
+                    .await;
+                    assert!(
+                        matches!(refused, Err(branch::merge::MergeError::InvalidArguments(_))),
+                        "a merge with {case} is refused as invalid arguments, got {refused:?}"
+                    );
+                }
 
                 let merged = Box::pin(branch::merge::merge_start(
                     fixture.repository.clone(),
@@ -392,18 +473,18 @@ mod tests {
                     options(Default::default()),
                 ))
                 .await
-                .expect("the refused merge left nothing in the way of the same merge");
+                .expect("the refused merges left nothing in the way of the same merge");
                 assert_ne!(merged, base_revision, "the merge committed a revision");
             }))
             .await
             .expect("test task panicked");
     }
 
-    /// A commit given metadata whose arrays differ in length is refused as
-    /// invalid arguments rather than reading past the shorter arrays, and the
-    /// staged change is still there to commit.
+    /// A commit given metadata whose arrays differ in length, or a value its
+    /// format cannot hold, is refused as invalid arguments rather than reading
+    /// past the shorter arrays, and the staged change is still there to commit.
     #[tokio::test]
-    async fn a_commit_refuses_metadata_whose_arrays_differ_in_length() {
+    async fn a_commit_refuses_metadata_it_cannot_apply() {
         let execution = offline_execution().await;
 
         runtime()
@@ -425,6 +506,25 @@ mod tests {
                 assert!(
                     matches!(refused, Err(commit::CommitError::InvalidArguments(_))),
                     "the commit is refused as invalid arguments, got {refused:?}"
+                );
+
+                let unparsable = stated(
+                    "note",
+                    "abc",
+                    lore_revision::interface::LoreMetadataType::Numeric,
+                );
+                let refused = commit::commit_with_metadata_boxed(
+                    fixture.repository.clone(),
+                    &fixture.write_token,
+                    CommitOptions::new("refused".to_string()),
+                    unparsable.keys,
+                    unparsable.values,
+                    unparsable.formats,
+                )
+                .await;
+                assert!(
+                    matches!(refused, Err(commit::CommitError::InvalidArguments(_))),
+                    "a value its format cannot hold is invalid arguments, got {refused:?}"
                 );
 
                 fixture.commit("committed").await;

@@ -775,6 +775,12 @@ pub struct LoreRevisionSyncArgs {
     pub view: LoreString,
     /// The caller's own metadata keys for the merge revision a diverged sync
     /// commits; empty leaves that revision as a plain commit would make it
+    /// (`created-by` names the author). Arrays of different lengths, a key the
+    /// commit writes itself (`message`, `timestamp`, `branch`, `committed-by`,
+    /// `merged-by`, `cherry-picked-from`, `reverted-from`, `restored-from`,
+    /// `fast-forward-merge`), a binary format, or a value its format cannot
+    /// hold fail with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before anything
+    /// changes
     pub metadata_keys: LoreArray<LoreString>,
     /// Metadata values, one per key
     pub metadata_values: LoreArray<LoreString>,

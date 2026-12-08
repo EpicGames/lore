@@ -1072,6 +1072,51 @@ async fn revision_sync_args_survive_the_wire() {
     }
 }
 
+/// A merge routed through a service carries the caller's metadata for its auto
+/// commit over the wire, the fields after the link arrays.
+#[tokio::test]
+async fn branch_merge_start_args_carry_the_metadata_over_the_wire() {
+    use lore::branch::LoreBranchMergeStartArgs;
+
+    let args = LoreBranchMergeStartArgs {
+        branch: LoreString::from_str("feature"),
+        message: LoreString::from_str("merge feature"),
+        no_commit: 0,
+        link: LoreString::default(),
+        ignore_links: 1,
+        inherit_metadata: LoreArray::from_vec(vec![LoreString::from_str("ticket")]),
+        link_paths: LoreArray::from_vec(vec![LoreString::from_str("plugins/a")]),
+        link_messages: LoreArray::from_vec(vec![LoreString::from_str("merge a")]),
+        metadata_keys: LoreArray::from_vec(vec![LoreString::from_str("created-by")]),
+        metadata_values: LoreArray::from_vec(vec![LoreString::from_str("Ada")]),
+        metadata_formats: LoreArray::from_vec(vec![lore::interface::LoreMetadataType::String]),
+    };
+
+    match relayed(LoreCommand::BranchMergeStart(args.clone())) {
+        LoreCommand::BranchMergeStart(read_back) => {
+            assert_eq!(read_back.branch, args.branch);
+            assert_eq!(read_back.message, args.message);
+            assert_eq!(
+                read_back.link_messages.as_slice(),
+                args.link_messages.as_slice()
+            );
+            assert_eq!(
+                read_back.metadata_keys.as_slice(),
+                args.metadata_keys.as_slice()
+            );
+            assert_eq!(
+                read_back.metadata_values.as_slice(),
+                args.metadata_values.as_slice()
+            );
+            assert_eq!(
+                read_back.metadata_formats.as_slice(),
+                args.metadata_formats.as_slice()
+            );
+        }
+        other => panic!("Unexpected command: {other:?}"),
+    }
+}
+
 /// A shared store listing routed through a service carries whether to look up the instances using
 /// each store, which decides whether the service loads every store it lists.
 #[tokio::test]

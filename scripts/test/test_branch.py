@@ -758,19 +758,28 @@ def test_a_diverged_sync_records_the_author_the_caller_states(
     )
 
 
-def test_a_sync_refuses_metadata_arrays_of_different_lengths(
-    new_lore_repo, lore_library_path
+@pytest.mark.parametrize(
+    "case, keys, values",
+    [
+        ("arrays of different lengths", ["created-by"], []),
+        ("a key the commit writes itself", ["committed-by"], ["someone else"]),
+    ],
+)
+def test_a_sync_refuses_invalid_metadata_before_it_merges(
+    new_lore_repo, lore_library_path, case, keys, values
 ):
     """A C caller lays out the metadata arrays itself. Keys without a value
-    and a format each are refused as invalid arguments before the sync merges
-    anything, rather than read past the shorter arrays."""
-    cloned = diverged_clone(new_lore_repo, "DivergedSyncMismatchedMetadata")
+    and a format each, or a key the commit writes itself, are refused as
+    invalid arguments before the sync merges anything."""
+    cloned = diverged_clone(new_lore_repo, "DivergedSyncInvalidMetadata")
     before = cloned.revision_info().signature
 
     assert (
-        cloned.revision_sync_capi(lore_library_path, metadata_keys=["created-by"])
+        cloned.revision_sync_capi(
+            lore_library_path, metadata_keys=keys, metadata_values=values
+        )
         == INVALID_ARGUMENTS
-    ), "the sync is refused as invalid arguments"
+    ), f"a sync with {case} is refused as invalid arguments"
 
     assert cloned.revision_info().signature == before, "the sync merged nothing"
     assert cloned.read_files()["theirs.txt"] == "base\n", (

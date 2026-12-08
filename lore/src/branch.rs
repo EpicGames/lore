@@ -368,6 +368,12 @@ pub struct LoreBranchMergeStartArgs {
     pub link_messages: LoreArray<LoreString>,
     /// The caller's own metadata keys for the auto commit when the merge has
     /// no conflicts; empty leaves that revision as a plain commit would make it
+    /// (`created-by` names the author). Arrays of different lengths, a key the
+    /// commit writes itself (`message`, `timestamp`, `branch`, `committed-by`,
+    /// `merged-by`, `cherry-picked-from`, `reverted-from`, `restored-from`,
+    /// `fast-forward-merge`), a binary format, or a value its format cannot
+    /// hold fail with `LORE_ERROR_CODE_INVALID_ARGUMENTS` before anything
+    /// changes
     pub metadata_keys: LoreArray<LoreString>,
     /// Metadata values, one per key
     pub metadata_values: LoreArray<LoreString>,
@@ -447,9 +453,9 @@ fn merge_start_local(
                             .map(LoreString::as_str),
                     ),
                     metadata: lore_revision::commit::CommitMetadata {
-                        keys: args.metadata_keys.clone(),
-                        values: args.metadata_values.clone(),
-                        formats: args.metadata_formats.clone(),
+                        keys: args.metadata_keys,
+                        values: args.metadata_values,
+                        formats: args.metadata_formats,
                     },
                 };
 
