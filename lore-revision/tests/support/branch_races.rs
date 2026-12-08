@@ -64,7 +64,9 @@ impl Op {
                     .await
                     .map(|_| ())
             }
-            Op::Archive { id, local: false } => branch::delete(repository, branch_id(id)).await,
+            Op::Archive { id, local: false } => branch::delete(repository, branch_id(id))
+                .await
+                .map(|_name| ()),
             Op::Archive { id, local: true } => {
                 match branch::archive_local(repository, branch_id(id)).await? {
                     branch::Archived::Now => Ok(()),

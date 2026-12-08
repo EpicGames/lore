@@ -112,13 +112,20 @@ pub struct LoreBranchCreateEventData {
     pub is_commit: u8,
 }
 
-/// Event data reported when a branch is archived.
+/// Event data reported when a branch is archived, or on a dry run would be.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchArchiveEventData {
     /// Name of the archived branch.
     pub name: LoreString,
+    /// Set when the archive changes the branch's names in the local store.
+    #[serde(with = "u8_as_bool")]
+    pub local: u8,
+    /// Set when the remote accepted the archive of the branch, or on a dry run holds the branch
+    /// live.
+    #[serde(with = "u8_as_bool")]
+    pub remote: u8,
 }
 
 /// Event data reported at the start of a branch listing.
@@ -847,15 +854,29 @@ pub fn load_name_to_id(
     repository: Arc<RepositoryContext>,
     name: impl AsRef<str>,
 ) -> impl Future<Output = Result<Context, BranchError>> {
+    futures::FutureExt::map(load_name_to_id_located(repository, name), |found| {
+        found.map(|(id, _from_remote)| id)
+    })
+}
+
+/// The id `name` maps to, as [`load_name_to_id`] looks it up, and whether the remote's mapping
+/// answered it rather than the name itself, the local store's mapping or the derived id.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn load_name_to_id_located(
+    repository: Arc<RepositoryContext>,
+    name: impl AsRef<str>,
+) -> impl Future<Output = Result<(Context, bool), BranchError>> {
     async move {
         if let Ok(id) = Context::from_str(name.as_ref())
             && !id.is_zero()
         {
-            return Ok(id);
+            return Ok((id, false));
         }
 
         if let Ok(id) = load_name_to_id_local(repository.clone(), name.as_ref()).await {
-            return Ok(id);
+            return Ok((id, false));
         }
 
         load_name_to_id_unmapped(repository, name.as_ref()).await
@@ -874,14 +895,14 @@ pub fn load_name_to_id(
 /// failed write is ignored.
 ///
 /// Of the remote's record it keeps only the id and metadata across its awaits, and of the
-/// fallback's answer only the id.
+/// fallback's answer only the id. Answers with the id whether the remote's mapping answered it.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn load_name_to_id_unmapped(
     repository: Arc<RepositoryContext>,
     name: &str,
-) -> impl Future<Output = Result<Context, BranchError>> {
+) -> impl Future<Output = Result<(Context, bool), BranchError>> {
     async move {
         if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
             repository.remote().await,
@@ -903,12 +924,12 @@ fn load_name_to_id_unmapped(
             {
                 let _ = claim_name(repository.clone(), name, Context::default(), branch).await;
             }
-            return Ok(branch);
+            return Ok((branch, true));
         }
 
         if let Some(id) = live_fallback_id(repository.clone(), name).await? {
             let _ = claim_name(repository.clone(), name, Context::default(), id).await;
-            return Ok(id);
+            return Ok((id, false));
         }
 
         Err(BranchError::from(BranchNotFound {
@@ -2707,7 +2728,7 @@ async fn name_claim_expected(
     let mapped = local_name_mapping(repository.clone(), name).await?;
     let found = if mapped.is_zero() {
         match load_name_to_id_unmapped(repository.clone(), name).await {
-            Ok(found) => found,
+            Ok((found, _from_remote)) => found,
             Err(err) if err.is_branch_not_found() => return Ok(Context::default()),
             Err(err) => return Err(err),
         }
@@ -4253,22 +4274,22 @@ pub fn archive_record(
     )
 }
 
-/// Archives `branch` as [`archive_local`] does, and sends a `BranchArchive` event where
-/// `repository` is neither a layer nor a link. Refuses the current branch too, and fails with
-/// [`BranchNotFound`] where [`archive_local`] answers [`Archived::Already`].
+/// Archives `branch` as [`archive_local`] does, and answers the name it archived and whether the
+/// archive changes the branch's names in the local store ([`ArchivedName`]). Refuses the current
+/// branch too, and fails with [`BranchNotFound`] where [`archive_local`] answers
+/// [`Archived::Already`]. Sends no event.
 ///
-/// A client's dry run makes the checks and sends the event, but archives nothing. That relies on
-/// `repository` being built by `RepositoryContext::new_with_state`, or derived from a context it
-/// built, as every context of the CLI's archive is: its store then discards the mapping the lookup
-/// caches for a name only the remote or the derived id maps, so a release would find no mapping
-/// and fail.
+/// A client's dry run makes the checks but archives nothing. That relies on `repository` being
+/// built by `RepositoryContext::new_with_state`, or derived from a context it built, as every
+/// context of the CLI's archive is: its store then discards the mapping the lookup caches for a
+/// name only the remote or the derived id maps, so a release would find no mapping and fail.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 pub fn delete(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
-) -> impl Future<Output = Result<(), BranchError>> {
+) -> impl Future<Output = Result<ArchivedName, BranchError>> {
     async move {
         // Do not allow deleting the current branch
         if let Ok((_revision, current_branch)) =
@@ -4280,29 +4301,39 @@ pub fn delete(
             }));
         }
 
-        let (archived, branch_name) = archive_loop(
+        let (archived, name, local) = archive_loop(
             repository.clone(),
             branch,
             repository::discards_mutable_writes(),
         )
         .await?;
         if archived == Archived::Already {
-            return Err(BranchError::from(BranchNotFound {
-                branch: branch_name,
-            }));
+            return Err(BranchError::from(BranchNotFound { branch: name }));
         }
-
-        // A layer or link archive is a consequence of the outer one, not its own
-        // user-facing event, so reporting each one would read as repeated archives.
-        if !repository.is_layer() && !repository.is_link() {
-            event::LoreEvent::BranchArchive(LoreBranchArchiveEventData {
-                name: branch_name.into(),
-            })
-            .send();
-        }
-
-        Ok(())
+        Ok(ArchivedName { name, local })
     }
+}
+
+/// What [`delete`] archived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchivedName {
+    /// The name the branch was archived under.
+    pub name: String,
+    /// Whether the archive changes the branch's names in the local store: the local store's
+    /// mapping of the name, or the id derived from it, names the branch, or the archive settled a
+    /// restore there. A name only the remote's mapping names is archived on the remote alone.
+    pub local: bool,
+}
+
+/// Sends [`LoreEvent::BranchArchive`](event::LoreEvent::BranchArchive) for the branch archived
+/// under `name`, with where the archive reached it: the local store, the remote, or both.
+pub fn send_archived(name: String, local: bool, remote: bool) {
+    event::LoreEvent::BranchArchive(LoreBranchArchiveEventData {
+        name: name.into(),
+        local: u8::from(local),
+        remote: u8::from(remote),
+    })
+    .send();
 }
 
 /// What [`archive_local`] found a branch to be.
@@ -4384,12 +4415,14 @@ pub fn archive_local(
     branch: BranchId,
 ) -> impl Future<Output = Result<Archived, BranchError>> {
     futures::FutureExt::map(archive_loop(repository, branch, false), |archived| {
-        archived.map(|(archived, _)| archived)
+        archived.map(|(archived, _, _)| archived)
     })
 }
 
-/// [`archive_local`] with the branch's name, which stops before each write where `discards`, as a
-/// client's dry run does, answering [`Archived::Now`].
+/// [`archive_local`] with the branch's name and whether the archive changes the branch's names in
+/// the local store, as [`ArchivedName::local`] says, which stops before each write where
+/// `discards`, as a client's dry run does, answering [`Archived::Now`]. A dry run that finds a
+/// restore to settle answers whether the local store holds the metadata the settle would swap.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -4397,7 +4430,7 @@ fn archive_loop(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     discards: bool,
-) -> impl Future<Output = Result<(Archived, String), BranchError>> {
+) -> impl Future<Output = Result<(Archived, String, bool), BranchError>> {
     async move {
         let mut settled = false;
         let mut released_name = false;
@@ -4409,7 +4442,7 @@ fn archive_loop(
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveMetadataRead).await;
             if let Some(pending) = restoring(&branch_metadata) {
                 if discards {
-                    break (Archived::Now, branch_name);
+                    break (Archived::Now, branch_name, read_locally);
                 }
                 let pending = pending.to_string();
                 if let Some((_settled, released)) = settle_pending_restore(
@@ -4435,21 +4468,27 @@ fn archive_loop(
                 release_unless(repository.clone(), branch, marked, unmarked).await?;
             }
 
-            let mapped = match load_name_to_id(repository.clone(), &branch_name).await {
-                Ok(held) => held == branch,
-                Err(err) if err.is_branch_not_found() => false,
-                Err(err) => return Err(err),
-            };
+            let (mapped, from_remote) =
+                match load_name_to_id_located(repository.clone(), &branch_name).await {
+                    Ok((held, from_remote)) => (held == branch, from_remote),
+                    Err(err) if err.is_branch_not_found() => (false, false),
+                    Err(err) => return Err(err),
+                };
             if !mapped {
                 if released_name {
-                    break (Archived::Now, branch_name);
+                    break (Archived::Now, branch_name, true);
                 }
-                break (Archived::Already, branch_name);
+                break (Archived::Already, branch_name, false);
             }
+            // The remote's mapping may name the id derived from the name, whose metadata the local
+            // store holds and the archive swaps there.
+            let local = released_name
+                || !from_remote
+                || (read_locally && branch == fallback_id(&branch_name));
             #[cfg(feature = "test-util")]
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveLookedUp).await;
             if discards {
-                break (Archived::Now, branch_name);
+                break (Archived::Now, branch_name, local);
             }
             let expected =
                 local_metadata_expected(repository.clone(), branch, read, read_locally).await;
@@ -4462,7 +4501,7 @@ fn archive_loop(
             )
             .await
             {
-                Ok(()) => break (Archived::Now, branch_name),
+                Ok(()) => break (Archived::Now, branch_name, local),
                 Err(err) if err.is_branch_already_exists() => {
                     lore_debug!(
                         "Branch {branch} changed since the archive read it as {branch_name}"
@@ -4528,6 +4567,82 @@ async fn archivable_metadata(
         }));
     }
     Ok((read, read_locally, branch_metadata))
+}
+
+/// Whether the remote holds `branch` live, which [`delete_remote`] would archive. Sends only a
+/// query.
+pub async fn remote_holds_live(
+    remote: Arc<Connection>,
+    repository: RepositoryId,
+    branch: BranchId,
+) -> Result<bool, BranchError> {
+    match load_remote(remote, repository, branch).await {
+        Ok(status) => Ok(!status.deleted),
+        Err(err) if err.is_branch_not_found() => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Archives `branch` on the remote of `repository` with [`delete_remote`], and answers whether
+/// the remote accepted the archive. A repository with no remote, or whose remote does not have the
+/// branch, has nothing to archive there and answers `false`. A dry run sends no archive: it
+/// answers whether the remote holds the branch live ([`remote_holds_live`]), and fails where the
+/// query fails, as the archive would.
+pub async fn archive_remote(
+    repository: &RepositoryContext,
+    branch: BranchId,
+) -> Result<bool, BranchError> {
+    lore_debug!(
+        "Attempt archive of branch {branch} on the remote of {}",
+        repository.id
+    );
+    let remote = match repository
+        .remote()
+        .await
+        .forward::<BranchError>("Failed to connect to remote")
+    {
+        Ok(remote) => remote,
+        Err(err) if err.is_no_remote() => {
+            lore_debug!("No remote to archive the branch on: {err}");
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    if execution_context().globals().dry_run() {
+        return remote_holds_live(remote, repository.id, branch).await;
+    }
+    match delete_remote(remote, repository.id, branch).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.is_branch_not_found() => {
+            lore_debug!("No remote branch to archive: {err}");
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Archives `branch` in the local store of `repository` with [`delete`], then awaits the archive on
+/// the remote that `remote` makes, and sends
+/// [`LoreEvent::BranchArchive`](event::LoreEvent::BranchArchive) once the local archive succeeds,
+/// with where the archive reaches the branch. A failed remote archive reports the branch as not
+/// reached there, except on a dry run, which sends no event: it has no place to report. Answers
+/// both archives' results.
+///
+/// Takes the remote archive as a closure, called once the local archive is done, so that its
+/// future and the local archive's don't both take room in this one's.
+pub async fn archive_reporting<Remote: Future<Output = Result<bool, BranchError>>>(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+    remote: impl FnOnce() -> Remote,
+) -> (Result<(), BranchError>, Result<bool, BranchError>) {
+    let local_archive = delete(repository, branch).await;
+    let remote_archive = remote().await;
+    let local_archive = local_archive.map(|archived| match &remote_archive {
+        Ok(remote) => send_archived(archived.name, archived.local, *remote),
+        Err(_) if execution_context().globals().dry_run() => {}
+        Err(_) => send_archived(archived.name, archived.local, false),
+    });
+    (local_archive, remote_archive)
 }
 
 pub async fn delete_remote(

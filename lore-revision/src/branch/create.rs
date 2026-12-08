@@ -188,17 +188,19 @@ pub async fn create(
                                 resolved.id
                             );
                         } else {
-                            if let Err(err) = branch::delete(repository.clone(), resolved.id).await
-                            {
+                            // A dry run takes the branch above, so this archive reaches the remote.
+                            let (archived, remote) =
+                                branch::archive_reporting(repository.clone(), resolved.id, || {
+                                    branch::archive_remote(&repository, resolved.id)
+                                })
+                                .await;
+                            if let Err(err) = archived {
                                 lore_debug!("Failed to delete existing local branch: {err}");
                             }
-                            if let Ok(remote) = repository.remote().await {
-                                let _ = branch::delete_remote(
-                                    remote.clone(),
-                                    repository.id,
-                                    resolved.id,
-                                )
-                                .await;
+                            if let Err(err) = remote {
+                                lore_debug!(
+                                    "Failed to archive the existing branch on the remote: {err}"
+                                );
                             }
                         }
 

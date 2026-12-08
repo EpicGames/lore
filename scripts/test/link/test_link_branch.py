@@ -1276,7 +1276,9 @@ def test_link_branch_archive_multiple_links(new_lore_repo):
     repo.branch_switch("main")
     output = repo.branch_archive("feature", include_links=True, json=True)
 
-    assert parse_jsonl(output, "branchArchive") == [{"name": "feature"}], output
+    assert parse_jsonl(output, "branchArchive") == [
+        {"name": "feature", "local": True, "remote": True}
+    ], output
     for archived in (repo, second_repo, third_repo):
         assert remote_branch_names(archived) == ["main"], (
             f"Expected only 'main' remaining in {archived.name}, got: {archived.branch_list(remote=True)}"
@@ -1460,7 +1462,9 @@ def test_link_branch_archive_repository_linked_twice(new_lore_repo):
 
     output = repo.branch_archive("feature", include_links=True, json=True)
 
-    assert parse_jsonl(output, "branchArchive") == [{"name": "feature"}], output
+    assert parse_jsonl(output, "branchArchive") == [
+        {"name": "feature", "local": True, "remote": True}
+    ], output
     assert remote_branch_names(link_repo) == branches_before, (
         f"Expected link branches {branches_before}, got: {link_repo.branch_list(remote=True)}"
     )

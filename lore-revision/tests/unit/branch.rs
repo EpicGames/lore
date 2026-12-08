@@ -4050,7 +4050,9 @@ async fn a_restore_whose_record_lands_before_it_fails_is_settled_later() {
             );
             assert_eq!(mapped(&repository, CLAIMED_NAME).await, None);
             let settled = if settle_by_archive {
-                lore_revision::branch::delete(repository.clone(), branch_id(2)).await
+                lore_revision::branch::delete(repository.clone(), branch_id(2))
+                    .await
+                    .map(|_archived| ())
             } else {
                 create_root(&repository, branch_id(2), CLAIMED_NAME)
                     .await
@@ -4697,6 +4699,8 @@ fn recording_execution(globals: LoreGlobalArgs) -> (SentEvents, Arc<ExecutionCon
 fn archive_events(events: &SentEvents) -> usize {
     let archive = std::mem::discriminant(&LoreEvent::BranchArchive(LoreBranchArchiveEventData {
         name: String::new().into(),
+        local: 0,
+        remote: 0,
     }));
     events
         .lock()
@@ -4786,7 +4790,8 @@ async fn a_delete_fails_when_the_mapping_changed_after_its_read() {
     .await;
 }
 
-/// A delete of a branch archived already fails `BranchNotFound` and sends no `BranchArchive` event.
+/// A delete answers the name it archived and that the local store named the branch, and a delete
+/// of a branch archived already fails `BranchNotFound`. Neither sends a `BranchArchive` event.
 #[tokio::test]
 async fn deleting_an_archived_branch_again_fails_branch_not_found() {
     let (events, execution) = recording_execution(LoreGlobalArgs::default());
@@ -4801,9 +4806,16 @@ async fn deleting_an_archived_branch_again_fails_branch_not_found() {
         )
         .await
         .expect("an unclaimed name is created");
-        delete(repository.clone(), branch_id(2))
+        let archived = delete(repository.clone(), branch_id(2))
             .await
             .expect("a live branch is archived");
+        assert_eq!(
+            archived,
+            ArchivedName {
+                name: CLAIMED_NAME.to_owned(),
+                local: true,
+            }
+        );
         delete(repository, branch_id(2)).await
     }))
     .await;
@@ -4815,8 +4827,8 @@ async fn deleting_an_archived_branch_again_fails_branch_not_found() {
     );
     assert_eq!(
         archive_events(&events),
-        1,
-        "only the archive sends the event"
+        0,
+        "a delete sent the archive event"
     );
 }
 
@@ -4937,8 +4949,10 @@ async fn branch_named_elsewhere(
 }
 
 /// A delete of a branch whose name the local store doesn't map, and only the remote's mapping or
-/// the id derived from the name names, succeeds and sends the event. A delete releases the mapping
-/// its lookup caches, which leaves no entry for the name, and a dry run writes none.
+/// the id derived from the name names, succeeds and answers the name, and that the archive changes
+/// the local store's names only for the derived id. A delete releases the mapping its lookup
+/// caches, which leaves no entry for the name, and a dry run writes none. No delete sends a
+/// `BranchArchive` event.
 #[tokio::test]
 async fn a_delete_of_a_name_the_local_store_does_not_map_succeeds() {
     Box::pin(with_execution(async {
@@ -4958,14 +4972,56 @@ async fn a_delete_of_a_name_the_local_store_does_not_map_succeeds() {
                 .await;
                 execution.dispatcher.drain().await;
 
-                assert!(deleted.is_ok(), "{case}: got {deleted:?}");
-                assert_eq!(archive_events(&events), 1, "{case}");
+                assert!(
+                    deleted.as_ref().is_ok_and(
+                        |archived| archived.name == CLAIMED_NAME && archived.local == derived
+                    ),
+                    "{case}: got {deleted:?}"
+                );
+                assert_eq!(
+                    archive_events(&events),
+                    0,
+                    "{case}: a delete sent the archive event"
+                );
                 assert_eq!(
                     name_entries(&stores.writer).await,
                     Vec::<BranchId>::new(),
                     "{case}: no mapping of the name is left, cached or released"
                 );
             }
+        }
+    }))
+    .await;
+}
+
+/// A delete of a branch whose id is the one derived from its name, and whose name the remote's
+/// mapping names too, answers that the archive changes the local store's names, on a dry run and
+/// on a real one: the archive swaps the metadata the local store holds for the derived id.
+#[tokio::test]
+async fn a_delete_of_a_derived_branch_the_remote_maps_reaches_the_local_store() {
+    Box::pin(with_execution(async {
+        for dry_run in [1, 0] {
+            let stores = client_stores().await;
+            let (id, _) = branch_named_elsewhere(&stores.writer, true).await;
+            let metadata = mutable_load(stores.writer.clone(), METADATA, id)
+                .await
+                .expect("loads the metadata key");
+            let remote = Arc::new(PagedRemote::new(id, revision(1)).metadata(metadata));
+
+            let (_events, execution) = recording_execution(LoreGlobalArgs {
+                dry_run,
+                ..Default::default()
+            });
+            let deleted = Box::pin(LORE_CONTEXT.scope(execution.clone(), async {
+                delete(writing_client_on(&stores, Some(remote)), id).await
+            }))
+            .await;
+            execution.dispatcher.drain().await;
+
+            assert!(
+                deleted.as_ref().is_ok_and(|archived| archived.local),
+                "dry run {dry_run}: got {deleted:?}"
+            );
         }
     }))
     .await;

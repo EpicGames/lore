@@ -98,6 +98,46 @@ def test_dry_run_branch_create_force_keeps_the_remote_branch(new_lore_repo):
 
 
 @pytest.mark.smoke
+def test_dry_run_branch_archive_keeps_the_remote_branch(new_lore_repo):
+    """`branch archive --dry-run` of a pushed branch reports where it would archive the branch
+    and leaves it on the remote, where `branch archive` archives it there."""
+    repo = _committed_repository(new_lore_repo)
+    repo.branch_create("feature")
+    repo.write_commit_push("Feature", {"b.txt": b"feature\n"})
+    repo.branch_switch("main")
+    branches = _remote_branches(repo)
+
+    output = repo.branch_archive("feature", dry_run=True)
+
+    assert "Would archive branch feature locally and on the remote" in output, output
+    assert _remote_branches(repo) == branches, "a dry run archived the remote branch"
+
+    repo.branch_archive("feature")
+    assert _remote_branches(repo) != branches
+
+
+@pytest.mark.smoke
+def test_dry_run_branch_archive_of_a_branch_only_the_remote_holds(new_lore_repo):
+    """`branch archive --dry-run` of a branch archived locally and live on the remote reports it
+    would archive the branch on the remote and leaves it there, where `branch archive` archives
+    it there."""
+    repo = _committed_repository(new_lore_repo)
+    repo.branch_create("feature")
+    repo.write_commit_push("Feature", {"b.txt": b"feature\n"})
+    repo.branch_switch("main")
+    repo.branch_archive("feature", local=True)
+    branches = _remote_branches(repo)
+
+    output = repo.branch_archive("feature", dry_run=True)
+
+    assert "Would archive branch feature on the remote" in output, output
+    assert _remote_branches(repo) == branches, "a dry run archived the remote branch"
+
+    repo.branch_archive("feature")
+    assert _remote_branches(repo) != branches
+
+
+@pytest.mark.smoke
 def test_dry_run_layer_add_creates_no_remote_branch(new_lore_repo):
     """`layer add --dry-run` on a branch the layer repository lacks creates no branch there,
     where `layer add` without it does."""

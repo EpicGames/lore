@@ -856,10 +856,15 @@ typedef struct lore_branch_multiple_instance_event_data_t {
   struct lore_string_array_t instance_paths;
 } lore_branch_multiple_instance_event_data_t;
 
-// Event data reported when a branch is archived.
+// Event data reported when a branch is archived, or on a dry run would be.
 typedef struct lore_branch_archive_event_data_t {
   // Name of the archived branch.
   struct lore_string_t name;
+  // Set when the archive changes the branch's names in the local store.
+  uint8_t local;
+  // Set when the remote accepted the archive of the branch, or on a dry run holds the branch
+  // live.
+  uint8_t remote;
 } lore_branch_archive_event_data_t;
 
 // Event data reported at the start of a branch listing.
@@ -4892,7 +4897,7 @@ typedef struct lore_global_args_t {
   uint8_t local;
   // Use only remote data
   uint8_t remote;
-  // Dry run mode, only report what would have been changed and perform no changes to local file system
+  // Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
   uint8_t dry_run;
   // Number of parallel storage connections for bulk data transfer, 0 for the default of 1.
   // At most 10 are opened
@@ -8202,6 +8207,10 @@ void lore_branch_unprotect_async(const struct lore_global_args_t *globals,
 // fails to archive the branch is logged as a warning naming its repository, and the call does
 // not fail for it.
 //
+// With `dry_run` set in `lore_global_args_t`, the call makes the same checks and archives
+// nothing, locally, on the remote, or in a layer or link. It asks the remote whether it holds the
+// branch, and fails where the remote can't answer, as the archive would, without the event.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8220,7 +8229,7 @@ void lore_branch_unprotect_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted when the branch has been successfully archived |
+// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted once the local archive succeeds, even where the remote then fails, or on a dry run once the local checks pass and the remote has answered; `local` and `remote` tell where the archive reaches the branch |
 int32_t lore_branch_archive(const struct lore_global_args_t *globals,
                             const struct lore_branch_archive_args_t *args,
                             struct lore_event_callback_config_t callback);
@@ -8247,7 +8256,7 @@ int32_t lore_branch_archive(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted when the branch has been successfully archived |
+// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted once the local archive succeeds, even where the remote then fails, or on a dry run once the local checks pass and the remote has answered; `local` and `remote` tell where the archive reaches the branch |
 void lore_branch_archive_async(const struct lore_global_args_t *globals,
                                const struct lore_branch_archive_args_t *args,
                                struct lore_event_callback_config_t callback);

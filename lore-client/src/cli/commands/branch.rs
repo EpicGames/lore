@@ -1916,6 +1916,17 @@ pub fn handle_branch_unprotect(globals: LoreGlobalArgs, args: &BranchUnprotectAr
     return run_command(globals, unprotect_args.into(), callback) as u8;
 }
 
+/// Where an archive reaches the branch, in the local store or on the remote, as a dry run of
+/// `lore branch archive` prints it after the branch's name.
+fn archive_places(local: bool, remote: bool) -> &'static str {
+    match (local, remote) {
+        (true, true) => " locally and on the remote",
+        (true, false) => " locally",
+        (false, true) => " on the remote",
+        (false, false) => "",
+    }
+}
+
 pub fn handle_branch_archive(globals: LoreGlobalArgs, args: &BranchArchiveArgs) -> u8 {
     let archive_args = LoreBranchArchiveArgs {
         branch: LoreString::from(&args.branch),
@@ -1925,8 +1936,19 @@ pub fn handle_branch_archive(globals: LoreGlobalArgs, args: &BranchArchiveArgs) 
         include_links: u8::from(args.include_links),
     };
 
+    let dry_run = globals.dry_run();
+
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::BranchArchive(data) if dry_run => {
+                println!(
+                    "{}Would archive branch {}{}{}",
+                    CommonStyles::SUCCESS,
+                    data.name,
+                    archive_places(data.local != 0, data.remote != 0),
+                    anstyle::Reset
+                );
+            }
             LoreEvent::BranchArchive(data) => {
                 println!(
                     "{}Archived branch {}{}",

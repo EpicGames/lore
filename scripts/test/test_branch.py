@@ -32,6 +32,8 @@ DELETE_PROTECTED = 47
 DELETE_CURRENT = 48
 #: The error code of `DeleteDefault`: the branch to archive is the default branch.
 DELETE_DEFAULT = 49
+#: The error code of `Disconnected`: the remote could not be reached.
+DISCONNECTED = 28
 
 
 def generate_branch_id() -> str:
@@ -288,7 +290,12 @@ def test_branch(new_lore_repo):
 
     # Ensure it can be created with a force flag
     repo.sync(revision="@1")
-    repo.branch_create("recreate-branch", force=True)
+    output = repo.branch_create("recreate-branch", force=True, json=True)
+    # The branch it replaces was created after the last archive on the remote and never pushed.
+    assert [
+        (event["name"], event["local"], event["remote"])
+        for event in parse_jsonl(output, "branchArchive")
+    ] == [("recreate-branch", True, False)], output
 
     revisions = repo.revision_history()
     verify_signatures(revisions, 1)
@@ -1724,6 +1731,13 @@ def test_branch_archive_unreachable_remote_fails(new_lore_repo):
 
     repo.branch_create("unreachable-remote", offline=True)
     repo.branch_switch("main", offline=True)
+
+    # A dry run can't tell whether the remote holds the branch, so it fails as
+    # the archive does, and archives nothing.
+    with pytest.raises(LoreException) as failure:
+        repo.branch_archive("unreachable-remote", dry_run=True)
+    assert failure.value.returncode == DISCONNECTED, failure.value
+    assert repo.branch_list(offline=True).has_local_branch("unreachable-remote")
 
     # The local archive succeeds, but the remote branch could not be archived
     # and the connection failure is not a not-found, so the command must fail.
