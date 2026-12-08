@@ -24,6 +24,9 @@ pub struct Served {
     pub state: Arc<State>,
     pub repository: Arc<RepositoryContext>,
     pub listings: Arc<ListingCache>,
+    /// Whether the view of `repository` can leave a listed directory to what lies below it
+    /// ([`Filter::view_leaves_below`](crate::filter::Filter::view_leaves_below)).
+    decides: bool,
     superseded: AtomicBool,
 }
 
@@ -34,11 +37,18 @@ impl Served {
         listings: Arc<ListingCache>,
     ) -> Self {
         Self {
+            decides: repository.filter.view_leaves_below(),
             state,
             repository,
             listings,
             superseded: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the view served can leave a listed directory to what lies below it, read from the
+    /// view's lines once, as this is made.
+    pub fn decides(&self) -> bool {
+        self.decides
     }
 
     /// Whether a later publish has replaced this one. A reply computed from a superseded one
@@ -57,13 +67,22 @@ impl Served {
 /// path a sync takes once.
 pub struct ServedCell {
     current: ArcSwap<Served>,
+    /// [`Served::decides`] of what is served, read with no load of it.
+    decides: AtomicBool,
 }
 
 impl ServedCell {
     pub fn new(first: Arc<Served>) -> Self {
         Self {
+            decides: AtomicBool::new(first.decides),
             current: ArcSwap::new(first),
         }
+    }
+
+    /// Whether the view served can leave a listed directory to what lies below it, which a
+    /// request with nothing to do where none can reads in place of a load.
+    pub fn decides(&self) -> bool {
+        self.decides.load(Ordering::Acquire)
     }
 
     /// Lock-free: increments the count of what is served and writes only slots the calling
@@ -75,6 +94,7 @@ impl ServedCell {
     /// Installs `next`, marks the outgoing one superseded and hands it back. It returns once no
     /// load can still be taking the outgoing one, so the cell holds no reference to it.
     pub fn publish(&self, next: Arc<Served>) -> Arc<Served> {
+        self.decides.store(next.decides, Ordering::Release);
         let previous = self.current.swap(next);
         previous.superseded.store(true, Ordering::Release);
         previous

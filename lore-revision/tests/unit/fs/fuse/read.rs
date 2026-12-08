@@ -37,6 +37,7 @@ fn file_entry(size: u64) -> InodeEntry {
         read_cursor: AtomicU64::new(0),
         readahead_started: AtomicBool::new(false),
         access_recorded: AtomicBool::new(false),
+        listed: std::sync::atomic::AtomicU8::new(0),
         write_generation: AtomicU64::new(0),
         incarnation: 0,
         host_epoch: 0,

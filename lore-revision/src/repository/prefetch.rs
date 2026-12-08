@@ -11,11 +11,13 @@ use std::mem::offset_of;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use bytes::Bytes;
 use lore_base::lore_spawn;
 use lore_base::types::Address;
 use lore_base::types::Hash;
@@ -234,6 +236,9 @@ async fn read_recording(source: &str) -> Option<Recording> {
 
 /// Answers whether a warm-up is to start no more work.
 pub type StopWhen = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The [`StopWhen`] of a warm-up nothing stops, shared so that taking it allocates nothing.
+static NEVER: LazyLock<StopWhen> = LazyLock::new(|| Arc::new(|| false));
 
 /// Node blocks a block warm-up has in flight, each fetched with its name table after it and its
 /// file-metadata block beside it.
@@ -503,6 +508,80 @@ fn block_address(hashes: &[Hash], index: usize) -> Option<Address> {
         .get(index)
         .filter(|hash| !hash.is_zero())
         .map(|hash| Address::zero_context_hash(*hash))
+}
+
+/// The node blocks of a tree fetched into the local store ahead of a walk that reads them, each
+/// with the name table it names, as a block warm-up fetches a block ([`warm_block`]), without its
+/// file-metadata block, through the one session of the warm-up's fetch ([`WarmFetch`]).
+pub struct FetchAhead {
+    fetch: WarmFetch,
+    nodes: Bytes,
+}
+
+impl FetchAhead {
+    /// The fetch ahead of a walk of `state`'s tree through `repository`; `None` where the
+    /// repository cannot fetch into its local store ([`immutable::may_cache`]) or cannot connect.
+    pub async fn connect(
+        repository: Arc<RepositoryContext>,
+        state: &State,
+    ) -> Result<Option<Self>, StateError> {
+        if !immutable::may_cache(&repository) {
+            return Ok(None);
+        }
+        let nodes = state.node_block_address_list(repository.clone()).await?;
+        Ok(WarmFetch::connect(repository)
+            .await
+            .ok()
+            .map(|fetch| Self { fetch, nodes }))
+    }
+
+    /// Starts, each in a task of its own holding one of `limit`'s permits, the fetch of each node
+    /// block at `indices` that the local store lacks, while a permit is free, answering the index
+    /// and the task of each fetch started. Asks the local store about them in one query.
+    pub async fn start(
+        &self,
+        indices: &[usize],
+        limit: &Arc<Semaphore>,
+    ) -> Result<Vec<(usize, tokio::task::JoinHandle<WarmedBlocks>)>, StateError> {
+        let nodes = self.nodes.as_type_slice::<Hash>();
+        let addresses: Vec<Address> = indices
+            .iter()
+            .filter_map(|&index| block_address(nodes, index))
+            .collect();
+        if addresses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lacking = immutable::not_held_locally(&self.fetch.repository, &addresses)
+            .await
+            .forward::<StateError>("Querying the local store for the blocks a walk reads next")?;
+        Ok(indices
+            .iter()
+            .filter_map(|&index| {
+                let block = block_address(nodes, index).filter(|block| lacking.contains(block))?;
+                let permit = limit.clone().try_acquire_owned().ok()?;
+                let fetch = fetch_ahead_block(self.fetch.clone(), block, permit, NEVER.clone());
+                Some((index, lore_spawn!(fetch)))
+            })
+            .collect())
+    }
+}
+
+/// [`warm_block`] of the node block at `block`, holding `permit`, one of the fetch-ahead tasks
+/// that may run at once, until it ends.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn fetch_ahead_block(
+    fetch: WarmFetch,
+    block: Address,
+    permit: OwnedSemaphorePermit,
+    stop: StopWhen,
+) -> impl Future<Output = WarmedBlocks> {
+    async move {
+        let warmed = warm_block(fetch, block, None, stop).await;
+        drop(permit);
+        warmed
+    }
 }
 
 /// What every block fetch of a block warm-up goes through: one session, the connection's cache get

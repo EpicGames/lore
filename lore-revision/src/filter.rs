@@ -3068,6 +3068,64 @@ impl Filter {
         !states.view.excluded && (empty || self.view.names_directory_below(path, || parent.view))
     }
 
+    /// Whether an operation writing the working tree creates the directory `path`, as far as the
+    /// view decides it at the directory, whose verdicts stepped at `path` itself are `states` and
+    /// at its parent `parent`: `Some(true)` where it creates the directory for itself
+    /// ([`Self::creates_child_directory`]), or the view keeps the directory and everything below
+    /// it and the directory holds something, which is then created; `Some(false)` where the view
+    /// excludes the directory and the walk doesn't enter it, as `enters` says, or the repository
+    /// holds it `empty`; and `None` where only what lies below decides. `enters` is the answer of
+    /// the walk's step at the directory ([`Self::child_excludes_tree`]), which reads the lines that
+    /// can reach below it.
+    pub fn view_creates_child_directory(
+        &self,
+        parent: FilterStates,
+        states: FilterStates,
+        path: &impl FilterPath,
+        empty: bool,
+        enters: bool,
+    ) -> Option<bool> {
+        if states.view.excluded {
+            return (empty || !enters).then_some(false);
+        }
+        (self.creates_child_directory(parent, states, path, empty)
+            || self.view_keeps_below(states, path))
+        .then_some(true)
+    }
+
+    /// [`view_creates_child_directory`](Self::view_creates_child_directory) for a caller that holds
+    /// no verdict at the directory's parent, which it folds down the ancestors.
+    pub fn view_creates_directory(
+        &self,
+        states: FilterStates,
+        path: &impl FilterPath,
+        empty: bool,
+        enters: bool,
+    ) -> Option<bool> {
+        self.view_creates_child_directory(
+            self.parent_exclusion_states(path),
+            states,
+            path,
+            empty,
+            enters,
+        )
+    }
+
+    /// Whether the view keeps everything at and below the directory `path`, given the verdicts at
+    /// `path` itself: a view that excludes nothing keeps everything.
+    fn view_keeps_below(&self, states: FilterStates, path: &impl FilterPath) -> bool {
+        let lowercase = if path.is_empty() || path.as_str() == "." {
+            ""
+        } else {
+            path.as_lowercase_str()
+        };
+        self.view.is_empty()
+            || (!states.view.excluded
+                && self
+                    .view
+                    .covers_subtree(states.view, lowercase, query_depth(lowercase)))
+    }
+
     /// Whether the view excludes everything below the directory `path`, whatever it is named,
     /// given the verdicts at `path` itself, so a walk can pass over what `path` holds unread. See
     /// [`FilterInstance::hides_below`] for when it can tell.
@@ -3086,6 +3144,15 @@ impl Filter {
     pub fn view_covers_subtree(&self, states: FilterStates, path: &RelativePath) -> bool {
         self.view.is_empty()
             || self.covers_subtree(states, path, query_depth(path.as_str()), FilterMode::View)
+    }
+
+    /// Whether the view can leave a directory to what lies below it
+    /// ([`Self::view_creates_child_directory`] answering `None`): a directory the view keeps is
+    /// left so only where some rule excludes something below it, and one it excludes only where a
+    /// path re-inclusion can reach below it, which follows an exclusion too. So a view with no
+    /// exclusion leaves every directory to its own verdict.
+    pub fn view_leaves_below(&self) -> bool {
+        self.view.lines.iter().any(|line| !line.negated)
     }
 
     /// [`excludes_tree`](Self::excludes_tree), emitting a

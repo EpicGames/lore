@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 
-mod clone;
+pub(crate) mod clone;
 mod clone_hold;
 mod clone_walkers;
 mod delete_tests;

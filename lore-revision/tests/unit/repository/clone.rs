@@ -31,6 +31,7 @@ use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::node::Node;
 use lore_revision::node::NodeBlock;
+use lore_revision::node::NodeFlags;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
@@ -804,50 +805,35 @@ fn tree_on_disk(root: &std::path::Path) -> Vec<String> {
 /// Clones a revision holding `entries` under the view `rules`, answering what the clone holds as
 /// [`tree_on_disk`] lists it. An entry ending in `/` is a directory and any other an empty file,
 /// and every ancestor of an entry is a directory.
-async fn cloned_tree(rules: &[&str], entries: &[&str]) -> Vec<String> {
+pub(crate) async fn cloned_tree(rules: &[&str], entries: &[&str]) -> Vec<String> {
     cloned_tree_and_stats(rules, entries).await.0
 }
 
 /// [`cloned_tree`], with the statistics of the clone.
 async fn cloned_tree_and_stats(rules: &[&str], entries: &[&str]) -> (Vec<String>, Arc<CloneStats>) {
+    clone_of(rules, (entries, &[])).await
+}
+
+/// [`cloned_tree`] of a revision also holding a link node, linking no repository, at each of
+/// `links`.
+pub(crate) async fn cloned_tree_with_links(
+    rules: &[&str],
+    entries: &[&str],
+    links: &[&str],
+) -> Vec<String> {
+    clone_of(rules, (entries, links)).await.0
+}
+
+/// [`cloned_tree_and_stats`] of a revision holding `entries` and the link nodes `links`.
+async fn clone_of(
+    rules: &[&str],
+    (entries, links): (&[&str], &[&str]),
+) -> (Vec<String>, Arc<CloneStats>) {
     let temp = TempDir::new("lore-clone-view-directories-");
     let repository =
         working_tree_repository_filtered(temp.path(), crate::helper::test_filter(&[], rules)).await;
     let stats = Arc::new(CloneStats::default());
-    let state = State::new();
-    let mut staged = Vec::<String>::new();
-    for entry in entries {
-        let mut prefix = String::new();
-        for component in entry.trim_end_matches('/').split('/') {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(component);
-            if staged.contains(&prefix) {
-                continue;
-            }
-            let node = if prefix.len() < entry.len() {
-                empty_directory_node()
-            } else {
-                Node {
-                    address: Default::default(),
-                    ..file_node(b"")
-                }
-            };
-            stage_single_node(
-                repository.clone(),
-                state.clone(),
-                relative_path(&prefix),
-                node,
-                Arc::default(),
-                None,
-                FilterMode::empty(),
-            )
-            .await
-            .expect("stage the node");
-            staged.push(prefix.clone());
-        }
-    }
+    let state = staged_tree(&repository, entries, links).await;
     let ctx = CloneContext {
         operation: repository
             .file_system()
@@ -868,6 +854,80 @@ async fn cloned_tree_and_stats(rules: &[&str], entries: &[&str]) -> (Vec<String>
     (tree, stats)
 }
 
+/// A State over `repository` holding `entries`, an entry ending in `/` a directory and any other
+/// an empty file, and a link node, linking no repository, at each of `links`. Every ancestor of
+/// one is a directory.
+pub(crate) async fn staged_tree(
+    repository: &Arc<RepositoryContext>,
+    entries: &[&str],
+    links: &[&str],
+) -> Arc<State> {
+    let state = State::new();
+    let mut staged = Vec::<String>::new();
+    let staging = entries.iter().map(|entry| (entry, false));
+    for (entry, link) in staging.chain(links.iter().map(|link| (link, true))) {
+        let mut prefix = String::new();
+        for component in entry.trim_end_matches('/').split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(component);
+            if staged.contains(&prefix) {
+                continue;
+            }
+            let node = if prefix.len() < entry.len() {
+                empty_directory_node()
+            } else if link {
+                Node {
+                    flags: NodeFlags::Link.bits(),
+                    ..empty_directory_node()
+                }
+            } else {
+                Node {
+                    address: Default::default(),
+                    ..file_node(b"")
+                }
+            };
+            stage_single_node(
+                repository.clone(),
+                state.clone(),
+                relative_path(&prefix),
+                node,
+                Arc::default(),
+                None,
+                FilterMode::empty(),
+            )
+            .await
+            .expect("stage the node");
+            staged.push(prefix.clone());
+        }
+    }
+    state
+}
+
+/// A view's rules, the entries of a revision, and what an instance cloned at that revision under
+/// that view holds.
+pub(crate) type ClonedCase = (
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+/// Every table of cases the tests of [`assert_cloned_trees`] check, but for
+/// [`a_clone_creates_a_directory_whose_excluded_entries_span_blocks_only_where_named`]'s, whose
+/// entries are built ([`spanning_entries`]).
+pub(crate) const CLONED_TREE_CASES: &[&[ClonedCase]] = &[
+    EXAMPLE_VIEW_CASES,
+    KEPT_DIRECTORY_CASES,
+    NAMED_DIRECTORY_CASES,
+    BELOW_EXCLUDED_SUBTREE_CASES,
+    DIRECTORY_OR_CONTENT_CASES,
+    EXCLUDED_DIRECTORY_CASES,
+    UNNAMED_KEPT_DIRECTORY_CASES,
+    HOLDING_CASES,
+    NO_VIEW_CASES,
+];
+
 /// Asserts that a clone of `entries` under each view in `cases` holds exactly what the case lists.
 async fn assert_cloned_trees(cases: &[(&[&str], &[&str], &[&str])]) {
     for (rules, entries, expected) in cases {
@@ -879,6 +939,30 @@ async fn assert_cloned_trees(cases: &[(&[&str], &[&str], &[&str])]) {
     }
 }
 
+/// The cases of [`a_clone_under_the_example_view_creates_what_it_keeps_and_not_a_d`].
+pub(crate) const EXAMPLE_VIEW_CASES: &[ClonedCase] = &[(
+    &["**", "!/a/**/*.bat", "!/a/b/", "!/a/c/file.txt"],
+    &[
+        "a/b/x.txt",
+        "a/c/file.txt",
+        "a/c/other.txt",
+        "a/d/some.thing",
+        "a/e/run.bat",
+        "a/e/f/deep.bat",
+    ],
+    &[
+        "a/",
+        "a/b/",
+        "a/b/x.txt",
+        "a/c/",
+        "a/c/file.txt",
+        "a/e/",
+        "a/e/f/",
+        "a/e/f/deep.bat",
+        "a/e/run.bat",
+    ],
+)];
+
 /// The view `**`, `!/a/**/*.bat`, `!/a/b/`, `!/a/c/file.txt`: `/a/b`, which the view keeps, and
 /// `/a/c` and `/a/e/f`, which hold a file the view keeps, are created with `/a` above them, and
 /// `/a/d`, which the walk enters only because the `.bat` re-inclusion could match below it, is
@@ -887,32 +971,37 @@ async fn assert_cloned_trees(cases: &[(&[&str], &[&str], &[&str])]) {
 async fn a_clone_under_the_example_view_creates_what_it_keeps_and_not_a_d() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[(
-                &["**", "!/a/**/*.bat", "!/a/b/", "!/a/c/file.txt"],
-                &[
-                    "a/b/x.txt",
-                    "a/c/file.txt",
-                    "a/c/other.txt",
-                    "a/d/some.thing",
-                    "a/e/run.bat",
-                    "a/e/f/deep.bat",
-                ],
-                &[
-                    "a/",
-                    "a/b/",
-                    "a/b/x.txt",
-                    "a/c/",
-                    "a/c/file.txt",
-                    "a/e/",
-                    "a/e/f/",
-                    "a/e/f/deep.bat",
-                    "a/e/run.bat",
-                ],
-            )])
-            .await;
+            assert_cloned_trees(EXAMPLE_VIEW_CASES).await;
         })
         .await;
 }
+
+/// The cases of [`a_clone_creates_no_directory_holding_nothing_the_view_keeps`].
+pub(crate) const KEPT_DIRECTORY_CASES: &[ClonedCase] = &[
+    (
+        &["*.bat", "*.uasset"],
+        &["a/b/c/x.bat", "a/b/y.uasset", "a/z.bat", "d/kept.txt"],
+        &["d/", "d/kept.txt"],
+    ),
+    (
+        &["/drop/**/*.txt"],
+        &["drop/a/x.txt", "drop/b/c/y.txt", "drop/k.bat"],
+        &["drop/", "drop/k.bat"],
+    ),
+    (&["/a/*"], &["a/x.txt", "a/b/y.txt", "c.txt"], &["c.txt"]),
+    (&["/a/**"], &["a/x.txt", "a/b/y.txt", "c.txt"], &["c.txt"]),
+    (
+        &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
+        &[
+            "foo/top.txt",
+            "foo/other/o.txt",
+            "foo/bar/b.txt",
+            "foo/bar/something/specific/s.txt",
+            "foo/bar/something/specific/deep/d.txt",
+        ],
+        &["foo/", "foo/bar/", "foo/bar/b.txt"],
+    ),
+];
 
 /// A clone creates no directory holding nothing the view keeps, though the view keeps the
 /// directory, where no rule names it: nested directories holding only files extension rules or a
@@ -923,32 +1012,7 @@ async fn a_clone_under_the_example_view_creates_what_it_keeps_and_not_a_d() {
 async fn a_clone_creates_no_directory_holding_nothing_the_view_keeps() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[
-                (
-                    &["*.bat", "*.uasset"],
-                    &["a/b/c/x.bat", "a/b/y.uasset", "a/z.bat", "d/kept.txt"],
-                    &["d/", "d/kept.txt"],
-                ),
-                (
-                    &["/drop/**/*.txt"],
-                    &["drop/a/x.txt", "drop/b/c/y.txt", "drop/k.bat"],
-                    &["drop/", "drop/k.bat"],
-                ),
-                (&["/a/*"], &["a/x.txt", "a/b/y.txt", "c.txt"], &["c.txt"]),
-                (&["/a/**"], &["a/x.txt", "a/b/y.txt", "c.txt"], &["c.txt"]),
-                (
-                    &["/foo/", "!/foo/bar/", "/foo/bar/something/specific/"],
-                    &[
-                        "foo/top.txt",
-                        "foo/other/o.txt",
-                        "foo/bar/b.txt",
-                        "foo/bar/something/specific/s.txt",
-                        "foo/bar/something/specific/deep/d.txt",
-                    ],
-                    &["foo/", "foo/bar/", "foo/bar/b.txt"],
-                ),
-            ])
-            .await;
+            assert_cloned_trees(KEPT_DIRECTORY_CASES).await;
         })
         .await;
 }
@@ -1004,6 +1068,57 @@ async fn a_pattern_view_creates_only_the_directories_holding_a_kept_file() {
         .await;
 }
 
+/// The cases of [`a_clone_creates_a_directory_the_view_names_whatever_it_holds`].
+pub(crate) const NAMED_DIRECTORY_CASES: &[ClonedCase] = &[
+    (
+        &["**", "!/a/b/", "/a/b/*"],
+        &["a/b/x.txt", "a/b/c/y.txt", "a/z.txt"],
+        &["a/", "a/b/"],
+    ),
+    (&["**", "!/a/b/", "/a/b/*"], &["a/b/"], &["a/", "a/b/"]),
+    (
+        &["!/a/b/", "/a/b/*"],
+        &["a/b/x.txt", "a/b/c/y.txt"],
+        &["a/", "a/b/"],
+    ),
+    (
+        &["/foo/", "!/foo/bar/", "/foo/bar/*"],
+        &["foo/bar/b.txt", "foo/bar/x/y.txt"],
+        &["foo/", "foo/bar/"],
+    ),
+    (
+        &["/*", "!*/Saved/Config/", "/*/Saved/Config/*"],
+        &[
+            "Engine/Saved/Config/a.ini",
+            "Game/Saved/Config/b.ini",
+            "Game/Saved/Logs/l.txt",
+        ],
+        &[
+            "Engine/",
+            "Engine/Saved/",
+            "Engine/Saved/Config/",
+            "Game/",
+            "Game/Saved/",
+            "Game/Saved/Config/",
+        ],
+    ),
+    (
+        &["/*", "!/Engine/Content/", "/Engine/Content/*"],
+        &["Engine/Content/a.uasset", "Engine/Source/s.cpp", "top.txt"],
+        &["Engine/", "Engine/Content/"],
+    ),
+    (
+        &["/*", "!/Engine/Content", "/Engine/Content/*"],
+        &["Engine/Content/a.uasset"],
+        &["Engine/", "Engine/Content/"],
+    ),
+    (
+        &["/Plugins/**/*.uasset", "!/Plugins/*/"],
+        &["Plugins/P0/Content/a.uasset", "Plugins/P1/b.uasset"],
+        &["Plugins/", "Plugins/P0/", "Plugins/P1/"],
+    ),
+];
+
 /// A clone creates a directory the view names, with each ancestor as its parent, whether the
 /// revision holds it empty or the view excludes everything in it: `!/a/b/` under `**`, a line
 /// naming a directory the view already keeps, each directory a directory glob names, a literal
@@ -1013,59 +1128,43 @@ async fn a_pattern_view_creates_only_the_directories_holding_a_kept_file() {
 async fn a_clone_creates_a_directory_the_view_names_whatever_it_holds() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[
-                (
-                    &["**", "!/a/b/", "/a/b/*"],
-                    &["a/b/x.txt", "a/b/c/y.txt", "a/z.txt"],
-                    &["a/", "a/b/"],
-                ),
-                (&["**", "!/a/b/", "/a/b/*"], &["a/b/"], &["a/", "a/b/"]),
-                (
-                    &["!/a/b/", "/a/b/*"],
-                    &["a/b/x.txt", "a/b/c/y.txt"],
-                    &["a/", "a/b/"],
-                ),
-                (
-                    &["/foo/", "!/foo/bar/", "/foo/bar/*"],
-                    &["foo/bar/b.txt", "foo/bar/x/y.txt"],
-                    &["foo/", "foo/bar/"],
-                ),
-                (
-                    &["/*", "!*/Saved/Config/", "/*/Saved/Config/*"],
-                    &[
-                        "Engine/Saved/Config/a.ini",
-                        "Game/Saved/Config/b.ini",
-                        "Game/Saved/Logs/l.txt",
-                    ],
-                    &[
-                        "Engine/",
-                        "Engine/Saved/",
-                        "Engine/Saved/Config/",
-                        "Game/",
-                        "Game/Saved/",
-                        "Game/Saved/Config/",
-                    ],
-                ),
-                (
-                    &["/*", "!/Engine/Content/", "/Engine/Content/*"],
-                    &["Engine/Content/a.uasset", "Engine/Source/s.cpp", "top.txt"],
-                    &["Engine/", "Engine/Content/"],
-                ),
-                (
-                    &["/*", "!/Engine/Content", "/Engine/Content/*"],
-                    &["Engine/Content/a.uasset"],
-                    &["Engine/", "Engine/Content/"],
-                ),
-                (
-                    &["/Plugins/**/*.uasset", "!/Plugins/*/"],
-                    &["Plugins/P0/Content/a.uasset", "Plugins/P1/b.uasset"],
-                    &["Plugins/", "Plugins/P0/", "Plugins/P1/"],
-                ),
-            ])
-            .await;
+            assert_cloned_trees(NAMED_DIRECTORY_CASES).await;
         })
         .await;
 }
+
+/// The entries of [`BELOW_EXCLUDED_SUBTREE_CASES`].
+const BELOW_EXCLUDED_SUBTREE_ENTRIES: &[&str] = &[
+    "Engine/a.txt",
+    "Engine/Secret/Platform/x.txt",
+    "Engine/Secret/Platform/Sub/y.txt",
+    "Engine/Secret/Other/z.txt",
+];
+/// The cases of [`a_clone_creates_no_directory_below_an_excluded_subtree_but_above_what_it_places`].
+pub(crate) const BELOW_EXCLUDED_SUBTREE_CASES: &[ClonedCase] = &[
+    (
+        &["/*", "!/Engine/**", "/Engine/Secret/"],
+        BELOW_EXCLUDED_SUBTREE_ENTRIES,
+        &["Engine/", "Engine/a.txt"],
+    ),
+    (
+        &[
+            "/*",
+            "!/Engine/**",
+            "/Engine/Secret/",
+            "!/Engine/Secret/Platform/Sub/y.txt",
+        ],
+        BELOW_EXCLUDED_SUBTREE_ENTRIES,
+        &[
+            "Engine/",
+            "Engine/Secret/",
+            "Engine/Secret/Platform/",
+            "Engine/Secret/Platform/Sub/",
+            "Engine/Secret/Platform/Sub/y.txt",
+            "Engine/a.txt",
+        ],
+    ),
+];
 
 /// A directory below a subtree the view excludes is created only as the parent of what the view
 /// places below it, so the working tree leaves out the names of the folders it holds: under `/*`,
@@ -1075,40 +1174,38 @@ async fn a_clone_creates_a_directory_the_view_names_whatever_it_holds() {
 async fn a_clone_creates_no_directory_below_an_excluded_subtree_but_above_what_it_places() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            let entries: &[&str] = &[
-                "Engine/a.txt",
-                "Engine/Secret/Platform/x.txt",
-                "Engine/Secret/Platform/Sub/y.txt",
-                "Engine/Secret/Other/z.txt",
-            ];
-            assert_cloned_trees(&[
-                (
-                    &["/*", "!/Engine/**", "/Engine/Secret/"],
-                    entries,
-                    &["Engine/", "Engine/a.txt"],
-                ),
-                (
-                    &[
-                        "/*",
-                        "!/Engine/**",
-                        "/Engine/Secret/",
-                        "!/Engine/Secret/Platform/Sub/y.txt",
-                    ],
-                    entries,
-                    &[
-                        "Engine/",
-                        "Engine/Secret/",
-                        "Engine/Secret/Platform/",
-                        "Engine/Secret/Platform/Sub/",
-                        "Engine/Secret/Platform/Sub/y.txt",
-                        "Engine/a.txt",
-                    ],
-                ),
-            ])
-            .await;
+            assert_cloned_trees(BELOW_EXCLUDED_SUBTREE_CASES).await;
         })
         .await;
 }
+
+/// The entries of [`DIRECTORY_OR_CONTENT_CASES`].
+const TELLS_ENTRIES: &[&str] = &["a/f.txt", "a/b/g.txt", "a/b/c/", "a/e/", "z.txt"];
+/// What cloning [`TELLS_ENTRIES`] holds where it keeps everything below `a`.
+const TELLS_BELOW_EVERYTHING: &[&str] = &["a/", "a/b/", "a/b/c/", "a/b/g.txt", "a/e/", "a/f.txt"];
+
+/// The cases of [`a_clone_tells_a_directory_from_what_it_holds`].
+pub(crate) const DIRECTORY_OR_CONTENT_CASES: &[ClonedCase] = &[
+    (&["/a"], TELLS_ENTRIES, &["z.txt"]),
+    (&["/a/"], TELLS_ENTRIES, &["z.txt"]),
+    (&["/a/*"], TELLS_ENTRIES, &["z.txt"]),
+    (&["/a/**"], TELLS_ENTRIES, &["z.txt"]),
+    (&["**", "!/a"], TELLS_ENTRIES, TELLS_BELOW_EVERYTHING),
+    (&["**", "!/a/"], TELLS_ENTRIES, TELLS_BELOW_EVERYTHING),
+    (&["**", "!/a/*"], TELLS_ENTRIES, &["a/", "a/e/", "a/f.txt"]),
+    (&["**", "!/a/**"], TELLS_ENTRIES, TELLS_BELOW_EVERYTHING),
+    (&["/*", "!/a/*"], TELLS_ENTRIES, TELLS_BELOW_EVERYTHING),
+    (&["**", "!/a"], &["a/"], &["a/"]),
+    (&["**", "!/a/"], &["a/"], &["a/"]),
+    (&["**", "!/a/*"], &["a/"], &[]),
+    (&["**", "!/a/**"], &["a/"], &[]),
+    (
+        &["/a/*", "!/a/b/*"],
+        &["a/b/c/d.txt"],
+        &["a/", "a/b/", "a/b/c/", "a/b/c/d.txt"],
+    ),
+    (&["/a/**", "!/a/b/*"], &["a/b/c/d.txt"], &[]),
+];
 
 /// A clone tells a directory from what it holds. An exclusion of `/a` or `/a/` excludes `a` and
 /// everything in it, and one of `/a/*` or `/a/**` excludes what `a` holds and keeps `a`, which
@@ -1122,34 +1219,25 @@ async fn a_clone_creates_no_directory_below_an_excluded_subtree_but_above_what_i
 async fn a_clone_tells_a_directory_from_what_it_holds() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            let entries: &[&str] = &["a/f.txt", "a/b/g.txt", "a/b/c/", "a/e/", "z.txt"];
-            let below_everything: &[&str] =
-                &["a/", "a/b/", "a/b/c/", "a/b/g.txt", "a/e/", "a/f.txt"];
-            assert_cloned_trees(&[
-                (&["/a"], entries, &["z.txt"]),
-                (&["/a/"], entries, &["z.txt"]),
-                (&["/a/*"], entries, &["z.txt"]),
-                (&["/a/**"], entries, &["z.txt"]),
-                (&["**", "!/a"], entries, below_everything),
-                (&["**", "!/a/"], entries, below_everything),
-                (&["**", "!/a/*"], entries, &["a/", "a/e/", "a/f.txt"]),
-                (&["**", "!/a/**"], entries, below_everything),
-                (&["/*", "!/a/*"], entries, below_everything),
-                (&["**", "!/a"], &["a/"], &["a/"]),
-                (&["**", "!/a/"], &["a/"], &["a/"]),
-                (&["**", "!/a/*"], &["a/"], &[]),
-                (&["**", "!/a/**"], &["a/"], &[]),
-                (
-                    &["/a/*", "!/a/b/*"],
-                    &["a/b/c/d.txt"],
-                    &["a/", "a/b/", "a/b/c/", "a/b/c/d.txt"],
-                ),
-                (&["/a/**", "!/a/b/*"], &["a/b/c/d.txt"], &[]),
-            ])
-            .await;
+            assert_cloned_trees(DIRECTORY_OR_CONTENT_CASES).await;
         })
         .await;
 }
+
+/// The cases of [`a_clone_creates_a_directory_the_view_excludes_only_above_what_it_keeps`].
+pub(crate) const EXCLUDED_DIRECTORY_CASES: &[ClonedCase] = &[
+    (
+        &["/*", "!*/Saved/Config/"],
+        &["Engine/Build/b.txt", "Engine/Saved/Logs/l.txt"],
+        &[],
+    ),
+    (
+        &["**", "!/a/**/*.bat"],
+        &["a/b/x.txt", "a/c/y.bat"],
+        &["a/", "a/c/", "a/c/y.bat"],
+    ),
+    (&["**", "!/a/b/c/"], &["a/b/x.txt"], &[]),
+];
 
 /// A clone creates a directory the view excludes only as the parent of what it creates below it:
 /// not `Engine` under `/*`, `!*/Saved/Config/` with no `Saved/Config` in the revision, not `a/b`
@@ -1159,23 +1247,22 @@ async fn a_clone_tells_a_directory_from_what_it_holds() {
 async fn a_clone_creates_a_directory_the_view_excludes_only_above_what_it_keeps() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[
-                (
-                    &["/*", "!*/Saved/Config/"],
-                    &["Engine/Build/b.txt", "Engine/Saved/Logs/l.txt"],
-                    &[],
-                ),
-                (
-                    &["**", "!/a/**/*.bat"],
-                    &["a/b/x.txt", "a/c/y.bat"],
-                    &["a/", "a/c/", "a/c/y.bat"],
-                ),
-                (&["**", "!/a/b/c/"], &["a/b/x.txt"], &[]),
-            ])
-            .await;
+            assert_cloned_trees(EXCLUDED_DIRECTORY_CASES).await;
         })
         .await;
 }
+
+/// The cases of [`a_clone_creates_an_unnamed_kept_directory_whose_entries_the_view_excludes_only_empty`].
+pub(crate) const UNNAMED_KEPT_DIRECTORY_CASES: &[ClonedCase] = &[
+    (
+        &["**", "!/a/*", "/a/*/*"],
+        &["a/b/x.txt", "a/b/c/y.txt"],
+        &[],
+    ),
+    (&["**", "!/a/*", "/a/*/*"], &["a/b/"], &["a/", "a/b/"]),
+    (&["/a/*"], &["a/x.txt"], &[]),
+    (&["/a/*"], &["a/"], &["a/"]),
+];
 
 /// A clone creates a directory the view keeps without naming it, whose entries the view excludes,
 /// only where the revision holds it empty, with each ancestor as its parent: `a/b` under `**`,
@@ -1184,20 +1271,25 @@ async fn a_clone_creates_a_directory_the_view_excludes_only_above_what_it_keeps(
 async fn a_clone_creates_an_unnamed_kept_directory_whose_entries_the_view_excludes_only_empty() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[
-                (
-                    &["**", "!/a/*", "/a/*/*"],
-                    &["a/b/x.txt", "a/b/c/y.txt"],
-                    &[],
-                ),
-                (&["**", "!/a/*", "/a/*/*"], &["a/b/"], &["a/", "a/b/"]),
-                (&["/a/*"], &["a/x.txt"], &[]),
-                (&["/a/*"], &["a/"], &["a/"]),
-            ])
-            .await;
+            assert_cloned_trees(UNNAMED_KEPT_DIRECTORY_CASES).await;
         })
         .await;
 }
+
+/// The cases of [`a_clone_creates_each_directory_holding_what_it_keeps`].
+pub(crate) const HOLDING_CASES: &[ClonedCase] = &[
+    (
+        &["*.bat"],
+        &["a/b/c/d/kept.txt", "a/b/x.bat"],
+        &["a/", "a/b/", "a/b/c/", "a/b/c/d/", "a/b/c/d/kept.txt"],
+    ),
+    (
+        &["**", "!/a/c/file.txt"],
+        &["a/c/file.txt", "a/c/other.txt"],
+        &["a/", "a/c/", "a/c/file.txt"],
+    ),
+    (&["*.bat"], &["e/f/", "e/g.bat"], &["e/", "e/f/"]),
+];
 
 /// A clone creates every directory that holds, at any depth, an entry it creates: the chain above
 /// a kept file, the excluded directories above a file a re-inclusion keeps, and a directory the
@@ -1206,20 +1298,7 @@ async fn a_clone_creates_an_unnamed_kept_directory_whose_entries_the_view_exclud
 async fn a_clone_creates_each_directory_holding_what_it_keeps() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[
-                (
-                    &["*.bat"],
-                    &["a/b/c/d/kept.txt", "a/b/x.bat"],
-                    &["a/", "a/b/", "a/b/c/", "a/b/c/d/", "a/b/c/d/kept.txt"],
-                ),
-                (
-                    &["**", "!/a/c/file.txt"],
-                    &["a/c/file.txt", "a/c/other.txt"],
-                    &["a/", "a/c/", "a/c/file.txt"],
-                ),
-                (&["*.bat"], &["e/f/", "e/g.bat"], &["e/", "e/f/"]),
-            ])
-            .await;
+            assert_cloned_trees(HOLDING_CASES).await;
         })
         .await;
 }
@@ -1291,6 +1370,28 @@ async fn a_clone_creates_a_chain_of_directories_with_one_call() {
         .await;
 }
 
+/// The entries of [`a_clone_creates_a_directory_whose_excluded_entries_span_blocks_only_where_named`]:
+/// files in `d` enough to continue into another node block.
+pub(crate) fn spanning_entries() -> Vec<String> {
+    (0..SPANNING_ROOT_FILES)
+        .map(|index| format!("d/f{index:04}"))
+        .collect()
+}
+
+/// The views of [`a_clone_creates_a_directory_whose_excluded_entries_span_blocks_only_where_named`]:
+/// one naming `d` and one keeping it without naming it, each alone and with a re-inclusion of the
+/// last file, which lies in the second block.
+pub(crate) fn spanning_views() -> [Vec<String>; 4] {
+    let reincluded = format!("!/d/f{:04}", SPANNING_ROOT_FILES - 1);
+    let named = || vec!["!/d/".to_owned(), "/d/*".to_owned()];
+    let kept = || vec!["/d/*".to_owned()];
+    let with = |mut view: Vec<String>| {
+        view.push(reincluded.clone());
+        view
+    };
+    [named(), kept(), with(named()), with(kept())]
+}
+
 /// A clone whose directory's excluded entries continue into another node block creates the
 /// directory where the view names it, creates no such directory the view keeps without naming it,
 /// and creates the parent of a file the view keeps in the second block either way.
@@ -1298,42 +1399,35 @@ async fn a_clone_creates_a_chain_of_directories_with_one_call() {
 async fn a_clone_creates_a_directory_whose_excluded_entries_span_blocks_only_where_named() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            let entries: Vec<String> = (0..SPANNING_ROOT_FILES)
-                .map(|index| format!("d/f{index:04}"))
-                .collect();
+            let entries = spanning_entries();
             let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
             let last = format!("d/f{:04}", SPANNING_ROOT_FILES - 1);
-            let reincluded = format!("!/{last}");
-            assert_cloned_trees(&[
-                (&["!/d/", "/d/*"], &entries, &["d/"]),
-                (&["/d/*"], &entries, &[]),
-                (
-                    &["!/d/", "/d/*", reincluded.as_str()],
-                    &entries,
-                    &["d/", last.as_str()],
-                ),
-                (
-                    &["/d/*", reincluded.as_str()],
-                    &entries,
-                    &["d/", last.as_str()],
-                ),
-            ])
-            .await;
+            let expected: [&[&str]; 4] = [&["d/"], &[], &["d/", &last], &["d/", &last]];
+            for (view, expected) in spanning_views().iter().zip(expected) {
+                let view: Vec<&str> = view.iter().map(String::as_str).collect();
+                assert_eq!(
+                    cloned_tree(&view, &entries).await,
+                    expected,
+                    "a clone of the spanning entries under {view:?}"
+                );
+            }
         })
         .await;
 }
+
+/// The cases of [`a_clone_with_no_view_creates_every_directory`].
+pub(crate) const NO_VIEW_CASES: &[ClonedCase] = &[(
+    &[],
+    &["a/b/x.bat", "c/", "d/e/"],
+    &["a/", "a/b/", "a/b/x.bat", "c/", "d/", "d/e/"],
+)];
 
 /// A clone with no view creates every directory the revision holds, empty or not.
 #[tokio::test]
 async fn a_clone_with_no_view_creates_every_directory() {
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
-            assert_cloned_trees(&[(
-                &[],
-                &["a/b/x.bat", "c/", "d/e/"],
-                &["a/", "a/b/", "a/b/x.bat", "c/", "d/", "d/e/"],
-            )])
-            .await;
+            assert_cloned_trees(NO_VIEW_CASES).await;
         })
         .await;
 }

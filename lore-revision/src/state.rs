@@ -551,7 +551,7 @@ struct Walked<T> {
 /// What a walk of one directory's child chain does with the node it has just read.
 #[lore_macro::test_pub]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChainStep {
+pub(crate) enum ChainStep {
     /// A live child of the directory: visit it, then follow its `sibling`.
     Visit,
     /// A detached child, or one passed over on the way back to where a restarted walk
@@ -582,7 +582,7 @@ enum ChainStep {
 /// parent check twice running, the count standing still in between, is a broken chain: a
 /// node moved out leaves the chain. Running out of restarts is churn, [`SlowDown`].
 #[lore_macro::test_pub]
-struct ChainWalk {
+pub(crate) struct ChainWalk {
     parent: NodeID,
     cycle: SiblingCycleGuard,
     restarts: u32,
@@ -609,7 +609,7 @@ impl ChainWalk {
     /// A walk of `parent`'s chain, whose change count in `parent_block` read `changes` with
     /// the head.
     #[lore_macro::test_pub]
-    fn new(parent: NodeID, parent_block: Arc<NodeBlock>, changes: u32) -> Self {
+    pub(crate) fn new(parent: NodeID, parent_block: Arc<NodeBlock>, changes: u32) -> Self {
         let mut walk = Self::empty(parent);
         #[cfg(feature = "state-hooks")]
         if let Some(bound) = parent_block.hook_retry_bound() {
@@ -671,7 +671,7 @@ impl ChainWalk {
     /// The directory's head as it is now, read with its change count, which later checks
     /// compare against.
     #[lore_macro::test_pub]
-    fn head_again(&mut self) -> Option<NodeID> {
+    pub(crate) fn head_again(&mut self) -> Option<NodeID> {
         let block = self.parent_block.as_ref()?;
         let (parent, changes) = block.node_with_chain_changes(Node::index(self.parent));
         self.changes = changes;
@@ -680,7 +680,7 @@ impl ChainWalk {
 
     /// Classifies `node`, read for `node_id`.
     #[lore_macro::test_pub]
-    fn step(&mut self, node_id: NodeID, node: &Node) -> Result<ChainStep, StateError> {
+    pub(crate) fn step(&mut self, node_id: NodeID, node: &Node) -> Result<ChainStep, StateError> {
         if node.parent != self.parent {
             if self.last_misparented == (node_id, self.changes) && !self.chain_changed() {
                 node.check_parent_link(node_id, self.parent)?;
@@ -739,7 +739,7 @@ impl ChainWalk {
     /// it does when the node it was to resume after has left the chain, which only a
     /// concurrent removal does. Otherwise the walk is over, and a chain change counted
     /// since its start marks it as possibly repeating.
-    fn restart_at_end(&mut self) -> Result<bool, StateError> {
+    pub(crate) fn restart_at_end(&mut self) -> Result<bool, StateError> {
         if std::mem::replace(&mut self.resume_after, INVALID_NODE) == INVALID_NODE {
             if self.chain_changed() {
                 self.may_repeat = true;

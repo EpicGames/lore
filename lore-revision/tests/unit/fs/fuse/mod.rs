@@ -27,6 +27,7 @@ mod served;
 mod spelling;
 mod swap;
 mod view;
+mod view_directories_bench;
 mod vs_ext4_bench;
 mod write;
 mod write_mount;

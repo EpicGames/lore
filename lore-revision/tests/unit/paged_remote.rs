@@ -856,7 +856,44 @@ pub(crate) fn client_on_storage(
     remote: Arc<PagedRemote>,
     storage: Vec<Arc<dyn lore_transport::Storage>>,
 ) -> Arc<RepositoryContext> {
-    Arc::new(client_context(stores, Some(remote), storage))
+    viewing_client_on_storage(stores, remote, storage, Arc::default())
+}
+
+/// A client context on `stores` with no remote, as an offline instance holds, under the view and
+/// ignore rules of `filter`.
+pub(crate) fn viewing_offline_client(
+    stores: &ClientStores,
+    filter: Arc<lore_revision::filter::Filter>,
+) -> Arc<RepositoryContext> {
+    Arc::new(client_context(stores, None, Vec::new(), (filter, None)))
+}
+
+/// [`client_on_storage`] under the view and ignore rules of `filter`.
+pub(crate) fn viewing_client_on_storage(
+    stores: &ClientStores,
+    remote: Arc<PagedRemote>,
+    storage: Vec<Arc<dyn lore_transport::Storage>>,
+    filter: Arc<lore_revision::filter::Filter>,
+) -> Arc<RepositoryContext> {
+    viewing_client_at(stores, remote, storage, (filter, None))
+}
+
+/// [`viewing_client_on_storage`] of an instance at `paths`, where given.
+pub(crate) fn viewing_client_at(
+    stores: &ClientStores,
+    remote: Arc<PagedRemote>,
+    storage: Vec<Arc<dyn lore_transport::Storage>>,
+    (filter, paths): (
+        Arc<lore_revision::filter::Filter>,
+        Option<lore_revision::repository::RepositoryPaths>,
+    ),
+) -> Arc<RepositoryContext> {
+    Arc::new(client_context(
+        stores,
+        Some(remote),
+        storage,
+        (filter, paths),
+    ))
 }
 
 /// A client context on `stores` that holds a write token, with `remote` as its remote or none.
@@ -866,13 +903,20 @@ pub(crate) fn writing_client_on(
     stores: &ClientStores,
     remote: Option<Arc<PagedRemote>>,
 ) -> Arc<RepositoryContext> {
-    Arc::new(client_context(stores, remote, Vec::new()).with_write_token(in_memory::token()))
+    Arc::new(
+        client_context(stores, remote, Vec::new(), (Arc::default(), None))
+            .with_write_token(in_memory::token()),
+    )
 }
 
 fn client_context(
     stores: &ClientStores,
     remote: Option<Arc<PagedRemote>>,
     storage: Vec<Arc<dyn lore_transport::Storage>>,
+    (filter, paths): (
+        Arc<lore_revision::filter::Filter>,
+        Option<lore_revision::repository::RepositoryPaths>,
+    ),
 ) -> RepositoryContext {
     let repository_id = lore_revision::lore::RepositoryId::default();
     let remote = match remote {
@@ -885,13 +929,13 @@ fn client_context(
         None => RemoteState::Offline,
     };
     RepositoryContext::new_with_state(
-        None,
+        paths,
         stores.immutable.clone(),
         stores.mutable.clone(),
         repository_id,
         lore_revision::instance::InstanceId::default(),
         remote,
-        Arc::default(),
+        filter,
         None,
     )
 }
