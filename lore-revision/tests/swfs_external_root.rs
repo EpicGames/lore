@@ -12,7 +12,6 @@ use std::num::NonZeroU64;
 
 use lore_base::fs::lock::FSLock;
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::test_util::TempDir;
 use lore_revision::fs::mount_manager::MountManager;
 use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::marker::Marker;
@@ -48,10 +47,10 @@ async fn a_recovered_root_mounts_its_swfs_instances_into_the_running_manager() {
         eprintln!("skipped: LORE_TEST_NO_SWFS is set");
         return;
     }
-    let base = TempDir::new("lore-swfs-external-root-");
-    let stores = TempDir::new("lore-swfs-external-root-stores-");
-    let mounts = TempDir::new("lore-swfs-external-root-mounts-");
-    let volume = TempDir::new("lore-swfs-external-root-volume-");
+    let base = helper::verified_temp_dir("lore-swfs-external-root-");
+    let stores = helper::verified_temp_dir("lore-swfs-external-root-stores-");
+    let mounts = helper::verified_temp_dir("lore-swfs-external-root-mounts-");
+    let volume = helper::verified_temp_dir("lore-swfs-external-root-volume-");
     LORE_CONTEXT
         .scope(helper::execution_in(base.path()), async {
             let global =
@@ -101,6 +100,11 @@ async fn a_recovered_root_mounts_its_swfs_instances_into_the_running_manager() {
                 .await
                 .expect("flush the registration");
             drop(repository);
+            std::fs::write(
+                shared.join(lore_revision::shared_store::SHARED_STORE_CONFIG),
+                format!("remote_url = \"{REMOTE}\"\n"),
+            )
+            .expect("the shared store config");
 
             let default = global.join("external");
             let dot_lore = default.join(instance_id.text_encoding()).join(".lore");
@@ -111,6 +115,8 @@ async fn a_recovered_root_mounts_its_swfs_instances_into_the_running_manager() {
             )
             .await
             .expect("the config");
+            std::fs::write(dot_lore.join(lore_revision::repository::ID), [7u8; 16])
+                .expect("the ID");
             let id = RootId::generate();
             Marker {
                 id,
@@ -163,7 +169,17 @@ async fn a_recovered_root_mounts_its_swfs_instances_into_the_running_manager() {
             })
             .await;
 
-            assert_eq!(manager.swfs().mounts(), [(mount_path, instance_id)]);
+            assert_eq!(
+                manager.swfs().mounts(),
+                [(
+                    mounts
+                        .path()
+                        .canonicalize()
+                        .expect("canonical")
+                        .join("mount"),
+                    instance_id
+                )]
+            );
             manager.swfs().close_all().await.expect("close the mounts");
         })
         .await;

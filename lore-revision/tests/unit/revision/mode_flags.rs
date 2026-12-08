@@ -178,6 +178,7 @@ async fn merge(instance: &Instance, feature: &[Edit], main: &[Edit]) -> bool {
 /// other branch's change.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decision_merges_with_a_mode_change_an_edit_or_a_move() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cases = vec![
         (Edit::Write("Dir/a.txt", "edited"), "Dir/a.txt", 0),
         (Edit::Move("Dir/a.txt", "Dir/z.txt"), "Dir/z.txt", 0),

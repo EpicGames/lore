@@ -15,7 +15,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
-from cleanup_util import remove_tree
+from cleanup_util import release_swfs_instances, remove_tree
 from lore_server import (
     _get_shared_tmp_dir,
     _get_worker_id,
@@ -160,12 +160,15 @@ def new_lore_repo(
     global_dir_name,
     lore_subprocess_env,
     keep_test_data,
+    scratch_dir,
+    request,
 ):
     """
     Returns a function that can be used to create a new lore repo.
 
     Every repository handed out is removed when the test ends, whether it passed
-    or failed.
+    or failed. Takes `scratch_dir` so that this cleanup runs before that one: a
+    test may leave an instance at a scratch path, which is released here first.
     """
     created_paths: list[str] = []
 
@@ -203,6 +206,17 @@ def new_lore_repo(
 
     if keep_test_data:
         return
+    # Wherever the test left them: a moved instance is in none of `created_paths`. Only this
+    # process makes instances below its base temp directory, one test at a time, so no
+    # instance mounted there belongs to a test still running. One that an earlier release
+    # failed to delete, or gave up before trying, is not tried again. A scratch path can lie
+    # outside the base temp directory, in a directory other workers share, so there only the
+    # instances at or below the test's own scratch paths are released.
+    release_swfs_instances(
+        lore_executable_path,
+        lore_subprocess_env,
+        [tmp_path_factory.getbasetemp(), *request.node.stash[SCRATCH_PATHS]],
+    )
     # Newest first, so an instance created over another one's shared store goes
     # before the store it points at.
     for path in reversed(created_paths):
@@ -261,6 +275,9 @@ def _linux_file_system(path: Path) -> str:
                 best, kind = mount_point, fields[fields.index("-") + 1]
     return kind
 
+
+# The paths `scratch_dir` has handed out to a test.
+SCRATCH_PATHS = pytest.StashKey[list[Path]]()
 
 # The scratch directory made beside the outermost Lore working tree that holds the rootdir.
 BESIDE_TREE = "lore-test-scratch"
@@ -327,16 +344,18 @@ def _verified_scratch_base(config, tmp_path_factory) -> Path:
     )
 
 
-def _scratch_base(request, tmp_path_factory) -> Path:
+@pytest.fixture(scope="function")
+def scratch_base(request, tmp_path_factory) -> Path:
     """The directory a test's scratch paths and global directory go in: a verified one for a test
-    marked `verified_volume`, else pytest's base temp directory."""
+    marked `verified_volume`, else pytest's base temp directory. A fixture, so that it is worked
+    out once for a test."""
     if request.node.get_closest_marker("verified_volume") is None:
         return tmp_path_factory.getbasetemp()
     return _verified_scratch_base(request.config, tmp_path_factory)
 
 
 @pytest.fixture(scope="function")
-def scratch_dir(tmp_path_factory, keep_test_data, request):
+def scratch_dir(scratch_base, keep_test_data, request):
     """Returns a function handing out paths beside the test's repositories for
     the test to create things at -- shared stores, clone targets, instances --
     each removed when the test ends, pass or fail.
@@ -344,15 +363,16 @@ def scratch_dir(tmp_path_factory, keep_test_data, request):
     Paths are handed out rather than created, because the Lore commands under
     test expect to create the directory themselves; pass `create=True` for the
     cases that need it to exist first. Names are suffixed to keep them unique
-    unless `unique=False` asks for the name verbatim.
+    unless `unique=False` asks for the name verbatim. The test's stash holds the
+    paths handed out, under `SCRATCH_PATHS`.
     """
     created: list[Path] = []
-    base = _scratch_base(request, tmp_path_factory)
+    request.node.stash[SCRATCH_PATHS] = created
 
     def _scratch_dir(name: str, *, unique: bool = True, create: bool = False) -> Path:
         if unique:
             name = Lore.generate_random_name(name)
-        path = base / name
+        path = scratch_base / name
         created.append(path)
         if create:
             path.mkdir(parents=True, exist_ok=True)
@@ -367,11 +387,8 @@ def scratch_dir(tmp_path_factory, keep_test_data, request):
 
 
 @pytest.fixture(scope="function")
-def global_dir_name(tmp_path_factory, keep_test_data, request):
-    path = str(
-        _scratch_base(request, tmp_path_factory)
-        / Lore.generate_random_name("lore_global")
-    )
+def global_dir_name(scratch_base, keep_test_data):
+    path = str(scratch_base / Lore.generate_random_name("lore_global"))
     logger.info(f"Setting global directory for test to {path}")
     os.makedirs(path)
 

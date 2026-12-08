@@ -207,6 +207,25 @@ pub async fn realize_state(
             &options,
         )
         .await?;
+        lore_trace!(
+            "Delta of {} changes:{}",
+            changes.len(),
+            std::fmt::from_fn(|f| {
+                for change in &changes {
+                    write!(
+                        f,
+                        "\n{:?} {:?} {} {} -> {} {}",
+                        change.action,
+                        change.flags,
+                        change.from.mapping.path,
+                        change.from.address,
+                        change.to.mapping.path,
+                        change.to.address
+                    )?;
+                }
+                Ok(())
+            })
+        );
         subtrees = expansion;
         changes
     } else {

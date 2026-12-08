@@ -69,6 +69,7 @@ mod state;
 mod store;
 mod unmergeable;
 mod util;
+mod view_difference;
 /// The seeded xorshift these tests share with the FUSE tests' own binaries.
 #[path = "../support/xorshift.rs"]
 mod xorshift;
