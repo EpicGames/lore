@@ -1793,64 +1793,245 @@ async fn creating_over_an_existing_shared_store_opens_it_once_and_registers_the_
         .await;
 }
 
-/// A creation over a shared store that already exists refuses a path whose Lore directory holds a
-/// mutable store of its own.
-#[tokio::test]
-async fn creating_over_an_existing_shared_store_refuses_a_local_mutable_store() {
-    use lore_revision::lore::RepositoryId;
-    use lore_revision::repository::DOT_LORE;
+/// The remote of the repositories [`create_instance`] creates.
+const CREATE_INSTANCE_REMOTE: &str = "lore://127.0.0.1:1/create-instance";
+
+/// The config of a repository of [`CREATE_INSTANCE_REMOTE`] over the shared store in `base`, or in
+/// the default location where `base` is `None`.
+fn create_instance_config(base: Option<&Path>) -> lore_revision::repository::RepositoryConfig {
     use lore_revision::repository::RepositoryConfig;
-    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::repository::SharedStoreToUseConfig;
+
+    RepositoryConfig {
+        remote_url: Some(CREATE_INSTANCE_REMOTE.to_owned()),
+        shared_store_to_use: Some(SharedStoreToUseConfig {
+            use_shared_store: Some(true),
+            shared_store_path: base.map(|base| base.display().to_string()),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Creates an instance of a new repository with `config` at `path`, with its stores in memory
+/// where `no_tracking`.
+async fn create_instance_with(
+    path: &Path,
+    config: lore_revision::repository::RepositoryConfig,
+    no_tracking: bool,
+) -> Result<Arc<RepositoryContext>, lore_revision::repository::RepositoryError> {
+    use lore_revision::lore::RepositoryId;
+    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::repository::create_local;
 
-    let global = TempDir::new("lore-create-local-mutable-global-");
-    let shared = TempDir::new("lore-create-local-mutable-store-");
-    let parent = TempDir::new("lore-create-local-mutable-");
+    let token = RepositoryWriteToken::acquire(path).await;
+    create_local(
+        path,
+        &token,
+        RepositoryId::from(uuid::Uuid::now_v7()),
+        BranchId::from(uuid::Uuid::now_v7()),
+        branch::DEFAULT_DEFAULT_NAME.to_string(),
+        config,
+        no_tracking,
+    )
+    .await
+}
+
+/// Creates an instance of a new repository at `path`, over the shared store in `base`, with its
+/// stores in memory where `no_tracking`.
+async fn create_instance(
+    path: &Path,
+    base: &Path,
+    no_tracking: bool,
+) -> Result<Arc<RepositoryContext>, lore_revision::repository::RepositoryError> {
+    create_instance_with(path, create_instance_config(Some(base)), no_tracking).await
+}
+
+/// A creation whose shared store is missing and can't be made, here under a base that is a file,
+/// fails with `Internal`, the error of the store's making, before it writes anything at its path.
+/// The same creation over a base that is a directory succeeds.
+#[tokio::test]
+async fn creating_over_a_shared_store_that_cant_be_made_writes_nothing() {
+    use lore_base::test_util::TempFile;
+
+    let global = TempDir::new("lore-create-unmade-store-global-");
+    let not_a_directory = TempFile::with_contents("lore-create-unmade-store-", b"");
+    let directory = TempDir::new("lore-create-unmade-store-base-");
+    let parent = TempDir::new("lore-create-unmade-store-");
     LORE_CONTEXT
         .scope(crate::helper::execution_in(global.path()), async {
-            let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
-            let config = RepositoryConfig {
-                remote_url: Some("lore://127.0.0.1:1/create-local-mutable".to_owned()),
-                shared_store_to_use: Some(SharedStoreToUseConfig {
-                    use_shared_store: Some(true),
-                    shared_store_path: Some(shared.path().display().to_string()),
-                }),
-                ..Default::default()
-            };
-            let create = |path: std::path::PathBuf| {
-                let config = config.clone();
-                async move {
-                    let token = RepositoryWriteToken::acquire(&path).await;
-                    create_local(
-                        &path,
-                        &token,
-                        repository_id,
-                        BranchId::from(uuid::Uuid::now_v7()),
-                        branch::DEFAULT_DEFAULT_NAME.to_string(),
-                        config,
-                        false,
-                    )
-                    .await
-                }
-            };
-            drop(
-                create(parent.path().join("first"))
-                    .await
-                    .expect("create the shared store's first instance"),
-            );
-            let second = parent.path().join("second");
-            std::fs::create_dir_all(second.join(DOT_LORE).join("mutable"))
-                .expect("make a local mutable store");
+            let refused = parent.path().join("refused");
+            let created = parent.path().join("created");
 
-            let refused = create(second).await;
+            let outcome = create_instance(&refused, not_a_directory.path(), false).await;
 
-            match refused {
-                Err(error) => assert!(error.to_string().contains("local mutable store"), "{error}"),
-                Ok(_) => panic!("a local mutable store is refused"),
+            match outcome {
+                Err(error) => assert!(error.is_internal(), "{error:?}"),
+                Ok(_) => panic!("the creation fails"),
             }
+            assert!(!refused.exists(), "nothing is written at the path");
+            create_instance(&created, directory.path(), false)
+                .await
+                .expect("the creation over a directory succeeds");
         })
         .await;
+}
+
+/// A creation with its stores in memory, through `no_tracking` or through the call's
+/// `in_memory`, makes no shared store, even one its config names that does not exist.
+#[tokio::test]
+async fn creating_with_stores_in_memory_makes_no_shared_store() {
+    for no_tracking in [true, false] {
+        let global = TempDir::new("lore-create-in-memory-global-");
+        let parent = TempDir::new("lore-create-in-memory-");
+        let globals = LoreGlobalArgs {
+            in_memory: u8::from(!no_tracking),
+            ..LoreGlobalArgs::default()
+        };
+        LORE_CONTEXT
+            .scope(
+                crate::helper::execution_in_with(global.path(), globals),
+                async {
+                    let base = parent.path().join("store");
+
+                    create_instance(&parent.path().join("instance"), &base, no_tracking)
+                        .await
+                        .expect("create the instance");
+
+                    assert!(
+                        !base.exists(),
+                        "no_tracking {no_tracking}: no shared store is made"
+                    );
+                },
+            )
+            .await;
+    }
+}
+
+/// A creation that makes a missing shared store in its default location, and then fails because a
+/// file is at its path, leaves the store, registered and set as the remote's default store. A later
+/// creation over it opens it rather than making another.
+#[tokio::test]
+async fn a_shared_store_a_failed_creation_made_stays_for_the_next_creation() {
+    use lore_revision::global::GlobalConfig;
+    use lore_revision::repository::store_opens::opens_in;
+    use lore_revision::shared_store::locate_shared_store_for_repo;
+    use lore_revision::shared_store::registry::SharedStoreRegistry;
+    use lore_revision::util::config::SaveableConfig;
+    use lore_revision::util::url::normalize_remote_url;
+
+    let global = TempDir::new("lore-create-store-stays-global-");
+    let parent = TempDir::new("lore-create-store-stays-");
+    LORE_CONTEXT
+        .scope(crate::helper::execution_in(global.path()), async {
+            let config = create_instance_config(None);
+            let file = parent.path().join("file");
+            std::fs::write(&file, b"").expect("put a file at the path");
+
+            let failed = create_instance_with(&file, config.clone(), false).await;
+
+            match failed {
+                Err(error) => assert!(error.is_internal(), "{error:?}"),
+                Ok(_) => panic!("the creation at a file fails"),
+            }
+            let store = locate_shared_store_for_repo(&config)
+                .await
+                .expect("look for the shared store")
+                .expect("the shared store stays");
+            let registered = || async {
+                SharedStoreRegistry::load()
+                    .await
+                    .expect("load the registry")
+                    .entries()
+                    .len()
+            };
+            assert_eq!(registered().await, 1, "the store is registered");
+            let global_config = GlobalConfig::load().await.expect("load the global config");
+            assert!(
+                global_config
+                    .all_default_shared_stores()
+                    .any(|(remote, _)| remote.as_str()
+                        == normalize_remote_url(CREATE_INSTANCE_REMOTE)),
+                "the store is the remote's default"
+            );
+            let before = opens_in(&store);
+
+            create_instance_with(&parent.path().join("instance"), config, false)
+                .await
+                .expect("create over the store");
+
+            let after = opens_in(&store);
+            assert_eq!(
+                (
+                    after.immutable - before.immutable,
+                    after.mutable - before.mutable
+                ),
+                (1, 1),
+                "the creation opens the store"
+            );
+            assert_eq!(registered().await, 1, "no other store is made");
+        })
+        .await;
+}
+
+/// A creation refuses a path whose Lore directory holds a mutable store of its own with `Internal`,
+/// whether its shared store exists or is missing. Either way the store exists afterwards, and the
+/// Lore directory holds the instance's id, instance and records files beside the mutable store.
+#[tokio::test]
+async fn a_local_mutable_store_is_refused_alike_over_an_existing_and_a_missing_shared_store() {
+    use lore_revision::records::RECORDS_DIR;
+    use lore_revision::repository::DOT_LORE;
+    use lore_revision::repository::ID;
+    use lore_revision::repository::INSTANCE;
+    use lore_revision::shared_store::SHARED_STORE_DIR;
+    use lore_revision::shared_store::shared_store_subdir_for_remote;
+
+    for store_exists in [true, false] {
+        let global = TempDir::new("lore-create-refused-mutable-global-");
+        let base = TempDir::new("lore-create-refused-mutable-store-");
+        let parent = TempDir::new("lore-create-refused-mutable-");
+        LORE_CONTEXT
+            .scope(crate::helper::execution_in(global.path()), async {
+                if store_exists {
+                    drop(
+                        create_instance(&parent.path().join("first"), base.path(), false)
+                            .await
+                            .expect("create the shared store's first instance"),
+                    );
+                }
+                let path = parent.path().join("second");
+                std::fs::create_dir_all(path.join(DOT_LORE).join("mutable"))
+                    .expect("make a local mutable store");
+
+                let outcome = create_instance(&path, base.path(), false).await;
+
+                match outcome {
+                    Err(error) => assert!(error.is_internal(), "{store_exists}: {error:?}"),
+                    Ok(_) => panic!("{store_exists}: a local mutable store is refused"),
+                }
+                let store = base
+                    .path()
+                    .join(shared_store_subdir_for_remote(CREATE_INSTANCE_REMOTE))
+                    .join(SHARED_STORE_DIR);
+                assert!(store.is_dir(), "{store_exists}: the shared store exists");
+                let mut left: Vec<String> = std::fs::read_dir(path.join(DOT_LORE))
+                    .expect("list the Lore directory")
+                    .map(|entry| {
+                        entry
+                            .expect("read an entry")
+                            .file_name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect();
+                left.sort();
+                assert_eq!(
+                    left,
+                    [ID, INSTANCE, "mutable", RECORDS_DIR],
+                    "{store_exists}: what the Lore directory holds"
+                );
+            })
+            .await;
+    }
 }
 
 /// A failed flush at the end of a clone fails a clone that holds back its stores' background

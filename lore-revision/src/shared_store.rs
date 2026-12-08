@@ -379,29 +379,29 @@ async fn migrate_legacy_store_in_base(
     Ok(true)
 }
 
-/// Ensure the shared store for a repo exists, creating it when missing. This
-/// lets a clone (or `repository create`) for an endpoint that has no store yet
-/// succeed instead of failing with `SharedStoreNotFound`.
+/// The directory of the shared store `config` names, found as [`locate_shared_store_for_repo`]
+/// finds it, or, where it is missing, moved from the legacy layout or made. Fails under
+/// `--dry-run` where the store is missing. `None` where `config` names no shared store.
 ///
 /// The store lives in a per-remote subdirectory of the base path — the default
 /// data directory, or an explicit `shared_store_path` — so one base can back
-/// the stores of multiple endpoints. Default-base stores are registered as the
+/// the stores of multiple remotes. Default-base stores are registered as the
 /// remote's default location so `shared-store info` lists them; explicit-path
 /// stores are pinned by the repo config instead and are not promoted globally.
 pub async fn ensure_shared_store_for_repo(
     config: &RepositoryConfig,
-) -> Result<(), SharedStoreError> {
+) -> Result<Option<PathBuf>, SharedStoreError> {
     let Some(shared_store_to_use_config) = config.shared_store_to_use.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     if !shared_store_to_use_config.use_shared_store.unwrap_or(false) {
-        return Ok(());
+        return Ok(None);
     }
 
     let directory_with_shared_store =
         resolve_shared_store_dir(shared_store_to_use_config, &config.remote_url).await?;
-    if find_existing_shared_store_in_dir(&directory_with_shared_store).is_ok() {
-        return Ok(());
+    if let Ok(shared_store_path) = find_existing_shared_store_in_dir(&directory_with_shared_store) {
+        return Ok(Some(shared_store_path));
     }
 
     let shared_store_path = directory_with_shared_store.join(SHARED_STORE_DIR);
@@ -453,7 +453,7 @@ pub async fn ensure_shared_store_for_repo(
             .forward::<SharedStoreError>("saving global config")?;
     }
 
-    Ok(())
+    Ok(Some(shared_store_path))
 }
 
 /// Given a `RepositoryConfig` either
@@ -498,18 +498,45 @@ pub async fn get_shared_store_for_repo(
                     .map_err(|_err| SharedStoreNotFound {
                         path: shared_store_path.display().to_string(),
                     })?;
-            if !remote_urls_equivalent(&shared_store_config.remote_url, &config.remote_url)? {
-                return Err(SharedStoreError::internal(format!(
-                    "Loading the shared store for a repo with remote url \"{}\" but the shared store had the remote url \"{}\"",
-                    config.remote_url.clone().unwrap_or_default(),
-                    shared_store_config.remote_url.unwrap_or_default(),
-                )));
-            }
+            refuse_another_remote(&shared_store_config, config)?;
             Some((shared_store_path, shared_store_config))
         } else {
             None
         },
     )
+}
+
+/// Checks the shared store in `shared_store_path` for a repository with `config`: fails where the
+/// store's config can't be read, or where [`refuse_another_remote`] refuses it. This is the check
+/// [`get_shared_store_for_repo`] makes on the store it finds.
+pub(crate) async fn check_shared_store_config(
+    shared_store_path: &Path,
+    config: &RepositoryConfig,
+) -> Result<(), SharedStoreError> {
+    let shared_store_config =
+        load_shared_store_config(shared_store_path)
+            .await
+            .map_err(|_err| SharedStoreNotFound {
+                path: shared_store_path.display().to_string(),
+            })?;
+    refuse_another_remote(&shared_store_config, config)
+}
+
+/// Fails where the shared store's `shared_store_config` or the repository's `config` has no remote
+/// URL, or where the two remote URLs differ once normalized. A repository created with no remote
+/// has an empty remote URL, as does a shared store made for it, so the two match.
+fn refuse_another_remote(
+    shared_store_config: &SharedStoreConfig,
+    config: &RepositoryConfig,
+) -> Result<(), SharedStoreError> {
+    if !remote_urls_equivalent(&shared_store_config.remote_url, &config.remote_url)? {
+        return Err(SharedStoreError::internal(format!(
+            "Loading the shared store for a repo with remote url \"{}\" but the shared store had the remote url \"{}\"",
+            config.remote_url.clone().unwrap_or_default(),
+            shared_store_config.remote_url.clone().unwrap_or_default(),
+        )));
+    }
+    Ok(())
 }
 
 async fn load_shared_store_config(

@@ -4247,20 +4247,33 @@ fn cache_disabled(global: &LoreGlobalArgs, config: &RepositoryConfig) -> bool {
     !(global.cache() || config.vfs_type().is_virtual() || cache_payloads)
 }
 
-/// The stores of the shared store `config` names, opened and claimed for the creation of the
-/// instance `instance_id` of `repository` at `path`. Refuses the creation with `InvalidArguments`
-/// while a virtual instance is registered at `path`, as registering it would, before anything is
-/// written there. `None` where `config` names no shared store, or one that can't be found yet,
-/// which holds no other registration.
+/// The stores of the shared store `config` names, made where it is missing as
+/// [`crate::shared_store::ensure_shared_store_for_repo`] makes it, opened and claimed for the
+/// creation of the instance `instance_id` of `repository` at `path`. Refuses the creation with
+/// `InvalidArguments` while a virtual instance is registered at `path`, as registering it would,
+/// and fails where the store can't be located or made, before anything is written there. `None`
+/// where `config` names no shared store, or one whose config can't be read or names another
+/// remote, which the creation reports where it opens the stores later. A store made here stays,
+/// with its registration, when the creation fails afterwards, and a later creation over it uses
+/// it rather than making another.
 async fn open_shared_stores_for_creation(
     config: &RepositoryConfig,
     repository: RepositoryId,
     instance_id: InstanceId,
     path: &Path,
 ) -> Result<Option<ClaimedStores>, RepositoryError> {
-    let Ok(Some(store)) = crate::shared_store::get_shared_store_path_for_repo(config).await else {
+    let Some(store) = crate::shared_store::ensure_shared_store_for_repo(config)
+        .await
+        .forward::<RepositoryError>("making the shared store the instance uses")?
+    else {
         return Ok(None);
     };
+    if crate::shared_store::check_shared_store_config(&store, config)
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
     let (immutable_store, opening) =
         create_immutable_store_at_path(store.clone(), ImmutableStoreCreateOptions::none(), true)
             .await?;
@@ -4303,7 +4316,9 @@ fn create_external_record(
 /// Creates a new instance of the repository `repository` at `path`, with `default_branch` as its
 /// default branch, writing through `token`. The mount of a new SWFS instance, a cold path, is
 /// boxed, so its future doesn't set the size of every creation, and so of every command's
-/// dispatch.
+/// dispatch. The shared store is made, where it is missing, before anything is written at `path`,
+/// and so before the SWFS mount, which opens it. That store stays when the creation fails
+/// afterwards. An instance with its stores in memory makes no shared store.
 pub async fn create_local(
     path: &Path,
     token: &RepositoryWriteToken,
@@ -4470,10 +4485,6 @@ pub async fn create_local(
             None,
         )
     } else {
-        crate::shared_store::ensure_shared_store_for_repo(&config)
-            .await
-            .forward::<RepositoryError>("Failed to create shared store")?;
-
         // Setup the data stores - don't care about eviction/compaction in the new repository
         let (immutable_store, opening) = create_client_immutable_store(
             &config,

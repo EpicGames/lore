@@ -125,8 +125,8 @@ pub enum VfsType {
     /// Use whichever VFS system is preferred based on the user's system.
     Default,
     /// Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its
-    /// content in the shared store made for its remote, so it needs a reachable remote: it cannot
-    /// be created offline, or for a repository with no remote.
+    /// content in the shared store of its remote. Creating the instance makes that store if it
+    /// doesn't exist.
     Swfs,
     /// A writable virtual instance: a Linux FUSE mount served by the Lore service.
     Fuse,
