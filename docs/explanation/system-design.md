@@ -1304,12 +1304,13 @@ For each entity type, Lore reserves a set of *built-in* keys that the system its
 writes. Examples include `message`, `timestamp`, `created-by`, `committed-by`,
 `change-request`, and `cherry-picked-from` on a revision; `category`, `creator`, `created`,
 `protect`, `scope`, and the `archived`, `restored`, `restoring` and `released` keys that archives
-and restores write on a branch; `name`, `description`, `default-branch`, `creator`, and `created`
-on a repository. Some built-in keys are read-only: the system assigns them, at creation or, for the
-keys archives and restores write, when it archives or restores the branch, and no metadata set
-or clear changes them. A branch can lack some of them, and no metadata set adds those: the keys
-archives and restores write, and `scope`. Others can be set or updated by users, but the key
-itself is reserved.
+and restores write on a branch; `name`, `description`, `default-branch`, `default-branch-name`,
+`creator`, and `created` on a repository. Some built-in keys are read-only: the system assigns
+them, at creation or, for the keys archives and restores write, when it archives or restores the
+branch, and no metadata set or clear changes them. A branch can lack some of them, and no metadata set adds those: the keys
+archives and restores write, and `scope`. A repository's read-only keys are set only by its
+creation and, for `name`, a rename, and no metadata set adds one the repository lacks. Others
+can be set or updated by users, but the key itself is reserved.
 
 The remaining key space is free for application use. Tools and integrations attach their own
 keys for purposes the system itself does not know about - code review IDs, build provenance,

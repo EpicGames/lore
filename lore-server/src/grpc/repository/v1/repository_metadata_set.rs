@@ -11,7 +11,6 @@ use lore_proto::lore::repository::v1::RepositoryMetadataSetRequest;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetResponse;
 use lore_revision::metadata::Metadata;
 use lore_revision::metadata::MetadataType;
-use lore_revision::metadata::repository::READ_ONLY_KEYS;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;
@@ -30,6 +29,7 @@ use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
 use crate::grpc::read_proposed_metadata;
 use crate::grpc::repository_metadata::authorize_unmergeable;
+use crate::grpc::repository_metadata::validate_read_only_fields;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
@@ -38,9 +38,10 @@ use crate::util::setup_execution;
 /// Compare-and-swap update of the repository metadata pointer.
 /// Refuses a caller without `write` before reading anything, then validates
 /// that the proposed metadata blob (a) holds no key more than once
-/// ([`read_proposed_metadata`]), that (b) it preserves all read-only fields,
-/// that (c) where it changes the unmergeable key, the caller administers the
-/// repository and the key holds text ([`authorize_unmergeable`]), and that
+/// ([`read_proposed_metadata`]), that (b) it adds, changes and removes no
+/// read-only field ([`validate_read_only_fields`]), that (c) where it
+/// changes the unmergeable key, the caller administers the repository and
+/// the key holds text ([`authorize_unmergeable`]), and that
 /// (d) it references only existing immutable blobs for any Address-typed
 /// entries, then performs a CAS on the mutable store.
 ///
@@ -146,32 +147,6 @@ pub async fn handler(
             }))
         })
         .await
-}
-
-/// Reject a proposed metadata blob that mutates a read-only field.
-#[lore_macro::test_pub]
-fn validate_read_only_fields(current: &Metadata, proposed: &Metadata) -> Result<(), Status> {
-    for key in READ_ONLY_KEYS {
-        let current_value = current.get_typed(key);
-        let proposed_value = proposed.get_typed(key);
-
-        match (current_value, proposed_value) {
-            (Ok((current_bytes, current_type)), Ok((proposed_bytes, proposed_type))) => {
-                if current_type != proposed_type || current_bytes != proposed_bytes {
-                    return Err(Status::invalid_argument(format!(
-                        "cannot modify read-only key '{key}'"
-                    )));
-                }
-            }
-            (Ok(_), Err(_)) => {
-                return Err(Status::invalid_argument(format!(
-                    "cannot remove read-only key '{key}'"
-                )));
-            }
-            (Err(_), Ok(_) | Err(_)) => {}
-        }
-    }
-    Ok(())
 }
 
 /// Reject a proposed metadata blob that references an Address that is not

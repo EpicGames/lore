@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! The repository administration a change of the unmergeable key takes, beside the `write` every
-//! repository metadata write takes, and the extension list of unmergeable files a request reads
-//! from the stored metadata.
+//! repository metadata write takes, the read-only keys no metadata write adds, changes or
+//! removes, and the extension list of unmergeable files a request reads from the stored metadata.
 
 use std::sync::Arc;
 
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::Metadata;
+use lore_revision::metadata::repository::READ_ONLY_KEYS;
 use lore_revision::metadata::repository::UNMERGEABLE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::unmergeable::UnmergeableExtensions;
@@ -55,6 +56,29 @@ pub async fn authorize_unmergeable(
     Ok(())
 }
 
+/// Refuses, with `invalid_argument`, `proposed` over `current` where it adds, changes or removes
+/// a key of [`READ_ONLY_KEYS`]: only a repository's creation, and its rename for the name, set
+/// them. An empty `current`, as over a zero metadata pointer, lacks every key, so a `proposed` that
+/// holds any is refused. Each key's first entry is compared as stored, value and type tag, whether
+/// or not the tag is a known `MetadataType`.
+pub fn validate_read_only_fields(current: &Metadata, proposed: &Metadata) -> Result<(), Status> {
+    for key in READ_ONLY_KEYS {
+        let (stored, written) = (first_entry(current, key), first_entry(proposed, key));
+        if stored == written {
+            continue;
+        }
+        let verb = match (stored, written) {
+            (None, _) => "add",
+            (_, None) => "remove",
+            _ => "modify",
+        };
+        return Err(Status::invalid_argument(format!(
+            "cannot {verb} read-only key '{key}'"
+        )));
+    }
+    Ok(())
+}
+
 /// The extension list of the unmergeable files of `repository`, from one read of its stored
 /// metadata. A stored value of [`UNMERGEABLE`] that isn't text reads as an empty list, so no file
 /// is unmergeable by it, and is logged as a warning naming the repository.
@@ -80,13 +104,13 @@ pub async fn unmergeable_extensions(
 /// value or type tag, wherever the other keys stand.
 #[lore_macro::test_pub]
 fn changes_unmergeable(current: &Metadata, proposed: &Metadata) -> bool {
-    unmergeable_entry(current) != unmergeable_entry(proposed)
+    first_entry(current, UNMERGEABLE) != first_entry(proposed, UNMERGEABLE)
 }
 
-/// The value and the type tag of the first entry of `metadata` under [`UNMERGEABLE`].
-fn unmergeable_entry(metadata: &Metadata) -> Option<(&[u8], u32)> {
+/// The value and the type tag of the first entry of `metadata` under `key`.
+fn first_entry<'a>(metadata: &'a Metadata, key: &str) -> Option<(&'a [u8], u32)> {
     metadata
         .entries()
-        .find(|(key, _, _)| *key == UNMERGEABLE.as_bytes())
+        .find(|(entry, _, _)| *entry == key.as_bytes())
         .map(|(_, value, tag)| (value, tag))
 }
