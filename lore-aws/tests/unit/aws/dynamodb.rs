@@ -805,3 +805,140 @@ fn a_delete_item_body_carries_its_condition_after_the_key() {
         )
     );
 }
+
+mod parse_error_body_throttling_reasons {
+    use lore_aws::aws::error::ThrottlingReason;
+
+    use super::*;
+
+    fn reason_of(body: &'static [u8]) -> Option<ThrottlingReason> {
+        match parse_error_body(Bytes::from_static(body)).unwrap().payload {
+            ErrorPayload::ThrottlingReason(reason) => Some(reason),
+            ErrorPayload::None => None,
+            other => panic!("expected a throttling reason or nothing, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reads_the_lower_case_field_of_a_throttling_exception() {
+        let reason = reason_of(
+            br#"{"__type":"com.amazonaws.dynamodb.v20120810#ThrottlingException",
+                 "message":"Throughput exceeds the current capacity",
+                 "throttlingReasons":[
+                   {"reason":"TableWriteKeyRangeThroughputExceeded",
+                    "resource":"arn:aws:dynamodb:us-east-1:123456789012:table/fragments"}
+                 ]}"#,
+        );
+
+        assert_eq!(
+            reason,
+            Some(ThrottlingReason::TableWriteKeyRangeThroughputExceeded)
+        );
+    }
+
+    #[test]
+    fn reads_the_upper_case_field_of_a_provisioned_throughput_exception() {
+        let reason = reason_of(
+            br#"{"__type":"com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException",
+                 "message":"Throughput exceeds the provisioned capacity",
+                 "ThrottlingReasons":[
+                   {"reason":"TableReadProvisionedThroughputExceeded",
+                    "resource":"arn:aws:dynamodb:us-east-1:123456789012:table/fragments"}
+                 ]}"#,
+        );
+
+        assert_eq!(
+            reason,
+            Some(ThrottlingReason::TableReadProvisionedThroughputExceeded)
+        );
+    }
+
+    #[test]
+    fn keeps_the_first_reason_this_build_recognises() {
+        let reason = reason_of(
+            br#"{"__type":"ThrottlingException",
+                 "throttlingReasons":[
+                   {"reason":"SomeFutureLimitExceeded","resource":"r"},
+                   {"resource":"r"},
+                   {"reason":"IndexWriteMaxOnDemandThroughputExceeded","resource":"r"},
+                   {"reason":"TableWriteKeyRangeThroughputExceeded","resource":"r"}
+                 ]}"#,
+        );
+
+        assert_eq!(
+            reason,
+            Some(ThrottlingReason::IndexWriteMaxOnDemandThroughputExceeded)
+        );
+    }
+
+    /// An unrecognised reason leaves the body readable, so the throttle keeps its code.
+    #[test]
+    fn an_unrecognised_reason_leaves_the_code() {
+        let parsed = parse_error_body(Bytes::from_static(
+            br#"{"__type":"com.amazonaws.dynamodb.v20120810#ThrottlingException",
+                 "throttlingReasons":[{"reason":"SomeFutureLimitExceeded","resource":"r"}],
+                 "message":"slow down"}"#,
+        ))
+        .unwrap();
+
+        assert_eq!(parsed.payload, ErrorPayload::None);
+        assert_eq!(
+            parsed.code().map(error_code_name),
+            Some("ThrottlingException")
+        );
+        assert_eq!(parsed.message.as_deref(), Some("slow down"));
+    }
+
+    /// JSON may escape any character of the reason, and an escaped reason reads like a plain one.
+    #[test]
+    fn an_escaped_reason_reads_as_its_unescaped_name() {
+        let reason = reason_of(
+            br#"{"__type":"ThrottlingException",
+                 "throttlingReasons":[{"reason":"TableWrite\u004beyRangeThroughputExceeded"}]}"#,
+        );
+
+        assert_eq!(
+            reason,
+            Some(ThrottlingReason::TableWriteKeyRangeThroughputExceeded)
+        );
+    }
+
+    /// A reasons field with an unexpected shape yields no reason but preserves the throttle's error
+    /// code.
+    #[test]
+    fn a_malformed_field_leaves_the_code() {
+        for body in [
+            &br#"{"__type":"ThrottlingException","throttlingReasons":null,"message":"m"}"#[..],
+            br#"{"__type":"ThrottlingException","throttlingReasons":{"reason":"TableWriteKeyRangeThroughputExceeded"},"message":"m"}"#,
+            br#"{"__type":"ThrottlingException","throttlingReasons":"TableWriteKeyRangeThroughputExceeded","message":"m"}"#,
+            br#"{"__type":"ThrottlingException","throttlingReasons":7,"message":"m"}"#,
+        ] {
+            let parsed = parse_error_body(Bytes::from_static(body)).unwrap();
+
+            assert_eq!(parsed.payload, ErrorPayload::None, "{}", text(Bytes::from_static(body)));
+            assert_eq!(
+                parsed.code().map(error_code_name),
+                Some("ThrottlingException")
+            );
+            assert_eq!(parsed.message.as_deref(), Some("m"));
+        }
+    }
+
+    /// Entries with unexpected shapes are skipped, and a later entry still supplies the reason.
+    #[test]
+    fn malformed_entries_are_read_past() {
+        let reason = reason_of(
+            br#"{"__type":"ThrottlingException",
+                 "throttlingReasons":[
+                   "TableWriteMaxOnDemandThroughputExceeded", 3, null, true, [1, {"a": 2}],
+                   {"reason":null}, {"reason":7}, {"reason":{"a":1}}, {"reason":["x"]},
+                   {"reason":"TableWriteKeyRangeThroughputExceeded"}
+                 ]}"#,
+        );
+
+        assert_eq!(
+            reason,
+            Some(ThrottlingReason::TableWriteKeyRangeThroughputExceeded)
+        );
+    }
+}

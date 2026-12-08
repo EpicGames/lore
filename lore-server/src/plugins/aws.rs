@@ -17,6 +17,7 @@ use lore_aws::clients::StoreKind;
 use lore_aws::clients::TimeoutConfig;
 use lore_aws::store::immutable_store::AwsImmutableStore;
 use lore_aws::store::immutable_store::AwsImmutableStoreSettings;
+use lore_aws::store::immutable_store::DEFAULT_ASSOCIATION_THROTTLE_RETRIES;
 use lore_aws::store::immutable_store::DynamoDbImmutableStoreSettings;
 use lore_aws::store::immutable_store::S3StoreSettings;
 use lore_aws::store::lock_store::DynamoDbLockStore;
@@ -105,6 +106,12 @@ pub struct AwsImmutableStorePluginConfig {
     /// all their own metadata, removing it retires the fallback read.
     #[serde(default, alias = "dynamodb_metadata_table")]
     pub dynamodb_fragment_metadata_table: Option<String>,
+
+    /// How many times a fragment association write that `DynamoDB` throttled at one partition's
+    /// limit is retried, about a second apart, before the store reports `SlowDown`. `0` reports
+    /// the first throttle.
+    #[serde(default = "default_association_throttle_retries")]
+    pub dynamodb_association_throttle_retries: usize,
 
     /// Optional `DynamoDB` endpoint URL (for `LocalStack` or other `DynamoDB`-compatible services).
     /// When unset, `AWS_ENDPOINT_URL_DYNAMODB` or `AWS_ENDPOINT_URL` applies.
@@ -240,6 +247,10 @@ pub struct AwsLockStorePluginConfig {
 
 fn default_slow_threshold() -> u64 {
     u64::MAX
+}
+
+fn default_association_throttle_retries() -> usize {
+    DEFAULT_ASSOCIATION_THROTTLE_RETRIES
 }
 
 fn default_timeout() -> u64 {
@@ -384,6 +395,7 @@ impl ImmutableStorePluginFactory for AwsImmutableStorePluginFactory {
             region: plugin_config.dynamodb_region,
             slow_operation_threshold_millis: plugin_config.dynamodb_slow_operation_threshold_millis,
             timeout_millis: plugin_config.timeout_millis,
+            association_throttle_retries: plugin_config.dynamodb_association_throttle_retries,
         };
 
         let store_settings = AwsImmutableStoreSettings::new(

@@ -327,3 +327,109 @@ fn only_a_failed_connection_or_read_is_transport_overload() {
         "the body is not JSON".to_owned()
     )));
 }
+
+mod is_key_range_throttle {
+    use lore_aws::aws::item::ByteStr;
+
+    use super::*;
+
+    fn throttle(code: DynamoErrorCode, payload: ErrorPayload) -> ServiceError<DynamoErrorCode> {
+        ServiceError {
+            status: StatusCode::BAD_REQUEST,
+            code,
+            message: Some(ByteStr::from_static("slow down")),
+            request_id: None,
+            payload,
+        }
+    }
+
+    #[test]
+    fn a_key_range_reason_is_one_whatever_the_code() {
+        for code in [
+            DynamoErrorCode::ThrottlingException,
+            DynamoErrorCode::ProvisionedThroughputExceededException,
+        ] {
+            for reason in [
+                ThrottlingReason::TableWriteKeyRangeThroughputExceeded,
+                ThrottlingReason::TableReadKeyRangeThroughputExceeded,
+                ThrottlingReason::IndexWriteKeyRangeThroughputExceeded,
+                ThrottlingReason::IndexReadKeyRangeThroughputExceeded,
+            ] {
+                assert!(
+                    throttle(code.clone(), ErrorPayload::ThrottlingReason(reason))
+                        .is_key_range_throttle(),
+                    "{code:?} with {reason:?}"
+                );
+            }
+        }
+    }
+
+    /// A reason naming a table-wide or account-wide limit rules out a partition-limit throttle,
+    /// even when the error code can also indicate a partition limit.
+    #[test]
+    fn a_reason_naming_another_limit_is_not_one() {
+        for reason in [
+            ThrottlingReason::TableWriteMaxOnDemandThroughputExceeded,
+            ThrottlingReason::TableWriteProvisionedThroughputExceeded,
+            ThrottlingReason::TableWriteAccountLimitExceeded,
+        ] {
+            assert!(
+                !throttle(
+                    DynamoErrorCode::ThrottlingException,
+                    ErrorPayload::ThrottlingReason(reason)
+                )
+                .is_key_range_throttle(),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_throttle_naming_no_reason_is_one_by_its_code() {
+        assert!(
+            throttle(DynamoErrorCode::ThrottlingException, ErrorPayload::None)
+                .is_key_range_throttle()
+        );
+        assert!(
+            throttle(
+                DynamoErrorCode::ProvisionedThroughputExceededException,
+                ErrorPayload::None
+            )
+            .is_key_range_throttle()
+        );
+        assert!(
+            !throttle(DynamoErrorCode::RequestLimitExceeded, ErrorPayload::None)
+                .is_key_range_throttle(),
+            "an account's request limit is not a partition's"
+        );
+        assert!(
+            !throttle(DynamoErrorCode::ValidationException, ErrorPayload::None)
+                .is_key_range_throttle()
+        );
+    }
+
+    #[test]
+    fn every_reason_reads_back_from_its_wire_name() {
+        for reason in [
+            ThrottlingReason::TableReadProvisionedThroughputExceeded,
+            ThrottlingReason::TableReadKeyRangeThroughputExceeded,
+            ThrottlingReason::TableReadMaxOnDemandThroughputExceeded,
+            ThrottlingReason::TableReadAccountLimitExceeded,
+            ThrottlingReason::TableWriteProvisionedThroughputExceeded,
+            ThrottlingReason::TableWriteKeyRangeThroughputExceeded,
+            ThrottlingReason::TableWriteMaxOnDemandThroughputExceeded,
+            ThrottlingReason::TableWriteAccountLimitExceeded,
+            ThrottlingReason::IndexReadProvisionedThroughputExceeded,
+            ThrottlingReason::IndexReadKeyRangeThroughputExceeded,
+            ThrottlingReason::IndexReadMaxOnDemandThroughputExceeded,
+            ThrottlingReason::IndexReadAccountLimitExceeded,
+            ThrottlingReason::IndexWriteProvisionedThroughputExceeded,
+            ThrottlingReason::IndexWriteKeyRangeThroughputExceeded,
+            ThrottlingReason::IndexWriteMaxOnDemandThroughputExceeded,
+            ThrottlingReason::IndexWriteAccountLimitExceeded,
+        ] {
+            assert_eq!(ThrottlingReason::from_wire(reason.as_str()), Some(reason));
+        }
+        assert_eq!(ThrottlingReason::from_wire("SomeFutureLimitExceeded"), None);
+    }
+}

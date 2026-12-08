@@ -1614,7 +1614,7 @@ async fn reviving_a_hash_an_obliteration_retook_backs_off() {
 
 /// The upload and the state row survive an association failure, so a retry finishes the job
 /// without re-uploading. Nothing is left that a later put would mistake for a complete write.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_put_that_cannot_associate_leaves_the_payload_ready_for_a_retry() {
     let fake = Fake::default();
     let address = Address {
@@ -2736,7 +2736,13 @@ mod malicious_s3_object_tests {
 
 /// A store containing one fragment inserted through its put operation.
 async fn stored(fake: &Fake) -> (Arc<AwsImmutableStore>, Partition, Address, Fragment, Bytes) {
-    let store = store(fake).await;
+    stored_in(store(fake).await).await
+}
+
+/// Puts new content into `store`.
+async fn stored_in(
+    store: Arc<AwsImmutableStore>,
+) -> (Arc<AwsImmutableStore>, Partition, Address, Fragment, Bytes) {
     let partition: Partition = random();
     let address = Address {
         hash: random(),
@@ -3136,5 +3142,251 @@ mod shared_state {
             state.expect("state read should succeed"),
             Some(FragmentState::Stored)
         );
+    }
+}
+
+mod associate_fragment_throttle {
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::*;
+
+    /// The minimum and maximum total wait across an association write's retries. Each wait is one
+    /// second, adjusted up or down by up to half a second.
+    fn waited_range(retries: u32) -> std::ops::RangeInclusive<Duration> {
+        Duration::from_millis(500) * retries..=Duration::from_millis(1_500) * retries
+    }
+
+    /// Copies the stored `address` into a new partition, returning the outcome and how long it
+    /// took.
+    async fn copy_elsewhere(
+        store: &Arc<AwsImmutableStore>,
+        partition: Partition,
+        address: Address,
+    ) -> (Result<(), StoreError>, Duration) {
+        let started = Instant::now();
+        let outcome = store
+            .clone()
+            .copy(
+                partition,
+                address,
+                random(),
+                random(),
+                CopyBehavior::default(),
+            )
+            .await;
+        (outcome, started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_sends_a_write_its_partitions_limit_refused_again() {
+        let fake = Fake::default();
+        let (store, partition, address, _, _) = stored(&fake).await;
+        let writes = fake.association_writes();
+        let state_reads = fake.state_reads();
+
+        fake.fail_once(Fault::AssociationWriteKeyRange);
+        let (outcome, elapsed) = copy_elsewhere(&store, partition, address).await;
+
+        outcome.expect("the second attempt is accepted");
+        assert_eq!(fake.association_count(address.hash), 2);
+        assert_eq!(fake.association_writes() - writes, 2);
+        assert_eq!(
+            fake.state_reads() - state_reads,
+            1,
+            "the retry reads the state again first"
+        );
+        assert!(waited_range(1).contains(&elapsed), "waited {elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_put_sends_a_write_its_partitions_limit_refused_again() {
+        let fake = Fake::default();
+        let address = Address {
+            hash: random(),
+            context: random(),
+        };
+        let (fragment, payload) = representation(FragmentFlags::PayloadCompressedZstd, 64, 256);
+
+        fake.fail_once(Fault::AssociationWriteKeyRange);
+        store(&fake)
+            .await
+            .put(random(), address, fragment, Some(payload), false)
+            .await
+            .expect("the second attempt is accepted");
+
+        assert_eq!(fake.association_count(address.hash), 1);
+        assert_eq!(fake.association_writes(), 2);
+    }
+
+    /// A throttle with no reason counts as a partition-limit throttle, so the write is retried.
+    #[tokio::test(start_paused = true)]
+    async fn a_throttle_naming_no_reason_is_sent_again() {
+        let fake = Fake::default();
+        let (store, partition, address, _, _) = stored(&fake).await;
+        let writes = fake.association_writes();
+
+        fake.fail_once(Fault::AssociationWrite);
+        let (outcome, _) = copy_elsewhere(&store, partition, address).await;
+
+        outcome.expect("the second attempt is accepted");
+        assert_eq!(fake.association_writes() - writes, 2);
+    }
+
+    /// Content written before the state table existed has no state row and cannot be obliterated.
+    /// Its association write is retried just like an association write for stored content.
+    #[tokio::test(start_paused = true)]
+    async fn content_with_no_state_row_is_sent_again() {
+        let fake = Fake::default();
+        let (store, partition, address, _, _) = stored(&fake).await;
+        fake.lock().state.remove(address.hash.data().as_slice());
+        let writes = fake.association_writes();
+
+        fake.fail_once(Fault::AssociationWriteKeyRange);
+        let (outcome, _) = copy_elsewhere(&store, partition, address).await;
+
+        outcome.expect("the second attempt is accepted");
+        assert_eq!(fake.association_writes() - writes, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_still_refused_after_its_retries_backs_off() {
+        let fake = Fake::default();
+        let (store, partition, address, _, _) = stored(&fake).await;
+        let writes = fake.association_writes();
+
+        fake.fail(Fault::AssociationWriteKeyRange);
+        let (outcome, elapsed) = copy_elsewhere(&store, partition, address).await;
+
+        let error = outcome.expect_err("every attempt is refused");
+        assert!(error.is_slow_down(), "{error:?}");
+        assert_eq!(
+            fake.association_writes() - writes,
+            1 + DEFAULT_ASSOCIATION_THROTTLE_RETRIES
+        );
+        assert_eq!(fake.association_count(address.hash), 1);
+        assert!(
+            waited_range(DEFAULT_ASSOCIATION_THROTTLE_RETRIES as u32).contains(&elapsed),
+            "waited {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_is_retried_as_many_times_as_configured() {
+        let fake = Fake::default();
+        let retries = DEFAULT_ASSOCIATION_THROTTLE_RETRIES + 2;
+        let (store, partition, address, _, _) =
+            stored_in(store_retrying_association_writes(&fake, retries).await).await;
+        let writes = fake.association_writes();
+
+        fake.fail(Fault::AssociationWriteKeyRange);
+        let (outcome, elapsed) = copy_elsewhere(&store, partition, address).await;
+
+        let error = outcome.expect_err("every attempt is refused");
+        assert!(error.is_slow_down(), "{error:?}");
+        assert_eq!(fake.association_writes() - writes, 1 + retries);
+        assert!(
+            waited_range(retries as u32).contains(&elapsed),
+            "waited {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_no_retries_configured_a_throttled_write_backs_off_at_once() {
+        let fake = Fake::default();
+        let (store, partition, address, _, _) =
+            stored_in(store_retrying_association_writes(&fake, 0).await).await;
+        let writes = fake.association_writes();
+        let state_reads = fake.state_reads();
+
+        fake.fail(Fault::AssociationWriteKeyRange);
+        let (outcome, elapsed) = copy_elsewhere(&store, partition, address).await;
+
+        let error = outcome.expect_err("the partition's limit refuses the write");
+        assert!(error.is_slow_down(), "{error:?}");
+        assert_eq!(fake.association_writes() - writes, 1);
+        assert_eq!(fake.state_reads() - state_reads, 0);
+        assert_eq!(elapsed, Duration::ZERO);
+    }
+
+    /// A limit on the whole table is not relieved by waiting on one key, so the store backs off
+    /// at once and leaves the waiting to the client.
+    #[tokio::test(start_paused = true)]
+    async fn a_throttle_of_another_limit_backs_off_at_once() {
+        let fake = Fake::default();
+        let (store, partition, address, _, _) = stored(&fake).await;
+        let writes = fake.association_writes();
+
+        fake.fail(Fault::AssociationWriteMaxOnDemand);
+        let (outcome, elapsed) = copy_elsewhere(&store, partition, address).await;
+
+        let error = outcome.expect_err("the table's limit refuses the write");
+        assert!(error.is_slow_down(), "{error:?}");
+        assert_eq!(fake.association_writes() - writes, 1);
+        assert_eq!(elapsed, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_write_fails_at_once() {
+        let fake = Fake::default();
+        let (store, partition, address, _, _) = stored(&fake).await;
+        let writes = fake.association_writes();
+
+        fake.fail(Fault::AssociationWriteInvalid);
+        let (outcome, elapsed) = copy_elsewhere(&store, partition, address).await;
+
+        let error = outcome.expect_err("the service rejects the write");
+        assert!(error.is_internal(), "{error:?}");
+        assert_eq!(fake.association_writes() - writes, 1);
+        assert_eq!(elapsed, Duration::ZERO);
+    }
+
+    /// A copy whose first write is throttled while its source is obliterated sends no retry after
+    /// the obliteration has counted the associations, so it leaves none behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_copy_leaves_nothing_behind_an_obliteration_of_its_source() {
+        let fake = Fake::default();
+        let (store, partition, address, _, _) = stored(&fake).await;
+
+        fake.fail_once(Fault::AssociationWriteKeyRange);
+        let ((outcome, _), obliterated) = tokio::join!(
+            copy_elsewhere(&store, partition, address),
+            store.clone().obliterate(
+                partition,
+                address,
+                Arc::new(StoreObliterateStats::default())
+            ),
+        );
+
+        obliterated.expect("nothing else holds the content");
+        let error = outcome.expect_err("the content is obliterated while the copy waits");
+        assert!(error.is_slow_down(), "{error:?}");
+        assert_eq!(fake.association_count(address.hash), 0);
+        assert_eq!(
+            fake.state_of(address.hash),
+            Some(FragmentState::Obliterated)
+        );
+        assert_eq!(fake.object(address.hash), None);
+    }
+
+    /// An obliteration waits only one `DynamoDB` timeout for association writes in flight. A retry
+    /// after that timeout detects that obliteration has begun and does not send the write. This
+    /// prevents it from adding an association after the obliteration has finished counting
+    /// associations.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_waiting_to_be_sent_again_gives_up_once_an_obliteration_begins() {
+        let fake = Fake::default();
+        let (store, partition, address, _, _) = stored(&fake).await;
+        let writes = fake.association_writes();
+
+        fake.fail(Fault::AssociationWriteKeyRange);
+        fake.obliterate_during_association_throttle(address.hash, FragmentState::Obliterating);
+        let (outcome, _) = copy_elsewhere(&store, partition, address).await;
+
+        let error = outcome.expect_err("the content is being obliterated");
+        assert!(error.is_slow_down(), "{error:?}");
+        assert_eq!(fake.association_writes() - writes, 1, "no retry is sent");
+        assert_eq!(fake.association_count(address.hash), 1);
     }
 }

@@ -49,6 +49,9 @@ dynamodb_slow_operation_threshold_millis = 2000
 # Backoff for resending the keys a batch read leaves unprocessed. max_attempts counts resends.
 # initial_backoff_ms, max_backoff_ms and max_attempts are required; jitter is optional.
 # dynamodb_unprocessed_keys_retry = { initial_backoff_ms = 50, max_backoff_ms = 1000, max_attempts = 6 }
+# Retries of a fragment association write throttled at one hash's partition limit, about a second
+# apart, before the server answers SlowDown; 0 answers at once
+# dynamodb_association_throttle_retries = 3
 
 # Force write mode for debugging/profiling purposes, always overwrites data already present
 # force_write = false

@@ -359,7 +359,7 @@ follows it.
 
 ### Retry
 
-**This proposal gives congestion one authority, with one bounded exception, and it is not this
+**This proposal gives congestion one authority, with two bounded exceptions, and it is not this
 client.** A service that
 answered is reporting load, and the storage layer already waits that out: it holds a ladder sized for
 it, and it knows whether the caller still wants the work. A ladder in the client as well multiplies —
@@ -411,8 +411,16 @@ Making the storage layer the sole authority has consequences, and this proposal 
   `dynamodb_unprocessed_keys_retry`, inside one store attempt. Unprocessed keys arrive on a
   successful response, so no layer above sees them. A batch still short when that ladder runs out is
   reported as congestion, which the store's ladder then waits out, rather than as a partial result,
-  because a missing association reads as content that is not there. This is the one place two
-  ladders nest, and the inner one is bounded by its count of resends.
+  because a missing association reads as content that is not there. The inner ladder is bounded by
+  its count of resends.
+- **An association write throttled at one partition's limit is sent again** by the immutable store,
+  up to `dynamodb_association_throttle_retries` times (3 by default), about a second apart with
+  jitter, before it reports `SlowDown`. The fragments
+  table is keyed by hash, so writes of one hot hash reach that limit regardless of the table's
+  capacity. The store's short wait saves callers a `SlowDown` round trip. Before each resend, the
+  store reads the hash's state. It doesn't resend if that read shows an obliteration. This keeps
+  resends within the obliteration's drain, just like first attempts. A throttle at a table or
+  account limit is reported to the caller immediately.
 
 `TransactWriteItems` is idempotent only under a `ClientRequestToken`
 (<https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_TransactWriteItems.html>). A

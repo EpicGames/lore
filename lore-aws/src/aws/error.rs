@@ -83,6 +83,78 @@ pub enum ErrorPayload {
     Item(Box<Item>),
     /// A cancelled transaction says why, per item, in request order.
     CancellationReasons(Vec<CancellationReason>),
+    /// The first throttling reason reported by the service that this build recognises.
+    ThrottlingReason(ThrottlingReason),
+}
+
+/// Declare [`ThrottlingReason`] from one list of variants, each named as the service spells it, so
+/// the parser and the metric label cannot disagree about which reasons exist.
+macro_rules! throttling_reasons {
+    ($($variant:ident),+ $(,)?) => {
+        /// Why `DynamoDB` throttled a request: which limit, on reads or writes, of the table or an
+        /// index.
+        ///
+        /// The service sends the reason as a string. Matching this string without storing it keeps
+        /// the throttle allocation-free and provides a metric label from a fixed set rather than one
+        /// chosen by the service.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ThrottlingReason {
+            $($variant,)+
+        }
+
+        impl ThrottlingReason {
+            const ALL: &[Self] = &[$(Self::$variant),+];
+
+            /// The reason's name as the service spells it.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($variant),)+
+                }
+            }
+        }
+    };
+}
+
+throttling_reasons!(
+    TableReadProvisionedThroughputExceeded,
+    TableReadKeyRangeThroughputExceeded,
+    TableReadMaxOnDemandThroughputExceeded,
+    TableReadAccountLimitExceeded,
+    TableWriteProvisionedThroughputExceeded,
+    TableWriteKeyRangeThroughputExceeded,
+    TableWriteMaxOnDemandThroughputExceeded,
+    TableWriteAccountLimitExceeded,
+    IndexReadProvisionedThroughputExceeded,
+    IndexReadKeyRangeThroughputExceeded,
+    IndexReadMaxOnDemandThroughputExceeded,
+    IndexReadAccountLimitExceeded,
+    IndexWriteProvisionedThroughputExceeded,
+    IndexWriteKeyRangeThroughputExceeded,
+    IndexWriteMaxOnDemandThroughputExceeded,
+    IndexWriteAccountLimitExceeded,
+);
+
+impl ThrottlingReason {
+    /// The reason identified by the service string `name`, or `None` if this build doesn't recognise
+    /// it.
+    pub fn from_wire(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|reason| reason.as_str() == name)
+    }
+
+    /// Whether this is the per-partition limit that `DynamoDB` applies to a table or index. Requests
+    /// for a single partition key can reach this limit on their own.
+    pub fn is_key_range(self) -> bool {
+        matches!(
+            self,
+            Self::TableReadKeyRangeThroughputExceeded
+                | Self::TableWriteKeyRangeThroughputExceeded
+                | Self::IndexReadKeyRangeThroughputExceeded
+                | Self::IndexWriteKeyRangeThroughputExceeded
+        )
+    }
 }
 
 /// Why one item in a transaction did not apply.
@@ -259,6 +331,32 @@ impl<E: ServiceErrorCode> ServiceError<E> {
         match &self.payload {
             ErrorPayload::CancellationReasons(reasons) => reasons,
             _ => &[],
+        }
+    }
+
+    /// The reason the service gave for throttling the request, if this build recognises it.
+    pub fn throttling_reason(&self) -> Option<ThrottlingReason> {
+        match self.payload {
+            ErrorPayload::ThrottlingReason(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+impl ServiceError<DynamoErrorCode> {
+    /// Whether the request was throttled by a per-partition limit. A hot partition key can reach
+    /// this limit while the rest of the table still has capacity.
+    ///
+    /// An endpoint may omit throttling reasons. If this build recognises no reason, the throttle
+    /// counts as a partition-limit throttle when its code can indicate that limit.
+    pub fn is_key_range_throttle(&self) -> bool {
+        match self.throttling_reason() {
+            Some(reason) => reason.is_key_range(),
+            None => matches!(
+                self.code,
+                DynamoErrorCode::ThrottlingException
+                    | DynamoErrorCode::ProvisionedThroughputExceededException
+            ),
         }
     }
 }

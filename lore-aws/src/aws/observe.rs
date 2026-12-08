@@ -3,7 +3,8 @@
 //! The observe callback for operations on this client.
 //!
 //! Each operation is labelled `success`, `aws_code` and `slow`. `aws_code` is the service's error
-//! code when a service answered, and the kind of failure when none did.
+//! code when a service answered, and the kind of failure when none did. A throttle whose reason this
+//! build recognises is also labelled `throttling_reason`.
 use std::time::Duration;
 
 use lore_telemetry::LabelArray;
@@ -24,6 +25,7 @@ pub type AwsResult<T, E> = Result<T, AwsCallError<E>>;
 const REQUEST_ID_FIELD: &str = "request_id";
 const ELAPSED_MS_FIELD: &str = "elapsed_ms";
 const AWS_ERROR_CODE_LABEL_KEY: &str = "aws_code";
+const THROTTLING_REASON_LABEL_KEY: &str = "throttling_reason";
 
 /// Time an operation, labelling it with its outcome, its AWS error code and whether it was slow.
 pub fn observe_aws_operation_callback<T, E>(
@@ -69,6 +71,12 @@ where
             };
 
             labels.push(KeyValue::new(AWS_ERROR_CODE_LABEL_KEY, code));
+
+            if let AwsCallError::Service(service) = error
+                && let Some(reason) = service.throttling_reason()
+            {
+                labels.push(KeyValue::new(THROTTLING_REASON_LABEL_KEY, reason.as_str()));
+            }
         }
 
         let is_slow = if *elapsed > slow_threshold {
