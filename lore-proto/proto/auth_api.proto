@@ -104,6 +104,12 @@ message ResourcePermission {
 
 message ExchangeUserTokenForMultiresourceTokenRequest {
   repeated string resource_id = 1;
+  reserved 2, 3, 4; // ttl_seconds, actor, permission_ceiling in ucs-auth
+  // When true, requested resources the caller has no permission on are omitted
+  // from the issued token and the exchange fails only if no requested resource
+  // is permitted. When false (default), every requested resource must be
+  // permitted.
+  bool allow_partial_resources = 5;
 }
 
 message ExchangeUserTokenForMultiresourceTokenResponse { UserToken token = 1; }

@@ -128,6 +128,12 @@ pub struct ResourcePermission {
 pub struct ExchangeUserTokenForMultiresourceTokenRequest {
     #[prost(string, repeated, tag = "1")]
     pub resource_id: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// When true, requested resources the caller has no permission on are omitted
+    /// from the issued token and the exchange fails only if no requested resource
+    /// is permitted. When false (default), every requested resource must be
+    /// permitted.
+    #[prost(bool, tag = "5")]
+    pub allow_partial_resources: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ExchangeUserTokenForMultiresourceTokenResponse {
