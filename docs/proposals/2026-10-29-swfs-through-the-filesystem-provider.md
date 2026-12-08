@@ -240,7 +240,7 @@ None of this design exposes new data to other parties. Every structure the provi
 
 **Risks**
 
-- **Risk:** An `OsOperation` method diverges subtly from the direct I/O it replaced during phase 0, for example in error mapping or case handling. — *mitigation:* Most operations' implementation can be 1:1 copied from the code they replace due to existing code re-use. In edge cases the author's judgement can match up error cases, with the existing test suite as the oracle.
+- **Risk:** An `OsOperation` method diverges subtly from the direct I/O it replaced during phase 0, for example in error mapping or case handling. — *mitigation:* Most operations' implementation can be 1:1 copied from the code they replace due to existing code reuse. In edge cases the author's judgement can match up error cases, with the existing test suite as the oracle.
 - **Risk:** A command reaches the working tree without going through the operation and bypasses SWFS. — *mitigation:* the contexts that must not touch a working tree carry `InvalidFilesystemProvider`.
 - **Risk:** A thaw fails partway through, leaving SWFS presenting a state that differs from Lore's current anchor. — *mitigation:* `finalize` always clears the touched set and reports the failure. A mount found frozen when it is mounted is thawed, and the first operation after a remount rebuilds the modified-file record from SWFS's own list.
 - **Risk:** Stage 1 instances run `status`/`stage`/`commit` through the OS-delegated reads before stage 3 lands, and get incorrect results. — *mitigation:* Explicitly inform early adopters about SWFS support and ensure it is only used as supported. The limited release of the EpicVFS driver limits early users to people in close contact with the Lore team.
