@@ -45,6 +45,7 @@ pub(super) fn clone_file(source: Source<'_>, destination: &Path) -> io::Result<(
         OpenedSource::Link => return entry::link(source, destination),
     };
     let output = std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .open(destination)?;
@@ -89,6 +90,8 @@ mod windows {
     ///
     /// The destination takes the source's integrity settings and sparseness first, as block
     /// cloning requires, and its length. The ranges are those [`super::duplicate_ranges`] gives.
+    /// `output` must be open for reading as well as writing: Windows refuses to set the integrity
+    /// settings of a file open for writing only.
     pub(super) fn duplicate_extents(input: &File, output: &File) -> io::Result<()> {
         let metadata = input.metadata()?;
         let mut integrity = FSCTL_GET_INTEGRITY_INFORMATION_BUFFER::default();
