@@ -1,8 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::sync::Arc;
+use std::sync::Mutex;
+
 use lore_base::types::RepositoryId;
+use lore_proto::auth::ExchangeUserTokenForMultiresourceTokenRequest;
+use lore_proto::auth::ExchangeUserTokenForMultiresourceTokenResponse;
+use lore_proto::auth::UserToken;
 use lore_transport::Authentication;
 use lore_transport::auth::ucs_auth::*;
+use prost::Message as _;
 
 #[test]
 fn grpc_endpoint_ucs_auth() {
@@ -109,4 +116,107 @@ async fn refresh_returns_not_supported() {
         .await;
     assert!(result.is_err());
     assert!(result.unwrap_err().is_not_supported());
+}
+
+struct CapturedExchange {
+    authorization: Option<String>,
+    request: ExchangeUserTokenForMultiresourceTokenRequest,
+}
+
+async fn serve_multiresource_exchange() -> (String, Arc<Mutex<Vec<CapturedExchange>>>) {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_in_service = captured.clone();
+
+    // `lore-proto` generates only the client for `auth_api.proto`, so the test
+    // captures the gRPC framing directly on the unary endpoint.
+    let app = axum::Router::new().route(
+        "/epic_urc.UrcAuthApi/ExchangeUserTokenForMultiresourceToken",
+        axum::routing::post(move |headers: http::HeaderMap, body: bytes::Bytes| {
+            let captured = captured_in_service.clone();
+            async move {
+                let len = body
+                    .get(1..5)
+                    .and_then(|slice| slice.try_into().ok())
+                    .map(u32::from_be_bytes)
+                    .expect("5-byte gRPC frame header") as usize;
+                assert_eq!(body[0], 0, "expected uncompressed gRPC request frame");
+                assert_eq!(body.len(), 5 + len, "unexpected gRPC request frame length");
+                let request = ExchangeUserTokenForMultiresourceTokenRequest::decode(&body[5..])
+                    .expect("decode exchange request");
+                let authorization = headers
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                captured.lock().unwrap().push(CapturedExchange {
+                    authorization,
+                    request,
+                });
+
+                let response = ExchangeUserTokenForMultiresourceTokenResponse {
+                    token: Some(UserToken {
+                        user_token: "authz-tok".to_string(),
+                        expires_at: 1_700_000_000,
+                        user_id: "u1".to_string(),
+                        user_name: "User".to_string(),
+                    }),
+                };
+                let encoded = response.encode_to_vec();
+                let mut framed = Vec::with_capacity(5 + encoded.len());
+                framed.push(0);
+                framed.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+                framed.extend_from_slice(&encoded);
+
+                http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "0")
+                    .body(axum::body::Body::from(framed))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let address = listener.local_addr().expect("listener address");
+    #[allow(clippy::disallowed_methods)] // Test-local server task.
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    (format!("http://{address}"), captured)
+}
+
+#[tokio::test]
+async fn exchange_requests_allow_partial_resources() {
+    let (auth_url, captured) = serve_multiresource_exchange().await;
+    let auth = UcsAuthentication;
+
+    let custom = auth
+        .exchange_for_custom_resources(&auth_url, "authn-tok", &["urc-a", "urc-b"], "corr-1")
+        .await
+        .expect("custom resource exchange succeeds");
+    assert_eq!(custom.token, "authz-tok");
+
+    let repo_id = RepositoryId::default();
+    let repo = auth
+        .exchange_for_repository(&auth_url, "authn-tok", repo_id, "corr-2")
+        .await
+        .expect("repository exchange succeeds");
+    assert_eq!(repo.token, "authz-tok");
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some("Bearer authn-tok")
+    );
+    assert_eq!(requests[0].request.resource_id, ["urc-a", "urc-b"]);
+    assert!(requests[0].request.allow_partial_resources);
+    assert_eq!(
+        requests[1].authorization.as_deref(),
+        Some("Bearer authn-tok")
+    );
+    assert_eq!(requests[1].request.resource_id, [resource_id(repo_id)]);
+    assert!(requests[1].request.allow_partial_resources);
 }

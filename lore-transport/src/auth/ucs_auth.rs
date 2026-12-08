@@ -288,7 +288,9 @@ impl Authentication for UcsAuthentication {
 
         let mut request = tonic::Request::new(ExchangeUserTokenForMultiresourceTokenRequest {
             resource_id: resource_ids.iter().map(|id| id.to_string()).collect(),
-            allow_partial_resources: false,
+            // Match the OIDC exchange contract: return a token for the authorized
+            // subset of requested resources and fail only if none are permitted.
+            allow_partial_resources: true,
         });
         set_auth_header(&mut request, authn_token)?;
 

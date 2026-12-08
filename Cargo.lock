@@ -2410,6 +2410,7 @@ dependencies = [
  "lore-proto",
  "lore-transport",
  "parking_lot",
+ "prost",
  "quinn",
  "quinn-proto",
  "rcgen",

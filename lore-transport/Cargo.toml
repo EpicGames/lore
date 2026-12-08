@@ -67,6 +67,7 @@ ctor = { workspace = true }
 libc = { workspace = true }
 lore-base = { workspace = true, features = ["test-util"] }
 lore-transport = { workspace = true, features = ["test-util"] }
+prost = { workspace = true }
 
 [features]
 trace_log = ["lore-base/trace_log"]

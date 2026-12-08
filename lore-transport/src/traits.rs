@@ -570,9 +570,10 @@ pub trait Authentication: Send + Sync {
     ) -> Result<AuthorizationToken, ProtocolError>;
 
     /// Exchanges an authentication token for one authorization token scoped
-    /// to every one of `resource_ids`, arbitrary non-repository resource
-    /// identifiers. Each is passed through verbatim to the auth backend; the
-    /// caller is responsible for any prefix convention.
+    /// to the authorized subset of `resource_ids`, arbitrary non-repository
+    /// resource identifiers, failing only if none are permitted. Each is passed
+    /// through verbatim to the auth backend; the caller is responsible for any
+    /// prefix convention.
     async fn exchange_for_custom_resources(
         &self,
         auth_url: &str,
