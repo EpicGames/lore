@@ -49,6 +49,7 @@ use lore_revision::filter::FilterInstance;
 use lore_revision::filter::FilterState;
 use lore_revision::filter::FilterStates;
 use lore_revision::filter::INDEXED_LINES;
+use lore_revision::filter::SCANNED_CHILDREN;
 use lore_revision::filter::parse_filter;
 use lore_revision::util::path::RelativePath;
 
@@ -1093,6 +1094,10 @@ const RANDOM_EXCLUSIONS: &[&str] = &["**", "*", "/*", "a*/", "*/", "\u{c4}*/", "
 /// Filters [`randomized_pruning_and_the_index_change_no_answer`] builds and checks.
 const RANDOM_FILTERS: usize = 200;
 
+/// Rules [`Xorshift::widen`] adds to a filter, enough to make the node they share
+/// wider than an index scans.
+const WIDE_RULES: usize = 2 * SCANNED_CHILDREN + 8;
+
 /// A xorshift generator, so a seed reproduces the same filters everywhere.
 struct Xorshift(u64);
 
@@ -1124,6 +1129,30 @@ impl Xorshift {
         }
         rule
     }
+
+    /// `lines` with [`WIDE_RULES`] rules of one shape added at random places after
+    /// the first, each naming a directory the randomized tree does not hold, by
+    /// names that sort among the tree's and are added out of their order. Each
+    /// shape fills one node: re-inclusions at the root or below one of the tree's
+    /// names, and re-inclusions below a `*` and exclusions below a name and a `*`,
+    /// which the line index lists by their last component.
+    fn widen(&mut self, lines: &[String]) -> Vec<String> {
+        let parent = self.pick(RANDOM_NAMES);
+        let shape = self.next() % 4;
+        let mut out = lines.to_vec();
+        for index in 0..WIDE_RULES {
+            let name = format!("{}{index:02}", self.pick(&["a", "b", "x", "\u{e4}"]));
+            let rule = match shape {
+                0 => format!("!/{name}/f"),
+                1 => format!("!/{parent}/{name}/f"),
+                2 => format!("!/*/{name}"),
+                _ => format!("/{parent}/*/{name}/"),
+            };
+            let at = 1 + (self.next() % out.len() as u64) as usize;
+            out.insert(at, rule);
+        }
+        out
+    }
 }
 
 /// Pruning and reading the lines through the index change no answer, and no
@@ -1132,8 +1161,9 @@ impl Xorshift {
 /// tree whose names those components tell apart.
 ///
 /// Each filter opens with an exclusion, re-includes one to three rules, and
-/// half of them exclude and re-include once more. In every layout [`indexed`]
-/// pads it into, it includes the same files. A directory
+/// half of them exclude and re-include once more, and is checked alone and with
+/// the rules [`Xorshift::widen`] adds. In every layout [`indexed`] pads it into, it
+/// includes the same files. A directory
 /// `excludes_subtree` drops holds nothing the walk includes, and one
 /// `covers_subtree` takes whole holds nothing it excludes.
 #[test]
@@ -1155,16 +1185,23 @@ fn randomized_pruning_and_the_index_change_no_answer() {
     let dirs: BTreeSet<&str> = tree.iter().flat_map(|file| ancestors(file)).collect();
 
     let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+    let mut wide = Xorshift(0x2545_f491_4f6c_dd1d);
+    let filters: Vec<Vec<String>> = (0..RANDOM_FILTERS)
+        .flat_map(|_| {
+            let mut lines = vec![rng.pick(RANDOM_EXCLUSIONS).to_owned()];
+            for _ in 0..=rng.next() % 3 {
+                lines.push(format!("!{}", rng.rule()));
+            }
+            if rng.next().is_multiple_of(2) {
+                lines.push(rng.rule());
+                lines.push(format!("!{}", rng.rule()));
+            }
+            let widened = wide.widen(&lines);
+            [lines, widened]
+        })
+        .collect();
     let mut wrong = Vec::new();
-    for _ in 0..RANDOM_FILTERS {
-        let mut lines = vec![rng.pick(RANDOM_EXCLUSIONS).to_owned()];
-        for _ in 0..=rng.next() % 3 {
-            lines.push(format!("!{}", rng.rule()));
-        }
-        if rng.next().is_multiple_of(2) {
-            lines.push(rng.rule());
-            lines.push(format!("!{}", rng.rule()));
-        }
+    for lines in filters {
         let rules: Vec<&str> = lines.iter().map(String::as_str).collect();
         let Some(instance) = build(&rules) else {
             continue;

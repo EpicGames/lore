@@ -993,9 +993,16 @@ const MAX_ALTERNATIVES: usize = 64;
 ///
 /// Over-approximating costs traversal, under-approximating drops content, so
 /// every uncertain case answers "a rule reaches here".
+///
+/// The nodes form an arena, with the root at index 0 once a rule is recorded
+/// below it, and the edges' text shares one buffer, so an index that records no
+/// rule below the root allocates nothing, a node with no children allocates
+/// nothing of its own, and adding a child moves 16 bytes for each edge that
+/// sorts after it.
 #[derive(Clone, Debug, Default)]
 struct RuleIndex {
-    root: RuleNode,
+    nodes: Vec<RuleNode>,
+    text: EdgeText,
     /// Rules no leading component can rule out: a name rule, matched at any
     /// depth, and a glob whose first component the index cannot compare.
     unprefixed: RuleReach,
@@ -1003,11 +1010,11 @@ struct RuleIndex {
 
 #[derive(Clone, Debug, Default)]
 struct RuleNode {
-    /// Component to child: the text components sorted by their text, then the
+    /// Edges to the children: the text components sorted by their text, then the
     /// patterns. A walk finds the one text that matches through
-    /// [`text`](Self::text), as adding a rule does, and tries every pattern. A
-    /// `Vec` rather than a map: a lookup is a few compares with no hashing.
-    children: Vec<(Component, RuleNode)>,
+    /// [`RuleIndex::text_edge`], as adding a rule does, and tries every pattern.
+    /// A `Vec` rather than a map: a lookup is a few compares with no hashing.
+    children: Vec<RuleEdge>,
     /// Rules sitting strictly below this node.
     below: RuleReach,
     /// Rules whose next component the index cannot compare, such as a `**`, so
@@ -1015,73 +1022,53 @@ struct RuleNode {
     wildcard_tail: RuleReach,
 }
 
-/// A leading component of an indexed glob, compared with one path component as
-/// `kind` says.
-#[derive(Clone, Debug)]
-struct Component {
-    glob: String,
+/// An edge from a [`RuleNode`]: the range of [`RuleIndex::text`] its component
+/// spans, compared with one path component as `kind` says, and the child it
+/// leads to.
+#[derive(Clone, Copy, Debug)]
+struct RuleEdge {
+    start: u32,
+    end: u32,
+    child: u32,
     kind: ComponentKind,
 }
 
 impl RuleNode {
-    /// Records `reach` as below this node, and returns the child for the
-    /// component `glob` compared as `kind`, added if it is not there.
-    ///
-    /// The kind is part of the edge: `[x]` as text and `[x]` as a pattern match
-    /// different names, so they lead to different children.
-    fn child(&mut self, glob: &str, kind: ComponentKind, reach: RuleReach) -> &mut RuleNode {
-        self.below.widen(reach);
-        let found = match kind {
-            ComponentKind::Pattern => self
-                .patterns()
-                .position(|(edge, _)| edge.glob == glob)
-                .map(|from_last| self.children.len() - 1 - from_last)
-                .ok_or(self.children.len()),
-            ComponentKind::Text => self.text(glob).ok_or_else(|| {
-                self.children.partition_point(|(edge, _)| {
-                    (edge.kind, edge.glob.as_str()) < (ComponentKind::Text, glob)
-                })
-            }),
-        };
-        let position = found.unwrap_or_else(|position| {
-            let edge = Component {
-                glob: glob.to_owned(),
-                kind,
-            };
-            self.children.insert(position, (edge, RuleNode::default()));
-            position
-        });
-        &mut self.children[position].1
-    }
-
     /// The pattern edges, which follow every text edge, from the last.
-    fn patterns(&self) -> impl Iterator<Item = &(Component, RuleNode)> {
+    fn patterns(&self) -> impl Iterator<Item = &RuleEdge> {
         self.children
             .iter()
             .rev()
-            .take_while(|(edge, _)| edge.kind == ComponentKind::Pattern)
-    }
-
-    /// The index of the text edge for `name`. A node of at most
-    /// [`SCANNED_CHILDREN`] edges is scanned and a wider one searched, which is
-    /// the cheaper of the two at either width.
-    fn text(&self, name: &str) -> Option<usize> {
-        if self.children.len() <= SCANNED_CHILDREN {
-            return self
-                .children
-                .iter()
-                .position(|(edge, _)| edge.kind == ComponentKind::Text && edge.glob == name);
-        }
-        self.children
-            .binary_search_by(|(edge, _)| {
-                (edge.kind, edge.glob.as_str()).cmp(&(ComponentKind::Text, name))
-            })
-            .ok()
+            .take_while(|edge| edge.kind == ComponentKind::Pattern)
     }
 }
 
-/// Most edges [`RuleNode::text`] scans for a text component; a wider node is
-/// searched. An equality scan compares an edge's text only where its length
+/// The text of a trie's edges and keys, each a range of one buffer.
+#[derive(Clone, Debug, Default)]
+struct EdgeText(String);
+
+impl EdgeText {
+    /// The bytes of the text spanning `start..end`, which a comparison reads
+    /// without checking for character boundaries.
+    fn bytes(&self, start: u32, end: u32) -> &[u8] {
+        &self.0.as_bytes()[start as usize..end as usize]
+    }
+
+    /// The text spanning `start..end`.
+    fn str(&self, start: u32, end: u32) -> &str {
+        &self.0[start as usize..end as usize]
+    }
+
+    /// Appends `component`, and answers the range it spans.
+    fn push(&mut self, component: &str) -> (u32, u32) {
+        let start = self.0.len() as u32;
+        self.0.push_str(component);
+        (start, self.0.len() as u32)
+    }
+}
+
+/// Most edges [`RuleIndex::text_edge`] scans for a text component; a wider node
+/// is searched. An equality scan compares an edge's text only where its length
 /// matches, which on a narrow node costs less than a binary search's ordered
 /// comparisons.
 #[lore_macro::test_pub]
@@ -1187,21 +1174,23 @@ impl RuleIndex {
     /// Each node on the way down gains the rule as something below it -- at least
     /// the next component, maybe deeper. A component the index cannot compare
     /// ends the descent and marks the node it stops at, because the rule could
-    /// match anything below it. A glob compared throughout names its final node
-    /// and marks nothing below it.
+    /// match anything below it, or, as the first component, marks the rule
+    /// unprefixed. A glob compared throughout names its final node and marks
+    /// nothing below it.
     fn insert_form(&mut self, glob: &str, line: usize, depth: u32) {
         let reach = RuleReach::rule(line, depth);
         let brackets = bracket_holds_separator(glob);
-        let mut node = &mut self.root;
+        let mut node = 0;
         for (index, component) in glob.split('/').enumerate() {
             let Some(kind) = component_kind(component, brackets) else {
                 if index == 0 {
                     self.unprefixed.widen(reach);
+                } else {
+                    self.nodes[node].wildcard_tail.widen(reach);
                 }
-                node.wildcard_tail.widen(reach);
                 return;
             };
-            node = node.child(component, kind, reach);
+            node = self.child(node, component, kind, reach);
         }
     }
 
@@ -1210,11 +1199,74 @@ impl RuleIndex {
     /// holds.
     fn insert_subtree(&mut self, path: &str, line: usize) {
         let reach = RuleReach::rule(line, u32::MAX);
-        let mut node = &mut self.root;
+        let mut node = 0;
         for component in path.split('/') {
-            node = node.child(component, ComponentKind::Text, reach);
+            node = self.child(node, component, ComponentKind::Text, reach);
         }
-        node.wildcard_tail.widen(reach);
+        self.nodes[node].wildcard_tail.widen(reach);
+    }
+
+    /// Records `reach` as below node `parent`, and returns the child for the
+    /// component `glob` compared as `kind`, added if it is not there. Adds the
+    /// root first where the index has none.
+    ///
+    /// The kind is part of the edge: `[x]` as text and `[x]` as a pattern match
+    /// different names, so they lead to different children.
+    fn child(&mut self, parent: usize, glob: &str, kind: ComponentKind, reach: RuleReach) -> usize {
+        if self.nodes.is_empty() {
+            self.nodes.push(RuleNode::default());
+        }
+        self.nodes[parent].below.widen(reach);
+        let node = &self.nodes[parent];
+        let found = match kind {
+            ComponentKind::Pattern => node
+                .patterns()
+                .position(|edge| self.edge_text(edge) == glob.as_bytes())
+                .map(|from_last| node.children.len() - 1 - from_last)
+                .ok_or(node.children.len()),
+            ComponentKind::Text => self.text_edge(node, glob).ok_or_else(|| {
+                node.children.partition_point(|edge| {
+                    (edge.kind, self.edge_text(edge)) < (ComponentKind::Text, glob.as_bytes())
+                })
+            }),
+        };
+        match found {
+            Ok(index) => node.children[index].child as usize,
+            Err(index) => {
+                let (start, end) = self.text.push(glob);
+                let child = self.nodes.len();
+                self.nodes.push(RuleNode::default());
+                let edge = RuleEdge {
+                    start,
+                    end,
+                    child: child as u32,
+                    kind,
+                };
+                self.nodes[parent].children.insert(index, edge);
+                child
+            }
+        }
+    }
+
+    /// The bytes of `edge`'s component.
+    fn edge_text(&self, edge: &RuleEdge) -> &[u8] {
+        self.text.bytes(edge.start, edge.end)
+    }
+
+    /// The index of `node`'s text edge for `name`. A node of at most
+    /// [`SCANNED_CHILDREN`] edges is scanned and a wider one searched, which is
+    /// the cheaper of the two at either width.
+    fn text_edge(&self, node: &RuleNode, name: &str) -> Option<usize> {
+        if node.children.len() <= SCANNED_CHILDREN {
+            return node.children.iter().position(|edge| {
+                edge.kind == ComponentKind::Text && self.edge_text(edge) == name.as_bytes()
+            });
+        }
+        node.children
+            .binary_search_by(|edge| {
+                (edge.kind, self.edge_text(edge)).cmp(&(ComponentKind::Text, name.as_bytes()))
+            })
+            .ok()
     }
 
     /// Records the rule on line `line` as one no prefix bounds, so it reaches any
@@ -1225,7 +1277,10 @@ impl RuleIndex {
 
     /// One past the last line of a rule the index records; zero for none.
     fn lines(&self) -> u32 {
-        self.root.below.lines.max(self.unprefixed.lines)
+        self.nodes
+            .first()
+            .map_or(0, |root| root.below.lines)
+            .max(self.unprefixed.lines)
     }
 
     /// Whether a rule on line `floor` or later can match a path strictly below
@@ -1249,34 +1304,40 @@ impl RuleIndex {
     /// holds everything: any rule the index carries at all lands below it.
     fn below(&self, path: &str, floor: u32, depth: u32) -> bool {
         self.unprefixed.reaches(floor, depth)
-            || (self.root.below.reaches(floor, depth) && self.root.reaches(path, floor, depth))
+            || self.nodes.first().is_some_and(|root| {
+                root.below.reaches(floor, depth) && self.reaches(root, path, floor, depth)
+            })
     }
-}
 
-impl RuleNode {
-    /// Whether a rule recorded at or below this node can match a path strictly
-    /// below the queried one. `rest` is the part of that path below this node.
-    /// See [`RuleIndex::below`].
+    /// Whether a rule recorded at or below `node` can match a path strictly
+    /// below the queried one. `rest` is the part of that path below `node`.
+    /// See [`below`](Self::below).
     ///
     /// Follows the one text edge that matches in a loop, and each pattern edge
     /// that matches in a call of its own.
-    fn reaches(&self, mut rest: &str, floor: u32, depth: u32) -> bool {
-        let mut node = self;
+    fn reaches<'a>(
+        &'a self,
+        mut node: &'a RuleNode,
+        mut rest: &str,
+        floor: u32,
+        depth: u32,
+    ) -> bool {
         while !rest.is_empty() {
             if node.wildcard_tail.reaches(floor, depth) {
                 return true;
             }
             let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
             rest = tail;
-            for (edge, child) in node.patterns() {
-                if (edge.glob == "*" || glob_match::glob_match(&edge.glob, name))
-                    && child.reaches(rest, floor, depth)
+            for edge in node.patterns() {
+                let glob = self.text.str(edge.start, edge.end);
+                if (glob == "*" || glob_match::glob_match(glob, name))
+                    && self.reaches(&self.nodes[edge.child as usize], rest, floor, depth)
                 {
                     return true;
                 }
             }
-            match node.text(name) {
-                Some(index) => node = &node.children[index].1,
+            match self.text_edge(node, name) {
+                Some(index) => node = &self.nodes[node.children[index].child as usize],
                 None => return false,
             }
         }
@@ -1319,12 +1380,16 @@ const INDEXED_LINES: usize = 1000;
 /// the lists along a path back into authored order. The nodes form an arena,
 /// with the root at index 0. The edges' and the keys' text shares one buffer and
 /// a node keeps up to four lines inline, so a node holding no more than four
-/// lines, no children and no keyed lines allocates nothing of its own.
+/// lines, no children and no keyed lines allocates nothing of its own. A node
+/// holds its keys narrow and their lines in [`keyed_lines`](Self::keyed_lines),
+/// so adding a key moves 12 bytes for each key that sorts after it.
 #[derive(Clone, Debug)]
 struct LinePrefixes {
     nodes: Vec<PrefixNode>,
-    /// The text of every edge and every key, each a range of it.
-    text: Vec<u8>,
+    /// The text of every edge and every key.
+    text: EdgeText,
+    /// The lines listed under each key, ascending, in the order the keys were added.
+    keyed_lines: Vec<SmallVec<[u32; 4]>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1341,12 +1406,13 @@ struct PrefixNode {
 }
 
 /// The lines a [`PrefixNode`] lists under one component: the range of
-/// [`LinePrefixes::text`] the component spans, and the lines, ascending.
-#[derive(Clone, Debug)]
+/// [`LinePrefixes::text`] the component spans, and the index of its list in
+/// [`LinePrefixes::keyed_lines`].
+#[derive(Clone, Copy, Debug)]
 struct KeyedLines {
     start: u32,
     end: u32,
-    lines: SmallVec<[u32; 4]>,
+    list: u32,
 }
 
 /// An edge from a [`PrefixNode`]: the range of [`LinePrefixes::text`] its
@@ -1378,7 +1444,8 @@ impl LinePrefixes {
     fn new() -> Self {
         Self {
             nodes: vec![PrefixNode::default()],
-            text: Vec::new(),
+            text: EdgeText::default(),
+            keyed_lines: Vec::new(),
         }
     }
 
@@ -1399,7 +1466,7 @@ impl LinePrefixes {
                     key = Self::key(&line.glob, components);
                     break;
                 }
-                node = self.child(node, component.as_bytes());
+                node = self.child(node, component);
                 taken += 1;
             }
         }
@@ -1409,14 +1476,18 @@ impl LinePrefixes {
             Some(key) => {
                 let found = self.keyed(&self.nodes[node], key.as_bytes());
                 match found {
-                    Ok(index) => self.nodes[node].keyed[index].lines.push(number),
+                    Ok(index) => {
+                        let list = self.nodes[node].keyed[index].list as usize;
+                        self.keyed_lines[list].push(number);
+                    }
                     Err(index) => {
-                        let (start, end) = self.push_text(key.as_bytes());
+                        let (start, end) = self.text.push(key);
                         let keyed = KeyedLines {
                             start,
                             end,
-                            lines: smallvec::smallvec![number],
+                            list: self.keyed_lines.len() as u32,
                         };
+                        self.keyed_lines.push(smallvec::smallvec![number]);
                         self.nodes[node].keyed.insert(index, keyed);
                     }
                 }
@@ -1445,34 +1516,22 @@ impl LinePrefixes {
     /// with the index they sort at.
     fn keyed(&self, node: &PrefixNode, component: &[u8]) -> Result<usize, usize> {
         node.keyed
-            .binary_search_by(|keyed| self.text(keyed.start, keyed.end).cmp(component))
+            .binary_search_by(|keyed| self.text.bytes(keyed.start, keyed.end).cmp(component))
     }
 
     /// The edge out of `node` for `component`: `Ok` with its index, or `Err` with
     /// the index it sorts at.
     fn edge(&self, node: &PrefixNode, component: &[u8]) -> Result<usize, usize> {
         node.children
-            .binary_search_by(|edge| self.text(edge.start, edge.end).cmp(component))
-    }
-
-    /// The text of the edge or key spanning `start..end` of [`text`](Self::text).
-    fn text(&self, start: u32, end: u32) -> &[u8] {
-        &self.text[start as usize..end as usize]
-    }
-
-    /// Appends `component` to [`text`](Self::text), and answers the range it spans.
-    fn push_text(&mut self, component: &[u8]) -> (u32, u32) {
-        let start = self.text.len() as u32;
-        self.text.extend_from_slice(component);
-        (start, self.text.len() as u32)
+            .binary_search_by(|edge| self.text.bytes(edge.start, edge.end).cmp(component))
     }
 
     /// The child of node `parent` for `component`, added if it is not there.
-    fn child(&mut self, parent: usize, component: &[u8]) -> usize {
-        match self.edge(&self.nodes[parent], component) {
+    fn child(&mut self, parent: usize, component: &str) -> usize {
+        match self.edge(&self.nodes[parent], component.as_bytes()) {
             Ok(index) => self.nodes[parent].children[index].child as usize,
             Err(index) => {
-                let (start, end) = self.push_text(component);
+                let (start, end) = self.text.push(component);
                 let child = self.nodes.len();
                 self.nodes.push(PrefixNode::default());
                 let edge = PrefixEdge {
@@ -1529,7 +1588,7 @@ impl LinePrefixes {
             let Ok(index) = self.keyed(node, component.as_bytes()) else {
                 continue;
             };
-            let keyed = &node.keyed[index].lines;
+            let keyed = &self.keyed_lines[node.keyed[index].list as usize];
             let end = keyed.as_ptr_range().end;
             if !lists
                 .iter()
