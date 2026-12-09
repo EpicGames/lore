@@ -12,6 +12,7 @@ The same path against a real RFC 8693 issuer is the fixture repository's job.
 
 import base64
 import json
+import re
 import time
 import uuid
 from pathlib import Path
@@ -34,7 +35,7 @@ from oidc_exchange import (
     repository_maker,
     seed_commit_and_push,
 )
-from test_utils import link_entries
+from test_utils import link_entries, view_file
 
 from lore import Lore
 
@@ -567,6 +568,49 @@ def test_a_clone_without_access_to_a_linked_repository_pushes_what_leaves_the_li
     assert [(link["linkPath"], link["link"], link["revision"]) for link in links] == [
         ("lib", linked_id, pin)
     ]
+
+
+@pytest.mark.smoke
+def test_a_root_push_of_a_clone_refused_some_links_asks_nothing_of_any_link(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """A clone refused two of its parent's linked repositories, one inside its
+    view and one outside it, pushes a root commit, querying the branch of the
+    parent alone and exchanging no token, and leaves every link at its pin."""
+    provider = exchange_env.provider
+    parent, parent_id = created_repository(exchange_env, make_repo)
+    seed_commit_and_push(parent)
+    linked_ids = {}
+    for mount in ("lib", "restricted", "outside"):
+        linked, linked_ids[mount] = created_repository(exchange_env, make_repo)
+        seed_commit_and_push(linked)
+        parent.link_add(mount, linked_ids[mount], "/")
+    parent.commit("link lib, restricted and outside")
+    parent.push()
+    pins = [(link["linkPath"], link["revision"]) for link in link_entries(parent)]
+    for mount in ("restricted", "outside"):
+        del provider.grants[linked_ids[mount]]
+    clone = client_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "limited-auth-store"
+    )
+    Path(clone.path).mkdir()
+    clone.run(["repository", "clone", parent.remote_path, clone.path])
+    clone.sync(
+        view=view_file(scratch_dir, "limited", ["/seed.txt", "/lib/", "/restricted/"])
+    )
+    commit_a_file(clone, "root.txt", "root\n")
+    provider.reset_requests()
+
+    output = clone.push(level="debug")
+
+    queried = re.findall(r"Query branch: .* in repository (\w+)$", output, re.MULTILINE)
+    assert set(queried) == {parent_id}, queried
+    assert [request.form[exchange_env.carrier] for request in exchanges(provider)] == []
+    parent.sync()
+    assert parent.branch_info().local_latest == clone.branch_info().local_latest
+    assert [
+        (link["linkPath"], link["revision"]) for link in link_entries(parent)
+    ] == pins
 
 
 @pytest.mark.smoke

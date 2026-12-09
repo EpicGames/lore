@@ -57,6 +57,7 @@ use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_error;
 use crate::repository;
+use crate::repository::MountKind;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::scope::ScopeId;
@@ -1042,8 +1043,9 @@ async fn plan_requests(collection: &mut TargetCollection, force: bool) -> Result
 }
 
 /// Join the links of the pushing repository's current revision at the latest revision of the
-/// branch each resolves to, so that what was committed in a linked repository since the last
-/// revision naming it is pushed too. A latest revision the root's plan holds is left out.
+/// branch each resolves to in the local store, so that what was committed in a linked repository
+/// since the last revision naming it is pushed too. A latest revision the root's plan holds, or
+/// that was the branch's last synchronized revision, is on the peer already and is left out.
 async fn join_latest_links(collection: &mut TargetCollection) -> Result<(), PushError> {
     let Some(root) = collection.targets.first() else {
         return Ok(());
@@ -1057,13 +1059,22 @@ async fn join_latest_links(collection: &mut TargetCollection) -> Result<(), Push
         let link_branch = link.resolve_branch(branch);
         let link_repository = match collection.index.get(&(link.repository, link_branch)) {
             Some(&target) => collection.repository(target).clone(),
-            None => repository.to_link_context(link.repository).await,
+            None => repository.to_mounted_context_on_first_use(link.repository, MountKind::Link),
         };
-        let link_latest = branch::load_latest(link_repository.clone(), link_branch)
-            .await
-            .unwrap_or_default();
-        let held = &collection.targets[0].plan.held_links;
-        if link_latest.is_zero() || held.contains(&(link.repository, link_latest)) {
+        let Some(link_latest) =
+            branch::mutable_value(link_repository.clone(), branch::LATEST, link_branch)
+                .await
+                .forward::<PushError>("reading the local latest of a linked branch")?
+        else {
+            continue;
+        };
+        if collection.targets[0]
+            .plan
+            .held_links
+            .contains(&(link.repository, link_latest))
+            || branch::load_stored_last_sync(link_repository.clone(), link_branch).await
+                == link_latest
+        {
             continue;
         }
         join_target(

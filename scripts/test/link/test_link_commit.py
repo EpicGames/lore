@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -576,7 +577,8 @@ def test_link_scoped_commit_consecutive(new_lore_repo):
 
 @pytest.mark.smoke
 def test_link_scoped_commit_push_propagates_to_link(new_lore_repo):
-    """Pushing after a `commit --link` must push the linked repo's new revision.
+    """Pushing after a `commit --link` must push the linked repo's new revision,
+    which a later push then leaves alone, querying the parent's branch only.
 
     Regression test: `commit --link <path>` creates a new revision in the linked
     repo and advances its branch, but does NOT create a new revision in the parent.
@@ -621,6 +623,9 @@ def test_link_scoped_commit_push_propagates_to_link(new_lore_repo):
         f"Link revision created by `commit --link` was not pushed to the linked repository's remote. "
         f"Expected message '{link_commit_message}', got '{link_info.message}'"
     )
+    output = repo.push(level="debug")
+    queried = re.findall(r"Query branch: .* in repository (\w+)$", output, re.MULTILINE)
+    assert set(queried) == {repo.get_id()}, queried
 
 
 @pytest.mark.smoke
