@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -14,7 +15,9 @@ use lore_proto::lore::user::v1::user_find_request::Query;
 use lore_proto::lore::user::v1::user_service_server::UserService as Service;
 use lore_proto::lore::user::v1::user_service_server::UserServiceServer;
 use lore_transport::auth::user_service_v1::UserServiceV1;
+use lore_transport::error::ProtocolError;
 use lore_transport::traits::UserService;
+use tokio::sync::Notify;
 use tonic::service::Routes;
 
 /// `(id, display_name, username)`. Two users share the display name Sam.
@@ -40,6 +43,17 @@ fn users(matches: impl Fn(&(&str, &str, &str)) -> bool) -> Vec<User> {
 
 struct Directory {
     finds: AtomicUsize,
+    gets: AtomicUsize,
+    first_get: FirstGet,
+}
+
+/// What the first user lookup does.
+enum FirstGet {
+    Answer,
+    /// Answers `UNAVAILABLE`.
+    Unavailable,
+    /// Notifies the proxy it came through to cut its connection, and never answers.
+    Cut(Arc<Notify>),
 }
 
 #[tonic::async_trait]
@@ -48,6 +62,16 @@ impl Service for Directory {
         &self,
         request: tonic::Request<UserGetRequest>,
     ) -> Result<tonic::Response<UserGetResponse>, tonic::Status> {
+        if self.gets.fetch_add(1, Ordering::AcqRel) == 0 {
+            match &self.first_get {
+                FirstGet::Answer => {}
+                FirstGet::Unavailable => return Err(tonic::Status::unavailable("unavailable")),
+                FirstGet::Cut(cut) => {
+                    cut.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
         let request = request.into_inner();
         assert_eq!(request.partition.len(), 16, "the repository id bytes");
         let user = users(|(id, _, _)| request.id.iter().any(|wanted| wanted == id));
@@ -69,13 +93,73 @@ impl Service for Directory {
 }
 
 async fn serve() -> (String, Arc<Directory>) {
+    let (address, directory, _) = serve_answering(FirstGet::Answer).await;
+    (format!("http://{address}"), directory)
+}
+
+/// A directory whose first user lookup does as `first_get` says, with the number of connections
+/// it has accepted.
+async fn serve_answering(first_get: FirstGet) -> (SocketAddr, Arc<Directory>, Arc<AtomicUsize>) {
     let directory = Arc::new(Directory {
         finds: AtomicUsize::new(0),
+        gets: AtomicUsize::new(0),
+        first_get,
     });
-    let address =
-        crate::grpc::serve_on_loopback(Routes::new(UserServiceServer::from_arc(directory.clone())))
-            .await;
-    (format!("http://{address}"), directory)
+    let (address, connections) = crate::grpc::serve_counting_connections(Routes::new(
+        UserServiceServer::from_arc(directory.clone()),
+    ))
+    .await;
+    (address, directory, connections)
+}
+
+async fn names_of(url: &str) -> Result<Vec<String>, ProtocolError> {
+    Ok(UserServiceV1
+        .get_user_info(
+            url,
+            "token",
+            RepositoryId::default(),
+            &["u-ann".to_string()],
+            "corr",
+        )
+        .await?
+        .into_iter()
+        .map(|user| user.user_name)
+        .collect())
+}
+
+/// Calls to one URL, made at once or one after another, share one connection, and another URL has
+/// a connection of its own.
+#[tokio::test]
+async fn calls_to_one_url_share_a_connection() {
+    let (address, _, connections) = serve_answering(FirstGet::Answer).await;
+    let url = format!("http://{address}");
+    let other_url = format!("{url}/");
+    let at_once = futures::future::join_all((0..4).map(|_| names_of(&url))).await;
+    for answer in at_once {
+        assert_eq!(answer.unwrap(), ["Ann Lee"]);
+    }
+    for url in [&url, &other_url, &other_url] {
+        assert_eq!(names_of(url).await.unwrap(), ["Ann Lee"]);
+    }
+    assert_eq!(connections.load(Ordering::Acquire), 2);
+}
+
+/// A call whose connection is cut before it is answered is made once more, on a new connection.
+/// An answer of `UNAVAILABLE` from the service is the call's answer.
+#[tokio::test]
+async fn only_a_call_whose_connection_is_cut_is_made_again() {
+    let cut = Arc::new(Notify::new());
+    let (backend, directory, connections) = serve_answering(FirstGet::Cut(cut.clone())).await;
+    let url = format!("http://{}", crate::grpc::cutting_proxy(backend, cut).await);
+    assert_eq!(names_of(&url).await.unwrap(), ["Ann Lee"]);
+    assert_eq!(directory.gets.load(Ordering::Acquire), 2);
+    assert_eq!(connections.load(Ordering::Acquire), 2);
+
+    let (address, directory, connections) = serve_answering(FirstGet::Unavailable).await;
+    let answered = names_of(&format!("http://{address}")).await;
+    assert!(answered.is_err_and(|err| err.is_disconnected()));
+    assert_eq!(directory.gets.load(Ordering::Acquire), 1);
+    assert_eq!(connections.load(Ordering::Acquire), 1);
 }
 
 #[tokio::test]

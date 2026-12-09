@@ -52,6 +52,7 @@ use tonic::body::Body;
 use tonic::codegen::InterceptedService;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
+use tonic::transport::Endpoint;
 use tower::Layer;
 use tower::Service;
 use tower::ServiceBuilder;
@@ -87,7 +88,8 @@ pub const REVISION_LIST_STRATEGY_HEADER: &str = "x-lore-revision-list-strategy";
 const RETRY_START_BACKOFF_MS: u64 = 50;
 const RETRY_MAX_BACKOFF_MS: u64 = 10_000;
 const RETRY_MAX_ATTEMPTS: usize = 60;
-const GRPC_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// How long opening a gRPC connection may take.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn grpc_retry() -> crate::util::Retry {
     crate::util::retry(
@@ -765,11 +767,9 @@ async fn lock_connection(remote_url: &Url) -> Arc<RwLock<Weak<GRPCConnection>>> 
 const HTTP2_KEEP_ALIVE_INTERVAL: u64 = 30;
 const HTTP2_KEEP_ALIVE_TIMEOUT: u64 = 20;
 
-async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
-    let mut endpoint =
-        tonic::transport::Channel::from_shared(crate::uds::channel_uri(remote.to_string()))
-            .internal_with(|| format!("connect: {remote}"))?;
-
+/// `endpoint` with HTTP/2 keep-alive pings, so a connection that has died without closing fails
+/// the requests on it rather than holding them.
+pub(crate) fn with_keep_alive(endpoint: Endpoint) -> Endpoint {
     let keep_alive_interval = std::env::var("LORE_HTTP2_KEEP_ALIVE_INTERVAL")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -778,9 +778,16 @@ async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(HTTP2_KEEP_ALIVE_TIMEOUT);
-    endpoint = endpoint
+    endpoint
         .http2_keep_alive_interval(Duration::from_secs(keep_alive_interval))
-        .keep_alive_timeout(Duration::from_secs(keep_alive_timeout));
+        .keep_alive_timeout(Duration::from_secs(keep_alive_timeout))
+}
+
+async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
+    let mut endpoint = with_keep_alive(
+        tonic::transport::Channel::from_shared(crate::uds::channel_uri(remote.to_string()))
+            .internal_with(|| format!("connect: {remote}"))?,
+    );
 
     if endpoint.uri().scheme_str() == Some("https") {
         endpoint = endpoint
@@ -794,7 +801,7 @@ async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
 
     lore_trace!("Set user agent to {user_agent}");
 
-    endpoint = endpoint.connect_timeout(Duration::from_secs(GRPC_CONNECT_TIMEOUT_SECS));
+    endpoint = endpoint.connect_timeout(CONNECT_TIMEOUT);
 
     // Connect from a net-runtime task so the hyper/h2 driver tasks the
     // connection spawns are bound to the net runtime, isolated from compute and

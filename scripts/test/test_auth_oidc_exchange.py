@@ -362,6 +362,12 @@ def test_a_link_that_cannot_branch_the_linked_repository_is_refused_naming_it(
     assert_refused_naming(denied.value, linked_id)
 
 
+REMEMBERS_REFUSALS = (
+    "a service carrying out several commands remembers a refusal across them for "
+    "five minutes"
+)
+
+
 def denied_clone_of_a_link(
     exchange_env, make_repo, new_lore_repo, scratch_dir, prepare=None
 ) -> tuple[Lore, str, Lore, Lore]:
@@ -398,6 +404,7 @@ def assert_refused_naming(refused: LoreException, linked_id: str):
 
 
 @pytest.mark.smoke
+@pytest.mark.runs_in_process(REMEMBERS_REFUSALS)
 def test_listing_links_from_a_clone_without_access_to_one_lists_the_others(
     exchange_env, make_repo, new_lore_repo, scratch_dir
 ):
@@ -420,6 +427,58 @@ def test_listing_links_from_a_clone_without_access_to_one_lists_the_others(
     assert listed() == [("app", app_id)]
     exchange_env.provider.grants[linked_id] = GRANTED
     assert listed() == [("app", app_id), ("lib", linked_id)]
+
+
+@pytest.mark.smoke
+@pytest.mark.runs_in_process(REMEMBERS_REFUSALS)
+def test_a_repository_without_access_is_asked_for_once_per_command(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """An instance without access to a repository the parent links three times
+    clones the parent's files and those of a link it can read, and asks for
+    the refused repository once. Listing the links lists the readable one, and
+    asks once too."""
+    provider = exchange_env.provider
+    parts = ("one", "two", "three")
+    linked, linked_id = created_repository(exchange_env, make_repo)
+    for part in parts:
+        Path(linked.path, part).mkdir()
+        commit_a_file(linked, f"{part}/{part}.txt", f"{part}\n")
+    linked.push()
+    app, app_id = created_repository(exchange_env, make_repo)
+    seed_commit_and_push(app)
+    parent, _ = created_repository(exchange_env, make_repo)
+    seed_commit_and_push(parent)
+    for part in parts:
+        parent.link_add(f"lib-{part}", linked_id, f"/{part}")
+    parent.link_add("app", app_id, "/")
+    parent.commit("link lib three times and app")
+    parent.push()
+    del provider.grants[linked_id]
+    denied = client_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store"
+    )
+    named = exchange_env.template.replace("{id}", linked_id)
+
+    def asked_for_linked() -> int:
+        asked = sum(
+            request.form[exchange_env.carrier] == named
+            for request in exchanges(provider)
+        )
+        provider.reset_requests()
+        return asked
+
+    provider.reset_requests()
+    Path(denied.path).mkdir()
+    denied.run(["repository", "clone", parent.remote_path, denied.path])
+
+    files = denied.read_files()
+    assert files["seed.txt"] == "seed\n"
+    assert files["app/seed.txt"] == "seed\n"
+    assert asked_for_linked() == 1
+    links = link_entries(denied)
+    assert [(link["linkPath"], link["link"]) for link in links] == [("app", app_id)]
+    assert asked_for_linked() == 1
 
 
 @pytest.mark.smoke

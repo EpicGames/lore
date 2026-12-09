@@ -620,6 +620,47 @@ mod refused {
         assert_eq!(stub.exchanges(), 3);
     }
 
+    /// A session start for a repository the auth service refused, as not authorized or not
+    /// found, fails as the server refuses a start without an authorization, and the server is not
+    /// asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_exchange_fails_the_session_start_locally() {
+        let refusals: [fn() -> ProtocolError; 2] = [
+            || lore_base::error::NotAuthorized.into(),
+            || lore_base::error::NotFound.into(),
+        ];
+        for (case, refusal) in refusals.into_iter().enumerate() {
+            let endpoint = AuthEndpoint::new(
+                format!("stub-auth://auth.refused-exchange-{case}.test.invalid"),
+                StubAuthentication::failing_exchanges(refusal),
+            );
+            let (server, started) =
+                session_start(&endpoint, &[], SuppliedCredentials::new(AUTHN_ONE, "")).await;
+
+            assert!(started.is_err_and(|err| err.is_not_authorized()), "{case}");
+            assert_eq!(
+                server.requested_session_starts_per_connection(),
+                [0],
+                "{case}"
+            );
+        }
+    }
+
+    /// A session start whose exchange could not reach the auth service goes to the server without
+    /// an authorization.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreachable_auth_service_leaves_the_session_start_to_the_server() {
+        let endpoint = AuthEndpoint::new(
+            "stub-auth://auth.unreachable-exchange.test.invalid".to_string(),
+            StubAuthentication::failing_exchanges(|| lore_base::error::Disconnected.into()),
+        );
+        let (server, started) =
+            session_start(&endpoint, &[], SuppliedCredentials::new(AUTHN_ONE, "")).await;
+
+        assert!(started.is_ok(), "the session must start: {started:?}");
+        assert_eq!(server.presented_authorizations(), [""]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn client_clock_ahead_succeeds_after_one_refresh_on_quic_session_start() {
         const AUTH_URL: &str = "oidc+https://quic-clock-ahead.test.invalid";
@@ -1190,6 +1231,12 @@ fn a_repository() -> RepositoryId {
         .expect("a valid repository id")
 }
 
+fn another_repository() -> RepositoryId {
+    "11223344556677881122334455667788"
+        .parse()
+        .expect("a valid repository id")
+}
+
 /// Every identity and repository combination [`auth_exchange_for_stored_identity`] is asked
 /// with: any stored identity or the one named, and with or without a repository.
 fn identity_and_repository_cases() -> [(&'static str, RepositoryId); 4] {
@@ -1447,6 +1494,115 @@ async fn a_dead_identity_does_not_hide_another_identitys_answer() {
         tokens,
         (AUTHN_TWO.to_owned(), AUTHZ_TWO.to_owned(), "bob".to_owned())
     );
+}
+
+/// A repository the auth service refused is refused to every caller waiting on the exchange and to
+/// later ones, as the same kind, without asking it again until the refusal expires. Another
+/// repository is still asked for.
+#[tokio::test]
+async fn a_refusal_is_given_again_without_asking() {
+    let cases: [ExchangeFailureCase; 2] = [
+        (
+            "not-authorized",
+            || lore_base::error::NotAuthorized.into(),
+            ExchangeError::is_not_authorized,
+        ),
+        (
+            "not-found",
+            || lore_base::error::NotFound.into(),
+            ExchangeError::is_not_found,
+        ),
+    ];
+    for (name, refusal, refused_as) in cases {
+        let stub = StubAuthentication::with_exchange(
+            move |_, served| {
+                if served == 0 {
+                    Err(refusal())
+                } else {
+                    Ok(AUTHZ_ONE.to_string())
+                }
+            },
+            None,
+        );
+        let endpoint = AuthEndpoint::new(
+            format!("stub-auth://refusal-{name}.test.invalid"),
+            stub.clone(),
+        );
+        let authorize = |repository| {
+            exchange(
+                &endpoint,
+                "alice",
+                repository,
+                "example.com".to_string(),
+                AUTHN_ONE,
+                "",
+            )
+        };
+
+        let waiting = futures::future::join_all((0..3).map(|_| authorize(a_repository()))).await;
+        let later = authorize(a_repository()).await;
+        for refused in waiting.into_iter().chain([later]) {
+            assert!(refused.is_err_and(|err| refused_as(&err)), "{name}");
+        }
+        assert_eq!(authorize(another_repository()).await.unwrap(), AUTHZ_ONE);
+        assert_eq!(stub.exchanges(), 2, "{name}");
+
+        expire_refusal(&endpoint, "alice", a_repository(), "example.com", AUTHN_ONE).await;
+        assert_eq!(authorize(a_repository()).await.unwrap(), AUTHZ_ONE);
+        assert_eq!(stub.exchanges(), 3, "{name}");
+    }
+}
+
+/// An exchange that failed without the auth service refusing the repository is asked again.
+#[tokio::test]
+async fn a_failure_to_ask_is_asked_again() {
+    let cases: [ExchangeFailureCase; 3] = [
+        (
+            "unreachable",
+            || lore_base::error::Disconnected.into(),
+            ExchangeError::is_disconnected,
+        ),
+        (
+            "slow-down",
+            || lore_base::error::SlowDown.into(),
+            ExchangeError::is_slow_down,
+        ),
+        (
+            "revoked",
+            || lore_base::error::NotAuthenticated.into(),
+            ExchangeError::is_not_authenticated,
+        ),
+    ];
+    for (name, failure, failed_as) in cases {
+        let stub = StubAuthentication::with_exchange(
+            move |_, served| {
+                if served == 0 {
+                    Err(failure())
+                } else {
+                    Ok(AUTHZ_ONE.to_string())
+                }
+            },
+            None,
+        );
+        let endpoint = AuthEndpoint::new(
+            format!("stub-auth://failure-{name}.test.invalid"),
+            stub.clone(),
+        );
+        let authorize = || {
+            exchange(
+                &endpoint,
+                "alice",
+                a_repository(),
+                "example.com".to_string(),
+                AUTHN_ONE,
+                "",
+            )
+        };
+
+        let failed = authorize().await.expect_err("the first exchange fails");
+        assert!(failed_as(&failed), "{name}: {failed}");
+        assert_eq!(authorize().await.unwrap(), AUTHZ_ONE, "{name}");
+    }
 }
 
 /// A grant that failed after it may have reached the issuer drops the refresh token, so the

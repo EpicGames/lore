@@ -19,15 +19,18 @@ use crossbeam_epoch::Owned;
 use futures::FutureExt;
 use futures::future::Map;
 use futures::future::Shared;
+use lore_base::error::NotAuthorized;
 use lore_base::lore_debug;
 use lore_base::lore_spawn_net;
 use lore_base::types::Partition;
+use lore_error_set::prelude::*;
 use tokio::sync::Semaphore;
 use tokio::task::JoinError;
 use tokio::task::JoinHandle;
 use zerocopy::IntoBytes;
 
 use crate::auth::AuthEndpoint;
+use crate::auth::exchange::try_auth_exchange;
 use crate::auth::exchange::unsigned_identity_tokens;
 use crate::connection::SuppliedCredentials;
 use crate::error::ProtocolError;
@@ -316,12 +319,14 @@ impl Authorizer {
     /// server checks storage authorization there: an access token the newest call supplied, as it
     /// is, or the authorization the newest credentials exchange for, which the cache or the token
     /// store may serve. For a server without authentication, the unsigned token naming the
-    /// identity that [`unsigned_identity_tokens`] gives. Empty when there is none, or after a failed
-    /// exchange.
-    async fn authorization(&self, partition: Partition) -> Authorization {
+    /// identity that [`unsigned_identity_tokens`] gives. Empty when there is none, or after an
+    /// exchange that failed without the auth service refusing it. Fails with `NotAuthorized`, as
+    /// the server would for a session start without an authorization, where the auth service
+    /// refused it.
+    async fn authorization(&self, partition: Partition) -> Result<Authorization, ProtocolError> {
         let (identity_token, access_token) = self.credentials.tokens();
         if self.auth_endpoint.is_none() {
-            return Authorization {
+            return Ok(Authorization {
                 token: unsigned_identity_tokens(
                     &self.auth_endpoint,
                     &self.identity,
@@ -330,9 +335,9 @@ impl Authorizer {
                 )
                 .map_or_default(|(_, token, _)| token),
                 exchanged_with: None,
-            };
+            });
         }
-        let (_, token, _) = crate::auth::exchange::auth_exchange(
+        let token = match try_auth_exchange(
             &self.auth_endpoint,
             &self.recipient_domain,
             &self.identity,
@@ -340,11 +345,20 @@ impl Authorizer {
             &identity_token,
             &access_token,
         )
-        .await;
-        Authorization {
+        .await
+        {
+            Ok((_, token, _)) => token,
+            Err(err) if err.is_refusal() => {
+                return Err(ProtocolError::NotAuthorized(
+                    NotAuthorized.chain_err_from(err, "authorizing a session start"),
+                ));
+            }
+            Err(_) => String::new(),
+        };
+        Ok(Authorization {
             token,
             exchanged_with: access_token.is_empty().then_some(identity_token),
-        }
+        })
     }
 
     /// Forgets `refused`, exchanged with `identity_token` for `partition`, which the cache would
@@ -469,7 +483,7 @@ async fn reissue<T: IssueSession>(
 
 /// Issues `session` through `client`, authorized for its partition.
 async fn issue(client: &impl IssueSession, session: &Session) -> Result<(), ProtocolError> {
-    let authorization = client.authorizer().authorization(session.partition).await;
+    let authorization = client.authorizer().authorization(session.partition).await?;
     issue_presenting(client, session, authorization).await
 }
 
@@ -523,11 +537,12 @@ async fn issue_reauthorized(
     authorizer
         .forget(partition, &identity_token, &refused)
         .await;
-    let authorization = authorizer.authorization(partition).await;
-    if authorization.token.is_empty() || authorization.token == refused {
-        return Err(refusal);
+    match authorizer.authorization(partition).await {
+        Ok(authorization) if !authorization.token.is_empty() && authorization.token != refused => {
+            client.send_issue(session, &authorization.token).await
+        }
+        _ => Err(refusal),
     }
-    client.send_issue(session, &authorization.token).await
 }
 
 /// The payload of a session start for `partition` presenting `token`:

@@ -25,6 +25,7 @@ crossbeam-utils = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+hyper = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot = { workspace = true }
 quinn = { workspace = true }

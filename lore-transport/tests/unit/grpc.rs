@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use lore_base::error::AddressNotFound;
 use lore_base::types::Hash;
 use lore_transport::error::ProtocolError;
@@ -37,15 +39,61 @@ fn test_connection() -> GRPCConnection {
 /// Serves `routes` on a loopback listener for the rest of the test, and returns the listener's
 /// address.
 pub(crate) async fn serve_on_loopback(routes: Routes) -> SocketAddr {
+    serve_counting_connections(routes).await.0
+}
+
+/// Serves `routes` as [`serve_on_loopback`] does, and returns the listener's address and the
+/// number of connections it has accepted.
+pub(crate) async fn serve_counting_connections(routes: Routes) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a loopback listener");
     let address = listener.local_addr().expect("the listener's address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = accepted.clone();
+    let incoming = TcpListenerStream::new(listener).inspect(move |_| {
+        counted.fetch_add(1, Ordering::AcqRel);
+    });
     lore_base::lore_spawn!(
         tonic::transport::Server::builder()
             .add_routes(routes)
-            .serve_with_incoming(TcpListenerStream::new(listener))
+            .serve_with_incoming(incoming)
     );
+    (address, accepted)
+}
+
+/// Forwards each connection to `backend`, and cuts the first once `cut` is notified.
+pub(crate) async fn cutting_proxy(
+    backend: SocketAddr,
+    cut: Arc<tokio::sync::Notify>,
+) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback listener");
+    let address = listener.local_addr().expect("the listener's address");
+    lore_base::lore_spawn!(async move {
+        let mut cut = Some(cut);
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let mut outbound = tokio::net::TcpStream::connect(backend)
+                .await
+                .expect("reach the backend");
+            let cut = cut.take();
+            lore_base::lore_spawn!(async move {
+                let forward = tokio::io::copy_bidirectional(&mut inbound, &mut outbound);
+                match cut {
+                    Some(cut) => {
+                        tokio::select! {
+                            _ = forward => {}
+                            () = cut.notified() => {}
+                        }
+                    }
+                    None => {
+                        let _ = forward.await;
+                    }
+                }
+            });
+        }
+    });
     address
 }
 

@@ -316,7 +316,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore-transport/src/auth/exchange.rs", "refresh_if_expired", "lore_spawn_guarded!", Form::Direct, 1, Call),
     ("lore-transport/src/auth/oidc/discovery.rs", "fetch_on_net_runtime", "lore_spawn_net!", Form::Direct, 1, Call),
     ("lore-transport/src/auth/oidc/mod.rs", "on_net_runtime", "lore_spawn_net!", Form::Direct, 1, Call),
-    ("lore-transport/src/auth/ucs_auth.rs", "connect_channel", "lore_spawn_net!", Form::Direct, 1, Call),
+    ("lore-transport/src/auth/ucs_auth.rs", "execute", "lore_spawn_net_nocontext!", Form::Direct, 1, Library),
     ("lore-transport/src/connection.rs", "check_idle_connections", "lore_spawn_net_nocontext!", Form::Direct, 1, Library),
     ("lore-transport/src/connection.rs", "close_idle_connections", "lore_spawn_net_nocontext!", Form::Direct, 1, Library),
     ("lore-transport/src/connection.rs", "connect_impl", "lore_spawn_net!", Form::OutsideCall, 5, Library),

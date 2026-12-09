@@ -2401,6 +2401,7 @@ dependencies = [
  "dashmap",
  "futures",
  "http",
+ "hyper",
  "hyper-util",
  "libc",
  "lore-base",

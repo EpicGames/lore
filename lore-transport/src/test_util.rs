@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Stub peers for tests that drive a [`StorageSession`] without a server behind it, and a stub
-//! repository service for tests that send scope requests.
+//! Stub peers for tests that drive a [`StorageSession`] without a server behind it, a stub
+//! repository service for tests that send scope requests, and a stub auth service in
+//! [`auth_stub`].
+
+pub mod auth_stub;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
