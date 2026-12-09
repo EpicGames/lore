@@ -22,8 +22,9 @@
 # Usage: fortnite-run.sh p4|lore|fuse-record|fuse-prefetch|fuse-warm|local-build|clean
 #
 # Environment: M2_ENV, the experiments' env.sh, which sets LORE, LORE_GLOBAL_PATH, XDG_DATA_HOME,
-# BENCH_REV, P4CLIENT, M2_CORES, M2_ACTIONS and FN_RUNS, FN_VIEW, FN_TARGET, FN_CL, FN_MOUNT,
-# FN_LORE_TREE and FN_MIN_FREE_GIB (the space p4 and lore check for before they start). Optional:
+# BENCH_REV, M2_URL, P4CLIENT, M2_CORES, M2_ACTIONS and FN_RUNS, FN_VIEW, FN_TARGET, FN_CL,
+# FN_MOUNT, FN_LORE_TREE and FN_MIN_FREE_GIB (the space p4 and lore check for before they
+# start). Optional:
 #   FN_NET                  interface whose received bytes the FUSE runs sample (default: the
 #                           route to the server)
 #   FN_RECORDING            the recording fuse-prefetch reads (default: that of the latest
@@ -58,6 +59,7 @@ esac
 source "$M2_ENV"
 : "${FN_RUNS:?}" "${FN_VIEW:?}" "${FN_TARGET:?}" "${FN_CL:?}" "${FN_MOUNT:?}" "${FN_LORE_TREE:?}"
 : "${FN_MIN_FREE_GIB:?}" "${BENCH_REV:?}" "${P4CLIENT:?}" "${XDG_DATA_HOME:?}" "${LORE_GLOBAL_PATH:?}"
+: "${M2_URL:?}"
 dir=
 export M2_OUT=$FN_RUNS
 if [ "$run" != clean ]; then
@@ -68,7 +70,7 @@ fi
 # shellcheck source=common.sh
 source "$here/common.sh"
 
-url=${M2_URL:-lore.internal.epicgames.net/Fortnite}
+url=$M2_URL
 logs=$XDG_DATA_HOME/lore/logs
 data=$LORE_GLOBAL_PATH/data
 reason=
