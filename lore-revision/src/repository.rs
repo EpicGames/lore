@@ -5630,6 +5630,24 @@ pub async fn metadata_store_hash(
         .forward::<RepositoryError>("Failed to store repository metadata")
 }
 
+/// Swaps the repository's metadata pointer from `expected` to `metadata`, answering the hash the
+/// pointer held, which equals `expected` when the swap is made. A pointer of a repository without
+/// metadata holds zero. A context without write access fails with [`WriteRequired`].
+pub async fn metadata_swap_hash(
+    repository: Arc<RepositoryContext>,
+    expected: Hash,
+    metadata: Hash,
+) -> Result<Hash, RepositoryError> {
+    let (key, key_type) = mutable_key(repository.salt(), METADATA, repository.id);
+    let handle = repository
+        .try_write_mutable_store()
+        .ok_or_else(|| RepositoryError::from(WriteRequired))?;
+    handle
+        .compare_and_swap(repository.id, key, expected, metadata, key_type)
+        .await
+        .forward::<RepositoryError>("swapping the repository metadata pointer")
+}
+
 /// The repository's name, description, default branch and creation, read from the repository
 /// metadata blob `metadata` names. `description` is optional: absent, or holding bytes that aren't
 /// UTF-8, it reads as empty, so a metadata write that drops it leaves the repository readable.
@@ -5780,9 +5798,9 @@ pub async fn metadata_set_name(
             repository: repository.id.to_string(),
         }));
     }
-    let handle = repository
-        .try_write_mutable_store()
-        .ok_or_else(|| RepositoryError::from(WriteRequired))?;
+    if repository.try_write_mutable_store().is_none() {
+        return Err(RepositoryError::from(WriteRequired));
+    }
     let updated = {
         let mut metadata =
             Metadata::deserialize(repository.clone(), expected)
@@ -5798,11 +5816,7 @@ pub async fn metadata_set_name(
             .await
             .forward::<RepositoryError>("writing the renamed repository metadata")?
     };
-    let (key, key_type) = mutable_key(repository.salt(), METADATA, repository.id);
-    let current = handle
-        .compare_and_swap(repository.id, key, expected, updated, key_type)
-        .await
-        .forward::<RepositoryError>("swapping the repository metadata pointer")?;
+    let current = metadata_swap_hash(repository, expected, updated).await?;
     if current == expected || current == updated {
         Ok(MetadataSwap::Updated(updated))
     } else {

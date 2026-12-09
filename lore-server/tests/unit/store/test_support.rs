@@ -1293,3 +1293,56 @@ pub async fn unbound(
         Err(err) => panic!("reading the mapping of {name}: {err}"),
     }
 }
+
+/// `mutable_store`, with every read of the metadata pointer of repository `id` failing with an
+/// internal store error.
+pub fn failing_metadata_reads(
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    id: lore_revision::lore::RepositoryId,
+) -> Arc<dyn lore_storage::MutableStore> {
+    let (key, _key_type) = lore_revision::repository::mutable_key(
+        lore_revision::repository::SALT_LORE,
+        lore_revision::repository::METADATA,
+        id,
+    );
+    FailingLoadStore::for_key(
+        mutable_store,
+        key,
+        StoreError::internal("injected metadata read failure"),
+    )
+}
+
+/// Whether `mutable_store` holds no metadata of branch `branch` of repository `id`.
+pub async fn branch_absent(
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    id: lore_revision::lore::RepositoryId,
+    branch: lore_base::types::Context,
+) -> bool {
+    let (key, key_type) = lore_revision::branch::mutable_key(
+        lore_revision::repository::SALT_LORE,
+        lore_revision::branch::METADATA,
+        id,
+        branch,
+    );
+    match mutable_store.load(id, key, key_type).await {
+        Ok(_) => false,
+        Err(err) if err.is_address_not_found() => true,
+        Err(err) => panic!("reading branch {branch} of {id}: {err}"),
+    }
+}
+
+/// A server context of repository `id` over the two stores.
+pub fn server_context(
+    immutable_store: Arc<dyn ImmutableStore>,
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    id: lore_revision::lore::RepositoryId,
+) -> Arc<lore_revision::repository::RepositoryContext> {
+    Arc::new(
+        lore_revision::repository::RepositoryContext::new_server_context(
+            immutable_store,
+            mutable_store,
+            id,
+            lore_revision::state::allow_all_repositories(),
+        ),
+    )
+}
