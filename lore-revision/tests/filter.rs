@@ -1301,6 +1301,65 @@ mod tests {
         );
     }
 
+    /// A rule the filter cannot express fails the load with the file and the
+    /// 1-based line that carries it, so a long ignore file names the line to
+    /// fix rather than only the rule.
+    ///
+    /// The whole file is refused, so the error is the only report of which line
+    /// held the rule.
+    #[test]
+    fn a_refused_rule_names_its_file_and_line() {
+        let dir = TempDir::new("lore-filter-refused-rule-");
+        let file = dir.child("loreignore");
+        test_file_write(
+            &file,
+            b"/Engine/*\n\n# a comment\n!**/Plugins/*/Binaries/\n",
+        );
+
+        let error = lore_revision::filter::load_filter(&file)
+            .expect_err("a path re-inclusion starting with ** is refused");
+
+        let message = error.to_string();
+        let path = file.display().to_string();
+        assert!(
+            message.contains(&path),
+            "the error does not name {path}: {message}"
+        );
+        assert!(
+            message.contains("line 4"),
+            "the error does not name line 4 of {path}: {message}"
+        );
+        assert!(
+            message.contains("!**/Plugins/*/Binaries/"),
+            "the error does not name the rule: {message}"
+        );
+    }
+
+    /// The refused line is the one that holds the rule, not the first one: a
+    /// file of supported rules followed by one the filter cannot express names
+    /// the last line.
+    #[test]
+    fn a_refused_rule_names_the_line_that_holds_it() {
+        let dir = TempDir::new("lore-filter-refused-rule-line-");
+        let file = dir.child("loreignore");
+        let rules = [
+            "/*",
+            "!/Engine/Config/",
+            "!/Saved/Logs/",
+            "!**/keep/kept.txt",
+        ];
+        test_file_write(&file, rules.join("\n").as_bytes());
+
+        let error = lore_revision::filter::load_filter(&file)
+            .expect_err("a path re-inclusion starting with ** is refused");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("line 4"),
+            "the error names a line other than the refused one: {message}"
+        );
+    }
+
     /// Paths the covering tests fold over: directories at several depths, files
     /// under them, and a witness below a directory for every rule set in
     /// [`COVER_RULES`] -- without one, a rule wrongly left out of the index
