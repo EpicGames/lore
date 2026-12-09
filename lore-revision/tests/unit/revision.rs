@@ -50,6 +50,7 @@ mod resolve;
 mod stale_directory;
 mod sync;
 mod sync_hold;
+mod sync_links;
 mod tree_walk;
 
 use lore_revision::revision::*;

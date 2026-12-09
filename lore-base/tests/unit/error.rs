@@ -148,7 +148,7 @@ fn registry() -> Vec<(&'static str, Group, i32)> {
         (
             "BranchAdvanced",
             Group::RepositoryState,
-            BranchAdvanced.ffi_code(),
+            BranchAdvanced::SYNC.ffi_code(),
         ),
         ("Divergent", Group::RepositoryState, Divergent.ffi_code()),
         (

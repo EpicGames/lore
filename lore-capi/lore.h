@@ -262,7 +262,7 @@ typedef enum lore_error_code_t {
   LORE_ERROR_CODE_CANCELLED = 33,
   // Nothing is staged for commit.
   LORE_ERROR_CODE_NOTHING_STAGED = 40,
-  // The branch's latest revision has moved on; sync to bring in its new revisions.
+  // The branch's latest revision has moved on.
   LORE_ERROR_CODE_BRANCH_ADVANCED = 41,
   // The branch history is divergent.
   LORE_ERROR_CODE_DIVERGENT = 42,

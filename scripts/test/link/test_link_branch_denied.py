@@ -39,7 +39,7 @@ from oidc_exchange import (
     repository_maker,
     seed_commit_and_push,
 )
-from test_utils import link_entries
+from test_utils import link_entries, view_file
 
 from lore import Lore
 
@@ -50,6 +50,7 @@ pytestmark = [
 
 READABLE = "vendor/readable"
 RESTRICTED = "vendor/restricted"
+OUTSIDE = "vendor/outside"
 SEED = {"seed.txt": "seed\n"}
 
 
@@ -639,3 +640,61 @@ def test_link_update_of_a_nested_link_whose_holder_lacks_the_branch_takes_main_t
     assert_link_holds(owner, NESTED, {**SEED, "main.txt": "on main\n"})
     assert sorted(remote_branches_by_name(outer)) == ["feature", "main"]
     assert sorted(remote_branches_by_name(inner)) == ["main"]
+
+
+# Commit after a sync
+
+
+@pytest.mark.smoke
+def test_a_caller_refused_other_links_commits_through_a_readable_link_after_a_sync_moved_its_pin(
+    exchange_env, make_repo, scratch_dir
+):
+    """A caller refused two of three linked repositories, one of them outside its view, commits
+    through the readable link after a sync moved its pin ahead of the caller's latest of the
+    linked branch, which another instance pushed onto, and pushes, leaving the refused links and
+    their repositories where they were."""
+    parent, parent_id = created_repository(exchange_env, make_repo)
+    readable, readable_id = created_repository(exchange_env, make_repo)
+    restricted, restricted_id = created_repository(exchange_env, make_repo)
+    outside, outside_id = created_repository(exchange_env, make_repo)
+    for repo in (parent, readable, restricted, outside):
+        seed_commit_and_push(repo)
+    for mount, repo_id in (
+        (READABLE, readable_id),
+        (RESTRICTED, restricted_id),
+        (OUTSIDE, outside_id),
+    ):
+        parent.link_add(mount, repo_id, "/")
+    parent.commit("Link three repositories")
+    parent.push()
+    caller = Caller(
+        parent, granting_token(exchange_env.provider, [parent_id, readable_id])
+    )
+    caller.run(parent.sync, view=view_file(scratch_dir, "caller", [f"/{OUTSIDE}/"]))
+    refused_pins = {
+        mount: links_by_path(parent)[mount][1] for mount in (RESTRICTED, OUTSIDE)
+    }
+    mains = {repo.get_id(): latest_of(repo, "main") for repo in (restricted, outside)}
+    parent.write_files({f"{READABLE}/caller.txt": "caller\n"})
+    caller.run(parent.stage, f"{READABLE}/caller.txt")
+    caller.run(parent.commit, "Edit through the readable link")
+    caller.run(parent.push)
+    other = parent.clone()
+    commit_through_mount(other, {"other.txt": "other\n"}, READABLE)
+    other_rev = link_pin_at(other, READABLE)
+    other.push()
+    caller.run(parent.sync)
+
+    parent.write_files({f"{READABLE}/after.txt": "after\n"})
+    caller.run(parent.stage, f"{READABLE}/after.txt")
+    caller.run(parent.commit, "Edit through the readable link again")
+    caller.run(parent.push)
+
+    readable.sync()
+    assert readable.revision_history()[-2].signature == other_rev
+    assert latest_of(readable, "main") == link_pin_at(parent, READABLE)
+    links = links_by_path(parent)
+    assert {mount: links[mount][1] for mount in refused_pins} == refused_pins
+    assert {
+        repo.get_id(): latest_of(repo, "main") for repo in (restricted, outside)
+    } == mains

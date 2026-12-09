@@ -697,7 +697,7 @@ async fn emit_location_complete_reports_records_and_the_error_code() {
             1,
             LoreBranchLocation::Local,
             0,
-            &Err::<(), _>(RevisionGraphError::from(BranchAdvanced)),
+            &Err::<(), _>(RevisionGraphError::from(BranchAdvanced::SYNC)),
         );
     })
     .await;

@@ -194,7 +194,7 @@ impl From<tonic::Status> for ProtocolError {
 #[lore_macro::test_pub]
 pub(crate) fn branch_push_error(status: tonic::Status) -> BranchPushError {
     if status.code() == tonic::Code::FailedPrecondition && carries_branch_advanced(&status) {
-        return with_remote_reason(BranchPushError::from(BranchAdvanced), &status);
+        return with_remote_reason(BranchPushError::from(BranchAdvanced::SYNC), &status);
     }
     BranchPushError::from(ProtocolError::from(status))
 }

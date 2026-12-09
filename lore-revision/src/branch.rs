@@ -1368,7 +1368,7 @@ pub async fn store_latest(
         lore_debug!(
             "Branch {branch} advanced to {stored} while storing latest {latest} (expected {previous})"
         );
-        return Err(BranchAdvanced.into());
+        return Err(BranchAdvanced::SYNC.into());
     }
 
     // Server does not store latest status or history
@@ -1427,6 +1427,48 @@ pub fn store_synced_latest(
         .await?;
         store_last_sync(repository.clone(), branch, latest).await;
         Ok(())
+    }
+}
+
+/// Whether `latest` is `revision` or on its history, so `revision` holds every revision `latest`
+/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`.
+pub async fn is_on_history_of(
+    repository: &Arc<RepositoryContext>,
+    latest: Hash,
+    revision: Hash,
+) -> bool {
+    if latest == revision {
+        return true;
+    }
+    find::try_is_on_recent_history(repository, revision, latest)
+        .await
+        .unwrap_or_else(|err| {
+            lore_debug!("{latest} not found on the history of {revision}: {err}");
+            false
+        })
+}
+
+/// Records `revision`, a revision the remote holds on `branch`, as the branch's local latest in
+/// sync with the remote ([`store_synced_latest`]) over `latest`, the local latest the caller read,
+/// where `latest` is on its history ([`is_on_history_of`]), so the record drops nothing `latest`
+/// holds. Answers whether it recorded `revision`. A local latest another command moves meanwhile
+/// stays.
+pub async fn advance_latest(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    latest: Hash,
+    revision: Hash,
+) -> Result<bool, BranchError> {
+    if !is_on_history_of(repository, latest, revision).await {
+        return Ok(false);
+    }
+    match store_synced_latest(repository, branch, latest, revision).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.is_branch_advanced() => {
+            lore_debug!("Not recording {revision} as the latest of {branch}, it moved on");
+            Ok(false)
+        }
+        Err(err) => Err(err),
     }
 }
 

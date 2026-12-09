@@ -40,7 +40,6 @@ use crate::branch::record;
 use crate::branch::record::Branches;
 use crate::errors::*;
 use crate::event;
-use crate::find;
 use crate::fragment;
 use crate::history;
 use crate::immutable;
@@ -2800,10 +2799,10 @@ async fn accepted_unrecorded(
         && branch::load_stored_last_sync(repository.clone(), branch).await == current
 }
 
-/// Whether a push records the local latest of the branch it pushes. A layer or a link records
-/// only the last synchronized revision.
+/// Whether a push records the local latest of the branch it pushes. A layer records only the last
+/// synchronized revision.
 fn records_branch_latest(repository: &RepositoryContext) -> bool {
-    !repository.is_layer() && !repository.is_link()
+    !repository.is_layer()
 }
 
 /// The local latest of a branch a push records its revision over.
@@ -2818,10 +2817,10 @@ enum RecordedLocalLatest {
 
 /// Records `pushed`, a revision the peer holds on `branch`, as the branch's local latest and last
 /// synchronized revision where the local latest is at `pushed` or behind it, as `accepted` says,
-/// behind being on its history ([`find::try_is_on_recent_history`]). Answers whether `pushed` is
-/// now, or was already, the recorded local latest. A dry run records nothing.
+/// behind being on its history ([`branch::advance_latest`]). Answers whether `pushed` is now, or
+/// was already, the recorded local latest. A dry run records nothing.
 ///
-/// A layer or a link records `pushed` as the last synchronized revision alone, and answers `false`.
+/// A layer records `pushed` as the last synchronized revision alone, and answers `false`.
 /// A local latest that cannot be read, or that another command moves while this records, is left
 /// as it is.
 ///
@@ -2868,28 +2867,15 @@ async fn record_pushed_latest(
         if !diverged && last_sync == pushed {
             return Ok(true);
         }
-    } else if !find::try_is_on_recent_history(repository, pushed, local_latest)
-        .await
-        .unwrap_or_else(|err| {
-            lore_debug!("Local latest {local_latest} not found on the history of {pushed}: {err}");
-            false
-        })
-    {
-        return Ok(false);
     }
     if dry_run {
-        return Ok(true);
+        return Ok(branch::is_on_history_of(repository, local_latest, pushed).await);
     }
 
     lore_debug!("Recording pushed revision {pushed} as the local latest of branch {branch}");
-    match branch::store_synced_latest(repository, branch, local_latest, pushed).await {
-        Ok(()) => Ok(true),
-        Err(err) if err.is_branch_advanced() => {
-            lore_debug!("Not recording pushed revision {pushed}, the local latest moved on");
-            Ok(false)
-        }
-        Err(err) => Err(err).forward::<PushError>("setting new latest revision for branch"),
-    }
+    branch::advance_latest(repository, branch, local_latest, pushed)
+        .await
+        .forward::<PushError>("setting new latest revision for branch")
 }
 
 /// The error of a push that fails because the peer holds revisions on the branch that the local
@@ -2903,7 +2889,7 @@ fn diverged_error() -> PushError {
 /// moved on.
 #[track_caller]
 fn advanced(context: impl Into<Arc<str>>) -> PushError {
-    let mut err = PushError::from(BranchAdvanced);
+    let mut err = PushError::from(BranchAdvanced::SYNC);
     err.push_context(context);
     err
 }

@@ -514,7 +514,7 @@ fn resolve<'a>(
         };
         let expected = args.options.expected_local_latest;
         if !expected.is_zero() && expected != local.latest {
-            return Err(RevisionGraphError::from(BranchAdvanced));
+            return Err(RevisionGraphError::from(BranchAdvanced::SYNC));
         }
         let Some(RemoteBranch {
             ctx: remote_ctx,

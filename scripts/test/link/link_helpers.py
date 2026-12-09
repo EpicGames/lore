@@ -856,15 +856,40 @@ def assert_pin_committed(repo: Lore, link_path: str, pin: str):
     assert_nothing_staged(repo, "the commit must leave nothing staged")
 
 
-def commit_through_mount(
-    repo: Lore, files: dict[str, str], link_path: str = DEFAULT_LINK_MOUNT
-):
-    """Writes `files` under the link at `link_path` and commits them, which commits the linked
-    repository locally and pins the link to that unpushed revision."""
+def write_and_stage_under(repo: Lore, files: dict[str, str], link_path: str):
+    """Writes `files` under the link at `link_path` and stages them."""
     paths = {f"{link_path}/{path}": content for path, content in files.items()}
     repo.write_files(paths)
     repo.stage(list(paths))
+
+
+def commit_through_mount(
+    repo: Lore,
+    files: dict[str, str],
+    link_path: str = DEFAULT_LINK_MOUNT,
+):
+    """Writes `files` under the link at `link_path` and commits them, which commits the linked
+    repository locally and pins the link to that unpushed revision."""
+    write_and_stage_under(repo, files, link_path)
     repo.commit("Edit through the mount")
+
+
+def commit_staged_through_link(repo: Lore, message: str, link_path: str):
+    """Commits what is staged under the link at `link_path` in the linked repository alone, then
+    the parent with the new pin."""
+    repo.commit(message, link=link_path)
+    repo.commit("Pin the link")
+
+
+def commit_through_link(
+    repo: Lore,
+    files: dict[str, str],
+    link_path: str = DEFAULT_LINK_MOUNT,
+):
+    """Writes `files` under the link at `link_path` and commits them through the link alone, then
+    the parent with the new pin."""
+    write_and_stage_under(repo, files, link_path)
+    commit_staged_through_link(repo, "Edit through the link", link_path)
 
 
 SUBTREE_LINK = "linked/repo"

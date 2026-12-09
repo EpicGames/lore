@@ -85,7 +85,7 @@ fn a_fragment_the_peer_is_missing_keeps_its_address_on_the_way_out() {
 /// divergence. Any other failure keeps its own variant.
 #[test]
 fn a_refused_offer_is_divergent_only_onto_a_diverged_branch() {
-    let refused = || PushError::from(lore_base::error::BranchAdvanced);
+    let refused = || PushError::from(lore_base::error::BranchAdvanced::SYNC);
 
     let error = refused_offer(refused(), true);
     assert!(error.is_divergent(), "{error:?}");
@@ -571,7 +571,9 @@ mod offer {
     /// [`refusal_as_internal`] maps it, and every other failure keeps its variant.
     #[test]
     fn a_refusal_onto_a_moved_latest_is_internal_and_the_rest_keep_their_variants() {
-        let refused = refusal_as_internal(BranchPushError::from(lore_base::error::BranchAdvanced));
+        let refused = refusal_as_internal(BranchPushError::from(
+            lore_base::error::BranchAdvanced::SYNC,
+        ));
         let lost = refusal_as_internal(BranchPushError::from(lore_base::error::Disconnected));
 
         assert!(

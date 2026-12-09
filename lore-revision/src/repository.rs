@@ -1663,6 +1663,12 @@ impl RepositoryContext {
         Arc::new(self.mounted(id, MountKind::Link, RemoteState::from_result(remote)))
     }
 
+    /// This context aimed at the repository a link mounts, reading only what the instance holds:
+    /// it never connects to the remote.
+    pub(crate) fn to_local_link_context(&self, id: RepositoryId) -> Arc<Self> {
+        Arc::new(self.mounted(id, MountKind::Link, RemoteState::Offline))
+    }
+
     /// This context aimed at the repository a layer draws from, as
     /// [`Self::to_link_context`] does for a link.
     pub async fn to_layer_context(&self, id: RepositoryId) -> Arc<Self> {
