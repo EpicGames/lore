@@ -22,6 +22,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use bytes::Bytes;
 use dashmap::DashMap;
 use dashmap::Entry;
 use futures::FutureExt;
@@ -78,7 +79,10 @@ use crate::metadata;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataError;
 use crate::metadata::MetadataType;
+use crate::node::NodeBlock;
+use crate::node::NodeDelta;
 use crate::node::NodeFlags;
+use crate::node::ROOT_NODE;
 use crate::repository;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
@@ -90,6 +94,7 @@ use crate::runtime::CancellationCheck;
 use crate::runtime::check_cancelled;
 use crate::scope;
 use crate::state;
+use crate::state::Mark;
 use crate::state::State;
 use crate::state::StateData;
 use crate::state::StateError;
@@ -4349,6 +4354,19 @@ async fn repin_links(
                     mount.link.repository, cascade.name
                 )
             })?;
+            // The repin revision lists the links it stages. The staged state's next commit would
+            // list a staged link again, so it takes the rehashed directories instead
+            // ([`adopt_rehashed_directories`]).
+            if !mount.staged {
+                state
+                    .node_mark(
+                        repository,
+                        mount.link.local_node,
+                        Mark::staged(NodeFlags::Staged, true),
+                    )
+                    .await
+                    .forward::<BranchError>("staging a repinned link")?;
+            }
         }
     }
 
@@ -4373,7 +4391,15 @@ async fn store_repinned_states(
     current_latest: Hash,
 ) -> Result<(Hash, Option<Hash>), BranchError> {
     let head = if state.is_dirty() {
-        store_repin_revision(cascade, repository, state, current_latest).await?
+        let (head, delta) =
+            store_repin_revision(cascade, repository, state, current_latest).await?;
+        if let Some(state_staged) = state_staged
+            && state_staged.is_staged_on(current_latest)
+        {
+            let delta = delta.as_type_slice::<NodeDelta>();
+            adopt_rehashed_directories(repository, state, state_staged, delta).await?;
+        }
+        head
     } else {
         current_latest
     };
@@ -4399,14 +4425,14 @@ async fn store_repinned_states(
     Ok((head, staged))
 }
 
-/// Writes the repins `state` holds as a revision on top of `current_latest`. The revision has one
-/// parent, so the history weave reads no changes of its own ([`commit::weave_changes`]).
+/// Writes the repins `state` holds as a revision on top of `current_latest`, answering it and its
+/// node delta: the moved links, which `state` holds staged, and the directories above them.
 async fn store_repin_revision(
     cascade: &LinkCascade<'_>,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     current_latest: Hash,
-) -> Result<Hash, BranchError> {
+) -> Result<(Hash, Bytes), BranchError> {
     let metadata = commit::prepare_commit_metadata(
         repository.clone(),
         Metadata::new(),
@@ -4429,20 +4455,54 @@ async fn store_repin_revision(
             .forward::<BranchError>("Failed to write revision metadata")?,
     );
 
-    commit::weave_changes(
-        repository.clone(),
-        state.clone(),
-        commit::BasedOn::FirstParent,
-        &[],
-        None,
-    )
-    .await
-    .forward::<BranchError>("Failed to weave history")?;
+    let delta = commit::record_staged_tree(repository.clone(), state.clone())
+        .await
+        .forward::<BranchError>("Failed to record the repinned links")?;
 
-    state
+    let head = state
         .serialize_committed(repository.clone(), cascade.token)
         .await
-        .forward::<BranchError>("Failed to serialize revision state")
+        .forward::<BranchError>("Failed to serialize revision state")?;
+    Ok((head, delta))
+}
+
+/// Gives each directory of `delta` but the root, the node delta of `committed`, the hash and size
+/// `committed` holds for it in `staged`, a staged state built on the same tree, where `staged`
+/// tracks the directory, wherever the working tree moved it, and stages nothing below it. A commit
+/// of `staged` rehashes only the directories it stages, the root among them.
+async fn adopt_rehashed_directories(
+    repository: &Arc<RepositoryContext>,
+    committed: &State,
+    staged: &State,
+    delta: &[NodeDelta],
+) -> Result<(), BranchError> {
+    for change in delta {
+        if change.node == ROOT_NODE {
+            continue;
+        }
+        let rehashed = committed
+            .node(repository.clone(), change.node)
+            .await
+            .forward::<BranchError>("reading a rehashed directory")?;
+        if !rehashed.is_directory() {
+            continue;
+        }
+        let block = staged
+            .block(repository.clone(), NodeBlock::index(change.node))
+            .await
+            .forward::<BranchError>("reading a staged directory")?;
+        staged.node_change_owned(&block, change.node, |node| {
+            let tracked = node.is_directory()
+                && !node.is_staged()
+                && !node.is_dirty_add()
+                && !node.is_dirty_copy();
+            if tracked {
+                node.set_hash_and_size(rehashed.address.hash, rehashed.size);
+            }
+            tracked
+        });
+    }
+    Ok(())
 }
 
 /// Deletes the branches a failed cascade made in linked repositories.
@@ -4465,6 +4525,7 @@ pub mod test_util {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use super::BranchError;
     use super::LinkCascade;
     use super::repin_links;
     use crate::lore::BranchId;
@@ -4473,21 +4534,25 @@ pub mod test_util {
     use crate::repository::RepositoryWriteToken;
     use crate::state::State;
 
+    /// A cascade making `branch`, writing through `token`.
+    fn cascade(token: &RepositoryWriteToken, branch: BranchId) -> LinkCascade<'_> {
+        LinkCascade {
+            token,
+            branch,
+            name: "",
+            category: "",
+            dry_run: false,
+        }
+    }
+
     /// The size of the future that repins a cascade's links in `state`.
     pub fn repin_links_future_size(
         repository: &Arc<RepositoryContext>,
         token: &RepositoryWriteToken,
         state: &Arc<State>,
     ) -> usize {
-        let cascade = LinkCascade {
-            token,
-            branch: BranchId::default(),
-            name: "",
-            category: "",
-            dry_run: false,
-        };
         size_of_val(&repin_links(
-            &cascade,
+            &cascade(token, BranchId::default()),
             repository,
             (state, None),
             &[],
@@ -4495,6 +4560,24 @@ pub mod test_util {
             &[],
             Hash::default(),
         ))
+    }
+
+    /// Writes the repins `state` holds as a revision of `branch` on top of `current_latest`, and
+    /// `state_staged` rebased onto it, as a cascade does once it repinned the links.
+    pub async fn store_repinned_states(
+        repository: &Arc<RepositoryContext>,
+        token: &RepositoryWriteToken,
+        branch: BranchId,
+        (state, state_staged): (&Arc<State>, Option<&Arc<State>>),
+        current_latest: Hash,
+    ) -> Result<(Hash, Option<Hash>), BranchError> {
+        super::store_repinned_states(
+            &cascade(token, branch),
+            repository,
+            (state, state_staged),
+            current_latest,
+        )
+        .await
     }
 }
 

@@ -55,6 +55,7 @@ use tokio::task::JoinSet;
 
 mod push;
 mod races;
+mod repin;
 
 use lore_revision::branch::*;
 pub(crate) use lore_revision::test_util::write_not_a_state;

@@ -48,6 +48,25 @@ mod stream;
 mod sweep;
 mod unserved;
 
+/// A staged state is staged on the revision it takes as its first parent, or as the second parent
+/// of a merge reconciling divergent history, and on no other.
+#[test]
+fn a_state_is_staged_on_its_first_parent_or_the_revision_a_divergent_merge_reconciles() {
+    let (current, other) = (Hash::from([1; 32]), Hash::from([2; 32]));
+    let staged = lore_revision::state::State::new();
+    staged.set_parent_self(current);
+    let divergent = lore_revision::state::State::new();
+    divergent.set_merge();
+    divergent.set_parent_self(other);
+    divergent.set_parent_other(current);
+    let stale = lore_revision::state::State::new();
+    stale.set_parent_self(other);
+
+    assert!(staged.is_staged_on(current));
+    assert!(divergent.is_staged_on(current));
+    assert!(!stale.is_staged_on(current));
+}
+
 /// Each action the walk settles on records a dirty flag and the staged flag standing
 /// for the same change.
 #[test]

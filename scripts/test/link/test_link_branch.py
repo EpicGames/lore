@@ -48,6 +48,7 @@ from link_helpers import (
     remote_branch_names,
     remote_branches_by_name,
     remove_link,
+    revision_delta,
     stage_a_divergent_merge,
     stage_a_link_add,
     stage_a_link_removal,
@@ -855,6 +856,70 @@ def test_branch_created_over_a_nested_link_on_another_branch_moves_it_onto_the_b
     assert c.clone(branch="feature").file_exists("feature.txt")
     messages = [revision.message for revision in b.clone(branch="feature").history()]
     assert any("Repin links onto branch feature" in m for m in messages), messages
+
+
+@pytest.mark.smoke
+def test_the_revisions_a_branch_create_repins_links_in_list_the_links_they_moved(
+    new_lore_repo,
+):
+    """`revision info --delta` of the revisions a branch create stores to move links onto the
+    branch lists the links each moved and the directories above them, which are rehashed, and
+    the next commit of what was staged keeps their hashes."""
+    parent, b, c, b_mount, nested_mount = build_nested_link_repos_at(
+        new_lore_repo, "deps/vendor", "nested"
+    )
+    c.branch_create("release")
+    c.write_commit_push("Release", {"release.txt": "release\n"})
+    update_link(parent, nested_mount, pin="release@LATEST")
+    edited = push_revision(parent, "Edit the parent", {"parent.txt": "edited\n"})
+    parent.write_files({"staged.txt": "staged\n"})
+    parent.stage("staged.txt")
+
+    parent.branch_create("feature")
+
+    repin = parent.branch_info().local_latest
+    assert revision_delta(parent, repin) == [
+        ("deps", "keep", False),
+        (b_mount, "keep", False),
+    ]
+    assert revision_delta(b.clone(branch="feature")) == [
+        ("nested", "keep", False),
+        ("nested/release.txt", "add", False),
+    ]
+    rehashed = parent.file_info("deps", revision=repin)[0].hash
+    assert rehashed != parent.file_info("deps", revision=edited)[0].hash, (
+        "the repin revision must rehash the directory above the moved link"
+    )
+    parent.commit("Commit the staged file")
+    committed = parent.branch_info().local_latest
+    assert parent.file_info("deps", revision=committed)[0].hash == rehashed, (
+        "the commit of what was staged must keep the rehashed directory"
+    )
+
+
+@pytest.mark.smoke
+def test_the_revision_a_branch_create_moves_a_link_onto_its_branch_in_lists_the_link(
+    new_lore_repo,
+):
+    """A link on a branch of its own, at the pin the new branch starts at, follows the parent
+    onto the new branch at that pin, and `revision info --delta` of the revision that moves it
+    lists it as a `link update` that changes its branch alone does."""
+    parent, linked = make_parent_with_link(new_lore_repo, "deps/vendor")
+    linked.branch_create("release")
+    linked.push()
+    update_link(parent, "deps/vendor", pin="release@LATEST")
+    updated = parent.branch_info().local_latest
+
+    parent.branch_create("feature")
+
+    repin = parent.branch_info().local_latest
+    assert repin != updated
+    assert link_entries(parent)[0]["tracking"]
+    assert (
+        revision_delta(parent, repin)
+        == revision_delta(parent, updated)
+        == [("deps", "keep", False), ("deps/vendor", "keep", False)]
+    )
 
 
 @pytest.mark.smoke

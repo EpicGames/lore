@@ -4848,6 +4848,14 @@ impl State {
         self.is_merge() && self.parent_other() == current_revision
     }
 
+    /// Whether the state is staged on `current_revision`, its tree built from that revision's: as
+    /// its first parent, or as the second parent of a merge that
+    /// [reconciles divergent history](Self::reconciles_divergent_history).
+    pub fn is_staged_on(&self, current_revision: Hash) -> bool {
+        self.parent_self() == current_revision
+            || self.reconciles_divergent_history(current_revision)
+    }
+
     pub fn is_cherry_pick(&self) -> bool {
         self.data_read().flags & StateFlags::CherryPick != 0
     }

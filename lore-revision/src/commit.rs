@@ -9709,7 +9709,7 @@ async fn freeze_in_memory_tree(
     stats: Arc<CommitStats>,
     tracker: Arc<lore_storage::write_tracker::WriteTracker>,
 ) -> Result<Bytes, CommitError> {
-    let delta = freeze_tree(repository.clone(), state.clone(), base, stats).await?;
+    let delta = freeze_tree_reporting(repository.clone(), state.clone(), base, stats).await?;
     let delta = {
         let mut changes = delta.write();
         if !state.parent_other().is_zero() {
@@ -9786,6 +9786,24 @@ pub async fn merge_tree_changes(
     state::apply_tree_changes(repository.clone(), state.clone(), source, changes)
         .await
         .forward_any::<CommitError>("applying the merged changes")?;
+    let delta = freeze_tree_reporting(
+        repository.clone(),
+        state.clone(),
+        state.parent_self(),
+        CommitStats::new(),
+    )
+    .await?;
+    record_first_parent_delta(repository, state, delta)
+        .await
+        .map(drop)
+}
+
+/// Freezes the staged tree of `state` against its first parent as [`freeze_tree`] does, sending no
+/// commit events, then records the delta as [`record_first_parent_delta`] does and answers it.
+pub(crate) async fn record_staged_tree(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+) -> Result<Bytes, CommitError> {
     let delta = freeze_tree(
         repository.clone(),
         state.clone(),
@@ -9793,6 +9811,16 @@ pub async fn merge_tree_changes(
         CommitStats::new(),
     )
     .await?;
+    record_first_parent_delta(repository, state, delta).await
+}
+
+/// Writes `delta`, the changes of a tree frozen against the first parent of `state`, as the
+/// state's node delta and weaves the file history from it, answering it aligned to [`NodeDelta`].
+async fn record_first_parent_delta(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    delta: Arc<parking_lot::RwLock<BytesMut>>,
+) -> Result<Bytes, CommitError> {
     let delta = delta.write().split().freeze();
     generate_delta_block(repository.clone(), state.clone(), delta.clone(), None).await?;
     let delta = delta.to_aligned::<NodeDelta>();
@@ -9803,7 +9831,26 @@ pub async fn merge_tree_changes(
         delta.as_type_slice::<NodeDelta>(),
         None,
     )
-    .await
+    .await?;
+    Ok(delta)
+}
+
+/// [`freeze_tree`], sending the commit's begin, progress and end events.
+async fn freeze_tree_reporting(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    base: Hash,
+    stats: Arc<CommitStats>,
+) -> Result<Arc<parking_lot::RwLock<BytesMut>>, CommitError> {
+    event::LoreEvent::RevisionCommitBegin(LoreRevisionCommitBeginEventData::default()).send();
+    let delta = freeze_tree(repository, state, base, stats.clone()).await?;
+    stats.discovery.complete.store(true, Ordering::Relaxed);
+    stats.send_progress();
+    event::LoreEvent::RevisionCommitEnd(LoreRevisionCommitEndEventData {
+        count: LoreRevisionCommitCountData::new(stats),
+    })
+    .send();
+    Ok(delta)
 }
 
 /// Freeze a staged tree whose every leaf carries its address into the shape a revision records:
@@ -9836,8 +9883,6 @@ async fn freeze_tree(
     let discard = Arc::new(parking_lot::RwLock::new(vec![]));
     let subnodes_to_discard = Arc::new(parking_lot::RwLock::new(vec![]));
 
-    event::LoreEvent::RevisionCommitBegin(LoreRevisionCommitBeginEventData::default()).send();
-
     freeze_directory(
         repository.clone(),
         state.clone(),
@@ -9850,9 +9895,6 @@ async fn freeze_tree(
     )
     .await?;
 
-    stats.discovery.complete.store(true, Ordering::Relaxed);
-    stats.send_progress();
-
     commit_discard(
         repository.clone(),
         state.clone(),
@@ -9864,11 +9906,6 @@ async fn freeze_tree(
         stats.clone(),
     )
     .await?;
-
-    event::LoreEvent::RevisionCommitEnd(LoreRevisionCommitEndEventData {
-        count: LoreRevisionCommitCountData::new(stats),
-    })
-    .send();
 
     rehash_directory(repository.clone(), state.clone(), ROOT_NODE).await?;
 
