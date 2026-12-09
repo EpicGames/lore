@@ -51,6 +51,19 @@ fn a_url_names_its_remote_and_a_name_or_an_id() {
     );
 }
 
+#[test]
+fn a_url_with_a_question_mark_is_invalid_arguments() {
+    let dir = instance(
+        "a-url-with-a-question-mark-is-invalid-arguments-",
+        Some(INSTANCE_REMOTE),
+    );
+
+    let error = rename_target(Some("lore://other:1234/org/project?draft"), path(&dir))
+        .expect_err("a URL with a question mark is refused");
+
+    assert!(error.is_invalid_arguments(), "{error:?}");
+}
+
 /// A bare name or ID, without a scheme, is a repository on the instance's remote. An ID is kept
 /// as an ID, so the rename sends it without a lookup by name.
 #[test]

@@ -980,6 +980,10 @@ pub async fn clone(
     layer: Option<CloneLayer>,
     options: CloneOptions,
 ) -> Result<(), CloneError> {
+    // Parsed before `--force` removes an existing instance, so a refused URL leaves it in place.
+    let (remote_url, name) = repository::parse_url(repository_url, false)
+        .forward::<CloneError>("Invalid repository URL")?;
+
     let context = execution_context();
     let call = context.globals();
 
@@ -1032,10 +1036,6 @@ pub async fn clone(
             }));
         }
     }
-
-    // Parse the URL
-    let (remote_url, name) = repository::parse_url(repository_url, false)
-        .forward::<CloneError>("Invalid repository URL")?;
 
     let mut repository_path_guard = RepositoryCloneGuard::new(path, call.dry_run());
     let mut dot_directory_guard = RepositoryCloneGuard::new(&existing_dot_dir, call.dry_run());

@@ -2239,6 +2239,9 @@ fn dot_lore_path(
 /// yields an empty remote URL, naming a repository that has no remote at all. Callers
 /// that require a reachable remote — clone, delete, info, link — pass `false` so a
 /// missing host is an error rather than a silently local repository.
+///
+/// A URL that holds a `?` or a `#`, even with nothing after it, is [`InvalidArguments`]: its
+/// name would drop that character and everything after it, and so name another repository.
 pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), RepositoryError> {
     // No scheme means no host to find, so the whole argument is the name. That
     // includes a slash-separated one such as `org/project`, which `is_valid_name`
@@ -2247,12 +2250,24 @@ pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), R
     if allow_no_remote && !url.contains("://") {
         return Ok((String::default(), url.to_string()));
     }
-    let url = lore_transport::parse_remote_url(url).internal("Invalid URL")?;
-    let protocol = url.scheme();
-    let host = url
+    let parsed = lore_transport::parse_remote_url(url).internal("Invalid URL")?;
+    let separator = parsed
+        .query()
+        .map(|_| '?')
+        .or_else(|| parsed.fragment().map(|_| '#'));
+    if let Some(separator) = separator {
+        return Err(RepositoryError::from(InvalidArguments {
+            reason: format!(
+                "repository URL '{url}' contains '{separator}'; repository names cannot \
+                 contain '?' or '#'"
+            ),
+        }));
+    }
+    let protocol = parsed.scheme();
+    let host = parsed
         .host_str()
         .ok_or_else(|| RepositoryError::internal("Invalid URL"))?;
-    let name = url.path().trim_matches('/');
+    let name = parsed.path().trim_matches('/');
     if name.is_empty() {
         return Err(RepositoryError::internal("Invalid URL"));
     }
@@ -2260,7 +2275,7 @@ pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), R
     let mut remote_url = protocol.to_string();
     remote_url.push_str("://");
     remote_url.push_str(host);
-    if let Some(port) = url.port() {
+    if let Some(port) = parsed.port() {
         remote_url.push_str(format!(":{port}").as_str());
     }
 

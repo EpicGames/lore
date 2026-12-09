@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //! Coverage for [`is_valid_name`], in particular the segment rules that keep
-//! a name stable through the URL parsing in [`parse_url`].
+//! a name stable through the URL parsing in [`parse_url`], and for the URLs [`parse_url`]
+//! refuses.
 use lore_revision::repository::MAX_NAME_LEN;
 use lore_revision::repository::is_valid_name;
 use lore_revision::repository::parse_url;
@@ -80,4 +81,38 @@ fn rejected_names_are_the_ones_url_parsing_rewrites() {
             .map_or_default(|(_remote_url, name)| name);
         assert_eq!(parsed, parsed_as, "for {url_name}");
     }
+}
+
+#[test]
+fn rejects_urls_with_a_question_mark_or_hash() {
+    for url in [
+        "lores://host/org/qname?draft",
+        "lores://host/org/qname#draft",
+        "lores://host/org/qname?",
+        "lores://host/org/qname#",
+        "lores://host:41337/qname?a#b",
+    ] {
+        for allow_no_remote in [false, true] {
+            assert_rejected(url, allow_no_remote);
+        }
+    }
+    // Without a scheme the default one applies, so the URL is parsed the same way.
+    assert_rejected("host/qname?draft", false);
+}
+
+fn assert_rejected(url: &str, allow_no_remote: bool) {
+    let result = parse_url(url, allow_no_remote);
+    assert!(
+        result.as_ref().is_err_and(|err| err.is_invalid_arguments()),
+        "{url} should be rejected with allow_no_remote {allow_no_remote}, got {result:?}"
+    );
+}
+
+#[test]
+fn accepts_urls_without_a_question_mark_or_hash() {
+    let parsed = parse_url("lores://host:41337/org/qname", false).map_err(|err| err.to_string());
+    assert_eq!(
+        parsed,
+        Ok(("lores://host:41337".to_string(), "org/qname".to_string()))
+    );
 }
