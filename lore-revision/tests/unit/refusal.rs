@@ -54,6 +54,7 @@ use lore_revision::file::stage;
 use lore_revision::file::write;
 use lore_revision::file::write::WriteFileOptions;
 use lore_revision::instance::InstanceId;
+use lore_revision::interface::LoreEvent;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::layer;
@@ -107,6 +108,7 @@ use crate::helper::default_repository_creation_args;
 use crate::helper::drop_fragment;
 use crate::helper::in_memory;
 use crate::helper::path_arguments;
+use crate::helper::recorded;
 use crate::helper::relative_path;
 use crate::helper::setup_test_execution;
 use crate::helper::stage_paths;
@@ -1126,6 +1128,123 @@ async fn creating_a_branch_skips_a_linked_repository_that_refuses_it() {
         assert_eq!(pins, [(linked_repository(), revision, true)]);
     }))
     .await;
+}
+
+/// The staged state of `repository`'s current revision with each of `mounts`, a name, a repository
+/// and a pin, mounted at the root of the working tree.
+async fn stage_mounts(repository: &Arc<RepositoryContext>, mounts: &[(&str, RepositoryId, Hash)]) {
+    let token = repository
+        .try_write_token()
+        .expect("The repository was opened for writing");
+    let (revision, _branch) = lore_revision::instance::load_current_anchor_boxed(repository)
+        .await
+        .expect("loading the current anchor");
+    let state = State::deserialize(repository.clone(), revision)
+        .await
+        .expect("reading the committed state");
+    for (name, linked, pin) in mounts {
+        let node = in_memory::add(
+            &state,
+            repository.clone(),
+            lore_revision::node::ROOT_NODE,
+            in_memory::link_node(name, *linked, *pin),
+            name,
+        )
+        .await;
+        state
+            .link_add(
+                repository.clone(),
+                *linked,
+                BranchId::default(),
+                *pin,
+                node,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a mount");
+    }
+    let staged = state
+        .serialize(repository.clone(), token)
+        .await
+        .expect("storing the staged state");
+    lore_revision::instance::store_staged_anchor(repository, staged)
+        .await
+        .expect("staging the mounts");
+}
+
+/// The link path of each link `events` report.
+fn listed_paths(events: &[LoreEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::LinkEntry(entry) => Some(entry.link_path.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A listing reports the mount of a linked repository whose pin the local store holds, and skips
+/// the mount after it, whose pin only the remote, which refuses the caller, could serve.
+#[tokio::test]
+async fn listing_links_reports_the_mounts_read_before_their_repository_refuses() {
+    let (listed, events) = recorded(
+        LoreGlobalArgs::default(),
+        Box::pin(async {
+            let (instance, _linked, _tempdir, _protocol, _remote) =
+                served_committed_instance().await;
+            let held = in_memory::linked_revision(&instance, linked_repository()).await;
+            stage_mounts(
+                &instance,
+                &[
+                    ("held", linked_repository(), held),
+                    ("refused", linked_repository(), Hash::from([9; 32])),
+                ],
+            )
+            .await;
+
+            lore_revision::link::list::list(instance).await.is_ok()
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        (listed, listed_paths(&events)),
+        (true, vec!["held".to_string()])
+    );
+}
+
+/// A listing reports the mounts before one whose pin can't be read, and then fails, without
+/// reporting a later mount it read alongside.
+#[tokio::test]
+async fn listing_links_fails_at_the_mount_that_fails_to_read() {
+    let (failed, events) = recorded(
+        LoreGlobalArgs::default(),
+        Box::pin(async {
+            let (instance, _tempdir) = committed_repository("", &[]).await;
+            let held = in_memory::linked_revision(&instance, linked_repository()).await;
+            stage_mounts(
+                &instance,
+                &[
+                    ("a-held", linked_repository(), held),
+                    (
+                        "b-missing",
+                        RepositoryId::from([8; 16]),
+                        Hash::from([8; 32]),
+                    ),
+                    ("c-held", linked_repository(), held),
+                ],
+            )
+            .await;
+
+            lore_revision::link::list::list(instance).await.is_err()
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        (failed, listed_paths(&events)),
+        (true, vec!["a-held".to_string()])
+    );
 }
 
 /// A create makes the new branch in each layer, once the instance holds it. A layer the remote

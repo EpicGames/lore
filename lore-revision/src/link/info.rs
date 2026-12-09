@@ -71,8 +71,12 @@ pub(crate) async fn info(
 
     let resolved_branch = link_reference.resolve_branch(owner_branch);
 
-    let described =
-        link::describe_link(link_context.clone(), link_reference.signature, &link_node).await?;
+    let link_state = State::deserialize(link_context.clone(), link_reference.signature)
+        .await
+        .forward::<LinkError>("Failed deserializing state node block")?;
+    let source_path = link::link_source_path(link_context.clone(), &link_state, link_node.child)
+        .await
+        .forward::<LinkError>("Failed resolving link source path")?;
 
     // Delete before add, matching `Node::staged_action`: a link staged for
     // addition and then for deletion reports the deletion.
@@ -89,25 +93,22 @@ pub(crate) async fn info(
     // A link staged for addition has no committed content inside it yet, and one
     // staged for deletion is going away with everything in it.
     let staged_file_count = if matches!(staged_state, LoreLinkStagedState::Modified) {
-        crate::state::count_staged_files(
-            link_context.clone(),
-            described.link_state.clone(),
-            link_node.child,
-        )
-        .await
-        .count
+        crate::state::count_staged_files(link_context.clone(), link_state.clone(), link_node.child)
+            .await
+            .count
     } else {
         0
     };
 
-    let remote_revision = remote_latest(
-        &owner_repository,
-        &link_context,
-        &link_reference,
-        owner_branch,
-    )
-    .await
-    .unwrap_or_default();
+    let (remote_revision, branch_name) = tokio::join!(
+        remote_latest(
+            &owner_repository,
+            &link_context,
+            &link_reference,
+            owner_branch
+        ),
+        branch::read_name(link_context.clone(), resolved_branch),
+    );
 
     event::LoreEvent::LinkInfo(LoreLinkInfoEventData {
         entry: LoreLinkEntryEventData {
@@ -115,13 +116,14 @@ pub(crate) async fn info(
             link_node: link_node_id,
             link_path: LoreString::from(link_path.as_str()),
             source_node: link_node.child,
-            source_path: LoreString::from(super::display_path(described.source_path.as_str())),
+            source_path: LoreString::from(super::display_path(source_path.as_str())),
             branch: resolved_branch,
             tracking: link_reference.is_tracking() as u8,
             revision: link_reference.signature,
             flags: link_reference.flags,
+            branch_name: branch_name.into(),
         },
-        remote_revision,
+        remote_revision: remote_revision.unwrap_or_default(),
         staged_state,
         staged_file_count,
     })
