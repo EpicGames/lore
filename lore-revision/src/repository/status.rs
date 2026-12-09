@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
@@ -19,8 +20,10 @@ use super::RepositoryContext;
 use super::RepositoryWriteToken;
 use crate::MAX_CONCURRENT_TREE_TASKS;
 use crate::branch;
+use crate::change;
 use crate::change::FileAction;
 use crate::change::NodeChange;
+use crate::change::NodeChangeState;
 use crate::errors::*;
 use crate::event;
 use crate::file::stage::LayerRoute;
@@ -60,6 +63,7 @@ use crate::state;
 use crate::state::Clear;
 use crate::state::HeldNode;
 use crate::state::LinkReference;
+use crate::state::NodeMapping;
 use crate::state::State;
 use crate::util::fan_out;
 use crate::util::path::RelativePath;
@@ -214,21 +218,39 @@ impl LoreRepositoryStatusFileEventData {
         } else {
             change.from.flags
         };
-        let node_type = node_type.node_type();
         LoreRepositoryStatusFileEventData {
-            path: LoreString::from(change.path()),
-            size,
-            action: LoreFileAction::from(change.action),
-            r#type: node_type,
-            flag_dirty: change.flags.is_dirty().into(),
-            flag_staged: change.flags.is_stage().into(),
-            flag_merged: change.flags.is_merge().into(),
-            flag_conflict: change.flags.is_conflict().into(),
-            flag_conflict_unresolved: change.flags.is_conflict_unresolved().into(),
-            flag_conflict_automerged: change.flags.is_conflict_automerged().into(),
-            flag_conflict_mine: change.flags.is_conflict_mine().into(),
-            flag_conflict_theirs: change.flags.is_conflict_theirs().into(),
             from_path: change.move_source().map(|path| path.as_str()).into(),
+            ..Self::new(
+                change.path().as_str(),
+                size,
+                change.action,
+                node_type.node_type(),
+                change.flags,
+            )
+        }
+    }
+
+    fn new(
+        path: &str,
+        size: u64,
+        action: FileAction,
+        node_type: LoreNodeType,
+        flags: change::Flags,
+    ) -> Self {
+        LoreRepositoryStatusFileEventData {
+            path: LoreString::from(path),
+            size,
+            action: LoreFileAction::from(action),
+            r#type: node_type,
+            flag_dirty: flags.is_dirty().into(),
+            flag_staged: flags.is_stage().into(),
+            flag_merged: flags.is_merge().into(),
+            flag_conflict: flags.is_conflict().into(),
+            flag_conflict_unresolved: flags.is_conflict_unresolved().into(),
+            flag_conflict_automerged: flags.is_conflict_automerged().into(),
+            flag_conflict_mine: flags.is_conflict_mine().into(),
+            flag_conflict_theirs: flags.is_conflict_theirs().into(),
+            from_path: LoreString::default(),
         }
     }
 
@@ -805,6 +827,20 @@ struct StagedDiff {
     cleared_links: Arc<parking_lot::Mutex<Vec<LinkedState>>>,
     /// As [`ScanReport::moves_from`].
     moves_from: Option<Arc<State>>,
+    /// Where the staged state holds a merge's link merge state, what the diff needs of it and
+    /// reports of it.
+    merge: Option<Arc<MergeNotes>>,
+}
+
+/// The link rows a merge left unresolved, which the diff's entry for the link carries, and what the
+/// diff reported of the merge's links, for [`report_merged_link_conflicts`].
+#[derive(Default)]
+struct MergeNotes {
+    /// The mounts of the rows, folded to lowercase as paths compare.
+    rows: HashSet<String>,
+    links: parking_lot::Mutex<branch::merge::ReportedLinks>,
+    /// The mounts of the rows the diff reported, folded to lowercase.
+    rows_reported: parking_lot::Mutex<HashSet<String>>,
 }
 
 /// Report every change the diff against the staged state answers for.
@@ -822,6 +858,9 @@ async fn report_staged_changes(
     diff: &StagedDiff,
 ) -> Result<(), StatusError> {
     let summary = diff.summary.as_ref();
+    if let Some(merge) = &diff.merge {
+        merge.links.lock().note(changes);
+    }
     for change in changes {
         if !reported_by_state_diff(change, diff.show_scan) {
             continue;
@@ -857,18 +896,31 @@ async fn report_staged_changes(
             cleared_dirty = true;
         }
 
-        emit_staged_change(change, summary, cleared_dirty).await?;
+        let mut data = staged_change_event(change, summary, cleared_dirty).await?;
+        if let Some(merge) = &diff.merge
+            && !merge.rows.is_empty()
+            && merge.rows.contains(change.path().as_lowercase_str())
+        {
+            merge
+                .rows_reported
+                .lock()
+                .insert(change.path().as_lowercase_str().to_owned());
+            data.flag_merged = 1;
+            data.flag_conflict = 1;
+            data.flag_conflict_unresolved = 1;
+        }
+        event::LoreEvent::RepositoryStatusFile(data).send();
     }
     Ok(())
 }
 
-/// Counts `change` into `summary` where it is dirty, unless `cleared_dirty`, and sends it as a
-/// status file event, without its dirty flag where `cleared_dirty`.
-async fn emit_staged_change(
+/// Counts `change` into `summary` where it is dirty, unless `cleared_dirty`, and answers its status
+/// file event, without its dirty flag where `cleared_dirty`.
+async fn staged_change_event(
     change: &NodeChange,
     summary: &StatusSummaryStats,
     cleared_dirty: bool,
-) -> Result<(), StatusError> {
+) -> Result<LoreRepositoryStatusFileEventData, StatusError> {
     if change.flags.is_dirty() && !cleared_dirty {
         summary.classify(change);
     }
@@ -877,8 +929,7 @@ async fn emit_staged_change(
     if cleared_dirty {
         data.flag_dirty = 0;
     }
-    event::LoreEvent::RepositoryStatusFile(data).send();
-    Ok(())
+    Ok(data)
 }
 
 /// Reports `change`, an add of a directory marked dirty as moved, as the move from the path
@@ -893,7 +944,8 @@ async fn report_staged_directory_move(
     let Some(moved) = directory_move(repository, current, change).await? else {
         return Ok(false);
     };
-    emit_staged_change(&moved, summary, false).await?;
+    event::LoreEvent::RepositoryStatusFile(staged_change_event(&moved, summary, false).await?)
+        .send();
     Ok(true)
 }
 
@@ -1203,6 +1255,76 @@ async fn report_staged_diffs(
     }
 
     lore_drain_tasks!(tasks, StatusError::internal("Recursion task failed"))?;
+    Ok(())
+}
+
+/// Report the conflicts in `levels`, a merge's, that the diff against the staged state leaves out,
+/// by what it reported to `diff`: those inside the links it does not enter, as the diff reports a
+/// change, and each link row still unresolved whose link it did not report, at its mount.
+async fn report_merged_link_conflicts(
+    repository: &Arc<RepositoryContext>,
+    levels: Vec<branch::merge::MergedLevel>,
+    diff: &StagedDiff,
+) -> Result<(), StatusError> {
+    let Some(merge) = diff.merge.as_ref() else {
+        return Ok(());
+    };
+    let links = std::mem::take(&mut *merge.links.lock());
+    let levels = branch::merge::merged_link_conflicts(
+        levels,
+        &links,
+        branch::merge::CONFLICTS,
+        |id, node| (id, *node),
+    )
+    .await
+    .forward::<StatusError>("collecting the merge's link conflicts")?;
+    let mut changes = Vec::new();
+    for (level, files) in &levels {
+        changes.extend(
+            files
+                .files
+                .iter()
+                .zip(&files.kept)
+                .map(|(path, (id, node))| {
+                    let to = NodeChangeState::of(
+                        NodeMapping {
+                            repository: level.link_context.clone(),
+                            state: level.merged.clone(),
+                            path: path.clone(),
+                            node: *id,
+                        },
+                        node,
+                    );
+                    NodeChange {
+                        action: if node.is_staged_delete() {
+                            FileAction::Delete
+                        } else {
+                            FileAction::Add
+                        },
+                        flags: state::compute_change_flags(node),
+                        from: to.invalid(path.clone()),
+                        to,
+                    }
+                }),
+        );
+    }
+    report_staged_changes(repository, &changes, diff).await?;
+    let rows_reported = std::mem::take(&mut *merge.rows_reported.lock());
+    for (level, _) in &levels {
+        for row in &level.unresolved {
+            if rows_reported.contains(&row.link_path.to_lowercase()) {
+                continue;
+            }
+            event::LoreEvent::RepositoryStatusFile(LoreRepositoryStatusFileEventData::new(
+                &row.link_path,
+                0,
+                FileAction::Keep,
+                LoreNodeType::Link,
+                change::Flags::Staged | change::Flags::Conflict,
+            ))
+            .send();
+        }
+    }
     Ok(())
 }
 
@@ -1962,6 +2084,7 @@ async fn report_tree_diffs(
     layer_mounts: &Arc<Vec<state::LayerMountInfo>>,
     summary: &Arc<StatusSummaryStats>,
     plan: TreeDiffPlan,
+    branch: BranchId,
 ) -> Result<Vec<LinkedState>, StatusError> {
     let moves_from = paths
         .iter()
@@ -1973,16 +2096,53 @@ async fn report_tree_diffs(
         async |operation| {
             let mut cleared_links = vec![];
             if plan.compare_staged {
+                // The diff marks a link whose row is unresolved, so the rows are read first.
+                let levels = if state_staged.link_merge_hash().is_zero() {
+                    None
+                } else {
+                    Some(
+                        branch::merge::merged_link_levels(
+                            repository,
+                            state_staged.clone(),
+                            branch,
+                            paths,
+                        )
+                        .await
+                        .forward::<StatusError>("reading the merge's merged links")?,
+                    )
+                };
+                let merge = levels.as_ref().map(|levels| {
+                    Arc::new(MergeNotes {
+                        rows: levels
+                            .iter()
+                            .flat_map(|level| &level.unresolved)
+                            .map(|row| row.link_path.to_lowercase())
+                            .collect(),
+                        ..MergeNotes::default()
+                    })
+                });
                 let diff = StagedDiff {
                     summary: summary.clone(),
                     show_scan: plan.scan,
                     check_dirty: operation.clone().filter(|_| plan.checks_dirty()),
                     cleared_links: Arc::default(),
                     moves_from: moves_from.clone(),
+                    merge,
                 };
                 let cleared = diff.cleared_links.clone();
-                report_staged_diffs(repository, paths, state_current, state_staged, layers, diff)
-                    .await?;
+                report_staged_diffs(
+                    repository,
+                    paths,
+                    state_current,
+                    state_staged,
+                    layers,
+                    diff.clone(),
+                )
+                .await?;
+                // Boxed, as only a merge of links reaches it.
+                if let Some(levels) = levels {
+                    Box::pin(report_merged_link_conflicts(repository, levels, &diff)).await?;
+                }
                 cleared_links = std::mem::take(&mut *cleared.lock());
             }
 
@@ -2332,6 +2492,7 @@ pub(crate) async fn status(
         &layer_mounts,
         &summary,
         plan,
+        current_branch,
     )
     .await?;
 

@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 from error_types import LocalModificationsError, LoreException
-from lore_parsers import parse_jsonl
+from lore_parsers import parse_jsonl, parse_status_json
 from mock_oidc_provider import (
     ACCESS_TOKEN_TYPE,
     REFRESH_TOKEN_GRANT,
@@ -765,7 +765,7 @@ def test_a_reset_in_a_clone_that_lost_access_skips_a_link_staged_at_a_pin_it_can
 ):
     """A reset in a clone that held a link's pin before losing access to the
     linked repository, with a merge staging a pin it never read, leaves the
-    link's mount alone."""
+    link's mount alone. Status lists the link once, in conflict."""
     provider = exchange_env.provider
     linked, linked_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(linked)
@@ -792,6 +792,12 @@ def test_a_reset_in_a_clone_that_lost_access_skips_a_link_staged_at_a_pin_it_can
     )
     clone.run(urc_args=["auth", "login", exchange_env.remote_url, "--no-browser"])
     clone.branch_merge_start("feature", no_commit=True)
+    listed = [
+        entry
+        for entry in parse_status_json(clone.status(json=True))
+        if entry["path"] == "lib"
+    ]
+    assert [entry["flagConflictUnresolved"] for entry in listed] == [True], listed
 
     clone.reset(".")
 
