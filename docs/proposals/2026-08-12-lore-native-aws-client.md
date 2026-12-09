@@ -6,7 +6,7 @@ authors:
 status: Draft
 created: 2026-08-12
 updated: 2026-11-25
-discussion: CROWD CR 536
+discussion:
 ---
 
 # A lore-native AWS client for DynamoDB and S3

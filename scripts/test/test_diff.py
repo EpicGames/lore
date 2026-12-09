@@ -586,7 +586,7 @@ def test_file_diff_blank_context_line_has_sentinel(new_lore_repo):
     """Blank context lines must be emitted as " \\n" (leading-space sentinel),
     not a bare "\\n". Standard unified-diff parsers require every hunk-body line
     to begin with ' ', '+', '-', or '\\'; a bare blank line makes them under-count
-    rows so downstream line numbers drift. Regression for CROWD CR-1860."""
+    rows so downstream line numbers drift."""
     repo: Lore = new_lore_repo()
 
     test_file = "blank_ctx.txt"

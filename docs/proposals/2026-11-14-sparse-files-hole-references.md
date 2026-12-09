@@ -6,7 +6,7 @@ authors:
 status: Accepted
 created: 2026-11-14
 updated: 2026-11-17
-discussion: https://web.lore.internal.epicgames.net/Epic/Lore/change-request/1300
+discussion:
 ---
 
 # Hole references for sparse files in fragment lists

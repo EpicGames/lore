@@ -6,7 +6,7 @@ authors:
 status: Approved
 created: 2026-04-27
 updated: 2026-04-28
-discussion: https://crowd.urc.internal.epicgames.net/Epic/URC/change-request/1684
+discussion:
 ---
 
 # Lore Enhancement Proposals

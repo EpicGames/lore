@@ -6,7 +6,7 @@ authors:
 status: Accepted
 created: 2026-10-12
 updated: 2026-11-08
-discussion: https://crowd.urc.internal.epicgames.net/Epic/Lore/change-request/1165
+discussion:
 ---
 
 # A machine-level Lore server for containers

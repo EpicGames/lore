@@ -6,7 +6,7 @@ authors:
 status: Accepted
 created: 2026-05-14
 updated: 2026-11-20
-discussion: change-request/360
+discussion:
 ---
 
 # Low-Level Memory-Based Revision Control API
@@ -370,6 +370,6 @@ The costs were weighed and accepted: a commit blocks every other call on its han
 
 ### Amendment (2026-11-20): Committing with a second parent
 
-**Status:** Accepted. Proposed and accepted in change-request/1400, which implements it.
+**Status:** Accepted.
 
 **Why.** A mirror of a Subversion repository built on this API records each revision in which Subversion merged one line into another as a revision with two parents. It holds the merged tree already, so it needs `lore_revision_tree_commit` to take a second parent rather than a verb that merges, which would also have to report conflicts.
