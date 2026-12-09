@@ -1326,6 +1326,7 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
 }
 
 pub fn handle_revision_amend(globals: LoreGlobalArgs, args: &RevisionAmendArgs) -> u8 {
+    let dry_run = globals.dry_run();
     let histogram = Arc::new(Mutex::new(ChunkSizeHistogram::default()));
 
     let amend_args = LoreRevisionAmendArgs {
@@ -1359,6 +1360,10 @@ pub fn handle_revision_amend(globals: LoreGlobalArgs, args: &RevisionAmendArgs) 
             .with_defaults(),
     ));
 
+    if dry_run && !formatted {
+        println!("Previewing amend of the current revision");
+    }
+
     let amend_result = run_command(globals.clone(), amend_args.into(), callback) as u8;
 
     // If the revision amend returned an error then don't bother resolving usernames
@@ -1374,7 +1379,16 @@ pub fn handle_revision_amend(globals: LoreGlobalArgs, args: &RevisionAmendArgs) 
     let describe_entry_data = amended_entry_data.lock();
     for entry in describe_entry_data.iter() {
         entry.print_description(Some(&auth_data));
-        println!("{}Amend succeeded{}", CommonStyles::SUCCESS, anstyle::Reset);
+        println!(
+            "{}{}{}",
+            CommonStyles::SUCCESS,
+            if dry_run {
+                "Dry-run amend succeeded"
+            } else {
+                "Amend succeeded"
+            },
+            anstyle::Reset
+        );
         println!();
     }
 
