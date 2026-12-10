@@ -38,6 +38,7 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::protocol::RemoteFuture;
 use lore_revision::repository::MountKind;
 use lore_revision::repository::RemoteState;
+use lore_revision::repository::RemoteStatus;
 use lore_revision::repository::RepositoryConfig;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::test_util::context_with_state;
@@ -454,10 +455,24 @@ async fn a_reconnect_runs_in_the_context_that_armed_it() {
     ));
 }
 
-/// A context mounted on first use connects through its parent's remote only once it is used, and
-/// answers what its parent's connect answers.
-#[tokio::test]
-async fn a_context_mounted_on_first_use_connects_through_its_parent_when_used() {
+/// The context of a repository mounted as `mount` in `parent`, as a command builds it.
+async fn mounted_context(
+    parent: &RepositoryContext,
+    id: RepositoryId,
+    mount: MountKind,
+) -> Arc<RepositoryContext> {
+    match mount {
+        MountKind::Link => parent.to_link_context(id).await,
+        MountKind::Layer => parent.to_layer_context(id).await,
+    }
+}
+
+/// A context `mount` builds from a parent whose connect is pending connects through that connect
+/// only once it is used, and answers what it answers.
+async fn assert_mounted_context_connects_through_its_parent_when_used<F>(mount: F)
+where
+    F: AsyncFnOnce(&RepositoryContext, RepositoryId) -> Arc<RepositoryContext>,
+{
     LORE_CONTEXT
         .scope(setup_test_execution(), async {
             let polled = Arc::new(AtomicBool::new(false));
@@ -472,19 +487,84 @@ async fn a_context_mounted_on_first_use_connects_through_its_parent_when_used() 
             };
             let parent = context_with_state(RemoteState::Pending(connect)).await;
 
-            let linked = parent
-                .to_mounted_context_on_first_use(RepositoryId::from([4; 16]), MountKind::Link);
+            let mounted = mount(&parent, RepositoryId::from([4; 16])).await;
             tokio::task::yield_now().await;
-            let unused = polled.load(Ordering::SeqCst);
-            let remote = linked.remote().await;
+            let polled_before_use = polled.load(Ordering::SeqCst);
+            let remote = mounted.remote().await;
 
             assert!(
-                !unused,
+                !polled_before_use,
                 "the parent's connect is not polled before the context is used"
             );
             assert!(matches!(remote, Err(ProtocolError::Disconnected(_))));
         })
         .await;
+}
+
+#[tokio::test]
+async fn a_context_mounted_on_first_use_connects_through_its_parent_when_used() {
+    assert_mounted_context_connects_through_its_parent_when_used(async |parent, id| {
+        parent.to_mounted_context_on_first_use(id, MountKind::Link)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_link_context_does_not_poll_its_parents_connect_until_used() {
+    assert_mounted_context_connects_through_its_parent_when_used(async |parent, id| {
+        mounted_context(parent, id, MountKind::Link).await
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_layer_context_does_not_poll_its_parents_connect_until_used() {
+    assert_mounted_context_connects_through_its_parent_when_used(async |parent, id| {
+        mounted_context(parent, id, MountKind::Layer).await
+    })
+    .await;
+}
+
+/// A parent with no remote gives mounted contexts with none, which answer offline at once.
+#[tokio::test]
+async fn a_link_context_of_an_offline_parent_is_offline() {
+    let parent = context_with_state(RemoteState::Offline).await;
+    for mount in [MountKind::Link, MountKind::Layer] {
+        let mounted = mounted_context(&parent, RepositoryId::from([4; 16]), mount).await;
+
+        assert!(mounted.is_offline());
+        assert!(matches!(
+            mounted.remote_status().await,
+            RemoteStatus::Offline
+        ));
+    }
+}
+
+/// A parent whose connect failed gives mounted contexts that report the same failure.
+#[tokio::test]
+async fn a_link_context_of_a_failed_parent_has_failed() {
+    let parent = context_with_state(RemoteState::Failed(disconnected())).await;
+    for mount in [MountKind::Link, MountKind::Layer] {
+        let mounted = mounted_context(&parent, RepositoryId::from([4; 16]), mount).await;
+
+        assert!(matches!(
+            mounted.remote_status().await,
+            RemoteStatus::Failed(ProtocolError::Disconnected(_))
+        ));
+    }
+}
+
+/// A connected parent's connection serves mounted contexts at once.
+#[tokio::test]
+async fn a_link_context_of_a_connected_parent_shares_its_connection() {
+    let connection = Connection::detached(Vec::new());
+    let parent = context_with_state(RemoteState::Connected(connection.clone())).await;
+    for mount in [MountKind::Link, MountKind::Layer] {
+        let mounted = mounted_context(&parent, RepositoryId::from([4; 16]), mount).await;
+
+        let remote = mounted.remote().await.expect("the parent is connected");
+        assert!(Arc::ptr_eq(&remote, &connection));
+    }
 }
 
 /// A caller that awaited a connect which failed leaves the connect armed in its place since as it

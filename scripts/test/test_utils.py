@@ -90,11 +90,11 @@ def unstaged_actions(repo: "Lore", path: str) -> list[tuple[str, str]]:
     return [(entry["path"], entry["action"]) for entry in unstaged_entries(repo, path)]
 
 
-def status_paths(repo: "Lore", flag: str) -> list[str]:
+def status_paths(repo: "Lore", flag: str, offline: bool = False) -> list[str]:
     """The paths `status` reports with `flag` set, sorted."""
     return sorted(
         entry["path"]
-        for entry in parse_status_json(repo.status(json=True))
+        for entry in parse_status_json(repo.status(json=True, offline=offline))
         if entry.get(flag)
     )
 

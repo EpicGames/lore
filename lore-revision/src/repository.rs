@@ -1024,9 +1024,9 @@ impl RepositoryContext {
     /// modified-time keys answer for. A path within the mounted tree is derived from its node
     /// by [`State::node_path`](crate::state::State::node_path).
     ///
-    /// Takes the remote state already resolved or armed rather than awaiting a connect here, and
-    /// its callers await inline rather than through a shared `async fn`. Either would nest one
-    /// future inside another, and `to_link_context` is awaited on every link the read paths cross.
+    /// Takes the remote state already resolved or armed rather than awaiting a connect here, which
+    /// would nest one future inside another, and `to_link_context` is awaited on every link the
+    /// read paths cross.
     fn mounted(&self, id: RepositoryId, mount: MountKind, remote: RemoteState) -> Self {
         RepositoryContext {
             id,
@@ -1237,9 +1237,8 @@ impl RepositoryContext {
         *self.lazy_session.write() = None;
     }
 
-    /// This context aimed at the repository mounted at `id` as `mount`, as
-    /// [`Self::to_link_context`] and [`Self::to_layer_context`] make it, but connected through
-    /// this context's remote at its first use rather than now.
+    /// This context aimed at the repository mounted at `id` as `mount`, connected through this
+    /// context's remote at its first use, whatever that remote has settled on by then.
     #[lore_macro::test_pub]
     pub(crate) fn to_mounted_context_on_first_use(
         &self,
@@ -1654,14 +1653,10 @@ impl RepositoryContext {
         }
     }
 
-    /// This context aimed at the repository a link mounts. See [`Self::mounted`].
+    /// This context aimed at the repository a link mounts. See [`Self::to_mounted_context`].
+    #[allow(clippy::unused_async)]
     pub async fn to_link_context(&self, id: RepositoryId) -> Arc<Self> {
-        let remote = self.remote().await;
-        let remote = match remote {
-            Ok(remote) => remote.connect_module(id).await,
-            Err(err) => Err(err),
-        };
-        Arc::new(self.mounted(id, MountKind::Link, RemoteState::from_result(remote)))
+        self.to_mounted_context(id, MountKind::Link)
     }
 
     /// This context aimed at the repository a link mounts, reading only what the instance holds:
@@ -1672,13 +1667,23 @@ impl RepositoryContext {
 
     /// This context aimed at the repository a layer draws from, as
     /// [`Self::to_link_context`] does for a link.
+    #[allow(clippy::unused_async)]
     pub async fn to_layer_context(&self, id: RepositoryId) -> Arc<Self> {
-        let remote = self.remote().await;
-        let remote = match remote {
-            Ok(remote) => remote.connect_module(id).await,
-            Err(err) => Err(err),
+        self.to_mounted_context(id, MountKind::Layer)
+    }
+
+    /// Takes a settled parent state at once, so local work never waits on a connect. A connection
+    /// serves every repository on its server, so a connected parent's serves the mounted one.
+    fn to_mounted_context(&self, id: RepositoryId, mount: MountKind) -> Arc<Self> {
+        let settled = match self.remote.try_read().as_deref() {
+            Ok(state @ RemoteState::Connected(connection)) if !state.is_lost() => {
+                RemoteState::Connected(connection.clone())
+            }
+            Ok(RemoteState::Offline) => RemoteState::Offline,
+            Ok(RemoteState::Failed(error)) => RemoteState::Failed(error.clone()),
+            _ => return self.to_mounted_context_on_first_use(id, mount),
         };
-        Arc::new(self.mounted(id, MountKind::Layer, RemoteState::from_result(remote)))
+        Arc::new(self.mounted(id, mount, settled))
     }
 
     /// This context reading the same repository through `filter`, inheriting everything else as

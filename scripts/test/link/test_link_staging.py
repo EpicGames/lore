@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
+import functools
 import os
 import re
 import sys
@@ -20,6 +21,13 @@ from link_helpers import (
     replace_mount_with_a_file,
 )
 from lore_parsers import parse_status_json
+from lore_server import allocate_free_port, generate_server_config, launch_lore_server
+from test_branch_switch_reconnect import _force_kill_server
+from test_local_reads_skip_connect import (
+    LOCAL_READ_DEADLINE_S,
+    _silent_endpoint,
+    _timed,
+)
 from test_utils import (
     commit_unstaged_below_a_staged_deletion,
     has_staged_anchor,
@@ -1024,3 +1032,42 @@ def test_link_stage_error_case_of_targets_spelling_a_link_two_ways_fails(new_lor
         )
         assert read_text(parent_repo, "vendor/LIB/new.txt") == "new\n"
         assert read_text(parent_repo, DEFAULT_LINKED_FILE) == DEFAULT_LINKED_CONTENT
+
+
+@pytest.mark.smoke
+def test_link_stage_does_not_wait_on_the_remote(
+    request, tmp_path_factory, lore_server_executable_path, new_lore_repo
+):
+    """Against a remote that holds its port and never answers, a stage inside a link returns
+    within the deadline only if it never awaits the connect."""
+    port = allocate_free_port()
+    server_root, server_env = generate_server_config(
+        request,
+        tmp_path_factory,
+        {
+            "quic": port,
+            "grpc": port,
+            "http": allocate_free_port(),
+            "internal": allocate_free_port(),
+        },
+    )
+    server_proc, _server_log_path, server_log_fd = launch_lore_server(
+        server_root, server_env, lore_server_executable_path
+    )
+    try:
+        parent, _ = make_parent_with_link(
+            functools.partial(new_lore_repo, remote_url=f"lore://127.0.0.1:{port}/")
+        )
+    finally:
+        _force_kill_server(server_proc, server_log_fd)
+    files = {f"{DEFAULT_LINK_MOUNT}/file_{i}.txt": f"content {i}\n" for i in range(10)}
+    parent.write_files(files)
+
+    with _silent_endpoint(port):
+        _timed(
+            "stage inside a link",
+            LOCAL_READ_DEADLINE_S,
+            lambda: parent.stage(list(files)),
+        )
+
+    assert status_paths(parent, "flagStaged", offline=True) == sorted(files)
