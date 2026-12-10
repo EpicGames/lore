@@ -1465,9 +1465,14 @@ fn reset_info_total(count: &LoreFileResetCountData) -> u64 {
         + count.file_delete_count
 }
 
-fn reset_info_display(count: &LoreFileResetCountData) -> String {
+fn reset_info_display(count: &LoreFileResetCountData, dry_run: bool) -> String {
+    let (reset, deleted) = if dry_run {
+        ("Would reset", "would delete")
+    } else {
+        ("Reset", "deleted")
+    };
     format!(
-        "Reset {} ({} directories, {} files), deleted {} ({} directories, {} files)",
+        "{reset} {} ({} directories, {} files), {deleted} {} ({} directories, {} files)",
         count.directory_reset_count + count.file_reset_count,
         count.directory_reset_count,
         count.file_reset_count,
@@ -1483,18 +1488,22 @@ pub fn handle_file_reset(globals: LoreGlobalArgs, args: &FileResetArgs) -> u8 {
     // LoreFileResetCountData has no file_total field, so we use a spinner and
     // update the message on each Progress event via set_message.
     let bar = ProgressBar::new_spinner("Resetting...");
+    let dry_run = globals.dry_run();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::FileResetBegin(_) if dry_run => {}
             LoreEvent::FileResetBegin(_data) => {
                 println!("Resetting file system changes");
             }
             LoreEvent::FileResetProgress(data) => {
-                bar.set_message(reset_info_display(&data.count));
+                bar.set_message(reset_info_display(&data.count, dry_run));
             }
             LoreEvent::FileResetEnd(data) => {
                 if reset_info_total(&data.count) > 0 {
-                    println!("{}", reset_info_display(&data.count));
+                    println!("{}", reset_info_display(&data.count, dry_run));
+                } else if dry_run {
+                    println!("No files would be reset");
                 } else {
                     println!("No files reset");
                 }

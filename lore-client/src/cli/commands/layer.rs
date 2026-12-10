@@ -86,9 +86,22 @@ pub fn handle_layer_add(globals: LoreGlobalArgs, args: &LayerAddArgs) -> u8 {
 
     let start = std::time::Instant::now();
     let bar = ProgressBar::new_spinner("Cloning ...");
+    let dry_run = globals.dry_run();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::LayerAdd(data) if dry_run => {
+                println!(
+                    "{}Would add layer at {}{}",
+                    CommonStyles::SUCCESS,
+                    if data.target_path.is_empty() {
+                        "/"
+                    } else {
+                        data.target_path.as_str()
+                    },
+                    anstyle::Reset
+                );
+            }
             LoreEvent::LayerAdd(data) => {
                 println!(
                     "Clone layer in {}",
@@ -125,6 +138,7 @@ pub fn handle_layer_add(globals: LoreGlobalArgs, args: &LayerAddArgs) -> u8 {
                 );
                 println!("Layer cloned in {:.2}s", start.elapsed().as_secs_f32());
             }
+            LoreEvent::Complete(data) if data.status == 0 && dry_run => {}
             LoreEvent::Complete(data) => {
                 if data.status == 0 {
                     println!(
@@ -157,22 +171,28 @@ pub fn handle_layer_remove(globals: LoreGlobalArgs, args: &LayerRemoveArgs) -> u
         source_repository: LoreString::from(&args.source_repository),
         purge: args.purge.into(),
     };
+    let dry_run = globals.dry_run();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::LayerRemove(data) => {
+                let (removed, discarded, purged) = if dry_run {
+                    ("Would remove", "would be discarded", "would be purged")
+                } else {
+                    ("Removed", "discarded", "purged")
+                };
                 let mut suffix = String::new();
                 if data.forced != 0 && data.modified_count > 0 {
                     suffix.push_str(&format!(
-                        ", {} locally modified discarded",
+                        ", {} locally modified {discarded}",
                         data.modified_count
                     ));
                 }
                 if data.purged != 0 {
-                    suffix.push_str(", purged");
+                    suffix.push_str(&format!(", {purged}"));
                 }
                 println!(
-                    "Removed layer at {} ({} files, {} directories{})",
+                    "{removed} layer at {} ({} files, {} directories{})",
                     if data.target_path.is_empty() {
                         "/"
                     } else {
@@ -183,6 +203,7 @@ pub fn handle_layer_remove(globals: LoreGlobalArgs, args: &LayerRemoveArgs) -> u
                     suffix
                 );
             }
+            LoreEvent::Complete(data) if data.status == 0 && dry_run => {}
             LoreEvent::Complete(data) => {
                 if data.status == 0 {
                     println!(

@@ -1307,6 +1307,7 @@ pub fn handle_repository_verify_state(
     };
 
     let _spinner = ProgressBar::new_spinner("Verifying repository state...");
+    let dry_run = globals.dry_run();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
@@ -1314,8 +1315,9 @@ pub fn handle_repository_verify_state(
             LoreEvent::RepositoryVerifyStateEnd(data) => {
                 if data.healed_staged_state.is_zero() {
                     println!(
-                        "{}Verified repository state integrity{}",
+                        "{}Verified repository state integrity{}{}",
                         CommonStyles::SUCCESS,
+                        if dry_run { " (dry-run)" } else { "" },
                         anstyle::Reset
                     );
                 } else {

@@ -943,6 +943,7 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
     };
 
     let debug = progress_debug();
+    let dry_run = globals.dry_run();
     let progress_bar = ProgressBar::new(0);
     // Branches push at once, so the bar shows the fragments of every branch together.
     let fragments = Mutex::new(BTreeMap::<(Partition, Context), FragmentProgress>::new());
@@ -982,8 +983,9 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
                     }
                 } else if data.remote_history == 0 && main_branch_prints {
                     println!(
-                        "Local branch is {} revision(s) ahead of remote, pushing all revisions",
-                        data.local_history
+                        "Local branch is {} revision(s) ahead of remote, {} all revisions",
+                        data.local_history,
+                        if dry_run { "would push" } else { "pushing" }
                     );
                     if data.flag_link != 0 {
                         println!("Linked repository {}", data.repository);
@@ -1005,7 +1007,11 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
             }
             LoreEvent::BranchPushFragmentBegin(data) => {
                 if data.fragments > 0 {
-                    println!("Pushing {} fragment(s)", data.fragments);
+                    println!(
+                        "{} {} fragment(s)",
+                        if dry_run { "Would push" } else { "Pushing" },
+                        data.fragments
+                    );
                 }
                 show_fragments(
                     &|branch| branch.begin(data.fragments),
@@ -1048,13 +1054,14 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
             }
             LoreEvent::BranchPushBranchCreateBegin(data) => {
                 println!(
-                    "Creating branch {} at {}",
+                    "{} branch {} at {}",
+                    if dry_run { "Would create" } else { "Creating" },
                     name_of(data.repository, data.branch),
                     data.local_revision
                 );
             }
             LoreEvent::BranchPushRevisionPushBegin(data)
-                if data.local_revision != data.remote_revision => {
+                if !dry_run && data.local_revision != data.remote_revision => {
                     println!(
                         "Pushing {} to branch {}",
                         data.local_revision,
@@ -1078,7 +1085,8 @@ pub fn handle_branch_push(globals: LoreGlobalArgs, args: &BranchPushArgs) -> u8 
                     );
                 } else if data.old_remote_revision != data.new_remote_revision {
                     println!(
-                        "Pushed revision {} -> {} to branch {}",
+                        "{} revision {} -> {} to branch {}",
+                        if dry_run { "Would push" } else { "Pushed" },
                         data.new_remote_revision_number,
                         data.new_remote_revision,
                         name_of(data.repository, data.branch)

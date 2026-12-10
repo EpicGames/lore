@@ -127,13 +127,17 @@ fn handle_link_add(globals: LoreGlobalArgs, args: &LinkAddArgs) -> u8 {
 
     let start = std::time::Instant::now();
     let bar = ProgressBar::new_spinner("Cloning ...");
+    let dry_run = globals.dry_run();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::RepositoryCloneBegin(data) => {
                 println!(
-                    "Cloning repository {} branch {} into {}",
-                    data.repository, data.branch, data.path
+                    "{} repository {} branch {} into {}",
+                    if dry_run { "Would clone" } else { "Cloning" },
+                    data.repository,
+                    data.branch,
+                    data.path
                 );
             }
             LoreEvent::RepositoryCloneProgress(data) => {
@@ -146,6 +150,7 @@ fn handle_link_add(globals: LoreGlobalArgs, args: &LinkAddArgs) -> u8 {
                     &bar,
                 );
             }
+            LoreEvent::RepositoryCloneEnd(_) if dry_run => {}
             LoreEvent::RepositoryCloneEnd(data) => {
                 println!(
                     "Cloned {}/{} files ({}/{})",
@@ -155,6 +160,10 @@ fn handle_link_add(globals: LoreGlobalArgs, args: &LinkAddArgs) -> u8 {
                     crate::util::format_bytes_to_string(data.count.bytes_total),
                 );
                 println!("Cloned in {:.2}s", start.elapsed().as_secs_f32());
+            }
+            LoreEvent::LinkChange(data) if dry_run => {
+                print_link_dry_run("add", data);
+                print_link_pin(data);
             }
             LoreEvent::LinkChange(data) => {
                 println!(
@@ -187,9 +196,13 @@ fn handle_link_remove(globals: LoreGlobalArgs, args: &LinkRemoveArgs) -> u8 {
     let unlink_args = LoreLinkRemoveArgs {
         link_path: LoreString::from(&args.link_path),
     };
+    let dry_run = globals.dry_run();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::LinkChange(data) if dry_run => {
+                print_link_dry_run("remove", data);
+            }
             LoreEvent::LinkChange(data) => {
                 println!(
                     "{}Removed link and staged for commit{}",
@@ -472,6 +485,7 @@ fn handle_link_update(globals: LoreGlobalArgs, args: &LinkUpdateArgs) -> u8 {
     };
 
     let progress_bar = ProgressBar::new(0);
+    let dry_run = globals.dry_run();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
@@ -481,6 +495,9 @@ fn handle_link_update(globals: LoreGlobalArgs, args: &LinkUpdateArgs) -> u8 {
                         "{} is already up to date; not pinned",
                         data.link_path.as_str()
                     );
+                } else if dry_run {
+                    print_link_dry_run("update", data);
+                    print_link_pin(data);
                 } else {
                     println!(
                         "{}Updated link and staged for commit{}",
@@ -535,6 +552,15 @@ fn print_link_change(data: &LoreLinkChangeEventData) {
         data.action.as_string_short(),
         anstyle::Reset,
         link_path
+    );
+}
+
+fn print_link_dry_run(verb: &str, data: &LoreLinkChangeEventData) {
+    println!(
+        "{}Would {verb} link at {}/{}",
+        CommonStyles::SUCCESS,
+        data.link_path,
+        anstyle::Reset
     );
 }
 
