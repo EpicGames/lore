@@ -65,17 +65,10 @@ fn every_valid_name_survives_url_parsing() {
 
 #[test]
 fn rejected_names_are_the_ones_url_parsing_rewrites() {
-    // Each of these either loses the name or resolves to a different one.
+    // URL parsing rewrites each of these.
     // Tested because the parse_url logic dictates what kind of names we can allow.
     // If parse_url changes, the is_valid_name logic needs to be re-evaluated.
-    for (url_name, parsed_as) in [
-        (".", ""),
-        ("..", ""),
-        ("org/../other", "other"),
-        ("./repo", "repo"),
-        ("repo/", "repo"),
-        ("/repo/test//", "repo/test"),
-    ] {
+    for (url_name, parsed_as) in [("repo/", "repo"), ("/repo/test//", "repo/test")] {
         assert!(!is_valid_name(url_name), "{url_name} should be rejected");
         let parsed = parse_url(&format!("lores://host/{url_name}"), false)
             .map_or_default(|(_remote_url, name)| name);
@@ -115,4 +108,63 @@ fn accepts_urls_without_a_question_mark_or_hash() {
         parsed,
         Ok(("lores://host:41337".to_string(), "org/qname".to_string()))
     );
+}
+
+#[test]
+fn rejects_urls_with_a_dot_segment() {
+    for path in [
+        "../other",
+        "./repo",
+        "org/../other",
+        "org/./repo",
+        "org/..",
+        "org/.",
+        "org/repo/..",
+        "org/repo/../",
+        "org/%2e%2e/other",
+        "org/%2E%2E/other",
+        "org/.%2e/other",
+        "org/%2e./other",
+        "org/%2e/repo",
+        "org/%2E",
+    ] {
+        for allow_no_remote in [false, true] {
+            assert_rejected(&format!("lores://host:41337/{path}"), allow_no_remote);
+        }
+        assert_rejected(&format!("host/{path}"), false);
+    }
+    // The parser trims these, removes tabs and newlines, and splits on `\` for `https`. For
+    // `https` it also reads the host after `https:` with any number of `/` or `\`, so a later
+    // `://` is in the path.
+    for url in [
+        "https:/host/org/../x://",
+        "https:\\\\host\\org\\..\\x://y",
+        "lores://host/org/x/.. ",
+        "lores://host/org/x/..\u{1}",
+        " lores://host/org/../x",
+        "lores://host/org/.\t./x",
+        "lores://host/org/.\n/x",
+        "https://host/org/..\\other",
+        "https://host\\org\\..\\other",
+        "host/org/../a:/\t/x",
+        "host:/\t/../other",
+    ] {
+        assert_rejected(url, false);
+    }
+}
+
+#[test]
+fn accepts_dots_that_are_not_a_dot_segment() {
+    for name in [
+        "org/my.repo",
+        "org/..x",
+        "org/x..",
+        "org/.x/repo",
+        "org/%2e%2ex",
+    ] {
+        let parsed = parse_url(&format!("lores://host/{name}"), false)
+            .map(|(_remote_url, parsed)| parsed)
+            .map_err(|err| err.to_string());
+        assert_eq!(parsed, Ok(name.to_string()));
+    }
 }

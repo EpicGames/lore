@@ -3126,3 +3126,38 @@ async fn a_forced_clone_of_a_url_with_a_question_mark_keeps_the_existing_instanc
     );
     assert!(dot_lore.exists(), "the refused clone removed the instance");
 }
+
+/// A refused URL leaves the instance `--force` would replace in place.
+#[tokio::test]
+async fn a_forced_clone_of_a_url_with_a_dot_segment_keeps_the_existing_instance() {
+    let dir = TempDir::new("a-forced-clone-of-a-url-with-a-dot-segment-");
+    let dot_lore = dir.child(lore_revision::repository::DOT_LORE);
+    std::fs::create_dir(&dot_lore).expect("making the Lore directory");
+    let execution = test_execution_with(LoreGlobalArgs {
+        force: 1,
+        ..Default::default()
+    });
+
+    let result = LORE_CONTEXT
+        .scope(
+            execution,
+            Box::pin(clone(
+                "lores://host/other/../org/name",
+                "",
+                dir.path(),
+                None,
+                None,
+                None,
+                CloneOptions::default(),
+            )),
+        )
+        .await;
+
+    assert!(
+        result
+            .as_ref()
+            .is_err_and(|error| error.is_invalid_arguments()),
+        "{result:?}"
+    );
+    assert!(dot_lore.exists(), "the refused clone removed the instance");
+}
