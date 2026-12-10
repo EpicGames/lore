@@ -539,25 +539,13 @@ pub(crate) fn resolve_repository_path(globals: &mut LoreGlobalArgs) -> PathBuf {
     }
 }
 
-/// On `Err`, the error has already been dispatched to the callback.
-async fn prepare_repository_call(
-    mut globals: LoreGlobalArgs,
-    callback: LoreEventCallback,
-) -> Result<(PathBuf, Arc<ExecutionContext>), i32> {
-    let repository_path = resolve_repository_path(&mut globals);
-
-    let execution = setup_execution(globals, callback);
-
-    // Inside the call's scope, so the external root of a virtual instance is the one of the global
-    // data directory the call carries: a service relaying calls for another global data directory
-    // would otherwise look in its own.
-    let found = LORE_CONTEXT
-        .scope(execution.clone(), async {
-            get_dot_lore_path(&repository_path)
-        })
-        .await;
-    let failure = match found {
-        Ok(dotpath) if dotpath.is_dir() => return Ok((repository_path, execution)),
+/// The failure of a call on the repository at `repository_path` where it holds no Lore directory
+/// or its Lore directory can't be found, and `None` where it holds one. Call it inside the call's
+/// `LORE_CONTEXT` scope, which names the global data directory whose external root holds the Lore
+/// directory of a virtual instance.
+pub(crate) fn missing_repository(repository_path: &Path) -> Option<LoreErrorDetail> {
+    Some(match get_dot_lore_path(repository_path) {
+        Ok(dotpath) if dotpath.is_dir() => return None,
         Ok(_) if runs_during_external_root_move() => {
             LoreErrorDetail::from_error(&ServiceCallError::from(ServiceUnavailable {
                 reason: format!(
@@ -570,6 +558,28 @@ async fn prepare_repository_call(
             repository: repository_path.display().to_string(),
         })),
         Err(err) => LoreErrorDetail::from_error(&err),
+    })
+}
+
+/// On `Err`, the error has already been dispatched to the callback.
+async fn prepare_repository_call(
+    mut globals: LoreGlobalArgs,
+    callback: LoreEventCallback,
+) -> Result<(PathBuf, Arc<ExecutionContext>), i32> {
+    let repository_path = resolve_repository_path(&mut globals);
+
+    let execution = setup_execution(globals, callback);
+
+    // Inside the call's scope, so the external root of a virtual instance is the one of the global
+    // data directory the call carries: a service relaying calls for another global data directory
+    // would otherwise look in its own.
+    let missing = LORE_CONTEXT
+        .scope(execution.clone(), async {
+            missing_repository(&repository_path)
+        })
+        .await;
+    let Some(failure) = missing else {
+        return Ok((repository_path, execution));
     };
     // A pre-command failure reports the same status, return value, and
     // detail as a command failure. Complete inside the execution scope so

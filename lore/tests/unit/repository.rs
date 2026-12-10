@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MIT
 use lore::interface::LoreString;
 use lore::repository::LoreRepositoryDeleteArgs;
+use lore::repository::LoreRepositoryInfoArgs;
 use lore::repository::LoreRepositoryRenameArgs;
 use lore_base::error::NoRemote;
+use lore_base::error::RepositoryNotFound;
 use lore_error_set::FfiError;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::repository::VfsType;
@@ -63,4 +65,30 @@ async fn offline_delete_and_rename_are_no_remote() {
 
     assert_eq!(deleted, NoRemote.ffi_code(), "delete");
     assert_eq!(renamed, NoRemote.ffi_code(), "rename");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn info_outside_a_repository_is_repository_not_found() {
+    let dir = lore_base::test_util::TempDir::new("lore-info-outside-a-repository-");
+    let expected = RepositoryNotFound {
+        repository: String::new(),
+    }
+    .ffi_code();
+
+    for (local, url) in [(0, ""), (1, ""), (1, "lores://host/repo")] {
+        let status = lore::repository::info(
+            LoreGlobalArgs {
+                repository_path: dir.path().into(),
+                local,
+                ..Default::default()
+            },
+            LoreRepositoryInfoArgs {
+                repository_url: url.into(),
+            },
+            None,
+        )
+        .await;
+
+        assert_eq!(status, expected, "local {local}, url {url:?}");
+    }
 }
