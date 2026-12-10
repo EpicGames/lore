@@ -788,7 +788,7 @@ mod pass_through_hasher {
 
     #[test]
     fn a_u64_key_hashes_to_itself() {
-        let key = 0x0123_4567_89ab_cdef_u64;
+        let key = 0x0123_4567_89ab_cdef_u64; // gitleaks:allow
         assert_eq!(
             BuildHasherDefault::<PassThroughHasher>::default().hash_one(key),
             key

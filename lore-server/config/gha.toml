@@ -19,7 +19,7 @@ enabled = true
 verify_client_certs = false
 
 [server.http]
-presigned_url_hmac_key = "32d0bd7711276da5a4d73e1211ba3884ad1819aa0b4727b8ee5d695e9c3199de"
+presigned_url_hmac_key = "32d0bd7711276da5a4d73e1211ba3884ad1819aa0b4727b8ee5d695e9c3199de" # gitleaks:allow
 
 # =============================================================================
 # Store Configuration

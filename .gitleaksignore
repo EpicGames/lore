@@ -1,0 +1,3 @@
+lore-server/src/protocol/test_data/test_client_key.pem:private-key:1
+lore-server/src/protocol/test_data/test_key.pem:private-key:1
+lore-server/src/protocol/test_data/untrusted_key.pem:private-key:1
