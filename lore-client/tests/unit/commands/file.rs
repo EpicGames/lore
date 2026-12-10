@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -453,29 +452,6 @@ fn authors_are_resolved_in_one_call_with_the_distinct_ids() {
         calls.into_inner(),
         vec![vec!["first-id".to_string(), "second-id".to_string()]]
     );
-}
-
-/// With no author to name, the auth service is not asked: asked for no
-/// identities, it answers with the local user instead.
-#[test]
-fn rows_without_an_author_do_not_ask_for_names() {
-    let ranges = [
-        range(1, 7, 1, 1, LoreFileAuditOutcome::Attributed),
-        range(1, 8, 2, 2, LoreFileAuditOutcome::Attributed),
-        range(1, 0, 3, 3, LoreFileAuditOutcome::Uncommitted),
-    ];
-
-    let asked = Cell::new(false);
-    audit_rows(
-        &ranges,
-        |_repository, revision| (revision == Hash::from([7; 32])).then(AuditAttribution::default),
-        |_ids| {
-            asked.set(true);
-            HashMap::new()
-        },
-    );
-
-    assert!(!asked.get());
 }
 
 /// A row whose revision could not be read keeps its placeholders while the

@@ -4,9 +4,11 @@ import logging
 import time
 
 import pytest
+from lore_ffi import DISCONNECTED
+from lore_parsers import parse_jsonl
+from test_json_output import completed, json_events, run_json
 
 from lore import Lore
-from lore_parsers import parse_jsonl
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,59 @@ def test_history(new_lore_repo):
     assert clone.history(1, "main@head", remote=True)[0].revision == "6"
     assert clone.history(1, "main@head", local=True)[0].revision == "11"
     assert clone.history(1, "main@head")[0].revision == "11"
+
+
+def _history_json(
+    repo: Lore, *flags: str, history_args: tuple[str, ...] = ()
+) -> tuple[int, list[dict]]:
+    """Exit status and events of `lore history --json` with the global `flags`."""
+    result = run_json(repo, [*flags, "history", *history_args])
+    return result.returncode, json_events(result)
+
+
+def _history_entries(events: list[dict]) -> list[dict]:
+    return [event for event in events if event["tagName"] == "revisionHistoryEntry"]
+
+
+def _assert_one_result(returncode: int, events: list[dict], status: int):
+    """`events` end in one complete event of `status`, the exit status."""
+    assert completed(events) == [status], events
+    assert events[-1]["tagName"] == "complete", events
+    assert returncode == status, events
+
+
+@pytest.mark.smoke
+def test_history_reports_one_result(new_lore_repo):
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("First", {"one.txt": "one"})
+
+    for flags in ((), ("--remote",)):
+        returncode, events = _history_json(repo, *flags)
+        _assert_one_result(returncode, events, 0)
+        assert len(_history_entries(events)) == 1, events
+
+
+@pytest.mark.smoke
+def test_history_with_server_unreachable(new_lore_repo):
+    """With nothing listening at the remote, `--remote` fails as disconnected and the
+    local history lists the local revisions as its only result."""
+    # Nothing listens on port 1, so the connection is refused rather than
+    # left to time out.
+    repo: Lore = new_lore_repo(remote_url="lore://127.0.0.1:1/", create_repo=False)
+    repo.repository_create(offline=True)
+    with repo.open_file("d.txt", "w+") as output_file:
+        output_file.write("d1\n")
+    repo.stage(scan=True)
+    repo.commit(local=True)
+
+    for history_args in ((), ("--branch", "main"), ("--revision", "main@1")):
+        returncode, events = _history_json(repo, "--remote", history_args=history_args)
+        _assert_one_result(returncode, events, DISCONNECTED)
+        assert not _history_entries(events), events
+
+    returncode, events = _history_json(repo)
+    _assert_one_result(returncode, events, 0)
+    assert len(_history_entries(events)) == 1, events
 
 
 @pytest.mark.smoke
@@ -376,7 +431,9 @@ def test_file_history_move_entry_carries_the_source_path(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_file_history_of_a_file_a_merge_brings_in_shows_the_merged_branch(new_lore_repo):
+def test_file_history_of_a_file_a_merge_brings_in_shows_the_merged_branch(
+    new_lore_repo,
+):
     """A file another branch added and `lore branch merge` brings in has its history on that
     branch: the revision that added it, and not the merge revision, which records the file as
     merged. A revision committed on the merge revision keeps that history."""
@@ -395,16 +452,22 @@ def test_file_history_of_a_file_a_merge_brings_in_shows_the_merged_branch(new_lo
     entries = parse_jsonl(
         repo.file_history("feature.txt", json=True, offline=True), "fileHistory"
     )
-    assert [(entry["revision"], entry["action"]) for entry in entries] == expected, entries
+    assert [(entry["revision"], entry["action"]) for entry in entries] == expected, (
+        entries
+    )
     repo.write_commit_push("Change main again", {"base.txt": "next\n"}, offline=True)
     entries = parse_jsonl(
         repo.file_history("feature.txt", json=True, offline=True), "fileHistory"
     )
-    assert [(entry["revision"], entry["action"]) for entry in entries] == expected, entries
+    assert [(entry["revision"], entry["action"]) for entry in entries] == expected, (
+        entries
+    )
 
 
 @pytest.mark.smoke
-def test_file_history_of_a_file_a_cherry_pick_adds_starts_at_the_cherry_pick(new_lore_repo):
+def test_file_history_of_a_file_a_cherry_pick_adds_starts_at_the_cherry_pick(
+    new_lore_repo,
+):
     """A file `lore revision cherry-pick` adds has no history before the revision it commits,
     though the revision records the add as merged: its history is that revision's add."""
     repo: Lore = new_lore_repo()
@@ -436,7 +499,9 @@ def _delete_a_file_with_history(repo: Lore) -> None:
 
 
 @pytest.mark.smoke
-def test_file_history_of_a_merged_file_in_a_reused_slot_shows_its_own_history(new_lore_repo):
+def test_file_history_of_a_merged_file_in_a_reused_slot_shows_its_own_history(
+    new_lore_repo,
+):
     """A file `lore branch merge` brings in, in a node slot a deleted file freed, has the history of
     the merged branch, and none of the deleted file's, at the merge revision and at a revision
     committed on it."""
@@ -458,7 +523,9 @@ def test_file_history_of_a_merged_file_in_a_reused_slot_shows_its_own_history(ne
             (added, "add")
         ], entries
         if next_content:
-            repo.write_commit_push("Change main again", {"base.txt": next_content}, offline=True)
+            repo.write_commit_push(
+                "Change main again", {"base.txt": next_content}, offline=True
+            )
 
 
 @pytest.mark.smoke

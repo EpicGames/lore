@@ -69,6 +69,7 @@ use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::revision::ResolveSearchLocation;
+use lore_revision::revision::history::require_remote_latest;
 use lore_revision::revision::restore::RestoreOptions;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
@@ -639,6 +640,61 @@ async fn a_remote_latest_query_tells_a_missing_branch_from_a_failed_query() {
             .await
             .expect_err("a failed query is no missing branch");
         assert!(failed.is_disconnected(), "{failed}");
+    }))
+    .await;
+}
+
+/// The remote latest a history of remote data starts from reads only the remote's not-found as no
+/// history, and fails where the remote can't be reached or queried.
+#[tokio::test]
+async fn a_remote_history_start_fails_where_the_remote_fails() {
+    Box::pin(with_execution(async {
+        let repository = RepositoryId::from(uuid::Uuid::now_v7());
+        let latest = Hash::from([7; 32]);
+        let start = async |remote| {
+            let context = context_with_remote(repository, remote).await;
+            require_remote_latest(context, BranchId::default()).await
+        };
+        let answering = |answer| {
+            RemoteState::Connected(Connection::detached_revision(
+                Vec::new(),
+                Ok(()),
+                repository,
+                Arc::new(RefusingRevision {
+                    answer,
+                    ..RefusingRevision::default()
+                }),
+            ))
+        };
+
+        assert_eq!(
+            start(answering(BranchQueryAnswer::Latest(latest)))
+                .await
+                .unwrap(),
+            latest
+        );
+        assert!(
+            start(answering(BranchQueryAnswer::NotFound))
+                .await
+                .unwrap()
+                .is_zero()
+        );
+        let lost = start(answering(BranchQueryAnswer::Disconnected))
+            .await
+            .expect_err("a lost connection is no missing branch");
+        assert!(lost.is_disconnected(), "{lost}");
+        let refused = start(answering(BranchQueryAnswer::Refusal))
+            .await
+            .expect_err("a refusal is no missing branch");
+        assert!(lore_base::error::is_refusal(&refused), "{refused}");
+        let unreachable = start(RemoteState::Failed(ProtocolError::from(Disconnected)))
+            .await
+            .expect_err("an unreachable remote is no missing branch");
+        assert!(unreachable.is_disconnected(), "{unreachable}");
+        let unconfigured = start(RemoteState::Offline)
+            .await
+            .expect_err("a repository with no remote has no remote history");
+        assert!(unconfigured.is_no_remote(), "{unconfigured}");
     }))
     .await;
 }

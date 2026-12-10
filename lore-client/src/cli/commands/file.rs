@@ -1793,11 +1793,7 @@ fn audit_rows(
         .into_iter()
         .map(LoreString::from)
         .collect();
-    let names = if authors.is_empty() {
-        HashMap::new()
-    } else {
-        resolve_names(authors)
-    };
+    let names = resolve_names(authors);
 
     ranges
         .iter()

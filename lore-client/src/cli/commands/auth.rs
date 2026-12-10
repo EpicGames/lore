@@ -590,6 +590,10 @@ fn resolve_user_ids_with(
     user_ids: Vec<LoreString>,
     run: impl FnOnce(LoreGlobalArgs, LoreAuthUserInfoArgs, lore::interface::LoreEventCallback) -> i32,
 ) -> HashMap<String, String> {
+    // The library reads an empty list as a request for the current user.
+    if user_ids.is_empty() {
+        return HashMap::default();
+    }
     let auth_args = LoreAuthUserInfoArgs {
         user_ids: LoreArray::from_vec(user_ids),
     };
