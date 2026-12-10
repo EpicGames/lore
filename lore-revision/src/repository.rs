@@ -2259,7 +2259,11 @@ pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), R
     if allow_no_remote && !url.contains("://") {
         return Ok((String::default(), url.to_string()));
     }
-    let parsed = lore_transport::parse_remote_url(url).internal("Invalid URL")?;
+    let parsed = lore_transport::parse_remote_url(url).map_err(|err| {
+        RepositoryError::from(InvalidArguments {
+            reason: format!("Invalid URL: {err}"),
+        })
+    })?;
     let separator = parsed
         .query()
         .map(|_| '?')
@@ -2281,12 +2285,10 @@ pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), R
         }));
     }
     let protocol = parsed.scheme();
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| RepositoryError::internal("Invalid URL"))?;
+    let host = parsed.host_str().ok_or_else(invalid_url)?;
     let name = parsed.path().trim_matches('/');
     if name.is_empty() {
-        return Err(RepositoryError::internal("Invalid URL"));
+        return Err(invalid_url());
     }
 
     let mut remote_url = protocol.to_string();
@@ -2297,6 +2299,12 @@ pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), R
     }
 
     Ok((remote_url, name.to_string()))
+}
+
+fn invalid_url() -> RepositoryError {
+    RepositoryError::from(InvalidArguments {
+        reason: "Invalid URL".to_string(),
+    })
 }
 
 /// The first `.` or `..` segment, plain or with `%2e`, in the path of `url` as given.

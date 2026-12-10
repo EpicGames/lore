@@ -102,6 +102,31 @@ fn assert_rejected(url: &str, allow_no_remote: bool) {
 }
 
 #[test]
+fn rejects_urls_that_do_not_parse() {
+    for url in ["lores://host:99999/qname", "lores://[::1/qname"] {
+        for allow_no_remote in [false, true] {
+            assert_rejected(url, allow_no_remote);
+        }
+    }
+}
+
+#[test]
+fn rejects_urls_without_a_host() {
+    for allow_no_remote in [false, true] {
+        assert_rejected("lore:///qname", allow_no_remote);
+    }
+}
+
+#[test]
+fn rejects_urls_without_a_name() {
+    for url in ["lores://host/", "lores://host", "lores://host:41337//"] {
+        for allow_no_remote in [false, true] {
+            assert_rejected(url, allow_no_remote);
+        }
+    }
+}
+
+#[test]
 fn accepts_urls_without_a_question_mark_or_hash() {
     let parsed = parse_url("lores://host:41337/org/qname", false).map_err(|err| err.to_string());
     assert_eq!(
