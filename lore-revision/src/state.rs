@@ -6246,12 +6246,8 @@ impl State {
             }
             Stop::Link(link) => link,
         };
-        if !repository.can_read_link(link.repository) {
-            lore_debug!(
-                "Path resolution stops at unauthorized repository {}",
-                link.repository,
-            );
-            return futures::future::Either::Left(std::future::ready(Err(NodeNotFound.into())));
+        if let Err(err) = ensure_link_readable(&repository, link.repository) {
+            return futures::future::Either::Left(std::future::ready(Err(err)));
         }
         let rest = path.get(stop.length + 1..).unwrap_or_default();
         futures::future::Either::Right(async move {
@@ -8436,13 +8432,14 @@ pub fn no_link_traversal() -> CanReadRepository {
     Arc::new(|_| false)
 }
 
-/// Maximum number of link hops a tree walk follows before giving up. Bounds
+/// Maximum number of link hops a tree walk follows before giving up, its path included. Bounds
 /// both unbounded link chains and link cycles so a walk terminates.
 pub const MAX_LINK_DEPTH: usize = 8;
 
 /// The entries of the tree of `state` below `path`, `max_depth` levels deep or all of them for 0,
-/// descending the links the link read policy of `repository` admits. With `include_last_revision`,
-/// each entry is attributed to the revision that last changed it.
+/// descending the links the link read policy of `repository` admits. A `path` naming a link mount
+/// lists the tree it mounts. With `include_last_revision`, each entry is attributed to the revision
+/// that last changed it.
 pub async fn gather_tree_paths(
     state: Arc<State>,
     repository: Arc<RepositoryContext>,
@@ -8450,21 +8447,15 @@ pub async fn gather_tree_paths(
     max_depth: usize,
     include_last_revision: bool,
 ) -> Result<TreeWalk, StateError> {
-    let (walk_state, walk_repository, parent_node_id, starts_linked) = if path.is_empty() {
-        (state, repository, ROOT_NODE, false)
+    let own_id = repository.id;
+    let (walk_state, walk_repository, parent_node_id, link_depth) = if path.is_empty() {
+        (state, repository, ROOT_NODE, 0)
     } else {
-        let found = state.locate_node(repository.clone(), path.as_str()).await?;
-        if !found.is_valid() {
-            return Err(NodeNotFound.into());
-        }
-        let own_id = repository.id;
-        let (node, (walk_repository, walk_state)) = found.held((repository, state)).into_parts();
-        let starts_linked = walk_repository.id != own_id;
-        (walk_state, walk_repository, node, starts_linked)
+        locate_walk_root(state, repository, path.as_str()).await?
     };
 
     let mut walk = TreeWalk::default();
-    if starts_linked {
+    if walk_repository.id != own_id {
         walk.enter_repository(walk_repository.id);
     }
     enumerate_children(
@@ -8474,7 +8465,7 @@ pub async fn gather_tree_paths(
         path,
         0,
         max_depth,
-        0,
+        link_depth,
         &mut walk,
         include_last_revision,
     )
@@ -8484,6 +8475,53 @@ pub async fn gather_tree_paths(
     check_cancelled()?;
     walk.indices = HashMap::new();
     Ok(walk)
+}
+
+/// The node `path` names below the root of `state`, with the state and context holding it and the
+/// number of links crossed to reach it, read through each link the path crosses or ends at, so a
+/// mount names the tree it mounts. A link the link read policy of `repository` denies, whose
+/// linked state is absent, or past [`MAX_LINK_DEPTH`] links, where a walk from the root does not
+/// descend, resolves to nothing.
+async fn locate_walk_root(
+    mut state: Arc<State>,
+    mut repository: Arc<RepositoryContext>,
+    mut path: &str,
+) -> Result<(Arc<State>, Arc<RepositoryContext>, NodeID, usize), StateError> {
+    let mut root = ROOT_NODE;
+    let mut link_depth = 0;
+    loop {
+        check_cancelled()?;
+        let stop = state
+            .find_to_link::<true>(&repository, root, path, true)
+            .await?;
+        let link = match stop.at {
+            Stop::End if stop.node.is_valid_or_root_node_id() => {
+                return Ok((state, repository, stop.node, link_depth));
+            }
+            Stop::End | Stop::Missing => return Err(NodeNotFound.into()),
+            Stop::Link(link) => link,
+        };
+        if link_depth == MAX_LINK_DEPTH {
+            return Err(NodeNotFound.into());
+        }
+        ensure_link_readable(&repository, link.repository)?;
+        (repository, state) = link.open(&repository).await.map_err(|err| {
+            if !is_absent(&err) {
+                return err;
+            }
+            lore_debug!(
+                "Path resolution stops at absent linked state {} @ {}: {err}",
+                link.repository,
+                link.revision,
+            );
+            StateError::NodeNotFound(
+                NodeNotFound.chain_err_from(err, "opening the linked state a path crosses"),
+            )
+        })?;
+        link_depth += 1;
+        root = link.node;
+        path = path.get(stop.length + 1..).unwrap_or_default();
+    }
 }
 
 /// Walks the children of directory `parent_node_id` of `state` into `walk`. With
@@ -8558,11 +8596,7 @@ fn skip_linked_subtree(
 ) -> Result<(), StateError> {
     match err {
         StateErrors::SlowDown(_) | StateErrors::Cancelled(_) => return Err(err),
-        StateErrors::NotFound(_)
-        | StateErrors::NodeNotFound(_)
-        | StateErrors::LinkNotFound(_)
-        | StateErrors::RevisionNotFound(_)
-        | StateErrors::AddressNotFound(_) => {
+        _ if is_absent(&err) => {
             lore_debug!("{prefix} at {repository} @ {revision}: {err}");
         }
         _ => {
@@ -8573,6 +8607,18 @@ fn skip_linked_subtree(
         failures.failed(err);
     }
     Ok(())
+}
+
+/// Whether `err` says what was read is not there.
+fn is_absent(err: &StateError) -> bool {
+    matches!(
+        err,
+        StateErrors::NotFound(_)
+            | StateErrors::NodeNotFound(_)
+            | StateErrors::LinkNotFound(_)
+            | StateErrors::RevisionNotFound(_)
+            | StateErrors::AddressNotFound(_)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9157,6 +9203,19 @@ pub async fn whole_move(change: &NodeChange) -> Result<Option<NodeChange>, State
         FileAction::Delete => moved(change.from.clone(), other),
         _ => moved(other, change.to.clone()),
     }))
+}
+
+/// Path resolution stops at a link into `linked` that the link read policy of `repository` denies,
+/// as at a path that names nothing.
+fn ensure_link_readable(
+    repository: &RepositoryContext,
+    linked: RepositoryId,
+) -> Result<(), StateError> {
+    if repository.can_read_link(linked) {
+        return Ok(());
+    }
+    lore_debug!("Path resolution stops at unauthorized repository {linked}");
+    Err(NodeNotFound.into())
 }
 
 /// Where a walk of a path stops, as [`State::find_to_link`] answers it: at `node`, which the

@@ -542,6 +542,44 @@ def test_thin_client_tree_discriminates_tracking_from_pinned(
 
 
 @pytest.mark.smoke
+def test_thin_client_tree_at_a_mount_lists_what_the_root_lists_below_it(
+    new_lore_repo, lore_grpc_target
+):
+    """A tree scoped to a mount, of a whole linked repository or of a folder
+    in it, lists the linked entries the tree from the root lists below that
+    mount, in the linked repository's partition."""
+    files = {"inner.txt": "inner\n", "dir/deep.txt": "deep\n"}
+    whole = make_repo(new_lore_repo, files)
+    folder = make_repo(new_lore_repo, files)
+    repo = make_repo(new_lore_repo, {"own.txt": "own\n"})
+    repo.link_add("vendor/lib", whole.get_id(), "/")
+    repo.link_add("vendor/sub", folder.get_id(), "dir")
+    repo.commit()
+    repo.push()
+
+    repository_id, signature = wire_identity(repo)
+    root = revision_tree(lore_grpc_target, repository_id, signature).nodes
+    for mount, source, paths in [
+        (
+            "vendor/lib",
+            whole,
+            ["vendor/lib/dir", "vendor/lib/dir/deep.txt", "vendor/lib/inner.txt"],
+        ),
+        ("vendor/sub", folder, ["vendor/sub/deep.txt"]),
+    ]:
+        scoped = revision_tree(
+            lore_grpc_target, repository_id, signature, path_prefix=mount
+        ).nodes
+        assert sorted(node.path for node in scoped) == paths
+        assert {node.partition for node in scoped} == {source.get_id()}
+        assert [(node.path, node.node_type, node.partition) for node in scoped] == [
+            (node.path, node.node_type, node.partition)
+            for node in root
+            if node.path.startswith(f"{mount}/")
+        ]
+
+
+@pytest.mark.smoke
 @pytest.mark.parametrize(
     "how, action",
     [("added", ACTION_ADD), ("removed", ACTION_DELETE), ("moved", None)],

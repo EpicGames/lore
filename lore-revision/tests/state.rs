@@ -348,22 +348,27 @@ mod tests {
                     )
                     .with_cancellation(cancellation),
                 );
-                let Err(err) = LORE_CONTEXT
-                    .scope(
-                        cancelled,
-                        lore_revision::state::gather_tree_paths(
-                            state,
-                            repository,
-                            lore_revision::util::path::RelativePath::new(),
-                            0,
-                            false,
-                        ),
-                    )
-                    .await
-                else {
-                    panic!("a cancelled walk returns no tree");
-                };
-                assert!(err.is_cancelled(), "{err:?}");
+                for path in ["", "missing"] {
+                    let Err(err) = LORE_CONTEXT
+                        .scope(
+                            cancelled.clone(),
+                            lore_revision::state::gather_tree_paths(
+                                state.clone(),
+                                repository.clone(),
+                                lore_revision::util::path::RelativePath::new_from_initial_path(
+                                    path,
+                                )
+                                .expect("a valid path"),
+                                0,
+                                false,
+                            ),
+                        )
+                        .await
+                    else {
+                        panic!("a cancelled walk of {path:?} returns no tree");
+                    };
+                    assert!(err.is_cancelled(), "{path:?}: {err:?}");
+                }
             }))
             .await
             .expect("Task failed");

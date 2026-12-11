@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import grpc
 from protobuf_wire import (
     encode_bytes_field,
+    encode_string_field,
     encode_varint_field,
     field_bool,
     field_bytes,
@@ -43,6 +44,7 @@ ACTION_ADD = 1
 ACTION_DELETE = 2
 
 _TREE_REQUEST_SIGNATURE = 2
+_TREE_REQUEST_PATH_PREFIX = 3
 _TREE_REQUEST_INCLUDE_LAST_REVISION = 5
 _DIFF_REQUEST_SIGNATURE_FROM = 2
 _DIFF_REQUEST_SIGNATURE_TO = 4
@@ -346,12 +348,16 @@ def revision_tree(
     timeout: float = 30.0,
     authorization: str | None = None,
     include_last_revision: bool = False,
+    path_prefix: str | None = None,
 ) -> RevisionTreeResult:
-    """Every `TreeNode` the server streams for `signature`, in stream order,
-    and the `TreeRevision` payloads it announced. `authorization` is the bearer
-    token for an auth-enabled server. With `include_last_revision`, each node's
-    `last_revision` is the revision the server attributes the entry to."""
+    """Every `TreeNode` the server streams for `signature` below `path_prefix`,
+    in stream order, and the `TreeRevision` payloads it announced.
+    `authorization` is the bearer token for an auth-enabled server. With
+    `include_last_revision`, each node's `last_revision` is the revision the
+    server attributes the entry to."""
     request = encode_bytes_field(_TREE_REQUEST_SIGNATURE, signature)
+    if path_prefix is not None:
+        request += encode_string_field(_TREE_REQUEST_PATH_PREFIX, path_prefix)
     if include_last_revision:
         request += encode_varint_field(_TREE_REQUEST_INCLUDE_LAST_REVISION, 1)
     revisions = _RevisionTable()

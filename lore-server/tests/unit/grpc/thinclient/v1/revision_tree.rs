@@ -16,6 +16,7 @@ use lore_revision::link::LinkFlags;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::Metadata;
+use lore_revision::node::INVALID_NODE;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeFlags;
@@ -1517,7 +1518,8 @@ async fn path_prefix_into_unauthorized_link_returns_not_found() {
 }
 
 #[tokio::test]
-async fn path_prefix_through_unauthorized_intermediate_link_returns_not_found() {
+async fn path_prefix_through_nested_links_walks_the_innermost_tree_only_when_every_link_is_readable()
+ {
     let a = random::<RepositoryId>();
     let b = random::<RepositoryId>();
     let c = random::<RepositoryId>();
@@ -1539,11 +1541,11 @@ async fn path_prefix_through_unauthorized_intermediate_link_returns_not_found() 
         let (_branch, a_sig) =
             push_branch_with_link(&context(a), "link_to_b", b, b_sig, ROOT_NODE, None).await;
 
-        let walk = |authorized: &[RepositoryId]| {
+        let walk = |path_prefix: &str, authorized: &[RepositoryId]| {
             let mut request = make_request(
                 a,
                 Query::Signature(a_sig.into()),
-                Some("link_to_b/link_to_c/subdir".into()),
+                Some(path_prefix.into()),
                 None,
             );
             request
@@ -1562,22 +1564,352 @@ async fn path_prefix_through_unauthorized_intermediate_link_returns_not_found() 
             )
         };
 
-        let items = collect(walk(&[a, b, c]).await.expect("unary part succeeds")).await;
-        let paths: Vec<String> = items
-            .into_iter()
-            .filter_map(|item| match item.expect("stream item").payload {
-                Some(Payload::Node(node)) => Some(node.path),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            paths,
-            vec!["link_to_b/link_to_c/subdir/inner.txt".to_string()]
-        );
+        for (path_prefix, expected) in [
+            (
+                "link_to_b/link_to_c/subdir",
+                vec!["link_to_b/link_to_c/subdir/inner.txt"],
+            ),
+            (
+                "link_to_b/link_to_c",
+                vec![
+                    "link_to_b/link_to_c/subdir",
+                    "link_to_b/link_to_c/subdir/inner.txt",
+                    "link_to_b/link_to_c/top.txt",
+                ],
+            ),
+        ] {
+            let items = collect(
+                walk(path_prefix, &[a, b, c])
+                    .await
+                    .expect("unary part succeeds"),
+            )
+            .await;
+            let mut paths: Vec<String> = items
+                .into_iter()
+                .filter_map(|item| match item.expect("stream item").payload {
+                    Some(Payload::Node(node)) => Some(node.path),
+                    _ => None,
+                })
+                .collect();
+            paths.sort();
+            assert_eq!(paths, expected, "{path_prefix}");
 
-        let items = collect(walk(&[a, c]).await.expect("unary part succeeds")).await;
-        let err = items[1].as_ref().expect_err("expected error item");
-        assert_eq!(err.code(), tonic::Code::NotFound);
+            let items = collect(
+                walk(path_prefix, &[a, c])
+                    .await
+                    .expect("unary part succeeds"),
+            )
+            .await;
+            let err = items[1].as_ref().expect_err("expected error item");
+            assert_eq!(err.code(), tonic::Code::NotFound, "{path_prefix}");
+        }
+    }))
+    .await;
+}
+
+/// What a stream carries in order: `Ok` with whether each item is the header, or the error ending it.
+fn stream_outcome(
+    items: &[Result<RevisionTreeResponse, Status>],
+) -> Vec<Result<bool, tonic::Code>> {
+    items
+        .iter()
+        .map(|item| match item {
+            Ok(response) => Ok(matches!(response.payload, Some(Payload::Header(_)))),
+            Err(status) => Err(status.code()),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn path_prefix_naming_a_mount_lists_the_linked_tree() {
+    let root_parent = random::<RepositoryId>();
+    let subtree_parent = random::<RepositoryId>();
+    let linked = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let context = |id| {
+            Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                allow_all_repositories(),
+            ))
+        };
+        let (_branch, linked_signature) = push_branch_with_subdir(&context(linked)).await;
+        let subdir = state::State::deserialize(context(linked), linked_signature)
+            .await
+            .expect("linked state")
+            .find_node_link(context(linked), "subdir")
+            .await
+            .expect("subdir")
+            .node;
+        let (_branch, root_mount) = push_branch_with_link(
+            &context(root_parent),
+            "linked",
+            linked,
+            linked_signature,
+            ROOT_NODE,
+            None,
+        )
+        .await;
+        let (_branch, subtree_mount) = push_branch_with_link(
+            &context(subtree_parent),
+            "linked",
+            linked,
+            linked_signature,
+            subdir,
+            None,
+        )
+        .await;
+
+        for ((repository, signature), max_depth, expected) in [
+            (
+                (root_parent, root_mount),
+                None,
+                vec!["linked/subdir", "linked/subdir/inner.txt", "linked/top.txt"],
+            ),
+            (
+                (root_parent, root_mount),
+                Some(1),
+                vec!["linked/subdir", "linked/top.txt"],
+            ),
+            (
+                (subtree_parent, subtree_mount),
+                None,
+                vec!["linked/inner.txt"],
+            ),
+        ] {
+            let response = handler(
+                make_request(
+                    repository,
+                    Query::Signature(signature.into()),
+                    Some("linked".into()),
+                    max_depth,
+                ),
+                immutable_store.clone(),
+                mutable_store.clone(),
+                allow_all(),
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+            )
+            .await
+            .expect("unary part succeeds");
+            let payloads: Vec<Payload> = collect(response)
+                .await
+                .into_iter()
+                .map(|item| item.expect("stream item").payload.expect("a payload"))
+                .collect();
+
+            assert!(matches!(payloads[0], Payload::Header(_)), "{payloads:?}");
+            let Payload::Partition(partition) = &payloads[1] else {
+                panic!("the linked partition precedes the first node: {payloads:?}");
+            };
+            assert_eq!(partition.index, 1);
+            assert_eq!(
+                RepositoryId::from(partition.link_partition.as_ref()),
+                linked
+            );
+            let nodes: Vec<&thin_client_v1::TreeNode> = payloads[2..]
+                .iter()
+                .map(|payload| match payload {
+                    Payload::Node(node) => node,
+                    other => panic!("only nodes follow the partition, got {other:?}"),
+                })
+                .collect();
+            assert!(
+                nodes.iter().all(|node| node.link_repository_index == 1),
+                "{nodes:?}"
+            );
+            let mut paths: Vec<&str> = nodes.iter().map(|node| node.path.as_str()).collect();
+            paths.sort_unstable();
+            assert_eq!(paths, expected, "{max_depth:?}");
+        }
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn path_prefix_naming_a_mount_that_cannot_be_walked_answers_as_a_missing_path() {
+    let unreadable_parent = random::<RepositoryId>();
+    let unloadable_parent = random::<RepositoryId>();
+    let invalid_target_parent = random::<RepositoryId>();
+    let linked = random::<RepositoryId>();
+    let readable = random::<RepositoryId>();
+    let never_pushed = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let context = |id| {
+            Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                allow_all_repositories(),
+            ))
+        };
+        let (_branch, linked_signature) =
+            push_branch_with_files(&context(linked), &["inner.txt"]).await;
+        let (_branch, unreadable) = push_branch_with_link(
+            &context(unreadable_parent),
+            "linked",
+            linked,
+            linked_signature,
+            ROOT_NODE,
+            None,
+        )
+        .await;
+        let (_branch, unloadable) = push_branch_with_link(
+            &context(unloadable_parent),
+            "linked",
+            never_pushed,
+            Hash::from(random::<[u8; 32]>()),
+            ROOT_NODE,
+            None,
+        )
+        .await;
+        let (_branch, readable_signature) =
+            push_branch_with_files(&context(readable), &["inner.txt"]).await;
+        let (_branch, invalid_target) = push_branch_with_link(
+            &context(invalid_target_parent),
+            "linked",
+            readable,
+            readable_signature,
+            INVALID_NODE,
+            None,
+        )
+        .await;
+
+        let walk = async |(repository, signature): (RepositoryId, Hash), path_prefix: &str| {
+            let mut request = make_request(
+                repository,
+                Query::Signature(signature.into()),
+                Some(path_prefix.into()),
+                None,
+            );
+            request.extensions_mut().insert(token_authorized_for(&[
+                unreadable_parent,
+                unloadable_parent,
+                invalid_target_parent,
+                readable,
+                never_pushed,
+            ]));
+            request
+                .extensions_mut()
+                .insert(RawToken("raw.jwt".to_string()));
+            let response = handler(
+                request,
+                immutable_store.clone(),
+                mutable_store.clone(),
+                resource_grants(),
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+            )
+            .await
+            .expect("unary part succeeds");
+            stream_outcome(&collect(response).await)
+        };
+
+        let missing = walk((unreadable_parent, unreadable), "missing").await;
+        assert_eq!(missing, vec![Ok(true), Err(tonic::Code::NotFound)]);
+        assert_eq!(
+            walk((unreadable_parent, unreadable), "linked").await,
+            missing,
+            "unreadable mount"
+        );
+        assert_eq!(
+            walk((unloadable_parent, unloadable), "linked").await,
+            missing,
+            "unloadable mount"
+        );
+        assert_eq!(
+            walk((unloadable_parent, unloadable), "linked/inner.txt").await,
+            missing,
+            "below an unloadable mount"
+        );
+        assert_eq!(
+            walk((invalid_target_parent, invalid_target), "linked").await,
+            missing,
+            "mount of an invalid node"
+        );
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn path_prefix_lists_a_chain_of_mounts_as_deep_as_the_walk_from_the_root() {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let context = |id| {
+            Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                allow_all_repositories(),
+            ))
+        };
+        let mut repository = random::<RepositoryId>();
+        let (_branch, mut signature) =
+            push_branch_with_files(&context(repository), &["inner.txt"]).await;
+        for _ in 0..=state::MAX_LINK_DEPTH {
+            let parent = random::<RepositoryId>();
+            (_, signature) = push_branch_with_link(
+                &context(parent),
+                "l",
+                repository,
+                signature,
+                ROOT_NODE,
+                None,
+            )
+            .await;
+            repository = parent;
+        }
+
+        let walk = async |path_prefix: Option<String>| {
+            let response = handler(
+                make_request(
+                    repository,
+                    Query::Signature(signature.into()),
+                    path_prefix,
+                    None,
+                ),
+                immutable_store.clone(),
+                mutable_store.clone(),
+                allow_all(),
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+            )
+            .await
+            .expect("unary part succeeds");
+            collect(response)
+                .await
+                .into_iter()
+                .filter_map(|item| match item {
+                    Ok(RevisionTreeResponse {
+                        payload: Some(Payload::Node(node)),
+                    }) => Some(Ok(node.path)),
+                    Ok(_) => None,
+                    Err(status) => Some(Err(status.code())),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let deepest = ["l"; state::MAX_LINK_DEPTH].join("/");
+        let below_deepest: Vec<_> = walk(None)
+            .await
+            .into_iter()
+            .filter(|path| matches!(path, Ok(path) if path.starts_with(&format!("{deepest}/"))))
+            .collect();
+        assert_eq!(below_deepest, vec![Ok(format!("{deepest}/l"))]);
+        assert_eq!(walk(Some(deepest.clone())).await, below_deepest);
+        assert_eq!(
+            walk(Some(format!("{deepest}/l"))).await,
+            vec![Err(tonic::Code::NotFound)]
+        );
     }))
     .await;
 }
