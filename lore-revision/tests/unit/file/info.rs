@@ -124,25 +124,24 @@ async fn info_sizes_at(
     path: &str,
     revision: Option<String>,
 ) -> (u64, u64) {
-    let (local, filtered, _) = info_reported(repository, path, revision).await;
-    (local, filtered)
+    let reported = info_reported(repository, path, revision).await;
+    (reported.local_size, reported.filter_size)
 }
 
-/// The local and filtered sizes and the mode `file info` reports of `path` in `repository`, read
-/// from `revision` where given.
+/// What `file info` reports of `path` in `repository`, sizes included, read from `revision` where
+/// given.
 async fn info_reported(
     repository: &Arc<RepositoryContext>,
     path: &str,
     revision: Option<String>,
-) -> (u64, u64, u16) {
+) -> LoreFileInfoEventData {
     let reported = Arc::new(Mutex::new(None));
     let recorded = reported.clone();
     let execution = Arc::new(ExecutionContext::new_client(
         LoreGlobalArgs::default(),
         EventDispatcher::new(Some(Box::new(move |event: &LoreEvent| {
             if let LoreEvent::FileInfo(data) = event {
-                *recorded.lock().expect("recording the sizes") =
-                    Some((data.local_size, data.filter_size, data.mode));
+                *recorded.lock().expect("recording the information") = Some(data.clone());
             }
         }))),
     ));
@@ -164,7 +163,7 @@ async fn info_reported(
         .await;
     reported
         .lock()
-        .expect("reading the sizes")
+        .expect("reading the information")
         .take()
         .expect("the information of the path is reported")
 }
@@ -403,6 +402,37 @@ async fn a_revision_decides_what_file_info_tracks() {
     .await;
 }
 
+/// A link mount names the link it mounts where the caller may read it, and no link where the caller
+/// may not.
+#[tokio::test]
+async fn a_mount_names_its_link_only_where_the_caller_may_read_it() {
+    crate::helper::in_execution(async {
+        let linked = lore_revision::lore::RepositoryId::from([1; 16]);
+        let pin = lore_base::types::Hash::from([2; 32]);
+        for (readable, expected) in [
+            (true, ("vendor/lib", linked, pin)),
+            (false, ("", Default::default(), Default::default())),
+        ] {
+            let (immutable_store, mutable_store, _context) =
+                test_store_create().await.expect("making test stores");
+            let repository = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                Arc::new(move |_| readable),
+            ));
+            let link = crate::helper::in_memory::link_node("lib", linked, pin);
+
+            let named = LinkedFrom::of(&repository, &State::new(), &link, None, "vendor/lib");
+
+            assert_eq!(
+                (named.path.as_str(), named.repository, named.revision),
+                expected
+            );
+        }
+    })
+    .await;
+}
+
 /// `file info` reports bits 0 to 12 of a file's mode, the caller's, and leaves out bits 13 to 15,
 /// which Lore reserves.
 #[tokio::test]
@@ -422,8 +452,256 @@ async fn file_info_leaves_out_the_mode_bits_lore_reserves() {
         )
         .await;
         commit(&ruled, "Reserved").await;
-        let (_, _, mode) = info_reported(&ruled, "dir/keep.txt", None).await;
+        let mode = info_reported(&ruled, "dir/keep.txt", None).await.mode;
         assert_eq!(mode & NodeFileMode::RESERVED, 0, "mode {mode:#06x}");
+    })
+    .await;
+}
+
+/// A repository ignoring `*.log` that commits `vendor/own.txt` and, at `vendor/lib`, a link to
+/// `source` of a revision holding `linked.txt` (15 bytes), `dir/inner.txt` (40 bytes) and
+/// `debug.log` (100 bytes) there, the link staged and not committed where `staged` says so. The
+/// working tree holds each linked file at its size, with the repository, the linked repository and
+/// the pin.
+async fn linking_repository(
+    source: &str,
+    staged: bool,
+) -> (
+    Arc<RepositoryContext>,
+    lore_base::test_util::TempDir,
+    lore_revision::lore::RepositoryId,
+    lore_base::types::Hash,
+) {
+    let (repository, _, tempdir) =
+        crate::helper::ignoring_repository(&["vendor/own.txt"], "*.log\n").await;
+    let linked_id = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
+    let files: Vec<(String, Node)> = LINKED_FILES
+        .iter()
+        .map(|(path, size)| {
+            let node = Node {
+                flags: NodeFlags::File.bits(),
+                size: *size,
+                ..Default::default()
+            };
+            (
+                format!("{source}/{path}")
+                    .trim_start_matches('/')
+                    .to_string(),
+                node,
+            )
+        })
+        .collect();
+    let files: Vec<(&str, Node)> = files
+        .iter()
+        .map(|(path, node)| (path.as_str(), *node))
+        .collect();
+    let (pin, tree) = crate::helper::linked_tree(&repository, linked_id, &files).await;
+    let source_node = tree
+        .find_node_link(repository.to_link_context(linked_id).await, source)
+        .await
+        .expect("finding the source")
+        .node;
+    crate::helper::mount_at(&repository, "vendor/lib", linked_id, pin, source_node, true).await;
+    if !staged {
+        commit(&repository, "Linked").await;
+    }
+    for (path, size) in LINKED_FILES {
+        let file = tempdir.join(format!("vendor/lib/{path}"));
+        std::fs::create_dir_all(file.parent().expect("a parent directory"))
+            .expect("create directory");
+        crate::helper::test_file_write(&file, &vec![b'l'; size as usize]);
+    }
+    (repository, tempdir, linked_id, pin)
+}
+
+const LINKED_FILES: [(&str, u64); 3] = [
+    ("linked.txt", 15),
+    ("dir/inner.txt", 40),
+    ("debug.log", 100),
+];
+
+/// What `file info` reports of a path inside a link and of the mount names the link.
+fn linked_from(
+    reported: &LoreFileInfoEventData,
+) -> (
+    &str,
+    lore_revision::lore::RepositoryId,
+    lore_base::types::Hash,
+) {
+    (
+        reported.link_path.as_str(),
+        reported.link_repository,
+        reported.link_revision,
+    )
+}
+
+/// `file info` of a file inside a link reports the node the link mounts, from the source it mounts,
+/// in the current revision and in a named one, and names the link.
+#[tokio::test]
+async fn a_file_inside_a_link_reports_the_linked_node_and_names_the_link() {
+    for source in ["", "sub"] {
+        crate::helper::in_execution(async move {
+            let (repository, _tempdir, linked_id, pin) = linking_repository(source, false).await;
+            let current = crate::helper::next_tree(&repository)
+                .await
+                .revision()
+                .to_string();
+            for revision in [None, Some(current)] {
+                let reported = info_reported(&repository, "vendor/lib/linked.txt", revision).await;
+
+                assert_eq!(
+                    (reported.path.as_str(), reported.size, reported.is_file),
+                    ("vendor/lib/linked.txt", 15, 1)
+                );
+                assert_eq!(linked_from(&reported), ("vendor/lib", linked_id, pin));
+            }
+        })
+        .await;
+    }
+}
+
+/// `file info` of a directory inside a link and of the mount measures the linked tree, locally and
+/// filtered, a tracked file the ignore file names included.
+#[tokio::test]
+async fn a_directory_inside_a_link_and_the_mount_measure_the_linked_tree() {
+    for source in ["", "sub"] {
+        crate::helper::in_execution(async move {
+            let (repository, _tempdir, linked_id, pin) = linking_repository(source, false).await;
+
+            let directory = info_reported(&repository, "vendor/lib/dir", None).await;
+            let mount = info_reported(&repository, "vendor/lib", None).await;
+
+            assert_eq!((directory.local_size, directory.filter_size), (40, 40));
+            assert_eq!((mount.local_size, mount.filter_size), (155, 155));
+            assert_eq!(linked_from(&mount), ("vendor/lib", linked_id, pin));
+        })
+        .await;
+    }
+}
+
+/// `file info` of a directory holding a link mount counts the linked tree, unless the view leaves
+/// the mount out.
+#[tokio::test]
+async fn a_directory_counts_a_mount_below_it_unless_the_view_leaves_it_out() {
+    crate::helper::in_execution(async {
+        let (repository, tempdir, _, _) = linking_repository("sub", false).await;
+        let own = b"committed".len() as u64;
+        assert_eq!(info_sizes(&repository, "vendor").await.1, own + 155);
+
+        crate::helper::test_file_write(&tempdir.join(DOT_LORE).join("view"), b"/vendor/lib/\n");
+        let viewed = Arc::new(repository.to_filter_context(
+            lore_revision::repository::load_filter(&tempdir).expect("loading the filter"),
+        ));
+        assert_eq!(info_sizes(&viewed, "vendor").await.1, own);
+    })
+    .await;
+}
+
+/// A link mount the caller may not read is measured as the working tree holds it: locally as files
+/// the tree does not track, which the ignore file filters, and as nothing filtered.
+#[tokio::test]
+async fn a_mount_the_caller_may_not_read_is_measured_as_untracked() {
+    crate::helper::in_execution(async {
+        let (repository, _tempdir, _, _) = linking_repository("", false).await;
+        let refused = Arc::new(
+            repository
+                .to_filter_context(repository.filter.clone())
+                .with_link_read(Arc::new(|_| false)),
+        );
+        let own = b"committed".len() as u64;
+
+        assert_eq!(info_sizes(&refused, "vendor").await, (own + 55, own));
+    })
+    .await;
+}
+
+/// `file info` of a file inside a link compares the working tree's file to the linked node, also
+/// where the edit is staged.
+#[tokio::test]
+async fn an_edited_file_inside_a_link_is_compared_to_the_linked_node() {
+    for staged in [false, true] {
+        crate::helper::in_execution(async move {
+            let (repository, tempdir, _, _) = linking_repository("", false).await;
+            crate::helper::test_file_write(&tempdir.join("vendor/lib/linked.txt"), b"edited");
+            if staged {
+                crate::helper::stage_paths(
+                    &repository,
+                    &tempdir,
+                    &["vendor/lib/linked.txt"],
+                    false,
+                    false,
+                )
+                .await;
+            }
+
+            let reported = info_reported(&repository, "vendor/lib/linked.txt", None).await;
+
+            assert_eq!(
+                (reported.flag_modified, reported.size, reported.local_size),
+                (1, 15, 6),
+                "staged: {staged}"
+            );
+            assert_ne!(reported.local_hash, lore_base::types::Hash::default());
+        })
+        .await;
+    }
+}
+
+/// `file info` of a file inside a link only the staged tree holds reports it added and names the
+/// staged link.
+#[tokio::test]
+async fn a_file_inside_a_staged_link_is_reported_added_and_names_the_link() {
+    crate::helper::in_execution(async {
+        let (repository, _tempdir, linked_id, pin) = linking_repository("", true).await;
+
+        let reported = info_reported(&repository, "vendor/lib/linked.txt", None).await;
+
+        assert_eq!((reported.flag_added, reported.local_size), (1, 15));
+        assert_eq!(linked_from(&reported), ("vendor/lib", linked_id, pin));
+    })
+    .await;
+}
+
+/// `file info` of a path inside a link nested in a link, and of the inner mount, names the inner
+/// link.
+#[tokio::test]
+async fn a_path_inside_a_nested_link_names_the_inner_link() {
+    crate::helper::in_execution(async {
+        let (repository, _, _tempdir) =
+            crate::helper::ignoring_repository(&["vendor/own.txt"], "*.log\n").await;
+        let (inner_id, outer_id) = (
+            lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7()),
+            lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7()),
+        );
+        let file = Node {
+            flags: NodeFlags::File.bits(),
+            size: 5,
+            ..Default::default()
+        };
+        let (inner_pin, _) =
+            crate::helper::linked_tree(&repository, inner_id, &[("c.txt", file)]).await;
+        let inner_link = crate::helper::in_memory::link_node("inner", inner_id, inner_pin);
+        let (outer_pin, _) =
+            crate::helper::linked_tree(&repository, outer_id, &[("sub/inner", inner_link)]).await;
+        crate::helper::mount_at(
+            &repository,
+            "vendor/outer",
+            outer_id,
+            outer_pin,
+            ROOT_NODE,
+            true,
+        )
+        .await;
+        commit(&repository, "Nested").await;
+
+        for path in ["vendor/outer/sub/inner/c.txt", "vendor/outer/sub/inner"] {
+            let reported = info_reported(&repository, path, None).await;
+            assert_eq!(
+                linked_from(&reported),
+                ("vendor/outer/sub/inner", inner_id, inner_pin),
+                "{path}"
+            );
+        }
     })
     .await;
 }

@@ -1555,7 +1555,7 @@ typedef struct lore_branch_unprotect_event_data_t {
 
 // Data for the event reporting information about a single file or directory.
 typedef struct lore_file_info_event_data_t {
-  // Path of the file or directory.
+  // Path of the file or directory, spelled as its tree holds it, or as requested inside a link.
   struct lore_string_t path;
   // Context identifying the file or directory.
   struct lore_context_t context;
@@ -1584,6 +1584,13 @@ typedef struct lore_file_info_event_data_t {
   struct lore_hash_t local_hash;
   // Size of the entry after filters are applied, in bytes.
   uint64_t filter_size;
+  // Mount of the innermost link the entry is in or is, empty outside a link.
+  struct lore_string_t link_path;
+  // Repository that link mounts, zero outside a link.
+  lore_repository_id_t link_repository;
+  // Revision that link pins in the tree the entry is read from, the staged tree for an added
+  // entry; zero outside a link.
+  struct lore_hash_t link_revision;
 } lore_file_info_event_data_t;
 
 // Data for the event carrying the diff of a single file.

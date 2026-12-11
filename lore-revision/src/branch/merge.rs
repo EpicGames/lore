@@ -4985,20 +4985,10 @@ async fn graft_copy_file_metadata(
     source_id: NodeID,
     staged_id: NodeID,
 ) -> Result<(), MergeError> {
-    let source_metadata_node = node::node_to_file_metadata(source_id);
-    let source_block = state_source
-        .block_file_metadata(
-            source_repository,
-            NodeFileMetadataBlock::index(source_metadata_node),
-        )
+    let metadata_hash = state_source
+        .file_metadata_hash(source_repository, source_id)
         .await
         .forward::<MergeError>("deserializing grafted source metadata block")?;
-    let metadata_hash = {
-        let block_reader = source_block.read();
-        block_reader
-            .node(NodeFileMetadata::index(source_metadata_node))
-            .metadata
-    };
 
     let staged_metadata_node = node::node_to_file_metadata(staged_id);
     let block_index = NodeFileMetadataBlock::index(staged_metadata_node);

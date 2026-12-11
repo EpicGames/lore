@@ -972,6 +972,16 @@ pub fn handle_file_info(globals: LoreGlobalArgs, args: &FileInfoArgs) -> u8 {
                     anstyle::Reset,
                     status.join(", ")
                 );
+                if !data.link_repository.is_zero() {
+                    println!(
+                        "{}Linked from:{} {} ({}) at revision {}",
+                        CommonStyles::HEADERS,
+                        anstyle::Reset,
+                        display_path(data.link_path.as_str()),
+                        data.link_repository,
+                        data.link_revision
+                    );
+                }
             }
             LoreEvent::Metadata(data) => print_metadata(data, None, None),
             LoreEvent::Maintenance(data) => {

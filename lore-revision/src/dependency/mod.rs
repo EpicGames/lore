@@ -21,6 +21,7 @@ use crate::interface::LoreString;
 use crate::lore::Context;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataType;
+use crate::metadata::find::file_node;
 use crate::node;
 use crate::node::NodeFileMetadata;
 use crate::node::NodeFileMetadataBlock;
@@ -556,27 +557,12 @@ pub async fn load_dependency_data(
     node_id: NodeID,
     key: &str,
 ) -> Result<DependencyData, DependencyError> {
-    let metadata_node = node::node_to_file_metadata(node_id);
-    let metadata_block_index = NodeFileMetadataBlock::index(metadata_node);
-    let metadata_node_index = NodeFileMetadata::index(metadata_node);
-
-    let metadata_block = state
-        .block_file_metadata(repository.clone(), metadata_block_index)
+    let Some(metadata) = file_node(repository.clone(), state, node_id)
         .await
-        .forward::<DependencyError>("loading metadata block")?;
-
-    let metadata_hash = {
-        let block_reader = metadata_block.read();
-        block_reader.node(metadata_node_index).metadata
-    };
-
-    if metadata_hash.is_zero() {
+        .forward::<DependencyError>("loading file metadata")?
+    else {
         return Ok(DependencyData::new());
-    }
-
-    let metadata = Metadata::deserialize(repository.clone(), metadata_hash)
-        .await
-        .forward::<DependencyError>("deserializing metadata")?;
+    };
 
     let (value_bytes, metadata_type) = match metadata.get_typed(key) {
         Ok(result) => result,

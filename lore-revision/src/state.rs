@@ -3807,6 +3807,27 @@ impl State {
         Box::pin(self.block_file_metadata_load(repository, block_index)).await
     }
 
+    /// The address of the file metadata this tree records for `node`, zero where it records none.
+    ///
+    /// Answers [`Self::block_file_metadata`]'s future itself, mapped, so the caller's future holds
+    /// no second copy of the arguments.
+    pub fn file_metadata_hash(
+        &self,
+        repository: Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> impl Future<Output = Result<Hash, StateError>> + Send + '_ {
+        let metadata_node = node_to_file_metadata(node);
+        futures::FutureExt::map(
+            self.block_file_metadata(repository, NodeFileMetadataBlock::index(metadata_node)),
+            move |block| {
+                Ok(block?
+                    .read()
+                    .node(NodeFileMetadata::index(metadata_node))
+                    .metadata)
+            },
+        )
+    }
+
     /// [`Self::block_file_metadata`] for a block that was not resident when asked for.
     #[lore_macro::test_pub]
     async fn block_file_metadata_load(
@@ -6256,7 +6277,7 @@ impl State {
             let found = link_state
                 .locate_node_below_boxed(repository.clone(), link.node, rest)
                 .await?;
-            Ok(found.or_held((repository, link_state)))
+            Ok(found.or_held((repository, link_state), rest))
         })
     }
 

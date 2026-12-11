@@ -327,6 +327,12 @@ def link_pin_at(repo: Lore, link_path: str) -> str:
     return link_entry(repo, link_path)["revision"]
 
 
+def linked_from(link_repo: Lore, mount: str = DEFAULT_LINK_MOUNT) -> str:
+    """The `Linked from:` value `file info` prints in the link at `mount`, which pins the revision
+    `link_repo` stands on."""
+    return f"{mount} ({link_repo.get_id()}) at revision {current_revision(link_repo)}"
+
+
 def link_tracks(repo: Lore, link_path: str) -> bool:
     return bool(link_entry(repo, link_path)["tracking"])
 

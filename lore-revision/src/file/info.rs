@@ -26,13 +26,11 @@ use crate::immutable;
 use crate::interface::LoreString;
 use crate::lore::Context;
 use crate::lore::Hash;
+use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
-use crate::metadata::Metadata;
-use crate::node;
+use crate::metadata::find::file_node;
 use crate::node::Node;
-use crate::node::NodeFileMetadata;
-use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
@@ -41,6 +39,7 @@ use crate::node::SiblingCycleGuard;
 use crate::repository::RepositoryContext;
 use crate::repository::is_reserved_node_name;
 use crate::revision;
+use crate::state::FoundNode;
 use crate::state::NodeComparison;
 use crate::state::State;
 use crate::state::StateNodeChildrenIterator;
@@ -104,7 +103,7 @@ pub enum InfoError {
 )]
 #[serde(rename_all = "camelCase")]
 pub struct LoreFileInfoEventData {
-    /// Path of the file or directory.
+    /// Path of the file or directory, spelled as its tree holds it, or as requested inside a link.
     pub path: LoreString,
     /// Context identifying the file or directory.
     pub context: Context,
@@ -139,6 +138,16 @@ pub struct LoreFileInfoEventData {
     pub local_hash: Hash,
     /// Size of the entry after filters are applied, in bytes.
     pub filter_size: u64,
+    /// Mount of the innermost link the entry is in or is, empty outside a link.
+    #[serde(skip_serializing_if = "LoreString::is_empty")]
+    pub link_path: LoreString,
+    /// Repository that link mounts, zero outside a link.
+    #[serde(skip_serializing_if = "RepositoryId::is_zero")]
+    pub link_repository: RepositoryId,
+    /// Revision that link pins in the tree the entry is read from, the staged tree for an added
+    /// entry; zero outside a link.
+    #[serde(skip_serializing_if = "Hash::is_zero")]
+    pub link_revision: Hash,
 }
 
 #[derive(Clone, Debug)]
@@ -206,6 +215,7 @@ pub async fn info(
 /// The revision `file info` reports from, and the tree that decides what is tracked and is measured:
 /// `revision` where it names one, both of them; otherwise the current revision, and the staged
 /// tree where something is staged, as [`State::tracks`] decides for status, staging and locks.
+/// Where they are one tree, both hold the same `Arc`, which [`info_path`] compares.
 async fn info_trees(
     repository: &Arc<RepositoryContext>,
     revision: Option<String>,
@@ -272,27 +282,58 @@ impl InfoTree {
         }
     }
 
-    /// The node this tree holds at `path`, unless the path crosses a link.
-    async fn node(
+    /// The tree of `state`, a link's revision below this tree. A committed revision tracks every
+    /// node it holds, so the view alone decides there; a staged one keeps this tree's mode.
+    fn linked(&self, state: Arc<State>) -> Self {
+        let mode = if state.revision_number() == 0 {
+            self.mode
+        } else {
+            FilterMode::View
+        };
+        Self { state, mode }
+    }
+
+    /// The node this tree holds at `path`, with the repository and tree holding it, and the mount
+    /// of the innermost link the path crosses: a link's tree where it crosses one, and
+    /// `repository` and this tree otherwise.
+    async fn locate<'p>(
         &self,
         repository: &Arc<RepositoryContext>,
-        path: &RelativePath,
-    ) -> Result<Option<(NodeID, Node)>, InfoError> {
-        let Some(id) = absent_unless_refused::<_, _, InfoError>(
+        path: &'p RelativePath,
+    ) -> Result<Option<(MeasuredNode, Option<&'p str>)>, InfoError> {
+        let Some(found) = absent_unless_refused::<_, _, InfoError>(
             self.state
                 .locate_node(repository.clone(), path.as_str())
                 .await,
-            "finding the node in the measured tree",
+            "finding the node",
         )?
-        .and_then(|found| found.own_node()) else {
+        .filter(FoundNode::is_valid_or_root) else {
             return Ok(None);
         };
-        let node = self
-            .state
-            .node(repository.clone(), id)
-            .await
-            .forward::<InfoError>("reading the node in the measured tree")?;
-        Ok(Some((id, node)))
+        let mount = found.mount(path.as_str());
+        let held = found.held((repository.clone(), self.state.clone()));
+        let node = held.read().await.map_err(|err| {
+            forward_refusal_or(err, "reading the node", |_err| {
+                InfoError::from(FileNotFound {
+                    resource: path.to_string(),
+                })
+            })
+        })?;
+        let (node_id, (repository, state)) = held.into_parts();
+        let tree = if mount.is_some() {
+            self.linked(state)
+        } else {
+            self.clone()
+        };
+        Ok(Some((
+            MeasuredNode {
+                repository,
+                tree,
+                node,
+                node_id,
+            },
+            mount,
+        )))
     }
 }
 
@@ -309,54 +350,62 @@ async fn info_path(
     sizes: RequestedSizes,
 ) -> Result<(), InfoError> {
     let RequestedSizes { local, filtered } = sizes;
-    if let Some(found) = absent_unless_refused::<_, _, InfoError>(
-        state_current
-            .locate_node(repository.clone(), path.as_str())
-            .await,
-        "finding the node",
-    )? {
-        // TODO(vri): UCS-19229 - Links: Handle link nodes in file info lookup
-        let node_id = found.identity().node;
-        let node_path = state_current
-            .node_path(repository.clone(), node_id)
-            .await
-            .map_err(|err| {
-                forward_refusal_or(err, "reading the node path", |_err| {
-                    InfoError::from(FileNotFound {
-                        resource: path.to_string(),
+    // Compared rather than taken as an `Option` of the staged tree, which grows this future.
+    let measured_is_current = Arc::ptr_eq(&tree.state, &state_current);
+    let found = if measured_is_current {
+        tree.locate(&repository, &path).await?
+    } else {
+        InfoTree::committed(state_current)
+            .locate(&repository, &path)
+            .await?
+    };
+    // Read through a reference: moved out, its parts would sit beside its storage in the future.
+    if let Some((found, mount)) = &found {
+        let mount = *mount;
+        let reported_path = if mount.is_some() {
+            path.to_string()
+        } else {
+            found
+                .tree
+                .state
+                .node_path(found.repository.clone(), found.node_id)
+                .await
+                .map_err(|err| {
+                    forward_refusal_or(err, "reading the node path", |_err| {
+                        InfoError::from(FileNotFound {
+                            resource: path.to_string(),
+                        })
                     })
-                })
-            })?;
-
-        let node = state_current
-            .node(repository.clone(), node_id)
-            .await
-            .map_err(|err| {
-                forward_refusal_or(err, "reading the node", |_err| {
-                    InfoError::from(FileNotFound {
-                        resource: path.to_string(),
-                    })
-                })
-            })?;
-
+                })?
+        };
+        let node = &found.node;
         let address_context = if node.is_file() {
             node.address.context
         } else {
             Context::new_zeroed()
         };
 
-        if filtered {
-            // We will be iterating the tree, cache the state fragments
-            let _ = tree.state.cache_fragments(repository.clone(), false).await;
-        }
-
         lore_debug!("Info local {local} and filtered {filtered}");
-        let mut local_filtered = if local || filtered {
-            measure_held(&operation, &repository, &tree, &path, sizes)
-                .await?
-                .unwrap_or_default()
+        let measured = if !(local || filtered) {
+            None
+        } else if measured_is_current {
+            Some(MeasuredNode {
+                repository: found.repository.clone(),
+                tree: found.tree.clone(),
+                node: *node,
+                node_id: found.node_id,
+            })
         } else {
-            LocalFiltered::default()
+            tree.locate(&repository, &path)
+                .await?
+                .map(|(measured, _)| measured)
+        };
+        let mut local_filtered = match measured {
+            Some(measured) => {
+                calculate_local_filtered_size_hash(operation.clone(), path.clone(), measured, sizes)
+                    .await?
+            }
+            None => LocalFiltered::default(),
         };
 
         let mut is_deleted = false;
@@ -368,7 +417,8 @@ async fn info_path(
             match described {
                 info if info.is_file() => {
                     let (comparison, local_hash) =
-                        compare_to_node(&operation, &repository, &node, info.size(), &path).await?;
+                        compare_to_node(&operation, &found.repository, node, info.size(), &path)
+                            .await?;
                     local_filtered.local_size = info.size();
                     local_filtered.local_hash = local_hash;
                     local_filtered.comparison = Some(comparison);
@@ -380,17 +430,26 @@ async fn info_path(
 
         let is_modified = matches!(local_filtered.comparison, Some(NodeComparison::Differs));
 
-        let node_size = if node_id == ROOT_NODE {
-            let tree = state_current
-                .tree(repository.clone())
+        let node_size = if found.node_id == ROOT_NODE {
+            let tree = found
+                .tree
+                .state
+                .tree(found.repository.clone())
                 .await
                 .forward::<InfoError>("Failed deserializing revision state")?;
             tree.size
         } else {
             node.size
         };
+        let linked = LinkedFrom::of(
+            &found.repository,
+            &found.tree.state,
+            node,
+            mount,
+            &reported_path,
+        );
         event::LoreEvent::FileInfo(LoreFileInfoEventData {
-            path: node_path.into(),
+            path: reported_path.into(),
             context: address_context,
             hash: node.address.hash,
             is_file: node.is_file().into(),
@@ -404,30 +463,17 @@ async fn info_path(
             local_size: local_filtered.local_size,
             local_hash: local_filtered.local_hash,
             filter_size: local_filtered.filtered_size,
+            link_path: linked.path,
+            link_repository: linked.repository,
+            link_revision: linked.revision,
         })
         .send();
 
-        let metadata_node = node::node_to_file_metadata(node_id);
-        let metadata_block_index = NodeFileMetadataBlock::index(metadata_node);
-        let metadata_node_index = NodeFileMetadata::index(metadata_node);
-
-        let metadata_block = state_current
-            .block_file_metadata(repository.clone(), metadata_block_index)
-            .await
-            .forward::<InfoError>("Deserialize metadata block failed")?;
-
-        let metadata_hash = {
-            let metadata_block_reader = metadata_block.read();
-            let node = metadata_block_reader.node(metadata_node_index);
-
-            node.metadata
-        };
-
-        if !metadata_hash.is_zero() {
-            let metadata = Metadata::deserialize(repository.clone(), metadata_hash)
+        if let Some(metadata) =
+            file_node(found.repository.clone(), &found.tree.state, found.node_id)
                 .await
-                .forward::<InfoError>("Deserialize metadata failed")?;
-
+                .forward::<InfoError>("reading the file metadata")?
+        {
             event::metadata::send(&metadata);
         }
     } else {
@@ -436,15 +482,39 @@ async fn info_path(
             .await
             .forward_any::<InfoError>("Failed to describe a path")?;
         if info.exists() {
-            let held = if local || filtered {
-                measure_held(&operation, &repository, &tree, &path, sizes).await?
-            } else {
+            let held = if measured_is_current {
                 None
+            } else {
+                tree.locate(&repository, &path).await?
             };
-            let local_filtered = held.unwrap_or_else(|| LocalFiltered {
-                local_size: untracked_local_size(&repository, &path, info),
-                ..LocalFiltered::default()
-            });
+            let linked = held
+                .as_ref()
+                .map_or_else(LinkedFrom::default, |(held, mount)| {
+                    LinkedFrom::of(
+                        &held.repository,
+                        &held.tree.state,
+                        &held.node,
+                        *mount,
+                        path.as_str(),
+                    )
+                });
+            // Boxed: a path the current revision does not hold but the staged tree does is rare,
+            // and inline the measure would sit beside `linked` in every path's future.
+            let local_filtered = match held {
+                Some((held, _)) if local || filtered => {
+                    Box::pin(calculate_local_filtered_size_hash(
+                        operation.clone(),
+                        path.clone(),
+                        held,
+                        sizes,
+                    ))
+                    .await?
+                }
+                _ => LocalFiltered {
+                    local_size: untracked_local_size(&repository, &path, info),
+                    ..LocalFiltered::default()
+                },
+            };
             event::LoreEvent::FileInfo(LoreFileInfoEventData {
                 path: path.into(),
                 context: Context::default(),
@@ -460,6 +530,9 @@ async fn info_path(
                 local_size: local_filtered.local_size,
                 local_hash: local_filtered.local_hash,
                 filter_size: local_filtered.filtered_size,
+                link_path: linked.path,
+                link_repository: linked.repository,
+                link_revision: linked.revision,
             })
             .send();
         }
@@ -468,30 +541,45 @@ async fn info_path(
     Ok(())
 }
 
-/// The sizes of what `tree` holds at `path`, measured as `sizes` asks, or `None` where it holds
-/// nothing there.
-async fn measure_held(
-    operation: &Arc<InstanceOperationImpl>,
-    repository: &Arc<RepositoryContext>,
-    tree: &InfoTree,
-    path: &RelativePath,
-    sizes: RequestedSizes,
-) -> Result<Option<LocalFiltered>, InfoError> {
-    let Some((node_id, node)) = tree.node(repository, path).await? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        calculate_local_filtered_size_hash(
-            operation.clone(),
-            repository.clone(),
-            path.clone(),
-            tree.clone(),
-            node,
-            node_id,
-            sizes,
-        )
-        .await?,
-    ))
+/// The innermost link a file info entry is in or is, zero outside a link the caller may read.
+#[lore_macro::test_pub]
+#[derive(Default)]
+struct LinkedFrom {
+    path: LoreString,
+    repository: RepositoryId,
+    revision: Hash,
+}
+
+impl LinkedFrom {
+    /// `node` itself where it is a link the caller may read, reported at `path`. Otherwise the link
+    /// `state` of `repository` was reached through, mounted at `mount`, and none outside a link.
+    #[lore_macro::test_pub]
+    fn of(
+        repository: &RepositoryContext,
+        state: &State,
+        node: &Node,
+        mount: Option<&str>,
+        path: &str,
+    ) -> Self {
+        if node.is_link() {
+            let link = node.linked_node();
+            if repository.can_read_link(link.repository) {
+                return Self {
+                    path: path.into(),
+                    repository: link.repository,
+                    revision: link.revision,
+                };
+            }
+        }
+        let Some(mount) = mount else {
+            return Self::default();
+        };
+        Self {
+            path: mount.into(),
+            repository: repository.id,
+            revision: state.revision(),
+        }
+    }
 }
 
 /// What the working tree's entry at `path`, described by `info`, adds to the local size where the
@@ -578,28 +666,32 @@ struct LocalFiltered {
     filtered_size: u64,
 }
 
-/// The local and filtered sizes of `node`, which `tree` holds at `relative_path` as `node_id`, and
-/// how the working tree's file there compares to it.
+/// The local and filtered sizes of `measured`, held at `relative_path`, and how the working tree's
+/// file there compares to it. A link mount is measured as the directory it mounts ([`mount_of`]).
 ///
-/// The ignore file has no say over what `tree` tracks ([`State::tracks`]): the path, the walk over
-/// `tree` and the walk over the working tree ask it only about what `tree` does not track
+/// The ignore file has no say over what `measured`'s tree tracks ([`State::tracks`]): the path, the
+/// walk over that tree and the walk over the working tree ask it only about what it does not track
 /// ([ADR-00027](../../../docs/developing/decisions/00027-ignore-filter-applies-to-untracked-paths-only.md)).
 async fn calculate_local_filtered_size_hash(
     operation: Arc<InstanceOperationImpl>,
-    repository: Arc<RepositoryContext>,
     relative_path: RelativePath,
-    tree: InfoTree,
-    node: Node,
-    node_id: NodeID,
+    measured: MeasuredNode,
     sizes: RequestedSizes,
 ) -> Result<LocalFiltered, InfoError> {
+    // Destructured into the bindings a mount reassigns, so the future holds each part once.
+    let MeasuredNode {
+        mut repository,
+        mut tree,
+        mut node,
+        mut node_id,
+    } = measured;
     let parent_states = repository.filter.parent_exclusion_states(&relative_path);
     let (_, reason) = repository
         .filter
         .child_tracked_reason(
             parent_states,
             &relative_path,
-            node.is_directory(),
+            !node.is_file(),
             FilterMode::TRACKED,
             || {
                 tree.state.tracks(
@@ -613,6 +705,18 @@ async fn calculate_local_filtered_size_hash(
         .forward_any::<InfoError>("reading the revision the measured tree was built on")?;
     if Filter::emit(&relative_path, reason) {
         return Ok(LocalFiltered::default());
+    }
+
+    if node.is_link() {
+        let Some(mounted) = mount_of(&repository, &tree, &node).await? else {
+            return Ok(LocalFiltered::default());
+        };
+        MeasuredNode {
+            repository,
+            tree,
+            node,
+            node_id,
+        } = mounted;
     }
 
     if node.is_file() {
@@ -642,6 +746,9 @@ async fn calculate_local_filtered_size_hash(
             filtered_size: node.size,
         })
     } else if node.is_directory() {
+        if sizes.filtered {
+            let _ = tree.state.cache_fragments(repository.clone(), false).await;
+        }
         // Get the local file sizes
         let local_size_repository = repository.clone();
         let local_size_relative_path = relative_path.clone();
@@ -710,9 +817,6 @@ async fn calculate_local_filtered_size_hash(
             filtered_size,
             ..LocalFiltered::default()
         })
-    } else if node.is_link() {
-        // TODO(vri): UCS-19229 - Links: Handle link nodes in file info lookup
-        Ok(LocalFiltered::default())
     } else {
         Ok(LocalFiltered::default())
     }
@@ -927,12 +1031,10 @@ async fn read_held_directory(
         .await
         .forward::<InfoError>("reading a directory of the measured tree")?;
     let (repository, state, node) = if held.is_link() {
-        let mounted = held.linked_node();
-        let (repository, state) = mounted
-            .open(&repository)
-            .await
-            .forward_any::<InfoError>("reading the revision a link mounts")?;
-        (repository, state, mounted.node)
+        let Some(mounted) = open_mount(&repository, &held).await? else {
+            return Ok(None);
+        };
+        mounted
     } else if held.is_file() {
         return Ok(None);
     } else {
@@ -945,6 +1047,57 @@ async fn read_held_directory(
         node,
         children,
     }))
+}
+
+/// The repository, revision state and directory node the link node `link` mounts, `None` where the
+/// caller may not read the link.
+async fn open_mount(
+    repository: &Arc<RepositoryContext>,
+    link: &Node,
+) -> Result<Option<(Arc<RepositoryContext>, Arc<State>, NodeID)>, InfoError> {
+    let mounted = link.linked_node();
+    if !repository.can_read_link(mounted.repository) {
+        return Ok(None);
+    }
+    let (repository, state) = mounted
+        .open(repository)
+        .await
+        .forward::<InfoError>("reading the revision a link mounts")?;
+    Ok(Some((repository, state, mounted.node)))
+}
+
+/// A node a measure walks, with the repository and tree holding it.
+struct MeasuredNode {
+    repository: Arc<RepositoryContext>,
+    tree: InfoTree,
+    node: Node,
+    node_id: NodeID,
+}
+
+/// The directory the link node `link`, which `tree` of `repository` holds, mounts, in the linked
+/// tree. `None` where the caller may not read the link.
+///
+/// Boxed: a cold path, which inline would sit in the future of every node a walk measures.
+fn mount_of<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    tree: &'a InfoTree,
+    link: &'a Node,
+) -> crate::BoxFuture<'a, Result<Option<MeasuredNode>, InfoError>> {
+    Box::pin(async move {
+        let Some((repository, state, node_id)) = open_mount(repository, link).await? else {
+            return Ok(None);
+        };
+        let node = state
+            .node(repository.clone(), node_id)
+            .await
+            .forward::<InfoError>("reading the directory a link mounts")?;
+        Ok(Some(MeasuredNode {
+            repository,
+            tree: tree.linked(state),
+            node,
+            node_id,
+        }))
+    })
 }
 
 /// The children `state` holds below the directory `node`, sorted by name hash.
@@ -1168,11 +1321,11 @@ fn local_size_below(
 /// tracks it, which is asked only where the ignore rules would leave the node out. A node staged
 /// for delete adds nothing.
 fn calculate_filtered_size_recurse(
-    repository: Arc<RepositoryContext>,
+    mut repository: Arc<RepositoryContext>,
     relative_path: RelativePath,
-    tree: InfoTree,
-    node: Node,
-    node_id: NodeID,
+    mut tree: InfoTree,
+    mut node: Node,
+    mut node_id: NodeID,
     parent_states: FilterStates,
 ) -> Pin<Box<dyn Future<Output = Result<u64, InfoError>> + Send>> {
     Box::pin(async move {
@@ -1184,7 +1337,7 @@ fn calculate_filtered_size_recurse(
             .child_tracked_reason(
                 parent_states,
                 &relative_path,
-                node.is_directory(),
+                !node.is_file(),
                 tree.mode,
                 || {
                     tree.state.tracks(
@@ -1201,6 +1354,17 @@ fn calculate_filtered_size_recurse(
         }
         if node.is_file() {
             return Ok(node.size);
+        }
+        if node.is_link() {
+            let Some(mounted) = mount_of(&repository, &tree, &node).await? else {
+                return Ok(0);
+            };
+            MeasuredNode {
+                repository,
+                tree,
+                node,
+                node_id,
+            } = mounted;
         }
 
         let mut filtered_size = 0;

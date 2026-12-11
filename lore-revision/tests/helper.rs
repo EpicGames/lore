@@ -1268,42 +1268,97 @@ pub async fn mount_intermediate_at(
     linked_id: lore_revision::lore::RepositoryId,
     staged: bool,
 ) {
+    let intermediate = lore_revision::node::Node {
+        flags: lore_revision::node::NodeFlags::File.bits(),
+        ..Default::default()
+    };
+    let (revision, _) =
+        linked_tree(repository, linked_id, &[("src/Intermediate", intermediate)]).await;
+    mount_at(
+        repository,
+        mount,
+        linked_id,
+        revision,
+        lore_revision::node::ROOT_NODE,
+        staged,
+    )
+    .await;
+}
+
+/// A committed revision of the repository `linked_id`, written through `repository`'s write token,
+/// holding each node of `nodes` at its path, below the directories leading to it, with the tree
+/// holding them.
+#[allow(dead_code)]
+pub async fn linked_tree(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    linked_id: lore_revision::lore::RepositoryId,
+    nodes: &[(&str, lore_revision::node::Node)],
+) -> (
+    lore_base::types::Hash,
+    std::sync::Arc<lore_revision::state::State>,
+) {
     let linked = repository.to_link_context(linked_id).await;
+    let tree = lore_revision::state::State::new();
+    for (path, node) in nodes {
+        let mut parent = lore_revision::node::ROOT_NODE;
+        let mut steps = path.split('/').peekable();
+        while let Some(step) = steps.next() {
+            let name_hash = lore_storage::hash::hash_string(step);
+            if steps.peek().is_none() {
+                tree.node_add(
+                    linked.clone(),
+                    parent,
+                    lore_revision::node::Node { name_hash, ..*node },
+                    step,
+                )
+                .await
+                .expect("Adding a node of the linked tree failed");
+            } else if let Ok(found) = tree.find_subnode(linked.clone(), parent, name_hash).await {
+                parent = found;
+            } else {
+                parent = tree
+                    .node_add(
+                        linked.clone(),
+                        parent,
+                        lore_revision::node::Node {
+                            name_hash,
+                            ..Default::default()
+                        },
+                        step,
+                    )
+                    .await
+                    .expect("Adding a directory of the linked tree failed");
+            }
+        }
+    }
+    tree.set_revision_number(1);
+    let revision = tree
+        .serialize(
+            linked,
+            repository
+                .try_write_token()
+                .expect("The repository was opened for writing"),
+        )
+        .await
+        .expect("Serializing the linked tree failed");
+    (revision, tree)
+}
+
+/// Mounts at `mount`, in the root or in a directory the staged tree holds, a link to `source` of
+/// `revision` of the repository `linked_id`, staged for the next commit where `staged` says so. The
+/// tree is stored as staged on the revision the instance is on.
+#[allow(dead_code)]
+pub async fn mount_at(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    mount: &str,
+    linked_id: lore_revision::lore::RepositoryId,
+    revision: lore_base::types::Hash,
+    source: lore_revision::node::NodeID,
+    staged: bool,
+) {
     let token = repository
         .try_write_token()
         .expect("The repository was opened for writing");
-    let linked_tree = lore_revision::state::State::new();
-    let src = linked_tree
-        .node_add(
-            linked.clone(),
-            lore_revision::node::ROOT_NODE,
-            lore_revision::node::Node {
-                name_hash: lore_storage::hash::hash_string("src"),
-                ..Default::default()
-            },
-            "src",
-        )
-        .await
-        .expect("Adding src failed");
-    linked_tree
-        .node_add(
-            linked.clone(),
-            src,
-            lore_revision::node::Node {
-                flags: lore_revision::node::NodeFlags::File.bits(),
-                name_hash: lore_storage::hash::hash_string("Intermediate"),
-                ..Default::default()
-            },
-            "Intermediate",
-        )
-        .await
-        .expect("Adding src/Intermediate failed");
-    linked_tree.set_revision_number(1);
-    let revision = linked_tree
-        .serialize(linked, token)
-        .await
-        .expect("Serializing the linked tree failed");
-
     let tree = next_tree(repository).await;
     let (directory, name) = mount.rsplit_once('/').unwrap_or(("", mount));
     let directory = tree
@@ -1314,7 +1369,7 @@ pub async fn mount_intermediate_at(
     let node = lore_revision::node::Node {
         flags: lore_revision::node::NodeFlags::Link.bits(),
         name_hash: lore_storage::hash::hash_string(name),
-        child: lore_revision::node::ROOT_NODE,
+        child: source,
         address: lore_base::types::Address {
             hash: revision,
             context: linked_id.into(),

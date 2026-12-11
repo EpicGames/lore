@@ -100,6 +100,7 @@ class FileDescription:
     local_hash: str = ""
     filtered_size: str = ""
     status: str = ""
+    linked_from: str = ""
 
 
 @dataclass

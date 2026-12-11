@@ -17,11 +17,13 @@ use lore_revision::util::path::RelativePath;
 
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
+use crate::helper::in_memory::Linked;
 use crate::helper::in_memory::add;
 use crate::helper::in_memory::directory;
 use crate::helper::in_memory::file;
 use crate::helper::in_memory::link_node;
 use crate::helper::in_memory::linked_revision_holding;
+use crate::helper::in_memory::linked_revision_storing;
 use crate::helper::in_memory::revision_state;
 
 /// The repository [`parent_linking_a_readme`] links.
@@ -162,6 +164,69 @@ async fn a_mapping_answers_an_invalid_node_where_it_holds_none() {
         assert_eq!(
             (held.repository().id, held.state().revision()),
             (linked(), pin)
+        );
+    })
+    .await;
+}
+
+/// A lookup names the mount of the innermost link it crosses, as a prefix of the path it searched,
+/// through one link or two, and from a node below the root; it names none where it crosses none.
+#[tokio::test]
+async fn a_found_node_names_the_innermost_mount_it_crossed() {
+    with_parent_linking_a_readme(|repository, state, _, _| async move {
+        let inner = RepositoryId::from([2; 16]);
+        let inner_pin = linked_revision_holding(&repository, inner, &["deep.txt"]).await;
+        let outer = RepositoryId::from([3; 16]);
+        let outer_pin = linked_revision_storing(
+            &repository,
+            outer,
+            &[
+                ("sub/inner", Linked::Link(inner, inner_pin)),
+                ("top.txt", Linked::File(b"top")),
+            ],
+        )
+        .await;
+        let vendor = state
+            .locate_node(repository.clone(), "vendor")
+            .await
+            .expect("the parent directory")
+            .into_own_node()
+            .expect("the parent's own directory");
+        add(
+            &state,
+            repository.clone(),
+            vendor,
+            link_node("outer", outer, outer_pin),
+            "outer",
+        )
+        .await;
+        let mount_below = async |root, path: &'static str| {
+            state
+                .locate_node_below(repository.clone(), root, path)
+                .await
+                .expect("the node")
+                .mount(path)
+                .map(str::to_owned)
+        };
+
+        assert_eq!(mount_below(ROOT_NODE, "README.txt").await, None);
+        assert_eq!(
+            mount_below(ROOT_NODE, "vendor/outer/top.txt")
+                .await
+                .as_deref(),
+            Some("vendor/outer")
+        );
+        assert_eq!(
+            mount_below(ROOT_NODE, "vendor/outer/sub/inner/deep.txt")
+                .await
+                .as_deref(),
+            Some("vendor/outer/sub/inner")
+        );
+        assert_eq!(
+            mount_below(vendor, "outer/sub/inner/deep.txt")
+                .await
+                .as_deref(),
+            Some("outer/sub/inner")
         );
     })
     .await;

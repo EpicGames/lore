@@ -23,6 +23,9 @@ use crate::util::path::RelativePath;
 pub struct FoundNode {
     link: NodeLink,
     held: Option<LinkedState>,
+    /// The length of the searched path below the mount of the link `held` comes from, with the
+    /// separator before it.
+    below_mount: u32,
 }
 
 impl Default for FoundNode {
@@ -30,6 +33,7 @@ impl Default for FoundNode {
         Self {
             link: NodeLink::invalid(),
             held: None,
+            below_mount: 0,
         }
     }
 }
@@ -44,14 +48,20 @@ impl FoundNode {
                 revision: state.revision(),
             },
             held: None,
+            below_mount: 0,
         }
     }
 
-    /// This node, held by `linked` unless a link further in holds it.
-    pub(super) fn or_held(self, linked: LinkedState) -> Self {
+    /// This node, found at `rest` below the mount of a link whose tree is `linked`. A node a link
+    /// further in holds keeps that link.
+    pub(super) fn or_held(self, linked: LinkedState, rest: &str) -> Self {
+        if self.held.is_some() {
+            return self;
+        }
         Self {
             link: self.link,
-            held: self.held.or(Some(linked)),
+            held: Some(linked),
+            below_mount: rest.len() as u32 + 1,
         }
     }
 
@@ -68,6 +78,13 @@ impl FoundNode {
     /// Whether the lookup crossed a link to reach the node.
     pub fn crossed_link(&self) -> bool {
         self.held.is_some()
+    }
+
+    /// The mount of the innermost link the lookup crossed, as a prefix of `path`, the path it
+    /// searched. `None` where it crossed none.
+    pub fn mount<'a>(&self, path: &'a str) -> Option<&'a str> {
+        let mount_len = path.len().checked_sub(self.below_mount as usize)?;
+        self.held.as_ref().and(path.get(..mount_len))
     }
 
     /// The node in the tree searched, `None` where the lookup found none or crossed a link to
