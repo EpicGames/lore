@@ -108,6 +108,7 @@ pub(crate) fn shared_connect(
 
 /// [`shared_connect`] started by its first poll rather than now, and run outside this call, in the
 /// `LORE_CONTEXT` [`lore_base::runtime::outside_call`] gives it, whichever task polls it first.
+#[lore_macro::test_pub]
 pub(crate) fn lazy_shared_connect(
     connect: impl Future<Output = Result<Arc<Connection>, ProtocolError>> + Send + 'static,
 ) -> RemoteFuture {

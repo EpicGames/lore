@@ -3,7 +3,8 @@
 #
 # Environment (see README "Build benchmarks"):
 #   M2_ENV     script exporting LORE, LORE_GLOBAL_PATH, LORE_SERVICE_SOCKET, LORE_SERVICE_EXECUTABLE,
-#              LINUX_MULTIARCH_ROOT and BENCH_REV (default /tmp/lore-fuse-m2/env.sh)
+#              LINUX_MULTIARCH_ROOT, BENCH_REV and M2_URL, the repository cold-vfs.sh clones,
+#              as <host>/<repository> with no scheme (default /tmp/lore-fuse-m2/env.sh)
 #   M2_OUT     directory for run output (default /tmp/lore-fuse-m2/runs)
 #   M2_CORES   CPU list the build is pinned to (default 0-11, the P-cores)
 #   M2_ACTIONS UBT -MaxParallelActions (default 12)

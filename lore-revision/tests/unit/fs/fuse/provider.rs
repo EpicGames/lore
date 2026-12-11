@@ -898,7 +898,7 @@ async fn listing_for_directory_builds_from_the_node_its_inode_holds() {
     let inner = fs.lookup(&req(), outer.ino, b"inner").await.expect("inner");
 
     let served = fs.served();
-    let listing = fs
+    let (listing, _) = fs
         .listing_for(&served, inner.ino)
         .await
         .expect("inner listing");

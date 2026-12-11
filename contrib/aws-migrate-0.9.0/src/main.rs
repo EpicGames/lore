@@ -35,6 +35,7 @@ use lore_aws::dynamodb::ScanConfig;
 use lore_aws::s3::S3;
 use lore_aws::store::immutable_store::AwsImmutableStore;
 use lore_aws::store::immutable_store::AwsImmutableStoreSettings;
+use lore_aws::store::immutable_store::DEFAULT_ASSOCIATION_THROTTLE_RETRIES;
 use lore_aws::store::immutable_store::DynamoDbImmutableStoreSettings;
 use lore_aws::store::immutable_store::S3StoreSettings;
 use lore_aws::store::immutable_store::metadata_migrator::MetadataMigratorConfig;
@@ -345,6 +346,7 @@ fn build_store(s3: S3, dynamodb: DynamoDb, args: &Args) -> AwsImmutableStore {
         region: args.region.clone(),
         slow_operation_threshold_millis: slow_operation_threshold(args),
         timeout_millis: args.timeout_millis,
+        association_throttle_retries: DEFAULT_ASSOCIATION_THROTTLE_RETRIES,
     };
 
     let settings = AwsImmutableStoreSettings::new(s3_settings, dynamodb_settings, false);

@@ -16,6 +16,7 @@ use http::Method;
 use serde::de::DeserializeSeed as _;
 use serde::de::IgnoredAny;
 use serde::de::MapAccess;
+use serde::de::SeqAccess;
 use serde::de::Visitor;
 
 use crate::aws::ClientCore;
@@ -26,6 +27,7 @@ use crate::aws::error::DynamoErrorCode;
 use crate::aws::error::ErrorPayload;
 use crate::aws::error::ServiceError;
 use crate::aws::error::ServiceErrorCode as _;
+use crate::aws::error::ThrottlingReason;
 use crate::aws::error::carries_request_id;
 use crate::aws::error::service_text;
 use crate::aws::http::HttpRequest;
@@ -185,6 +187,13 @@ impl<'de> Visitor<'de> for ErrorBodySeed<'_> {
                     )?;
                     body.payload = ErrorPayload::CancellationReasons(reasons);
                 }
+                // `ThrottlingException` spells the field with a lower-case initial, and the other
+                // throttles with an upper-case one.
+                "ThrottlingReasons" | "throttlingReasons" => {
+                    if let Some(reason) = map.next_value_seed(ThrottlingReasonsSeed)? {
+                        body.payload = ErrorPayload::ThrottlingReason(reason);
+                    }
+                }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -193,6 +202,177 @@ impl<'de> Visitor<'de> for ErrorBodySeed<'_> {
 
         Ok(body)
     }
+}
+
+/// A throttle's reasons, reduced to the first one this build recognises.
+///
+/// The field and each entry in it can be any JSON value. An unexpected shape counts as no reason.
+/// New or malformed reasons therefore don't prevent parsing the rest of the body, including the
+/// error code.
+struct ThrottlingReasonsSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ThrottlingReasonsSeed {
+    type Value = Option<ThrottlingReason>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ThrottlingReasonsSeed {
+    type Value = Option<ThrottlingReason>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "a list of throttling reasons")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut first = None;
+        while let Some(reason) = seq.next_element_seed(ThrottlingReasonEntrySeed)? {
+            first = first.or(reason);
+        }
+        Ok(first)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        no_reason_in_map(map)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    no_reason_in_scalars!();
+}
+
+/// One entry of a throttle's reasons: its `reason`, if this build recognises it.
+struct ThrottlingReasonEntrySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ThrottlingReasonEntrySeed {
+    type Value = Option<ThrottlingReason>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ThrottlingReasonEntrySeed {
+    type Value = Option<ThrottlingReason>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "a throttling reason")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut reason = None;
+        while let Some(field) = map.next_key::<&str>()? {
+            match field {
+                "reason" => reason = map.next_value_seed(ReasonNameSeed)?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(reason)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        no_reason_in_seq(seq)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    no_reason_in_scalars!();
+}
+
+/// A throttling reason's name, matched without being copied.
+///
+/// Use a visitor because a string containing an escape cannot be read as a borrowed `&str`. Trying
+/// to borrow it would fail parsing of the whole body, including the error code.
+struct ReasonNameSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for ReasonNameSeed {
+    type Value = Option<ThrottlingReason>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ReasonNameSeed {
+    type Value = Option<ThrottlingReason>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "a throttling reason name")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<Self::Value, E> {
+        Ok(ThrottlingReason::from_wire(name))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        no_reason_in_map(map)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        no_reason_in_seq(seq)
+    }
+
+    no_reason_in_scalars!();
+}
+
+/// These visitor methods treat a JSON null, Boolean or number in a throttling reason's component as
+/// no reason. Strings are excluded because one seed expects them.
+macro_rules! no_reason_in_scalars {
+    () => {
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    };
+}
+use no_reason_in_scalars;
+
+/// Skips a JSON object when a throttling reason's component expects a different shape.
+fn no_reason_in_map<'de, A: MapAccess<'de>>(
+    mut map: A,
+) -> Result<Option<ThrottlingReason>, A::Error> {
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(None)
+}
+
+/// Skips a JSON array when a throttling reason's component expects a different shape.
+fn no_reason_in_seq<'de, A: SeqAccess<'de>>(
+    mut seq: A,
+) -> Result<Option<ThrottlingReason>, A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(None)
 }
 
 /// One transaction item's cancellation reason.

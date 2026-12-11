@@ -11,7 +11,6 @@ use lore_proto::RepositoryMetadataSetRequest;
 use lore_proto::RepositoryMetadataSetResponse;
 use lore_revision::metadata::Metadata;
 use lore_revision::metadata::MetadataType;
-use lore_revision::metadata::repository::READ_ONLY_KEYS;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;
@@ -30,34 +29,9 @@ use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
 use crate::grpc::read_proposed_metadata;
 use crate::grpc::repository_metadata::authorize_unmergeable;
+use crate::grpc::repository_metadata::validate_read_only_fields;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
-
-/// Validate that read-only fields have not been changed between the current and proposed
-/// metadata blobs.
-fn validate_read_only_fields(current: &Metadata, proposed: &Metadata) -> Result<(), Status> {
-    for key in READ_ONLY_KEYS {
-        let current_value = current.get_typed(key);
-        let proposed_value = proposed.get_typed(key);
-
-        match (current_value, proposed_value) {
-            (Ok((current_bytes, current_type)), Ok((proposed_bytes, proposed_type))) => {
-                if current_type != proposed_type || current_bytes != proposed_bytes {
-                    return Err(Status::invalid_argument(format!(
-                        "cannot modify read-only key '{key}'"
-                    )));
-                }
-            }
-            (Ok(_), Err(_)) => {
-                return Err(Status::invalid_argument(format!(
-                    "cannot remove read-only key '{key}'"
-                )));
-            }
-            (Err(_), Ok(_) | Err(_)) => {}
-        }
-    }
-    Ok(())
-}
 
 /// Validate that all Address-typed values in the proposed metadata blob reference existing
 /// blobs in the immutable store.
@@ -150,7 +124,6 @@ pub async fn handler(
 
             let proposed_metadata = read_proposed_metadata(repository.clone(), new_hash).await?;
 
-            // Validate read-only fields are unchanged
             validate_read_only_fields(&current_metadata, &proposed_metadata)?;
             authorize_unmergeable(
                 &authorizer,

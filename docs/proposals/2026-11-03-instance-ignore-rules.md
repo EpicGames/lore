@@ -6,7 +6,7 @@ authors:
 status: Draft
 created: 2026-11-03
 updated: 2026-11-05
-discussion: https://web.lore.internal.epicgames.net/epic/Lore/change-request/1111
+discussion:
 ---
 
 # Instance ignore rules

@@ -5,6 +5,7 @@
 //! This module provides traits and implementations for filesystem access, enabling both
 //! OS-backed and VFS-backed (e.g., SWFS) repository instances.
 
+pub mod created_directory;
 pub mod filesystem_provider;
 #[cfg(target_os = "linux")]
 pub mod fuse;

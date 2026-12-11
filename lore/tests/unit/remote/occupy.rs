@@ -29,8 +29,8 @@ use lore::remote::occupy::READ_TIMEOUT;
 use lore::remote::occupy::skip_request;
 use lore_revision::event::LoreEvent;
 
-use super::network::remove_claim_lock;
-use super::network::socket_name;
+use crate::test_util::remove_claim_lock;
+use crate::test_util::socket_name;
 
 /// Whether `connection` was answered with this build's hello and then the move reply.
 fn answered_with_the_move_reply(connection: &mut UdsStream) -> bool {

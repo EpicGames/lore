@@ -68,13 +68,16 @@ use crate::fs::fuse::inode::Name;
 use crate::fs::fuse::inode::NewChild;
 use crate::fs::fuse::inode::ROOT_INO;
 use crate::fs::fuse::inode::claim_once;
+use crate::fs::fuse::inode::listed;
 use crate::fs::fuse::inode_number::Identity;
 use crate::fs::fuse::inode_number::IdentityKind;
 use crate::fs::fuse::inode_number::derive_inode_number;
 use crate::fs::fuse::listing::Hit;
+use crate::fs::fuse::listing::LeftOut;
 use crate::fs::fuse::listing::Listing;
 use crate::fs::fuse::listing::ListingEntry;
 use crate::fs::fuse::listing::NO_DIR;
+use crate::fs::fuse::listing::Undecided;
 use crate::fs::fuse::listing::entry_flags;
 use crate::fs::fuse::listing::holds_local;
 use crate::fs::fuse::listing::is_representable;
@@ -85,6 +88,7 @@ use crate::fs::fuse::listing_cache::ListingKey;
 use crate::fs::fuse::local_tree::LocalEntry;
 use crate::fs::fuse::local_tree::LocalKind;
 use crate::fs::fuse::local_tree::LocalTree;
+use crate::fs::fuse::notifications::Invalidations;
 use crate::fs::fuse::notifications::NotificationQueue;
 use crate::fs::fuse::read::FETCH_DEADLINE;
 use crate::fs::fuse::read::RecentMisses;
@@ -155,13 +159,43 @@ struct DirHandle {
     view: Option<StreamView>,
 }
 
+/// What a READDIR at offset 0 finds before it awaits anything ([`FuseFilesystem::open_listing`]).
+enum Opened {
+    /// The view the READDIR serves: the cached listing with every answer it needs recorded.
+    View(StreamView),
+    /// What the READDIR still has to build or decide ([`FuseFilesystem::stream_cold`]).
+    Cold(Cold),
+}
+
+/// A READDIR's listing still to build or decide: the cached listing where it has a row to decide,
+/// with what the READDIR read before the listing: the pin, and the directory inode's [`listed`]
+/// byte where the view can leave a row to what lies below it, `None` under any other.
+struct Cold {
+    cached: Option<Arc<Listing>>,
+    pinned: Pinned,
+    listed: Option<u8>,
+}
+
+/// What serving the kernel `listing` records on its directory's inode ([`InodeEntry::listed`]),
+/// `recorded` saying whether every answer decided for it was recorded.
+fn listed_bits(listing: &Listing, recorded: bool) -> u8 {
+    let undecided = if listing.leaves_any_below() {
+        listed::UNDECIDED
+    } else {
+        0
+    };
+    undecided | if recorded { 0 } else { listed::UNRECORDED }
+}
+
 /// A directory stream's view: the listing its first READDIR read, with the swap count and the
-/// settle log's epoch read before it. Positions past `.` and `..` index the listing.
+/// settle log's epoch read before it, and the rows it leaves out as a plain instance doesn't
+/// create them ([`Listing::left_out`]). Positions past `.` and `..` index the listing.
 #[derive(Clone)]
 struct StreamView {
     listing: Arc<Listing>,
     swaps: u64,
     settles: u64,
+    unlisted: LeftOut,
 }
 
 /// What a request read before it resolved a name: the swap count, and the settle log's epoch
@@ -177,19 +211,25 @@ pub(crate) struct Pinned {
 enum Slot {
     /// The listing's entry at this index.
     Listed(usize),
-    /// A view-excluded entry, which READDIR does not report.
+    /// A view-excluded entry, or a directory a plain instance doesn't create, which READDIR does
+    /// not report.
     Hidden,
     End,
 }
 
 impl StreamView {
+    #[inline]
     fn slot(&self, position: u64) -> Slot {
         match position
             .checked_sub(2)
             .and_then(|index| usize::try_from(index).ok())
         {
             Some(index) if index < self.listing.len() => {
-                if self.listing.entry(index).flags & entry_flags::VIEW_EXCLUDED != 0 {
+                let flags = self.listing.entry(index).flags;
+                if flags & entry_flags::VIEW_EXCLUDED != 0
+                    || (flags & entry_flags::UNDECIDED != 0
+                        && self.unlisted.holds(&self.listing, index))
+                {
                     Slot::Hidden
                 } else {
                     Slot::Listed(index)
@@ -1670,17 +1710,114 @@ impl FuseFilesystem {
             .await
     }
 
-    /// The current listing of directory `dir_ino`: the cached one where its directory is
-    /// unchanged since the build, else a fresh build.
-    pub async fn listing_for(&self, served: &Served, dir_ino: u64) -> Result<Arc<Listing>, Errno> {
+    /// The current listing of directory `dir_ino`, with the rows READDIR leaves out of it
+    /// ([`Listing::left_out`]): the cached one where its directory is unchanged since the build,
+    /// else a fresh build.
+    #[cfg(feature = "test-util")]
+    pub async fn listing_for(
+        &self,
+        served: &Served,
+        dir_ino: u64,
+    ) -> Result<(Arc<Listing>, Result<LeftOut, Undecided>), Errno> {
         if let Some(listing) = self.cached_listing(served, dir_ino)? {
-            return Ok(listing);
+            let left_out = listing.left_out();
+            if !matches!(left_out, Err(Undecided::Outdated)) {
+                return Ok((listing, left_out));
+            }
         }
+        let listing = self.build_listed(served, dir_ino).await?;
+        let left_out = listing.left_out();
+        Ok((listing, left_out))
+    }
+
+    /// A fresh build of the listing of directory `dir_ino`, the cold path of
+    /// [`Self::listing_for`].
+    async fn build_listed(&self, served: &Served, dir_ino: u64) -> Result<Arc<Listing>, Errno> {
         let (key, filter) = self.listed_dir(served, dir_ino).await?;
         let path = self.dir_path(dir_ino)?;
         let stale = served.listings.get(key);
         self.scoped(self.build_listing(served, key, filter, &path, stale.as_ref()))
             .await
+    }
+
+    /// Forgets, in the listing of each parent of `cleared`, the directories a commit settled, the
+    /// answer recorded of whether a plain instance creates that directory, and drops the kernel's
+    /// listing of each parent that leaves it to what lies below it, as the commit may change that
+    /// answer: with no listing of the parent cached, where the kernel was served it with a row left
+    /// to what lies below it. Counts a write in each parent's inode ([`InodeTable::relist`]).
+    /// Reads the inode table and the cached listings alone, and nothing under a view that leaves
+    /// no row to what lies below it ([`ServedCell::decides`]).
+    pub(crate) fn relist_committed(&self, cleared: &[(NodeID, RelativePath)]) {
+        if !self.served.decides() {
+            return;
+        }
+        let served = self.served.load();
+        let mut relisted = Invalidations::default();
+        for (node, dir) in cleared {
+            let (Some(name), Some(parent)) = (
+                dir.as_str().rsplit('/').next(),
+                self.live_inode(&dir.parent_path()),
+            ) else {
+                continue;
+            };
+            if let Ok((parent_node, _)) = self.dir_node(parent)
+                && self.inodes.relist(
+                    parent,
+                    served
+                        .listings
+                        .forget_undecided(parent_node, *node, hash_string(name)),
+                )
+            {
+                relisted.inodes.push(parent);
+            }
+        }
+        relisted.inodes.sort_unstable();
+        relisted.inodes.dedup();
+        if !relisted.inodes.is_empty()
+            && let Some(queue) = self.notifications()
+        {
+            queue.post(relisted);
+        }
+    }
+
+    /// Forgets each answer recorded that a plain instance doesn't create a directory at or
+    /// above `dir`, the directory inode a write through the mount lands in, and drops the
+    /// kernel's listing of that directory's parent, so the next READDIR lists it, as a plain
+    /// instance creates the directories above what it writes, counting a write in the inode of
+    /// each directory above `dir` ([`InodeTable::relist`]). Reads the inode table and the cached
+    /// listings alone, and nothing under a view that leaves no row to what lies below it
+    /// ([`ServedCell::decides`]).
+    pub(crate) fn show_written(&self, dir: u64) {
+        if !self.served.decides() {
+            return;
+        }
+        let served = self.served.load();
+        let mut shown = Invalidations::default();
+        let mut ino = dir;
+        while ino != ROOT_INO {
+            let Some((node, parent, name_hash)) =
+                self.inodes.get(ino).and_then(|entry| match entry.kind {
+                    InodeKind::Dir { node, .. } => Some((node, entry.parent, entry.name_hash)),
+                    _ => None,
+                })
+            else {
+                break;
+            };
+            if let Ok((parent_node, _)) = self.dir_node(parent)
+                && self.inodes.relist(
+                    parent,
+                    served.listings.forget_hidden(parent_node, node, name_hash),
+                )
+            {
+                shown.inodes.push(parent);
+            }
+            ino = parent;
+        }
+        if !shown.inodes.is_empty()
+            && let Some(queue) = self.notifications()
+        {
+            queue.post(shown);
+        }
     }
 
     /// The node and view state of directory inode `ino` in the filesystem State; `ENOTDIR` for a
@@ -1848,9 +1985,10 @@ impl FuseFilesystem {
         Ok(self.path_of(ino)?.0)
     }
 
-    /// The listing of directory `dir_ino` if it needs no build: the cached one where its
-    /// directory is unchanged since the build. `None` when a build is needed, as for a link not
-    /// yet entered.
+    /// The listing of directory `dir_ino` if it needs no build: the cached one where its directory
+    /// is unchanged since the build. `None` when a build is needed, as for a link not yet entered.
+    /// A listing a child of which has moved its address since ([`Undecided::Outdated`]) is built
+    /// again by its caller.
     fn cached_listing(&self, served: &Served, dir_ino: u64) -> Result<Option<Arc<Listing>>, Errno> {
         let dir = self.dir_key(dir_ino)?;
         if dir.unentered {
@@ -2361,7 +2499,9 @@ impl FuseFilesystem {
         Ok(listing)
     }
 
-    /// The build [`Self::build_listing`] shares, from the State `node` names.
+    /// The build [`Self::build_listing`] shares, from the State `node` names, keeping the answers
+    /// the listing it replaces recorded of its unchanged rows ([`Listing::keep_answers`]) and those
+    /// a sync settled ([`ListingCache::carry_into`]).
     async fn build_listing_once(
         &self,
         served: &Served,
@@ -2386,7 +2526,7 @@ impl FuseFilesystem {
         let listing = self
             .scoped(Listing::build_in(
                 (state, repository, node.source),
-                &served.repository,
+                served,
                 node.node,
                 filter,
                 path,
@@ -2400,6 +2540,12 @@ impl FuseFilesystem {
         if let Some(hook) = self.listing_hook.get() {
             hook(node.node).await;
         }
+        if listing.leaves_any_below()
+            && let Some(earlier) = served.listings.get(node)
+        {
+            listing.keep_answers(&earlier);
+        }
+        served.listings.carry_into(&listing);
         // Cached even where a swap or a rename ran during the build: the listing's log mark
         // precedes the walk, so a lookup replays what landed since.
         served.listings.insert(node, listing.clone());
@@ -3274,7 +3420,8 @@ impl FuseFilesystem {
     }
 
     /// The view stream `fh` on `ino` reads at `offset`: its pin past offset 0, else the current
-    /// listing, which becomes the pin.
+    /// listing, which becomes the pin. The view needing no build or decision is found before any
+    /// await ([`Self::open_listing`]).
     async fn stream_listing(
         &self,
         served: &Served,
@@ -3285,9 +3432,97 @@ impl FuseFilesystem {
         if let Some(pinned) = self.stream_pin(ino, fh, offset) {
             return Ok(pinned);
         }
+        match self.open_listing(served, ino, fh)? {
+            Opened::View(view) => Ok(view),
+            Opened::Cold(cold) => self.stream_cold(served, (ino, fh), cold).await,
+        }
+    }
+
+    /// What READDIR of stream `fh` on `ino` at offset 0 finds with no block load: the cached
+    /// listing pinned as the stream's view where every answer it needs is recorded, else what
+    /// [`Cold`] holds, read before the listing.
+    fn open_listing(&self, served: &Served, ino: u64, fh: u64) -> Result<Opened, Errno> {
         let pinned = self.pin();
-        let listing = self.listing_for(served, ino).await?;
-        Ok(self.pin_stream(ino, fh, listing, pinned))
+        let listed = self.served.decides().then(|| self.inodes.listed(ino));
+        let cached = match self.cached_listing(served, ino)? {
+            Some(listing) => match listing.left_out() {
+                Ok(rows) => {
+                    let rows = (rows, true);
+                    let view = self.pin_stream((ino, fh, listed), listing, rows, pinned);
+                    return Ok(Opened::View(view));
+                }
+                Err(Undecided::Unanswered) => Some(listing),
+                Err(Undecided::Outdated) => None,
+            },
+            None => None,
+        };
+        Ok(Opened::Cold(Cold {
+            cached,
+            pinned,
+            listed,
+        }))
+    }
+
+    /// The view of stream `fh` on `ino` from `cold`: its cached listing, else a fresh build, with
+    /// each row left to decide decided, pinned as the stream's view.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn stream_cold<'a>(
+        &'a self,
+        served: &'a Served,
+        (ino, fh): (u64, u64),
+        cold: Cold,
+    ) -> impl Future<Output = Result<StreamView, Errno>> + Send + 'a {
+        async move {
+            let listing = match cold.cached {
+                Some(listing) => listing,
+                None => self.build_listed(served, ino).await?,
+            };
+            let (unlisted, recorded) = if let Ok(unlisted) = listing.left_out() {
+                (unlisted, true)
+            } else {
+                // Boxed and type-erased: a decision walks a subtree, and inline it would grow the
+                // future of every READDIR, which mostly finds each answer recorded.
+                let decided: crate::BoxFuture<'_, _> = Box::pin(self.decide_unanswered(
+                    served,
+                    (ino, cold.listed.unwrap_or(0)),
+                    &listing,
+                    cold.pinned.swaps,
+                ));
+                decided.await?
+            };
+            let rows = (unlisted, recorded);
+            Ok(self.pin_stream((ino, fh, cold.listed), listing, rows, cold.pinned))
+        }
+    }
+
+    /// The rows of `listing`, the listing of directory `ino`, READDIR leaves out, deciding each
+    /// directory it leaves to what lies below it and holds no answer for
+    /// ([`Listing::left_out_deciding`]), with whether it recorded every answer it decided: the cold
+    /// path of a READDIR. An answer is recorded only where no swap was applying at `swaps` and
+    /// none began since, and no write below the directory was counted since its inode recorded
+    /// `listed` ([`InodeTable::writes_unchanged`]).
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn decide_unanswered<'a>(
+        &'a self,
+        served: &'a Served,
+        (ino, listed): (u64, u8),
+        listing: &'a Listing,
+        swaps: u64,
+    ) -> impl Future<Output = Result<(LeftOut, bool), Errno>> + Send + 'a {
+        async move {
+            let path = self.dir_path(ino)?;
+            let unchanged = || self.is_settled(swaps) && self.inodes.writes_unchanged(ino, listed);
+            self.scoped(listing.left_out_deciding(served, &path, &unchanged))
+                .await
+                .map_err(|error| {
+                    lore_warn!("FUSE deciding which directories '{path}' lists failed: {error}");
+                    Errno::EIO
+                })
+        }
     }
 
     /// [`Self::stream_listing`] when it needs no listing build or block load; `None` when it
@@ -3302,18 +3537,25 @@ impl FuseFilesystem {
         if let Some(pinned) = self.stream_pin(ino, fh, offset) {
             return Ok(Some(pinned));
         }
-        let pinned = self.pin();
-        Ok(self
-            .cached_listing(served, ino)?
-            .map(|listing| self.pin_stream(ino, fh, listing, pinned)))
+        Ok(match self.open_listing(served, ino, fh)? {
+            Opened::View(view) => Some(view),
+            Opened::Cold(_) => None,
+        })
     }
 
-    /// Stream `fh`'s pinned view of `ino`, which answers every READDIR past offset 0.
+    /// Stream `fh`'s pinned view of `ino`, which answers every READDIR past offset 0. A page served
+    /// from it once a swap began since it was read, under a view that can leave a row to what lies
+    /// below it, records [`listed::UNRECORDED`] on the inode, as the swap may have changed what
+    /// the page lists ([`InodeTable::mark_unrecorded`]).
     fn stream_pin(&self, ino: u64, fh: u64, offset: u64) -> Option<StreamView> {
         if offset == 0 {
             return None;
         }
-        self.pinned_view(ino, fh)
+        let view = self.pinned_view(ino, fh)?;
+        if self.served.decides() && !self.is_settled(view.swaps) {
+            self.inodes.mark_unrecorded(ino);
+        }
+        Some(view)
     }
 
     /// Stream `fh`'s pinned view of `ino`, whatever the offset.
@@ -3324,13 +3566,29 @@ impl FuseFilesystem {
             .and_then(|handle| handle.view.clone())
     }
 
-    /// `listing` pinned as stream `fh`'s view of `ino`, `pinned` read before `listing` was.
-    fn pin_stream(&self, ino: u64, fh: u64, listing: Arc<Listing>, pinned: Pinned) -> StreamView {
+    /// `listing` pinned as stream `fh`'s view of `ino`, leaving out the rows of `unlisted`,
+    /// `pinned` and `listed`, what the inode recorded of the kernel's listing, read before
+    /// `listing` was. Where `listed` was read, under a view that can leave a row to what lies
+    /// below it, records on the inode what the kernel is served ([`listed_bits`]), `recorded`
+    /// saying whether every answer decided for it was recorded, and no answer recorded where a
+    /// write below the directory was counted since `listed` ([`InodeTable::store_listed`]).
+    fn pin_stream(
+        &self,
+        (ino, fh, listed): (u64, u64, Option<u8>),
+        listing: Arc<Listing>,
+        (unlisted, recorded): (LeftOut, bool),
+        pinned: Pinned,
+    ) -> StreamView {
         self.record_dir_access(ino, Some(&listing));
+        if let Some(listed) = listed {
+            self.inodes
+                .store_listed(ino, listed, listed_bits(&listing, recorded));
+        }
         let view = StreamView {
             listing,
             swaps: pinned.swaps,
             settles: pinned.settles,
+            unlisted,
         };
         if let Some(mut handle) = self.dir_handles.get_mut(&fh)
             && handle.ino == ino
@@ -3604,16 +3862,24 @@ impl Filesystem for FuseFilesystem {
     }
 
     fn opendir(&self, _req: &RequestInfo, ino: u64) -> Result<OpenReply, Errno> {
-        let flags = match self.inodes.get(ino).ok_or(Errno::ENOENT)?.kind {
-            // A link not yet entered, as one whose pin could not be read stays: the kernel caches
-            // none of its listing, so the next listing enters it again (`enter_link`).
-            InodeKind::Dir {
-                link: true,
-                entered: false,
-                ..
-            } => 0,
-            InodeKind::Dir { .. } => open_flags::CACHE_DIR | open_flags::KEEP_CACHE,
-            InodeKind::File { .. } | InodeKind::Symlink => return Err(Errno::ENOTDIR),
+        let flags = {
+            let entry = self.inodes.get(ino).ok_or(Errno::ENOENT)?;
+            match entry.kind {
+                // A link not yet entered, as one whose pin could not be read stays: the kernel
+                // caches none of its listing, so the next listing enters it again (`enter_link`).
+                InodeKind::Dir {
+                    link: true,
+                    entered: false,
+                    ..
+                } => 0,
+                InodeKind::Dir { .. }
+                    if entry.listed.load(Ordering::Acquire) & listed::UNRECORDED != 0 =>
+                {
+                    open_flags::CACHE_DIR
+                }
+                InodeKind::Dir { .. } => open_flags::CACHE_DIR | open_flags::KEEP_CACHE,
+                InodeKind::File { .. } | InodeKind::Symlink => return Err(Errno::ENOTDIR),
+            }
         };
         let fh = self.next_dir_handle.fetch_add(1, Ordering::Relaxed);
         self.dir_handles.insert(fh, DirHandle { ino, view: None });

@@ -490,8 +490,8 @@ async fn oidc_repository_calls_report_not_authorized_when_exchange_is_refused() 
     );
     assert_eq!(
         stub.exchanges(),
-        8,
-        "a refused exchange must not be cached on the connection"
+        1,
+        "the process remembers the refusal for every call after the first"
     );
 }
 
@@ -555,7 +555,7 @@ async fn cached_empty_authz_from_infallible_path_does_not_mask_exchange_refusal(
             .is_err_and(|err| err.is_not_authorized())
     );
     assert_eq!(fixture.server.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(stub.exchanges(), 2);
+    assert_eq!(stub.exchanges(), 1);
 }
 
 #[tokio::test]

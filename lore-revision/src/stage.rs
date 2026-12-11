@@ -6274,9 +6274,10 @@ impl ResolveRefusal {
 }
 
 /// What [`collect_merge_paths`] collected below a node.
-#[derive(Default)]
-pub(crate) struct StagedMergePaths {
+pub(crate) struct StagedMergePaths<T = ()> {
     pub(crate) files: Vec<RelativePath>,
+    /// What [`collect_merge_paths_keeping`] kept of each of `files`.
+    pub(crate) kept: Vec<T>,
     /// Whether a node collected carries a merge conflict.
     pub(crate) holds_conflict: bool,
     /// The mount and the mounted node of each link met, whose paths are resolved in the linked
@@ -6284,6 +6285,18 @@ pub(crate) struct StagedMergePaths {
     pub(crate) links: Vec<(RelativePath, NodeLink)>,
     /// The conflicts at link mounts met, which a resolve settles whole.
     pub(crate) mounts: Vec<RelativePath>,
+}
+
+impl<T> Default for StagedMergePaths<T> {
+    fn default() -> Self {
+        Self {
+            files: Vec::new(),
+            kept: Vec::new(),
+            holds_conflict: false,
+            links: Vec::new(),
+            mounts: Vec::new(),
+        }
+    }
 }
 
 /// Which nodes [`collect_merge_paths`] collects.
@@ -6317,6 +6330,27 @@ pub(crate) fn collect_merge_paths(
     walk: MergeWalk,
     refusal: Option<ResolveRefusal>,
 ) -> Pin<Box<dyn Future<Output = Result<StagedMergePaths, StageError>> + Send>> {
+    collect_merge_paths_keeping(
+        repository,
+        state,
+        node_id,
+        base_path,
+        walk,
+        refusal,
+        |_, _| (),
+    )
+}
+
+/// [`collect_merge_paths`], keeping `keep` of each file's node.
+pub(crate) fn collect_merge_paths_keeping<T: Send + 'static>(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    node_id: NodeID,
+    base_path: RelativePath,
+    walk: MergeWalk,
+    refusal: Option<ResolveRefusal>,
+    keep: fn(NodeID, &Node) -> T,
+) -> Pin<Box<dyn Future<Output = Result<StagedMergePaths<T>, StageError>> + Send>> {
     Box::pin(async move {
         let block = state
             .block(repository.clone(), NodeBlock::index(node_id))
@@ -6351,6 +6385,7 @@ pub(crate) fn collect_merge_paths(
             }
             return Ok(StagedMergePaths {
                 files: vec![base_path],
+                kept: vec![keep(node_id, &node)],
                 holds_conflict: node.is_staged_merge_conflict(),
                 ..StagedMergePaths::default()
             });
@@ -6373,24 +6408,30 @@ pub(crate) fn collect_merge_paths(
                 .await
                 .forward::<StageError>("Failed deserializing state node block")?;
 
-        while let Some((child_id, _child_node, child_name)) = children
+        while let Some((child_id, child_node, child_name)) = children
             .next()
             .await
             .forward::<StageError>("Failed deserializing state node block")?
         {
+            // A merge stages each node it merges, and the directories above it.
+            if !child_node.is_staged() {
+                continue;
+            }
             let child_path = base_path.push_into_buf(&child_name).freeze();
             // Release the block read lock before recursing (see NodeNameLock docs).
             drop(child_name);
-            let mut child = collect_merge_paths(
+            let mut child = collect_merge_paths_keeping(
                 repository.clone(),
                 state.clone(),
                 child_id,
                 child_path,
                 walk,
                 refusal.clone(),
+                keep,
             )
             .await?;
             collected.files.append(&mut child.files);
+            collected.kept.append(&mut child.kept);
             collected.holds_conflict |= child.holds_conflict;
             collected.links.append(&mut child.links);
             collected.mounts.append(&mut child.mounts);
@@ -6403,6 +6444,7 @@ pub(crate) fn collect_merge_paths(
         {
             return Ok(StagedMergePaths {
                 files: vec![base_path],
+                kept: vec![keep(node_id, &node)],
                 holds_conflict: true,
                 ..collected
             });

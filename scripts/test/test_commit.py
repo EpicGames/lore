@@ -373,6 +373,50 @@ def test_commit_dry_run(new_lore_repo):
 
 
 @pytest.mark.smoke
+def test_revision_amend_dry_run(new_lore_repo):
+    """`revision amend --dry-run` reports itself as a preview of the amended revision, and
+    leaves the revision's signature and message as they were."""
+    repo: Lore = new_lore_repo()
+    repo.write_files({"a.txt": b"one\n"})
+    repo.stage(["a.txt"], offline=True)
+    repo.commit("first-message", offline=True)
+    before = repo.revision_info(offline=True)
+
+    lines = repo.revision_amend(
+        "second-message", dry_run=True, offline=True
+    ).splitlines()
+
+    assert lines[0] == "Previewing amend of the current revision", lines
+    assert "    second-message" in lines, lines
+    assert "Dry-run amend succeeded" in lines, f"Dry run not reported as one: {lines}"
+    assert "Amend succeeded" not in lines, f"Dry run reported as an amend: {lines}"
+
+    after = repo.revision_info(offline=True)
+    assert (after.signature, after.message) == (before.signature, before.message), (
+        "Dry-run amend changed the revision"
+    )
+
+    repo.repository_verify(offline=True)
+
+
+@pytest.mark.smoke
+def test_revision_amend_dry_run_failure_reads_as_preview(new_lore_repo):
+    """A `revision amend --dry-run` that fails still reports itself as a preview."""
+    repo: Lore = new_lore_repo()
+    repo.write_files({"a.txt": b"one\n"})
+    repo.stage(["a.txt"], offline=True)
+    repo.commit("first-message", offline=True)
+
+    # The same message leaves the metadata identical, which amend refuses.
+    lines = repo.revision_amend(
+        "first-message", dry_run=True, offline=True, check=False
+    ).splitlines()
+
+    assert lines[0] == "Previewing amend of the current revision", lines
+    assert "Amend failed" in lines, lines
+
+
+@pytest.mark.smoke
 @pytest.mark.skipif(
     sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
     reason="0o000 makes a file unreadable on POSIX alone, and not for root, so the commit "

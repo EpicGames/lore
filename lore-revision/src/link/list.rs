@@ -1,19 +1,28 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use lore_error_set::prelude::*;
 use serde::Serialize;
 
 use super::LinkError;
+use crate::branch;
 use crate::event;
 use crate::event::LoreLinkEntryEventData;
 use crate::interface::LoreString;
 use crate::lore::BranchId;
+use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore_debug;
+use crate::node::NodeID;
 use crate::repository::RepositoryContext;
+use crate::state::LinkReference;
 use crate::state::State;
+use crate::util::path::RelativePath;
+
+type BranchNames = HashMap<(RepositoryId, BranchId), LoreString>;
 
 pub async fn list(repository: Arc<RepositoryContext>) -> Result<(), LinkError> {
     let (state_staged, parent_branch) = super::current_or_staged_state(repository.clone()).await?;
@@ -29,14 +38,28 @@ pub async fn list(repository: Arc<RepositoryContext>) -> Result<(), LinkError> {
         parent_branch,
         0,
         &mut seen,
+        &mut BranchNames::new(),
     ))
     .await
+}
+
+/// A link of the state a listing walks, where the working tree holds it.
+struct Row {
+    reference: LinkReference,
+    path: RelativePath,
+    source_node: NodeID,
+    branch: BranchId,
+    link_context: Arc<RepositoryContext>,
 }
 
 /// Recursively enumerate links in `state`, held at `mount`, descending into each
 /// linked repository so nested links are reported where the working tree holds
 /// them. Bounded by `MAX_LINK_DEPTH` and a visited-repository set to terminate
 /// on cycles.
+///
+/// A level's linked repositories are read concurrently before its links are reported, each in row
+/// order up to its first failure, which is returned at its row, or its first refusal, from which on
+/// [`super::skip_denied`] skips it.
 async fn list_recursive(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
@@ -44,70 +67,212 @@ async fn list_recursive(
     parent_branch: BranchId,
     link_depth: usize,
     seen: &mut std::collections::HashSet<RepositoryId>,
+    branch_names: &mut BranchNames,
 ) -> Result<(), LinkError> {
-    let link_list = state
-        .link_list(repository.clone())
-        .await
-        .forward::<LinkError>("Failed to list links")?;
+    let (rows, rows_failure) = level_rows(&repository, &state, &mount, parent_branch).await;
+    let Ok(reads) = super::try_join_links(
+        super::group_by(rows.iter().enumerate(), |(_, row)| row.reference.repository)
+            .into_iter()
+            .map(async |(id, rows)| Ok::<_, Infallible>(describe_repository(id, rows).await))
+            .collect(),
+    )
+    .await;
 
-    for link_reference in link_list {
-        let local_path = state
-            .node_path(repository.clone(), link_reference.local_node)
-            .await
-            .forward::<LinkError>("Failed resolving link node")?;
-        let Some(full_path) = mount.spell_str(&local_path) else {
-            continue;
-        };
+    let mut described: Vec<Option<(Arc<State>, RelativePath)>> = Vec::new();
+    described.resize_with(rows.len(), || None);
+    let mut failures = HashMap::new();
+    for (repository_described, failure) in reads {
+        for (index, link_state, source_path) in repository_described {
+            described[index] = Some((link_state, source_path));
+        }
+        failures.extend(failure);
+    }
+    read_branch_names(
+        rows.iter()
+            .zip(&described)
+            .filter_map(|(row, described)| described.as_ref().map(|_| row)),
+        branch_names,
+    )
+    .await;
 
-        let local_node = state
-            .node(repository.clone(), link_reference.local_node)
-            .await
-            .forward::<LinkError>("Specified node is not a link node")?;
-
-        let link_context = repository.to_link_context(link_reference.repository).await;
-
-        let resolved_branch = link_reference.resolve_branch(parent_branch);
-
-        let Some(described) = super::skip_denied(
-            (link_reference.repository, full_path.as_str()),
-            super::describe_link(link_context.clone(), link_reference.signature, &local_node),
-        )
-        .await?
-        else {
+    for (index, (row, described)) in rows.into_iter().zip(described).enumerate() {
+        if let Some(failure) = failures.remove(&index) {
+            return Err(failure);
+        }
+        let Some((link_state, source_path)) = described else {
             continue;
         };
 
         event::LoreEvent::LinkEntry(LoreLinkEntryEventData {
-            link: link_reference.repository,
-            link_node: link_reference.local_node,
-            link_path: full_path.as_str().into(),
-            source_node: local_node.child,
-            source_path: super::display_path(described.source_path.as_str()).into(),
-            branch: resolved_branch,
-            tracking: link_reference.is_tracking() as u8,
-            revision: link_reference.signature,
-            flags: link_reference.flags,
+            link: row.reference.repository,
+            link_node: row.reference.local_node,
+            link_path: row.path.as_str().into(),
+            source_node: row.source_node,
+            source_path: super::display_path(source_path.as_str()).into(),
+            branch: row.branch,
+            tracking: row.reference.is_tracking() as u8,
+            revision: row.reference.signature,
+            flags: row.reference.flags,
+            branch_name: branch_names
+                .get(&(row.reference.repository, row.branch))
+                .cloned()
+                .unwrap_or_default(),
         })
         .send();
 
-        if link_depth + 1 < crate::state::MAX_LINK_DEPTH && seen.insert(link_reference.repository) {
+        if link_depth + 1 < crate::state::MAX_LINK_DEPTH && seen.insert(row.reference.repository) {
             Box::pin(list_recursive(
-                link_context,
-                described.link_state,
+                row.link_context,
+                link_state,
                 super::Mount {
-                    path: full_path,
-                    source: described.source_path,
+                    path: row.path,
+                    source: source_path,
                 },
-                resolved_branch,
+                row.branch,
                 link_depth + 1,
                 seen,
+                branch_names,
             ))
             .await?;
-            seen.remove(&link_reference.repository);
+            seen.remove(&row.reference.repository);
         }
     }
 
-    Ok(())
+    rows_failure.map_or(Ok(()), Err)
+}
+
+/// The links of `state`, held at `mount`, that the working tree holds, in the order the state
+/// lists them, up to the first that fails to read, with that failure.
+async fn level_rows(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    mount: &super::Mount,
+    parent_branch: BranchId,
+) -> (Vec<Row>, Option<LinkError>) {
+    let mut rows = Vec::new();
+    let failure = async {
+        let link_list = state
+            .link_list(repository.clone())
+            .await
+            .forward::<LinkError>("Failed to list links")?;
+        rows.reserve(link_list.len());
+        let mut link_contexts = HashMap::new();
+        for reference in link_list {
+            let local_path = state
+                .node_path(repository.clone(), reference.local_node)
+                .await
+                .forward::<LinkError>("Failed resolving link node")?;
+            let Some(path) = mount.spell_str(&local_path) else {
+                continue;
+            };
+            let node = state
+                .node(repository.clone(), reference.local_node)
+                .await
+                .forward::<LinkError>("Specified node is not a link node")?;
+            let link_context = if let Some(link_context) = link_contexts.get(&reference.repository)
+            {
+                Arc::clone(link_context)
+            } else {
+                let link_context = repository.to_link_context(reference.repository).await;
+                link_contexts.insert(reference.repository, link_context.clone());
+                link_context
+            };
+            rows.push(Row {
+                branch: reference.resolve_branch(parent_branch),
+                reference,
+                path,
+                source_node: node.child,
+                link_context,
+            });
+        }
+        Ok::<_, LinkError>(())
+    }
+    .await
+    .err();
+    (rows, failure)
+}
+
+/// The pinned state and source path of each of `rows`, the rows of a level that link repository
+/// `id`, with their indexes, up to the first that fails, with its index and failure, or that `id`
+/// refuses.
+async fn describe_repository(
+    id: RepositoryId,
+    rows: Vec<(usize, &Row)>,
+) -> (
+    Vec<(usize, Arc<State>, RelativePath)>,
+    Option<(usize, LinkError)>,
+) {
+    let mut described = Vec::with_capacity(rows.len());
+    let mut states = HashMap::new();
+    for (index, row) in rows {
+        match describe_row(id, row, &mut states).await {
+            Ok(Some((link_state, source_path))) => described.push((index, link_state, source_path)),
+            Ok(None) => break,
+            Err(failure) => return (described, Some((index, failure))),
+        }
+    }
+    (described, None)
+}
+
+/// The pinned state and source path of `row`, which links repository `id`, reading its pin only
+/// where `states` lacks it, or `None` where `id` refuses the caller.
+async fn describe_row(
+    id: RepositoryId,
+    row: &Row,
+    states: &mut HashMap<Hash, Arc<State>>,
+) -> Result<Option<(Arc<State>, RelativePath)>, LinkError> {
+    let link_state = if let Some(link_state) = states.get(&row.reference.signature) {
+        Arc::clone(link_state)
+    } else {
+        let Some(link_state) = super::skip_denied(
+            (id, row.path.as_str()),
+            State::deserialize(row.link_context.clone(), row.reference.signature),
+        )
+        .await
+        .forward::<LinkError>("Failed deserializing state node block")?
+        else {
+            return Ok(None);
+        };
+        states.insert(row.reference.signature, link_state.clone());
+        link_state
+    };
+    let Some(source_path) = super::skip_denied(
+        (id, row.path.as_str()),
+        super::link_source_path(row.link_context.clone(), &link_state, row.source_node),
+    )
+    .await
+    .forward::<LinkError>("Failed resolving link source path")?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((link_state, source_path)))
+}
+
+/// Reads the names `branch_names` lacks of the branches `rows` read.
+async fn read_branch_names<'a>(
+    rows: impl Iterator<Item = &'a Row>,
+    branch_names: &mut BranchNames,
+) {
+    let mut missing = HashMap::new();
+    for row in rows {
+        let key = (row.reference.repository, row.branch);
+        if !branch_names.contains_key(&key) {
+            missing.entry(key).or_insert(&row.link_context);
+        }
+    }
+    let Ok(names) = super::try_join_links(
+        missing
+            .into_iter()
+            .map(async |(key, link_context)| {
+                Ok::<_, Infallible>((
+                    key,
+                    branch::read_name(link_context.clone(), key.1).await.into(),
+                ))
+            })
+            .collect(),
+    )
+    .await;
+    branch_names.extend(names);
 }
 
 /// Data for an event describing a link that has staged changes.

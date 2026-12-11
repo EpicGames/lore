@@ -7,7 +7,7 @@ authors:
 status: Accepted
 created: 2026-10-19
 updated: 2026-11-16
-discussion: https://web.lore.internal.epicgames.net/epic/Lore/change-request/1113
+discussion:
 ---
 
 # Instance move and delete commands

@@ -385,10 +385,20 @@ pub fn handle_list_command(globals: LoreGlobalArgs, cli_args: &AuthListArgs) -> 
 }
 
 pub fn handle_logout_command(globals: LoreGlobalArgs, args: &AuthLogoutCliArgs) -> u8 {
+    let dry_run = globals.dry_run();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::Complete(data) if data.status == 0 => {
-                println!("{}Logged out{}", CommonStyles::SUCCESS, anstyle::Reset);
+                println!(
+                    "{}{}{}",
+                    CommonStyles::SUCCESS,
+                    if dry_run {
+                        "Would log out"
+                    } else {
+                        "Logged out"
+                    },
+                    anstyle::Reset
+                );
             }
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -408,12 +418,18 @@ pub fn handle_logout_command(globals: LoreGlobalArgs, args: &AuthLogoutCliArgs) 
 }
 
 pub fn handle_clear_command(globals: LoreGlobalArgs) -> u8 {
+    let dry_run = globals.dry_run();
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::Complete(data) if data.status == 0 => {
                 println!(
-                    "{}Auth store cleared{}",
+                    "{}{}{}",
                     CommonStyles::SUCCESS,
+                    if dry_run {
+                        "Would clear the auth store"
+                    } else {
+                        "Auth store cleared"
+                    },
                     anstyle::Reset
                 );
             }
@@ -574,6 +590,10 @@ fn resolve_user_ids_with(
     user_ids: Vec<LoreString>,
     run: impl FnOnce(LoreGlobalArgs, LoreAuthUserInfoArgs, lore::interface::LoreEventCallback) -> i32,
 ) -> HashMap<String, String> {
+    // The library reads an empty list as a request for the current user.
+    if user_ids.is_empty() {
+        return HashMap::default();
+    }
     let auth_args = LoreAuthUserInfoArgs {
         user_ids: LoreArray::from_vec(user_ids),
     };

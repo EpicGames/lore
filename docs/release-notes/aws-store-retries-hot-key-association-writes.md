@@ -1,0 +1,5 @@
+---
+type: improvement
+---
+
+- `lore-aws`: DynamoDB can throttle a put or copy's association write when a hot fragment hash reaches its per-partition limit. The AWS immutable store retries the write, about a second apart with jitter, before the server answers `SlowDown`. `dynamodb_association_throttle_retries` in `[plugins.aws.immutable_store]` sets how many times, 3 by default. `0` answers `SlowDown` at the first throttle. A throttle whose reason names a table or account limit, and every other failure, is reported immediately. A `ThrottlingException` or `ProvisionedThroughputExceededException` that names no reason this build recognises is treated as a per-partition one. The write is not retried for content being obliterated. The DynamoDB operation metrics record the reason DynamoDB gives for a throttle in `throttling_reason`, such as `TableWriteKeyRangeThroughputExceeded`. `urc.store.immutable.aws.retried_association_writes` counts the association writes that were retried, once per write however many retries it took, with `context` naming the `put` or `copy` that made it.

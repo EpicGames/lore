@@ -252,6 +252,29 @@ fn plan_path(
     }
 }
 
+/// Plans into `invalidations` each of `forgotten`, directories holding a child whose answer of
+/// whether a plain instance creates it a swap changed or forgot, and each of `unknown`,
+/// directories holding a child a swap settled whose answer no listing of them records, that the
+/// kernel was served with a row left to what lies below it
+/// ([`InodeTable::relist`]): one the kernel looked up drops the entries it cached.
+fn plan_forgotten(
+    invalidations: &mut Vec<u64>,
+    inodes: &InodeTable,
+    (forgotten, unknown): (&[RelativePath], &[RelativePath]),
+) {
+    invalidations.extend(
+        forgotten
+            .iter()
+            .filter_map(|parent| resolve_directory(inodes, parent)),
+    );
+    invalidations.extend(
+        unknown
+            .iter()
+            .filter_map(|parent| resolve_directory(inodes, parent))
+            .filter(|&parent| inodes.relist(parent, None)),
+    );
+}
+
 /// Plans `path`, a local file a forced sync overwrote, or `detached`: an inode the kernel holds
 /// there drops what it cached, and one at a detached file goes. The overwrite turned the inode it
 /// found store-served; a local one found now was made local again by a write since, which wins.
@@ -273,7 +296,9 @@ fn plan_overwritten(plan: &mut SwapPlan, fs: &FuseFilesystem, path: &RelativePat
 }
 
 /// On a view change every cached answer may be wrong: every directory's entries, every
-/// dentry, and every file whose path the new view excludes.
+/// dentry, and every file whose path the new view excludes. What a directory's inode records of
+/// the kernel's listing of it ([`InodeEntry::listed`](crate::fs::fuse::inode::InodeEntry::listed))
+/// goes with its listing.
 fn plan_view_change(plan: &mut SwapPlan, fs: &FuseFilesystem, repository: &RepositoryContext) {
     let inodes = fs.inodes();
     let published = fs.served().repository.filter.clone();
@@ -296,6 +321,7 @@ fn plan_view_change(plan: &mut SwapPlan, fs: &FuseFilesystem, repository: &Repos
             // the mount serves now: the target's, or the old one where the apply failed and the
             // served repository stayed. A request racing this reads a line of either view, which
             // the view it reads under clamps to its own (`view::child_filter`).
+            inodes.set_listed(ino, 0);
             if let Ok((path, _depth)) = fs.path_of(ino) {
                 let states = published.exclusion_states(&path);
                 if let Some(mut entry) = inodes.get_mut(ino)
@@ -552,6 +578,7 @@ async fn swap_through(
     let SwapPlan {
         unsettled: recorded,
         reads,
+        inode_invalidations,
         ..
     } = &mut *plan;
     let mut applying = Applying::begin(
@@ -608,8 +635,16 @@ async fn swap_through(
             Some(before) => (&**before, &served.repository),
             None => (&*target, &repository),
         };
-        fs.settle_swapped(&served, ((&target, &repository), spelled_by), settled)
-            .await;
+        {
+            let (forgotten, unknown) = fs
+                .settle_swapped(
+                    &served,
+                    ((&target, &repository), spelled_by),
+                    (settled, &applied),
+                )
+                .await;
+            plan_forgotten(inode_invalidations, fs.inodes(), (&forgotten, &unknown));
+        }
         if let Err(error) = fs
             .rewrite_deletions_for(&served, (&target, &repository))
             .await

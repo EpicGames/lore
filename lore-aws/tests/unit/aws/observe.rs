@@ -217,3 +217,44 @@ fn observes_an_unavailable_credential_provider_apart() {
         "{labels:?}"
     );
 }
+
+mod throttling_reason_label {
+    use lore_aws::aws::error::ThrottlingReason;
+
+    use super::*;
+
+    #[test]
+    fn a_throttle_naming_a_reason_is_labelled_with_it() {
+        let mut error = service_error(DynamoErrorCode::ThrottlingException);
+        let AwsCallError::Service(service) = &mut error else {
+            unreachable!("built as a service error");
+        };
+        service.payload =
+            ErrorPayload::ThrottlingReason(ThrottlingReason::TableWriteKeyRangeThroughputExceeded);
+
+        let labels = observe(&Err(error), Duration::from_millis(1));
+
+        let expected: LabelArray = smallvec![
+            KeyValue::new("success", false),
+            KeyValue::new("aws_code", "ThrottlingException"),
+            KeyValue::new("throttling_reason", "TableWriteKeyRangeThroughputExceeded"),
+            KeyValue::new("slow", false),
+        ];
+        assert_eq!(labels, expected);
+    }
+
+    #[test]
+    fn a_throttle_naming_no_reason_has_no_reason_label() {
+        let labels = observe(
+            &Err(service_error(DynamoErrorCode::ThrottlingException)),
+            Duration::from_millis(1),
+        );
+
+        assert!(
+            labels
+                .iter()
+                .all(|label| label.key.as_str() != "throttling_reason"),
+            "{labels:?}"
+        );
+    }
+}

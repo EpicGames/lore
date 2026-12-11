@@ -312,9 +312,8 @@ pub enum LoreLinkStagedState {
     Modified = 3,
 }
 
-/// Data for an event describing a single link in a repository. Carries the
-/// branch identifier rather than its name; a consumer that wants the name
-/// resolves it, so listing links costs no branch metadata reads.
+/// Data for an event describing a single link in a repository and the branch it
+/// reads.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
@@ -339,6 +338,8 @@ pub struct LoreLinkEntryEventData {
     pub revision: Hash,
     /// Link flags.
     pub flags: u32,
+    /// Name of `branch` in the linked repository, empty where it cannot be read.
+    pub branch_name: LoreString,
 }
 
 /// Data for an event describing a single link in detail: everything `LinkEntry`
@@ -349,8 +350,9 @@ pub struct LoreLinkEntryEventData {
 pub struct LoreLinkInfoEventData {
     /// The link as `LinkEntry` reports it.
     pub entry: LoreLinkEntryEventData,
-    /// Hash of the remote latest revision of the pinned branch, zero when the
-    /// remote was not consulted.
+    /// Hash of the remote latest revision of the branch the link reads, zero when
+    /// the remote was not consulted. Where the linked repository lacks the branch a
+    /// link follows, that is the nearest branch it came from that the repository holds.
     pub remote_revision: Hash,
     /// Staged change to the link itself.
     pub staged_state: LoreLinkStagedState,

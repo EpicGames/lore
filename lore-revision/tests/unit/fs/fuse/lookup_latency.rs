@@ -413,7 +413,7 @@ async fn a_cold_listing_loads_name_tables_alongside_the_sibling_chain() {
         .expect("lookup under top");
     let elapsed = started.elapsed();
 
-    let listing = fs
+    let (listing, _) = fs
         .listing_for(&fs.served(), top.ino)
         .await
         .expect("listing of top");

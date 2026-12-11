@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 
+mod created_directory;
 pub(crate) mod filesystem_provider;
 #[cfg(target_os = "linux")]
 mod fuse;

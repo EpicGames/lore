@@ -788,7 +788,7 @@ mod pass_through_hasher {
 
     #[test]
     fn a_u64_key_hashes_to_itself() {
-        let key = 0x0123_4567_89ab_cdef_u64;
+        let key = 0x0123_4567_89ab_cdef_u64; // gitleaks:allow
         assert_eq!(
             BuildHasherDefault::<PassThroughHasher>::default().hash_one(key),
             key
@@ -800,5 +800,26 @@ mod pass_through_hasher {
     #[should_panic(expected = "writes at least eight")]
     fn a_short_write_is_refused() {
         BuildHasherDefault::<PassThroughHasher>::default().hash_one((Hash::default(), true));
+    }
+}
+
+/// A repository ID is whole hex naming a repository: empty text, text that isn't hex of the
+/// whole length, and the zero ID are refused.
+#[test]
+fn a_repository_id_is_whole_hex() {
+    let id = RepositoryId::from([9; 16]);
+    assert_eq!(
+        parse_repository_id(&id.to_string()).expect("a whole ID is accepted"),
+        id
+    );
+    let zero = RepositoryId::default().to_string();
+    for text in [
+        "",
+        "abc",
+        &id.to_string()[1..],
+        "not-hex-not-hex-not-hex-not-hex!",
+        zero.as_str(),
+    ] {
+        assert!(parse_repository_id(text).is_err(), "{text:?}");
     }
 }

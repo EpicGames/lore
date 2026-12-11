@@ -74,7 +74,7 @@ fn classify_maps_each_row() {
             NotAuthenticated::FFI_CODE,
         ),
         (
-            classified(PushError::from(BranchAdvanced), branch, None),
+            classified(PushError::from(BranchAdvanced::SYNC), branch, None),
             BranchAdvanced::FFI_CODE,
         ),
         (

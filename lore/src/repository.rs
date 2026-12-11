@@ -38,6 +38,7 @@ use lore_revision::util;
 use lore_revision::util::config::SaveableConfig;
 use lore_revision::util::path::RelativePath;
 
+use crate::call::missing_repository;
 use crate::call::no_repository_call;
 use crate::call::open_without_waiting;
 use crate::call::opens_without_waiting;
@@ -45,6 +46,7 @@ use crate::call::repository_call_exclusive_planned;
 use crate::call::repository_call_no_store;
 use crate::call::repository_call_read;
 use crate::call::repository_call_write;
+use crate::call::resolve_repository_path;
 use crate::call::setup_execution;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreString;
@@ -396,59 +398,66 @@ pub fn info(
 
 /// Runs [`info`] in this process. With the global `local` flag, `no_block` and stores on disk, the
 /// instance is opened through [`open_without_waiting`], and its info is read from its own stores.
-async fn info_local(
-    globals: LoreGlobalArgs,
+/// Where it reads the instance, without a URL or with `local`, it fails as a call on the repository
+/// does where the resolved path holds no Lore directory ([`missing_repository`]).
+fn info_local(
+    mut globals: LoreGlobalArgs,
     args: LoreRepositoryInfoArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
+    let reads_instance = globals.local() || args.repository_url.is_empty();
+    if reads_instance {
+        resolve_repository_path(&mut globals);
+    }
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&info, &args);
+    LORE_CONTEXT.scope(execution, async move {
+        if reads_instance
+            && let Some(failure) =
+                missing_repository(Path::new(execution_context().globals().repository_path()))
+        {
+            return execution_context().dispatcher.complete(failure).await;
+        }
 
-            let time_start = Instant::now();
+        log_command_info(&info, &args);
 
-            // The global `--local` flag reads metadata from the working
-            // repository's own stores instead of issuing a remote query.
-            let detail = if execution_context().globals().local() {
-                if opens_without_waiting() {
-                    let execution = execution_context();
-                    let path = Path::new(execution.globals().repository_path());
-                    Box::pin(async {
-                        match open_without_waiting(|| {
-                            repository::prepare_open(
-                                path,
-                                repository::RepositoryAccess::ReadOnly,
-                                None,
-                            )
-                        })
-                        .await
-                        {
-                            Ok(opened) => LoreErrorDetail::from_result(
-                                &repository::info::info_local_of(opened).await,
-                            ),
-                            Err(detail) => detail,
-                        }
+        let time_start = Instant::now();
+
+        // The global `--local` flag reads metadata from the working
+        // repository's own stores instead of issuing a remote query.
+        let detail = if execution_context().globals().local() {
+            if opens_without_waiting() {
+                let execution = execution_context();
+                let path = Path::new(execution.globals().repository_path());
+                Box::pin(async {
+                    match open_without_waiting(|| {
+                        repository::prepare_open(path, repository::RepositoryAccess::ReadOnly, None)
                     })
                     .await
-                } else {
-                    LoreErrorDetail::from_result(&repository::info::info_local().await)
-                }
+                    {
+                        Ok(opened) => LoreErrorDetail::from_result(
+                            &repository::info::info_local_of(opened).await,
+                        ),
+                        Err(detail) => detail,
+                    }
+                })
+                .await
             } else {
-                LoreErrorDetail::from_result(
-                    &repository::info::info(
-                        (&args.repository_url).into(),
-                        execution_context().globals().identity().unwrap_or_default(),
-                    )
-                    .await,
+                LoreErrorDetail::from_result(&repository::info::info_local().await)
+            }
+        } else {
+            LoreErrorDetail::from_result(
+                &repository::info::info(
+                    (&args.repository_url).into(),
+                    execution_context().globals().identity().unwrap_or_default(),
                 )
-            };
+                .await,
+            )
+        };
 
-            log_command_done(&info, time_start);
-            execution_context().dispatcher.complete(detail).await
-        })
-        .await
+        log_command_done(&info, time_start);
+        execution_context().dispatcher.complete(detail).await
+    })
 }
 
 /// Arguments for dumping the internal state tree of the repository.

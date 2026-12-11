@@ -209,7 +209,7 @@ pub(crate) async fn check_name_binds_id(
 /// Binds `name` to `id` while the name is unbound, and answers the other repository that holds
 /// the name, if one does. A write that fails, `SlowDown` included, is logged and answers `None`, so
 /// the caller goes on, and a later lookup repairs the name.
-pub(crate) async fn repair_missing_name(
+async fn repair_missing_name(
     repository: Arc<RepositoryContext>,
     name: &str,
     id: RepositoryId,

@@ -398,6 +398,15 @@ def test_nested_link_list_shows_nesting(new_lore_repo):
     assert registered_links(repo_a) == nesting, (
         "B and C should be listed, C at its full nested mount path"
     )
+    listed = repo_a.link_list().splitlines()
+    assert [line for line in listed if line.startswith("Link ")] == [
+        f"Link {repo_b.get_id()}",
+        f"Link {repo_c.get_id()}",
+    ], listed
+    assert [line for line in listed if " <- " in line] == [
+        f"    {b_mount} <- /",
+        f"    {nested_mount} <- /",
+    ], listed
 
     # A fresh clone should list the same nesting.
     fresh = repo_a.clone()

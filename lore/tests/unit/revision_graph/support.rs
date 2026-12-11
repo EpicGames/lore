@@ -561,8 +561,8 @@ pub(crate) enum SetAnswer {
 
 /// A remote revision service that answers every branch query as `query` says, every revision list
 /// as `list` says, every branch metadata get as `metadata` says and each branch metadata set as the
-/// next of its set answers says, records what each branch query, metadata get and metadata set
-/// asked for, and serves no other request.
+/// next of its set answers says, accepts every branch delete, records what each branch query,
+/// metadata get, metadata set and branch delete asked for, and serves no other request.
 pub(crate) struct NamingRevision {
     query: QueryAnswer,
     list: ListAnswer,
@@ -577,6 +577,8 @@ pub(crate) struct NamingRevision {
     pub(crate) metadata_sets: Mutex<Vec<(Hash, Hash)>>,
     /// Whether a set answered [`SetAnswer::NotFound`].
     metadata_went: AtomicBool,
+    /// The branch each branch delete asked for, in order.
+    pub(crate) deletes: Mutex<Vec<BranchId>>,
 }
 
 impl NamingRevision {
@@ -617,6 +619,7 @@ impl NamingRevision {
             set_answers: Mutex::default(),
             metadata_sets: Mutex::default(),
             metadata_went: AtomicBool::new(false),
+            deletes: Mutex::default(),
         })
     }
 }
@@ -640,8 +643,9 @@ impl Revision for NamingRevision {
         Err(not_served())
     }
 
-    async fn branch_delete(&self, _: BranchId) -> Result<(), ProtocolError> {
-        Err(not_served())
+    async fn branch_delete(&self, branch: BranchId) -> Result<(), ProtocolError> {
+        self.deletes.lock().unwrap().push(branch);
+        Ok(())
     }
 
     async fn branch_query(

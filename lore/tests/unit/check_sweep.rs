@@ -132,6 +132,7 @@ async fn revision_info(
             revision: format!("{latest}~1").into(),
             delta: 1,
             metadata: 1,
+            repository: Default::default(),
         },
         callback,
     )
@@ -147,6 +148,7 @@ async fn latest_revision(root: &std::path::Path) -> Hash {
             revision: LoreString::from_str("latest"),
             delta: 0,
             metadata: 0,
+            repository: Default::default(),
         },
         callback,
     )

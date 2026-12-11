@@ -29,7 +29,13 @@ from service_util import (
     LORE_SERVICE_SOCKET_VAR,
     SERVICE_UNAVAILABLE,
 )
-from test_utils import shared_stores_listed_outside_the_service, store_listing
+from test_utils import (
+    commit_and_push_files,
+    shared_stores_listed_outside_the_service,
+    store_listing,
+    view_file,
+    working_tree_files,
+)
 
 from lore import Lore, external_root
 
@@ -1406,6 +1412,112 @@ def test_a_move_by_rename_mounts_fuse_instances_again_from_the_new_root(
     assert is_mounted(fuse.path)
     assert cat(os.path.join(fuse.path, "written.txt")) == written
     assert not target.exists()
+
+
+# The example view: `a/b` named, `a/c/file.txt` named, `.bat` files below `a`
+# kept, and `a/d` holding only `some.thing`, which the view excludes.
+EXAMPLE_VIEW = ["**", "!/a/**/*.bat", "!/a/b/", "!/a/c/file.txt"]
+EXAMPLE_FILES = [
+    "a/b/x.txt",
+    "a/c/file.txt",
+    "a/c/other.txt",
+    "a/d/some.thing",
+    "a/e/f/deep.bat",
+    "top.txt",
+]
+
+
+@pytest.mark.smoke
+def test_a_fuse_instance_lists_the_directories_a_plain_instance_creates_under_a_view(
+    new_lore_repo, fuse_mounts, scratch_dir
+):
+    """Under `**`, `!/a/**/*.bat`, `!/a/b/` and `!/a/c/file.txt`, a FUSE instance freshly
+    mounted lists the directories and files a plain instance of the same revision and view
+    holds: `a/b`, `a/c` and the directories holding a `.bat`, and no `a/d`."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    commit_and_push_files(repo, EXAMPLE_FILES)
+    view = view_file(scratch_dir, "example", EXAMPLE_VIEW)
+    plain: Lore = repo.clone(view=view)
+
+    fuse = repo.clone(view=view, vfs="fuse", use_shared_store=True)
+    fuse_mounts.append(fuse.path)
+
+    held = working_tree_files(plain, directories=True)
+    assert "a/d" not in held
+    assert working_tree_files(fuse, directories=True) == held
+
+
+def example_fuse_instance(
+    new_lore_repo, fuse_mounts, scratch_dir
+) -> tuple[Lore, Lore, str]:
+    """A repository holding `EXAMPLE_FILES`, a FUSE instance of it under `EXAMPLE_VIEW`
+    listed once whole, and the view's file."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    commit_and_push_files(repo, EXAMPLE_FILES)
+    view = view_file(scratch_dir, "example", EXAMPLE_VIEW)
+    fuse = repo.clone(view=view, vfs="fuse", use_shared_store=True)
+    fuse_mounts.append(fuse.path)
+    assert "a/d" not in working_tree_files(fuse, directories=True)
+    return repo, fuse, view
+
+
+@pytest.mark.smoke
+def test_a_fuse_instance_lists_what_a_freshly_cloned_instance_holds_after_a_sync_under_a_view(
+    new_lore_repo, fuse_mounts, scratch_dir
+):
+    """After a sync that gives `a/d` a kept `.bat` two levels down and takes `a/e`'s only
+    one, a FUSE instance listed before the sync lists what an instance freshly cloned at
+    the new revision with the same view holds: `a/d` and no `a/e`."""
+    repo, fuse, view = example_fuse_instance(new_lore_repo, fuse_mounts, scratch_dir)
+    repo.write_files({"a/d/g/h/new.bat": "a/d/g/h/new.bat"})
+    os.remove(os.path.join(repo.path, "a", "e", "f", "deep.bat"))
+    repo.stage(scan=True)
+    repo.commit()
+    repo.push()
+
+    fuse.sync()
+
+    held = working_tree_files(repo.clone(view=view), directories=True)
+    assert "a/d" in held and "a/e" not in held
+    assert working_tree_files(fuse, directories=True) == held
+
+
+@pytest.mark.smoke
+def test_a_fuse_instance_lists_what_a_plain_instance_holds_after_a_view_change(
+    new_lore_repo, fuse_mounts, scratch_dir
+):
+    """After a sync to a view that keeps `.thing` files below `a` in place of `.bat` ones, a
+    FUSE instance listed under the example view lists what a plain instance cloned with
+    the new view holds: `a/d`, and neither `a/c` nor `a/e`."""
+    repo, fuse, _ = example_fuse_instance(new_lore_repo, fuse_mounts, scratch_dir)
+    view = view_file(scratch_dir, "things", ["**", "!/a/**/*.thing", "!/a/b/"])
+
+    fuse.sync(view=view)
+
+    held = working_tree_files(repo.clone(view=view), directories=True)
+    assert "a/d" in held and "a/c" not in held and "a/e" not in held
+    assert working_tree_files(fuse, directories=True) == held
+
+
+@pytest.mark.smoke
+def test_a_directory_a_fuse_instance_leaves_out_of_its_listing_is_still_found(
+    new_lore_repo, fuse_mounts, scratch_dir
+):
+    """`a/d`, which the example view leaves out of the listing of `a`, is still found by
+    name: it stats as a directory, lists nothing, and takes `mkdir -p` below it, which
+    makes it hold a local change and so be listed."""
+    _, fuse, _ = example_fuse_instance(new_lore_repo, fuse_mounts, scratch_dir)
+    a = os.path.join(fuse.path, "a")
+    d = os.path.join(a, "d")
+
+    assert "d" not in os.listdir(a)
+    assert stat.S_ISDIR(os.stat(d).st_mode)
+    assert os.listdir(d) == []
+
+    os.makedirs(os.path.join(d, "out", "deeper"))
+
+    assert os.path.isdir(os.path.join(d, "out", "deeper"))
+    assert "d" in os.listdir(a)
 
 
 def status_of(instance: Lore) -> dict[str, bool]:

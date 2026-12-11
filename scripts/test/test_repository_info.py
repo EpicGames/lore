@@ -6,7 +6,7 @@ import re
 
 import pytest
 
-from error_types import InvalidRepositoryPath
+from error_types import REPOSITORY_NOT_FOUND, UninitializedRepositoryError
 from lore import Lore
 from lore_parsers import parse_jsonl
 from service_util import LORE_SERVICE_ENVIRONMENT
@@ -39,8 +39,12 @@ def test_repository_info_url(new_lore_repo, tmp_path_factory, monkeypatch):
     assert get_url(no_repo_urc.repository_info(use_os_dir=True)) + "/" == repo.remote
 
     assert get_url(no_repo_urc.repository_info(path=repo.path)) + "/" == repo.remote
-    with pytest.raises(InvalidRepositoryPath):
-        assert no_repo_urc.repository_info()
+    for local in [False, True]:
+        with pytest.raises(UninitializedRepositoryError) as not_found:
+            no_repo_urc.repository_info(local=local)
+        assert not_found.value.returncode == REPOSITORY_NOT_FOUND, (
+            f"info outside a repository, local {local}, exits with RepositoryNotFound"
+        )
     assert (
         get_url(no_repo_urc.repository_info(url=repo.remote_path)) + "/" == repo.remote
     )

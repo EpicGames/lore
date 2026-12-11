@@ -12,6 +12,7 @@ from error_types import (
     INVALID_ARGUMENTS,
     NOT_A_LINK,
     USAGE_ERROR,
+    BranchAdvanced,
     BranchDivergedError,
     LinkDivergedError,
     LocalChanges,
@@ -31,6 +32,8 @@ from link_helpers import (
     assert_nothing_staged,
     branch_over_a_link_on_another_branch,
     build_nested_link_repos_at,
+    commit_staged_through_link,
+    commit_through_link,
     commit_through_mount,
     folder_replaced_by_a_link,
     link_flags,
@@ -42,12 +45,14 @@ from link_helpers import (
     make_parent_with_link,
     make_parent_with_two_links,
     make_repo,
+    mounted_files,
     push_revision,
     remote_branch_entries,
     remote_branch_ids,
     remote_branch_names,
     remote_branches_by_name,
     remove_link,
+    revision_delta,
     stage_a_divergent_merge,
     stage_a_link_add,
     stage_a_link_removal,
@@ -858,6 +863,70 @@ def test_branch_created_over_a_nested_link_on_another_branch_moves_it_onto_the_b
 
 
 @pytest.mark.smoke
+def test_the_revisions_a_branch_create_repins_links_in_list_the_links_they_moved(
+    new_lore_repo,
+):
+    """`revision info --delta` of the revisions a branch create stores to move links onto the
+    branch lists the links each moved and the directories above them, which are rehashed, and
+    the next commit of what was staged keeps their hashes."""
+    parent, b, c, b_mount, nested_mount = build_nested_link_repos_at(
+        new_lore_repo, "deps/vendor", "nested"
+    )
+    c.branch_create("release")
+    c.write_commit_push("Release", {"release.txt": "release\n"})
+    update_link(parent, nested_mount, pin="release@LATEST")
+    edited = push_revision(parent, "Edit the parent", {"parent.txt": "edited\n"})
+    parent.write_files({"staged.txt": "staged\n"})
+    parent.stage("staged.txt")
+
+    parent.branch_create("feature")
+
+    repin = parent.branch_info().local_latest
+    assert revision_delta(parent, repin) == [
+        ("deps", "keep", False),
+        (b_mount, "keep", False),
+    ]
+    assert revision_delta(b.clone(branch="feature")) == [
+        ("nested", "keep", False),
+        ("nested/release.txt", "add", False),
+    ]
+    rehashed = parent.file_info("deps", revision=repin)[0].hash
+    assert rehashed != parent.file_info("deps", revision=edited)[0].hash, (
+        "the repin revision must rehash the directory above the moved link"
+    )
+    parent.commit("Commit the staged file")
+    committed = parent.branch_info().local_latest
+    assert parent.file_info("deps", revision=committed)[0].hash == rehashed, (
+        "the commit of what was staged must keep the rehashed directory"
+    )
+
+
+@pytest.mark.smoke
+def test_the_revision_a_branch_create_moves_a_link_onto_its_branch_in_lists_the_link(
+    new_lore_repo,
+):
+    """A link on a branch of its own, at the pin the new branch starts at, follows the parent
+    onto the new branch at that pin, and `revision info --delta` of the revision that moves it
+    lists it as a `link update` that changes its branch alone does."""
+    parent, linked = make_parent_with_link(new_lore_repo, "deps/vendor")
+    linked.branch_create("release")
+    linked.push()
+    update_link(parent, "deps/vendor", pin="release@LATEST")
+    updated = parent.branch_info().local_latest
+
+    parent.branch_create("feature")
+
+    repin = parent.branch_info().local_latest
+    assert repin != updated
+    assert link_entries(parent)[0]["tracking"]
+    assert (
+        revision_delta(parent, repin)
+        == revision_delta(parent, updated)
+        == [("deps", "keep", False), ("deps/vendor", "keep", False)]
+    )
+
+
+@pytest.mark.smoke
 @pytest.mark.parametrize(
     "stage_link", [stage_a_link_add, stage_a_link_update], ids=["add", "update"]
 )
@@ -1024,6 +1093,151 @@ def test_link_commit_onto_a_linked_branch_moved_since_its_pin_is_refused(
     assert link_pin_at(parent, "second/shared") != committed
     with pytest.raises(LinkDivergedError):
         parent.push()
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("pushed", [False, True], ids=["unpushed", "pushed"])
+@pytest.mark.parametrize(
+    "commit_staged",
+    [
+        lambda repo, message: repo.commit(message),
+        partial(commit_staged_through_link, link_path="second/shared"),
+    ],
+    ids=["parent", "link"],
+)
+def test_link_commit_refused_as_advanced_commits_after_its_remedy(
+    new_lore_repo, commit_staged, pushed
+):
+    """A commit through a mount pinning a revision its linked branch has moved on from, through
+    another mount, pushed or not, is refused as advanced, and once the mount's changes are
+    unstaged and the mount is moved onto that latest, the commit succeeds and a push publishes
+    both edits."""
+    parent, _shared = make_parent_reaching_shared_twice(new_lore_repo)
+    commit_through_mount(
+        parent, {"first-edit.txt": "edited through first\n"}, "first/shared"
+    )
+    committed = link_pin_at(parent, "first/shared")
+    if pushed:
+        parent.push()
+    parent.write_files({"second/shared/second-edit.txt": "edited through second\n"})
+    parent.stage("second/shared/second-edit.txt")
+
+    with pytest.raises(BranchAdvanced):
+        commit_staged(parent, "Edit the shared repository through second")
+
+    parent.file_unstage(".")
+    parent.link_update("second/shared", pin=committed)
+    parent.stage("second/shared/second-edit.txt")
+    commit_staged(parent, "Edit the shared repository through second")
+    parent.push()
+
+    assert_link_holds(
+        parent.clone(),
+        "second/shared",
+        {
+            "shared.txt": "shared content\n",
+            "first-edit.txt": "edited through first\n",
+            "second-edit.txt": "edited through second\n",
+        },
+    )
+
+
+@pytest.mark.smoke
+def test_link_commit_onto_a_linked_branch_split_from_its_pin_commits_after_a_merge(
+    new_lore_repo,
+):
+    """A commit through a link pinning a revision on another line than the instance's unpushed
+    latest of the linked branch is refused as advanced, and once the changes are unstaged, the
+    link is moved onto that latest and the branch is merged into it, the commit succeeds and a
+    push publishes every edit."""
+    parent, linked = make_parent_with_link(new_lore_repo, "vendor/lib")
+    linked.write_commit_push("Edit the linked repository", {"pushed.txt": "pushed\n"})
+    pushed = linked.branch_info().local_latest
+    commit_through_mount(parent, {"local.txt": "local\n"}, "vendor/lib")
+    local = link_pin_at(parent, "vendor/lib")
+    parent.link_update("vendor/lib", pin=pushed)
+    parent.commit("Pin the pushed revision")
+    parent.write_files({"vendor/lib/x.txt": "x\n"})
+    parent.stage("vendor/lib/x.txt")
+
+    with pytest.raises(BranchAdvanced):
+        parent.commit("Edit through the mount")
+
+    parent.file_unstage(".")
+    parent.link_update("vendor/lib", pin=local)
+    parent.branch_merge_start(
+        linked.branch_info().name, message="Merge the branch", link="vendor/lib"
+    )
+    parent.stage("vendor/lib/x.txt")
+    parent.commit("Edit through the mount")
+    parent.push()
+
+    held = mounted_files(parent.clone(), "vendor/lib")
+    assert {name: held.get(name) for name in ("pushed.txt", "local.txt", "x.txt")} == {
+        "pushed.txt": "pushed\n",
+        "local.txt": "local\n",
+        "x.txt": "x\n",
+    }
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "commit_through", [commit_through_mount, commit_through_link], ids=["parent", "link"]
+)
+def test_link_commit_after_a_sync_moved_the_pin_ahead_commits(new_lore_repo, commit_through):
+    """A commit through a link whose pin a sync moved ahead of the instance's latest of the linked
+    branch, which another instance pushed onto, commits on the pin, and a push publishes it."""
+    parent, linked = make_parent_with_link(new_lore_repo, "vendor/lib")
+    first, second = parent.clone(), parent.clone()
+    commit_through(second, {"b.txt": "second\n"}, "vendor/lib")
+    second.push()
+    first.sync()
+    commit_through(first, {"a.txt": "first\n"}, "vendor/lib")
+    a_rev = link_pin_at(first, "vendor/lib")
+    first.push()
+    second.sync()
+
+    commit_through(second, {"x.txt": "x\n"}, "vendor/lib")
+    second.push()
+
+    linked.sync()
+    assert linked.revision_history()[-2].signature == a_rev
+    assert linked.branch_info().remote_latest == link_pin_at(second, "vendor/lib")
+    held = mounted_files(parent.clone(), "vendor/lib")
+    assert {name: held.get(name) for name in ("a.txt", "b.txt", "x.txt")} == {
+        "a.txt": "first\n",
+        "b.txt": "second\n",
+        "x.txt": "x\n",
+    }
+
+
+@pytest.mark.smoke
+def test_link_commit_after_a_sync_moved_both_mounts_ahead_commits(new_lore_repo):
+    """With a repository mounted twice, a commit through one mount after a sync moved both pins
+    ahead of the instance's latest of the linked branch commits, and the push leaves every mount
+    pinning the linked branch's remote latest."""
+    parent = make_repo(new_lore_repo, {"parent.txt": "parent content\n"})
+    linked = make_repo(
+        new_lore_repo, {"a/linked.txt": "linked\n", "b/linked.txt": "linked\n"}
+    )
+    for name in ("a", "b"):
+        add_a_link(parent, linked, f"/{name}", link_path=f"vendor/{name}")
+    first, second = parent.clone(), parent.clone()
+    commit_through_mount(second, {"b.txt": "second\n"}, "vendor/a")
+    second.push()
+    first.sync()
+    commit_through_mount(first, {"a.txt": "first\n"}, "vendor/a")
+    first.push()
+    second.sync()
+
+    commit_through_mount(second, {"x.txt": "x\n"}, "vendor/b")
+    second.push()
+
+    latest = linked.branch_info().remote_latest
+    assert [link_pin_at(second, mount) for mount in ("vendor/a", "vendor/b")] == [
+        latest,
+        latest,
+    ]
 
 
 @pytest.mark.smoke
@@ -1276,7 +1490,9 @@ def test_link_branch_archive_multiple_links(new_lore_repo):
     repo.branch_switch("main")
     output = repo.branch_archive("feature", include_links=True, json=True)
 
-    assert parse_jsonl(output, "branchArchive") == [{"name": "feature"}], output
+    assert parse_jsonl(output, "branchArchive") == [
+        {"name": "feature", "local": True, "remote": True}
+    ], output
     for archived in (repo, second_repo, third_repo):
         assert remote_branch_names(archived) == ["main"], (
             f"Expected only 'main' remaining in {archived.name}, got: {archived.branch_list(remote=True)}"
@@ -1460,7 +1676,9 @@ def test_link_branch_archive_repository_linked_twice(new_lore_repo):
 
     output = repo.branch_archive("feature", include_links=True, json=True)
 
-    assert parse_jsonl(output, "branchArchive") == [{"name": "feature"}], output
+    assert parse_jsonl(output, "branchArchive") == [
+        {"name": "feature", "local": True, "remote": True}
+    ], output
     assert remote_branch_names(link_repo) == branches_before, (
         f"Expected link branches {branches_before}, got: {link_repo.branch_list(remote=True)}"
     )

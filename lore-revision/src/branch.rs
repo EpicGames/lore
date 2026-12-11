@@ -15,12 +15,14 @@ pub mod scope_report;
 
 use std::cmp::PartialEq;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use bytes::Bytes;
 use dashmap::DashMap;
 use dashmap::Entry;
 use futures::FutureExt;
@@ -77,7 +79,10 @@ use crate::metadata;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataError;
 use crate::metadata::MetadataType;
+use crate::node::NodeBlock;
+use crate::node::NodeDelta;
 use crate::node::NodeFlags;
+use crate::node::ROOT_NODE;
 use crate::repository;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
@@ -89,6 +94,7 @@ use crate::runtime::CancellationCheck;
 use crate::runtime::check_cancelled;
 use crate::scope;
 use crate::state;
+use crate::state::Mark;
 use crate::state::State;
 use crate::state::StateData;
 use crate::state::StateError;
@@ -112,13 +118,20 @@ pub struct LoreBranchCreateEventData {
     pub is_commit: u8,
 }
 
-/// Event data reported when a branch is archived.
+/// Event data reported when a branch is archived, or on a dry run would be.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchArchiveEventData {
     /// Name of the archived branch.
     pub name: LoreString,
+    /// Set when the archive changes the branch's names in the local store.
+    #[serde(with = "u8_as_bool")]
+    pub local: u8,
+    /// Set when the remote accepted the archive of the branch, or on a dry run holds the branch
+    /// live.
+    #[serde(with = "u8_as_bool")]
+    pub remote: u8,
 }
 
 /// Event data reported at the start of a branch listing.
@@ -847,15 +860,29 @@ pub fn load_name_to_id(
     repository: Arc<RepositoryContext>,
     name: impl AsRef<str>,
 ) -> impl Future<Output = Result<Context, BranchError>> {
+    futures::FutureExt::map(load_name_to_id_located(repository, name), |found| {
+        found.map(|(id, _from_remote)| id)
+    })
+}
+
+/// The id `name` maps to, as [`load_name_to_id`] looks it up, and whether the remote's mapping
+/// answered it rather than the name itself, the local store's mapping or the derived id.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn load_name_to_id_located(
+    repository: Arc<RepositoryContext>,
+    name: impl AsRef<str>,
+) -> impl Future<Output = Result<(Context, bool), BranchError>> {
     async move {
         if let Ok(id) = Context::from_str(name.as_ref())
             && !id.is_zero()
         {
-            return Ok(id);
+            return Ok((id, false));
         }
 
         if let Ok(id) = load_name_to_id_local(repository.clone(), name.as_ref()).await {
-            return Ok(id);
+            return Ok((id, false));
         }
 
         load_name_to_id_unmapped(repository, name.as_ref()).await
@@ -874,14 +901,14 @@ pub fn load_name_to_id(
 /// failed write is ignored.
 ///
 /// Of the remote's record it keeps only the id and metadata across its awaits, and of the
-/// fallback's answer only the id.
+/// fallback's answer only the id. Answers with the id whether the remote's mapping answered it.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn load_name_to_id_unmapped(
     repository: Arc<RepositoryContext>,
     name: &str,
-) -> impl Future<Output = Result<Context, BranchError>> {
+) -> impl Future<Output = Result<(Context, bool), BranchError>> {
     async move {
         if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
             repository.remote().await,
@@ -903,12 +930,12 @@ fn load_name_to_id_unmapped(
             {
                 let _ = claim_name(repository.clone(), name, Context::default(), branch).await;
             }
-            return Ok(branch);
+            return Ok((branch, true));
         }
 
         if let Some(id) = live_fallback_id(repository.clone(), name).await? {
             let _ = claim_name(repository.clone(), name, Context::default(), id).await;
-            return Ok(id);
+            return Ok((id, false));
         }
 
         Err(BranchError::from(BranchNotFound {
@@ -1341,7 +1368,7 @@ pub async fn store_latest(
         lore_debug!(
             "Branch {branch} advanced to {stored} while storing latest {latest} (expected {previous})"
         );
-        return Err(BranchAdvanced.into());
+        return Err(BranchAdvanced::SYNC.into());
     }
 
     // Server does not store latest status or history
@@ -1400,6 +1427,48 @@ pub fn store_synced_latest(
         .await?;
         store_last_sync(repository.clone(), branch, latest).await;
         Ok(())
+    }
+}
+
+/// Whether `latest` is `revision` or on its history, so `revision` holds every revision `latest`
+/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`.
+pub async fn is_on_history_of(
+    repository: &Arc<RepositoryContext>,
+    latest: Hash,
+    revision: Hash,
+) -> bool {
+    if latest == revision {
+        return true;
+    }
+    find::try_is_on_recent_history(repository, revision, latest)
+        .await
+        .unwrap_or_else(|err| {
+            lore_debug!("{latest} not found on the history of {revision}: {err}");
+            false
+        })
+}
+
+/// Records `revision`, a revision the remote holds on `branch`, as the branch's local latest in
+/// sync with the remote ([`store_synced_latest`]) over `latest`, the local latest the caller read,
+/// where `latest` is on its history ([`is_on_history_of`]), so the record drops nothing `latest`
+/// holds. Answers whether it recorded `revision`. A local latest another command moves meanwhile
+/// stays.
+pub async fn advance_latest(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    latest: Hash,
+    revision: Hash,
+) -> Result<bool, BranchError> {
+    if !is_on_history_of(repository, latest, revision).await {
+        return Ok(false);
+    }
+    match store_synced_latest(repository, branch, latest, revision).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.is_branch_advanced() => {
+            lore_debug!("Not recording {revision} as the latest of {branch}, it moved on");
+            Ok(false)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -2042,12 +2111,17 @@ pub fn name(metadata: &Metadata) -> Result<&str, BranchError> {
         .forward::<BranchError>("reading branch name from metadata")
 }
 
+/// The name of `branch`, or `None` where it cannot be read.
+pub async fn read_name(repository: Arc<RepositoryContext>, branch: BranchId) -> Option<String> {
+    let metadata = metadata(repository, branch).await.ok()?;
+    name(&metadata).ok().map(str::to_owned)
+}
+
 /// The name of `branch` for a message, or its id where its name cannot be read.
 pub async fn display_name(repository: Arc<RepositoryContext>, branch: BranchId) -> String {
-    match metadata(repository, branch).await {
-        Ok(metadata) => name(&metadata).map_or_else(|_| branch.to_string(), str::to_owned),
-        Err(_) => branch.to_string(),
-    }
+    read_name(repository, branch)
+        .await
+        .unwrap_or_else(|| branch.to_string())
 }
 
 pub fn category(metadata: &Metadata) -> Result<&str, BranchError> {
@@ -2707,7 +2781,7 @@ async fn name_claim_expected(
     let mapped = local_name_mapping(repository.clone(), name).await?;
     let found = if mapped.is_zero() {
         match load_name_to_id_unmapped(repository.clone(), name).await {
-            Ok(found) => found,
+            Ok((found, _from_remote)) => found,
             Err(err) if err.is_branch_not_found() => return Ok(Context::default()),
             Err(err) => return Err(err),
         }
@@ -3590,7 +3664,7 @@ impl LinkedBranches {
 /// branch's latest, and `state_staged` is rebased onto it. A dry run stops before the creates.
 ///
 /// A repository that refuses the caller is skipped, with the repositories linked only below it,
-/// and a link following its parent there keeps its pin and the branch it followed. A failing create
+/// and a link following its parent there keeps following it, at its pin. A failing create
 /// starts no more, deletes the branches made, and returns its error naming its links. The other
 /// failures are logged.
 async fn create_linked_branches(
@@ -3621,8 +3695,7 @@ async fn create_linked_branches(
     .forward::<BranchError>("walking the nested links")?;
     let repositories =
         link::try_join_links(reached.into_iter().map(cascade_start).collect()).await?;
-    let refusing = groups.iter().any(|(link_id, _)| link::denied(*link_id));
-    if (repositories.is_empty() && !refusing) || cascade.dry_run {
+    if repositories.is_empty() || cascade.dry_run {
         return Ok(LinkedBranches::unchanged(current_latest));
     }
 
@@ -3695,7 +3768,7 @@ async fn create_linked_branches(
         &groups,
         (&repositories, &index),
         &outcomes,
-        (current_branch, current_latest),
+        current_latest,
     )
     .await
     {
@@ -3828,6 +3901,291 @@ async fn create_cascade_branch(
     Ok((remote, outcome))
 }
 
+/// The nearest branch of the stack `holder_metadata` gives a branch that `linked` lacks, with its
+/// metadata in `linked`: the branch a link following that branch reads. `None` where `linked`
+/// holds none of them.
+pub(crate) async fn nearest_held_parent(
+    linked: &Arc<RepositoryContext>,
+    holder_metadata: &Metadata,
+) -> Result<Option<(BranchId, Metadata)>, BranchError> {
+    for parent in stack(holder_metadata) {
+        if let Some(held) = absent_unless_refused::<_, _, BranchError>(
+            metadata(linked.clone(), parent.branch).await,
+            "loading the linked branch metadata",
+        )? {
+            return Ok(Some((parent.branch, held)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `repository` holds a copy of the metadata of `branch`, archived or not.
+async fn holds_locally(repository: &Arc<RepositoryContext>, branch: BranchId) -> bool {
+    mutable_load(repository.clone(), METADATA, branch)
+        .await
+        .is_ok()
+}
+
+/// Whether `repository` holds `branch`: a copy of its metadata ([`holds_locally`]), or the remote's
+/// record of it, not deleted there. The remote's not-found reads as absent, as does no remote to
+/// ask, offline or with none configured; a remote that can't be reached fails. A branch the remote
+/// holds that an offline answer misses is refused as diverged by the push that would publish it.
+#[lore_macro::test_pub]
+pub(crate) async fn holds(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<bool, BranchError> {
+    Ok(holds_locally(repository, branch).await || holds_remotely(repository, branch).await?)
+}
+
+/// [`holds`], asking the remote alone.
+async fn holds_remotely(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<bool, BranchError> {
+    let remote = match repository.remote().await {
+        Ok(remote) => remote,
+        Err(ProtocolError::NoRemote(_)) => return Ok(false),
+        Err(err) => return Err(err).forward::<BranchError>("connecting to the remote"),
+    };
+    match load_remote(remote, repository.id, branch).await {
+        Ok(status) => Ok(!status.deleted && !status.metadata.is_zero()),
+        Err(BranchError::BranchNotFound(_)) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// The metadata of `branch` for a link `holder` holds that follows it: `holder`'s, or, where
+/// `holder` is a linked repository that can't give it, the instance root's. `None` where neither
+/// holds it.
+async fn followed_metadata(
+    holder: &Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<Option<Metadata>, BranchError> {
+    let read = metadata(holder.clone(), branch).await;
+    let read = match read {
+        Err(_) if holder.id != holder.root_id() => {
+            metadata(holder.to_link_context(holder.root_id()).await, branch).await
+        }
+        read => read,
+    };
+    absent_unless_refused::<_, _, BranchError>(read, "loading the branch metadata")
+}
+
+/// The branch a link following `holder_branch`, held by `holder`, reads in `linked`:
+/// `holder_branch`, or, where `linked` lacks it, the nearest branch of its stack that `linked`
+/// holds. Where `linked` or `holder` refuses the caller, `holder_branch`.
+pub(crate) async fn following_read_branch(
+    holder: &Arc<RepositoryContext>,
+    linked: &Arc<RepositoryContext>,
+    holder_branch: BranchId,
+) -> Result<BranchId, BranchError> {
+    let read = async {
+        if holds(linked, holder_branch).await? {
+            return Ok(holder_branch);
+        }
+        nearest_read_branch(holder, linked, holder_branch).await
+    };
+    read_unless_refused(read.await, linked, holder_branch)
+}
+
+/// [`following_read_branch`] where `linked` is known to lack `holder_branch`.
+pub(crate) async fn lacking_read_branch(
+    holder: &Arc<RepositoryContext>,
+    linked: &Arc<RepositoryContext>,
+    holder_branch: BranchId,
+) -> Result<BranchId, BranchError> {
+    read_unless_refused(
+        nearest_read_branch(holder, linked, holder_branch).await,
+        linked,
+        holder_branch,
+    )
+}
+
+/// The nearest branch of the stack of `holder_branch`, held by `holder`, that `linked` holds, else
+/// `holder_branch`.
+async fn nearest_read_branch(
+    holder: &Arc<RepositoryContext>,
+    linked: &Arc<RepositoryContext>,
+    holder_branch: BranchId,
+) -> Result<BranchId, BranchError> {
+    let Some(holder_metadata) = followed_metadata(holder, holder_branch).await? else {
+        return Ok(holder_branch);
+    };
+    Ok(nearest_held_parent(linked, &holder_metadata)
+        .await?
+        .map_or(holder_branch, |(parent, _)| parent))
+}
+
+/// `read`, or `holder_branch` where it failed with a refusal of the caller.
+fn read_unless_refused(
+    read: Result<BranchId, BranchError>,
+    linked: &Arc<RepositoryContext>,
+    holder_branch: BranchId,
+) -> Result<BranchId, BranchError> {
+    match read {
+        Err(err) if is_refusal(&err) => {
+            lore_debug!(
+                "Reading branch {holder_branch} of linked repository {}: {err}",
+                linked.id
+            );
+            Ok(holder_branch)
+        }
+        read => read,
+    }
+}
+
+/// The branches links following `holder_branch`, held by `holder`, read in each of `linked`
+/// ([`following_read_branch`]), by repository, each looked up once,
+/// [`link::MAX_CONCURRENT_LINK_TASKS`] at once.
+pub(crate) async fn following_read_branches<'a>(
+    holder: &Arc<RepositoryContext>,
+    holder_branch: BranchId,
+    linked: impl IntoIterator<Item = &'a Arc<RepositoryContext>>,
+) -> Result<HashMap<RepositoryId, BranchId>, BranchError> {
+    let mut seen = HashSet::new();
+    let distinct: Vec<&Arc<RepositoryContext>> = linked
+        .into_iter()
+        .filter(|linked| seen.insert(linked.id))
+        .collect();
+    let read = link::try_join_links(
+        distinct
+            .iter()
+            .map(|linked| following_read_branch(holder, linked, holder_branch))
+            .collect(),
+    )
+    .await?;
+    Ok(distinct
+        .into_iter()
+        .map(|linked| linked.id)
+        .zip(read)
+        .collect())
+}
+
+/// The branch the link `row` reads where the repository holding it is on `holder_branch`: the
+/// branch the row names, or, where it follows `holder_branch`, the one `following` gives its
+/// repository ([`following_read_branches`]).
+pub(crate) fn row_read_branch(
+    row: &state::LinkReference,
+    holder_branch: BranchId,
+    following: &HashMap<RepositoryId, BranchId>,
+) -> BranchId {
+    match following.get(&row.repository) {
+        Some(&read) if row.is_tracking() => read,
+        _ => row.resolve_branch(holder_branch),
+    }
+}
+
+/// The branch the link `row` reads in `linked`, where `holder`, the repository holding it, is on
+/// `holder_branch`: the branch the row resolves to, or, where it follows `holder_branch`,
+/// [`following_read_branch`].
+pub(crate) async fn link_read_branch(
+    holder: &Arc<RepositoryContext>,
+    linked: &Arc<RepositoryContext>,
+    row: &state::LinkReference,
+    holder_branch: BranchId,
+) -> Result<BranchId, BranchError> {
+    if !row.is_tracking() {
+        return Ok(row.resolve_branch(holder_branch));
+    }
+    following_read_branch(holder, linked, holder_branch).await
+}
+
+/// Makes `branch` in `linked` for a commit through a link following it, where neither `linked` nor
+/// its remote holds it: at `pin`, the revision the commit builds on, under the name and category
+/// `holder`, the repository holding the link, gives it ([`followed_metadata`]), and from the
+/// nearest branch of its stack that `linked` holds. A push publishes it, as it publishes a branch
+/// made locally. Nothing is made in a dry run, or where neither `holder` nor the root holds
+/// `branch`. Answers whether it made the branch, which [`take_back_followed_branch`] removes again.
+#[lore_macro::test_pub]
+pub(crate) async fn make_followed_branch(
+    holder: &Arc<RepositoryContext>,
+    linked: &Arc<RepositoryContext>,
+    branch: BranchId,
+    pin: Hash,
+) -> Result<bool, BranchError> {
+    if execution_context().globals().dry_run() || holds_locally(linked, branch).await {
+        return Ok(false);
+    }
+    let Some(holder_metadata) = followed_metadata(holder, branch).await? else {
+        return Ok(false);
+    };
+    if holds_remotely(linked, branch).await? {
+        return Ok(false);
+    }
+    let name = name(&holder_metadata)?;
+    let stack = match nearest_held_parent(linked, &holder_metadata).await? {
+        Some((parent, parent_metadata)) => child_stack(
+            BranchPoint {
+                branch: parent,
+                revision: pin,
+            },
+            &parent_metadata,
+        ),
+        None => Vec::new(),
+    };
+    let name_expected = name_claim_expected(linked.clone(), name, BranchId::default()).await?;
+    create_record(
+        linked.clone(),
+        branch,
+        name,
+        category(&holder_metadata).unwrap_or(default_category()),
+        execution_context().user_id().await.as_str(),
+        crate::util::time::timestamp(),
+        stack,
+        None,
+        pin,
+        BranchLatestStatus::Divergent,
+        name_expected,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Removes `branch`, which [`make_followed_branch`] made in `linked` at `pin` for a commit that
+/// then failed: its name, latest and metadata. A branch another commit moved past `pin` is left as
+/// it is. A removal that fails is logged.
+#[lore_macro::test_pub]
+pub(crate) async fn take_back_followed_branch(
+    linked: &Arc<RepositoryContext>,
+    branch: BranchId,
+    pin: Hash,
+) {
+    match mutable_try_store(linked.clone(), LATEST, branch, pin, Hash::default()).await {
+        Ok(stored) if stored == pin => {}
+        Ok(stored) => {
+            lore_debug!("Left branch {branch}, which another commit moved to {stored}");
+            return;
+        }
+        Err(err) => {
+            lore_warn!(
+                "Failed to remove branch {branch} from linked repository {}: {err}",
+                linked.id
+            );
+            return;
+        }
+    }
+    match metadata_local(linked.clone(), branch).await {
+        Ok(made) => match name(&made) {
+            Ok(name) => {
+                if let Err(err) = release_name(linked.clone(), name, branch).await {
+                    lore_debug!("Failed to release the name of branch {branch}: {err}");
+                }
+            }
+            Err(err) => lore_debug!("Failed to read the name of branch {branch}: {err}"),
+        },
+        Err(err) => lore_debug!("Failed to read branch {branch} to take it back: {err}"),
+    }
+    for function in [LATEST, METADATA] {
+        if let Err(err) = mutable_delete(linked.clone(), function, branch).await {
+            lore_warn!(
+                "Failed to remove branch {branch} from linked repository {}: {err}",
+                linked.id
+            );
+        }
+    }
+}
+
 /// The first of `failures`, with the paths of its links, having logged each other failure on a
 /// line of its own. None where nothing failed.
 fn log_cascade_failures(
@@ -3860,9 +4218,9 @@ async fn store_cascade_repins(
     groups: &[(RepositoryId, Vec<CascadeMount>)],
     (repositories, index): (&[CascadeRepository], &HashMap<RepositoryId, usize>),
     outcomes: &[link::LinkBranchOutcome],
-    (current_branch, current_latest): (BranchId, Hash),
+    current_latest: Hash,
 ) -> Result<(Hash, Option<Hash>), BranchError> {
-    let (linked, holds_refused): (Vec<Vec<usize>>, Vec<bool>) = repositories
+    let linked: Vec<Vec<usize>> = repositories
         .iter()
         .zip(outcomes)
         .map(|(linked, outcome)| {
@@ -3873,35 +4231,26 @@ async fn store_cascade_repins(
                 .iter()
                 .find(|walked| walked.pin == start)
             {
-                Some(walked) if !outcome.reused => (
-                    walked
-                        .linked
-                        .iter()
-                        .filter_map(|repository| index.get(repository).copied())
-                        .collect(),
-                    walked.linked.iter().copied().any(link::denied),
-                ),
-                _ => (Vec::new(), false),
+                Some(walked) if !outcome.reused => walked
+                    .linked
+                    .iter()
+                    .filter_map(|repository| index.get(repository).copied())
+                    .collect(),
+                _ => Vec::new(),
             }
         })
-        .unzip();
-    let repins: Vec<bool> = linked
-        .iter()
-        .zip(holds_refused)
-        .map(|(below, refused)| refused || !below.is_empty())
         .collect();
-
     let mut heads: Vec<Hash> = repositories
         .iter()
         .map(|linked| linked.start().pin)
         .collect();
-    if repins.contains(&true) {
+    if linked.iter().any(|below| !below.is_empty()) {
         // Few linked repositories hold links, so their repins are boxed rather than held by
         // every create over links.
         Box::pin(repin_holders(
             cascade,
             (repositories, index),
-            (&linked, &repins),
+            &linked,
             &mut heads,
         ))
         .await?;
@@ -3914,24 +4263,24 @@ async fn store_cascade_repins(
         groups,
         (repositories, index),
         &heads,
-        (current_branch, current_latest),
+        current_latest,
     )
     .await
 }
 
-/// Repins the links each of `repositories` that `repins` marks holds at the pin its branch starts
-/// at, in the levels [`repin_levels`] orders them in, the repositories of a level at once, and
+/// Repins the links each of `repositories` that links another of them holds at the pin its branch
+/// starts at, in the levels [`repin_levels`] orders them in, the repositories of a level at once, and
 /// records each head.
 async fn repin_holders(
     cascade: &LinkCascade<'_>,
     (repositories, index): (&[CascadeRepository], &HashMap<RepositoryId, usize>),
-    (linked, repins): (&[Vec<usize>], &[bool]),
+    linked: &[Vec<usize>],
     heads: &mut [Hash],
 ) -> Result<(), BranchError> {
     for level in repin_levels(linked) {
         let work = level
             .iter()
-            .filter(|&&position| repins[position])
+            .filter(|&&position| !linked[position].is_empty())
             .map(|&position| {
                 let heads = &*heads;
                 async move {
@@ -3953,7 +4302,7 @@ async fn repin_holders(
                         &holder_groups,
                         (repositories, index),
                         heads,
-                        (holder.start().branch, holder.start().pin),
+                        holder.start().pin,
                     )
                     .await?;
                     Ok::<_, BranchError>((position, head))
@@ -4017,7 +4366,7 @@ async fn repin_links(
     groups: &[(RepositoryId, Vec<CascadeMount>)],
     (repositories, index): (&[CascadeRepository], &HashMap<RepositoryId, usize>),
     heads: &[Hash],
-    (current_branch, current_latest): (BranchId, Hash),
+    current_latest: Hash,
 ) -> Result<(Hash, Option<Hash>), BranchError> {
     let mount_state = |mount: &CascadeMount| match state_staged {
         Some(state_staged) if mount.staged => state_staged,
@@ -4025,24 +4374,6 @@ async fn repin_links(
     };
     for (link_id, mounts) in groups {
         let Some(&position) = index.get(link_id) else {
-            if link::denied(*link_id) {
-                // The branch is not made in a repository that refused the caller, so a link
-                // following its parent there stays on the branch it followed.
-                for mount in mounts.iter().filter(|mount| mount.link.is_tracking()) {
-                    let mount_state = mount_state(mount);
-                    mount_state.mark_dirty();
-                    mount_state
-                        .link_update(
-                            repository.clone(),
-                            mount.link.repository,
-                            mount.link.resolve_branch(current_branch),
-                            mount.link.signature,
-                            mount.link.local_node,
-                        )
-                        .await
-                        .forward::<BranchError>("keeping a link on the branch it followed")?;
-                }
-            }
             continue;
         };
         let (pin, head) = (repositories[position].start().pin, heads[position]);
@@ -4070,6 +4401,19 @@ async fn repin_links(
                     mount.link.repository, cascade.name
                 )
             })?;
+            // The repin revision lists the links it stages. The staged state's next commit would
+            // list a staged link again, so it takes the rehashed directories instead
+            // ([`adopt_rehashed_directories`]).
+            if !mount.staged {
+                state
+                    .node_mark(
+                        repository,
+                        mount.link.local_node,
+                        Mark::staged(NodeFlags::Staged, true),
+                    )
+                    .await
+                    .forward::<BranchError>("staging a repinned link")?;
+            }
         }
     }
 
@@ -4094,7 +4438,15 @@ async fn store_repinned_states(
     current_latest: Hash,
 ) -> Result<(Hash, Option<Hash>), BranchError> {
     let head = if state.is_dirty() {
-        store_repin_revision(cascade, repository, state, current_latest).await?
+        let (head, delta) =
+            store_repin_revision(cascade, repository, state, current_latest).await?;
+        if let Some(state_staged) = state_staged
+            && state_staged.is_staged_on(current_latest)
+        {
+            let delta = delta.as_type_slice::<NodeDelta>();
+            adopt_rehashed_directories(repository, state, state_staged, delta).await?;
+        }
+        head
     } else {
         current_latest
     };
@@ -4120,14 +4472,14 @@ async fn store_repinned_states(
     Ok((head, staged))
 }
 
-/// Writes the repins `state` holds as a revision on top of `current_latest`. The revision has one
-/// parent, so the history weave reads no changes of its own ([`commit::weave_changes`]).
+/// Writes the repins `state` holds as a revision on top of `current_latest`, answering it and its
+/// node delta: the moved links, which `state` holds staged, and the directories above them.
 async fn store_repin_revision(
     cascade: &LinkCascade<'_>,
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     current_latest: Hash,
-) -> Result<Hash, BranchError> {
+) -> Result<(Hash, Bytes), BranchError> {
     let metadata = commit::prepare_commit_metadata(
         repository.clone(),
         Metadata::new(),
@@ -4150,20 +4502,54 @@ async fn store_repin_revision(
             .forward::<BranchError>("Failed to write revision metadata")?,
     );
 
-    commit::weave_changes(
-        repository.clone(),
-        state.clone(),
-        commit::BasedOn::FirstParent,
-        &[],
-        None,
-    )
-    .await
-    .forward::<BranchError>("Failed to weave history")?;
+    let delta = commit::record_staged_tree(repository.clone(), state.clone())
+        .await
+        .forward::<BranchError>("Failed to record the repinned links")?;
 
-    state
+    let head = state
         .serialize_committed(repository.clone(), cascade.token)
         .await
-        .forward::<BranchError>("Failed to serialize revision state")
+        .forward::<BranchError>("Failed to serialize revision state")?;
+    Ok((head, delta))
+}
+
+/// Gives each directory of `delta` but the root, the node delta of `committed`, the hash and size
+/// `committed` holds for it in `staged`, a staged state built on the same tree, where `staged`
+/// tracks the directory, wherever the working tree moved it, and stages nothing below it. A commit
+/// of `staged` rehashes only the directories it stages, the root among them.
+async fn adopt_rehashed_directories(
+    repository: &Arc<RepositoryContext>,
+    committed: &State,
+    staged: &State,
+    delta: &[NodeDelta],
+) -> Result<(), BranchError> {
+    for change in delta {
+        if change.node == ROOT_NODE {
+            continue;
+        }
+        let rehashed = committed
+            .node(repository.clone(), change.node)
+            .await
+            .forward::<BranchError>("reading a rehashed directory")?;
+        if !rehashed.is_directory() {
+            continue;
+        }
+        let block = staged
+            .block(repository.clone(), NodeBlock::index(change.node))
+            .await
+            .forward::<BranchError>("reading a staged directory")?;
+        staged.node_change_owned(&block, change.node, |node| {
+            let tracked = node.is_directory()
+                && !node.is_staged()
+                && !node.is_dirty_add()
+                && !node.is_dirty_copy();
+            if tracked {
+                node.set_hash_and_size(rehashed.address.hash, rehashed.size);
+            }
+            tracked
+        });
+    }
+    Ok(())
 }
 
 /// Deletes the branches a failed cascade made in linked repositories.
@@ -4186,6 +4572,7 @@ pub mod test_util {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    use super::BranchError;
     use super::LinkCascade;
     use super::repin_links;
     use crate::lore::BranchId;
@@ -4194,28 +4581,50 @@ pub mod test_util {
     use crate::repository::RepositoryWriteToken;
     use crate::state::State;
 
+    /// A cascade making `branch`, writing through `token`.
+    fn cascade(token: &RepositoryWriteToken, branch: BranchId) -> LinkCascade<'_> {
+        LinkCascade {
+            token,
+            branch,
+            name: "",
+            category: "",
+            dry_run: false,
+        }
+    }
+
     /// The size of the future that repins a cascade's links in `state`.
     pub fn repin_links_future_size(
         repository: &Arc<RepositoryContext>,
         token: &RepositoryWriteToken,
         state: &Arc<State>,
     ) -> usize {
-        let cascade = LinkCascade {
-            token,
-            branch: BranchId::default(),
-            name: "",
-            category: "",
-            dry_run: false,
-        };
         size_of_val(&repin_links(
-            &cascade,
+            &cascade(token, BranchId::default()),
             repository,
             (state, None),
             &[],
             (&[], &HashMap::new()),
             &[],
-            (BranchId::default(), Hash::default()),
+            Hash::default(),
         ))
+    }
+
+    /// Writes the repins `state` holds as a revision of `branch` on top of `current_latest`, and
+    /// `state_staged` rebased onto it, as a cascade does once it repinned the links.
+    pub async fn store_repinned_states(
+        repository: &Arc<RepositoryContext>,
+        token: &RepositoryWriteToken,
+        branch: BranchId,
+        (state, state_staged): (&Arc<State>, Option<&Arc<State>>),
+        current_latest: Hash,
+    ) -> Result<(Hash, Option<Hash>), BranchError> {
+        super::store_repinned_states(
+            &cascade(token, branch),
+            repository,
+            (state, state_staged),
+            current_latest,
+        )
+        .await
     }
 }
 
@@ -4253,22 +4662,22 @@ pub fn archive_record(
     )
 }
 
-/// Archives `branch` as [`archive_local`] does, and sends a `BranchArchive` event where
-/// `repository` is neither a layer nor a link. Refuses the current branch too, and fails with
-/// [`BranchNotFound`] where [`archive_local`] answers [`Archived::Already`].
+/// Archives `branch` as [`archive_local`] does, and answers the name it archived and whether the
+/// archive changes the branch's names in the local store ([`ArchivedName`]). Refuses the current
+/// branch too, and fails with [`BranchNotFound`] where [`archive_local`] answers
+/// [`Archived::Already`]. Sends no event.
 ///
-/// A client's dry run makes the checks and sends the event, but archives nothing. That relies on
-/// `repository` being built by `RepositoryContext::new_with_state`, or derived from a context it
-/// built, as every context of the CLI's archive is: its store then discards the mapping the lookup
-/// caches for a name only the remote or the derived id maps, so a release would find no mapping
-/// and fail.
+/// A client's dry run makes the checks but archives nothing. That relies on `repository` being
+/// built by `RepositoryContext::new_with_state`, or derived from a context it built, as every
+/// context of the CLI's archive is: its store then discards the mapping the lookup caches for a
+/// name only the remote or the derived id maps, so a release would find no mapping and fail.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 pub fn delete(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
-) -> impl Future<Output = Result<(), BranchError>> {
+) -> impl Future<Output = Result<ArchivedName, BranchError>> {
     async move {
         // Do not allow deleting the current branch
         if let Ok((_revision, current_branch)) =
@@ -4280,29 +4689,39 @@ pub fn delete(
             }));
         }
 
-        let (archived, branch_name) = archive_loop(
+        let (archived, name, local) = archive_loop(
             repository.clone(),
             branch,
             repository::discards_mutable_writes(),
         )
         .await?;
         if archived == Archived::Already {
-            return Err(BranchError::from(BranchNotFound {
-                branch: branch_name,
-            }));
+            return Err(BranchError::from(BranchNotFound { branch: name }));
         }
-
-        // A layer or link archive is a consequence of the outer one, not its own
-        // user-facing event, so reporting each one would read as repeated archives.
-        if !repository.is_layer() && !repository.is_link() {
-            event::LoreEvent::BranchArchive(LoreBranchArchiveEventData {
-                name: branch_name.into(),
-            })
-            .send();
-        }
-
-        Ok(())
+        Ok(ArchivedName { name, local })
     }
+}
+
+/// What [`delete`] archived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchivedName {
+    /// The name the branch was archived under.
+    pub name: String,
+    /// Whether the archive changes the branch's names in the local store: the local store's
+    /// mapping of the name, or the id derived from it, names the branch, or the archive settled a
+    /// restore there. A name only the remote's mapping names is archived on the remote alone.
+    pub local: bool,
+}
+
+/// Sends [`LoreEvent::BranchArchive`](event::LoreEvent::BranchArchive) for the branch archived
+/// under `name`, with where the archive reached it: the local store, the remote, or both.
+pub fn send_archived(name: String, local: bool, remote: bool) {
+    event::LoreEvent::BranchArchive(LoreBranchArchiveEventData {
+        name: name.into(),
+        local: u8::from(local),
+        remote: u8::from(remote),
+    })
+    .send();
 }
 
 /// What [`archive_local`] found a branch to be.
@@ -4384,12 +4803,14 @@ pub fn archive_local(
     branch: BranchId,
 ) -> impl Future<Output = Result<Archived, BranchError>> {
     futures::FutureExt::map(archive_loop(repository, branch, false), |archived| {
-        archived.map(|(archived, _)| archived)
+        archived.map(|(archived, _, _)| archived)
     })
 }
 
-/// [`archive_local`] with the branch's name, which stops before each write where `discards`, as a
-/// client's dry run does, answering [`Archived::Now`].
+/// [`archive_local`] with the branch's name and whether the archive changes the branch's names in
+/// the local store, as [`ArchivedName::local`] says, which stops before each write where
+/// `discards`, as a client's dry run does, answering [`Archived::Now`]. A dry run that finds a
+/// restore to settle answers whether the local store holds the metadata the settle would swap.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -4397,7 +4818,7 @@ fn archive_loop(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     discards: bool,
-) -> impl Future<Output = Result<(Archived, String), BranchError>> {
+) -> impl Future<Output = Result<(Archived, String, bool), BranchError>> {
     async move {
         let mut settled = false;
         let mut released_name = false;
@@ -4409,7 +4830,7 @@ fn archive_loop(
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveMetadataRead).await;
             if let Some(pending) = restoring(&branch_metadata) {
                 if discards {
-                    break (Archived::Now, branch_name);
+                    break (Archived::Now, branch_name, read_locally);
                 }
                 let pending = pending.to_string();
                 if let Some((_settled, released)) = settle_pending_restore(
@@ -4435,21 +4856,27 @@ fn archive_loop(
                 release_unless(repository.clone(), branch, marked, unmarked).await?;
             }
 
-            let mapped = match load_name_to_id(repository.clone(), &branch_name).await {
-                Ok(held) => held == branch,
-                Err(err) if err.is_branch_not_found() => false,
-                Err(err) => return Err(err),
-            };
+            let (mapped, from_remote) =
+                match load_name_to_id_located(repository.clone(), &branch_name).await {
+                    Ok((held, from_remote)) => (held == branch, from_remote),
+                    Err(err) if err.is_branch_not_found() => (false, false),
+                    Err(err) => return Err(err),
+                };
             if !mapped {
                 if released_name {
-                    break (Archived::Now, branch_name);
+                    break (Archived::Now, branch_name, true);
                 }
-                break (Archived::Already, branch_name);
+                break (Archived::Already, branch_name, false);
             }
+            // The remote's mapping may name the id derived from the name, whose metadata the local
+            // store holds and the archive swaps there.
+            let local = released_name
+                || !from_remote
+                || (read_locally && branch == fallback_id(&branch_name));
             #[cfg(feature = "test-util")]
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveLookedUp).await;
             if discards {
-                break (Archived::Now, branch_name);
+                break (Archived::Now, branch_name, local);
             }
             let expected =
                 local_metadata_expected(repository.clone(), branch, read, read_locally).await;
@@ -4462,7 +4889,7 @@ fn archive_loop(
             )
             .await
             {
-                Ok(()) => break (Archived::Now, branch_name),
+                Ok(()) => break (Archived::Now, branch_name, local),
                 Err(err) if err.is_branch_already_exists() => {
                     lore_debug!(
                         "Branch {branch} changed since the archive read it as {branch_name}"
@@ -4528,6 +4955,82 @@ async fn archivable_metadata(
         }));
     }
     Ok((read, read_locally, branch_metadata))
+}
+
+/// Whether the remote holds `branch` live, which [`delete_remote`] would archive. Sends only a
+/// query.
+pub async fn remote_holds_live(
+    remote: Arc<Connection>,
+    repository: RepositoryId,
+    branch: BranchId,
+) -> Result<bool, BranchError> {
+    match load_remote(remote, repository, branch).await {
+        Ok(status) => Ok(!status.deleted),
+        Err(err) if err.is_branch_not_found() => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Archives `branch` on the remote of `repository` with [`delete_remote`], and answers whether
+/// the remote accepted the archive. A repository with no remote, or whose remote does not have the
+/// branch, has nothing to archive there and answers `false`. A dry run sends no archive: it
+/// answers whether the remote holds the branch live ([`remote_holds_live`]), and fails where the
+/// query fails, as the archive would.
+pub async fn archive_remote(
+    repository: &RepositoryContext,
+    branch: BranchId,
+) -> Result<bool, BranchError> {
+    lore_debug!(
+        "Attempt archive of branch {branch} on the remote of {}",
+        repository.id
+    );
+    let remote = match repository
+        .remote()
+        .await
+        .forward::<BranchError>("Failed to connect to remote")
+    {
+        Ok(remote) => remote,
+        Err(err) if err.is_no_remote() => {
+            lore_debug!("No remote to archive the branch on: {err}");
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    if execution_context().globals().dry_run() {
+        return remote_holds_live(remote, repository.id, branch).await;
+    }
+    match delete_remote(remote, repository.id, branch).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.is_branch_not_found() => {
+            lore_debug!("No remote branch to archive: {err}");
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Archives `branch` in the local store of `repository` with [`delete`], then awaits the archive on
+/// the remote that `remote` makes, and sends
+/// [`LoreEvent::BranchArchive`](event::LoreEvent::BranchArchive) once the local archive succeeds,
+/// with where the archive reaches the branch. A failed remote archive reports the branch as not
+/// reached there, except on a dry run, which sends no event: it has no place to report. Answers
+/// both archives' results.
+///
+/// Takes the remote archive as a closure, called once the local archive is done, so that its
+/// future and the local archive's don't both take room in this one's.
+pub async fn archive_reporting<Remote: Future<Output = Result<bool, BranchError>>>(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+    remote: impl FnOnce() -> Remote,
+) -> (Result<(), BranchError>, Result<bool, BranchError>) {
+    let local_archive = delete(repository, branch).await;
+    let remote_archive = remote().await;
+    let local_archive = local_archive.map(|archived| match &remote_archive {
+        Ok(remote) => send_archived(archived.name, archived.local, *remote),
+        Err(_) if execution_context().globals().dry_run() => {}
+        Err(_) => send_archived(archived.name, archived.local, false),
+    });
+    (local_archive, remote_archive)
 }
 
 pub async fn delete_remote(

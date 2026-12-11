@@ -3,6 +3,7 @@
 //! The inode table, its child index, and kernel lookup-count accounting.
 
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -157,6 +158,9 @@ pub struct InodeEntry {
     pub readahead_started: AtomicBool,
     /// Whether this inode's path has already been sent to the access recorder.
     pub access_recorded: AtomicBool,
+    /// What the kernel was last served of this directory's listing ([`listed`]): a row left to
+    /// what lies below it, and a row answered with no answer recorded.
+    pub listed: AtomicU8,
     /// Two per host operation of a WRITE, SETATTR or FALLOCATE of the local file, one before
     /// and one after, both under this entry's read guard: odd while one runs, and moved by any
     /// that ran, which a commit's flip under the entry's write guard compares.
@@ -193,6 +197,24 @@ pub fn claim_once(gate: &AtomicBool) -> bool {
         && gate
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
+}
+
+/// The bits of [`InodeEntry::listed`].
+pub mod listed {
+    /// A READDIR served a listing with a row left to what lies below it: a write, commit or sync
+    /// below the directory that finds no listing cached drops the kernel's listing.
+    pub const UNDECIDED: u8 = 1;
+    /// That listing answered a row with no answer recorded: OPENDIR lets the kernel keep no
+    /// listing of the directory.
+    pub const UNRECORDED: u8 = 2;
+    /// One in the count of writes below the directory that the bits above the flags hold: each
+    /// write or commit below it adds one, as does a sync's settle of a child whose answer no
+    /// listing of it records, and a READDIR records its answers only where the count it read as it
+    /// began still stands. The count wraps at 64, so 64 such writes, or a
+    /// multiple of 64, while one READDIR runs go unseen by it.
+    pub const WRITE: u8 = 4;
+    /// The bits of the count of writes ([`WRITE`]).
+    pub const WRITES: u8 = !(UNDECIDED | UNRECORDED);
 }
 
 /// Slots of [`InodeTable::written_forgotten_since`], by node.
@@ -247,6 +269,7 @@ impl InodeTable {
                 read_cursor: AtomicU64::new(0),
                 readahead_started: AtomicBool::new(false),
                 access_recorded: AtomicBool::new(false),
+                listed: AtomicU8::new(0),
                 write_generation: AtomicU64::new(0),
                 incarnation: 0,
                 host_epoch: 0,
@@ -286,6 +309,81 @@ impl InodeTable {
 
     pub fn get_mut(&self, ino: u64) -> Option<RefMut<'_, u64, InodeEntry>> {
         self.by_ino.get_mut(&ino)
+    }
+
+    /// Records `bits`, the flags of [`listed`], as what the kernel was last served of directory
+    /// `ino`'s listing, keeping its count of writes.
+    pub fn set_listed(&self, ino: u64, bits: u8) {
+        self.update_listed(ino, |now| (now & listed::WRITES) | bits);
+    }
+
+    /// What directory `ino`'s inode records of the kernel's listing of it ([`listed`]), 0 for no
+    /// inode.
+    pub fn listed(&self, ino: u64) -> u8 {
+        self.by_ino
+            .get(&ino)
+            .map_or(0, |entry| entry.listed.load(Ordering::Acquire))
+    }
+
+    /// Whether no write below directory `ino` was counted since its inode recorded `read`
+    /// ([`listed::WRITE`]).
+    pub fn writes_unchanged(&self, ino: u64, read: u8) -> bool {
+        (self.listed(ino) ^ read) & listed::WRITES == 0
+    }
+
+    /// [`Self::set_listed`] by a READDIR that read `read` as it began: where a write below the
+    /// directory was counted since, records [`listed::UNRECORDED`] with `bits`, so OPENDIR lets
+    /// the kernel keep no listing of it until a READDIR records its answers.
+    pub fn store_listed(&self, ino: u64, read: u8, bits: u8) {
+        self.update_listed(ino, |now| {
+            if (now ^ read) & listed::WRITES == 0 {
+                (now & listed::WRITES) | bits
+            } else {
+                now | bits | listed::UNRECORDED
+            }
+        });
+    }
+
+    /// Records [`listed::UNRECORDED`] on directory `ino`'s inode, so OPENDIR lets the kernel keep
+    /// no listing of it until a READDIR records its answers.
+    pub fn mark_unrecorded(&self, ino: u64) {
+        if let Some(entry) = self.by_ino.get(&ino) {
+            entry.listed.fetch_or(listed::UNRECORDED, Ordering::AcqRel);
+        }
+    }
+
+    /// Counts a write below directory `ino` ([`listed::WRITE`]), answering whether the kernel's
+    /// listing of it is to be dropped: where `forgot` says its cached listing forgot an answer,
+    /// or, where `forgot` is `None`, as none is known, where a READDIR served it with a row left
+    /// to what lies below it ([`listed::UNDECIDED`]). Records [`listed::UNRECORDED`] of a listing
+    /// to be dropped, so OPENDIR lets the kernel keep none until a READDIR records its answers,
+    /// and keeps what is recorded of any other, so a later write keeps a drop not yet served.
+    pub fn relist(&self, ino: u64, forgot: Option<bool>) -> bool {
+        let Some(entry) = self.by_ino.get(&ino) else {
+            return forgot == Some(true);
+        };
+        let mut dropped = false;
+        let _ = entry
+            .listed
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+                dropped = forgot.unwrap_or(bits & listed::UNDECIDED != 0);
+                let flags = if dropped {
+                    listed::UNRECORDED
+                } else {
+                    bits & !listed::WRITES
+                };
+                Some(flags | (bits.wrapping_add(listed::WRITE) & listed::WRITES))
+            });
+        dropped
+    }
+
+    /// Replaces directory `ino`'s [`listed`] byte with what `update` makes of it.
+    fn update_listed(&self, ino: u64, update: impl Fn(u8) -> u8) {
+        if let Some(entry) = self.by_ino.get(&ino) {
+            let _ = entry
+                .listed
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |now| Some(update(now)));
+        }
     }
 
     /// The live child of `parent` whose name folds equal to `name`, without
@@ -485,6 +583,7 @@ impl InodeTable {
             read_cursor: AtomicU64::new(0),
             readahead_started: AtomicBool::new(false),
             access_recorded: AtomicBool::new(false),
+            listed: AtomicU8::new(0),
             write_generation: AtomicU64::new(0),
             incarnation: 0,
             host_epoch: 0,

@@ -673,7 +673,7 @@ pub struct LoreGlobalArgs {
     pub local: u8,
     /// Use only remote data
     pub remote: u8,
-    /// Dry run mode, only report what would have been changed and perform no changes to local file system
+    /// Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
     pub dry_run: u8,
     /// Number of parallel storage connections for bulk data transfer, 0 for the default of 1.
     /// At most 10 are opened

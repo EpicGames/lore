@@ -2,6 +2,7 @@
 # Makes a cold virtual clone: stops the benchmark service, deletes its shared store, external
 # directories and registry entries, drops the page cache, starts the service and clones.
 # Usage: cold-vfs.sh <view> <mount path> [prefetch file]
+# M2_URL is the repository to clone, as <host>/<repository> with no scheme, and has no default.
 # M2_KEEP_STORE=1 keeps the shared store, for a clone whose reads the store already holds.
 # Prints the clone's wall time in seconds as the last line.
 set -u
@@ -10,7 +11,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 source "$here/common.sh"
 
 view=$1 mount=$2 prefetch=${3:-}
-url=${M2_URL:-lore.internal.epicgames.net/Fortnite}
+url=${M2_URL:?set M2_URL to the repository to clone, as <host>/<repository>}
 data=$LORE_GLOBAL_PATH/data
 
 "$LORE" service stop --force > /dev/null 2>&1

@@ -1,0 +1,700 @@
+# SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+# SPDX-License-Identifier: MIT
+"""Smoke tests for a branch made by a caller that some linked repositories refuse.
+
+The branch is not made in a repository that refuses its creator. Every link keeps following the
+parent's branch all the same, with no revision of the create's own, so the branch is the same
+whoever made it. Where a linked repository lacks the branch, a link to it reads its pin, and the
+branch is made there from that pin by the first commit through the link, from a caller the
+repository grants. `link update`, and a merge of the branch the link reads where its pin is on that
+branch's history, move such a link without making the branch there, since they commit nothing there.
+A merge of any other branch merges the link as any other, and its commit makes the branch.
+
+The caller is the parent's own instance, run with a token that grants the parent and the
+repositories a test lets it read, as an exchange mints for a user without access to the others.
+Everything else runs with the instance's login, which the stub grants every repository.
+"""
+
+from dataclasses import dataclass
+
+import pytest
+from error_types import BranchAlreadyExistsError, BranchDivergedError
+from link_helpers import (
+    assert_link_holds,
+    commit_through_mount,
+    link_entry,
+    link_pin_at,
+    link_tracks,
+    push_revision,
+    remote_branch_ids,
+    remote_branches_by_name,
+    update_link,
+)
+from lore_parsers import parse_complete_json, parse_jsonl
+from oidc_exchange import (
+    commit_a_file,
+    created_repository,
+    exchange_server,
+    granting_token,
+    repository_maker,
+    seed_commit_and_push,
+)
+from test_utils import link_entries, view_file
+
+from lore import Lore
+
+pytestmark = [
+    pytest.mark.xdist_group("link_branch_denied"),
+    pytest.mark.own_vfs("links a repository, which a virtual clone does not hold"),
+]
+
+READABLE = "vendor/readable"
+RESTRICTED = "vendor/restricted"
+OUTSIDE = "vendor/outside"
+SEED = {"seed.txt": "seed\n"}
+
+
+@pytest.fixture(scope="module")
+def exchange_env(request, tmp_path_factory, lore_server_executable_path):
+    with exchange_server(
+        request, tmp_path_factory, lore_server_executable_path, "resource"
+    ) as env:
+        yield env
+
+
+@pytest.fixture(autouse=True)
+def _reset_provider(exchange_env):
+    exchange_env.provider.reset()
+
+
+@pytest.fixture
+def make_repo(exchange_env, new_lore_repo, scratch_dir):
+    return repository_maker(exchange_env, new_lore_repo, scratch_dir)
+
+
+@dataclass
+class Caller:
+    """An instance, and the token it runs a command with to be refused what the token doesn't
+    grant."""
+
+    instance: Lore
+    token: str
+
+    def run(self, command, *args, **kwargs):
+        return command(
+            *args, identity_token=self.token, access_token=self.token, **kwargs
+        )
+
+
+@dataclass
+class BranchWithoutAccess:
+    """`feature` made and pushed by `caller` from `parent`'s main, which links `readable` at
+    `READABLE` and `restricted` at `RESTRICTED`, and the create's JSON output."""
+
+    caller: Caller
+    readable: Lore
+    restricted: Lore
+    main_latest: str
+    restricted_pin: str
+    created: str
+
+    @property
+    def parent(self) -> Lore:
+        return self.caller.instance
+
+    def clone_with_access(self, branch: str | None = "feature") -> Lore:
+        """A fresh instance of the parent, cloned on `branch`, logged in with every grant."""
+        return self.parent.clone(branch=branch)
+
+
+def branch_made_without_access(
+    exchange_env, make_repo, readable: bool = True
+) -> BranchWithoutAccess:
+    """`feature` made and pushed by a caller refused the repository linked at `RESTRICTED`, and,
+    unless `readable`, the one linked at `READABLE`."""
+    parent, parent_id = created_repository(exchange_env, make_repo)
+    granted, granted_id = created_repository(exchange_env, make_repo)
+    restricted, restricted_id = created_repository(exchange_env, make_repo)
+    for repo in (parent, granted, restricted):
+        seed_commit_and_push(repo)
+    parent.link_add(READABLE, granted_id, "/")
+    parent.link_add(RESTRICTED, restricted_id, "/")
+    parent.commit("Link two repositories")
+    parent.push()
+    caller = Caller(
+        parent,
+        granting_token(
+            exchange_env.provider, [parent_id, granted_id] if readable else [parent_id]
+        ),
+    )
+    main_latest = parent.branch_info().local_latest
+
+    created = caller.run(parent.branch_create, "feature", json=True)
+    caller.run(parent.push)
+
+    return BranchWithoutAccess(
+        caller=caller,
+        readable=granted,
+        restricted=restricted,
+        main_latest=main_latest,
+        restricted_pin=restricted.branch_info().local_latest,
+        created=created,
+    )
+
+
+def links_by_path(repo: Lore) -> dict[str, tuple[bool, str]]:
+    """Whether each link of `repo` follows its parent's branch, and its pin, by link path."""
+    return {
+        entry["linkPath"]: (bool(entry["tracking"]), entry["revision"])
+        for entry in link_entries(repo)
+    }
+
+
+def latest_of(repo: Lore, branch: str) -> str | None:
+    """The remote latest of `branch` of `repo`, or None where the remote lacks it."""
+    entry = remote_branches_by_name(repo).get(branch)
+    return entry["latest"] if entry else None
+
+
+# Branch create
+
+
+@pytest.mark.smoke
+def test_a_branch_create_refused_a_linked_repository_keeps_links_following(
+    exchange_env, make_repo
+):
+    """A branch create refused one linked repository makes the branch in the other and in the
+    parent at main's latest, with no revision of its own, leaves both links following it, the
+    refused one at its pin, and reports the branched link alone."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    feature = made.parent.branch_info()
+
+    assert feature.local_latest == made.main_latest
+    assert feature.remote_latest == made.main_latest
+    assert parse_jsonl(made.created, "branchCreate")[0]["isCommit"] is False
+    assert remote_branch_ids(made.readable, "feature") == [feature.id]
+    assert remote_branch_ids(made.restricted, "feature") == []
+    links = links_by_path(made.clone_with_access())
+    assert links[RESTRICTED] == (True, made.restricted_pin)
+    assert links[READABLE][0] is True
+    assert [
+        (e["linkPath"], e["linkRepository"])
+        for e in parse_jsonl(made.created, "linkBranchCreate")
+    ] == [(READABLE, made.readable.get_id())], made.created
+
+
+@pytest.mark.smoke
+def test_a_branch_create_refused_every_linked_repository_stores_no_revision(
+    exchange_env, make_repo
+):
+    """A branch create refused every linked repository makes the branch in the parent alone, with
+    no revision of its own, and leaves both links following it at their pins."""
+    made = branch_made_without_access(exchange_env, make_repo, readable=False)
+
+    assert made.parent.branch_info().local_latest == made.main_latest
+    assert parse_jsonl(made.created, "linkBranchCreate") == []
+    for linked in (made.readable, made.restricted):
+        assert remote_branch_ids(linked, "feature") == []
+    assert all(
+        tracking for tracking, _ in links_by_path(made.clone_with_access()).values()
+    )
+
+
+@pytest.mark.smoke
+def test_a_branch_create_refused_a_linked_repository_keeps_links_to_it_that_name_a_branch(
+    exchange_env, make_repo
+):
+    """A branch create refused the linked repositories leaves a link that names another branch, and
+    one that doesn't follow branches, as they were, and stores no revision."""
+    provider = exchange_env.provider
+    parent, parent_id = created_repository(exchange_env, make_repo)
+    released, released_id = created_repository(exchange_env, make_repo)
+    fixed, fixed_id = created_repository(exchange_env, make_repo)
+    for repo in (parent, released, fixed):
+        seed_commit_and_push(repo)
+    released.branch_create("release")
+    push_revision(released, "Release", {"release.txt": "release\n"})
+    parent.link_add("vendor/release", released_id, "/")
+    parent.link_add(
+        "vendor/fixed",
+        fixed_id,
+        "/",
+        pin=fixed.branch_info().local_latest,
+        disable_branching=True,
+    )
+    parent.commit("Link two repositories")
+    update_link(parent, "vendor/release", pin="release@LATEST")
+    before = {
+        path: link_entry(parent, path) for path in ("vendor/release", "vendor/fixed")
+    }
+    assert not before["vendor/release"]["tracking"], "the link must name release"
+    main_latest = parent.branch_info().local_latest
+    caller = Caller(parent, granting_token(provider, [parent_id]))
+
+    caller.run(parent.branch_create, "feature")
+    caller.run(parent.push)
+
+    assert parent.branch_info().local_latest == main_latest
+    after = parent.clone(branch="feature")
+    assert {path: link_entry(after, path) for path in before} == before
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("reach", ["clone", "switch"])
+def test_a_branch_made_without_access_holds_the_linked_content_at_its_pin(
+    exchange_env, make_repo, reach
+):
+    """An instance cloned on the branch, or switched to it, with access to the refused repository
+    holds that repository's content at the pin the branch was made at, with the link following
+    it."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    if reach == "clone":
+        owner = made.clone_with_access()
+    else:
+        owner = made.clone_with_access(branch=None)
+        owner.branch_switch("feature")
+
+    assert_link_holds(owner, RESTRICTED, SEED)
+    assert link_pin_at(owner, RESTRICTED) == made.restricted_pin
+    assert link_tracks(owner, RESTRICTED)
+
+
+# Commits through the link
+
+
+@pytest.mark.smoke
+def test_a_commit_through_a_link_on_a_branch_made_without_access_makes_it_there_at_the_pin(
+    exchange_env, make_repo
+):
+    """A commit through the link to the refused repository, after its main moved on from the pin,
+    makes the branch there from the pin, under the parent's branch id, and commits onto it, which
+    a push publishes, leaving main there where it was and the link following the branch."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    moved = push_revision(made.restricted, "Move main", {"main.txt": "on main\n"})
+    owner = made.clone_with_access()
+
+    commit_through_mount(owner, {"feature.txt": "on feature\n"}, RESTRICTED)
+    owner.push()
+
+    branches = remote_branches_by_name(made.restricted)
+    assert branches["feature"]["id"] == owner.branch_info().id
+    assert branches["feature"]["latest"] == link_pin_at(owner, RESTRICTED)
+    assert branches["main"]["latest"] == moved
+    assert link_tracks(owner, RESTRICTED)
+    assert made.restricted.clone(branch="feature").read_files() == {
+        **SEED,
+        "feature.txt": "on feature\n",
+    }
+
+
+@pytest.mark.smoke
+def test_commits_and_syncs_outside_the_link_on_a_branch_made_without_access_keep_it_at_its_pin(
+    exchange_env, make_repo
+):
+    """After the refused repository's main moved on, a commit outside the link pushed by the
+    caller, a sync taking it into an instance with access, and a commit outside the link pushed from
+    there leave the link at its pin, following the branch, and make no branch in that
+    repository."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    owner = made.clone_with_access()
+    push_revision(made.restricted, "Move main", {"main.txt": "on main\n"})
+    made.caller.run(commit_a_file, made.parent, "caller.txt", "caller\n")
+    made.caller.run(made.parent.push)
+
+    owner.sync()
+    assert owner.read_files()["caller.txt"] == "caller\n"
+    assert links_by_path(owner)[RESTRICTED] == (True, made.restricted_pin)
+    assert_link_holds(owner, RESTRICTED, SEED)
+    commit_a_file(owner, "owner.txt", "owner\n")
+    owner.push()
+
+    assert remote_branch_ids(made.restricted, "feature") == []
+    fresh = made.clone_with_access()
+    assert links_by_path(fresh)[RESTRICTED] == (True, made.restricted_pin)
+    assert fresh.read_files()["owner.txt"] == "owner\n"
+
+
+@pytest.mark.smoke
+def test_a_second_instance_commits_through_the_link_onto_the_branch_the_first_made_there(
+    exchange_env, make_repo
+):
+    """Once one instance's commit through the link made the branch in the refused repository,
+    another instance that syncs commits through the link on top of it."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    first = made.clone_with_access()
+    second = made.clone_with_access()
+    commit_through_mount(first, {"first.txt": "first\n"}, RESTRICTED)
+    first.push()
+
+    second.sync()
+    commit_through_mount(second, {"second.txt": "second\n"}, RESTRICTED)
+    second.push()
+
+    assert made.restricted.clone(branch="feature").read_files() == {
+        **SEED,
+        "first.txt": "first\n",
+        "second.txt": "second\n",
+    }
+    assert latest_of(made.restricted, "main") == made.restricted_pin
+
+
+@pytest.mark.smoke
+def test_a_commit_through_the_link_behind_the_branch_another_instance_made_there_is_refused(
+    exchange_env, make_repo
+):
+    """An instance that commits through the link without syncing, after another instance's commit
+    made the branch in the refused repository, is refused at the push as diverged, and that branch
+    and main stay where they were."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    first = made.clone_with_access()
+    second = made.clone_with_access()
+    commit_through_mount(first, {"first.txt": "first\n"}, RESTRICTED)
+    first.push()
+    first_pin = link_pin_at(first, RESTRICTED)
+
+    commit_through_mount(second, {"second.txt": "second\n"}, RESTRICTED)
+    with pytest.raises(BranchDivergedError):
+        second.push()
+
+    assert latest_of(made.restricted, "feature") == first_pin
+    assert latest_of(made.restricted, "main") == made.restricted_pin
+
+
+@pytest.mark.smoke
+def test_a_commit_through_the_link_is_refused_where_another_branch_holds_the_name_there(
+    exchange_env, make_repo
+):
+    """A commit through the link, where the refused repository holds a branch of the same name
+    under another id, is refused, and leaves that branch and main where they were."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    made.restricted.branch_create("feature")
+    theirs = push_revision(made.restricted, "Their feature", {"theirs.txt": "theirs\n"})
+    owner = made.clone_with_access()
+
+    with pytest.raises(BranchAlreadyExistsError):
+        commit_through_mount(owner, {"feature.txt": "on feature\n"}, RESTRICTED)
+
+    assert latest_of(made.restricted, "feature") == theirs
+    assert latest_of(made.restricted, "main") == made.restricted_pin
+
+
+# Link update
+
+
+@pytest.mark.smoke
+def test_a_branch_two_levels_from_the_linked_repositorys_branch_updates_and_commits_there(
+    exchange_env, make_repo
+):
+    """On a branch the caller made from the branch it made without access, `link info` of the
+    link to the refused repository reports the latest of main there as its remote revision, the
+    nearest branch the branch came from that the repository holds, `link update` takes it, keeps the
+    link following and makes no branch there, and a commit through the link makes that branch alone
+    there."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    made.caller.run(made.parent.branch_create, "feature2")
+    made.caller.run(made.parent.push)
+    moved = push_revision(made.restricted, "Move main", {"main.txt": "on main\n"})
+    owner = made.clone_with_access(branch="feature2")
+
+    assert f"Remote revision: {moved}" in owner.link_info(RESTRICTED)
+    update_link(owner, RESTRICTED)
+    assert links_by_path(owner)[RESTRICTED] == (True, moved)
+    assert_link_holds(owner, RESTRICTED, {**SEED, "main.txt": "on main\n"})
+    assert sorted(remote_branches_by_name(made.restricted)) == ["main"]
+    commit_through_mount(owner, {"feature2.txt": "on feature2\n"}, RESTRICTED)
+    owner.push()
+
+    branches = remote_branches_by_name(made.restricted)
+    assert sorted(branches) == ["feature2", "main"]
+    assert branches["feature2"]["id"] == owner.branch_info().id
+    assert branches["main"]["latest"] == moved
+
+
+@pytest.mark.smoke
+def test_a_branch_create_with_access_from_a_branch_made_without_it_branches_the_link_at_its_pin(
+    exchange_env, make_repo
+):
+    """A branch create with access to every linked repository, from the branch made without
+    access, makes the new branch in the refused repository at the link's pin, with no revision
+    of its own, and makes no branch there for the branch it came from."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    owner = made.clone_with_access()
+
+    owner.branch_create("feature2")
+    owner.push()
+
+    assert owner.branch_info().local_latest == made.main_latest
+    branches = remote_branches_by_name(made.restricted)
+    assert sorted(branches) == ["feature2", "main"]
+    assert branches["feature2"]["id"] == owner.branch_info().id
+    assert branches["feature2"]["latest"] == made.restricted_pin
+    assert links_by_path(owner)[RESTRICTED] == (True, made.restricted_pin)
+
+
+# Merges
+
+
+@pytest.mark.smoke
+def test_merging_a_branch_made_without_access_back_keeps_the_targets_newer_pin(
+    exchange_env, make_repo
+):
+    """Merging the branch, which never moved the link, into main, which moved it on through a
+    commit through the link, keeps main's pin, following main, and takes the branch's own work."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    feature = made.clone_with_access()
+    commit_a_file(feature, "feature.txt", "on feature\n")
+    feature.push()
+    owner = made.clone_with_access(branch="main")
+    commit_through_mount(owner, {"main.txt": "on main\n"}, RESTRICTED)
+    owner.push()
+    main_pin = link_pin_at(owner, RESTRICTED)
+
+    owner.branch_merge("feature", message="Merge feature")
+    owner.push()
+
+    assert links_by_path(owner)[RESTRICTED] == (True, main_pin)
+    assert owner.read_files()["feature.txt"] == "on feature\n"
+    assert latest_of(made.restricted, "main") == main_pin
+
+
+@pytest.mark.smoke
+def test_merging_back_a_branch_that_made_its_branch_in_the_linked_repository_merges_it_there(
+    exchange_env, make_repo
+):
+    """Merging into main the branch whose commit through the link made the branch in the refused
+    repository merges that branch into main there, with the link following main."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    feature = made.clone_with_access()
+    commit_through_mount(feature, {"feature.txt": "on feature\n"}, RESTRICTED)
+    feature.push()
+    owner = made.clone_with_access(branch="main")
+
+    owner.branch_merge("feature", message="Merge feature")
+    owner.push()
+
+    assert_link_holds(owner, RESTRICTED, {**SEED, "feature.txt": "on feature\n"})
+    assert links_by_path(owner)[RESTRICTED] == (
+        True,
+        latest_of(made.restricted, "main"),
+    )
+
+
+@pytest.mark.smoke
+def test_merging_main_into_a_branch_the_linked_repository_lacks_moves_the_link_without_a_branch(
+    exchange_env, make_repo
+):
+    """Merging main, which moved the link on, into the branch moves the branch's link to main's
+    pin, following the branch, and makes no branch in the refused repository."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    owner = made.clone_with_access(branch="main")
+    commit_through_mount(owner, {"main.txt": "on main\n"}, RESTRICTED)
+    owner.push()
+    main_pin = link_pin_at(owner, RESTRICTED)
+    feature = made.clone_with_access()
+
+    feature.branch_merge("main", message="Merge main")
+    feature.push()
+
+    assert links_by_path(feature)[RESTRICTED] == (True, main_pin)
+    assert remote_branch_ids(made.restricted, "feature") == []
+
+
+@pytest.mark.smoke
+def test_merging_another_branch_into_a_branch_the_linked_repository_lacks_leaves_main_there(
+    exchange_env, make_repo
+):
+    """Merging into the branch another branch whose commit through the link moved the refused
+    repository's `other` branch on brings that work into the link, and the push leaves main
+    there where it was."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    other = made.clone_with_access(branch="main")
+    other.branch_create("other")
+    commit_through_mount(other, {"other.txt": "on other\n"}, RESTRICTED)
+    other.push()
+    feature = made.clone_with_access()
+
+    feature.branch_merge("other", message="Merge other")
+    feature.push()
+
+    assert_link_holds(feature, RESTRICTED, {**SEED, "other.txt": "on other\n"})
+    assert latest_of(made.restricted, "main") == made.restricted_pin
+
+
+# Archive
+
+
+@pytest.mark.smoke
+def test_archiving_a_branch_made_without_access_with_its_links_skips_the_repository_without_it(
+    exchange_env, make_repo
+):
+    """Archiving the branch with its links archives it in the linked repository that holds it, and
+    succeeds where the refused repository never got it."""
+    made = branch_made_without_access(exchange_env, make_repo)
+    owner = made.clone_with_access(branch="main")
+
+    output = owner.branch_archive("feature", include_links=True, json=True)
+
+    complete = parse_complete_json(output)
+    assert complete is not None and complete["status"] == 0, output
+    assert "feature" not in remote_branches_by_name(made.readable)
+    assert sorted(remote_branches_by_name(made.restricted)) == ["main"]
+
+
+# Nested links
+
+NESTED = "vendor/outer/inner"
+
+
+def nested_branch_made_without_access(
+    exchange_env, make_repo, refuse: str
+) -> tuple[Caller, Lore, Lore, str]:
+    """`feature` made and pushed by a caller from a parent linking `outer` at `vendor/outer`,
+    which links `inner` at `inner`, refused the repository `refuse` names, "outer" or "inner".
+    Returns the caller, outer, inner and the parent's main latest."""
+    parent, parent_id = created_repository(exchange_env, make_repo)
+    outer, outer_id = created_repository(exchange_env, make_repo)
+    inner, inner_id = created_repository(exchange_env, make_repo)
+    for repo in (parent, outer, inner):
+        seed_commit_and_push(repo)
+    outer.link_add("inner", inner_id, "/")
+    outer.commit("Link inner")
+    outer.push()
+    parent.link_add("vendor/outer", outer_id, "/")
+    parent.commit("Link outer")
+    parent.push()
+    granted = inner_id if refuse == "outer" else outer_id
+    caller = Caller(parent, granting_token(exchange_env.provider, [parent_id, granted]))
+    main_latest = parent.branch_info().local_latest
+
+    caller.run(parent.branch_create, "feature")
+    caller.run(parent.push)
+
+    return caller, outer, inner, main_latest
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("scoped", [False, True], ids=["commit", "commit-link"])
+@pytest.mark.parametrize("refuse", ["outer", "inner"])
+def test_a_commit_through_a_nested_link_on_a_branch_made_without_access_lands_on_it_at_each_level(
+    exchange_env, make_repo, refuse, scoped
+):
+    """On a branch made by a caller refused the outer or the inner linked repository, which stores
+    no revision in the parent, a commit through the nested link, of the whole parent or of the link
+    alone, lands on the branch in both linked repositories, under the parent's branch id, and
+    leaves main there where it was."""
+    caller, outer, inner, main_latest = nested_branch_made_without_access(
+        exchange_env, make_repo, refuse
+    )
+    assert caller.instance.branch_info().local_latest == main_latest
+    mains = {repo.get_id(): latest_of(repo, "main") for repo in (outer, inner)}
+    owner = caller.instance.clone(branch="feature")
+
+    if scoped:
+        owner.write_files({f"{NESTED}/feature.txt": "on feature\n"})
+        owner.stage(f"{NESTED}/feature.txt")
+        owner.commit("Edit through the nested link", link=NESTED)
+    else:
+        commit_through_mount(owner, {"feature.txt": "on feature\n"}, NESTED)
+    owner.push()
+
+    feature_id = owner.branch_info().id
+    for repo in (outer, inner):
+        branches = remote_branches_by_name(repo)
+        assert branches["feature"]["id"] == feature_id
+        assert branches["main"]["latest"] == mains[repo.get_id()]
+    assert inner.clone(branch="feature").read_files()["feature.txt"] == "on feature\n"
+
+
+@pytest.mark.smoke
+def test_a_branch_create_refused_a_nested_repository_stores_no_revision_in_the_outer_one(
+    exchange_env, make_repo
+):
+    """A branch create refused the repository linked inside a readable one makes the branch in the
+    readable one at its pin, with no revision repinning the nested link there or in the
+    parent."""
+    caller, outer, inner, main_latest = nested_branch_made_without_access(
+        exchange_env, make_repo, "inner"
+    )
+
+    assert caller.instance.branch_info().local_latest == main_latest
+    assert latest_of(outer, "feature") == latest_of(outer, "main")
+    assert remote_branch_ids(inner, "feature") == []
+
+
+@pytest.mark.smoke
+def test_link_update_of_a_nested_link_whose_holder_lacks_the_branch_takes_main_there(
+    exchange_env, make_repo
+):
+    """On a branch made by a caller refused the outer repository, which neither linked repository
+    holds, `link update` of the nested link takes the latest of main in the inner one, keeps the
+    link following, and its commit makes the branch in the outer repository alone."""
+    caller, outer, inner, _ = nested_branch_made_without_access(
+        exchange_env, make_repo, "outer"
+    )
+    moved = push_revision(inner, "Move main", {"main.txt": "on main\n"})
+    owner = caller.instance.clone(branch="feature")
+
+    update_link(owner, NESTED)
+
+    assert links_by_path(owner)[NESTED] == (True, moved)
+    assert_link_holds(owner, NESTED, {**SEED, "main.txt": "on main\n"})
+    assert sorted(remote_branches_by_name(outer)) == ["feature", "main"]
+    assert sorted(remote_branches_by_name(inner)) == ["main"]
+
+
+# Commit after a sync
+
+
+@pytest.mark.smoke
+def test_a_caller_refused_other_links_commits_through_a_readable_link_after_a_sync_moved_its_pin(
+    exchange_env, make_repo, scratch_dir
+):
+    """A caller refused two of three linked repositories, one of them outside its view, commits
+    through the readable link after a sync moved its pin ahead of the caller's latest of the
+    linked branch, which another instance pushed onto, and pushes, leaving the refused links and
+    their repositories where they were."""
+    parent, parent_id = created_repository(exchange_env, make_repo)
+    readable, readable_id = created_repository(exchange_env, make_repo)
+    restricted, restricted_id = created_repository(exchange_env, make_repo)
+    outside, outside_id = created_repository(exchange_env, make_repo)
+    for repo in (parent, readable, restricted, outside):
+        seed_commit_and_push(repo)
+    for mount, repo_id in (
+        (READABLE, readable_id),
+        (RESTRICTED, restricted_id),
+        (OUTSIDE, outside_id),
+    ):
+        parent.link_add(mount, repo_id, "/")
+    parent.commit("Link three repositories")
+    parent.push()
+    caller = Caller(
+        parent, granting_token(exchange_env.provider, [parent_id, readable_id])
+    )
+    caller.run(parent.sync, view=view_file(scratch_dir, "caller", [f"/{OUTSIDE}/"]))
+    refused_pins = {
+        mount: links_by_path(parent)[mount][1] for mount in (RESTRICTED, OUTSIDE)
+    }
+    mains = {repo.get_id(): latest_of(repo, "main") for repo in (restricted, outside)}
+    parent.write_files({f"{READABLE}/caller.txt": "caller\n"})
+    caller.run(parent.stage, f"{READABLE}/caller.txt")
+    caller.run(parent.commit, "Edit through the readable link")
+    caller.run(parent.push)
+    other = parent.clone()
+    commit_through_mount(other, {"other.txt": "other\n"}, READABLE)
+    other_rev = link_pin_at(other, READABLE)
+    other.push()
+    caller.run(parent.sync)
+
+    parent.write_files({f"{READABLE}/after.txt": "after\n"})
+    caller.run(parent.stage, f"{READABLE}/after.txt")
+    caller.run(parent.commit, "Edit through the readable link again")
+    caller.run(parent.push)
+
+    readable.sync()
+    assert readable.revision_history()[-2].signature == other_rev
+    assert latest_of(readable, "main") == link_pin_at(parent, READABLE)
+    links = links_by_path(parent)
+    assert {mount: links[mount][1] for mount in refused_pins} == refused_pins
+    assert {
+        repo.get_id(): latest_of(repo, "main") for repo in (restricted, outside)
+    } == mains

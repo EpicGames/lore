@@ -25,6 +25,7 @@ crossbeam-utils = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+hyper = { workspace = true }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot = { workspace = true }
 quinn = { workspace = true }
@@ -67,6 +68,7 @@ ctor = { workspace = true }
 libc = { workspace = true }
 lore-base = { workspace = true, features = ["test-util"] }
 lore-transport = { workspace = true, features = ["test-util"] }
+prost = { workspace = true }
 
 [features]
 trace_log = ["lore-base/trace_log"]

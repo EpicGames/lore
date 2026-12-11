@@ -68,4 +68,4 @@ A rule names a directory where it is a re-inclusion that targets directories and
 
 ## More Information
 
-FUSE and SWFS instances list the directories of the served revision under the view's tree exclusion, so the directories they show don't follow this rule. On SWFS, clone and sync record fewer directory intents, and its realize removes no emptied directory the view keeps. The how-to [Write view filters and ignore files](../../how-to/write-view-filters-and-ignore-files.md) describes the rule for users.
+An SWFS instance lists the directories of the served revision under the view's tree exclusion, so the directories it shows don't follow this rule. A FUSE instance lists the directories this rule creates, and finds a directory it leaves out by path. On SWFS, clone and sync record fewer directory intents, and its realize removes no emptied directory the view keeps. The how-to [Write view filters and ignore files](../../how-to/write-view-filters-and-ignore-files.md) describes the rule for users.

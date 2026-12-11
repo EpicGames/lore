@@ -6,7 +6,7 @@ authors:
 status: Approved
 created: 2026-08-20
 updated: 2026-11-16
-discussion: https://crowd.urc.internal.epicgames.net/epic/Lore/change-request/412
+discussion:
 ---
 
 # Replace the custom authn/authz token scheme with OIDC and OAuth 2.0

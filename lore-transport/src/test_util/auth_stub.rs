@@ -8,20 +8,21 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use lore_base::types::RepositoryId;
-use lore_transport::error::ProtocolError;
-use lore_transport::traits::Authentication;
-use lore_transport::types::AuthSession;
-use lore_transport::types::AuthSessionPoll;
-use lore_transport::types::AuthenticationToken;
-use lore_transport::types::AuthorizationToken;
+
+use crate::error::ProtocolError;
+use crate::traits::Authentication;
+use crate::types::AuthSession;
+use crate::types::AuthSessionPoll;
+use crate::types::AuthenticationToken;
+use crate::types::AuthorizationToken;
 
 /// `sub` alice, `aud` example.com, expiring in 2033.
-pub(crate) const AUTHN_ONE: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJsb3JlIiwic3ViIjoiYWxpY2UiLCJleHAiOjIwMDAwMDAwMDAsImF1ZCI6WyJleGFtcGxlLmNvbSJdLCJuYW1lIjoiQWxpY2UifQ.signature";
+pub const AUTHN_ONE: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJsb3JlIiwic3ViIjoiYWxpY2UiLCJleHAiOjIwMDAwMDAwMDAsImF1ZCI6WyJleGFtcGxlLmNvbSJdLCJuYW1lIjoiQWxpY2UifQ.signature";
 /// The same user, a different credential -- note the `scope` claim.
-pub(crate) const AUTHN_TWO: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJsb3JlIiwic3ViIjoiYWxpY2UiLCJleHAiOjIwMDAwMDAwMDAsImF1ZCI6WyJleGFtcGxlLmNvbSJdLCJuYW1lIjoiQWxpY2UiLCJzY29wZSI6InJlYWQifQ.signature";
+pub const AUTHN_TWO: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJsb3JlIiwic3ViIjoiYWxpY2UiLCJleHAiOjIwMDAwMDAwMDAsImF1ZCI6WyJleGFtcGxlLmNvbSJdLCJuYW1lIjoiQWxpY2UiLCJzY29wZSI6InJlYWQifQ.signature";
 /// Authorizations for alice on example.com, expiring in 2033, told apart by an `authz` claim.
-pub(crate) const AUTHZ_ONE: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJsb3JlIiwic3ViIjoiYWxpY2UiLCJleHAiOjIwMDAwMDAwMDAsImF1ZCI6WyJleGFtcGxlLmNvbSJdLCJuYW1lIjoiQWxpY2UiLCJhdXRoeiI6Im9uZSJ9.signature";
-pub(crate) const AUTHZ_TWO: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJsb3JlIiwic3ViIjoiYWxpY2UiLCJleHAiOjIwMDAwMDAwMDAsImF1ZCI6WyJleGFtcGxlLmNvbSJdLCJuYW1lIjoiQWxpY2UiLCJhdXRoeiI6InR3byJ9.signature";
+pub const AUTHZ_ONE: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJsb3JlIiwic3ViIjoiYWxpY2UiLCJleHAiOjIwMDAwMDAwMDAsImF1ZCI6WyJleGFtcGxlLmNvbSJdLCJuYW1lIjoiQWxpY2UiLCJhdXRoeiI6Im9uZSJ9.signature";
+pub const AUTHZ_TWO: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJsb3JlIiwic3ViIjoiYWxpY2UiLCJleHAiOjIwMDAwMDAwMDAsImF1ZCI6WyJleGFtcGxlLmNvbSJdLCJuYW1lIjoiQWxpY2UiLCJhdXRoeiI6InR3byJ9.signature";
 
 /// Answers an authorization exchange for the authentication token traded in and the number of
 /// exchanges served before it.
@@ -32,7 +33,7 @@ type Refresh = Box<dyn Fn(&str) -> Result<AuthenticationToken, ProtocolError> + 
 
 /// Hands out the authorization `exchange` returns, and counts the exchanges. Refreshes are
 /// answered by `refresh`, and fail as `Internal` without one.
-pub(crate) struct StubAuthentication {
+pub struct StubAuthentication {
     exchanges: AtomicUsize,
     exchange: Exchange,
     refresh: Option<Refresh>,
@@ -41,7 +42,7 @@ pub(crate) struct StubAuthentication {
 }
 
 impl StubAuthentication {
-    pub(crate) fn new(
+    pub fn new(
         authorize: impl Fn(&str, usize) -> &'static str + Send + Sync + 'static,
     ) -> Arc<Self> {
         Self::with_exchange(
@@ -50,7 +51,7 @@ impl StubAuthentication {
         )
     }
 
-    pub(crate) fn with_exchange(
+    pub fn with_exchange(
         exchange: impl Fn(&str, usize) -> Result<String, ProtocolError> + Send + Sync + 'static,
         refresh: Option<Refresh>,
     ) -> Arc<Self> {
@@ -65,14 +66,14 @@ impl StubAuthentication {
 
     /// A stub that answers refresh grants with `refresh`, and trades [`AUTHN_ONE`] for
     /// [`AUTHZ_ONE`] and any other token for [`AUTHZ_TWO`].
-    pub(crate) fn refreshing(
+    pub fn refreshing(
         refresh: impl Fn(&str) -> Result<AuthenticationToken, ProtocolError> + Send + Sync + 'static,
     ) -> Arc<Self> {
         Self::refreshing_after(std::time::Duration::ZERO, refresh)
     }
 
     /// [`StubAuthentication::refreshing`], answering each refresh after `delay`.
-    pub(crate) fn refreshing_after(
+    pub fn refreshing_after(
         delay: std::time::Duration,
         refresh: impl Fn(&str) -> Result<AuthenticationToken, ProtocolError> + Send + Sync + 'static,
     ) -> Arc<Self> {
@@ -94,17 +95,17 @@ impl StubAuthentication {
 
     /// A stub that fails every exchange with the error `exchange_error` makes, and every refresh
     /// as `Internal`.
-    pub(crate) fn failing_exchanges(exchange_error: fn() -> ProtocolError) -> Arc<Self> {
+    pub fn failing_exchanges(exchange_error: fn() -> ProtocolError) -> Arc<Self> {
         Self::with_exchange(move |_, _| Err(exchange_error()), None)
     }
 
     /// Repository exchanges served so far.
-    pub(crate) fn exchanges(&self) -> usize {
+    pub fn exchanges(&self) -> usize {
         self.exchanges.load(Ordering::Acquire)
     }
 
     /// The refresh tokens presented so far, in order.
-    pub(crate) fn presented(&self) -> Vec<String> {
+    pub fn presented(&self) -> Vec<String> {
         self.presented.lock().clone()
     }
 }
@@ -118,6 +119,8 @@ impl Authentication for StubAuthentication {
         _repository: RepositoryId,
         _correlation_id: &str,
     ) -> Result<AuthorizationToken, ProtocolError> {
+        // Lets concurrent callers queue behind this exchange, as they do behind a network call.
+        tokio::task::yield_now().await;
         let served = self.exchanges.fetch_add(1, Ordering::AcqRel);
         let token = (self.exchange)(authn_token, served)?;
         Ok(AuthorizationToken {

@@ -16,6 +16,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=common.sh
 source "$here/common.sh"
+: "${M2_URL:?set M2_URL to the repository to clone, as <host>/<repository>}"
 
 label=$1
 view=${M3_VIEW:-/tmp/lore-fuse-m2/view-linux.txt}

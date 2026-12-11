@@ -374,6 +374,70 @@ struct SyncBranchLatest {
     anchor: BranchId,
 }
 
+/// Advances the local latest of the branch each link of `synced_to`, the remote's revision a sync
+/// carried the working tree to on `branch` from `synced_from`, resolves to onto the revision the
+/// link pins, where the sync moved the pin and the local latest is on the new pin's history
+/// ([`branch::advance_latest`]), so a commit through the link replaces the pin. The links of each
+/// revision a moved link pins are followed the same way against the revision it pinned before, to
+/// [`state::MAX_LINK_DEPTH`] links deep, the outermost reaching a branch first.
+///
+/// Reads only what the instance holds, through contexts that never connect
+/// ([`RepositoryContext::to_local_link_context`]), so a linked repository whose revisions are not
+/// held here, refused ones included, keeps its latest, as does one whose latest cannot be advanced.
+/// A latest left behind its pin is replaced by the next commit through the link instead. Boxed by
+/// its caller, as it walks every link.
+#[lore_macro::test_pub]
+async fn advance_link_latests(
+    repository: &Arc<RepositoryContext>,
+    synced_from: Arc<State>,
+    synced_to: Arc<State>,
+    branch: BranchId,
+) {
+    let mut reached = std::collections::HashSet::new();
+    let mut level = vec![(repository.clone(), Some(synced_from), synced_to, branch)];
+    for _ in 0..state::MAX_LINK_DEPTH {
+        let mut next = Vec::new();
+        for (holder, previous, state, holder_branch) in level {
+            let Ok(links) = state.link_list(holder.clone()).await else {
+                continue;
+            };
+            let previous = match previous {
+                Some(previous) => previous.link_list(holder.clone()).await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            for link in links {
+                let earlier = previous
+                    .iter()
+                    .find(|row| row.repository == link.repository && row.branch == link.branch);
+                if earlier.is_some_and(|row| row.signature == link.signature) {
+                    continue;
+                }
+                let branch = link.resolve_branch(holder_branch);
+                if !reached.insert((link.repository, branch)) {
+                    continue;
+                }
+                let linked = holder.to_local_link_context(link.repository);
+                let pin = link.signature;
+                if let Ok(latest) = branch::load_latest_local(linked.clone(), branch).await
+                    && latest != pin
+                    && let Err(err) = branch::advance_latest(&linked, branch, latest, pin).await
+                {
+                    lore_debug!("Not advancing the latest of linked branch {branch}: {err}");
+                }
+                let Ok(pinned) = State::deserialize(linked.clone(), pin).await else {
+                    continue;
+                };
+                let pinned_before = match earlier {
+                    Some(row) => State::deserialize(linked.clone(), row.signature).await.ok(),
+                    None => None,
+                };
+                next.push((linked, pinned_before, pinned, branch));
+            }
+        }
+        level = next;
+    }
+}
+
 /// Whether the remote can answer for the history line of the branch being synced: it holds the
 /// branch's latest, the revision being synced to is taken on the branch the instance is on, and the
 /// search reads the remote, which `--local` and `--offline` don't.
@@ -971,6 +1035,7 @@ pub(crate) async fn sync(
     let cache_repository = repository.clone();
     let cache_state = state_target.clone();
     let state_synced = state_target.clone();
+    let state_synced_from = state_current.clone();
     with_operation::<_, SyncError, _>(repository_current.file_system(), async |operation| {
         let cache_task = lore_spawn!(async move {
             // Ignore errors during caching
@@ -1062,6 +1127,13 @@ pub(crate) async fn sync(
             // any local history when going backwards
             if location == LoreBranchLocation::Remote {
                 sync_store_branch_latest(repository.clone(), target_branch, revision).await?;
+                Box::pin(advance_link_latests(
+                    &repository,
+                    state_synced_from.clone(),
+                    state_synced.clone(),
+                    target_branch,
+                ))
+                .await;
             }
         }
 

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 mod local_user_info_tests;
+mod login_forgets_refusals;
 mod resolve_auth_endpoint_tests;
 mod revoke_refresh_tokens;
 

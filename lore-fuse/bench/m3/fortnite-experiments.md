@@ -48,18 +48,18 @@ the same for every run: a remote executor or cache configured there changes what
 ## Prerequisites
 
 - Linux 6.8 or later (FUSE protocol 7.39), `fusermount3` (package `fuse3`), `curl`, `bc`, `p4`.
-- A Lore binary of this branch. Either build it, which needs current stable Rust:
+- A Lore binary built from this repository. Either build it, which needs current stable Rust:
 
   ```sh
-  lore clone lores://lore.internal.epicgames.net/019e3be9efcd761194d2fbcbb44d249f /data/lore-fuse-vfs \
-      --branch mjansson/lore-fuse-m3-followups
+  lore clone lores://<lore-host>/<this repository> /data/lore-fuse-vfs
   cd /data/lore-fuse-vfs && cargo build --profile release-lto -p lore-client
   ```
 
   or copy `target/release-lto/lore` from a machine that built it, and still clone the checkout for the
   scripts.
-- A Lore login to the host: `lore login lores://lore.internal.epicgames.net`. The login is kept in
-  the keyring and `~/.config`, not under `LORE_GLOBAL_PATH`, so an existing one serves.
+- A Lore login to `<lore-host>`, the Lore server that holds the Fortnite repository:
+  `lore login lores://<lore-host>`. The login is kept in the keyring and `~/.config`, not under
+  `LORE_GLOBAL_PATH`, so an existing one serves.
 - Passwordless cache drop, which every run does first. `../m2/cold-vfs.sh` does not check that the
   drop succeeded, so without it the FUSE runs start warm and are still marked `KEEP`:
 
@@ -111,6 +111,8 @@ export NUGET_PACKAGES=/data/fn-exp/nuget/packages
 export MSBUILDDISABLENODEREUSE=1
 export LINUX_MULTIARCH_ROOT=/data/ue-toolchain/v26_clang-20.1.8-rockylinux8/
 export P4CLIENT=<the client created below>
+# The repository the Lore and FUSE runs clone, with no scheme.
+export M2_URL=<lore-host>/Fortnite
 # Cores and parallel actions of every build.
 export M2_CORES=0-$(($(nproc) - 1)) M2_ACTIONS=$(nproc)
 # Generate the project files as a timed step of its own before each build (m2/build.sh).
@@ -156,7 +158,7 @@ the `Release-43.00` branch reads it in seconds:
 
 ```sh
 LORE_TREE_PREFETCH_DEPTH=0 $LORE service start
-$LORE clone lore.internal.epicgames.net/Fortnite /data/fn-exp/probe --vfs fuse --use-shared-store \
+$LORE clone $M2_URL /data/fn-exp/probe --vfs fuse --use-shared-store \
     --branch Release-43.00
 (cd /data/fn-exp/probe && $LORE history 1)    # Signature: the revision; Changelist: the p4 CL
 $LORE service stop --force

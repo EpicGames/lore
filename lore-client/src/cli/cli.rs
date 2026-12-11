@@ -53,7 +53,7 @@ pub struct LoreCli {
     #[clap(global = true, long, short, action)]
     pub force: bool,
 
-    /// Dry run mode, only report what would have been changed and perform no changes to local file system
+    /// Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
     #[clap(global = true, long, action)]
     pub dry_run: bool,
 

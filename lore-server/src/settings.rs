@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::env;
+use std::fmt::Write as _;
 use std::num::NonZeroU8;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use config::Config;
+use config::ValueKind;
 use lore_base::runtime::TokioSettings;
 use lore_base::types::FRAGMENT_SIZE_THRESHOLD;
 use lore_base::version::LORE_LIBRARY_VERSION;
@@ -130,6 +132,10 @@ impl Settings {
     /// Every on-disk file is optional, so the server still starts from the
     /// built-in defaults (and environment variables) even when the config
     /// directory is absent.
+    ///
+    /// The returned hash fingerprints the merged configuration as written, before
+    /// deserialization. It includes unknown keys and the `RUST_LOG` log filter. Equal
+    /// configurations produce the same hash on every load.
     pub fn load(
         config_path: Option<&str>,
         environment: Option<&str>,
@@ -173,17 +179,57 @@ impl Settings {
             settings_builder.add_source(config::Environment::with_prefix("lore").separator("__"));
 
         let settings = settings_builder.build()?;
+        let mut canonical = String::new();
+        // The log filter comes from outside the configuration, but it changes what the server does.
+        let log_filter = env::var("RUST_LOG").unwrap_or_default();
+        write_canonical(&settings.cache, &mut canonical)
+            .and_then(|()| write!(canonical, "RUST_LOG={log_filter:?}"))
+            .expect("writing to a String cannot fail");
+        // Settings are case-sensitive, so their hash is too.
+        let settings_hash = hash::hash_string_bytes(canonical.as_bytes());
         let settings: Settings = settings.try_deserialize()?;
         validate_trace_config(&settings)?;
         validate_feature_config(&settings)?;
         validate_auth_config(&settings)?;
-        let settings_string = format!("{settings:?}");
-        let settings_hash = hash::hash_string(&settings_string);
 
         // Logger isn't configured yet.
-        println!("Loaded config: {settings_string}");
+        println!("Loaded config: {settings:?}");
 
         Ok((settings, settings_hash))
+    }
+}
+
+/// Writes `value` to `out` with every table's keys in sorted order, so the text depends on the
+/// configuration alone and not on the order its tables iterate in.
+fn write_canonical(value: &config::Value, out: &mut String) -> std::fmt::Result {
+    match &value.kind {
+        ValueKind::Nil => out.write_str("nil"),
+        ValueKind::Boolean(value) => write!(out, "{value}"),
+        ValueKind::I64(value) => write!(out, "{value}"),
+        ValueKind::I128(value) => write!(out, "{value}"),
+        ValueKind::U64(value) => write!(out, "{value}"),
+        ValueKind::U128(value) => write!(out, "{value}"),
+        ValueKind::Float(value) => write!(out, "{value:?}"),
+        ValueKind::String(value) => write!(out, "{value:?}"),
+        ValueKind::Array(items) => {
+            out.write_char('[')?;
+            for item in items {
+                write_canonical(item, out)?;
+                out.write_char(',')?;
+            }
+            out.write_char(']')
+        }
+        ValueKind::Table(table) => {
+            let mut entries: Vec<_> = table.iter().collect();
+            entries.sort_unstable_by_key(|(key, _)| key.as_str());
+            out.write_char('{')?;
+            for (key, value) in entries {
+                write!(out, "{key:?}=")?;
+                write_canonical(value, out)?;
+                out.write_char(',')?;
+            }
+            out.write_char('}')
+        }
     }
 }
 
@@ -679,7 +725,7 @@ pub struct QuicSettings {
     /// server sends on it: `bbr` or `cubic`. When unset, the public endpoint uses BBR and the
     /// internal endpoint Cubic.
     pub congestion_algorithm: Option<CongestionAlgorithm>,
-    /// Keep below a threshold for whatever Load Balancer sits infront of the server
+    /// Keep below a threshold for whatever Load Balancer sits in front of the server
     /// or is expecting responses. If request handlers exceed this reasonable threshold
     /// then assume something has gone wrong and return a timeout response so we can get metrics
     /// and clients don't hang forever

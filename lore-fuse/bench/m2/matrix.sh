@@ -8,6 +8,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=common.sh
 source "$here/common.sh"
+: "${M2_URL:?set M2_URL to the repository to clone, as <host>/<repository>}"
 
 real=$1 view=$2 target=$3 reps=$4 recording=${5:-}
 mount=${M2_MOUNT:-/tmp/lore-fuse-m2/mnt/fn}

@@ -12,6 +12,7 @@ use lore_revision::commit::CommittedLink;
 use lore_revision::commit::LinkCommits;
 use lore_revision::commit::MovedLinkBranch;
 use lore_revision::commit::UncommittedPin;
+use lore_revision::commit::latest_behind_or_advanced;
 use lore_revision::commit::refuse_link_commits;
 use lore_revision::commit::refuse_scoped_link_commit;
 use lore_revision::commit::reject_unmovable_link_mounts;
@@ -19,7 +20,9 @@ use lore_revision::commit::repins;
 use lore_revision::link::LinkFlags;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
+use lore_revision::node::ROOT_NODE;
 use lore_revision::state::LinkReference;
+use lore_revision::state::State;
 use lore_revision::util::path::RelativePath;
 
 use crate::fs::filesystem_provider::setup_test_execution;
@@ -337,6 +340,54 @@ async fn rolling_back_a_commit_restores_its_branches_and_keeps_one_moved_since()
                     .expect("reading the latest status")
             );
             assert_eq!(latest(moved_since).await, other);
+        })
+        .await;
+}
+
+/// A revision of `repository` on `parent` adding `name`.
+async fn child(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    parent: Hash,
+    name: &str,
+) -> Hash {
+    let state = if parent.is_zero() {
+        State::new()
+    } else {
+        in_memory::revision_state(repository, parent).await
+    };
+    in_memory::add(
+        &state,
+        repository.clone(),
+        ROOT_NODE,
+        in_memory::file(name),
+        name,
+    )
+    .await;
+    in_memory::commit(repository, &state, parent, in_memory::branch_id()).await
+}
+
+/// A commit through a link replaces a latest on the history of either revision it builds on, the
+/// second parent of a merge included, and refuses a latest on neither as advanced.
+#[tokio::test]
+async fn a_link_commit_replaces_a_latest_behind_either_base_and_refuses_another() {
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let repository = in_memory::repository(immutable, mutable);
+            let branch = in_memory::branch_id();
+            let first = child(&repository, Hash::default(), "a.bin").await;
+            let second = child(&repository, first, "b.bin").await;
+            let unrelated = child(&repository, Hash::default(), "u.bin").await;
+            let mount = path("vendor/lib");
+
+            let behind_other =
+                latest_behind_or_advanced(&repository, branch, &mount, &[unrelated, second], first)
+                    .await;
+            let on_neither =
+                latest_behind_or_advanced(&repository, branch, &mount, &[unrelated], first).await;
+
+            assert_eq!(behind_other.ok(), Some(first));
+            assert!(on_neither.is_err_and(|err| err.is_branch_advanced()));
         })
         .await;
 }

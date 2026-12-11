@@ -26,3 +26,12 @@ fn resolve_user_ids_keeps_resolved_names_when_command_fails() {
         HashMap::from([("alice".to_string(), "Alice".to_string())])
     );
 }
+
+#[test]
+fn resolve_user_ids_without_ids_runs_no_command() {
+    let names = resolve_user_ids_with(LoreGlobalArgs::default(), Vec::new(), |_, _, _| {
+        panic!("an empty list of user ids must not run a lookup")
+    });
+
+    assert!(names.is_empty());
+}

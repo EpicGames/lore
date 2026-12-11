@@ -38,7 +38,7 @@ use crate::repository::RepositoryContext;
 /// no extension is unmergeable.
 pub const UNMERGEABLE: &str = "unmergeable";
 
-/// Keys that cannot be modified or removed via the metadata API.
+/// Keys that cannot be added, modified or removed via the metadata API.
 pub const READ_ONLY_KEYS: &[&str] = &[
     repository::NAME,
     repository::DEFAULT_BRANCH,

@@ -1304,12 +1304,13 @@ For each entity type, Lore reserves a set of *built-in* keys that the system its
 writes. Examples include `message`, `timestamp`, `created-by`, `committed-by`,
 `change-request`, and `cherry-picked-from` on a revision; `category`, `creator`, `created`,
 `protect`, `scope`, and the `archived`, `restored`, `restoring` and `released` keys that archives
-and restores write on a branch; `name`, `description`, `default-branch`, `creator`, and `created`
-on a repository. Some built-in keys are read-only: the system assigns them, at creation or, for the
-keys archives and restores write, when it archives or restores the branch, and no metadata set
-or clear changes them. A branch can lack some of them, and no metadata set adds those: the keys
-archives and restores write, and `scope`. Others can be set or updated by users, but the key
-itself is reserved.
+and restores write on a branch; `name`, `description`, `default-branch`, `default-branch-name`,
+`creator`, and `created` on a repository. Some built-in keys are read-only: the system assigns
+them, at creation or, for the keys archives and restores write, when it archives or restores the
+branch, and no metadata set or clear changes them. A branch can lack some of them, and no metadata set adds those: the keys
+archives and restores write, and `scope`. A repository's read-only keys are set only by its
+creation and, for `name`, a rename, and no metadata set adds one the repository lacks. Others
+can be set or updated by users, but the key itself is reserved.
 
 The remaining key space is free for application use. Tools and integrations attach their own
 keys for purposes the system itself does not know about - code review IDs, build provenance,
@@ -2703,7 +2704,7 @@ until the commit moves them. A commit that fails before it stores the parent's l
 each linked branch it moved back, so a push publishes only revisions a parent pins.
 
 A branch create also reaches nested links, so the repositories those link to get the
-branch too, up to the link depth limit of 8. It follows three rules:
+branch too, up to the link depth limit of 8. It follows four rules:
 
 - *One branch per repository.* If several links reach the same repository at different
   pins, the branch starts at the newest pin. That needs the pins to lie on one line of
@@ -2716,6 +2717,13 @@ branch too, up to the link depth limit of 8. It follows three rules:
   revision, so every repository above it gets a repin revision too.
 - *Rolled back on failure.* If the create fails in any linked repository, Lore deletes the
   branches it already created there. A branch it fails to delete stays, with a warning.
+- *Deferred where refused.* A linked repository that refuses the caller doesn't get the
+  branch, and the create writes no revision for it: the link keeps following the new branch
+  and reads its pin. `link update` takes the latest of
+  the nearest branch it came from that the repository holds, and a merge of that branch
+  moves the link to its latest where the link's pin is on its history; any other merge
+  merges the link as usual. The first commit
+  through the link makes the branch there, from the pin, and a push publishes it.
 
 Merging the parent carries its link changes as the parent's diff records them. A link the
 merged branch removes is removed, and its repository is not merged, unless this branch changed

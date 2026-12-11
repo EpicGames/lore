@@ -19,6 +19,7 @@ pub mod store;
 pub mod verify;
 mod write_token;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -1023,9 +1024,9 @@ impl RepositoryContext {
     /// modified-time keys answer for. A path within the mounted tree is derived from its node
     /// by [`State::node_path`](crate::state::State::node_path).
     ///
-    /// Takes the remote state already resolved or armed rather than awaiting a connect here, and
-    /// its callers await inline rather than through a shared `async fn`. Either would nest one
-    /// future inside another, and `to_link_context` is awaited on every link the read paths cross.
+    /// Takes the remote state already resolved or armed rather than awaiting a connect here, which
+    /// would nest one future inside another, and `to_link_context` is awaited on every link the
+    /// read paths cross.
     fn mounted(&self, id: RepositoryId, mount: MountKind, remote: RemoteState) -> Self {
         RepositoryContext {
             id,
@@ -1236,9 +1237,8 @@ impl RepositoryContext {
         *self.lazy_session.write() = None;
     }
 
-    /// This context aimed at the repository mounted at `id` as `mount`, as
-    /// [`Self::to_link_context`] and [`Self::to_layer_context`] make it, but connected through
-    /// this context's remote at its first use rather than now.
+    /// This context aimed at the repository mounted at `id` as `mount`, connected through this
+    /// context's remote at its first use, whatever that remote has settled on by then.
     #[lore_macro::test_pub]
     pub(crate) fn to_mounted_context_on_first_use(
         &self,
@@ -1653,25 +1653,37 @@ impl RepositoryContext {
         }
     }
 
-    /// This context aimed at the repository a link mounts. See [`Self::mounted`].
+    /// This context aimed at the repository a link mounts. See [`Self::to_mounted_context`].
+    #[allow(clippy::unused_async)]
     pub async fn to_link_context(&self, id: RepositoryId) -> Arc<Self> {
-        let remote = self.remote().await;
-        let remote = match remote {
-            Ok(remote) => remote.connect_module(id).await,
-            Err(err) => Err(err),
-        };
-        Arc::new(self.mounted(id, MountKind::Link, RemoteState::from_result(remote)))
+        self.to_mounted_context(id, MountKind::Link)
+    }
+
+    /// This context aimed at the repository a link mounts, reading only what the instance holds:
+    /// it never connects to the remote.
+    pub(crate) fn to_local_link_context(&self, id: RepositoryId) -> Arc<Self> {
+        Arc::new(self.mounted(id, MountKind::Link, RemoteState::Offline))
     }
 
     /// This context aimed at the repository a layer draws from, as
     /// [`Self::to_link_context`] does for a link.
+    #[allow(clippy::unused_async)]
     pub async fn to_layer_context(&self, id: RepositoryId) -> Arc<Self> {
-        let remote = self.remote().await;
-        let remote = match remote {
-            Ok(remote) => remote.connect_module(id).await,
-            Err(err) => Err(err),
+        self.to_mounted_context(id, MountKind::Layer)
+    }
+
+    /// Takes a settled parent state at once, so local work never waits on a connect. A connection
+    /// serves every repository on its server, so a connected parent's serves the mounted one.
+    fn to_mounted_context(&self, id: RepositoryId, mount: MountKind) -> Arc<Self> {
+        let settled = match self.remote.try_read().as_deref() {
+            Ok(state @ RemoteState::Connected(connection)) if !state.is_lost() => {
+                RemoteState::Connected(connection.clone())
+            }
+            Ok(RemoteState::Offline) => RemoteState::Offline,
+            Ok(RemoteState::Failed(error)) => RemoteState::Failed(error.clone()),
+            _ => return self.to_mounted_context_on_first_use(id, mount),
         };
-        Arc::new(self.mounted(id, MountKind::Layer, RemoteState::from_result(remote)))
+        Arc::new(self.mounted(id, mount, settled))
     }
 
     /// This context reading the same repository through `filter`, inheriting everything else as
@@ -2239,6 +2251,11 @@ fn dot_lore_path(
 /// yields an empty remote URL, naming a repository that has no remote at all. Callers
 /// that require a reachable remote — clone, delete, info, link — pass `false` so a
 /// missing host is an error rather than a silently local repository.
+///
+/// A URL that holds a `?` or a `#`, even with nothing after it, is [`InvalidArguments`]: its
+/// name would drop that character and everything after it, and so name another repository.
+/// So is a URL whose path has a `.` or `..` segment, plain or percent-encoded: parsing resolves
+/// it, and the name would be another repository's.
 pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), RepositoryError> {
     // No scheme means no host to find, so the whole argument is the name. That
     // includes a slash-separated one such as `org/project`, which `is_valid_name`
@@ -2247,24 +2264,93 @@ pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), R
     if allow_no_remote && !url.contains("://") {
         return Ok((String::default(), url.to_string()));
     }
-    let url = lore_transport::parse_remote_url(url).internal("Invalid URL")?;
-    let protocol = url.scheme();
-    let host = url
-        .host_str()
-        .ok_or_else(|| RepositoryError::internal("Invalid URL"))?;
-    let name = url.path().trim_matches('/');
+    let parsed = lore_transport::parse_remote_url(url).map_err(|err| {
+        RepositoryError::from(InvalidArguments {
+            reason: format!("Invalid URL: {err}"),
+        })
+    })?;
+    let separator = parsed
+        .query()
+        .map(|_| '?')
+        .or_else(|| parsed.fragment().map(|_| '#'));
+    if let Some(separator) = separator {
+        return Err(RepositoryError::from(InvalidArguments {
+            reason: format!(
+                "repository URL '{url}' contains '{separator}'; repository names cannot \
+                 contain '?' or '#'"
+            ),
+        }));
+    }
+    if let Some(segment) = given_dot_segment(url) {
+        return Err(RepositoryError::from(InvalidArguments {
+            reason: format!(
+                "repository URL '{url}' contains the path segment '{segment}'; repository \
+                 names cannot contain a '.' or '..' segment"
+            ),
+        }));
+    }
+    let protocol = parsed.scheme();
+    let host = parsed.host_str().ok_or_else(invalid_url)?;
+    let name = parsed.path().trim_matches('/');
     if name.is_empty() {
-        return Err(RepositoryError::internal("Invalid URL"));
+        return Err(invalid_url());
     }
 
     let mut remote_url = protocol.to_string();
     remote_url.push_str("://");
     remote_url.push_str(host);
-    if let Some(port) = url.port() {
+    if let Some(port) = parsed.port() {
         remote_url.push_str(format!(":{port}").as_str());
     }
 
     Ok((remote_url, name.to_string()))
+}
+
+fn invalid_url() -> RepositoryError {
+    RepositoryError::from(InvalidArguments {
+        reason: "Invalid URL".to_string(),
+    })
+}
+
+/// The first `.` or `..` segment, plain or with `%2e`, in the path of `url` as given.
+///
+/// The URL parser resolves these segments, so they are gone from the parsed path. To see the
+/// segments the parser sees, this applies its preprocessing: it trims leading and trailing C0
+/// controls and spaces, and removes tabs and newlines. It takes a scheme to be present as
+/// [`lore_transport::parse_remote_url`] does, from the argument before that preprocessing, and
+/// then ends it at the first `:`, where the parser does, rather than at a `://` that may be in the
+/// path. It splits on `\` as well as `/` for every scheme, as the parser does for special schemes
+/// such as `https`. For other schemes that also refuses a `.` or `..` between `\` characters in
+/// the path, which no name [`is_valid_name`] accepts holds, or in the userinfo, which Lore remote
+/// URLs don't use.
+///
+/// It reads a query or fragment as path, so the caller must refuse `?` and `#` first.
+fn given_dot_segment(url: &str) -> Option<String> {
+    let has_scheme = url.contains("://");
+    let trimmed = url.trim_matches(|c: char| c <= ' ');
+    let url: Cow<'_, str> = if trimmed.contains(['\t', '\n', '\r']) {
+        trimmed
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect::<String>()
+            .into()
+    } else {
+        trimmed.into()
+    };
+    let after_scheme = match url.split_once(':') {
+        Some((_, rest)) if has_scheme => rest.trim_start_matches(['/', '\\']),
+        _ => &url,
+    };
+    let path = after_scheme
+        .split_once(['/', '\\'])
+        .map_or("", |(_, path)| path);
+    path.split(['/', '\\'])
+        .find(|segment| {
+            [".", "%2e", "..", ".%2e", "%2e.", "%2e%2e"]
+                .iter()
+                .any(|dot| segment.eq_ignore_ascii_case(dot))
+        })
+        .map(str::to_string)
 }
 
 /// Reads the repository config, defaulting only when it is absent.
@@ -4213,13 +4299,13 @@ pub const MAX_DESCRIPTION_LEN: usize = 65536;
 /// A name is a `/`-separated path of segments, each holding only ASCII
 /// alphanumerics, `-`, `_` and `.`.
 ///
-/// Empty and dot-leading segments are rejected because names round-trip through
-/// URLs (see [`parse_url`]), and URL parsing rewrites them: `host/.` and
-/// `host/..` lose the name entirely, `host/org/../other` silently resolves to
-/// `other`, and a trailing `/` is trimmed. The server stores such names fine, so
-/// without this they produce repositories no client can address, or names that
-/// resolve to a different repository than the one written. Dot-leading segments
-/// also carry filesystem meaning for tooling that maps a name onto a directory.
+/// Empty and dot-leading segments are rejected. Names round-trip through URLs, and
+/// [`parse_url`] refuses a `.` or `..` segment and trims leading and trailing `/`,
+/// so a name with such a segment, or with a leading or trailing empty one, makes a
+/// repository the server stores fine but no client can address by URL. Dot-leading
+/// segments also carry filesystem meaning for tooling that maps a name onto a
+/// directory. An empty segment inside a name is rejected too, although [`parse_url`]
+/// keeps it.
 pub fn is_valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_LEN
@@ -4247,20 +4333,33 @@ fn cache_disabled(global: &LoreGlobalArgs, config: &RepositoryConfig) -> bool {
     !(global.cache() || config.vfs_type().is_virtual() || cache_payloads)
 }
 
-/// The stores of the shared store `config` names, opened and claimed for the creation of the
-/// instance `instance_id` of `repository` at `path`. Refuses the creation with `InvalidArguments`
-/// while a virtual instance is registered at `path`, as registering it would, before anything is
-/// written there. `None` where `config` names no shared store, or one that can't be found yet,
-/// which holds no other registration.
+/// The stores of the shared store `config` names, made where it is missing as
+/// [`crate::shared_store::ensure_shared_store_for_repo`] makes it, opened and claimed for the
+/// creation of the instance `instance_id` of `repository` at `path`. Refuses the creation with
+/// `InvalidArguments` while a virtual instance is registered at `path`, as registering it would,
+/// and fails where the store can't be located or made, before anything is written there. `None`
+/// where `config` names no shared store, or one whose config can't be read or names another
+/// remote, which the creation reports where it opens the stores later. A store made here stays,
+/// with its registration, when the creation fails afterwards, and a later creation over it uses
+/// it rather than making another.
 async fn open_shared_stores_for_creation(
     config: &RepositoryConfig,
     repository: RepositoryId,
     instance_id: InstanceId,
     path: &Path,
 ) -> Result<Option<ClaimedStores>, RepositoryError> {
-    let Ok(Some(store)) = crate::shared_store::get_shared_store_path_for_repo(config).await else {
+    let Some(store) = crate::shared_store::ensure_shared_store_for_repo(config)
+        .await
+        .forward::<RepositoryError>("making the shared store the instance uses")?
+    else {
         return Ok(None);
     };
+    if crate::shared_store::check_shared_store_config(&store, config)
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
     let (immutable_store, opening) =
         create_immutable_store_at_path(store.clone(), ImmutableStoreCreateOptions::none(), true)
             .await?;
@@ -4303,7 +4402,9 @@ fn create_external_record(
 /// Creates a new instance of the repository `repository` at `path`, with `default_branch` as its
 /// default branch, writing through `token`. The mount of a new SWFS instance, a cold path, is
 /// boxed, so its future doesn't set the size of every creation, and so of every command's
-/// dispatch.
+/// dispatch. The shared store is made, where it is missing, before anything is written at `path`,
+/// and so before the SWFS mount, which opens it. That store stays when the creation fails
+/// afterwards. An instance with its stores in memory makes no shared store.
 pub async fn create_local(
     path: &Path,
     token: &RepositoryWriteToken,
@@ -4470,10 +4571,6 @@ pub async fn create_local(
             None,
         )
     } else {
-        crate::shared_store::ensure_shared_store_for_repo(&config)
-            .await
-            .forward::<RepositoryError>("Failed to create shared store")?;
-
         // Setup the data stores - don't care about eviction/compaction in the new repository
         let (immutable_store, opening) = create_client_immutable_store(
             &config,
@@ -4945,7 +5042,7 @@ async fn branch_switch_target(
         let (revision, _named_branch) = revision::resolve_revision(
             repository.clone(),
             revision,
-            Some(branch_id),
+            revision::ImpliedBranch::Given(branch_id),
             global.search_location(),
         )
         .await
@@ -5521,6 +5618,59 @@ pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, R
     result
 }
 
+/// The default branch of `repository`, read from the local store or the remote.
+///
+/// A refusal of the caller's credentials fails as that refusal: [`metadata_hash`] reports any
+/// failure of its remote query as the local miss.
+pub(crate) async fn default_branch(
+    repository: &Arc<RepositoryContext>,
+) -> Result<BranchId, RepositoryError> {
+    let hash = match metadata_hash(repository.clone()).await {
+        Ok(hash) => hash,
+        Err(err) => {
+            let answer = async {
+                repository
+                    .remote()
+                    .await?
+                    .repository()
+                    .await?
+                    .query(Some(repository.id), None)
+                    .await
+            }
+            .await;
+            return match answer {
+                Err(refusal) if is_refusal(&refusal) => {
+                    Err(refusal).forward::<RepositoryError>("querying repository metadata")
+                }
+                _ => Err(err),
+            };
+        }
+    };
+    Ok(metadata(repository.clone(), hash).await?.default_branch)
+}
+
+/// The repository a read names, read through the instance of `repository`, and the branch a
+/// revision specifier naming no branch is taken on in it.
+///
+/// No ID, or the instance's own, reads the instance's repository, where such a specifier is taken
+/// on the branch the instance is on. Any other repository has no current branch in the instance,
+/// so the specifier is taken on its default branch. The ID is not checked against the links.
+///
+/// The context for another repository connects at its first use, so a read the local store
+/// serves doesn't wait for the remote.
+pub(crate) fn read_target(
+    repository: Arc<RepositoryContext>,
+    id: Option<RepositoryId>,
+) -> (Arc<RepositoryContext>, revision::ImpliedBranch) {
+    match id {
+        Some(id) if id != repository.id => (
+            repository.to_mounted_context_on_first_use(id, MountKind::Link),
+            revision::ImpliedBranch::Default,
+        ),
+        _ => (repository, revision::ImpliedBranch::Current),
+    }
+}
+
 pub async fn metadata_store(
     repository: Arc<RepositoryContext>,
     metadata: RepositoryMetadata,
@@ -5564,6 +5714,24 @@ pub async fn metadata_store_hash(
         .store(repository.id, key, metadata, key_type)
         .await
         .forward::<RepositoryError>("Failed to store repository metadata")
+}
+
+/// Swaps the repository's metadata pointer from `expected` to `metadata`, answering the hash the
+/// pointer held, which equals `expected` when the swap is made. A pointer of a repository without
+/// metadata holds zero. A context without write access fails with [`WriteRequired`].
+pub async fn metadata_swap_hash(
+    repository: Arc<RepositoryContext>,
+    expected: Hash,
+    metadata: Hash,
+) -> Result<Hash, RepositoryError> {
+    let (key, key_type) = mutable_key(repository.salt(), METADATA, repository.id);
+    let handle = repository
+        .try_write_mutable_store()
+        .ok_or_else(|| RepositoryError::from(WriteRequired))?;
+    handle
+        .compare_and_swap(repository.id, key, expected, metadata, key_type)
+        .await
+        .forward::<RepositoryError>("swapping the repository metadata pointer")
 }
 
 /// The repository's name, description, default branch and creation, read from the repository
@@ -5716,9 +5884,9 @@ pub async fn metadata_set_name(
             repository: repository.id.to_string(),
         }));
     }
-    let handle = repository
-        .try_write_mutable_store()
-        .ok_or_else(|| RepositoryError::from(WriteRequired))?;
+    if repository.try_write_mutable_store().is_none() {
+        return Err(RepositoryError::from(WriteRequired));
+    }
     let updated = {
         let mut metadata =
             Metadata::deserialize(repository.clone(), expected)
@@ -5734,11 +5902,7 @@ pub async fn metadata_set_name(
             .await
             .forward::<RepositoryError>("writing the renamed repository metadata")?
     };
-    let (key, key_type) = mutable_key(repository.salt(), METADATA, repository.id);
-    let current = handle
-        .compare_and_swap(repository.id, key, expected, updated, key_type)
-        .await
-        .forward::<RepositoryError>("swapping the repository metadata pointer")?;
+    let current = metadata_swap_hash(repository, expected, updated).await?;
     if current == expected || current == updated {
         Ok(MetadataSwap::Updated(updated))
     } else {

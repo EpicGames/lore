@@ -6,7 +6,7 @@ authors:
 status: Accepted
 created: 2026-11-03
 updated: 2026-11-17
-discussion: https://web.lore.internal.epicgames.net/epic/Lore/change-request/1110
+discussion:
 ---
 
 # Instance-local modified-time records

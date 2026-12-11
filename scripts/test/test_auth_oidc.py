@@ -714,6 +714,38 @@ def test_logout_revokes_the_refresh_token(oidc_env, make_repo):
 
 
 @pytest.mark.smoke
+def test_logout_dry_run_reports_the_logout_it_would_do(oidc_env, make_repo):
+    """`auth logout --dry-run` reports that it would log out and keeps the login, where
+    `auth logout` reports that it logged out."""
+    provider = oidc_env.provider
+    repo = logged_in_repo(oidc_env, make_repo)
+
+    output = repo.run(urc_args=["auth", "logout"], dry_run=True)
+
+    assert "Would log out" in output, output
+    assert "Logged out" not in output, output
+    assert provider.user.user_id in repo.run(urc_args=["auth", "list"])
+
+    assert "Logged out" in repo.run(urc_args=["auth", "logout"])
+
+
+@pytest.mark.smoke
+def test_auth_clear_dry_run_reports_the_clear_it_would_do(oidc_env, make_repo):
+    """`auth clear --dry-run` reports that it would clear the auth store and keeps the login,
+    where `auth clear` reports that it cleared the store."""
+    provider = oidc_env.provider
+    repo = logged_in_repo(oidc_env, make_repo)
+
+    output = repo.run(urc_args=["auth", "clear"], dry_run=True)
+
+    assert "Would clear the auth store" in output, output
+    assert "Auth store cleared" not in output, output
+    assert provider.user.user_id in repo.run(urc_args=["auth", "list"])
+
+    assert "Auth store cleared" in repo.run(urc_args=["auth", "clear"])
+
+
+@pytest.mark.smoke
 def test_logout_without_a_revocation_endpoint_is_local(oidc_env, make_repo):
     """A provider advertising no revocation endpoint is asked nothing: the
     logout only removes the login, as before."""

@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashMap;
+use std::error::Error;
+use std::sync::LazyLock;
 use std::time::Duration;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use lore_base::error::NotSupported;
@@ -12,6 +16,11 @@ use lore_proto::auth::GetUserIdRequest;
 use lore_proto::auth::GetUserInfoRequest;
 use lore_proto::auth::StartAuthSessionRequest;
 use lore_proto::auth::urc_auth_api_client::UrcAuthApiClient;
+use parking_lot::Mutex;
+use tonic::codegen::InterceptedService;
+use tonic::metadata::Ascii;
+use tonic::metadata::MetadataValue;
+use tonic::transport::Channel;
 
 use crate::error::ProtocolError;
 use crate::grpc::CorrelationInterceptor;
@@ -71,48 +80,117 @@ fn resource_id(repository: RepositoryId) -> String {
     format!("urc-{repository}")
 }
 
-/// Connects a channel to a UCS Auth API endpoint.
-pub(super) async fn connect_channel(
-    auth_url: &str,
-) -> Result<tonic::transport::Channel, ProtocolError> {
-    let endpoint =
+/// How long a shared channel may go unused before a call opens a new one in its place, so that no
+/// call waits on a connection that died while idle.
+const CHANNEL_IDLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// A channel calls share, and when a call last took it.
+struct SharedChannel {
+    channel: Channel,
+    used: Instant,
+}
+
+/// The channel to each service this process has reached through [`shared_channel`], by URL.
+static CHANNELS: LazyLock<Mutex<HashMap<String, SharedChannel>>> = LazyLock::new(Default::default);
+
+/// Spawns a shared channel's tasks on the net runtime, outside the context of the call that first
+/// dials: they are the process's, and outlive that call and its runtime.
+#[derive(Clone, Copy)]
+struct NetExecutor;
+
+impl<F> hyper::rt::Executor<F> for NetExecutor
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, future: F) {
+        lore_base::lore_spawn_net_nocontext!(future);
+    }
+}
+
+/// A channel to the UCS Auth API endpoint at `auth_url` that dials on its first call, and again
+/// whenever its connection drops.
+fn lazy_channel(auth_url: &str) -> Result<Channel, ProtocolError> {
+    let endpoint = crate::grpc::with_keep_alive(
         tonic::transport::Endpoint::new(crate::uds::channel_uri(grpc_endpoint(auth_url)))
-            .map_err(|e| ProtocolError::internal(format!("invalid auth endpoint: {e}")))?;
-    // Connect from a net-runtime task so the channel's driver tasks are
-    // bound to the net runtime.
-    lore_base::lore_spawn_net!(crate::uds::connect_channel(endpoint))
-        .await
-        .map_err(|e| ProtocolError::internal(format!("auth endpoint connect task: {e}")))?
-        .map_err(|e| ProtocolError::internal(format!("failed to connect to auth endpoint: {e}")))
+            .map_err(|e| ProtocolError::internal(format!("invalid auth endpoint: {e}")))?,
+    )
+    .connect_timeout(crate::grpc::CONNECT_TIMEOUT)
+    .executor(NetExecutor);
+    Ok(match crate::uds::route() {
+        Some(path) => endpoint.connect_with_connector_lazy(crate::uds::SocketConnector::new(path)),
+        None => endpoint.connect_lazy(),
+    })
 }
 
-/// Creates a gRPC client with correlation ID interceptor, connected to the
-/// auth endpoint.
-async fn connect_client(
-    auth_url: &str,
-) -> Result<
-    UrcAuthApiClient<
-        tonic::codegen::InterceptedService<tonic::transport::Channel, CorrelationInterceptor>,
-    >,
-    ProtocolError,
-> {
-    Ok(UrcAuthApiClient::with_interceptor(
-        connect_channel(auth_url).await?,
-        CorrelationInterceptor,
-    ))
+/// The channel to `url` this process shares, made on first use and after [`CHANNEL_IDLE_LIMIT`]
+/// unused. Calls on it share one connection. Drops the channels idle past that limit, so that it
+/// holds only the URLs in recent use.
+fn shared_channel(url: &str) -> Result<Channel, ProtocolError> {
+    let mut channels = CHANNELS.lock();
+    channels.retain(|_, shared| shared.used.elapsed() < CHANNEL_IDLE_LIMIT);
+    if let Some(shared) = channels.get_mut(url) {
+        shared.used = Instant::now();
+        return Ok(shared.channel.clone());
+    }
+    let channel = lazy_channel(url)?;
+    channels.insert(
+        url.to_string(),
+        SharedChannel {
+            channel: channel.clone(),
+            used: Instant::now(),
+        },
+    );
+    Ok(channel)
 }
 
-/// Sets the authorization header on a gRPC request.
-pub(super) fn set_auth_header<T>(
-    request: &mut tonic::Request<T>,
-    token: &str,
-) -> Result<(), ProtocolError> {
-    let mut header: tonic::metadata::MetadataValue<_> = format!("Bearer {token}")
+/// Whether `status` is a failure of the connection a call was sent on, rather than an answer from
+/// the service or a failure to connect.
+fn connection_broke(status: &tonic::Status) -> bool {
+    std::iter::successors(status.source(), |&error| error.source())
+        .any(|error| error.is::<hyper::Error>())
+}
+
+/// Runs `call` on the channel to `url` this process shares, and once more when the connection
+/// breaks while the call runs, for a call the service may receive twice. The channel dials a new
+/// connection for it.
+pub(super) async fn on_shared_channel<T, Call, Fut>(
+    url: &str,
+    call: Call,
+) -> Result<T, ProtocolError>
+where
+    Call: Fn(Channel) -> Fut,
+    Fut: Future<Output = Result<T, tonic::Status>>,
+{
+    let channel = shared_channel(url)?;
+    match call(channel.clone()).await {
+        Err(status) if connection_broke(&status) => Ok(call(channel).await?),
+        answered => Ok(answered?),
+    }
+}
+
+/// A UCS Auth API client on `channel`, with the correlation ID interceptor.
+fn client(
+    channel: Channel,
+) -> UrcAuthApiClient<InterceptedService<Channel, CorrelationInterceptor>> {
+    UrcAuthApiClient::with_interceptor(channel, CorrelationInterceptor)
+}
+
+/// The authorization header presenting `token`.
+pub(super) fn bearer(token: &str) -> Result<MetadataValue<Ascii>, ProtocolError> {
+    let mut header: MetadataValue<Ascii> = format!("Bearer {token}")
         .parse()
         .map_err(|e| ProtocolError::internal(format!("invalid metadata value: {e}")))?;
     header.set_sensitive(true);
-    request.metadata_mut().append("authorization", header);
-    Ok(())
+    Ok(header)
+}
+
+/// A gRPC request for `message`, presenting `bearer`.
+pub(super) fn authorized<T>(message: T, bearer: &MetadataValue<Ascii>) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request
+        .metadata_mut()
+        .append("authorization", bearer.clone());
+    request
 }
 
 /// Authentication and user service over the UCS Auth API gRPC service.
@@ -134,20 +212,17 @@ impl Authentication for UcsAuthentication {
         client_state: &str,
         _correlation_id: &str,
     ) -> Result<AuthSession, ProtocolError> {
-        let mut client = connect_client(auth_url).await?;
-
         let request = StartAuthSessionRequest {
             client_state: client_state.to_string(),
         };
-        let res = client
+        // Sent once, so that a broken connection does not start two sessions.
+        let session = client(shared_channel(auth_url)?)
             .start_auth_session(request)
-            .await
-            .map_err(ProtocolError::from)?;
-
-        let inner = res.into_inner();
+            .await?
+            .into_inner();
         Ok(AuthSession {
-            session_code: inner.session_code,
-            login_url: inner.login_url,
+            session_code: session.session_code,
+            login_url: session.login_url,
             user_code: String::new(),
             interval: SESSION_POLL_INTERVAL,
             expires_in: SESSION_LIFETIME,
@@ -161,18 +236,19 @@ impl Authentication for UcsAuthentication {
         session_code: &str,
         _correlation_id: &str,
     ) -> Result<AuthSessionPoll, ProtocolError> {
-        let mut client = connect_client(auth_url).await?;
+        let session = on_shared_channel(auth_url, |channel| async move {
+            let request = GetAuthSessionRequest {
+                client_state: client_state.to_string(),
+                session_code: session_code.to_string(),
+            };
+            Ok(client(channel)
+                .get_auth_session(request)
+                .await?
+                .into_inner())
+        })
+        .await?;
 
-        let request = GetAuthSessionRequest {
-            client_state: client_state.to_string(),
-            session_code: session_code.to_string(),
-        };
-        let res = client
-            .get_auth_session(request)
-            .await
-            .map_err(ProtocolError::from)?;
-
-        match res.into_inner().user_token {
+        match session.user_token {
             Some(token) => Ok(AuthSessionPoll::Complete(AuthenticationToken {
                 token: token.user_token,
                 user_id: token.user_id,
@@ -196,19 +272,17 @@ impl Authentication for UcsAuthentication {
         token_type: &str,
         _correlation_id: &str,
     ) -> Result<AuthenticationToken, ProtocolError> {
-        let mut client = connect_client(auth_url).await?;
-
         let request = ExchangeExternalTokenForUserTokenRequest {
             external_token: token.to_string(),
             token_type: token_type.to_string(),
         };
-        let res = client
+        // Sent once, as a credential exchange the service may act on.
+        let exchanged = client(shared_channel(auth_url)?)
             .exchange_external_token_for_user_token(request)
-            .await
-            .map_err(ProtocolError::from)?;
+            .await?
+            .into_inner();
 
-        let user_token = res
-            .into_inner()
+        let user_token = exchanged
             .user_token
             .ok_or_else(|| ProtocolError::internal("empty user token in exchange response"))?;
 
@@ -284,20 +358,25 @@ impl Authentication for UcsAuthentication {
         _correlation_id: &str,
     ) -> Result<AuthorizationToken, ProtocolError> {
         super::require_custom_resources(resource_ids)?;
-        let mut client = connect_client(auth_url).await?;
+        let bearer = bearer(authn_token)?;
+        let exchanged = on_shared_channel(auth_url, |channel| async {
+            let request = authorized(
+                ExchangeUserTokenForMultiresourceTokenRequest {
+                    resource_id: resource_ids.iter().map(|id| id.to_string()).collect(),
+                    // Match the OIDC exchange contract: return a token for the authorized
+                    // subset of requested resources and fail only if none are permitted.
+                    allow_partial_resources: true,
+                },
+                &bearer,
+            );
+            Ok(client(channel)
+                .exchange_user_token_for_multiresource_token(request)
+                .await?
+                .into_inner())
+        })
+        .await?;
 
-        let mut request = tonic::Request::new(ExchangeUserTokenForMultiresourceTokenRequest {
-            resource_id: resource_ids.iter().map(|id| id.to_string()).collect(),
-        });
-        set_auth_header(&mut request, authn_token)?;
-
-        let res = client
-            .exchange_user_token_for_multiresource_token(request)
-            .await
-            .map_err(ProtocolError::from)?;
-
-        let token = res
-            .into_inner()
+        let token = exchanged
             .token
             .ok_or_else(|| ProtocolError::internal("empty token in exchange response"))?;
 
@@ -321,21 +400,20 @@ impl UserService for UcsAuthentication {
         user_ids: &[String],
         _correlation_id: &str,
     ) -> Result<Vec<ResolvedUser>, ProtocolError> {
-        let mut client = connect_client(user_url).await?;
+        let bearer = bearer(authz_token)?;
+        let info = on_shared_channel(user_url, |channel| async {
+            let request = authorized(
+                GetUserInfoRequest {
+                    resource_id: resource_id(repository),
+                    user_id: user_ids.to_vec(),
+                },
+                &bearer,
+            );
+            Ok(client(channel).get_user_info(request).await?.into_inner())
+        })
+        .await?;
 
-        let mut request = tonic::Request::new(GetUserInfoRequest {
-            resource_id: resource_id(repository),
-            user_id: user_ids.to_vec(),
-        });
-        set_auth_header(&mut request, authz_token)?;
-
-        let res = client
-            .get_user_info(request)
-            .await
-            .map_err(ProtocolError::from)?;
-
-        Ok(res
-            .into_inner()
+        Ok(info
             .user_info
             .into_iter()
             .map(|u| ResolvedUser {
@@ -353,20 +431,20 @@ impl UserService for UcsAuthentication {
         display_name: &str,
         _correlation_id: &str,
     ) -> Result<Option<ResolvedUser>, ProtocolError> {
-        let mut client = connect_client(user_url).await?;
+        let bearer = bearer(authz_token)?;
+        let found = on_shared_channel(user_url, |channel| async {
+            let request = authorized(
+                GetUserIdRequest {
+                    resource_id: resource_id(repository),
+                    user_display_name: display_name.to_string(),
+                },
+                &bearer,
+            );
+            Ok(client(channel).get_user_id(request).await?.into_inner())
+        })
+        .await?;
 
-        let mut request = tonic::Request::new(GetUserIdRequest {
-            resource_id: resource_id(repository),
-            user_display_name: display_name.to_string(),
-        });
-        set_auth_header(&mut request, authz_token)?;
-
-        let res = client
-            .get_user_id(request)
-            .await
-            .map_err(ProtocolError::from)?;
-
-        Ok(res.into_inner().user_info.map(|u| ResolvedUser {
+        Ok(found.user_info.map(|u| ResolvedUser {
             user_id: u.user_id,
             user_name: u.display_name,
         }))

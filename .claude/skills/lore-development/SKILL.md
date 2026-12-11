@@ -18,7 +18,7 @@ The standards in `docs/developing/code-standards`, indexed in its `README.md`. Y
 - For comments and documentation, read and follow `docs/developing/code-standards/comments.md`.
 - For terms in code, comments, messages and docs, read and follow `docs/glossary.md` and the Lore vocabulary in `docs/developing/doc-standards/canon/language.md`.
 - For the model a change must keep, read the sections of `docs/explanation/system-design.md` for the area it changes.
-- For what the change is reviewed against, read `docs/developing/code-standards/code-review.md`. Its checks apply while writing, not only in review: completeness, concision, performance, re-use and testing.
+- For what the change is reviewed against, read `docs/developing/code-standards/code-review.md`. Its checks apply while writing, not only in review: completeness, concision, performance, reuse and testing.
 
 ## Team workspace
 

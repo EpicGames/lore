@@ -6,7 +6,7 @@ mod exchange;
 mod mode;
 mod oidc;
 mod select;
-pub(crate) mod stub;
+pub(crate) use lore_transport::test_util::auth_stub as stub;
 mod token_only;
 mod ucs_auth;
 mod user_directory;

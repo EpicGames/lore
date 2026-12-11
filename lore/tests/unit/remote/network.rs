@@ -11,20 +11,12 @@ use std::time::Instant;
 
 #[cfg(target_family = "unix")]
 use lore::remote::network::unix::uds_sock_path;
-#[cfg(target_os = "windows")]
-use lore::remote::network::windows::uds_sock_path;
 use lore::remote::network::*;
 
-const TEST_STRING: &str = "ABC";
+use crate::test_util::remove_claim_lock;
+use crate::test_util::socket_name;
 
-/// A socket name unique to one test and one run of this binary.
-///
-/// Kept short because the name joins the temporary directory into an address
-/// that holds 108 bytes. The process suffix keeps two concurrent runs off a
-/// single path, where one would find the other's claim.
-pub(super) fn socket_name(test: &str) -> String {
-    format!("{test}-{}", std::process::id())
-}
+const TEST_STRING: &str = "ABC";
 
 fn run_service(name: &str, ready_signal: Sender<()>) -> String {
     let listener = UdsListener::new(name).unwrap();
@@ -62,15 +54,6 @@ fn run_both(name: &str) -> String {
         client.join().unwrap();
         result
     })
-}
-
-/// Removes the lock file a claim on `name` leaves behind.
-pub(super) fn remove_claim_lock(name: &str) {
-    let mut lock = uds_sock_path(name)
-        .expect("the socket path is known")
-        .into_os_string();
-    lock.push(".lock");
-    let _ = std::fs::remove_file(lock);
 }
 
 #[test]

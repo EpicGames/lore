@@ -262,7 +262,7 @@ typedef enum lore_error_code_t {
   LORE_ERROR_CODE_CANCELLED = 33,
   // Nothing is staged for commit.
   LORE_ERROR_CODE_NOTHING_STAGED = 40,
-  // The branch's latest revision has moved on; sync to bring in its new revisions.
+  // The branch's latest revision has moved on.
   LORE_ERROR_CODE_BRANCH_ADVANCED = 41,
   // The branch history is divergent.
   LORE_ERROR_CODE_DIVERGENT = 42,
@@ -856,10 +856,15 @@ typedef struct lore_branch_multiple_instance_event_data_t {
   struct lore_string_array_t instance_paths;
 } lore_branch_multiple_instance_event_data_t;
 
-// Event data reported when a branch is archived.
+// Event data reported when a branch is archived, or on a dry run would be.
 typedef struct lore_branch_archive_event_data_t {
   // Name of the archived branch.
   struct lore_string_t name;
+  // Set when the archive changes the branch's names in the local store.
+  uint8_t local;
+  // Set when the remote accepted the archive of the branch, or on a dry run holds the branch
+  // live.
+  uint8_t remote;
 } lore_branch_archive_event_data_t;
 
 // Event data reported at the start of a branch listing.
@@ -2009,9 +2014,8 @@ typedef struct lore_link_change_event_data_t {
   enum lore_file_action_t action;
 } lore_link_change_event_data_t;
 
-// Data for an event describing a single link in a repository. Carries the
-// branch identifier rather than its name; a consumer that wants the name
-// resolves it, so listing links costs no branch metadata reads.
+// Data for an event describing a single link in a repository and the branch it
+// reads.
 typedef struct lore_link_entry_event_data_t {
   // Identifier of the repository the link points to.
   lore_repository_id_t link;
@@ -2032,6 +2036,8 @@ typedef struct lore_link_entry_event_data_t {
   struct lore_hash_t revision;
   // Link flags.
   uint32_t flags;
+  // Name of `branch` in the linked repository, empty where it cannot be read.
+  struct lore_string_t branch_name;
 } lore_link_entry_event_data_t;
 
 // Data for an event describing a single link in detail: everything `LinkEntry`
@@ -2039,8 +2045,9 @@ typedef struct lore_link_entry_event_data_t {
 typedef struct lore_link_info_event_data_t {
   // The link as `LinkEntry` reports it.
   struct lore_link_entry_event_data_t entry;
-  // Hash of the remote latest revision of the pinned branch, zero when the
-  // remote was not consulted.
+  // Hash of the remote latest revision of the branch the link reads, zero when
+  // the remote was not consulted. Where the linked repository lacks the branch a
+  // link follows, that is the nearest branch it came from that the repository holds.
   struct lore_hash_t remote_revision;
   // Staged change to the link itself.
   enum lore_link_staged_state_t staged_state;
@@ -4896,7 +4903,7 @@ typedef struct lore_global_args_t {
   uint8_t local;
   // Use only remote data
   uint8_t remote;
-  // Dry run mode, only report what would have been changed and perform no changes to local file system
+  // Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
   uint8_t dry_run;
   // Number of parallel storage connections for bulk data transfer, 0 for the default of 1.
   // At most 10 are opened
@@ -5980,6 +5987,10 @@ typedef struct lore_revision_info_args_t {
   uint8_t delta;
   // Include file metadata entries
   uint8_t metadata;
+  // Repository to read, through this instance; zero, or this instance's own ID, reads this
+  // instance's repository. Another repository's revision that names no branch, or an empty
+  // `revision`, is taken on that repository's default branch
+  struct lore_partition_t repository;
 } lore_revision_info_args_t;
 
 // Arguments for computing file-level differences between two revisions.
@@ -8206,6 +8217,10 @@ void lore_branch_unprotect_async(const struct lore_global_args_t *globals,
 // fails to archive the branch is logged as a warning naming its repository, and the call does
 // not fail for it.
 //
+// With `dry_run` set in `lore_global_args_t`, the call makes the same checks and archives
+// nothing, locally, on the remote, or in a layer or link. It asks the remote whether it holds the
+// branch, and fails where the remote can't answer, as the archive would, without the event.
+//
 // # Events
 //
 // Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -8224,7 +8239,7 @@ void lore_branch_unprotect_async(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted when the branch has been successfully archived |
+// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted once the local archive succeeds, even where the remote then fails, or on a dry run once the local checks pass and the remote has answered; `local` and `remote` tell where the archive reaches the branch |
 int32_t lore_branch_archive(const struct lore_global_args_t *globals,
                             const struct lore_branch_archive_args_t *args,
                             struct lore_event_callback_config_t callback);
@@ -8251,7 +8266,7 @@ int32_t lore_branch_archive(const struct lore_global_args_t *globals,
 //
 // | Tag | Data Type | Description |
 // |-----|-----------|-------------|
-// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted when the branch has been successfully archived |
+// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted once the local archive succeeds, even where the remote then fails, or on a dry run once the local checks pass and the remote has answered; `local` and `remote` tell where the archive reaches the branch |
 void lore_branch_archive_async(const struct lore_global_args_t *globals,
                                const struct lore_branch_archive_args_t *args,
                                struct lore_event_callback_config_t callback);
@@ -9400,7 +9415,8 @@ void lore_file_history_async(const struct lore_global_args_t *globals,
 // may stop reading; the events already delivered stand.
 //
 // A range names its revision and repository, not the revision's metadata. Read
-// the metadata with `lore_revision_info`, once per distinct revision.
+// the metadata with `lore_revision_info`, once per distinct revision and
+// repository, passing the range's `repository` as its `repository`.
 //
 // An error that ends the walk, such as a lost connection to the remote, ends
 // the audit: every line is still delivered, those the walk did not reach with

@@ -16,6 +16,7 @@ use lore_aws::aws::error::ErrorPayload;
 use lore_aws::aws::error::S3ErrorCode;
 use lore_aws::aws::error::ServiceError;
 use lore_aws::aws::error::ServiceErrorCode;
+use lore_aws::aws::error::ThrottlingReason;
 use lore_aws::aws::item::AttributeValue;
 use lore_aws::aws::item::ByteStr;
 use lore_aws::aws::item::Item;
@@ -93,7 +94,15 @@ pub(crate) enum Fault {
     StateDelete,
     /// A keyed read of one association, shed.
     AssociationRead,
+    /// An association write throttled by a partition's limit, with no reason given in the
+    /// endpoint's response.
     AssociationWrite,
+    /// An association write throttled by its partition's limit, which the reason names.
+    AssociationWriteKeyRange,
+    /// An association write throttled by the table's on-demand maximum, which the reason names.
+    AssociationWriteMaxOnDemand,
+    /// An association write the service rejects as malformed.
+    AssociationWriteInvalid,
     AssociationDelete,
     AssociationCount,
     ObjectDelete,
@@ -132,6 +141,11 @@ pub(crate) struct Storage {
     pub(crate) object_reads: usize,
     /// Keyed reads of one state row, failed ones included.
     pub(crate) state_reads: usize,
+    /// Writes of one association, failed ones included.
+    pub(crate) association_writes: usize,
+    /// Moves a hash into a state when an association write is throttled, so an obliteration can
+    /// begin while the write waits to be sent again.
+    pub(crate) state_on_association_throttle: Option<(Hash, FragmentState)>,
     pub(crate) objects: HashMap<Vec<u8>, StoredObject>,
     /// Objects returned by `get_object` exactly once before being removed. Not visible to
     /// `head_object`, so a test can make `head_fragment` fail while `load` still succeeds.
@@ -246,6 +260,40 @@ impl Fake {
     pub(crate) fn failing(&self, fault: Fault) -> bool {
         let mut storage = self.lock();
         storage.faults.contains(&fault) || storage.faults_once.remove(&fault)
+    }
+
+    /// Move `hash` into `state` when an association write is next throttled.
+    pub(crate) fn obliterate_during_association_throttle(&self, hash: Hash, state: FragmentState) {
+        self.lock().state_on_association_throttle = Some((hash, state));
+    }
+
+    /// The failure an association write meets, if one of its faults is set. A throttle also applies
+    /// [`Storage::state_on_association_throttle`].
+    fn association_write_failure(&self) -> Option<DynamoError> {
+        let error = if self.failing(Fault::AssociationWrite) {
+            throughput_exceeded()
+        } else if self.failing(Fault::AssociationWriteKeyRange) {
+            throttled_for(ThrottlingReason::TableWriteKeyRangeThroughputExceeded)
+        } else if self.failing(Fault::AssociationWriteMaxOnDemand) {
+            throttled_for(ThrottlingReason::TableWriteMaxOnDemandThroughputExceeded)
+        } else if self.failing(Fault::AssociationWriteInvalid) {
+            return Some(dynamo_error(
+                DynamoErrorCode::ValidationException,
+                StatusCode::BAD_REQUEST,
+            ));
+        } else {
+            return None;
+        };
+
+        let obliteration = self.lock().state_on_association_throttle.take();
+        if let Some((hash, state)) = obliteration {
+            self.set_state(hash, state);
+        }
+        Some(error)
+    }
+
+    pub(crate) fn association_writes(&self) -> usize {
+        self.lock().association_writes
     }
 
     pub(crate) fn object_reads(&self) -> usize {
@@ -620,8 +668,11 @@ pub(crate) fn wire(fake: &Fake) -> (MockS3Impl, MockDynamoDb) {
 
     let f = fake.clone();
     dynamodb.expect_put_item().returning(move |table, item| {
-        if &**table == FRAGMENTS_TABLE_NAME && f.failing(Fault::AssociationWrite) {
-            return Err(throughput_exceeded());
+        if &**table == FRAGMENTS_TABLE_NAME {
+            f.lock().association_writes += 1;
+            if let Some(error) = f.association_write_failure() {
+                return Err(error);
+            }
         }
 
         let mut storage = f.lock();
@@ -766,7 +817,6 @@ pub(crate) async fn store_with(
     force_write: bool,
     fragment_metadata: bool,
 ) -> Arc<AwsImmutableStore> {
-    let (s3, dynamodb) = wire(fake);
     let mut dynamodb_settings = DynamoDbImmutableStoreSettings::new(
         FRAGMENTS_TABLE_NAME.to_string(),
         FRAGMENT_STATE_TABLE_NAME.to_string(),
@@ -778,6 +828,30 @@ pub(crate) async fn store_with(
             dynamodb_settings.with_fragment_metadata_table(FRAGMENT_STATE_TABLE_NAME.to_string());
     }
 
+    store_from(fake, dynamodb_settings, force_write).await
+}
+
+/// A store that retries an association write throttled by a partition's limit `retries` times.
+pub(crate) async fn store_retrying_association_writes(
+    fake: &Fake,
+    retries: usize,
+) -> Arc<AwsImmutableStore> {
+    let mut dynamodb_settings = DynamoDbImmutableStoreSettings::new(
+        FRAGMENTS_TABLE_NAME.to_string(),
+        FRAGMENT_STATE_TABLE_NAME.to_string(),
+    );
+    dynamodb_settings.timeout_millis = 1;
+    dynamodb_settings.association_throttle_retries = retries;
+
+    store_from(fake, dynamodb_settings, false).await
+}
+
+async fn store_from(
+    fake: &Fake,
+    dynamodb_settings: DynamoDbImmutableStoreSettings,
+    force_write: bool,
+) -> Arc<AwsImmutableStore> {
+    let (s3, dynamodb) = wire(fake);
     let settings = AwsImmutableStoreSettings {
         s3: S3StoreSettings::new(BUCKET.to_string()),
         dynamodb: dynamodb_settings,
@@ -889,6 +963,15 @@ pub(crate) fn throughput_exceeded() -> DynamoError {
     dynamo_error(
         DynamoErrorCode::ProvisionedThroughputExceededException,
         StatusCode::BAD_REQUEST,
+    )
+}
+
+/// A `ThrottlingException` naming `reason`.
+pub(crate) fn throttled_for(reason: ThrottlingReason) -> DynamoError {
+    service_error(
+        DynamoErrorCode::ThrottlingException,
+        StatusCode::BAD_REQUEST,
+        ErrorPayload::ThrottlingReason(reason),
     )
 }
 

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from lore import Lore
 from error_types import (
+    INVALID_ARGUMENTS,
     NO_REMOTE,
     LoreException,
     RepositoryAlreadyExistsError,
@@ -126,6 +127,25 @@ class TestCreate:
         assert listed in repo.repository_list().splitlines(), (
             "an offline delete must leave the repository"
         )
+
+    def test_url_with_a_question_mark_is_refused(self, new_lore_repo):
+        """`repository create`, `info` and `delete` refuse a URL with `?` rather than address
+        the repository named by the part before it."""
+        repo: Lore = new_lore_repo(create_repo=False)
+        url = repo.remote_path + "?draft"
+        with pytest.raises(LoreException) as refused:
+            repo.repository_create(remote_path=url)
+        assert refused.value.returncode == INVALID_ARGUMENTS
+        assert not os.path.isdir(repo.dot_path())
+
+        # Succeeds only because the refused create did not make the repository on the server.
+        repo.repository_create()
+        listed = f"{repo.name} ({repo.get_id()})"
+        for command in [repo.repository_info, repo.repository_delete]:
+            with pytest.raises(LoreException) as refused:
+                command(url)
+            assert refused.value.returncode == INVALID_ARGUMENTS, command.__name__
+        assert listed in repo.repository_list().splitlines()
 
     def test_recreate_by_name(self, new_lore_repo):
         """

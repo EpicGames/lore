@@ -564,9 +564,8 @@ pub async fn create_branch(
     })
 }
 
-/// Links a merge or a branch cascade works on at once. Each pins deserialized revisions of its
-/// linked repository, as a history walk does, or holds a connection to it, so it shares the bound
-/// measured for those.
+/// Per-link work run at once. Each pins deserialized revisions of its linked repository, as a
+/// history walk does, or holds a connection to it, so it shares the bound measured for those.
 #[lore_macro::test_pub]
 pub(crate) const MAX_CONCURRENT_LINK_TASKS: usize =
     crate::revision::DEFAULT_HISTORY_WALK_CONCURRENCY;
@@ -3483,14 +3482,6 @@ pub struct ResolvedLink {
     pub local_node: NodeID,
 }
 
-/// The fields of a link that must be read out of the linked repository, shared
-/// by `link list` and `link info`. The caller supplies what it already holds —
-/// the link context, the link node and the pin.
-pub struct DescribedLink {
-    pub link_state: Arc<State>,
-    pub source_path: RelativePath,
-}
-
 /// Where the working tree materializes the subtree at `source` of a repository.
 #[derive(Clone)]
 pub(crate) struct Mount {
@@ -3607,27 +3598,6 @@ pub(crate) async fn link_remounted(
         link_source_path(link_context.clone(), state_to, to.child),
     )?;
     Ok(from_mount.as_lowercase_str() != to_mount.as_lowercase_str())
-}
-
-/// Reads the pinned state of a linked repository and the path the link exposes
-/// from it.
-pub async fn describe_link(
-    link_context: Arc<RepositoryContext>,
-    signature: Hash,
-    link_node: &Node,
-) -> Result<DescribedLink, LinkError> {
-    let link_state = State::deserialize(link_context.clone(), signature)
-        .await
-        .forward::<LinkError>("Failed deserializing state node block")?;
-
-    let source_path = link_source_path(link_context, &link_state, link_node.child)
-        .await
-        .forward::<LinkError>("Failed resolving link source path")?;
-
-    Ok(DescribedLink {
-        link_state,
-        source_path,
-    })
 }
 
 /// Rejects an incoming mount whose source subtree nests with one `state_target` already holds, or

@@ -150,6 +150,14 @@ impl Replier {
                         Calls::Answered { replies, framed } => (replies, *framed),
                         Calls::Refused => {
                             answered.fetch_add(1, Ordering::SeqCst);
+                            // The call is read before the refusal is written, so that the
+                            // connection closes with none of the client's data unread. Windows
+                            // resets a connection closed with data unread, and the client can
+                            // then fail to read all of the refusal.
+                            let _ = lore::remote::message::blocking_read_message::<
+                                lore::remote::message::MessageToServer,
+                                _,
+                            >(stream.reader());
                             let _ = lore::remote::message::write_refusal(
                                 stream.writer(),
                                 "the Lore service is of another build",
@@ -207,6 +215,99 @@ impl Drop for Replier {
     }
 }
 
+/// A socket name unique to one test and one run of this binary.
+///
+/// Kept short because the name joins the temporary directory into an address
+/// that holds 108 bytes. The process suffix keeps two concurrent runs off a
+/// single path, where one would find the other's claim.
+#[allow(dead_code)]
+pub fn socket_name(test: &str) -> String {
+    format!("{test}-{}", std::process::id())
+}
+
+/// Removes the lock file a claim on `name` leaves behind.
+#[allow(dead_code)]
+pub fn remove_claim_lock(name: &str) {
+    #[cfg(target_family = "unix")]
+    use lore::remote::network::unix::uds_sock_path;
+    #[cfg(target_os = "windows")]
+    use lore::remote::network::windows::uds_sock_path;
+
+    let mut lock = uds_sock_path(name)
+        .expect("the socket path is known")
+        .into_os_string();
+    lock.push(".lock");
+    let _ = std::fs::remove_file(lock);
+}
+
+/// A fake service on a socket of its own. Dropping it stops the service, then removes the
+/// socket's claim lock.
+#[allow(dead_code)]
+pub struct FakeService {
+    socket: String,
+    replier: Option<Replier>,
+}
+
+#[allow(dead_code)]
+impl FakeService {
+    /// Starts a fake service with `listen` on a socket named for `test` by [`socket_name`].
+    pub fn start(test: &str, listen: impl FnOnce(&str) -> Replier) -> FakeService {
+        let socket = socket_name(test);
+        FakeService {
+            replier: Some(listen(&socket)),
+            socket,
+        }
+    }
+
+    /// The name of the socket the service listens on.
+    pub fn socket(&self) -> &str {
+        &self.socket
+    }
+}
+
+impl Drop for FakeService {
+    fn drop(&mut self) {
+        drop(self.replier.take());
+        remove_claim_lock(&self.socket);
+    }
+}
+
+/// Relays a call over a connection to `socket`, with `callback` as its callback, and returns the
+/// call's status. Panics where nothing listens on `socket`, or where the socket hands the call
+/// back, as a socket a move of the external root holds does.
+#[allow(dead_code)]
+pub async fn relay_call(socket: &str, callback: lore::interface::LoreEventCallback) -> i32 {
+    let connection =
+        lore::remote::network::UdsStream::connect(socket).expect("the fake service listens");
+    let relayed = lore::remote::call::run_service_call(
+        Some(connection),
+        lore_revision::interface::LoreGlobalArgs::default(),
+        lore::shared_store::LoreSharedStoreListArgs::default().into(),
+        callback,
+    )
+    .await;
+    let lore::remote::call::Relayed::Ran(status) = relayed else {
+        panic!("{socket}: the call is handed back");
+    };
+    status
+}
+
+/// The bytes a service writes for `messages`, one frame each.
+#[allow(dead_code)]
+pub fn framed(
+    messages: &[lore::remote::message::MessageToClient<&lore_revision::event::LoreEvent>],
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for message in messages {
+        lore::remote::message::write_payload(
+            &mut bytes,
+            &lore::remote::message::encode_message(message),
+        )
+        .expect("frame the message");
+    }
+    bytes
+}
+
 /// Registers the shared stores in `stores`, directories that hold a `shared_store` directory, in
 /// the registry of the global directory `global`.
 #[allow(dead_code)]
@@ -247,4 +348,64 @@ pub async fn hold_store(store: &std::path::Path) -> lore_base::fs::lock::FSLock 
 #[allow(dead_code)]
 pub fn listed_path(store: &std::path::Path) -> String {
     lore_revision::util::path::clean(store.display().to_string())
+}
+
+/// An event a callback received, reduced to what a caller reads from it. It is a `Complete`, an
+/// `End`, or an event of another kind after the first `End`.
+#[allow(dead_code)]
+#[derive(Debug, PartialEq)]
+pub enum Delivered {
+    Complete {
+        status: i32,
+        error_code: i32,
+        has_message: bool,
+        has_trace: bool,
+    },
+    End,
+    AfterEnd,
+}
+
+/// Reduces the events a callback receives, given in the order it receives them, to
+/// [`Delivered`].
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct Classifier {
+    ended: bool,
+}
+
+#[allow(dead_code)]
+impl Classifier {
+    /// `event` as a [`Delivered`], where `event` is a `Complete`, an `End`, or an event after the
+    /// first `End` given to this classifier. `None` for any other event.
+    pub fn classify(&mut self, event: &lore_revision::event::LoreEvent) -> Option<Delivered> {
+        use lore_revision::event::LoreEvent;
+        let delivered = match event {
+            LoreEvent::Complete(data) => Delivered::Complete {
+                status: data.status,
+                error_code: data.error.error_code,
+                has_message: !data.error.message.is_empty(),
+                has_trace: !data.error.trace_locations.as_slice().is_empty(),
+            },
+            LoreEvent::End(_) => Delivered::End,
+            _ if self.ended => Delivered::AfterEnd,
+            _ => return None,
+        };
+        self.ended |= delivered == Delivered::End;
+        Some(delivered)
+    }
+}
+
+/// What a call that failed with `code` delivers: one `Complete` carrying the code and the detail,
+/// then `End`.
+#[allow(dead_code)]
+pub fn failed_with(code: i32) -> [Delivered; 2] {
+    [
+        Delivered::Complete {
+            status: code,
+            error_code: code,
+            has_message: true,
+            has_trace: true,
+        },
+        Delivered::End,
+    ]
 }

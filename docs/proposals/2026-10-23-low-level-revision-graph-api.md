@@ -6,7 +6,7 @@ authors:
 status: Accepted
 created: 2026-10-23
 updated: 2026-11-23
-discussion: change-request/994
+discussion:
 ---
 
 # Low-level revision graph API
@@ -627,7 +627,7 @@ These verbs are likely candidates, though this proposal proposes none of them:
     - A `lore branch push` or `lore_branch_push` whose read of the remote record of a branch it plans fails, other than because the remote doesn't hold the branch, now fails with that read's error, such as `Disconnected` or `NotAuthenticated`, before it uploads anything. The branch is the one pushed, a branch it was created from, or a layer's or linked repository's branch. Today the push takes such a branch as absent: it tries to create it on the remote, or walks its history as history the remote lacks.
     - A file-system push or sync whose ancestry walk has no remote to ask now fails with `RevisionNotFound`, naming the revision it couldn't read, where today the walk loops until a remote answers. A request the remote fails stops that line of the walk, and a walk that can then get no further fails with the remote's error, such as `Disconnected` or `NotAuthenticated`, where today a failed request reads as the end of the line. A revision lookup whose walk fails either way falls back to the local latest, as it already does on any walk error, instead of looping.
     - A call that gets an `UNAUTHENTICATED` status from Lore Server now reports `NotAuthenticated` instead of `Internal`, and the client treats the status as a refusal: it doesn't retry a failed storage session start with the same credentials (`lore-transport/src/connection.rs:350`), and a refused connect leaves the reconnect back-off (`lore-revision/src/protocol.rs:239`).
-    - A storage query, fragment verification or mutable-store request, and a notification subscription, that Lore Server refuses as `UNAUTHENTICATED` or `PERMISSION_DENIED` now report `NotAuthenticated` or `NotAuthorized` instead of `Internal`, and a refused subscription fails at once where today a `PERMISSION_DENIED` one is retried. This refusal mapping shipped with change-request/1151.
+    - A storage query, fragment verification or mutable-store request, and a notification subscription, that Lore Server refuses as `UNAUTHENTICATED` or `PERMISSION_DENIED` now report `NotAuthenticated` or `NotAuthorized` instead of `Internal`, and a refused subscription fails at once where today a `PERMISSION_DENIED` one is retried. This refusal mapping has already shipped.
   - **Unchanged:** No existing signature or event changes, no existing failure changes its code beyond the behavior changes above, and the CLI gains no commands.
 - **Rust crate API** — Additive. The `lore` crate gains the `lore::revision_graph` module. Internal crates change in ways no public signature shows:
   - `ReadOptions` in `lore-storage` gains two fields, one for the verbs' reads at the remote and one for their reads in the local store.
@@ -670,7 +670,7 @@ These verbs are likely candidates, though this proposal proposes none of them:
 
 ## Migration Plan
 
-Six changes break callers, one of them the refusal mapping, which shipped with change-request/1151. Lore Server and its clients upgrade in either order, and no migration rewrites stored data.
+Six changes break callers, one of them the refusal mapping, which has already shipped. Lore Server and its clients upgrade in either order, and no migration rewrites stored data.
 
 | Client | Lore Server | Push to an archived branch | Archive keys | Push onto a moved remote latest |
 | --- | --- | --- | --- | --- |
@@ -831,7 +831,7 @@ Amendments land here. An amendment that adds a verb follows "Extending the surfa
 
 ### Amendment (2026-11-13): Branch metadata get and set
 
-**Status:** Accepted. Proposed and accepted in change-request/1286, which implements the verbs.
+**Status:** Accepted.
 
 This amendment adds the candidate "Reading and editing branch metadata and protection." The two verbs are stateless, take `(store, repository)`, use RPCs and mutable keys that exist today, and leave Lore Server's behavior and the trust model unchanged. Accepting the amendment also accepts three changes to this proposal, which "Extending the surface" would otherwise send to a new proposal:
 
@@ -950,19 +950,19 @@ No release has shipped the read verbs: they joined `main` after v0.14.0, the lat
 
 ### Amendment (2026-11-20): Publishing merge revisions
 
-**Status:** Accepted. Proposed and accepted in change-request/1400, with the revision tree proposal's amendment that gives `lore_revision_tree_commit` a second parent.
+**Status:** Accepted, together with the revision tree proposal's amendment that gives `lore_revision_tree_commit` a second parent.
 
 This amendment adds no verb. "Branch push" states that a push publishes the second-parent line of a merge revision, and the Non-Goal "Changing the revision tree API" points at the revision tree proposal's amendment.
 
 ### Amendment (2026-11-22): Clearing a divergent status at the local latest
 
-**Status:** Accepted. Proposed and accepted in change-request/1450, which implements it.
+**Status:** Accepted.
 
 This amendment adds no verb. "Branch sync" states that a sync whose target is the local latest, which the remote confirms on its history line for the branch, clears a divergent latest status.
 
 ### Amendment (2026-11-23): Leaving out registrations the local store can't read
 
-**Status:** Draft. Proposed in change-request/1460, which implements it.
+**Status:** Draft.
 
 This amendment adds no verb. "Local current", the instance record under "Record types", "Instances on the branch" under "Branch archive", the `DeleteCurrent` row and "Instances on a branch" under "Changes beneath the verbs" state that the verbs leave out a registration whose blob the local store can't read, with a `LORE_EVENT_LOG` warning, rather than fail the call, and that such a registration never makes `branch_archive` refuse. The verbs leave out the registrations `lore repository instance list` leaves out, with the same warnings, so one registration the local store can't read no longer fails `branch_resolve`, `branch_list`, a local `branch_sync` with an all-zero target, or `branch_archive`. "Risks" gains the archive of a branch such an instance stands on. Accepting the amendment also accepts a change to "Locations" under "Conventions", which "Extending the surface" would otherwise send to a new proposal: a registration blob the local store can't read doesn't fail the location.
 

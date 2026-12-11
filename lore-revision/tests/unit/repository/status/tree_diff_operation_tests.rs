@@ -46,6 +46,7 @@ async fn operations_begun(plan: TreeDiffPlan) -> (usize, Vec<bool>) {
                 &Arc::new(Vec::new()),
                 &Arc::new(StatusSummaryStats::default()),
                 plan,
+                Default::default(),
             )
             .await
             .expect("The diff succeeded");
@@ -278,6 +279,7 @@ async fn a_failed_scan_still_discards_what_the_other_scans_found_stale() {
                     scan: true,
                     scan_asked: true,
                 },
+                Default::default(),
             )
             .await;
             assert!(scanned.is_err(), "the failing scan fails the run");

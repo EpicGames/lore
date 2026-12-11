@@ -3432,10 +3432,10 @@ fn view_excluding(globs: &[&str]) -> lore_revision::filter::Filter {
     filter
 }
 
-/// The provider over a fresh rebuild of `instance` under a view excluding `globs`.
+/// The provider over a fresh rebuild of `instance` under a view of `globs`, each excluding, or
+/// re-including where it starts with `!`.
 async fn viewed_provider(instance: &Instance, globs: &[&str]) -> Arc<FuseFilesystem> {
     use fuse_fixture::RepositoryContextCreationArgsExt as _;
-    let filter = view_excluding(globs);
     let viewed = Arc::new(lore_revision::repository::RepositoryContext::new(
         fuse_fixture::default_repository_creation_args(
             instance.fixture.immutable.clone(),
@@ -3444,7 +3444,7 @@ async fn viewed_provider(instance: &Instance, globs: &[&str]) -> Arc<FuseFilesys
         .with_path(&instance.fixture.path)
         .with_id(instance.fixture.repository.id)
         .with_instance_id(instance.fixture.repository.instance_id)
-        .with_filter(Arc::new(filter)),
+        .with_filter(Arc::new(crate::helper::test_filter(&[], globs))),
     ));
     FuseFilesystem::new_writable(
         viewed,
@@ -24047,6 +24047,310 @@ async fn instance_writes_racing_to_make_their_directory(writes: usize) {
         .await;
 }
 
+/// The example view of a virtual instance: `a/b` named, `a/c/file.txt` named, `.bat` files below
+/// `a` kept.
+const EXAMPLE_VIEW: &[&str] = &["**", "!/a/**/*.bat", "!/a/b/", "!/a/c/file.txt"];
+
+/// The files of the tree the example view lists: `a/d` holds only what the view excludes.
+const EXAMPLE_FILES: &[(&str, &[u8])] = &[
+    ("a/b/x.txt", b"x"),
+    ("a/c/file.txt", b"f"),
+    ("a/c/other.txt", b"o"),
+    ("a/d/some.thing", b"s"),
+    ("a/e/f/deep.bat", b"d"),
+    ("top.txt", b"t"),
+];
+
+/// Whether READDIR of `dir` lists `name`, as READDIRPLUS does.
+async fn lists(fs: &FuseFilesystem, dir: u64, name: &str) -> bool {
+    let names = listed(fs, dir).await;
+    assert_eq!(
+        listed_plus(fs, dir).await,
+        names,
+        "READDIRPLUS lists what READDIR does"
+    );
+    names.iter().any(|listed| listed == name)
+}
+
+/// The names READDIRPLUS of `dir` lists, sorted, as [`listed`] gives READDIR's.
+async fn listed_plus(fs: &FuseFilesystem, dir: u64) -> Vec<String> {
+    let fh = fs.opendir(&request(), dir).expect("opendir").fh;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut writer = lore_fuse::codec::dirent::DirentWriter::new(&mut buffer);
+    fs.readdirplus(&request(), dir, fh, 0, &mut writer)
+        .await
+        .expect("readdirplus");
+    let used = writer.finish();
+    fs.releasedir(dir, fh);
+    let mut names: Vec<String> = crate::fs::fuse::fuse_test_util::dirents(&buffer[..used], true)
+        .map(|entry| String::from_utf8_lossy(entry.name).into_owned())
+        .filter(|name| name != "." && name != "..")
+        .collect();
+    names.sort();
+    names
+}
+
+/// The directory inodes whose cached listing the provider told the kernel to drop.
+#[derive(Default)]
+struct DroppedListings(parking_lot::Mutex<Vec<u64>>);
+
+impl lore_revision::fs::fuse::swap::NotificationSink for DroppedListings {
+    fn inval_inode(&self, ino: u64) {
+        self.0.lock().push(ino);
+    }
+
+    fn inval_entry(&self, _parent: u64, _name: &[u8]) {}
+}
+
+impl DroppedListings {
+    /// Whether the kernel is told to drop what it cached of `dir`, waiting up to five seconds
+    /// for the notification thread.
+    async fn dropped(&self, dir: u64) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < until {
+            if self.0.lock().contains(&dir) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        false
+    }
+}
+
+/// [`viewed_provider`], with what it tells the kernel to drop recorded.
+async fn viewed_recording(
+    instance: &Instance,
+    globs: &[&str],
+) -> (Arc<FuseFilesystem>, Arc<DroppedListings>) {
+    let fs = viewed_provider(instance, globs).await;
+    let dropped = Arc::new(DroppedListings::default());
+    fs.set_notifications(dropped.clone())
+        .expect("notification thread");
+    (fs, dropped)
+}
+
+/// Whether OPENDIR of `dir` lets the kernel keep what it cached of the directory's listing.
+fn keeps_cache(fs: &FuseFilesystem, dir: u64) -> bool {
+    let open = fs.opendir(&request(), dir).expect("opendir");
+    fs.releasedir(dir, open.fh);
+    open.flags & lore_fuse::abi::file::open_flags::KEEP_CACHE != 0
+}
+
+/// Under the example view, `a/d` is left out of READDIR of `a` until a kept file is written below
+/// it, then listed, and still listed once the commit has taken the file. OPENDIR of `a` lets the
+/// kernel serve a second `ls` from its cache, which the first write below `a/d` drops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_file_written_below_a_hidden_directory_lists_it() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let (fs, dropped) = viewed_recording(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            assert!(!lists(&fs, a, "d").await, "a/d holds nothing kept");
+            assert!(keeps_cache(&fs, a), "a second ls of a is the kernel's");
+
+            let d = lookup(&fs, a, "d").await.expect("a/d is found by name");
+            let x = fs
+                .mkdir(&request(), d, b"x", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("mkdir")
+                .ino;
+            create_with(&fs, x, "new.bat", b"n").await;
+            assert!(dropped.dropped(a).await, "the kernel lists a again");
+            assert!(lists(&fs, a, "d").await, "a/d holds a local change");
+
+            commit_through(&instance, &fs, false)
+                .await
+                .expect("commit the file");
+            assert!(lists(&fs, a, "d").await, "a/d holds a kept file");
+        })
+        .await;
+}
+
+/// A directory made under the hidden `a/d` lists `a/d`, which holds a local change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_made_under_a_hidden_directory_lists_it() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let (fs, dropped) = viewed_recording(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            assert!(!lists(&fs, a, "d").await);
+            assert!(keeps_cache(&fs, a));
+
+            let d = lookup(&fs, a, "d").await.expect("a/d");
+            fs.mkdir(&request(), d, b"made", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("mkdir");
+            assert!(dropped.dropped(a).await, "the kernel lists a again");
+
+            assert!(lists(&fs, a, "d").await);
+            assert!(lists(&fs, d, "made").await);
+        })
+        .await;
+}
+
+/// A directory made under the hidden `a/d`, with no notification thread to tell the kernel to drop
+/// its listing of `a`, leaves `a`'s inode recording that its listing answered a row with no answer
+/// recorded, so OPENDIR of `a` lets the kernel keep no listing of it, whenever the kernel is told.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_below_a_hidden_directory_keeps_opendir_from_keeping_the_parent_listing() {
+    use lore_revision::fs::fuse::inode::listed;
+
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            assert!(!lists(&fs, a, "d").await);
+            assert!(
+                keeps_cache(&fs, a),
+                "every answer of a's listing is recorded"
+            );
+
+            let d = lookup(&fs, a, "d").await.expect("a/d");
+            fs.mkdir(&request(), d, b"made", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("mkdir");
+            let bits = fs
+                .inodes()
+                .get(a)
+                .expect("a's inode")
+                .listed
+                .load(std::sync::atomic::Ordering::Acquire);
+            assert_ne!(bits & listed::UNRECORDED, 0, "{bits:#b}");
+            assert!(!keeps_cache(&fs, a), "the kernel lists a again");
+            assert!(lists(&fs, a, "d").await);
+            assert!(
+                keeps_cache(&fs, a),
+                "the next listing of a records every answer"
+            );
+        })
+        .await;
+}
+
+/// [`a_write_below_a_hidden_directory_keeps_opendir_from_keeping_the_parent_listing`] with a second
+/// write below `a/d`, which finds no answer recorded for it: OPENDIR of `a` still lets the kernel
+/// keep no listing of it, as `mkdir -p a/d/made/deeper` makes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_write_below_a_hidden_directory_keeps_opendir_from_keeping_the_parent_listing() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            assert!(!lists(&fs, a, "d").await);
+            assert!(
+                keeps_cache(&fs, a),
+                "every answer of a's listing is recorded"
+            );
+
+            let d = lookup(&fs, a, "d").await.expect("a/d");
+            let made = fs
+                .mkdir(&request(), d, b"made", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("mkdir a/d/made")
+                .ino;
+            fs.mkdir(&request(), made, b"deeper", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("mkdir a/d/made/deeper");
+            assert!(!keeps_cache(&fs, a), "the kernel lists a again");
+            assert!(lists(&fs, a, "d").await);
+        })
+        .await;
+}
+
+/// A kept file renamed into the hidden `a/d` lists `a/d`, before and after the commit takes the
+/// rename.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_file_renamed_into_a_hidden_directory_lists_it() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let (fs, dropped) = viewed_recording(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            assert!(!lists(&fs, a, "d").await);
+            assert!(keeps_cache(&fs, a));
+
+            let d = lookup(&fs, a, "d").await.expect("a/d");
+            let e = lookup(&fs, a, "e").await.expect("a/e");
+            let f = lookup(&fs, e, "f").await.expect("a/e/f");
+            fs.rename(&request(), f, b"deep.bat", d, b"deep.bat", 0)
+                .await
+                .expect("rename");
+            assert!(dropped.dropped(a).await, "the kernel lists a again");
+            assert!(lists(&fs, a, "d").await, "a/d holds a local change");
+
+            commit_through(&instance, &fs, false)
+                .await
+                .expect("commit the rename");
+            assert!(lists(&fs, a, "d").await, "a/d holds a kept file");
+            assert!(!lists(&fs, a, "e").await, "a/e holds nothing kept");
+        })
+        .await;
+}
+
+/// `a/e`, listed for the kept file below it, removed and made again under its name holding only
+/// a file the view excludes, is left out of READDIR once the commit takes it, as a plain instance
+/// of that revision doesn't create it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_removed_and_made_again_is_decided_again() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            assert!(lists(&fs, a, "e").await, "a/e holds a kept file");
+            assert!(
+                keeps_cache(&fs, a),
+                "a's own changes drop what the kernel cached of it"
+            );
+
+            let e = lookup(&fs, a, "e").await.expect("a/e");
+            let f = lookup(&fs, e, "f").await.expect("a/e/f");
+            fs.unlink(&request(), f, b"deep.bat").await.expect("unlink");
+            fs.rmdir(&request(), e, b"f").await.expect("rmdir a/e/f");
+            fs.rmdir(&request(), a, b"e").await.expect("rmdir a/e");
+            let e = fs
+                .mkdir(&request(), a, b"e", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("mkdir")
+                .ino;
+            create_with(&fs, e, "note.txt", b"n").await;
+            assert!(lists(&fs, a, "e").await, "a/e holds a local change");
+
+            commit_through(&instance, &fs, false)
+                .await
+                .expect("commit the directory");
+            assert!(!lists(&fs, a, "e").await, "a/e holds nothing kept");
+        })
+        .await;
+}
+
+/// An empty directory made under `a`, where the example view excludes it, is listed while it
+/// holds a local change, and left out of READDIR once the commit takes it, as a plain instance
+/// doesn't create an empty directory the view excludes. LOOKUP still finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_directory_the_view_excludes_is_left_out_once_committed() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            fs.mkdir(&request(), a, b"g", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("mkdir");
+            assert!(lists(&fs, a, "g").await, "a/g holds a local change");
+
+            commit_through(&instance, &fs, false)
+                .await
+                .expect("commit the directory");
+            assert!(!lists(&fs, a, "g").await, "a/g is empty and excluded");
+            assert!(lookup(&fs, a, "g").await.is_ok(), "LOOKUP finds a/g");
+        })
+        .await;
+}
+
 /// Attaches a link named `name` below `parent` in the provider's filesystem State, as a sync
 /// bringing a revision that holds one leaves it.
 async fn attach_link(fs: &FuseFilesystem, instance: &Instance, parent: NodeID, name: &str) {
@@ -25659,6 +25963,222 @@ async fn a_remount_leaves_local_changes_where_a_staged_link_would_stand() {
                 .await
                 .expect("the local file stays served");
             assert_eq!(lookup(&fs, vendor, "l.txt").await, Err(Errno::ENOENT));
+        })
+        .await;
+}
+
+/// `a/e`, listed for the kept file below it, removed and made again holding only `note.txt`,
+/// which the example view excludes: the commit that takes it has the kernel drop its cached
+/// listing of `a`, whose next READDIR leaves `a/e` out, as a plain instance of that revision
+/// doesn't create it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_hiding_a_directory_made_again_drops_its_parent_listing() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let (fs, dropped) = viewed_recording(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            let e = lookup(&fs, a, "e").await.expect("a/e");
+            let f = lookup(&fs, e, "f").await.expect("a/e/f");
+            fs.unlink(&request(), f, b"deep.bat").await.expect("unlink");
+            fs.rmdir(&request(), e, b"f").await.expect("rmdir a/e/f");
+            fs.rmdir(&request(), a, b"e").await.expect("rmdir a/e");
+            let e = fs
+                .mkdir(&request(), a, b"e", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("mkdir")
+                .ino;
+            create_with(&fs, e, "note.txt", b"n").await;
+            assert!(lists(&fs, a, "e").await, "a/e holds a local change");
+            assert!(keeps_cache(&fs, a), "the kernel keeps what it lists of a");
+
+            commit_through(&instance, &fs, false)
+                .await
+                .expect("commit the directory");
+            assert!(dropped.dropped(a).await, "the kernel lists a again");
+            assert!(!lists(&fs, a, "e").await, "a/e holds nothing kept");
+        })
+        .await;
+}
+
+/// How many times the kernel is told to drop what it cached of `dir`.
+fn times_dropped(dropped: &DroppedListings, dir: u64) -> usize {
+    dropped.0.lock().iter().filter(|&&ino| ino == dir).count()
+}
+
+/// Under the example view, OPENDIR of `a` lets the kernel keep its listing after the provider
+/// dropped the listing it answered from, as the cache drops one to stay within its budget: the
+/// first write below the hidden `a/d` finds no listing of `a` and drops the kernel's, as READDIR
+/// served it with rows left to what lies below them, and the next `ls` of `a` lists `a/d`. A
+/// second write drops nothing more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_the_provider_dropped_is_listed_again() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let (fs, dropped) = viewed_recording(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            assert!(!lists(&fs, a, "d").await, "a/d holds nothing kept");
+
+            fs.served()
+                .listings
+                .remove(node_at(&instance, &fs, "a").await);
+            assert!(keeps_cache(&fs, a), "a second ls of a is the kernel's");
+            let d = lookup(&fs, a, "d").await.expect("a/d");
+            let made = fs
+                .mkdir(&request(), d, b"made", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("mkdir")
+                .ino;
+            assert!(dropped.dropped(a).await, "the kernel lists a again");
+            create_with(&fs, made, "inner.thing", b"i").await;
+            assert_eq!(times_dropped(&dropped, a), 1, "once");
+            assert!(lists(&fs, a, "d").await, "a/d holds a local change");
+        })
+        .await;
+}
+
+/// [`a_commit_hiding_a_directory_made_again_drops_its_parent_listing`], staged first, then
+/// committed over a listing cache whose budget drops each listing as it is cached, as a commit
+/// over a large tree can drop the listings it reads: the commit finds no listing of `a` and drops
+/// the kernel's, as READDIR served it with `a/e` left to what lies below it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_drops_the_kernel_listing_the_provider_dropped() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let (fs, dropped) = viewed_recording(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            let e = lookup(&fs, a, "e").await.expect("a/e");
+            let f = lookup(&fs, e, "f").await.expect("a/e/f");
+            fs.unlink(&request(), f, b"deep.bat").await.expect("unlink");
+            fs.rmdir(&request(), e, b"f").await.expect("rmdir a/e/f");
+            fs.rmdir(&request(), a, b"e").await.expect("rmdir a/e");
+            let e = fs
+                .mkdir(&request(), a, b"e", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("mkdir")
+                .ino;
+            create_with(&fs, e, "note.txt", b"n").await;
+            stage_through(&instance, &fs)
+                .await
+                .expect("stage the directory");
+            assert!(lists(&fs, a, "e").await, "a/e holds a local change");
+
+            let served = fs.served();
+            fs.publish(
+                served.state.clone(),
+                served.repository.clone(),
+                Some(Arc::new(
+                    lore_revision::fs::fuse::listing_cache::ListingCache::new(1, 1),
+                )),
+                None,
+            );
+            dropped.0.lock().clear();
+            let token =
+                lore_revision::repository::RepositoryWriteToken::acquire(&instance.fixture.path)
+                    .await;
+            commit_staged_in(
+                instance.command_context(&fs, Some(token.share())),
+                &token,
+                false,
+            )
+            .await
+            .expect("commit the directory");
+            assert!(dropped.dropped(a).await, "the kernel lists a again");
+            assert!(!lists(&fs, a, "e").await, "a/e holds nothing kept");
+        })
+        .await;
+}
+
+/// With no view, and under a view that excludes nothing, READDIR records nothing on a directory's
+/// inode, so OPENDIR lets the kernel keep every listing and no write below drops one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_that_decides_nothing_records_nothing_on_the_inode() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            for view in [&[][..], &["!x.txt"][..]] {
+                let fs = viewed_provider(&instance, view).await;
+                let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+                assert!(lists(&fs, a, "b").await, "{view:?}");
+                let listed = fs
+                    .inodes()
+                    .get(a)
+                    .expect("a's inode")
+                    .listed
+                    .load(std::sync::atomic::Ordering::Acquire);
+                assert_eq!(listed, 0, "{view:?}");
+                assert!(keeps_cache(&fs, a), "{view:?}");
+            }
+        })
+        .await;
+}
+
+/// Under the example view, removing `a/d/s`, which holds only what the view excludes, leaves the
+/// hidden `a/d` holding a local change: the kernel drops its listing of `a`, whose next READDIR
+/// lists `a/d`. An UNLINK below `a/d` finds no file, as each the view leaves there is excluded,
+/// and leaves `a/d` hidden.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_removed_below_a_hidden_directory_lists_it() {
+    let files: Vec<(&str, &[u8])> = EXAMPLE_FILES
+        .iter()
+        .copied()
+        .chain([("a/d/s/inner.thing", &b"i"[..])])
+        .collect();
+    let instance = Instance::new(&files).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let (fs, dropped) = viewed_recording(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            assert!(!lists(&fs, a, "d").await, "a/d holds nothing kept");
+            assert!(keeps_cache(&fs, a));
+
+            let d = lookup(&fs, a, "d").await.expect("a/d");
+            assert_eq!(
+                fs.unlink(&request(), d, b"some.thing").await,
+                Err(Errno::ENOENT),
+                "the view excludes a/d/some.thing"
+            );
+            assert!(!lists(&fs, a, "d").await, "a/d still holds nothing kept");
+
+            fs.rmdir(&request(), d, b"s").await.expect("rmdir a/d/s");
+            assert!(dropped.dropped(a).await, "the kernel lists a again");
+            assert!(lists(&fs, a, "d").await, "a/d holds a local change");
+        })
+        .await;
+}
+
+/// Under the example view, a file created in the hidden `a/d` lists it, and renaming that file
+/// out to `a/b` keeps it listed: a plain instance keeps a directory a rename empties, and `a/d`
+/// still holds a local change.
+#[tokio::test(flavor = "multi_thread")]
+async fn renaming_the_last_local_file_out_of_a_hidden_directory_keeps_it_listed() {
+    let instance = Instance::new(EXAMPLE_FILES).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let (fs, _dropped) = viewed_recording(&instance, EXAMPLE_VIEW).await;
+            let a = lookup(&fs, ROOT_INO, "a").await.expect("a");
+            assert!(!lists(&fs, a, "d").await, "a/d holds nothing kept");
+            let d = lookup(&fs, a, "d").await.expect("a/d");
+            let b = lookup(&fs, a, "b").await.expect("a/b");
+            fs.create(
+                &request(),
+                d,
+                b"new.txt",
+                libc::S_IFREG | 0o644,
+                0o022,
+                CREATE_FLAGS,
+            )
+            .await
+            .expect("create a/d/new.txt");
+            assert!(lists(&fs, a, "d").await, "a/d holds a local file");
+
+            fs.rename(&request(), d, b"new.txt", b, b"new.txt", 0)
+                .await
+                .expect("rename a/d/new.txt to a/b/new.txt");
+            assert!(lists(&fs, b, "new.txt").await, "the file moved to a/b");
+            assert!(lists(&fs, a, "d").await, "a/d still holds a local change");
         })
         .await;
 }

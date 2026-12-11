@@ -36,10 +36,25 @@ use zerocopy::IntoBytes;
 use zerocopy::KnownLayout;
 
 use crate::error::AddressNotFound;
+use crate::error::InvalidArguments;
 use crate::error::PayloadNotFound;
 
 /// Alias: a repository is identified by a `Partition`.
 pub type RepositoryId = Partition;
+
+/// The repository ID `text` names in hex. The zero ID names no repository, so it fails as text
+/// that isn't an ID does.
+pub fn parse_repository_id(text: &str) -> Result<RepositoryId, InvalidArguments> {
+    match RepositoryId::from_str(text) {
+        Ok(id) if !id.is_zero() => Ok(id),
+        Ok(_zero) => Err(InvalidArguments {
+            reason: "the zero repository ID names no repository".to_string(),
+        }),
+        Err(err) => Err(InvalidArguments {
+            reason: format!("invalid repository ID {text:?}: {err}"),
+        }),
+    }
+}
 
 /// Alias: a branch is identified by a `Context`.
 pub type BranchId = Context;

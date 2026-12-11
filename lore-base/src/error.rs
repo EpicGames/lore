@@ -58,6 +58,7 @@
 //! A type's name is its enumerator's name in `lore.h`, so a type keeps its name as it keeps
 //! its code.
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::fmt;
 
@@ -259,9 +260,18 @@ pub struct Cancelled;
 pub struct NothingStaged;
 
 #[derive(Debug, Clone, Error, FfiError)]
-#[error("The branch's latest revision has moved on; sync to bring in its new revisions")]
+#[error("The branch's latest revision has moved on; {reason}")]
 #[ffi_code(41)]
-pub struct BranchAdvanced;
+pub struct BranchAdvanced {
+    pub reason: Cow<'static, str>,
+}
+
+impl BranchAdvanced {
+    /// A branch whose new revisions a sync brings in.
+    pub const SYNC: Self = Self {
+        reason: Cow::Borrowed("sync to bring in its new revisions"),
+    };
+}
 
 #[derive(Debug, Clone, Error, FfiError)]
 #[error("Branch history is divergent")]
@@ -676,7 +686,7 @@ pub enum LoreErrorCode {
     Cancelled = 33,
     /// Nothing is staged for commit.
     NothingStaged = 40,
-    /// The branch's latest revision has moved on; sync to bring in its new revisions.
+    /// The branch's latest revision has moved on.
     BranchAdvanced = 41,
     /// The branch history is divergent.
     Divergent = 42,

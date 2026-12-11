@@ -886,6 +886,10 @@ pub type LoreBranchArchiveArgs = crate::branch::LoreBranchArchiveArgs;
 /// fails to archive the branch is logged as a warning naming its repository, and the call does
 /// not fail for it.
 ///
+/// With `dry_run` set in `lore_global_args_t`, the call makes the same checks and archives
+/// nothing, locally, on the remote, or in a layer or link. It asks the remote whether it holds the
+/// branch, and fails where the remote can't answer, as the archive would, without the event.
+///
 /// # Events
 ///
 /// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
@@ -904,7 +908,7 @@ pub type LoreBranchArchiveArgs = crate::branch::LoreBranchArchiveArgs;
 ///
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
-/// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted when the branch has been successfully archived |
+/// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted once the local archive succeeds, even where the remote then fails, or on a dry run once the local checks pass and the remote has answered; `local` and `remote` tell where the archive reaches the branch |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_branch_archive(
     globals: &LoreGlobalArgs,
@@ -936,7 +940,7 @@ pub extern "C" fn lore_branch_archive(
 ///
 /// | Tag | Data Type | Description |
 /// |-----|-----------|-------------|
-/// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted when the branch has been successfully archived |
+/// | `LORE_EVENT_BRANCH_ARCHIVE` | `lore_branch_archive_event_data_t` | Emitted once the local archive succeeds, even where the remote then fails, or on a dry run once the local checks pass and the remote has answered; `local` and `remote` tell where the archive reaches the branch |
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_branch_archive_async(
     globals: &LoreGlobalArgs,
@@ -2349,7 +2353,8 @@ pub type LoreFileAuditArgs = crate::file::LoreFileAuditArgs;
 /// may stop reading; the events already delivered stand.
 ///
 /// A range names its revision and repository, not the revision's metadata. Read
-/// the metadata with `lore_revision_info`, once per distinct revision.
+/// the metadata with `lore_revision_info`, once per distinct revision and
+/// repository, passing the range's `repository` as its `repository`.
 ///
 /// An error that ends the walk, such as a lost connection to the remote, ends
 /// the audit: every line is still delivered, those the walk did not reach with

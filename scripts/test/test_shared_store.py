@@ -434,6 +434,31 @@ def test_shared_store_remote_mismatch_rejected(new_lore_repo, scratch_dir):
         repo.status()
 
 
+@pytest.mark.own_vfs("asserts what an ordinary instance's Lore directory holds")
+@pytest.mark.smoke
+def test_create_over_a_shared_store_of_another_remote_is_refused(
+    new_lore_repo, scratch_dir
+):
+    """A create over a shared store whose config names another remote fails with
+    `WrongSharedStoreRemote`, after it has written the instance's `id`, `instance` and
+    `records` in the Lore directory at its path."""
+    base = str(scratch_dir("other_remote"))
+    first: Lore = new_lore_repo(create_repo=False)
+    first.repository_create(use_shared_store=True, shared_store_path=base)
+    config_path = os.path.join(per_url_store_path(base, first.remote), CONFIG_TOML)
+    with open(config_path, "r+") as f:
+        contents = f.read().replace(strip_protocol(first.remote), "some.other.host")
+        f.seek(0)
+        f.write(contents)
+        f.truncate()
+    second: Lore = new_lore_repo(create_repo=False)
+
+    with pytest.raises(WrongSharedStoreRemote):
+        second.repository_create(use_shared_store=True, shared_store_path=base)
+
+    assert sorted(os.listdir(second.dot_path())) == ["id", "instance", "records"]
+
+
 @pytest.mark.smoke
 def test_create_repo_remote_different_but_correct(new_lore_repo, create_repo):
     # Create the shared store with a protocol-less url
@@ -574,6 +599,18 @@ def test_create_repo_creates_missing_default_shared_store(new_lore_repo, create_
     status = parse_jsonl(repo.status(json=True), "repositoryStatusRevision")
     assert len(status) == 1 and status[0]["revisionNumber"] > 0
     verify_shared_store_repo(repo, info.path)
+
+
+@pytest.mark.smoke
+def test_untracked_clone_makes_no_shared_store(new_lore_repo, scratch_dir):
+    """A clone with `--no-tracking` keeps its stores in memory, so it makes no shared store, even
+    one it names that does not exist."""
+    base = str(scratch_dir("untracked_clone_store"))
+    repo: Lore = new_lore_repo()
+
+    repo.clone(no_tracking=True, use_shared_store=True, shared_store_path=base)
+
+    assert not os.path.exists(base), "the untracked clone made a shared store"
 
 
 @pytest.mark.smoke
@@ -1671,21 +1708,22 @@ def test_clone_dry_run_creates_no_shared_store(new_lore_repo, scratch_dir):
     store_path = per_url_store_path(str(containing_path), repo.remote)
     clone_path = scratch_dir("dry-run-clone")
 
-    output = repo.run(
-        [
-            "repository",
-            "clone",
-            repo.remote_path,
-            str(clone_path),
-            "--use-shared-store",
-            "--shared-store-path",
-            str(containing_path),
-        ],
-        dry_run=True,
-        check=False,
-    )
+    with pytest.raises(LoreException) as refused:
+        repo.run(
+            [
+                "repository",
+                "clone",
+                repo.remote_path,
+                str(clone_path),
+                "--use-shared-store",
+                "--shared-store-path",
+                str(containing_path),
+            ],
+            dry_run=True,
+        )
 
-    assert "--dry-run would create a shared store" in output, output
+    assert refused.value.returncode == 255, refused.value
+    assert "--dry-run would create a shared store" in str(refused.value), refused.value
     assert not os.path.exists(store_path), "clone --dry-run created the shared store"
     assert not clone_path.exists(), "clone --dry-run created the destination"
 

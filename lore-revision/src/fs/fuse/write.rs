@@ -54,7 +54,10 @@ use lore_fuse::reply::OpenReply;
 use lore_fuse::reply::ReadFault;
 use smallvec::SmallVec;
 
+use crate::change::NodeChange;
 use crate::filter::FilterStates;
+use crate::fs::created_directory::created_after;
+use crate::fs::created_directory::effects_below;
 use crate::fs::fuse::FuseProviderError;
 use crate::fs::fuse::attr::host_attr;
 use crate::fs::fuse::attr::served_file_permissions;
@@ -2009,6 +2012,7 @@ impl FuseFilesystem {
         }
         self.write_step_allowed(WriteStep::Created);
         self.invalidate_spellings(parent, name_hash, name.as_bytes());
+        self.show_written(parent);
         let inode_kind = match kind {
             LocalKind::File => InodeKind::File {
                 address: Address::default(),
@@ -2744,6 +2748,7 @@ impl FuseFilesystem {
                         self.inodes().orphan(ino);
                         self.invalidate_spellings(parent, hash_string(spelled), spelled.as_bytes());
                         self.touch_dir(parent);
+                        self.show_written(parent);
                         return Ok(());
                     }
                     Ok(false) => self.restore_aside(local, parent, spelled, aside),
@@ -3231,6 +3236,7 @@ impl FuseFilesystem {
         }
         self.invalidate_spellings(from.dir, from_hash, from.name.as_bytes());
         self.invalidate_spellings(to.dir, to_hash, to.name.as_bytes());
+        self.show_written(to.dir);
         // The kernel moves the source's dentry to the name it renamed to, so it caches that
         // spelling with no LOOKUP recording it: a swap removing the name drops it only where it
         // is recorded.
@@ -3950,6 +3956,7 @@ impl FuseFilesystem {
         self.rewrite_deletions((&mut in_revision, &mut in_state), listed, gone)
             .await?;
         self.remove_settled_host_dirs(&current, &settled.cleared);
+        self.relist_committed(&settled.cleared);
         Ok(clean && settled.clean)
     }
 
@@ -4826,22 +4833,30 @@ impl FuseFilesystem {
     /// holding `target`'s content, and where it carries the name `before`, the revision served
     /// before the swap, gives its path, or `target` where `before` lacks it. One that differs
     /// keeps its address and flags, so a diff descends it. The clear is the served State's
-    /// ([`crate::state::ServedNodes::node_clear`]).
+    /// ([`crate::state::ServedNodes::node_clear`]). Settles from `changes`, the swap's, the answer
+    /// recorded of whether a plain instance creates each of them ([`Self::settle_answers`]), and
+    /// answers the parent of each answer changed or forgotten; then, under a view that can leave
+    /// a row to what lies below it, the parent of each directory settled whose answer no listing
+    /// of that parent records, sorted.
     pub(crate) async fn settle_swapped(
         &self,
         current: &Served,
         (target, before): (StateIn<'_>, StateIn<'_>),
-        dirs: Vec<RelativePath>,
-    ) {
+        (dirs, changes): (Vec<RelativePath>, &[NodeChange]),
+    ) -> (Vec<RelativePath>, Vec<RelativePath>) {
         let paths = with_ancestors(dirs);
         if paths.is_empty() {
-            return;
+            return (Vec::new(), Vec::new());
         }
         let mut pass = Box::new(SwapPass {
             in_revision: ChildIndex::new(target),
             in_before: ChildIndex::new(before),
             in_state: ChildIndex::new((&current.state, &current.repository)),
             scratch: ClearScratch::default(),
+            answered: Vec::new(),
+            emptied: Vec::new(),
+            decides: current.decides(),
+            unknown: Vec::new(),
         });
         for (_, dir) in &paths {
             if let Err(error) = self
@@ -4851,6 +4866,68 @@ impl FuseFilesystem {
                 lore_warn!("FUSE settling '{dir}' with a swap failed: {error}");
             }
         }
+        let mut unknown = std::mem::take(&mut pass.unknown);
+        unknown.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        unknown.dedup();
+        if pass.answered.is_empty() {
+            return (Vec::new(), unknown);
+        }
+        // Boxed: it runs once a swap, only where a listing records an answer, and inline it
+        // would grow the future of every swap's settle.
+        let answers: crate::BoxFuture<'_, _> =
+            Box::pin(self.settle_answers(current, changes, &mut pass));
+        (answers.await, unknown)
+    }
+
+    /// Drops the answers an earlier sync carried
+    /// ([`crate::fs::fuse::listing_cache::ListingCache::drop_carried`]), then settles the answer
+    /// recorded of each directory `pass` found answered from `changes` and the directories it found
+    /// emptied alone ([`created_after`]), each change below such a directory read once against the
+    /// view ([`effects_below`]), held against the address the directory has once settled, and
+    /// answers the parent of each answer it changed or forgot. Reads the record of each such
+    /// directory again, and nothing below it. The cold path of a swap's settle, taken only where a
+    /// listing records an answer.
+    async fn settle_answers(
+        &self,
+        current: &Served,
+        changes: &[NodeChange],
+        pass: &mut SwapPass<'_, '_, '_>,
+    ) -> Vec<RelativePath> {
+        current.listings.drop_carried();
+        let emptied = std::mem::take(&mut pass.emptied);
+        let below = {
+            let mut dirs: Vec<&str> = pass
+                .answered
+                .iter()
+                .map(|answered| answered.dir.as_str())
+                .collect();
+            dirs.sort_unstable();
+            effects_below(&current.repository.filter, changes, &emptied, &dirs)
+        };
+        let mut inside = String::new();
+        let mut parents = Vec::new();
+        for answered in std::mem::take(&mut pass.answered) {
+            inside.clear();
+            inside.push_str(answered.dir.as_str());
+            inside.push('/');
+            let first = below.partition_point(|(path, _)| path.as_str() < inside.as_str());
+            let effects = below[first..]
+                .iter()
+                .take_while(|(path, _)| path.as_str().starts_with(inside.as_str()))
+                .map(|(_, effect)| *effect);
+            let created = created_after(answered.was, effects);
+            let (created, address) = match pass.in_state.record(&answered.dir).await {
+                Ok(Some((_, record))) => (created, record.address),
+                _ => (None, Address::default()),
+            };
+            current
+                .listings
+                .settle_answer(answered.key, address, created);
+            if created != Some(answered.was) {
+                parents.push(answered.dir.parent_path());
+            }
+        }
+        parents
     }
 
     /// [`Self::settle_swapped`] of one directory, `dir`.
@@ -4862,19 +4939,42 @@ impl FuseFilesystem {
         pass: &mut SwapPass<'_, '_, '_>,
         dir: &RelativePath,
     ) -> Result<(), FuseProviderError> {
+        let decides = pass.decides;
         // What the settle reads of each record, copied out: no record is held across a lookup.
         let (found, own, hash) = match pass.in_state.record(dir).await? {
-            Some((node, record)) if record.is_directory() => (
-                FoundDir::of(node, &record, (0, 0)),
-                (record.parent, record.name_hash),
-                record.address.hash,
-            ),
+            Some((node, record)) if record.is_directory() => {
+                if decides {
+                    match current
+                        .listings
+                        .answer(record.parent, node, record.name_hash)
+                    {
+                        Some(Some(was)) => pass.answered.push(Answered {
+                            dir: dir.clone(),
+                            key: (record.parent, node, record.name_hash),
+                            was,
+                        }),
+                        Some(None) if !dir.is_empty() => {
+                            pass.unknown.push(dir.parent_path());
+                        }
+                        _ => {}
+                    }
+                }
+                (
+                    FoundDir::of(node, &record, (0, 0)),
+                    (record.parent, record.name_hash),
+                    record.address.hash,
+                )
+            }
             _ => return Ok(()),
         };
         let wanted_id = match pass.in_revision.record(dir).await? {
-            Some((wanted_id, wanted))
-                if wanted.is_directory() && (found.dirty || wanted.address.hash != hash) =>
-            {
+            Some((wanted_id, wanted)) if wanted.is_directory() => {
+                if decides && wanted.child().is_none() {
+                    pass.emptied.push(dir.clone());
+                }
+                if !(found.dirty || wanted.address.hash != hash) {
+                    return Ok(());
+                }
                 wanted_id
             }
             _ => return Ok(()),
@@ -5067,6 +5167,25 @@ struct SwapPass<'t, 'b, 's> {
     in_before: ChildIndex<'b>,
     in_state: ChildIndex<'s>,
     scratch: ClearScratch,
+    /// The directories settled whose parent's listing records an answer of whether a plain
+    /// instance creates them.
+    answered: Vec<Answered>,
+    /// The directories settled that the revision holds empty.
+    emptied: Vec<RelativePath>,
+    /// Whether the view can leave a row to what lies below it
+    /// ([`crate::filter::Filter::view_leaves_below`]).
+    decides: bool,
+    /// The parents of the directories settled whose answer no listing of that parent records,
+    /// where `decides`.
+    unknown: Vec<RelativePath>,
+}
+
+/// A directory a swap settles, at `dir`, whose answer `was` of whether a plain instance creates
+/// it the listing of its parent records, keyed by parent, node and name hash.
+struct Answered {
+    dir: RelativePath,
+    key: (NodeID, NodeID, u64),
+    was: bool,
 }
 
 /// What [`FuseFilesystem::settle_directories`] made of the directories it visited.

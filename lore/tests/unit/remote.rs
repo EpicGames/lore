@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::ffi::OsString;
 
+mod call;
 mod network;
 mod occupy;
 mod service_process;
@@ -103,15 +104,16 @@ fn a_relayed_call_holds_its_arguments_once() {
     );
 }
 
-/// A move reply after the first message fails the call as internal: the service socket answers
-/// a move with it alone.
+/// A move reply after the first message is an internal error: the service socket answers a move
+/// with it alone.
 #[test]
-fn a_move_reply_after_the_first_message_fails_the_call() {
+fn a_move_reply_after_the_first_message_is_an_internal_error() {
     let failed = lore::remote::call::handle_message(
         &lore_revision::relay::EventDispatcher::no_dispatch(),
+        &mut None,
         lore::remote::message::MessageToClient::ExternalRootMove,
         bytes::Bytes::new(),
     )
-    .expect_err("the call fails");
+    .expect_err("the move reply is an error");
     assert!(failed.is_internal());
 }

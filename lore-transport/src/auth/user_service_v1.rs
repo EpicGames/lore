@@ -8,9 +8,12 @@ use lore_proto::lore::user::v1::UserFindRequest;
 use lore_proto::lore::user::v1::UserGetRequest;
 use lore_proto::lore::user::v1::user_find_request::Query;
 use lore_proto::lore::user::v1::user_service_client::UserServiceClient;
+use tonic::metadata::Ascii;
+use tonic::metadata::MetadataValue;
 
-use super::ucs_auth::connect_channel;
-use super::ucs_auth::set_auth_header;
+use super::ucs_auth::authorized;
+use super::ucs_auth::bearer;
+use super::ucs_auth::on_shared_channel;
 use crate::error::ProtocolError;
 use crate::grpc::CorrelationInterceptor;
 use crate::traits::UserService;
@@ -22,11 +25,8 @@ type Client = UserServiceClient<
     tonic::codegen::InterceptedService<tonic::transport::Channel, CorrelationInterceptor>,
 >;
 
-async fn connect_client(user_url: &str) -> Result<Client, ProtocolError> {
-    Ok(UserServiceClient::with_interceptor(
-        connect_channel(user_url).await?,
-        CorrelationInterceptor,
-    ))
+fn client(channel: tonic::transport::Channel) -> Client {
+    UserServiceClient::with_interceptor(channel, CorrelationInterceptor)
 }
 
 fn resolved(user: User) -> ResolvedUser {
@@ -42,22 +42,19 @@ fn resolved(user: User) -> ResolvedUser {
 }
 
 async fn find(
-    client: &mut Client,
-    authz_token: &str,
+    mut client: Client,
+    bearer: &MetadataValue<Ascii>,
     repository: RepositoryId,
     query: Query,
-) -> Result<Vec<User>, ProtocolError> {
-    let mut request = tonic::Request::new(UserFindRequest {
-        partition: repository.into(),
-        query: Some(query),
-    });
-    set_auth_header(&mut request, authz_token)?;
-    Ok(client
-        .user_find(request)
-        .await
-        .map_err(ProtocolError::from)?
-        .into_inner()
-        .user)
+) -> Result<Vec<User>, tonic::Status> {
+    let request = authorized(
+        UserFindRequest {
+            partition: repository.into(),
+            query: Some(query),
+        },
+        bearer,
+    );
+    Ok(client.user_find(request).await?.into_inner().user)
 }
 
 #[async_trait]
@@ -70,18 +67,18 @@ impl UserService for UserServiceV1 {
         user_ids: &[String],
         _correlation_id: &str,
     ) -> Result<Vec<ResolvedUser>, ProtocolError> {
-        let mut client = connect_client(user_url).await?;
-        let mut request = tonic::Request::new(UserGetRequest {
-            partition: repository.into(),
-            id: user_ids.to_vec(),
-        });
-        set_auth_header(&mut request, authz_token)?;
-        let users = client
-            .user_get(request)
-            .await
-            .map_err(ProtocolError::from)?
-            .into_inner()
-            .user;
+        let bearer = bearer(authz_token)?;
+        let users = on_shared_channel(user_url, |channel| async {
+            let request = authorized(
+                UserGetRequest {
+                    partition: repository.into(),
+                    id: user_ids.to_vec(),
+                },
+                &bearer,
+            );
+            Ok(client(channel).user_get(request).await?.into_inner().user)
+        })
+        .await?;
         Ok(users.into_iter().map(resolved).collect())
     }
 
@@ -95,13 +92,18 @@ impl UserService for UserServiceV1 {
         display_name: &str,
         _correlation_id: &str,
     ) -> Result<Option<ResolvedUser>, ProtocolError> {
-        let mut client = connect_client(user_url).await?;
-        let queries = [
-            Query::Username(display_name.to_string()),
-            Query::DisplayName(display_name.to_string()),
-        ];
+        let bearer = bearer(authz_token)?;
+        let queries: [fn(String) -> Query; 2] = [Query::Username, Query::DisplayName];
         for query in queries {
-            let mut users = find(&mut client, authz_token, repository, query).await?;
+            let mut users = on_shared_channel(user_url, |channel| {
+                find(
+                    client(channel),
+                    &bearer,
+                    repository,
+                    query(display_name.to_string()),
+                )
+            })
+            .await?;
             match users.len() {
                 0 => {}
                 1 => return Ok(users.pop().map(resolved)),

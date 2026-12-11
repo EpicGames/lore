@@ -562,7 +562,7 @@ fn set_addresses(entries: &[LoreRevisionGraphBranchMetadataEntry]) -> Vec<Addres
 /// `BranchAdvanced` for a location whose every swap another writer overtook. Its trace names the
 /// metadata swap, since the code's message speaks of a branch's latest.
 fn overtaken() -> RevisionGraphError {
-    let mut err = RevisionGraphError::from(BranchAdvanced);
+    let mut err = RevisionGraphError::from(BranchAdvanced::SYNC);
     err.push_context("another writer changed the branch metadata before each swap");
     err
 }
