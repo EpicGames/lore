@@ -215,6 +215,99 @@ impl Drop for Replier {
     }
 }
 
+/// A socket name unique to one test and one run of this binary.
+///
+/// Kept short because the name joins the temporary directory into an address
+/// that holds 108 bytes. The process suffix keeps two concurrent runs off a
+/// single path, where one would find the other's claim.
+#[allow(dead_code)]
+pub fn socket_name(test: &str) -> String {
+    format!("{test}-{}", std::process::id())
+}
+
+/// Removes the lock file a claim on `name` leaves behind.
+#[allow(dead_code)]
+pub fn remove_claim_lock(name: &str) {
+    #[cfg(target_family = "unix")]
+    use lore::remote::network::unix::uds_sock_path;
+    #[cfg(target_os = "windows")]
+    use lore::remote::network::windows::uds_sock_path;
+
+    let mut lock = uds_sock_path(name)
+        .expect("the socket path is known")
+        .into_os_string();
+    lock.push(".lock");
+    let _ = std::fs::remove_file(lock);
+}
+
+/// A fake service on a socket of its own. Dropping it stops the service, then removes the
+/// socket's claim lock.
+#[allow(dead_code)]
+pub struct FakeService {
+    socket: String,
+    replier: Option<Replier>,
+}
+
+#[allow(dead_code)]
+impl FakeService {
+    /// Starts a fake service with `listen` on a socket named for `test` by [`socket_name`].
+    pub fn start(test: &str, listen: impl FnOnce(&str) -> Replier) -> FakeService {
+        let socket = socket_name(test);
+        FakeService {
+            replier: Some(listen(&socket)),
+            socket,
+        }
+    }
+
+    /// The name of the socket the service listens on.
+    pub fn socket(&self) -> &str {
+        &self.socket
+    }
+}
+
+impl Drop for FakeService {
+    fn drop(&mut self) {
+        drop(self.replier.take());
+        remove_claim_lock(&self.socket);
+    }
+}
+
+/// Relays a call over a connection to `socket`, with `callback` as its callback, and returns the
+/// call's status. Panics where nothing listens on `socket`, or where the socket hands the call
+/// back, as a socket a move of the external root holds does.
+#[allow(dead_code)]
+pub async fn relay_call(socket: &str, callback: lore::interface::LoreEventCallback) -> i32 {
+    let connection =
+        lore::remote::network::UdsStream::connect(socket).expect("the fake service listens");
+    let relayed = lore::remote::call::run_service_call(
+        Some(connection),
+        lore_revision::interface::LoreGlobalArgs::default(),
+        lore::shared_store::LoreSharedStoreListArgs::default().into(),
+        callback,
+    )
+    .await;
+    let lore::remote::call::Relayed::Ran(status) = relayed else {
+        panic!("{socket}: the call is handed back");
+    };
+    status
+}
+
+/// The bytes a service writes for `messages`, one frame each.
+#[allow(dead_code)]
+pub fn framed(
+    messages: &[lore::remote::message::MessageToClient<&lore_revision::event::LoreEvent>],
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for message in messages {
+        lore::remote::message::write_payload(
+            &mut bytes,
+            &lore::remote::message::encode_message(message),
+        )
+        .expect("frame the message");
+    }
+    bytes
+}
+
 /// Registers the shared stores in `stores`, directories that hold a `shared_store` directory, in
 /// the registry of the global directory `global`.
 #[allow(dead_code)]

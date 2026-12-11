@@ -114,7 +114,10 @@ pub(crate) fn run_service_call(
                         },
                     )
                 });
-                relay_events(&event_dispatcher, sent).await
+                let mut completed = None;
+                relay_events(&event_dispatcher, &mut completed, sent)
+                    .await
+                    .or_else(|err| relay_failed(completed, err))
             }
             Err(err) => Err(err),
         };
@@ -138,12 +141,29 @@ pub(crate) fn run_service_call(
     }
 }
 
-/// Completes a call that no service completed with the error that kept it from running.
+/// What came of a call whose relay failed with `err`. Where [`handle_message`] passed on the
+/// service's `Complete`, `completed` holds its status: the call ends with that status, and the
+/// failure is logged as a warning. Otherwise the call fails with `err`.
+fn relay_failed(
+    completed: Option<i32>,
+    err: ServiceCallError,
+) -> Result<Relayed, ServiceCallError> {
+    let Some(status) = completed else {
+        return Err(err);
+    };
+    lore_base::lore_warn!(
+        "The Lore service completed the call with status {status}, but reading the call's result \
+         then failed: {}",
+        LoreErrorDetail::from_error(&err).message_with_trace()
+    );
+    Ok(Relayed::Ran(status))
+}
+
+/// Completes with `err` a call whose callback has received no `Complete`.
 async fn fail_service_call(event_dispatcher: &EventDispatcher, err: ServiceCallError) -> i32 {
-    // No service completed the command, so it completes here as a failing
-    // command does, with the failure's own code: a caller has to be able
-    // to tell a call that never reached a service from one the service
-    // ran and reported on.
+    // The callback has received no `Complete` for the command, so it completes here as a failing
+    // command does, with the failure's own code: a caller has to be able to tell a call the
+    // service didn't report on from one it did.
     event_dispatcher.send(LoreEvent::Log(EventDispatcher::make_log(
         LoreLogLevel::Error,
         format!("Failed to send command to Lore service because: {err}"),
@@ -315,10 +335,12 @@ async fn reach_service(connection: Option<UdsStream>) -> Result<UdsStream, Servi
 /// and read the first answer, and returns the call's result, or the call handed back.
 async fn relay_events(
     event_dispatcher: &EventDispatcher,
+    completed: &mut Option<i32>,
     sent: JoinHandle<Result<Response, ServiceCallError>>,
 ) -> Result<Relayed, ServiceCallError> {
     let connection = match handle_answer(
         event_dispatcher,
+        completed,
         sent.await.internal("joining connection task")??,
     )? {
         ControlFlow::Continue(connection) => connection,
@@ -335,7 +357,7 @@ async fn relay_events(
         let Some((message, payload)) = message else {
             return Err(closed_without_result());
         };
-        if let Some(api_result) = handle_message(event_dispatcher, message, payload)? {
+        if let Some(api_result) = handle_message(event_dispatcher, completed, message, payload)? {
             return Ok(Relayed::Ran(api_result));
         }
     }
@@ -345,6 +367,7 @@ async fn relay_events(
 /// the rest from, or what came of the call where nothing more is to be read.
 fn handle_answer(
     event_dispatcher: &EventDispatcher,
+    completed: &mut Option<i32>,
     answer: Response,
 ) -> Result<ControlFlow<Relayed, UdsStream>, ServiceCallError> {
     let (connection, first) = match answer {
@@ -354,30 +377,37 @@ fn handle_answer(
         }
     };
     let (message, payload) = first.ok_or_else(closed_without_result)?;
-    Ok(match handle_message(event_dispatcher, message, payload)? {
+    let handled = handle_message(event_dispatcher, completed, message, payload)?;
+    Ok(match handled {
         Some(api_result) => ControlFlow::Break(Relayed::Ran(api_result)),
         None => ControlFlow::Continue(connection),
     })
 }
 
-/// The failure of a call whose service closed the connection before it sent the call's result.
+/// The error of a relay whose service closed the connection before it sent the call's result.
 fn closed_without_result() -> ServiceCallError {
     ServiceCallError::internal("Lore service closed connection without sending a result")
 }
 
 /// Hands an event to the callback, keeping `payload`, which holds any `LoreBytes` it carries,
-/// alive until the callback has run. A move reply after the first message fails the call.
+/// alive until the callback has run. A move reply after the first message is an error.
 ///
 /// Drops the service's `End`, which ends the events of the service's own dispatcher.
-/// `event_dispatcher` sends the call's one `End` after the call's last event.
-pub fn handle_message(
+/// `event_dispatcher` sends the call's one `End` after the call's last event. Records the status of
+/// the service's `Complete` in `completed`.
+#[lore_macro::test_pub]
+fn handle_message(
     event_dispatcher: &EventDispatcher,
+    completed: &mut Option<i32>,
     message: MessageToClient,
     payload: Bytes,
 ) -> Result<Option<i32>, ServiceCallError> {
     match message {
         MessageToClient::Event(LoreEvent::End(_)) => Ok(None),
         MessageToClient::Event(event) => {
+            if let LoreEvent::Complete(data) = &event {
+                *completed = Some(data.status);
+            }
             event_dispatcher.send_with_bytes(event, payload);
             Ok(None)
         }
