@@ -21,7 +21,7 @@ from lore_server import (
     generate_server_config,
     launch_lore_server,
 )
-from mock_oidc_provider import USER, MockOidcProvider
+from mock_oidc_provider import TOKEN_EXCHANGE_GRANT, USER, MockOidcProvider
 
 from lore import Lore
 
@@ -153,3 +153,26 @@ def granting_token(provider: MockOidcProvider, repo_ids) -> str:
             for repo_id in repo_ids
         ],
     )
+
+
+def client_with_own_token_store(
+    exchange_env, new_lore_repo, scratch_dir, store: str, repo_id: str | None = None
+) -> Lore:
+    """A client logged in from a token store of its own, which holds no
+    partition token another client's calls fetched."""
+    client = new_lore_repo(
+        remote_url=exchange_env.remote_url,
+        repo_id=repo_id,
+        create_repo=False,
+        environment_vars={"LORE_AUTH_PATH": str(scratch_dir(store, create=True))},
+    )
+    client.run(urc_args=["auth", "login", exchange_env.remote_url, "--no-browser"])
+    return client
+
+
+def exchanges(provider: MockOidcProvider):
+    return [
+        r
+        for r in provider.requests_to("/token")
+        if r.form.get("grant_type") == TOKEN_EXCHANGE_GRANT
+    ]

@@ -29,9 +29,11 @@ from mock_oidc_provider import (
 )
 from oidc_exchange import (
     GRANTED,
+    client_with_own_token_store,
     commit_a_file,
     created_repository,
     exchange_server,
+    exchanges,
     repository_maker,
     seed_commit_and_push,
 )
@@ -64,21 +66,6 @@ def make_repo(exchange_env, new_lore_repo, scratch_dir):
     return repository_maker(exchange_env, new_lore_repo, scratch_dir)
 
 
-def client_with_own_token_store(
-    exchange_env, new_lore_repo, scratch_dir, store: str, repo_id: str | None = None
-) -> Lore:
-    """A client logged in from a token store of its own, which holds no
-    partition token another client's calls fetched."""
-    client = new_lore_repo(
-        remote_url=exchange_env.remote_url,
-        repo_id=repo_id,
-        create_repo=False,
-        environment_vars={"LORE_AUTH_PATH": str(scratch_dir(store, create=True))},
-    )
-    client.run(urc_args=["auth", "login", exchange_env.remote_url, "--no-browser"])
-    return client
-
-
 PIN_FORMS = [
     "signature",
     "name@LATEST",
@@ -99,14 +86,6 @@ def pin_in_form(repo: Lore, form: str) -> str:
         "name": f"{branch.name}@{revision}",
         "id": f"{branch.id}@{revision}",
     }[prefix]
-
-
-def exchanges(provider: MockOidcProvider):
-    return [
-        r
-        for r in provider.requests_to("/token")
-        if r.form.get("grant_type") == TOKEN_EXCHANGE_GRANT
-    ]
 
 
 def decoded_claims(token: str) -> dict:

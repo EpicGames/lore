@@ -6,6 +6,7 @@ import os
 import pytest
 from error_types import (
     ImproperArgumentsError,
+    LocalChanges,
     NotInProgress,
     NotSupportedError,
     UnresolvedConflictError,
@@ -14,6 +15,7 @@ from link_helpers import (
     LINK_MOVES,
     LINKS_TO_ONE_REPOSITORY,
     MERGE_LINKS,
+    MOUNTED_TWICE,
     NESTED_LINK,
     SUBTREE_LINK,
     add_a_link,
@@ -23,12 +25,14 @@ from link_helpers import (
     assert_link_on_branch,
     assert_linked_main_merged_settings,
     assert_merge_settled,
+    assert_mounted_twice_merged,
     assert_nothing_staged,
     assert_pinned_alike,
     build_link_chain,
     build_nested_link_repos_at,
     change_through_both_links,
     delete_commit_push,
+    diff3_pairs,
     diverge,
     diverge_both_mounts,
     diverge_one_repository_two_links_reach,
@@ -56,6 +60,7 @@ from link_helpers import (
     remount,
     remove_link,
     repo_holding_links,
+    repositories_mounted_twice,
     resolve_the_conflict_inside_the_removed_link,
     resolve_the_only_conflict,
     setup_link_merge_conflict,
@@ -3037,3 +3042,55 @@ def test_link_merge_all_pin_conflict_in_mapped_links_of_a_mapped_link(new_lore_r
 
     n.branch_switch("main")
     assert {link_pin_at(n, mount) for mount in ("f1/pn", "f2/pn")} == {pins["three"]}
+
+
+@pytest.mark.smoke
+def test_link_merge_all_of_repositories_mounted_twice_works_out_each_diff_as_for_one_mount(
+    new_lore_repo,
+):
+    """A merge of three repositories each mounted twice, one conflicting, one changed under one
+    mount and holding a nested link, and one moved on main alone, merges each once: both mounts of
+    each pin one revision, every mount holds both branches' changes, the conflict is marked at its
+    mount, and a clone of the pushed merge holds the same. Each repository's diff is worked out
+    three times, as that of the repository mounted once. Local changes under mounts the merge
+    changes refuse it at the first such link, the second mount of a repository included, starting
+    no merge and keeping the changes and the pins."""
+    urc = make_repo(new_lore_repo, {"a.txt": "base\n"})
+    shape = repositories_mounted_twice(
+        lambda files: make_repo(new_lore_repo, files, "Initial linked content"), urc
+    )
+    sources = {
+        name: linked.branch_info("main").remote_latest
+        for name, linked in shape.linked.items()
+    } | {"nested": shape.nested.branch_info("main").remote_latest}
+    pins = shape.pins(urc)
+    urc.write_files({"conflicting/a/d.txt": "local\n", "main-only/b/d.txt": "local\n"})
+
+    with pytest.raises(LocalChanges, match="conflicting/a/d.txt"):
+        urc.branch_merge_start("main", message="Merge main")
+    urc.write_files({"conflicting/a/d.txt": "feature\n"})
+    with pytest.raises(LocalChanges, match="main-only/b/d.txt"):
+        urc.branch_merge_start("main", message="Merge main")
+
+    assert not has_pending_merge(urc)
+    assert read_text(urc, "main-only/b/d.txt") == "local\n"
+    assert shape.pins(urc) == pins
+    urc.write_files({"main-only/b/d.txt": "base\n"})
+
+    output = urc.branch_merge_start("main", message="Merge main", level="debug")
+
+    diffs = diff3_pairs(output)
+    worked_out = {
+        name: sum(n for (diffed, _), n in diffs.items() if diffed == source)
+        for name, source in sources.items()
+    }
+    assert worked_out == dict.fromkeys([*MOUNTED_TWICE, "nested"], 3)
+    assert urc.unresolved_paths() == {"conflicting/a/d.txt"}
+    assert_conflict_marked(urc, "conflicting/a/d.txt")
+    urc.branch_merge_resolve_theirs(["conflicting/a/d.txt"])
+    urc.commit("Merge main")
+    urc.push()
+    for repo in (urc, urc.clone(branch="feature")):
+        pins = shape.pins(repo)
+        assert all(len(pinned) == 1 for pinned in pins.values()), pins
+        assert_mounted_twice_merged(repo)

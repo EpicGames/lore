@@ -543,6 +543,14 @@ struct PreparedMerge {
     diff: PreparedDiff,
 }
 
+impl PreparedMerge {
+    /// Whether this is the merge `link` takes: from the revision it pins, on the branch it reads.
+    fn diffs_for(&self, link: &EligibleLink) -> bool {
+        (self.source.current_branch, self.source.current_signature)
+            == (link.read_branch, link.link_reference.signature)
+    }
+}
+
 /// The revisions a merge of one repository runs between.
 #[derive(Clone, Copy)]
 struct MergeSource {
@@ -1495,6 +1503,7 @@ async fn sibling_rows(
 }
 
 /// A link a merge will operate on after eligibility checks pass.
+#[derive(Clone)]
 struct EligibleLink {
     /// The link's path in the repository holding it.
     link_path: String,
@@ -2615,9 +2624,11 @@ impl LinkCheck {
 /// merge conflicting where none of the links of one holder to its repository are in the working
 /// tree is refused.
 ///
-/// Every merge is checked before any is written, so a refused one leaves no merge started. Each
-/// link's diff is dropped once checked and worked out again from the same revisions to be
-/// written, so only one link's diff is held at a time.
+/// Every merge is checked before any is written, so a refused one leaves no merge started. The
+/// first link to each repository is worked out ahead, [`link::MAX_CONCURRENT_LINK_TASKS`] at a
+/// time, and the diff of a repository with links still to come is kept for them, each checking it
+/// at its own mount. The diffs are dropped once planned and worked out again from the same
+/// revisions to be written.
 async fn plan_link_merges(
     eligible: Vec<EligibleLink>,
     branch: BranchId,
@@ -2634,79 +2645,133 @@ async fn plan_link_merges(
     )
     .await
     .forward_any::<MergeError>("loading the merged branch's latest")?;
+    let mut last_link = HashMap::new();
+    let mut firsts = Vec::new();
+    for (index, (link, latest)) in eligible.iter().zip(&latest).enumerate() {
+        let repository = link.link_context.id;
+        if last_link.insert(repository, index).is_none()
+            && reached
+                .get(&repository)
+                .is_none_or(|first| first.brought_in)
+        {
+            firsts.push((index, link.clone(), *latest));
+        }
+    }
+    let first_links: HashSet<usize> = firsts.iter().map(|(index, ..)| *index).collect();
+    // Not spawned: the work only reads, so an early return can drop what is in flight.
+    let mut firsts = futures::stream::iter(firsts)
+        .map(|(_, link, latest)| FirstLinkMerge::of(link, branch, latest, check))
+        .buffered(link::MAX_CONCURRENT_LINK_TASKS);
     let holder = holders.last().copied().unwrap_or_default();
     let mut planned_links = Vec::with_capacity(eligible.len());
     let mut unmounted_conflicts: Vec<(RepositoryId, String)> = Vec::new();
     let mut mounts: HashMap<RepositoryId, Vec<Mount>> = HashMap::new();
-    for (eligible, source_latest) in eligible.into_iter().zip(latest) {
+    let mut kept: HashMap<RepositoryId, PreparedMerge> = HashMap::new();
+    for (index, (eligible, source_latest)) in eligible.into_iter().zip(latest).enumerate() {
         let repository = eligible.link_context.id;
-        if let Some(first) = reached.get_mut(&repository)
-            && !first.brought_in
+        let links_follow = last_link.get(&repository).is_some_and(|last| *last > index);
+        let first = if first_links.contains(&index) {
+            firsts.next().await
+        } else {
+            None
+        };
+        if let Some(first_reach) = reached.get_mut(&repository)
+            && !first_reach.brought_in
         {
-            refuse_reaching_again(first, &eligible, holder)?;
-            if let Some(reason) = first.skipped {
+            refuse_reaching_again(first_reach, &eligible, holder)?;
+            if let Some(reason) = first_reach.skipped {
                 skip_link(&eligible, reason);
                 continue;
             }
-            first.shared = true;
+            first_reach.shared = true;
             if eligible.mount.is_some() {
                 unmounted_conflicts.retain(|(unmounted, _)| *unmounted != repository);
             }
-            check_mount(&eligible, branch, check, &mut mounts).await?;
+            let reusable = match first.transpose()? {
+                Some(FirstLinkMerge::Prepared { merge, .. }) => Some(merge),
+                _ => kept
+                    .remove(&repository)
+                    .filter(|merge| merge.diffs_for(&eligible)),
+            };
+            let merge = match reusable {
+                Some(merge) => merge,
+                None => Box::pin(prepare_link_merge(&eligible, branch, check)).await?,
+            };
+            let checked = check_link_merge(&eligible, check, &merge).await?;
+            keep_mount(&eligible, check, &checked.source, &mut mounts);
+            if links_follow {
+                kept.insert(repository, merge);
+            }
             planned_links.push(PlannedLinkMerge {
                 eligible,
                 own: None,
             });
             continue;
         }
-        if let Some(latest) = fast_forward(&eligible, branch, source_latest).await {
-            check_mount(&eligible, branch, check, &mut mounts).await?;
-            reached.entry(repository).or_insert_with(|| FirstReach {
-                merged: Some(latest),
-                ..FirstReach::of(&eligible, holder, None)
-            });
-            planned_links.push(PlannedLinkMerge {
-                eligible,
-                own: None,
-            });
-            continue;
-        }
-        let skipped = link_merge_skip(&eligible, branch, source_latest).await;
-        reached
-            .entry(repository)
-            .or_insert_with(|| FirstReach::of(&eligible, holder, skipped));
-        if let Some(reason) = skipped {
-            lore_debug!("Skipping link at {}: {reason:?}", eligible.shown_path());
-            skip_link(&eligible, reason);
-            continue;
-        }
-
+        let first = if let Some(first) = first {
+            first?
+        } else {
+            Box::pin(FirstLinkMerge::of(
+                eligible.clone(),
+                branch,
+                source_latest,
+                check,
+            ))
+            .await?
+        };
+        let (fast_forward, merge) = match first {
+            FirstLinkMerge::Skipped(reason) => {
+                reached
+                    .entry(repository)
+                    .or_insert_with(|| FirstReach::of(&eligible, holder, Some(reason)));
+                lore_debug!("Skipping link at {}: {reason:?}", eligible.shown_path());
+                skip_link(&eligible, reason);
+                continue;
+            }
+            FirstLinkMerge::Prepared {
+                fast_forward,
+                merge,
+            } => (fast_forward, merge),
+        };
         let CheckedLinkMerge {
             link_state,
             source,
             current,
-            merge: checked,
-        } = check_link_merge(&eligible, branch, check).await?;
-        if let Some(path) = eligible
-            .mount
-            .clone()
-            .filter(|_| check == LinkCheck::WorkingTree)
-        {
-            mounts.entry(repository).or_default().push(Mount {
-                path,
-                source: source.clone(),
+        } = check_link_merge(&eligible, check, &merge).await?;
+        // A repository brought in takes each of its links as a first link.
+        let keep = links_follow
+            && reached
+                .get(&repository)
+                .is_none_or(|first| !first.brought_in);
+        if let Some(latest) = fast_forward {
+            keep_mount(&eligible, check, &source, &mut mounts);
+            reached.entry(repository).or_insert_with(|| FirstReach {
+                merged: Some(latest),
+                ..FirstReach::of(&eligible, holder, None)
             });
+            if keep {
+                kept.insert(repository, merge);
+            }
+            planned_links.push(PlannedLinkMerge {
+                eligible,
+                own: None,
+            });
+            continue;
         }
+        reached
+            .entry(repository)
+            .or_insert_with(|| FirstReach::of(&eligible, holder, None));
+        keep_mount(&eligible, check, &source, &mut mounts);
         if check != LinkCheck::Commit
             && eligible.mount.is_none()
-            && !checked.diff.conflicts.is_empty()
+            && !merge.diff.conflicts.is_empty()
         {
             unmounted_conflicts.push((repository, eligible.shown_path().to_owned()));
         }
-        let merge_source = checked.source;
-        let conflicts = !checked.diff.conflicts.is_empty();
+        let merge_source = merge.source;
+        let conflicts = !merge.diff.conflicts.is_empty();
         let state_source =
-            state::State::deserialize(eligible.link_context.clone(), checked.diff.source)
+            state::State::deserialize(eligible.link_context.clone(), merge.diff.source)
                 .await
                 .forward::<MergeError>("deserializing the link's diff source state")?;
         let nested =
@@ -2721,7 +2786,7 @@ async fn plan_link_merges(
                             mount: eligible.mount.clone().map(|path| Mount { path, source }),
                             shown_path: eligible.shown_path(),
                         },
-                        checked,
+                        &merge,
                         branch,
                         holders,
                         reached,
@@ -2732,6 +2797,9 @@ async fn plan_link_merges(
             } else {
                 None
             };
+        if keep {
+            kept.insert(repository, merge);
+        }
         if let Some(first) = reached.get_mut(&repository) {
             first.conflicts = conflicts || nested.as_ref().is_some_and(|nested| nested.conflicts);
         }
@@ -2768,15 +2836,14 @@ async fn plan_link_merges(
     Ok(planned_links)
 }
 
-/// Checks the merge of `branch` into `eligible`, a link whose repository another link's merge or a
-/// fast-forward moves, against the working tree, keeping its mount in `mounts`.
-async fn check_mount(
+/// Keeps the mount of `eligible`, which materializes `source` of its repository, in `mounts`,
+/// where `check` is [`LinkCheck::WorkingTree`].
+fn keep_mount(
     eligible: &EligibleLink,
-    branch: BranchId,
     check: LinkCheck,
+    source: &RelativePath,
     mounts: &mut HashMap<RepositoryId, Vec<Mount>>,
-) -> Result<(), MergeError> {
-    let CheckedLinkMerge { source, .. } = check_link_merge(eligible, branch, check).await?;
+) {
     if let Some(path) = eligible
         .mount
         .clone()
@@ -2785,9 +2852,48 @@ async fn check_mount(
         mounts
             .entry(eligible.link_context.id)
             .or_default()
-            .push(Mount { path, source });
+            .push(Mount {
+                path,
+                source: source.clone(),
+            });
     }
-    Ok(())
+}
+
+/// What `eligible`, the first link to its repository, takes of the merge of `branch`, whose latest
+/// is `source_latest`: nothing, or the merge, unchecked against the working tree, with the latest
+/// it moves to with no merge.
+#[allow(clippy::large_enum_variant)]
+enum FirstLinkMerge {
+    Skipped(LinkMergeSkipReason),
+    Prepared {
+        fast_forward: Option<Hash>,
+        merge: PreparedMerge,
+    },
+}
+
+impl FirstLinkMerge {
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn of(
+        eligible: EligibleLink,
+        branch: BranchId,
+        source_latest: Hash,
+        check: LinkCheck,
+    ) -> impl Future<Output = Result<Self, MergeError>> {
+        async move {
+            let fast_forward = fast_forward(&eligible, branch, source_latest).await;
+            if fast_forward.is_none()
+                && let Some(reason) = link_merge_skip(&eligible, branch, source_latest).await
+            {
+                return Ok(Self::Skipped(reason));
+            }
+            let merge = prepare_link_merge(&eligible, branch, check).await?;
+            Ok(Self::Prepared {
+                fast_forward,
+                merge,
+            })
+        }
+    }
 }
 
 /// `source_latest`, the latest of `branch`, where `eligible`'s repository lacks the branch the link
@@ -2833,22 +2939,43 @@ async fn link_merge_skip(
         .then_some(LinkMergeSkipReason::NoContentDivergence)
 }
 
-/// A link's merge checked against the working tree at its mount.
+/// Where a link's merge is checked against the working tree.
 struct CheckedLinkMerge {
     link_state: Arc<State>,
     /// The subtree the link mounts.
     source: RelativePath,
     current: Option<NodeMapping>,
-    merge: PreparedMerge,
 }
 
-/// Checks the merge of `branch` into `eligible`'s repository against the working tree at its
-/// mount, where `check` is [`LinkCheck::WorkingTree`], refusing one that deletes the subtree it
-/// mounts.
-async fn check_link_merge(
+/// Works out the merge of `branch` into `eligible`'s repository, unchecked against the working
+/// tree.
+async fn prepare_link_merge(
     eligible: &EligibleLink,
     branch: BranchId,
     check: LinkCheck,
+) -> Result<PreparedMerge, MergeError> {
+    let repository = &eligible.link_context;
+    let merge = async {
+        let source = resolve_merge_source(
+            repository,
+            branch,
+            eligible.read_branch,
+            eligible.link_reference.signature,
+        )
+        .await?;
+        prepare_merge(repository.clone(), source, None, check.settlement()).await
+    };
+    merge
+        .await
+        .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.shown_path()))
+}
+
+/// Checks `merge`, the merge of `eligible`'s repository, against the working tree at its mount,
+/// where `check` is [`LinkCheck::WorkingTree`], refusing one that deletes the subtree it mounts.
+async fn check_link_merge(
+    eligible: &EligibleLink,
+    check: LinkCheck,
+    merge: &PreparedMerge,
 ) -> Result<CheckedLinkMerge, MergeError> {
     let link_state = state::State::deserialize(
         eligible.link_context.clone(),
@@ -2873,23 +3000,16 @@ async fn check_link_merge(
             path,
             node: eligible.link_node.child,
         });
-    let merge = check_merge(
-        &eligible.link_context,
-        branch,
-        eligible.read_branch,
-        eligible.link_reference.signature,
-        current.clone(),
-        None,
-        check.settlement(),
-    )
-    .await
-    .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.shown_path()))?;
-    refuse_deleting_the_mount(eligible, &source, &merge)?;
+    if let Some(current) = &current {
+        verify_link_working_tree(&eligible.link_context, current, &merge.diff)
+            .await
+            .forward_with::<MergeError, _>(|| format!("merging link {}", eligible.shown_path()))?;
+    }
+    refuse_deleting_the_mount(eligible, &source, merge)?;
     Ok(CheckedLinkMerge {
         link_state,
         source,
         current,
-        merge,
     })
 }
 
@@ -2987,11 +3107,10 @@ struct NestedRepository<'a> {
 /// `holders`, the repositories holding this one, and a link past `MAX_LINK_DEPTH` keep only their
 /// carried pins. The merges are checked against what `check` says. A row both branches moved is
 /// refused where `check` is [`LinkCheck::Commit`], and is returned as unheld where `mount` leaves
-/// it out, for the caller to check against the other mounts. The diff is dropped before the
-/// nested links' merges are checked.
+/// it out, for the caller to check against the other mounts.
 async fn plan_nested_link_merges(
     repository: NestedRepository<'_>,
-    checked: PreparedMerge,
+    checked: &PreparedMerge,
     branch: BranchId,
     holders: &[RepositoryId],
     reached: &mut FirstReaches,
@@ -3019,7 +3138,7 @@ async fn plan_nested_link_merges(
         )
         .await?
     };
-    let removed = links_the_merge_removes(&checked, &eligible);
+    let removed = links_the_merge_removes(checked, &eligible);
     eligible.retain(|nested| {
         if chain.contains(&nested.link_context.id) {
             lore_debug!(
@@ -3032,7 +3151,6 @@ async fn plan_nested_link_merges(
     });
     let mut left_out = links_the_diff_replaces(link_context, link_state, &checked.diff).await?;
     let base = checked.diff.base;
-    drop(checked);
 
     let state_base = state::State::deserialize(link_context.clone(), base)
         .await
@@ -3914,7 +4032,7 @@ async fn plan_incoming_merge(
                     mount,
                     shown_path: &shown_path,
                 },
-                checked,
+                &checked,
                 source.source_branch,
                 holders,
                 reached,
@@ -5386,6 +5504,36 @@ fn verify_working_tree<'a>(
     })
 }
 
+/// [`verify_working_tree`] for the diff of a link mounted where `current` maps it, checking copies
+/// spelled from the mount: planning drops a link's diff once checked, so nothing is written back.
+fn verify_link_working_tree<'a>(
+    repository: &Arc<RepositoryContext>,
+    current: &'a NodeMapping,
+    diff: &'a PreparedDiff,
+) -> impl Future<Output = Result<(), MergeError>> + 'a {
+    with_operation(repository.file_system(), async move |operation| {
+        let mount = Mount::of_link(
+            &current.repository,
+            &current.state,
+            current.node,
+            current.path.clone(),
+        )
+        .await
+        .forward::<MergeError>("resolving the path the link exposes")?;
+        let mut changes = spell_from_mount(diff.changes.iter(), &mount);
+        let mut conflicts = spell_from_mount(diff.conflicts.iter().map(|(_, to)| to), &mount);
+        verify_spelled_diff(
+            &operation,
+            &current.repository,
+            current,
+            None,
+            changes.iter_mut().map(|(_, mounted)| mounted).collect(),
+            conflicts.iter_mut().map(|(_, mounted)| mounted).collect(),
+        )
+        .await
+    })
+}
+
 /// Check every path the diff touches against the working copy, refusing the merge where a
 /// local modification would be overwritten.
 ///
@@ -5446,20 +5594,21 @@ async fn verify_diff_against_filesystem(
 
 /// Each of `changes` the subtree `mount` materializes holds, paired with a copy spelled from the
 /// mount.
-fn spell_from_mount<'a>(
-    changes: impl Iterator<Item = &'a mut NodeChange>,
+fn spell_from_mount<C: std::borrow::Borrow<NodeChange>>(
+    changes: impl Iterator<Item = C>,
     mount: &Mount,
-) -> Vec<(&'a mut NodeChange, NodeChange)> {
+) -> Vec<(C, NodeChange)> {
     changes
-        .filter(|change| change.path().below(&mount.source).is_some())
+        .filter(|change| change.borrow().path().below(&mount.source).is_some())
         .map(|change| {
-            let mut mounted = change.clone();
-            mounted.from.mapping.path = match change.action {
-                FileAction::Move => change.move_source().and_then(|path| mount.spell(path)),
-                _ => mount.spell(&change.from.mapping.path),
+            let spelled = change.borrow();
+            let mut mounted = spelled.clone();
+            mounted.from.mapping.path = match spelled.action {
+                FileAction::Move => spelled.move_source().and_then(|path| mount.spell(path)),
+                _ => mount.spell(&spelled.from.mapping.path),
             }
             .unwrap_or_default();
-            mounted.to.mapping.path = mount.spell(&change.to.mapping.path).unwrap_or_default();
+            mounted.to.mapping.path = mount.spell(&spelled.to.mapping.path).unwrap_or_default();
             (change, mounted)
         })
         .collect()

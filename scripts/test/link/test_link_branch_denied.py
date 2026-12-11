@@ -16,11 +16,16 @@ Everything else runs with the instance's login, which the stub grants every repo
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from error_types import BranchAlreadyExistsError, BranchDivergedError
 from link_helpers import (
+    MOUNTED_TWICE,
+    MOUNTED_TWICE_ON_MAIN,
+    MountedTwice,
     assert_link_holds,
+    assert_mounted_twice_merged,
     commit_through_mount,
     link_entry,
     link_pin_at,
@@ -28,13 +33,17 @@ from link_helpers import (
     push_revision,
     remote_branch_ids,
     remote_branches_by_name,
+    repositories_mounted_twice,
     update_link,
 )
 from lore_parsers import parse_complete_json, parse_jsonl
 from oidc_exchange import (
+    GRANTED,
+    client_with_own_token_store,
     commit_a_file,
     created_repository,
     exchange_server,
+    exchanges,
     granting_token,
     repository_maker,
     seed_commit_and_push,
@@ -518,6 +527,79 @@ def test_merging_another_branch_into_a_branch_the_linked_repository_lacks_leaves
 
     assert_link_holds(feature, RESTRICTED, {**SEED, "other.txt": "on other\n"})
     assert latest_of(made.restricted, "main") == made.restricted_pin
+
+
+@pytest.mark.smoke
+def test_a_merge_refused_one_of_three_repositories_mounted_twice_merges_the_other_two(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """A merge of main into a branch, by a clone refused one of three repositories each mounted
+    twice, which moved on the branch alone, leaves the refused one's pins and mounts as they were
+    and merges the other two at both mounts: the one holding a nested link merged, and the one
+    lacking the branch moved to main's latest without it. It asks for the refused repository once."""
+    provider = exchange_env.provider
+    urc, urc_id = created_repository(exchange_env, make_repo)
+    seed_commit_and_push(urc)
+
+    def make(files: dict[str, str]) -> Lore:
+        repo, _ = created_repository(exchange_env, make_repo)
+        repo.write_commit_push("Initial linked content", files)
+        return repo
+
+    def create_feature_refused_main_only(shape: MountedTwice):
+        granted = [shape.nested, *(shape.linked[n] for n in MOUNTED_TWICE[:2])]
+        caller = Caller(
+            urc,
+            granting_token(provider, [urc_id, *(repo.get_id() for repo in granted)]),
+        )
+        caller.run(urc.branch_create, "feature")
+        caller.run(urc.push)
+
+    shape = repositories_mounted_twice(
+        make,
+        urc,
+        create_feature_refused_main_only,
+        {
+            path: content
+            for path, content in MOUNTED_TWICE_ON_MAIN.items()
+            if not path.startswith("conflicting/")
+        },
+    )
+    refused = shape.linked["conflicting"]
+    main_only = shape.linked["main-only"]
+    before = shape.pins(urc)
+    del provider.grants[refused.get_id()]
+    denied = client_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store"
+    )
+    Path(denied.path).mkdir()
+    denied.run(
+        ["repository", "clone", urc.remote_path, denied.path, "--branch", "feature"]
+    )
+    refused_partition = exchange_env.template.replace("{id}", refused.get_id())
+    provider.reset_requests()
+
+    denied.branch_merge_start("main", message="Merge main")
+
+    asked = sum(
+        request.form[exchange_env.carrier] == refused_partition
+        for request in exchanges(provider)
+    )
+    assert asked == 1
+    denied.push()
+    provider.grants[refused.get_id()] = GRANTED
+    merged = urc.clone(branch="feature")
+    pins = shape.pins(merged)
+    assert pins["conflicting"] == before["conflicting"]
+    assert pins["one-mount"] != before["one-mount"]
+    assert len(pins["one-mount"]) == 1
+    assert pins["main-only"] == {main_only.branch_info("main").remote_latest}
+    assert remote_branch_ids(main_only, "feature") == []
+    assert_mounted_twice_merged(merged, ("one-mount", "main-only"))
+    assert_link_holds(merged, "conflicting/a", {"d.txt": "feature\n"})
+    assert_link_holds(
+        merged, "conflicting/b", {"d.txt": "base\n", "feature.txt": "feature\n"}
+    )
 
 
 # Archive
