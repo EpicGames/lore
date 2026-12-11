@@ -1343,18 +1343,17 @@ async fn clone_into(
 
     apply_clone_settings(&repository, &options);
 
-    // Prune stale instances in the background when using a shared store.
+    // A stale registration stays: its instance may be one this machine doesn't see.
     // AbortOnDropHandle ensures the task is cancelled if clone fails early.
-    let prune_task = if options
+    let lost_registrations_task = if options
         .shared_store_options
         .as_ref()
         .and_then(|o| o.use_shared_store)
         .unwrap_or(false)
     {
-        let prune_repo = repository.clone();
-        Some(AbortOnDropHandle::new(lore_spawn!(async move {
-            let _ = crate::instance::instance_prune(prune_repo).await;
-        })))
+        Some(AbortOnDropHandle::new(lore_spawn!(
+            crate::instance::remove_lost_instances(repository.clone())
+        )))
     } else {
         None
     };
@@ -1545,7 +1544,7 @@ async fn clone_into(
         dot_directory_guard.clean_path_on_drop = false;
     }
 
-    if let Some(task) = prune_task {
+    if let Some(task) = lost_registrations_task {
         let _ = task.await;
     }
 

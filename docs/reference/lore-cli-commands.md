@@ -647,7 +647,10 @@ Instance management
 * `prune` — Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now
   hold a different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance
   is kept while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose
-  external directory can't be checked, as while the external root is unavailable
+  external directory can't be checked, as while the external root is unavailable. Paths are judged as this machine sees
+  them, so this can discard work: an instance in use on another machine or in another container is removed too, and
+  loses its current branch, current revision and staged state. Its files stay, but it no longer opens and has to be
+  cloned again. Run with --dry-run first to list what would be removed and remove nothing
 * `delete` — Delete the current instance: unmount (if a virtual instance), deregister from mutable store, and delete
   associated directories
 * `move` — Move the current instance to a new path
@@ -675,7 +678,10 @@ warning gives the reason
 Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now hold a
 different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance is kept
 while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose external
-directory can't be checked, as while the external root is unavailable
+directory can't be checked, as while the external root is unavailable. Paths are judged as this machine sees them, so
+this can discard work: an instance in use on another machine or in another container is removed too, and loses its
+current branch, current revision and staged state. Its files stay, but it no longer opens and has to be cloned again.
+Run with --dry-run first to list what would be removed and remove nothing
 
 **Usage:** `lore repository instance prune`
 

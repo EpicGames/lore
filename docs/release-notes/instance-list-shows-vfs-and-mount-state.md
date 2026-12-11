@@ -15,9 +15,9 @@ type: breaking
 - `lore-capi`: `lore_repository_instance_event_data_t` gains two fields after its existing ones, so the struct is
   larger. The fields are `vfs_type`, a `lore_repository_instance_vfs_t`, and `mount_state`, a
   `lore_repository_instance_mount_state_t`. The events of `lore_repository_instance_list` and
-  `lore_repository_instance_prune` carry them. So do the events of the prune that `lore_repository_clone` runs over a
-  shared store. Rebuild a program that reads the event against the new `lore.h`. The rebuilt program needs a library of
-  this release or later: an earlier library doesn't set the two fields, and the program would read values that mean
-  nothing. A client and a service exchange the event, so upgrade them together. To go back, downgrade the library, the
-  client and the service together, and rebuild against the earlier `lore.h`. A later release can add values to either
-  enum, so treat a value you don't know as unknown.
+  `lore_repository_instance_prune` carry them. So do the events `lore_repository_clone` sends over a shared store for
+  the registrations it removes. Rebuild a program that reads the event against the new `lore.h`. The rebuilt program
+  needs a library of this release or later: an earlier library doesn't set the two fields, and the program would read
+  values that mean nothing. A client and a service exchange the event, so upgrade them together. To go back, downgrade
+  the library, the client and the service together, and rebuild against the earlier `lore.h`. A later release can add
+  values to either enum, so treat a value you don't know as unknown.

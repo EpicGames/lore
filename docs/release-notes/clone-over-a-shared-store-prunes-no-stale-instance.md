@@ -1,0 +1,7 @@
+---
+type: breaking
+---
+
+- `lore-revision`: Fixed a clone over a shared store discarding the current branch, current revision and staged state of another instance of the repository. The clone pruned every stale instance, and took one whose path it couldn't see, such as an instance in another container, for a deleted one. A clone now removes only the registrations whose data is missing from the local store or malformed, and leaves an instance whose path is missing or holds no checkout registered. Stale instances stay listed until you run `lore repository instance prune`: add that to automation that relied on a clone to trim the list, only where the machine that prunes sees the path of every instance over the store, since a prune removes an instance whose path it can't see. A clone, like a create, still replaces an instance registered at the path it clones into.
+- `lore`: `lore_repository_clone` over a shared store no longer sends `LORE_EVENT_REPOSITORY_INSTANCE` with `stale` 1, 2 or 3 for instances it pruned. It sends the event with `stale` 4 for each registration it removes, as before.
+- `lore-client`: Fixed `lore repository instance prune --dry-run` saying it pruned the instances it only listed. Its text output now says `Would prune` where it said `Pruned`; the events are unchanged. After the count, the command prints one more line where it lists an instance, warning that pruning discards the state of an instance in use where this machine doesn't see it. The command's help says the same.

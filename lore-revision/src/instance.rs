@@ -389,9 +389,9 @@ async fn remove_instance_keys(
 /// removals the store failed, or `None` where the repository can't write, and warns of each failed
 /// removal and of a failed registration.
 ///
-/// The registration is stored without [`register_instance`], which lists the registrations again:
-/// the staleness pass of [`reconcile_instances`] that follows retires any other registration at
-/// the path.
+/// The registration is stored without [`register_instance`], which lists the registrations again.
+/// Any other registration at the path stays until a staleness pass ([`reconcile_instances`])
+/// finds the path holding this instance.
 ///
 /// A cold path, which a caller boxes rather than holding a registration write in its own future.
 async fn remove_lost_registrations(
@@ -444,6 +444,25 @@ async fn remove_lost_registrations(
         );
     }
     Some((removed, failed))
+}
+
+/// Remove the `lost` registrations with [`remove_lost_registrations`], where there are any, and
+/// warn of each kind left in place: the lost ones not removed, and the `failed` ones
+/// ([`Registrations::failed`]). Answers how many it removed, or `None` where it wrote nothing:
+/// there were none, or the repository can't write.
+async fn remove_lost_and_warn(
+    repository: &Arc<RepositoryContext>,
+    lost: &[(Hash, Hash)],
+    failed: usize,
+) -> Option<usize> {
+    let removal = if lost.is_empty() {
+        None
+    } else {
+        Box::pin(remove_lost_registrations(repository, lost)).await
+    };
+    let (removed, left_out) = removal.unwrap_or((0, lost.len()));
+    warn_left_out(left_out, failed);
+    removal.map(|_| removed)
 }
 
 /// Whether classifying a registration read its instance's VFS, and what the read answered.
@@ -540,17 +559,18 @@ async fn reconcile_instances(
         } = registrations(repository)
             .await
             .forward::<InstanceError>("listing registered instances")?;
-        let removal = if matches!(policy, RetirePolicy::Stale) && !lost.is_empty() {
-            Box::pin(remove_lost_registrations(repository, &lost)).await
+        let removed = if matches!(policy, RetirePolicy::Stale) {
+            remove_lost_and_warn(repository, &lost, failed).await
         } else {
+            warn_left_out(lost.len(), failed);
             None
         };
-        let (removed, left_out) = removal.unwrap_or((0, lost.len()));
-        warn_left_out(left_out, failed);
         if report == StaleReport::Return {
-            stale.extend(std::iter::repeat_with(StaleInstance::lost).take(removed));
+            stale.extend(
+                std::iter::repeat_with(StaleInstance::lost).take(removed.unwrap_or_default()),
+            );
         }
-        (instances, removal.is_some())
+        (instances, removed.is_some())
     };
     let mut live = Vec::with_capacity(instances.len());
     for instance in instances {
@@ -1342,8 +1362,8 @@ pub enum InstanceError {
 }
 
 /// Whether a registered instance still describes a live checkout. [`Lost`](Self::Lost) marks a
-/// removed registration that names no instance: only prune reports it, and
-/// [`instance_staleness`] never answers it.
+/// removed registration that names no instance: only [`instance_prune`] and
+/// [`remove_lost_instances`] report it, and [`instance_staleness`] never answers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstanceStaleness {
     /// The path exists and nothing there contradicts the registration.
@@ -2196,6 +2216,16 @@ pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), Ins
 /// now holds a repository with a different current instance, and those whose
 /// path holds no checkout at all. An SWFS instance with an external `.lore` is
 /// kept whether or not it is mounted; see [`instance_staleness`].
+///
+/// A path is judged as this machine sees it, so an instance in use elsewhere over the same
+/// store is pruned too. Pruning removes its registration,
+/// current branch, current revision and staged state and leaves its files: the instance then
+/// fails to open, and what it had not committed is recovered only by hand. Nothing else removes
+/// a registration whose path is missing or holds no checkout. One whose path holds another
+/// instance is also retired by [`register_instance`] and by [`instances_on_branch`].
+///
+/// In a dry run, emits the same events and answers the same count, and removes nothing.
+///
 /// Also removes each registration whose data is missing from the local store or
 /// malformed, and, where it finds any, then registers the current instance again
 /// where it has no registration. Emits a `RepositoryInstance` event for each
@@ -2224,6 +2254,51 @@ pub async fn instance_prune(repository: Arc<RepositoryContext>) -> Result<u32, I
     }
     unreadable.warn();
     Ok(u32::try_from(stale.len()).unwrap_or(u32::MAX))
+}
+
+/// Remove each registration whose data is missing from the local store or malformed, as
+/// [`instance_prune`] removes them, and where it finds any, register the current instance again
+/// where it has no registration. Emits a `RepositoryInstance` event for each registration it
+/// removes, as [`InstanceStaleness::Lost`], and answers their count. In a dry run, emits the same
+/// events and removes and registers nothing.
+///
+/// It classifies no registration by what its path holds, so it removes none that names an
+/// instance: an instance whose path this machine doesn't see, such as one in another
+/// container, keeps its registration, current branch, current revision
+/// and staged state.
+#[lore_macro::test_pub]
+pub(crate) async fn remove_lost_instances(
+    repository: Arc<RepositoryContext>,
+) -> Result<u32, InstanceError> {
+    if repository.try_write_token().is_none() {
+        return Err(WriteRequired.into());
+    }
+    let Registrations { lost, failed, .. } = registrations(&repository)
+        .await
+        .forward::<InstanceError>("listing registered instances")?;
+    let Some(removed) = remove_lost_and_warn(&repository, &lost, failed).await else {
+        return Ok(0);
+    };
+    if let Err(err) = repository.flush(FlushOptions::default()).await {
+        lore_warn!("Failed to flush the removed instance registrations: {err}");
+    }
+    let removed_registration = StaleInstance::lost();
+    for _ in 0..removed {
+        send_instance_event(
+            &removed_registration.metadata,
+            removed_registration.staleness,
+            BranchId::default(),
+            "",
+            Hash::default(),
+            reported_vfs(
+                removed_registration.metadata.instance_id,
+                removed_registration.staleness,
+                RecordedMount::NoManager,
+                None,
+            ),
+        );
+    }
+    Ok(u32::try_from(removed).unwrap_or(u32::MAX))
 }
 
 /// Update the current instance's metadata path to match the working directory,

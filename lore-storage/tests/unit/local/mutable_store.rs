@@ -3190,8 +3190,7 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
 
         // Phase 1: insert one Instance and one BranchMetadata in the same bucket and
         // verify list(Instance) finds the Instance. The simple two-entry shape is the
-        // original failing case from the test_background_prune_during_clone smoke
-        // flake.
+        // original failing case, which a listing of instances after a clone hit.
         let d1_inst1 = 0u8;
         let d1_meta = if stride >= 2 { 1u8 } else { 0u8 };
 

@@ -1433,6 +1433,348 @@ mod tests {
         assert!(reports.iter().all(|report| names_no_instance(report)));
     }
 
+    /// A prune in a dry run reports each stale instance it would remove, with the revision it
+    /// is on, and leaves its registration and anchors in the store.
+    #[tokio::test]
+    async fn a_dry_run_prune_reports_stale_instances_and_removes_none() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let root = TempDir::new("lore-instance-dry-run-prune-");
+        let gone = root.join("gone").display().to_string();
+        let missing = InstanceId::generate();
+        let revision = lore_storage::Hash::hash_buffer(b"dry-run-prune-revision");
+
+        // Stored outside the dry run, which would discard the writes.
+        let (immutable, mutable, path) =
+            (immutable_store.clone(), mutable_store.clone(), gone.clone());
+        #[allow(clippy::disallowed_methods)]
+        let repository_id = runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let repository = test_repository(immutable, mutable.clone(), missing).await;
+                instance::store_instance_registration(&repository, missing, &path)
+                    .await
+                    .expect("register missing instance failed");
+                store_current_anchor_for(&mutable, repository.id, missing, revision).await;
+                repository.id
+            }))
+            .await
+            .expect("Setup failed");
+
+        let dry_run = LoreGlobalArgs {
+            dry_run: 1,
+            ..Default::default()
+        };
+        let mutable = mutable_store.clone();
+        #[allow(clippy::disallowed_methods)]
+        let ((), events) = runtime()
+            .spawn(recorded(dry_run, async move {
+                let current = InstanceId::generate();
+                let path = std::env::temp_dir().join(current.to_string());
+                let write_token = RepositoryWriteToken::acquire(&path).await;
+                let repository = Arc::new(
+                    RepositoryContext::new(
+                        default_repository_creation_args(immutable_store, mutable.clone())
+                            .with_path(&path)
+                            .with_id(repository_id)
+                            .with_instance_id(current),
+                    )
+                    .with_write_token(write_token.share()),
+                );
+
+                let pruned = instance::instance_prune(repository.clone())
+                    .await
+                    .expect("prune failed");
+                assert_eq!(pruned, 1);
+
+                assert_eq!(
+                    instance_ids(&list_instances(&repository).await.expect("list failed")),
+                    vec![missing],
+                    "a dry run removes no stale registration"
+                );
+                assert_eq!(
+                    current_anchor_for(&mutable, repository.id, missing).await,
+                    revision,
+                    "a dry run removes no anchor"
+                );
+            }))
+            .await
+            .expect("Test failed");
+        let reported: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoreEvent::RepositoryInstance(data) => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].instance_id, missing);
+        assert_eq!(reported[0].path.as_str(), gone.replace('\\', "/"));
+        assert_eq!(reported[0].revision, revision);
+        assert_eq!(
+            reported[0].stale,
+            InstanceStaleness::PathMissing.as_event_flag()
+        );
+    }
+
+    /// What a clone over a shared store runs removes the lost registrations and reports each,
+    /// and keeps every registration that names an instance, with its anchors, whatever its path
+    /// holds: one whose path is gone, one whose path holds no checkout and one whose path holds
+    /// another instance.
+    #[tokio::test]
+    async fn removing_lost_instances_keeps_every_stale_instance_and_its_anchors() {
+        let (immutable_store, mutable_store, _) =
+            test_store_create().await.expect("Failed to create stores");
+        let lost: [InstanceId; 3] = std::array::from_fn(|_| InstanceId::generate());
+
+        #[allow(clippy::disallowed_methods)]
+        let ((), events) = runtime()
+            .spawn(recorded(LoreGlobalArgs::default(), async move {
+                let root = TempDir::new("lore-instance-remove-lost-");
+                let current = InstanceId::generate();
+                let superseded = InstanceId::generate();
+                let missing = InstanceId::generate();
+                let unchecked = InstanceId::generate();
+                write_instance_file(&root, current);
+                let bare = root.join("bare");
+                std::fs::create_dir_all(&bare).expect("create bare directory");
+                let repository =
+                    test_repository(immutable_store, mutable_store.clone(), current).await;
+                let root_path = root.display().to_string();
+                // Written raw: registering through `register_instance` retires the one at its
+                // path.
+                for (instance, path) in [
+                    (superseded, root_path.clone()),
+                    (current, root_path.clone()),
+                    (missing, root.join("gone").display().to_string()),
+                    (unchecked, bare.display().to_string()),
+                ] {
+                    instance::store_instance_registration(&repository, instance, &path)
+                        .await
+                        .expect("register instance failed");
+                }
+                let revision = lore_storage::Hash::hash_buffer(b"kept-revision");
+                let branch = BranchId::from([7; 16]);
+                let staged = lore_storage::Hash::hash_buffer(b"kept-staged-state");
+                for instance in [superseded, missing, unchecked] {
+                    store_current_anchor_for(&mutable_store, repository.id, instance, revision)
+                        .await;
+                    store_current_branch_for(&mutable_store, repository.id, instance, branch).await;
+                    let (key, key_type) = anchor_key(SALT_LORE, ANCHOR_STAGED, instance);
+                    mutable_store
+                        .clone()
+                        .store(repository.id, key, staged, key_type)
+                        .await
+                        .expect("store staged anchor failed");
+                }
+                let blobs = lost_registration_blobs(&repository).await;
+                for (instance, blob) in lost.into_iter().zip(blobs) {
+                    store_registration_key(&mutable_store, repository.id, instance, blob).await;
+                }
+
+                let removed = instance::remove_lost_instances(repository.clone())
+                    .await
+                    .expect("removing lost registrations failed");
+                assert_eq!(removed, 3);
+
+                let mut ids =
+                    instance_ids(&list_instances(&repository).await.expect("list failed"));
+                ids.sort();
+                let mut expected = vec![current, superseded, missing, unchecked];
+                expected.sort();
+                assert_eq!(
+                    ids, expected,
+                    "every registration that names an instance stays"
+                );
+                for instance in [superseded, missing, unchecked] {
+                    assert_eq!(
+                        current_anchor_for(&mutable_store, repository.id, instance).await,
+                        revision,
+                        "a stale instance keeps its current revision"
+                    );
+                    for (function, held) in [
+                        (
+                            ANCHOR_CURRENT_BRANCH,
+                            lore_storage::Hash::from_context(branch),
+                        ),
+                        (ANCHOR_STAGED, staged),
+                    ] {
+                        let (key, key_type) = anchor_key(SALT_LORE, function, instance);
+                        assert_eq!(
+                            mutable_store
+                                .clone()
+                                .load(repository.id, key, key_type)
+                                .await
+                                .expect("load anchor failed"),
+                            held,
+                            "a stale instance keeps its current branch and staged state"
+                        );
+                    }
+                }
+                for instance in lost {
+                    let (key, key_type) = instance_key(SALT_LORE, instance);
+                    assert!(
+                        mutable_store
+                            .clone()
+                            .load(repository.id, key, key_type)
+                            .await
+                            .unwrap_or_default()
+                            .is_zero(),
+                        "a lost registration is removed"
+                    );
+                }
+
+                let removed = instance::remove_lost_instances(repository)
+                    .await
+                    .expect("removing lost registrations again failed");
+                assert_eq!(removed, 0, "nothing lost is left");
+            }))
+            .await
+            .expect("Test failed");
+        let instance_events = events
+            .iter()
+            .filter(|event| matches!(event, LoreEvent::RepositoryInstance(_)))
+            .count();
+        let reports = lost_reports(&events);
+        assert_eq!(reports.len(), 3);
+        assert_eq!(instance_events, 3, "only lost registrations are reported");
+        assert!(reports.iter().all(|report| names_no_instance(report)));
+    }
+
+    /// Removing lost registrations in a dry run reports each one it would remove, removes none,
+    /// and registers the current instance nowhere.
+    #[tokio::test]
+    async fn a_dry_run_of_removing_lost_instances_reports_them_and_removes_and_registers_nothing() {
+        let (immutable_store, mutable_store, _) =
+            test_store_create().await.expect("Failed to create stores");
+        let lost: [InstanceId; 3] = std::array::from_fn(|_| InstanceId::generate());
+        let dry_run = LoreGlobalArgs {
+            dry_run: 1,
+            ..Default::default()
+        };
+
+        #[allow(clippy::disallowed_methods)]
+        let ((), events) = runtime()
+            .spawn(recorded(dry_run, async move {
+                let current = InstanceId::generate();
+                let repository =
+                    test_repository(immutable_store, mutable_store.clone(), current).await;
+                let blobs = lost_registration_blobs(&repository).await;
+                for (instance, blob) in lost.into_iter().zip(blobs) {
+                    store_registration_key(&mutable_store, repository.id, instance, blob).await;
+                }
+
+                let removed = instance::remove_lost_instances(repository.clone())
+                    .await
+                    .expect("removing lost registrations failed");
+                assert_eq!(removed, 3);
+
+                for (instance, blob) in lost.into_iter().zip(blobs) {
+                    let (key, key_type) = instance_key(SALT_LORE, instance);
+                    assert_eq!(
+                        mutable_store
+                            .clone()
+                            .load(repository.id, key, key_type)
+                            .await
+                            .expect("load registration key failed"),
+                        blob,
+                        "a dry run removes no lost registration"
+                    );
+                }
+                let (key, key_type) = instance_key(SALT_LORE, current);
+                assert!(
+                    mutable_store
+                        .clone()
+                        .load(repository.id, key, key_type)
+                        .await
+                        .unwrap_or_default()
+                        .is_zero(),
+                    "a dry run registers no instance"
+                );
+            }))
+            .await
+            .expect("Test failed");
+        let reports = lost_reports(&events);
+        assert_eq!(reports.len(), 3);
+        assert!(reports.iter().all(|report| names_no_instance(report)));
+    }
+
+    /// Removing lost registrations needs a repository that can write, and removes nothing
+    /// without one.
+    #[tokio::test]
+    async fn removing_lost_instances_is_refused_without_a_write_token() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let writer = test_repository(
+                    immutable_store.clone(),
+                    mutable_store.clone(),
+                    InstanceId::generate(),
+                )
+                .await;
+                let lost = InstanceId::generate();
+                let blob = lost_registration_blobs(&writer).await[0];
+                store_registration_key(&mutable_store, writer.id, lost, blob).await;
+                let reader = read_only_repository(
+                    immutable_store,
+                    mutable_store.clone(),
+                    writer.id,
+                    InstanceId::generate(),
+                );
+
+                let error = instance::remove_lost_instances(reader)
+                    .await
+                    .expect_err("a repository that can't write is refused");
+                assert!(error.is_write_required(), "{error}");
+
+                let (key, key_type) = instance_key(SALT_LORE, lost);
+                assert_eq!(
+                    mutable_store
+                        .clone()
+                        .load(writer.id, key, key_type)
+                        .await
+                        .expect("load registration key failed"),
+                    blob,
+                    "the lost registration stays"
+                );
+            }))
+            .await
+            .expect("Test failed");
+    }
+
+    /// Removing lost registrations registers the current instance again where its own
+    /// registration is the lost one.
+    #[tokio::test]
+    async fn removing_lost_instances_registers_the_current_instance_whose_registration_is_lost() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let current = InstanceId::generate();
+                let repository =
+                    test_repository(immutable_store, mutable_store.clone(), current).await;
+                let blob = lost_registration_blobs(&repository).await[0];
+                store_registration_key(&mutable_store, repository.id, current, blob).await;
+
+                let removed = instance::remove_lost_instances(repository.clone())
+                    .await
+                    .expect("removing lost registrations failed");
+                assert_eq!(removed, 1);
+
+                assert_eq!(
+                    instance_ids(&list_instances(&repository).await.expect("list failed")),
+                    vec![current],
+                    "the current instance is registered again"
+                );
+            }))
+            .await
+            .expect("Test failed");
+    }
+
     /// `repository create --force` and a re-clone on a shared store both wipe
     /// `.lore` and mint a new instance ID while the shared mutable store keeps
     /// the registration of the instance they replaced. The new registration

@@ -1487,36 +1487,85 @@ def test_update_path_after_move(new_lore_repo, scratch_dir):
     assert len(old_path_instances) == 0
 
 
+@pytest.mark.own_vfs("moves an instance's directory away to leave it stale, which a virtual clone's mount holds")
+@pytest.mark.smoke
+def test_clone_keeps_a_stale_instance_and_its_state(new_lore_repo):
+    """Cloning with --use-shared-store prunes no stale instance: an instance
+    whose path the clone can't see keeps its registration, branch and revision,
+    and opens again once its path is back."""
+    repo_a, repo_b = create_shared_instances(new_lore_repo)
+    instance_b = get_instance_id(repo_b.repository_info())
+    assert instance_b is not None
+
+    def listed_b(repo):
+        output = repo.run(["repository", "instance", "list"], json=True)
+        listed = [
+            i
+            for i in parse_jsonl(output, "repositoryInstance")
+            if to_posix(i["path"]) == to_posix(repo_b.path)
+        ]
+        assert len(listed) == 1, listed
+        return listed[0]["branchName"], listed[0]["revision"]
+
+    before = listed_b(repo_a)
+    assert before[0] == "main"
+
+    # Hide instance B, as another container's mount namespace does
+    hidden = repo_b.path + "-hidden"
+    os.rename(repo_b.path, hidden)
+    try:
+        repo_c = repo_a.clone(use_shared_store=True)
+
+        output = repo_c.run(["repository", "instance", "list"], json=True)
+        instances = parse_jsonl(output, "repositoryInstance")
+        paths = [to_posix(i["path"]) for i in instances]
+        assert to_posix(repo_a.path) in paths
+        assert to_posix(repo_c.path) in paths
+        stale = [i for i in instances if i["stale"] != 0]
+        assert [to_posix(i["path"]) for i in stale] == [to_posix(repo_b.path)], (
+            "the clone must leave the instance it can't see registered"
+        )
+        assert listed_b(repo_c) == before, "the instance keeps its branch and revision"
+    finally:
+        os.rename(hidden, repo_b.path)
+
+    repo_b.status()
+    assert listed_b(repo_b) == before
+    output = repo_a.run(["repository", "instance", "list"], json=True)
+    instances = parse_jsonl(output, "repositoryInstance")
+    assert all(i["stale"] == 0 for i in instances), instances
+
+
 @pytest.mark.own_vfs("deletes an instance's directory to leave it stale, which a virtual clone's mount holds")
 @pytest.mark.smoke
-def test_background_prune_during_clone(new_lore_repo):
-    """Cloning with --use-shared-store should automatically prune stale
-    instances in the background."""
+def test_instance_prune_dry_run_reports_and_removes_nothing(new_lore_repo):
+    """`repository instance prune --dry-run` names the stale instance it would
+    prune, says so in those words, and leaves it registered for a prune to
+    remove."""
     repo_a, repo_b = create_shared_instances(new_lore_repo)
-
-    # Delete instance B to make it stale
     shutil.rmtree(repo_b.path)
 
-    # Verify stale instance exists
+    output = repo_a.run(["repository", "instance", "prune"], json=True, dry_run=True)
+    reported = parse_jsonl(output, "repositoryInstance")
+    assert [to_posix(i["path"]) for i in reported] == [to_posix(repo_b.path)]
+
+    text = repo_a.run(["repository", "instance", "prune"], dry_run=True)
+    assert "Would prune 1 stale instance(s)" in text, text
+    assert "  Would prune " in text, text
+    assert "Pruned" not in text, text
+
     output = repo_a.run(["repository", "instance", "list"], json=True)
     instances = parse_jsonl(output, "repositoryInstance")
     stale = [i for i in instances if i["stale"] != 0]
-    assert len(stale) == 1
-
-    # Clone a new instance — background prune should clean up stale entry
-    repo_c = repo_a.clone(use_shared_store=True)
-
-    # After clone (which awaits the prune task), stale instance should be gone
-    output = repo_c.run(["repository", "instance", "list"], json=True)
-    instances = parse_jsonl(output, "repositoryInstance")
-    stale = [i for i in instances if i["stale"] != 0]
-    assert len(stale) == 0, (
-        f"Expected no stale instances after clone with background prune, got {len(stale)}"
+    assert [to_posix(i["path"]) for i in stale] == [to_posix(repo_b.path)], (
+        "a dry run must leave the stale instance registered"
     )
-    # Should have repo_a and repo_c (B was pruned)
-    paths = [to_posix(i["path"]) for i in instances]
-    assert to_posix(repo_a.path) in paths
-    assert to_posix(repo_c.path) in paths
+
+    text = repo_a.run(["repository", "instance", "prune"])
+    assert "Pruned 1 stale instance(s)" in text, text
+    output = repo_a.run(["repository", "instance", "list"], json=True)
+    instances = parse_jsonl(output, "repositoryInstance")
+    assert [to_posix(i["path"]) for i in instances] == [to_posix(repo_a.path)]
 
 
 @pytest.mark.smoke

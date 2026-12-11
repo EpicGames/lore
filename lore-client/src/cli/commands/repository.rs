@@ -472,7 +472,12 @@ pub enum RepositoryInstanceCommands {
     /// revision, paths that now hold a different instance, and registrations whose data is missing
     /// from the local store or malformed. An SWFS instance is kept while its `.lore` remains in the
     /// external root, even when it's not mounted, and so is an instance whose external directory
-    /// can't be checked, as while the external root is unavailable.
+    /// can't be checked, as while the external root is unavailable. Paths are judged as this
+    /// machine sees them, so this can discard work: an instance in use on another machine or in
+    /// another container is removed too, and loses its current
+    /// branch, current revision and staged state. Its files stay, but it no longer opens and has
+    /// to be cloned again. Run with --dry-run first to list what would be removed and remove
+    /// nothing
     Prune,
     /// Delete the current instance: unmount (if a virtual instance), deregister from mutable store, and delete associated directories
     Delete,
@@ -1976,29 +1981,48 @@ fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
 
 fn handle_repository_instance_prune(globals: LoreGlobalArgs) -> u8 {
     let args = lore::repository::LoreRepositoryInstancePruneArgs {};
+    let dry_run = globals.dry_run();
+    let pruned = if dry_run { "Would prune" } else { "Pruned" };
 
     let pruned_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let pruned_count_clone = pruned_count.clone();
+    // The instances removed, which a registration whose data is lost is not.
+    let instance_count = std::sync::atomic::AtomicU32::new(0);
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::Complete(_) => {
                 let count = pruned_count_clone.load(std::sync::atomic::Ordering::Relaxed);
                 if count > 0 {
-                    println!("Pruned {count} stale instance(s)");
+                    println!("{pruned} {count} stale instance(s)");
                 } else {
                     println!("No stale instances found");
+                }
+                let instances = instance_count.load(std::sync::atomic::Ordering::Relaxed);
+                if instances > 0 && dry_run {
+                    println!(
+                        "Nothing was removed. Pruning discards the current branch, current \
+                         revision and staged state of each instance listed, including one in \
+                         use elsewhere that this machine doesn't see"
+                    );
+                } else if instances > 0 {
+                    println!(
+                        "The current branch, current revision and staged state of each \
+                         instance listed are discarded. One still in use elsewhere no longer \
+                         opens: delete it and clone it again"
+                    );
                 }
             }
             LoreEvent::RepositoryInstance(data) => {
                 pruned_count_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if data.stale == 4 {
                     println!(
-                        "  Pruned a registration whose data is missing from the local store or \
-                         malformed"
+                        "  {pruned} a registration whose data is missing from the local store \
+                         or malformed"
                     );
                 } else {
+                    instance_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     println!(
-                        "  Pruned {} {}{}",
+                        "  {pruned} {} {}{}",
                         data.instance_id,
                         data.path,
                         instance_stale_suffix(data.stale)
