@@ -47,6 +47,13 @@ impl UdsStream {
         &mut Box::leak(Box::<Vec<u8>>::new(Vec::new())).as_slice()
     }
 
+    pub fn drain_before_close(
+        self,
+        _within: std::time::Duration,
+    ) -> impl std::future::Future<Output = ()> {
+        async { panic!("Networking not supported on this OS") }
+    }
+
     pub fn try_clone(&self) -> std::io::Result<Self> {
         panic!("Networking not supported on this OS")
     }

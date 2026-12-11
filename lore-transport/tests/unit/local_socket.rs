@@ -243,3 +243,72 @@ fn the_socket_file_takes_the_mode_asked_for() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o640);
 }
+
+/// A peer that writes before it reads: it reads what was written to it before the drain, then the
+/// end of the connection, and the drain ends once the peer closes, well within its bound.
+#[tokio::test]
+async fn a_drain_lets_the_peer_read_what_was_written_and_ends_once_it_closes() {
+    let dir = TempDir::new("lore-local-socket-drain-close-");
+    let path = socket_in(&dir);
+    let listener = listen(&path);
+
+    let client = std::thread::spawn(move || {
+        let mut stream = local_socket::Stream::connect(&path).unwrap();
+        // More than the socket buffers hold, so the write completes only once it is read.
+        let written = stream.write_all(&vec![0; 8 << 20]);
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        (written, answer)
+    });
+    let mut served = listener.accept().unwrap();
+    served.write_all(b"refused").unwrap();
+    let began = Instant::now();
+    served.drain_before_close(PATIENCE).await;
+    let drained = began.elapsed();
+
+    let (written, answer) = client.join().unwrap();
+    written.expect("the drain must read the peer's write to the end");
+    assert_eq!(answer, b"refused");
+    assert!(drained < PATIENCE, "the drain took {drained:?}");
+}
+
+/// A drain ends within its bound on a peer that does not close its side: one that stays silent,
+/// one that goes on sending, and one that sends until just before the bound and then stays
+/// silent.
+#[tokio::test]
+async fn a_drain_ends_within_its_bound_on_a_peer_that_does_not_close() {
+    const WITHIN: Duration = Duration::from_millis(300);
+    let dir = TempDir::new("lore-local-socket-drain-bound-");
+    let path = socket_in(&dir);
+    let listener = listen(&path);
+
+    for sends_for in [Duration::ZERO, 2 * WITHIN, WITHIN - WITHIN / 10] {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let client_done = std::sync::Arc::clone(&done);
+        let mut stream = local_socket::Stream::connect(&path).unwrap();
+        let served = listener.accept().unwrap();
+        let client = std::thread::spawn(move || {
+            let began = Instant::now();
+            while began.elapsed() < sends_for
+                && !client_done.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                if stream.write_all(&[0; 1024]).is_err() {
+                    break;
+                }
+            }
+            while !client_done.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let began = Instant::now();
+        served.drain_before_close(WITHIN).await;
+        let drained = began.elapsed();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        client.join().unwrap();
+
+        assert!(
+            drained >= WITHIN - Duration::from_millis(50) && drained < Duration::from_secs(2),
+            "sending for {sends_for:?}: the drain took {drained:?}"
+        );
+    }
+}

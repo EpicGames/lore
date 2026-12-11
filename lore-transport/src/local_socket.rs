@@ -16,6 +16,7 @@
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use lore_base::fs::lock::FSLock;
 use socket2::Domain;
@@ -108,6 +109,49 @@ impl Stream {
         Ok(Self {
             socket: self.socket.try_clone()?,
         })
+    }
+
+    /// The same connection on the runtime. Its readiness comes from the runtime this is called on.
+    pub fn into_async(self) -> io::Result<AsyncStream> {
+        let Self { socket } = self;
+        socket.set_nonblocking(true)?;
+        #[cfg(target_family = "unix")]
+        let stream = tokio::net::UnixStream::from_std(socket.into())?;
+        #[cfg(target_family = "windows")]
+        let stream = tokio::net::TcpStream::from_std(socket.into())?;
+        Ok(stream)
+    }
+
+    /// Shuts down the write side, then reads and discards what the peer sends until it closes its
+    /// side, a read fails, or `within` has passed, before dropping the stream. A socket closed
+    /// with data unread resets the connection on Windows, and the reset discards what the peer has
+    /// not yet read; closed after this, it is closed gracefully, unless the drain stopped before
+    /// the peer closed its side.
+    ///
+    /// Runs on the runtime's reactor rather than blocking a thread, so a peer that stays silent
+    /// holds no blocking worker.
+    pub async fn drain_before_close(self, within: Duration) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Write);
+        let Ok(stream) = self.into_async() else {
+            return;
+        };
+        let _ = tokio::time::timeout(within, async {
+            loop {
+                if stream.readable().await.is_err() {
+                    return;
+                }
+                let mut discarded = [0; 8 << 10];
+                match stream.try_read(&mut discarded) {
+                    Ok(0) => return,
+                    Ok(_) => {}
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock
+                            || err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => return,
+                }
+            }
+        })
+        .await;
     }
 }
 

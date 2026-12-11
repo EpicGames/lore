@@ -109,6 +109,16 @@ impl UdsStream {
         self.stream.try_clone().map(|stream| Self { stream })
     }
 
+    /// Shuts down the write side, reads what the peer goes on sending on the runtime, and drops
+    /// the stream, as [`local_socket::Stream::drain_before_close`] does, so that closing the
+    /// connection does not discard what the peer has yet to read.
+    pub fn drain_before_close(
+        self,
+        within: std::time::Duration,
+    ) -> impl std::future::Future<Output = ()> {
+        self.stream.drain_before_close(within)
+    }
+
     /// Connects to the service listening on the socket `name` names, failing at once when none
     /// does.
     pub fn connect(name: &str) -> Result<UdsStream, UdsConnectionError> {

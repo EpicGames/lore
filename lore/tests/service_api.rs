@@ -111,13 +111,22 @@ mod tests {
         lore_io::test_util::verified_scratch_base(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")))
     });
 
-    /// Asks the service running in this process to stop as it drops, so that a test that fails
-    /// leaves none running for the next.
+    /// Asks the service running in this process to stop as it drops, and waits up to 15 s for it
+    /// to end, so that a test that fails leaves none running for the next.
     struct StopsTheService;
 
     impl Drop for StopsTheService {
         fn drop(&mut self) {
             lore::remote::service_process::request_service_stop();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while lore::remote::service_process::service_runs_in_this_process()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if lore::remote::service_process::service_runs_in_this_process() {
+                eprintln!("the service in this process still runs 15 s after it was asked to stop");
+            }
         }
     }
 
@@ -801,24 +810,31 @@ mod tests {
     }
 
     /// What `read` reads of the service's answer to `opening`, written on a
-    /// connection of its own to this target's socket.
-    ///
-    /// Runs on a thread of its own rather than on the runtime's blocking pool:
-    /// this process relays its calls, so the pool is small, and the service's
-    /// accept loop and its read of the opening each hold a thread of it.
+    /// connection of its own to this target's socket, whether the write fails or not.
     async fn exchange<Answer: Send + 'static>(
         opening: Vec<u8>,
         read: fn(&mut lore::remote::network::UdsStream) -> Answer,
     ) -> Answer {
+        exchange_writing(opening, read).await.1
+    }
+
+    /// Whether `opening` wrote in full on a connection of its own to this target's
+    /// socket, and what `read` then reads of the service's answer.
+    ///
+    /// Runs on a thread of its own rather than on the runtime's blocking pool:
+    /// this process relays its calls, so the pool is small, and the service's
+    /// accept loop and its read of the opening each hold a thread of it.
+    async fn exchange_writing<Answer: Send + 'static>(
+        opening: Vec<u8>,
+        read: fn(&mut lore::remote::network::UdsStream) -> Answer,
+    ) -> (std::io::Result<()>, Answer) {
         let (answered, answer) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let mut connection =
                 lore::remote::network::UdsStream::connect(lore::remote::service_socket_name())
                     .expect("the service must accept a connection");
-            // Not checked: a service that refuses the hello closes the connection without
-            // reading what follows it, which can fail the write of a large call.
-            let _ = std::io::Write::write_all(connection.writer(), &opening);
-            let _ = answered.send(read(&mut connection));
+            let written = std::io::Write::write_all(connection.writer(), &opening);
+            let _ = answered.send((written, read(&mut connection)));
         });
         tokio::time::timeout(Duration::from_secs(15), answer)
             .await
@@ -848,6 +864,7 @@ mod tests {
         let _settings = machine_settings("service-api-handshake-");
 
         lore::runtime().block_on(async {
+            let _stops = StopsTheService;
             let service = run_service_here().await;
             let ours = Schemas::THIS_BUILD;
 
@@ -855,14 +872,14 @@ mod tests {
                 exchange(hello_of([ours.to_server, ours.to_client]), read_answer).await,
                 Answer::Hello(ours)
             );
-            // A call larger than the socket buffers hold follows the hello, and the client still
-            // reads the refusal the service wrote before it closed the connection.
+            // A call larger than the socket buffers hold follows the hello. The service reads it
+            // to the end before it closes the connection: a socket closed with data unread
+            // resets the connection on Windows, which can discard the refusal unread.
             let mut refused_call = hello_of([ours.to_server ^ 1, ours.to_client]);
             write_payload(&mut refused_call, &vec![0; 8 << 20]).expect("the call must write");
-            assert!(matches!(
-                exchange(refused_call, read_answer).await,
-                Answer::Refusal(_)
-            ));
+            let (written, answer) = exchange_writing(refused_call, read_answer).await;
+            written.expect("the service must read the call it refused to the end");
+            assert!(matches!(answer, Answer::Refusal(_)));
             for schemas in [
                 [ours.to_server ^ 1, ours.to_client],
                 [ours.to_server, ours.to_client ^ 1],
@@ -882,6 +899,32 @@ mod tests {
                 exchange(older, read_answer).await,
                 Answer::Refusal(_)
             ));
+
+            // A refused client that stays open without closing must not hold a core blocking
+            // worker and stall other clients behind its drain window.
+            let mut silent_refused =
+                lore::remote::network::UdsStream::connect(lore::remote::service_socket_name())
+                    .expect("the service must accept a connection");
+            std::io::Write::write_all(
+                silent_refused.writer(),
+                &hello_of([ours.to_server ^ 1, ours.to_client]),
+            )
+            .expect("the refused hello must write");
+            assert!(matches!(
+                read_answer(&mut silent_refused),
+                Answer::Refusal(_)
+            ));
+            let began = Instant::now();
+            assert_eq!(
+                exchange(hello_of([ours.to_server, ours.to_client]), read_answer).await,
+                Answer::Hello(ours)
+            );
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "a silent refused client stalled another client for {:?}",
+                began.elapsed()
+            );
+            drop(silent_refused);
 
             assert!(socket_is_accepting(), "a refusal must not end the service");
             assert_eq!(quit().await, 0);

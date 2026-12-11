@@ -4,6 +4,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use lore_base::lore_spawn;
@@ -33,6 +34,12 @@ use crate::remote::message::write_stop_result;
 use crate::remote::network::UdsStream;
 use crate::service::LoreServiceStopArgs;
 use crate::service::initialization::push_service_log;
+
+/// How long the service goes on reading what a client it refused sends, so that its close does
+/// not reset the connection before the client reads the refusal. A client writes its call at once
+/// and closes the connection once it has read the answer, in far less time; the bound ends the
+/// connection task for a client that does neither.
+const REFUSED_CLIENT_DRAIN: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Copy, Clone)]
 pub struct ConnectionId(pub usize);
@@ -105,7 +112,7 @@ enum Request {
 
 /// Reads what the client asks for, answering a call's hello first: with this build's schemas
 /// where they equal the client's, so that the call can be decoded, or else with a refusal.
-fn blocking_read_request(connection: &mut UdsStream) -> Result<Request, ConnectionError> {
+fn blocking_read_request(mut connection: UdsStream) -> Result<Request, ConnectionError> {
     let opening =
         blocking_read_opening(connection.reader()).forward::<ConnectionError>("reading a hello")?;
     let reason = match opening {
@@ -192,26 +199,30 @@ impl IpcConnection {
     }
 
     async fn handle_connection(self) -> Result<(), ConnectionError> {
-        let mut connection = self.connection.try_clone().internal("cloning connection")?;
+        let connection = self.connection.try_clone().internal("cloning connection")?;
         // Parks a core blocking thread until the peer sends or hangs up, so live
         // connections consume core's blocking pool one thread apiece.
-        let (command, payload) = match lore_base::lore_spawn_blocking!(move || {
-            blocking_read_request(&mut connection)
-        })
-        .await
-        .internal("failed reading")??
-        {
-            Request::Closed => return Ok(()),
-            Request::Call(command, payload) => (command, payload),
-            Request::Stop { force } => return Box::pin(self.stop(force)).await,
-            Request::Refused(reason) => {
-                // A potential issue, not a failure of this service: a client of another build
-                // keeps failing until its user replaces the service.
-                self.service_state
-                    .push_log(LoreLogLevel::Warn, format!("Refused a client: {reason}"));
-                return Ok(());
-            }
-        };
+        let (command, payload) =
+            match lore_base::lore_spawn_blocking!(move || { blocking_read_request(connection) })
+                .await
+                .internal("failed reading")??
+            {
+                Request::Closed => return Ok(()),
+                Request::Call(command, payload) => (command, payload),
+                Request::Stop { force } => return Box::pin(self.stop(force)).await,
+                Request::Refused(reason) => {
+                    // A potential issue, not a failure of this service: a client of another build
+                    // keeps failing until its user replaces the service.
+                    self.service_state
+                        .push_log(LoreLogLevel::Warn, format!("Refused a client: {reason}"));
+                    // Drained on the runtime rather than in `blocking_read_request`, so a silent
+                    // refused client holds no core blocking worker.
+                    self.connection
+                        .drain_before_close(REFUSED_CLIENT_DRAIN)
+                        .await;
+                    return Ok(());
+                }
+            };
 
         //TODO(UCS-16094): Determine if this should be unbounded or bounded
         // Create a channel so the callback task can send messages to this network thread, so they

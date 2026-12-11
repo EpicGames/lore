@@ -192,9 +192,9 @@ fn request(
 ) -> Result<Response, ServiceCallError> {
     let sent = write_hello(connection.writer())
         .and_then(|()| write_message(connection.writer(), &message));
-    // The answer is read before a failed write is reported: a service that refuses the hello
-    // closes the connection without reading the call, which fails the write of a call larger than
-    // the socket buffers.
+    // The answer is read before a failed write is reported: a service of an earlier build that
+    // refuses the hello closes the connection without reading the call, which fails the write of
+    // a call larger than the socket buffers.
     blocking_check_answer(connection.reader(), sent)?;
     let first = blocking_read_message(connection.reader())
         .forward::<ServiceCallError>("receiving message")?;
