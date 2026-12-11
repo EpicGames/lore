@@ -290,6 +290,18 @@ def remote_branch_ids(repo: Lore, name: str) -> list[str]:
     return [e["id"] for e in remote_branch_entries(repo) if e["name"] == name]
 
 
+BRANCH_QUERY = re.compile(r"Query branch: id\[Some\((\w+)\)\] / name\[None\] in repository (\w+)$")
+
+
+def queries_of_branch(output: str, branch: str) -> Counter[str]:
+    """How many times a command's debug `output` asks the remote for `branch`, by repository."""
+    return Counter(
+        match[2]
+        for line in output.splitlines()
+        if (match := BRANCH_QUERY.search(line.rstrip())) and match[1] == branch
+    )
+
+
 def layer_targets(repo: Lore) -> set[str]:
     """The target paths of the layers `layer list` shows."""
     return {

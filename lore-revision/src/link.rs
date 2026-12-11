@@ -557,6 +557,7 @@ pub async fn create_branch(
             )
         })?
         .latest;
+    branch::forget_remote(repository.id, branch_id);
 
     Ok(LinkBranchOutcome {
         revision: latest,
@@ -5198,7 +5199,7 @@ pub async fn check_link_merge_eligible(
         Err(_) => return LinkMergeEligibility::Skip,
     };
 
-    if branch::load_remote_latest(link_remote, link_context.id, target_branch)
+    if branch::load_remote(link_remote, link_context.id, target_branch)
         .await
         .is_err()
     {

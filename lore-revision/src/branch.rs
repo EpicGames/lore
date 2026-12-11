@@ -92,6 +92,7 @@ use crate::revision::DiffItem;
 use crate::revision::DiffResult;
 use crate::runtime::CancellationCheck;
 use crate::runtime::check_cancelled;
+use crate::runtime::try_execution_context;
 use crate::scope;
 use crate::state;
 use crate::state::Mark;
@@ -335,7 +336,7 @@ pub struct LoreBranchUnprotectEventData {
     pub name: LoreString,
 }
 
-#[error_set]
+#[error_set(clone)]
 pub enum BranchError {
     Cancelled,
     LinkPinsDiverge,
@@ -1123,7 +1124,48 @@ pub fn load_name_to_id_local(
     )
 }
 
+/// The remote's answers to branch queries, by repository and branch, kept for a call that arms
+/// them ([`crate::interface::ExecutionContext::keep_remote_branches`]).
+pub(crate) type RemoteBranches = parking_lot::Mutex<
+    HashMap<
+        (RepositoryId, BranchId),
+        Arc<tokio::sync::OnceCell<Result<BranchStatus, BranchError>>>,
+    >,
+>;
+
+/// `branch` of `repository` on the remote, answered once per call that keeps the remote's answers.
+/// A transient failure isn't kept, so the next asker asks again.
 pub async fn load_remote(
+    remote: Arc<Connection>,
+    repository: RepositoryId,
+    branch: BranchId,
+) -> Result<BranchStatus, BranchError> {
+    let Some(kept) = try_execution_context().and_then(|context| context.remote_branches()) else {
+        return query_remote(remote, repository, branch).await;
+    };
+    let key = (repository, branch);
+    let cell = kept.lock().entry(key).or_default().clone();
+    let answer = cell
+        .get_or_init(|| Box::pin(query_remote(remote, repository, branch)))
+        .await
+        .clone();
+    if answer
+        .as_ref()
+        .is_err_and(|err| !err.is_branch_not_found() && !is_refusal(err))
+    {
+        kept.lock().remove(&key);
+    }
+    answer
+}
+
+/// Drops the answer the call keeps for `branch` of `repository`, after the call changed it.
+pub(crate) fn forget_remote(repository: RepositoryId, branch: BranchId) {
+    if let Some(kept) = try_execution_context().and_then(|context| context.remote_branches()) {
+        kept.lock().remove(&(repository, branch));
+    }
+}
+
+async fn query_remote(
     remote: Arc<Connection>,
     repository: RepositoryId,
     branch: BranchId,
@@ -1322,13 +1364,13 @@ pub async fn load_latest_preferring_remote(
     if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
         repository.remote().await,
         "connecting to the remote",
-    )? && let Some(latest) = absent_unless_refused::<_, _, BranchError>(
-        load_remote_latest(remote, repository.id, branch).await,
+    )? && let Some(status) = absent_unless_refused::<_, _, BranchError>(
+        load_remote(remote, repository.id, branch).await,
         "loading the remote branch latest",
     )? {
-        return Ok(latest);
+        return Ok(status.latest);
     }
-    Ok(load_latest(repository.clone(), branch)
+    Ok(load_latest_local(repository.clone(), branch)
         .await
         .unwrap_or_default())
 }
@@ -5043,10 +5085,12 @@ pub async fn delete_remote(
         .await
         .forward::<BranchError>("Failed to connect to remote revision service")?;
 
+    let deleted = remote.branch_delete(branch).await;
+    forget_remote(repository, branch);
     // The service answers NOT_FOUND here for one reason only, and callers
     // distinguish the missing-branch case to decide whether to skip. Left as the
     // transport's generic NotFound it is indistinguishable from a real failure.
-    match remote.branch_delete(branch).await {
+    match deleted {
         Err(err) if err.is_not_found() => Err(BranchError::BranchNotFound(
             BranchNotFound {
                 branch: branch.to_string(),

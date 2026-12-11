@@ -1141,6 +1141,8 @@ pub struct ExecutionContext {
     /// or shutdown cancels it. `None` for a call nothing can cancel, such as a client command that
     /// is not armed.
     cancellation: Option<crate::runtime::Cancellation>,
+    /// The remote's answers to the branch queries of this call, while a [`KeptRemoteBranches`] lives.
+    remote_branches: arc_swap::ArcSwapOption<crate::branch::RemoteBranches>,
     /// The linked repositories that refused this call's caller, which the rest of the call skips.
     denied_repositories: parking_lot::Mutex<std::collections::HashSet<crate::lore::RepositoryId>>,
     /// The context of the work this call starts that may outlive it. See [`Self::detached`].
@@ -1340,12 +1342,32 @@ impl ExecutionContext {
             .get_or_init(crate::branch::push::PushBudget::default)
     }
 
+    /// Keeps the remote's answers to this call's branch queries until the returned guard drops.
+    pub(crate) fn keep_remote_branches(self: &Arc<Self>) -> KeptRemoteBranches {
+        self.remote_branches.store(Some(Arc::default()));
+        KeptRemoteBranches(self.clone())
+    }
+
+    /// The remote's answers to this call's branch queries, where the call keeps them.
+    pub(crate) fn remote_branches(&self) -> Option<Arc<crate::branch::RemoteBranches>> {
+        self.remote_branches.load_full()
+    }
+
     pub(crate) fn deny_repository(&self, id: crate::lore::RepositoryId) {
         self.denied_repositories.lock().insert(id);
     }
 
     pub(crate) fn repository_denied(&self, id: crate::lore::RepositoryId) -> bool {
         self.denied_repositories.lock().contains(&id)
+    }
+}
+
+/// Drops the remote's answers [`ExecutionContext::keep_remote_branches`] kept.
+pub(crate) struct KeptRemoteBranches(Arc<ExecutionContext>);
+
+impl Drop for KeptRemoteBranches {
+    fn drop(&mut self) {
+        self.0.remote_branches.store(None);
     }
 }
 
@@ -1363,6 +1385,7 @@ impl Default for ExecutionContext {
             fragment_stats: OnceLock::new(),
             push_stats: OnceLock::new(),
             push_budget: OnceLock::new(),
+            remote_branches: Default::default(),
             denied_repositories: Default::default(),
             environment: None,
             cancellation: None,

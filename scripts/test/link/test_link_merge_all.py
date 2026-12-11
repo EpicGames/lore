@@ -57,6 +57,7 @@ from link_helpers import (
     mounted_files,
     parent_with_a_link_merging_into_a_failure,
     push_revision,
+    queries_of_branch,
     remount,
     remove_link,
     repo_holding_links,
@@ -1791,14 +1792,18 @@ def test_link_merge_all_merges_a_nested_link(new_lore_repo, link):
         branch="feature",
     )
 
+    output = urc.branch_merge_start(
+        "feature", message="Merge feature", link=None if link == "mine" else link, level="debug"
+    )
     if link == "mine":
-        urc.branch_merge_start("feature", message="Merge feature")
         assert urc.unresolved_paths() == {f"{outer}/b-root.txt"}
         urc.branch_merge_resolve_mine()
         urc.commit("Merge feature")
-    else:
-        urc.branch_merge_start("feature", message="Merge feature", link=link)
     urc.push()
+    asked = {"vendor/b": [repo_b, repo_c], NESTED_LINK: [repo_c]}.get(link, [urc, repo_b, repo_c])
+    assert queries_of_branch(output, urc.branch_info("feature").id) == {
+        repo.get_id(): 1 for repo in asked
+    }
 
     b_root = {"mine": "main\n", NESTED_LINK: "content from repository B\n"}
     for repo in [urc, urc.clone()]:
@@ -2528,17 +2533,20 @@ def test_link_merge_all_pin_conflict_in_a_nested_link(
 @pytest.mark.smoke
 @pytest.mark.parametrize("shape", LINKS_TO_ONE_REPOSITORY)
 def test_link_merge_all_merges_a_repository_two_links_reach_once(new_lore_repo, shape):
-    """A repository two links reach at one pin is merged once: its main takes one merge revision,
-    which both links pin and both mounts hold, in a clone too, and a second merge leaves it as it
-    is."""
-    urc, d, _ = links_to_one_repository(new_lore_repo, shape)
+    """A repository two links reach at one pin is merged once, asked for the merged branch once:
+    its main takes one merge revision, which both links pin and both mounts hold, in a clone too,
+    and a second merge leaves it as it is."""
+    urc, d, holders = links_to_one_repository(new_lore_repo, shape)
     first, second = LINKS_TO_ONE_REPOSITORY[shape]
     diverge_one_repository_two_links_reach(urc, shape)
     d_main = d.branch_info("main").remote_latest
 
-    urc.branch_merge_start("feature", message="Merge feature")
+    output = urc.branch_merge_start("feature", message="Merge feature", level="debug")
     urc.push()
 
+    assert queries_of_branch(output, urc.branch_info("feature").id) == {
+        repo.get_id(): 1 for repo in (urc, d, *holders)
+    }
     d.branch_switch("main")
     merged = d.revision_info()
     assert merged.merge.split()[0] == d_main
