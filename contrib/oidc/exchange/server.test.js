@@ -19,7 +19,10 @@ const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
 const AUDIENCE = "https://localhost";
 const REPOSITORY = "0123456789abcdef0123456789abcdef";
 const OTHER_REPOSITORY = "fedcba9876543210fedcba9876543210";
+const THIRD_REPOSITORY = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const RESOURCE = `https://localhost/partitions/${REPOSITORY}`;
+const OTHER_RESOURCE = `https://localhost/partitions/${OTHER_REPOSITORY}`;
+const THIRD_RESOURCE = `https://localhost/partitions/${THIRD_REPOSITORY}`;
 
 const base64url = (data) => Buffer.from(data).toString("base64url");
 const decode = (token) => JSON.parse(Buffer.from(token.split(".")[1], "base64url"));
@@ -111,13 +114,15 @@ async function startService(t, provider, grants, env = {}) {
   return { url: `http://127.0.0.1:${port}`, grantsFile };
 }
 
-async function exchange(service, subjectToken, resource = RESOURCE) {
+async function exchange(service, subjectToken, resources = [RESOURCE]) {
   const form = new URLSearchParams({
     grant_type: TOKEN_EXCHANGE,
     subject_token_type: ACCESS_TOKEN_TYPE,
     subject_token: subjectToken,
-    resource,
   });
+  for (const resource of resources) {
+    form.append("resource", resource);
+  }
   const response = await fetch(`${service.url}/token`, { method: "POST", body: form });
   return { status: response.status, body: await response.json() };
 }
@@ -194,9 +199,74 @@ test("a repository the caller has no grant on is refused with invalid_target", a
 
   assert.equal((await exchange(service, token)).body.error, "invalid_target");
   for (const resource of [`https://localhost/partitions/${REPOSITORY.toUpperCase()}`, "https://localhost/other/x"]) {
-    assert.equal((await exchange(service, token, resource)).body.error, "invalid_target", resource);
+    assert.equal((await exchange(service, token, [resource])).body.error, "invalid_target", resource);
   }
-  assert.equal((await exchange(service, token, `https://localhost/partitions/${OTHER_REPOSITORY}`)).status, 200);
+  assert.equal((await exchange(service, token, [OTHER_RESOURCE])).status, 200);
+});
+
+test("a multi-resource request returns grants for every allowed requested repository", async (t) => {
+  const provider = await startProvider(t);
+  const service = await startService(t, provider, {
+    alice: {
+      [REPOSITORY]: ["write"],
+      [OTHER_REPOSITORY]: ["read", "admin"],
+    },
+    bob: {
+      "*": ["read"],
+      [REPOSITORY]: ["write"],
+    },
+  });
+  const token = loginToken(provider);
+
+  const { status, body } = await exchange(service, token, [RESOURCE, OTHER_RESOURCE]);
+  assert.equal(status, 200);
+  const claims = decode(body.access_token);
+  assert.deepEqual(claims.resources, [
+    { resource_id: `urc-${REPOSITORY}`, permission: ["write"] },
+    { resource_id: `urc-${OTHER_REPOSITORY}`, permission: ["read", "admin"] },
+  ]);
+
+  const deduped = await exchange(service, token, [RESOURCE, RESOURCE, OTHER_RESOURCE]);
+  assert.equal(deduped.status, 200);
+  assert.deepEqual(decode(deduped.body.access_token).resources, [
+    { resource_id: `urc-${REPOSITORY}`, permission: ["write"] },
+    { resource_id: `urc-${OTHER_REPOSITORY}`, permission: ["read", "admin"] },
+  ]);
+
+  const wildcard = await exchange(service, loginToken(provider, { sub: "bob" }), [RESOURCE, OTHER_RESOURCE]);
+  assert.equal(wildcard.status, 200);
+  assert.deepEqual(decode(wildcard.body.access_token).resources, [
+    { resource_id: `urc-${REPOSITORY}`, permission: ["read", "write"] },
+    { resource_id: `urc-${OTHER_REPOSITORY}`, permission: ["read"] },
+  ]);
+});
+
+test("a multi-resource request returns only the allowed subset, and refuses when none match", async (t) => {
+  const provider = await startProvider(t);
+  const service = await startService(t, provider, {
+    alice: {
+      [REPOSITORY]: ["write"],
+    },
+  });
+  const token = loginToken(provider);
+
+  const partial = await exchange(service, token, [OTHER_RESOURCE, RESOURCE, THIRD_RESOURCE]);
+  assert.equal(partial.status, 200);
+  assert.deepEqual(decode(partial.body.access_token).resources, [
+    { resource_id: `urc-${REPOSITORY}`, permission: ["write"] },
+  ]);
+
+  const none = await exchange(service, token, [OTHER_RESOURCE, THIRD_RESOURCE]);
+  assert.equal(none.status, 400);
+  assert.equal(none.body.error, "invalid_target");
+
+  const empty = await exchange(service, token, []);
+  assert.equal(empty.status, 400);
+  assert.equal(empty.body.error, "invalid_target");
+
+  const invalid = await exchange(service, token, [RESOURCE, "https://localhost/other/x"]);
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.error, "invalid_target");
 });
 
 test("grants on * and on the repository merge, and unknown actions are ignored", async (t) => {

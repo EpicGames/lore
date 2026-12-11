@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 // An example of a token exchange service for Lore's Tier 2, beside an OIDC provider that
-// handles login. It takes the provider's access token and one RFC 8707 `resource` naming a
-// repository, looks the caller up in the grants file, and returns a token for that
-// repository signed with its own key.
+// handles login. It takes the provider's access token and one or more RFC 8707 `resource`
+// values naming repositories, looks the caller up in the grants file, and returns a token
+// covering the allowed repositories signed with its own key.
 //
 // It isn't meant for real deployments. It shows what a token exchange service has to do for
 // Lore, for local development and testing: its signing key is generated at startup and kept
@@ -224,23 +224,52 @@ async function verifySubjectToken(token) {
   return claims;
 }
 
-/** The actions `user` holds on `repository`: its grants on `*` and on the repository. */
-function grantedActions(user, repository) {
+/** The repository IDs named by `resources`, deduplicated, or null when empty or any is invalid. */
+function parseRepositories(resources) {
+  if (resources.length === 0) return null;
+  const repositories = new Set();
+  for (const resource of resources) {
+    if (!resource.startsWith(RESOURCE_PREFIX)) return null;
+    const repository = resource.slice(RESOURCE_PREFIX.length);
+    if (!REPOSITORY_ID.test(repository)) return null;
+    repositories.add(repository);
+  }
+  return repositories;
+}
+
+/**
+ * The `resources` claim entries `user` holds on `repositories`: merges `*` and per-repository
+ * grants, ignoring unknown actions, and omits repositories with no valid action.
+ */
+function grantedResources(user, repositories) {
   const grants = JSON.parse(fs.readFileSync(GRANTS_FILE, "utf8"));
-  const userGrants = isObject(grants) && Object.hasOwn(grants, user) ? grants[user] : {};
-  const actions = new Set();
-  for (const scope of ["*", repository]) {
-    const listed = isObject(userGrants) && Object.hasOwn(userGrants, scope) ? userGrants[scope] : [];
+  const rawUserGrants = isObject(grants) && Object.hasOwn(grants, user) ? grants[user] : {};
+  const userGrants = isObject(rawUserGrants) ? rawUserGrants : {};
+  const actionsFor = (scope) => {
+    const listed = Object.hasOwn(userGrants, scope) ? userGrants[scope] : [];
     if (!Array.isArray(listed)) {
       log({ ignored: "grant that isn't a list", user, scope });
-      continue;
+      return [];
     }
+    const actions = [];
     for (const action of listed) {
-      if (LORE_ACTIONS.has(action)) actions.add(action);
+      if (LORE_ACTIONS.has(action)) actions.push(action);
       else log({ ignored: "unknown action", user, scope, action });
     }
+    return actions;
+  };
+  const wildcardActions = actionsFor("*");
+  const entries = [];
+  for (const repository of repositories) {
+    const actions = [...new Set([...wildcardActions, ...actionsFor(repository)])];
+    if (actions.length > 0) {
+      entries.push({
+        resource_id: RESOURCE_ID_TEMPLATE.replace("{id}", repository),
+        permission: actions,
+      });
+    }
   }
-  return [...actions];
+  return entries;
 }
 
 async function exchange(form) {
@@ -254,22 +283,20 @@ async function exchange(form) {
   if (!subject) {
     return [400, { error: "invalid_grant" }];
   }
-  const resources = form.getAll("resource");
-  const repository = resources.length === 1 && resources[0].startsWith(RESOURCE_PREFIX)
-    ? resources[0].slice(RESOURCE_PREFIX.length)
-    : "";
-  if (!REPOSITORY_ID.test(repository)) {
-    log({ refused: "not one repository resource", resources });
-    return [400, { error: "invalid_target", error_description: "one repository resource" }];
+  const rawResources = form.getAll("resource");
+  const repositories = parseRepositories(rawResources);
+  if (!repositories) {
+    log({ refused: "invalid repository resource", resources: rawResources });
+    return [400, { error: "invalid_target", error_description: "one or more repository resources" }];
   }
 
   // Grants name the user by the identity the Lore server records, and the exchanged token
   // keeps it, so the caller is the same user to the server in both tokens.
   const identity = loreIdentity(subject);
-  const actions = grantedActions(identity, repository);
-  log({ identity, repository, actions });
-  if (actions.length === 0) {
-    return [400, { error: "invalid_target", error_description: "no grant on the repository" }];
+  const resources = grantedResources(identity, repositories);
+  log({ identity, resources });
+  if (resources.length === 0) {
+    return [400, { error: "invalid_target", error_description: "no grant on any requested repository" }];
   }
 
   const now = Math.floor(Date.now() / 1000);
@@ -283,7 +310,7 @@ async function exchange(form) {
     iat: now,
     exp: expires,
     preferred_username: subject.preferred_username,
-    resources: [{ resource_id: RESOURCE_ID_TEMPLATE.replace("{id}", repository), permission: actions }],
+    resources,
   });
   return [200, {
     access_token: token,

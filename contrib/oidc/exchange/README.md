@@ -1,9 +1,9 @@
 # Token exchange service
 
 An example of a token exchange service (RFC 8693) for Lore's Tier 2, in one dependency-free
-Node.js file, `server.js`. It runs beside an OIDC provider that handles login, and issues the
-tokens scoped to one repository that the provider can't. `docker compose --profile tier2 up -d` in a provider's
-directory starts it on `127.0.0.1:8190`.
+Node.js file, `server.js`. It runs beside an OIDC provider that handles login, and issues tokens
+scoped to one or more repositories that the provider can't. `docker compose --profile tier2 up -d`
+in a provider's directory starts it on `127.0.0.1:8190`.
 
 > [!WARNING]
 > This service isn't meant for real deployments. It shows what a token exchange service has to do
@@ -14,8 +14,8 @@ directory starts it on `127.0.0.1:8190`.
 
 ## What it does
 
-1. The client sends the login token as `subject_token` and the repository as
-   `resource=https://localhost/partitions/<ID>`.
+1. The client sends the login token as `subject_token` and one or more
+   `resource=https://localhost/partitions/<ID>` parameters naming repositories.
 2. The service checks that the login token's `iss` is one of the provider's issuers, its signature
    against that issuer's keys, which it fetches through the issuer's discovery document, and its
    `aud` and `exp`.
@@ -23,12 +23,14 @@ directory starts it on `127.0.0.1:8190`.
    token: its `identity` claim, the alias `https://lore.org/claims/identity`, or else `sub`.
 4. It answers with a token of type `at+jwt` signed with its own key, valid for at most five
    minutes and never past the login token. The token carries the login token's identity, so the
-   caller is the same user to the Lore server in both tokens, and
-   `resources: [{"resource_id": "urc-<ID>", "permission": [...]}]`.
+   caller is the same user to the Lore server in both tokens, and an entry in `resources`
+   (`{"resource_id": "urc-<ID>", "permission": [...]}`) for each requested repository the caller
+   holds a grant on.
 
 It refuses a login token it can't verify with `invalid_grant`, which the Lore client reports as
-not authenticated, and a repository the caller has no grant on with `invalid_target`, which it
-reports as not authorized. When it can't fetch the provider's keys it answers `server_error`.
+not authenticated. It refuses a request with no `resource`, an invalid `resource`, or no grant on
+any requested repository with `invalid_target`, which the client reports as not authorized. When
+it can't fetch the provider's keys it answers `server_error`.
 
 The Lore server names the service as `[server.auth.oidc] token_exchange_issuer`, finds the service's
 keys through its discovery document at `/.well-known/openid-configuration`, and verifies the
