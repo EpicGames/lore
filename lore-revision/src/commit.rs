@@ -513,6 +513,87 @@ pub struct CommitOptions {
     pub layer: Option<String>,
 }
 
+/// Metadata a caller states for the revision a commit creates: one value and
+/// one format per key, parallel arrays as [`commit_with_metadata`] takes them.
+/// [`prepare_commit_metadata`] applies these keys after its own stamps, so a
+/// `created-by` given here is what the revision records. Distinct from
+/// [`crate::metadata::MetadataInherit`], which selects keys carried over from
+/// the source revision: these are the caller's own values.
+#[derive(Clone, Debug, Default)]
+pub struct CommitMetadata {
+    pub keys: LoreArray<LoreString>,
+    pub values: LoreArray<LoreString>,
+    pub formats: LoreArray<LoreMetadataType>,
+}
+
+impl CommitMetadata {
+    /// Refuses arrays of different lengths, a key the commit writes itself
+    /// ([`metadata::is_reserved`]), and a value its format cannot hold, each
+    /// with [`InvalidArguments`].
+    pub fn validate(&self) -> Result<(), InvalidArguments> {
+        let (keys, values, formats) = (
+            self.keys.as_slice(),
+            self.values.as_slice(),
+            self.formats.as_slice(),
+        );
+        metadata::matching_lengths(keys.len(), values.len(), formats.len())?;
+        for ((key, value), format) in keys.iter().zip(values).zip(formats) {
+            let key = key.as_str();
+            if metadata::is_reserved(key) {
+                return Err(InvalidArguments {
+                    reason: format!(
+                        "metadata key `{key}` is written by the commit and cannot be set"
+                    ),
+                });
+            }
+            parse_stated_value(key, value.as_str(), *format)?;
+        }
+        Ok(())
+    }
+}
+
+/// A caller's metadata value, parsed by the format it was given with.
+enum StatedValue<'a> {
+    Address(Address),
+    Boolean(bool),
+    Context(Context),
+    Hash(Hash),
+    Numeric(u64),
+    String(&'a str),
+}
+
+fn parse_stated_value<'a>(
+    key: &str,
+    value: &'a str,
+    format: MetadataType,
+) -> Result<StatedValue<'a>, InvalidArguments> {
+    let invalid = |what: &str, cause: &dyn std::fmt::Display| InvalidArguments {
+        reason: format!("metadata key `{key}` takes {what}, got `{value}`: {cause}"),
+    };
+    match format {
+        MetadataType::Binary => Err(InvalidArguments {
+            reason: format!("metadata key `{key}` cannot take a binary value here"),
+        }),
+        MetadataType::Numeric => value
+            .parse::<u64>()
+            .map(StatedValue::Numeric)
+            .map_err(|error| invalid("an unsigned number", &error)),
+        MetadataType::String => Ok(StatedValue::String(value)),
+        MetadataType::Address => Address::from_str(value)
+            .map(StatedValue::Address)
+            .map_err(|error| invalid("an address", &error)),
+        MetadataType::Boolean => Ok(StatedValue::Boolean(
+            value == "1" || value.to_lowercase() == "true",
+        )),
+        MetadataType::Context => Context::from_str(value)
+            .map(StatedValue::Context)
+            .map_err(|error| invalid("a context", &error)),
+        MetadataType::Hash => Hash::from_str(value)
+            .map(StatedValue::Hash)
+            .map_err(|error| invalid("a hash", &error)),
+    }
+}
+
 impl CommitOptions {
     pub fn new(message: String) -> Self {
         Self {
@@ -8399,57 +8480,18 @@ pub async fn prepare_commit_metadata(
     }
 
     if let (Some(keys), Some(values), Some(formats)) = (keys, values, formats) {
-        // Set any additional metadata
-        for index in 0..keys.len() {
-            let key = &keys.as_slice()[index];
-            let value = &values.as_slice()[index];
-            let format = formats.as_slice()[index];
-            match format {
-                MetadataType::Binary => {
-                    return Err(CommitError::internal("Unsupported metadata type"));
-                }
-                MetadataType::Numeric => {
-                    let number = value
-                        .as_str()
-                        .parse::<u64>()
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_u64(key.as_str(), number)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::String => {
-                    metadata
-                        .set_string(key.as_str(), value.as_str())
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Address => {
-                    let address = Address::from_str(value.as_str())
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_address(key.as_str(), address)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Boolean => {
-                    let bool = value == "1" || value.to_lowercase() == "true";
-                    metadata
-                        .set_bool(key.as_str(), bool)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Context => {
-                    let context = Context::from_str(value.as_str())
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_context(key.as_str(), context)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Hash => {
-                    let hash = Hash::from_str(value.as_str())
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_hash(key.as_str(), hash)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-            }
+        metadata::matching_lengths(keys.len(), values.len(), formats.len())?;
+        for ((key, value), format) in keys.iter().zip(&values).zip(formats) {
+            let key = key.as_str();
+            let set = match parse_stated_value(key, value, format)? {
+                StatedValue::Address(address) => metadata.set_address(key, address),
+                StatedValue::Boolean(boolean) => metadata.set_bool(key, boolean),
+                StatedValue::Context(context) => metadata.set_context(key, context),
+                StatedValue::Hash(hash) => metadata.set_hash(key, hash),
+                StatedValue::Numeric(number) => metadata.set_u64(key, number),
+                StatedValue::String(string) => metadata.set_string(key, string),
+            };
+            set.forward::<CommitError>("Failed setting revision metadata")?;
         }
     }
 

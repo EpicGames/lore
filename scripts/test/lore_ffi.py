@@ -16,7 +16,7 @@ Run as a script, this module is the driver a test invokes as a subprocess:
     python lore_ffi.py service-status <library-path>
     python lore_ffi.py repository-delete <library-path> <repository-path> <repository-url>
     python lore_ffi.py repository-rename <library-path> <repository-path> <repository-url> <name>
-    python lore_ffi.py revision-sync <library-path> <repository-path> <view-file>
+    python lore_ffi.py revision-sync <library-path> <repository-path> <view-file> [--key <key>]... [--value <value>]...
     python lore_ffi.py revision-bisect <library-path> <repository-path> <start> <end> <keep-store-alive-seconds>
     python lore_ffi.py file-audit <library-path> <repository-path> <path>
                                   [--stop-after <n>]
@@ -63,6 +63,7 @@ from pathlib import Path
 # by error group: 16-27 is authentication and authorization, 3-15 is input and
 # validation, 28-39 is connectivity and availability, 80-95 is not-found.
 NOT_AUTHENTICATED = 16
+INVALID_ARGUMENTS = 3
 NOT_SUPPORTED = 9
 OVERSIZED = 118
 DISCONNECTED = 28
@@ -201,7 +202,9 @@ class LoreRepositoryRenameArgs(Structure):
 
 class LoreRevisionSyncArgs(Structure):
     """`lore_revision_sync_args_t`. `view` names the view filter file the
-    working tree is left materialized under, empty to keep the instance's own."""
+    working tree is left materialized under, empty to keep the instance's own.
+    The metadata arrays are the caller's own keys for the merge revision a
+    diverged sync commits."""
 
     _fields_ = [
         ("revision", LoreString),
@@ -212,6 +215,9 @@ class LoreRevisionSyncArgs(Structure):
         ("dependency_recursive", c_uint8),
         ("dependency_depth_limit", c_uint32),
         ("view", LoreString),
+        ("metadata_keys", LoreStringArray),
+        ("metadata_values", LoreStringArray),
+        ("metadata_formats", LoreMetadataTypeArray),
     ]
 
 
@@ -649,22 +655,47 @@ class LoreLibrary:
             LoreEventCallbackConfig(0, None),
         )
 
-    def revision_sync(self, repository_path: str, view: str) -> int:
-        """Call `lore_revision_sync` with `view` and nothing else set, returning
-        its FFI code.
+    def revision_sync(
+        self,
+        repository_path: str,
+        view: str,
+        metadata_keys: list[str] | None = None,
+        metadata_values: list[str] | None = None,
+    ) -> int:
+        """Call `lore_revision_sync` with `view` and the caller's metadata and
+        nothing else set, returning its FFI code.
         The entry point an SDK consumer reaches a view change through. `view`
         empty is the call every consumer that does not want one makes, and has
         to leave the instance's own view standing.
+        Every value is a string, so the call carries one format per value. The
+        keys and values are passed as given, so a test can hand the library
+        arrays of different lengths.
         """
         # Encoded buffers must outlive the call; keep references on the stack.
         path_bytes = repository_path.encode()
         view_bytes = view.encode()
+        key_bytes = [key.encode() for key in metadata_keys or []]
+        value_bytes = [value.encode() for value in metadata_values or []]
 
         globals_args = LoreGlobalArgs()
         globals_args.repository_path = LoreString(path_bytes, len(path_bytes))
 
         args = LoreRevisionSyncArgs()
         args.view = LoreString(view_bytes, len(view_bytes))
+
+        keys = (LoreString * len(key_bytes))(
+            *(LoreString(encoded, len(encoded)) for encoded in key_bytes)
+        )
+        values = (LoreString * len(value_bytes))(
+            *(LoreString(encoded, len(encoded)) for encoded in value_bytes)
+        )
+        string_type = header_enum_value(
+            "lore_metadata_type_t", "LORE_METADATA_TYPE_STRING"
+        )
+        formats = (c_int * len(value_bytes))(*([string_type] * len(value_bytes)))
+        args.metadata_keys = LoreStringArray(keys, len(key_bytes))
+        args.metadata_values = LoreStringArray(values, len(value_bytes))
+        args.metadata_formats = LoreMetadataTypeArray(formats, len(value_bytes))
 
         return self._lib.lore_revision_sync(
             ctypes.byref(globals_args),
@@ -812,10 +843,10 @@ USAGE = """usage:
   lore_ffi.py service-start <library-path>
   lore_ffi.py service-stop <library-path>
   lore_ffi.py service-status <library-path>
-  lore_ffi.py revision-sync <library-path> <repository-path> <view-file>
+  lore_ffi.py revision-sync <library-path> <repository-path> <view-file> [--key <key>]... [--value <value>]...
   lore_ffi.py repository-delete <library-path> <repository-path> <repository-url>
   lore_ffi.py repository-rename <library-path> <repository-path> <repository-url> <name>
-  lore_ffi.py revision-sync <library-path> <repository-path> <view-file>
+  lore_ffi.py revision-sync <library-path> <repository-path> <view-file> [--key <key>]... [--value <value>]...
   lore_ffi.py revision-bisect <library-path> <repository-path> <start> <end> <keep-store-alive-seconds>
   lore_ffi.py file-audit <library-path> <repository-path> <path>
                          [--stop-after <n>]
@@ -850,8 +881,23 @@ def main(argv: list[str]) -> int:
             return LoreLibrary(library_path).repository_rename(
                 repository_path, repository_url, name
             )
-        case ["revision-sync", library_path, repository_path, view]:
-            return LoreLibrary(library_path).revision_sync(repository_path, view)
+        case ["revision-sync", library_path, repository_path, view, *options]:
+            keys: list[str] = []
+            values: list[str] = []
+            while options:
+                match options:
+                    case ["--key", key, *rest]:
+                        keys.append(key)
+                        options = rest
+                    case ["--value", value, *rest]:
+                        values.append(value)
+                        options = rest
+                    case _:
+                        print(USAGE, file=sys.stderr)
+                        return 2
+            return LoreLibrary(library_path).revision_sync(
+                repository_path, view, keys, values
+            )
         case ["revision-bisect", library_path, repository_path, start, end, keep_alive]:
             return LoreLibrary(library_path).revision_bisect(
                 repository_path, start, end, int(keep_alive)

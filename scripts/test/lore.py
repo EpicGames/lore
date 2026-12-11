@@ -2124,15 +2124,31 @@ class Lore:
             library_path, "repository-rename", self.path, repository_url, name
         )
 
-    def revision_sync_capi(self, library_path: str, view: str = "") -> int:
+    def revision_sync_capi(
+        self,
+        library_path: str,
+        view: str = "",
+        metadata_keys: list[str] | None = None,
+        metadata_values: list[str] | None = None,
+    ) -> int:
         """Sync through the public C API, returning the FFI code.
 
         The CLI fills `lore_revision_sync_args_t` from its own flags, so driving
         it covers the mapping rather than the struct. A consumer that lays the
         struct out itself is the one the field order and widths have to be right
         for, and the library reads them out of memory that consumer allocated.
+        `metadata_keys` and `metadata_values` are the caller's own string
+        metadata for the merge revision a diverged sync commits, passed as given
+        so a test can hand the library arrays of different lengths.
         """
-        return self._capi_driver(library_path, "revision-sync", self.path, view)
+        options: list[str] = []
+        for key in metadata_keys or []:
+            options += ["--key", key]
+        for value in metadata_values or []:
+            options += ["--value", value]
+        return self._capi_driver(
+            library_path, "revision-sync", self.path, view, *options
+        )
 
     def revision_bisect_capi(
         self, library_path: str, start: str, end: str, keep_store_alive_seconds: int = 0

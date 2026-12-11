@@ -16,15 +16,16 @@ from error_types import (
     NotFound,
     ZeroRevisionError,
 )
+from lore_ffi import INVALID_ARGUMENTS
 from lore_parsers import (
     parse_branch_list_json,
     parse_complete_json,
     parse_jsonl,
+    parse_revision_list_json,
     parse_status_json,
 )
 
 from lore import Lore, verify_signatures
-
 
 #: The error code of `DeleteProtected`: the branch to archive is protected.
 DELETE_PROTECTED = 47
@@ -700,6 +701,90 @@ def test_divergent_merge_resolve_mine(new_lore_repo):
 @pytest.mark.smoke
 def test_divergent_merge_resolve_theirs(new_lore_repo):
     run_divergent_resolve_test("theirs", new_lore_repo)
+
+
+def diverged_clone(new_lore_repo, name: str) -> Lore:
+    """A clone holding a local commit while the remote moved on. Each side
+    changes a different file, so a sync merges the two without a conflict and
+    commits the merge."""
+    original: Lore = new_lore_repo(name)
+    original.write_commit_push(
+        "add files", {"theirs.txt": ["base\n"], "mine.txt": ["base\n"]}
+    )
+    cloned = original.clone()
+    original.write_commit_push("remote change", {"theirs.txt": ["remote\n"]})
+    cloned.write_commit_push("local change", {"mine.txt": ["local\n"]}, offline=True)
+    return cloned
+
+
+def current_metadata(repo: Lore) -> dict:
+    """The metadata keys `revision info` reports for the current revision."""
+    revisions = parse_revision_list_json(repo.revision_info(json=True))
+    assert len(revisions) == 1, f"revision info reported {revisions}"
+    return revisions[0]["metadata"]
+
+
+def test_a_diverged_sync_records_the_author_the_caller_states(
+    new_lore_repo, lore_library_path
+):
+    """A diverged sync commits a merge on the caller's behalf. A client that
+    connects as an account id rather than a user name names the author through
+    the sync's metadata, as it does for a plain commit; the committer stays the
+    connecting identity."""
+    cloned = diverged_clone(new_lore_repo, "DivergedSyncCallerAuthor")
+    before = cloned.revision_info().signature
+
+    assert (
+        cloned.revision_sync_capi(
+            lore_library_path,
+            metadata_keys=["created-by"],
+            metadata_values=["Display Name"],
+        )
+        == 0
+    ), "a diverged sync through the C API succeeds"
+
+    assert cloned.revision_info().signature != before, "the sync committed a merge"
+    assert cloned.read_files()["theirs.txt"] == "remote\n", (
+        "the remote change is merged"
+    )
+    assert cloned.read_files()["mine.txt"] == "local\n", "the local change is kept"
+    merged = current_metadata(cloned)
+    assert merged.get("created-by") == "Display Name", (
+        f"the merge records the author the caller states: {merged}"
+    )
+    assert merged.get("committed-by"), f"the merge records its committer: {merged}"
+    assert merged["committed-by"] != "Display Name", (
+        f"the committer stays the connecting identity: {merged}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case, keys, values",
+    [
+        ("arrays of different lengths", ["created-by"], []),
+        ("a key the commit writes itself", ["committed-by"], ["someone else"]),
+    ],
+)
+def test_a_sync_refuses_invalid_metadata_before_it_merges(
+    new_lore_repo, lore_library_path, case, keys, values
+):
+    """A C caller lays out the metadata arrays itself. Keys without a value
+    and a format each, or a key the commit writes itself, are refused as
+    invalid arguments before the sync merges anything."""
+    cloned = diverged_clone(new_lore_repo, "DivergedSyncInvalidMetadata")
+    before = cloned.revision_info().signature
+
+    assert (
+        cloned.revision_sync_capi(
+            lore_library_path, metadata_keys=keys, metadata_values=values
+        )
+        == INVALID_ARGUMENTS
+    ), f"a sync with {case} is refused as invalid arguments"
+
+    assert cloned.revision_info().signature == before, "the sync merged nothing"
+    assert cloned.read_files()["theirs.txt"] == "base\n", (
+        "the remote change is not taken"
+    )
 
 
 def create_repo_state(repo):

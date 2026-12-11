@@ -241,6 +241,9 @@ pub struct SyncOptions {
     /// View filter file the working tree is to be left materialized under. When absent the
     /// instance keeps the view it holds.
     pub view: Option<PathBuf>,
+    /// The caller's own metadata for the merge revision a diverged sync
+    /// commits, applied as `commit_with_metadata` applies its keys.
+    pub metadata: crate::commit::CommitMetadata,
 }
 
 impl Default for SyncOptions {
@@ -256,6 +259,7 @@ impl Default for SyncOptions {
             dependency_recursive: false,
             dependency_depth_limit: 0,
             view: None,
+            metadata: crate::commit::CommitMetadata::default(),
         }
     }
 }
@@ -613,6 +617,7 @@ pub(crate) async fn sync(
     token: &RepositoryWriteToken,
     options: SyncOptions,
 ) -> Result<(), SyncError> {
+    options.metadata.validate()?;
     if repository.file_system().holds_state() && !options.root_files.is_empty() {
         return Err(hold::refused("restrict a sync to a dependency set").into());
     }
@@ -996,6 +1001,7 @@ pub(crate) async fn sync(
                 no_commit: false,
                 scope: merge::MergeScope::MainOnly,
                 inherit_metadata: crate::metadata::MetadataInherit::default(),
+                metadata: options.metadata,
             };
             let revision_staged = Box::pin(merge::merge_start(
                 repository.clone(),
