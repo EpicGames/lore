@@ -478,6 +478,8 @@ pub fn unmount_path_retrying_busy(
         let deadline = since + unmount_busy_window(path);
         let mut attempts = 1usize;
         loop {
+            #[cfg(feature = "test-util")]
+            test_util::count_attempt(path);
             match unmount_path_on_blocking_thread(path, false).await {
                 Err(FuseError::UnmountBusy(reason)) => {
                     let left = deadline.saturating_duration_since(Instant::now());
@@ -518,28 +520,49 @@ fn unmount_busy_window(path: &Path) -> Duration {
     UNMOUNT_BUSY_WINDOW
 }
 
-/// Busy windows a test plants for the mount paths it holds busy, so that a test of a refused
-/// unmount retries only as long as it needs, and no other test's unmount retries less.
+/// Busy windows a test plants for the mount paths it holds busy, each counting the unmount attempts
+/// on its path, so that a test of a refused unmount retries only as long as it needs and no other
+/// test's unmount retries less.
 #[cfg(feature = "test-util")]
 pub mod test_util {
     use std::path::Path;
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use parking_lot::Mutex;
 
-    static PLANTED: Mutex<Vec<(PathBuf, Duration)>> = parking_lot::const_mutex(Vec::new());
+    struct Planted {
+        path: PathBuf,
+        window: Duration,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    static PLANTED: Mutex<Vec<Planted>> = parking_lot::const_mutex(Vec::new());
 
     /// A busy window planted for a mount path, which a plain unmount of that path retries for
     /// until this drops.
     #[must_use]
-    pub struct PlantedBusyWindow(PathBuf, Duration);
+    pub struct PlantedBusyWindow(Arc<AtomicUsize>);
 
     impl PlantedBusyWindow {
         /// Plants `window` for `path`, the path the unmount is given.
         pub fn new(path: &Path, window: Duration) -> Self {
-            PLANTED.lock().push((path.to_path_buf(), window));
-            Self(path.to_path_buf(), window)
+            let attempts = Arc::new(AtomicUsize::new(0));
+            PLANTED.lock().push(Planted {
+                path: path.to_path_buf(),
+                window,
+                attempts: Arc::clone(&attempts),
+            });
+            Self(attempts)
+        }
+
+        /// The attempts [`super::unmount_path_retrying_busy`] has made on the path while this is the
+        /// window it retries for.
+        pub fn attempts(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
         }
     }
 
@@ -548,19 +571,29 @@ pub mod test_util {
             let mut planted = PLANTED.lock();
             if let Some(index) = planted
                 .iter()
-                .position(|(path, window)| *path == self.0 && *window == self.1)
+                .position(|window| Arc::ptr_eq(&window.attempts, &self.0))
             {
                 planted.swap_remove(index);
             }
         }
     }
 
-    pub(super) fn planted_busy_window(path: &Path) -> Option<Duration> {
+    fn with_planted<T>(path: &Path, f: impl FnOnce(&Planted) -> T) -> Option<T> {
         PLANTED
             .lock()
             .iter()
-            .find(|(planted, _)| planted == path)
-            .map(|(_, window)| *window)
+            .find(|planted| planted.path == path)
+            .map(f)
+    }
+
+    pub(super) fn planted_busy_window(path: &Path) -> Option<Duration> {
+        with_planted(path, |planted| planted.window)
+    }
+
+    pub(super) fn count_attempt(path: &Path) {
+        with_planted(path, |planted| {
+            planted.attempts.fetch_add(1, Ordering::Relaxed);
+        });
     }
 }
 

@@ -75,18 +75,17 @@ async fn a_plain_unmount_of_an_unmounted_path_named_busy_is_not_retried() {
         return;
     }
     let dir = TempDir::new("lore-fuse-busybox-");
-    let window = Duration::from_secs(4);
-    let _planted = PlantedBusyWindow::new(dir.path(), window);
+    let planted = PlantedBusyWindow::new(dir.path(), Duration::from_secs(4));
 
-    let started = Instant::now();
-    let unmounted = unmount_path_retrying_busy(dir.path(), started).await;
+    let unmounted = unmount_path_retrying_busy(dir.path(), Instant::now()).await;
 
     assert!(
         matches!(unmounted, Err(FuseError::UnmountFailed(_))),
         "nothing mounted is not busy: {unmounted:?}"
     );
-    assert!(
-        started.elapsed() < window,
+    assert_eq!(
+        planted.attempts(),
+        1,
         "an unmount that is not busy must not be retried"
     );
 }

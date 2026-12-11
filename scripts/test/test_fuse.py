@@ -1633,10 +1633,11 @@ def test_link_update_and_remove_on_a_fuse_instance_commit_and_push(
     linked.write_commit_push("Linked two", {"two.txt": "two\n"})
 
     def remount() -> None:
-        killed = lore_service_runner.service_processes[None]
-        killed.kill()
-        killed.wait()
-        fuse.status()
+        """Stops the service, waits for it to exit so pending store flushes finish after
+        `lore service stop` returns, and starts a tracked replacement."""
+        parent.service_stop()
+        lore_service_runner.terminate()
+        lore_service_runner.start()
 
     fuse.link_update("vendor/lib")
     moved = {**LINKED, "two.txt": "two\n"}
