@@ -71,8 +71,8 @@ pub struct LoreRevisionGraphInstanceEventData {
     /// The instance's current revision.
     pub revision: Hash,
     /// 0 when the instance is live, 1 when the registered path no longer exists, 2 when the path
-    /// holds a different instance, which superseded this one, and 3 when the path holds no
-    /// readable checkout.
+    /// holds a different instance, whether that one superseded this one or this one is in use
+    /// where the path names another directory, and 3 when the path holds no readable checkout.
     pub stale: u8,
 }
 

@@ -2289,7 +2289,8 @@ typedef struct lore_repository_instance_event_data_t {
   // Non-zero if the registration no longer describes a live checkout: 1 when
   // the path no longer exists on disk, 2 when the path holds a repository
   // whose `.lore/instance` names a different instance (superseded by a
-  // re-create or re-clone), 3 when the path holds no readable
+  // re-create or re-clone, or in use where the path names another
+  // directory), 3 when the path holds no readable
   // `.lore/instance` at all, 4 when the registration's data is missing from
   // the local store or malformed, which leaves every other field zero or empty
   uint8_t stale;
@@ -3889,8 +3890,8 @@ typedef struct lore_revision_graph_instance_event_data_t {
   // The instance's current revision.
   struct lore_hash_t revision;
   // 0 when the instance is live, 1 when the registered path no longer exists, 2 when the path
-  // holds a different instance, which superseded this one, and 3 when the path holds no
-  // readable checkout.
+  // holds a different instance, whether that one superseded this one or this one is in use
+  // where the path names another directory, and 3 when the path holds no readable checkout.
   uint8_t stale;
 } lore_revision_graph_instance_event_data_t;
 
@@ -11509,7 +11510,7 @@ void lore_link_update_async(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_REPOSITORY_CLONE_BEGIN` | `lore_repository_clone_begin_event_data_t` | Emitted when clone begins, includes remote URL and target path |
 // | `LORE_EVENT_REPOSITORY_CLONE_PROGRESS` | `lore_repository_clone_progress_event_data_t` | Emitted periodically during clone with progress data |
 // | `LORE_EVENT_REPOSITORY_CLONE_END` | `lore_repository_clone_end_event_data_t` | Emitted only when the clone succeeds; `LORE_EVENT_COMPLETE` reports the outcome of every clone |
-// | `LORE_EVENT_REPOSITORY_INSTANCE` | `lore_repository_instance_event_data_t` | Over a shared store, one for each instance registration the clone removes because its data is missing from the local store or malformed, with `stale` 4. A clone reports no `stale` 1 to 3: it leaves a stale instance registered, other than one registered at the path it clones into |
+// | `LORE_EVENT_REPOSITORY_INSTANCE` | `lore_repository_instance_event_data_t` | Over a shared store, one for each instance registration the clone removes because its data is missing from the local store or malformed, with `stale` 4. A clone reports no `stale` 1 to 3: it leaves a stale instance registered |
 // | `LORE_EVENT_REVISION_SYNC_TARGET` | `lore_revision_sync_target_event_data_t` | Emitted after resolving the target revision to sync during clone |
 // | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file written during initial sync |
 // | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during initial file sync |
@@ -11545,7 +11546,7 @@ int32_t lore_repository_clone(const struct lore_global_args_t *globals,
 // | `LORE_EVENT_REPOSITORY_CLONE_BEGIN` | `lore_repository_clone_begin_event_data_t` | Emitted when clone begins, includes remote URL and target path |
 // | `LORE_EVENT_REPOSITORY_CLONE_PROGRESS` | `lore_repository_clone_progress_event_data_t` | Emitted periodically during clone with progress data |
 // | `LORE_EVENT_REPOSITORY_CLONE_END` | `lore_repository_clone_end_event_data_t` | Emitted only when the clone succeeds; `LORE_EVENT_COMPLETE` reports the outcome of every clone |
-// | `LORE_EVENT_REPOSITORY_INSTANCE` | `lore_repository_instance_event_data_t` | Over a shared store, one for each instance registration the clone removes because its data is missing from the local store or malformed, with `stale` 4. A clone reports no `stale` 1 to 3: it leaves a stale instance registered, other than one registered at the path it clones into |
+// | `LORE_EVENT_REPOSITORY_INSTANCE` | `lore_repository_instance_event_data_t` | Over a shared store, one for each instance registration the clone removes because its data is missing from the local store or malformed, with `stale` 4. A clone reports no `stale` 1 to 3: it leaves a stale instance registered |
 // | `LORE_EVENT_REVISION_SYNC_TARGET` | `lore_revision_sync_target_event_data_t` | Emitted after resolving the target revision to sync during clone |
 // | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file written during initial sync |
 // | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during initial file sync |
@@ -15099,11 +15100,8 @@ void lore_repository_instance_list_async(const struct lore_global_args_t *global
 // machine or in another container over the same store is
 // removed as well: it loses its current branch, current revision
 // and staged state, its files stay, and it then fails to open, so what it had
-// not committed is recovered only by hand. No other call removes an instance
-// whose path is missing or holds no checkout. One whose path holds another
-// instance is also removed when that instance registers, as a clone or a
-// create at the path does, and by a branch switch, or a sync that moves an
-// instance to another branch, that finds it.
+// not committed is recovered only by hand. No other call removes the
+// registration of an instance other than the one it runs on.
 //
 // Under `globals.dry_run` the call removes and registers nothing and still
 // reports each instance and registration it would remove.

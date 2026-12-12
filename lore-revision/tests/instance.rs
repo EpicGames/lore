@@ -744,11 +744,11 @@ mod tests {
             .expect("Test failed");
     }
 
-    /// Registering an instance at a path retires whatever other instance was
-    /// registered there: the directory holds one checkout, and its
-    /// `.lore/instance` names the one being registered.
+    /// Registering an instance at a path keeps whatever other instance is
+    /// registered there, with its anchors: the path may name another directory
+    /// where that instance runs.
     #[tokio::test]
-    async fn register_instance_retires_earlier_registration_at_same_path() {
+    async fn register_instance_keeps_earlier_registration_at_same_path() {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
@@ -777,28 +777,27 @@ mod tests {
                 let ids = instance_ids(&list_instances(&repository).await.expect("list failed"));
                 assert!(ids.contains(&current), "the new registration is listed");
                 assert!(
-                    !ids.contains(&earlier),
-                    "the earlier registration at the same path must be retired"
+                    ids.contains(&earlier),
+                    "the earlier registration at the same path must be kept"
                 );
                 assert!(
                     ids.contains(&elsewhere),
                     "a registration at another path must be kept"
                 );
-                assert!(
-                    current_anchor_for(&mutable_store, repository.id, earlier)
-                        .await
-                        .is_zero(),
-                    "retiring an instance removes its anchors"
+                assert_eq!(
+                    current_anchor_for(&mutable_store, repository.id, earlier).await,
+                    revision,
+                    "the earlier instance keeps its anchors"
                 );
             }))
             .await
             .expect("Test failed");
     }
 
-    /// Paths are compared in cleaned form, so a registration made through
-    /// repeated separators or `.`/`..` segments still names the same root.
+    /// Paths are registered in cleaned form, so a registration made through
+    /// repeated separators or `.`/`..` segments names the same root.
     #[tokio::test]
-    async fn register_instance_matches_paths_after_normalization() {
+    async fn register_instance_stores_paths_in_normalized_form() {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
@@ -816,15 +815,18 @@ mod tests {
                     .await
                     .expect("register current instance failed");
 
-                let ids = instance_ids(&list_instances(&repository).await.expect("list failed"));
-                assert_eq!(ids, vec![current]);
+                let instances = list_instances(&repository).await.expect("list failed");
+                assert_eq!(instances.len(), 2, "{instances:?}");
+                for instance in &instances {
+                    assert_eq!(instance.path, "/tmp/lore-norm/root");
+                }
             }))
             .await
             .expect("Test failed");
     }
 
-    /// With duplicate registrations for one path left by an earlier client, a
-    /// lost `.lore/instance` is recovered as the newest of them.
+    /// With several registrations for one path, a lost `.lore/instance` is
+    /// recovered as the newest of them.
     #[tokio::test]
     async fn recover_instance_id_prefers_newest_registration_for_path() {
         let (immutable_store, mutable_store, execution) =
@@ -1049,7 +1051,6 @@ mod tests {
                     test_repository(immutable_store, mutable_store.clone(), current).await;
                 let root_path = root.display().to_string();
 
-                // Written raw, the way a client without path retirement left them.
                 instance::store_instance_registration(&repository, superseded, &root_path)
                     .await
                     .expect("register superseded instance failed");
@@ -1540,8 +1541,6 @@ mod tests {
                 let repository =
                     test_repository(immutable_store, mutable_store.clone(), current).await;
                 let root_path = root.display().to_string();
-                // Written raw: registering through `register_instance` retires the one at its
-                // path.
                 for (instance, path) in [
                     (superseded, root_path.clone()),
                     (current, root_path.clone()),
@@ -1778,9 +1777,10 @@ mod tests {
     /// `repository create --force` and a re-clone on a shared store both wipe
     /// `.lore` and mint a new instance ID while the shared mutable store keeps
     /// the registration of the instance they replaced. The new registration
-    /// retires it, so the path is listed once.
+    /// leaves it for a prune: a path match doesn't tell it from an instance in
+    /// use where the path names another directory.
     #[tokio::test]
-    async fn recreating_a_checkout_on_a_shared_store_leaves_one_registration() {
+    async fn recreating_a_checkout_on_a_shared_store_keeps_the_earlier_registration() {
         let execution = setup_test_execution();
 
         #[allow(clippy::disallowed_methods)]
@@ -1825,15 +1825,17 @@ mod tests {
                 // Wipe `.lore` as `repository create --force` does; the shared store survives.
                 std::fs::remove_dir_all(root.join(DOT_LORE)).expect("remove .lore");
 
-                let (second, instances) = create(config).await;
+                let (second, mut instances) = create(config).await;
                 assert_ne!(
                     first, second,
                     "a re-created checkout gets a new instance ID"
                 );
+                instances.sort();
+                let mut expected = vec![first, second];
+                expected.sort();
                 assert_eq!(
-                    instances,
-                    vec![second],
-                    "the registration left by the wiped checkout must be retired"
+                    instances, expected,
+                    "the registration left by the wiped checkout stays for a prune"
                 );
             }))
             .await
@@ -1882,10 +1884,10 @@ mod tests {
     }
 
     /// When `.lore/instance` names an instance the store has not seen, opening
-    /// the checkout registers it and retires the instance previously registered
+    /// the checkout registers it and keeps the instance previously registered
     /// at the path.
     #[tokio::test]
-    async fn replaced_instance_file_registers_new_instance_and_retires_previous() {
+    async fn replaced_instance_file_registers_new_instance_and_keeps_previous() {
         let execution = setup_test_execution();
 
         #[allow(clippy::disallowed_methods)]
@@ -1906,27 +1908,28 @@ mod tests {
                 .expect("load_and_connect failed");
 
                 assert_eq!(reloaded.instance_id, replacement);
-                let ids = instance_ids(&list_instances(&reloaded).await.expect("list failed"));
+                let mut ids = instance_ids(&list_instances(&reloaded).await.expect("list failed"));
+                ids.sort();
+                let mut expected = vec![created, replacement];
+                expected.sort();
                 assert_eq!(
-                    ids,
-                    vec![replacement],
-                    "the previous registration at this path must be retired, got {created} too"
+                    ids, expected,
+                    "the previous registration at this path must be kept"
                 );
             }))
             .await
             .expect("Test failed");
     }
 
-    /// A duplicate at the path of an already registered instance — which no
-    /// registration will come along to retire — is retired when a write
-    /// command reads the instance list, without an explicit prune.
+    /// Another instance registered at the path of this one, as one in use where
+    /// the path names another directory is, keeps its registration and its
+    /// anchors when a write command reads the instance list, and the list
+    /// reports it as superseded with its current revision.
     #[tokio::test]
-    async fn duplicate_registration_is_retired_when_a_write_command_reads_the_list() {
-        let execution = setup_test_execution();
-
+    async fn a_registration_at_the_same_path_is_kept_when_a_write_command_reads_the_list() {
         #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution, async move {
+        let ((created, duplicate, revision), events) = runtime()
+            .spawn(recorded(LoreGlobalArgs::default(), async move {
                 let root = TempDir::new("lore-instance-duplicate-");
                 let created = create_checkout(&root).await;
                 let duplicate = InstanceId::generate();
@@ -1944,39 +1947,78 @@ mod tests {
                     "the checkout keeps the instance it was created with"
                 );
 
-                // Written raw, the way a client without path retirement left it.
-                instance::store_instance_registration(
-                    &repository,
-                    duplicate,
-                    &root.display().to_string(),
-                )
-                .await
-                .expect("register duplicate instance failed");
+                instance::register_instance(&repository, duplicate, &root.display().to_string())
+                    .await
+                    .expect("register duplicate instance failed");
+                let revision = lore_storage::Hash::hash_buffer(b"duplicate-revision");
+                let handle = repository
+                    .try_write_mutable_store()
+                    .expect("a write context");
+                let (key, key_type) = anchor_key(SALT_LORE, ANCHOR_CURRENT, duplicate);
+                handle
+                    .store(repository.id, key, revision, key_type)
+                    .await
+                    .expect("store an anchor");
                 let mut ids =
                     instance_ids(&list_instances(&repository).await.expect("list failed"));
                 ids.sort();
                 let mut expected = vec![created, duplicate];
                 expected.sort();
-                assert_eq!(ids, expected, "the raw write leaves both registrations");
+                assert_eq!(ids, expected, "both are registered");
 
-                // What branch switch and sync do with the list.
+                // What branch switch and sync do with the list, and what listing does.
                 instance::warn_branch_multiple_instance(&repository, BranchId::default()).await;
+                instance::instance_list(repository.clone())
+                    .await
+                    .expect("instance list failed");
 
+                let mut ids =
+                    instance_ids(&list_instances(&repository).await.expect("list failed"));
+                ids.sort();
                 assert_eq!(
-                    instance_ids(&list_instances(&repository).await.expect("list failed")),
-                    vec![created],
-                    "reading the list for a write command retires {duplicate}"
+                    ids, expected,
+                    "reading the list for a write command keeps {duplicate}"
                 );
+                assert_eq!(
+                    anchors_of(&repository, duplicate).await[0],
+                    revision,
+                    "and its anchors"
+                );
+                (created, duplicate, revision)
             }))
             .await
             .expect("Test failed");
+
+        let listed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                LoreEvent::RepositoryInstance(data) => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(listed.len(), 2, "the list reports both");
+        for data in listed {
+            if data.instance_id == duplicate {
+                assert_eq!(
+                    data.stale,
+                    instance::InstanceStaleness::Superseded.as_event_flag()
+                );
+                assert_eq!(data.revision, revision, "with its current revision");
+            } else {
+                assert_eq!(data.instance_id, created);
+                assert_eq!(
+                    data.stale,
+                    instance::InstanceStaleness::Active.as_event_flag()
+                );
+            }
+        }
     }
 
-    /// Reading the list retires a registration the path itself contradicts, and
-    /// leaves one whose path is gone or holds no checkout for an explicit prune.
-    /// Neither warns about a shared branch.
+    /// Reading the list leaves every stale registration for an explicit prune:
+    /// one whose path holds another instance, one whose path is gone and one
+    /// whose path holds no checkout. None warns about a shared branch.
     #[tokio::test]
-    async fn reading_the_list_retires_contradicted_registrations_only() {
+    async fn reading_the_list_retires_no_stale_registration() {
         let (immutable_store, mutable_store, execution) =
             test_store_create().await.expect("Failed to create stores");
 
@@ -2017,13 +2059,9 @@ mod tests {
                 let mut ids =
                     instance_ids(&list_instances(&repository).await.expect("list failed"));
                 ids.sort();
-                let mut expected = vec![missing, checkoutless];
+                let mut expected = vec![superseded, missing, checkoutless];
                 expected.sort();
-                assert_eq!(
-                    ids, expected,
-                    "reading retires only the registration the path contradicts, leaving a \
-                     missing path to prune"
-                );
+                assert_eq!(ids, expected, "reading leaves each one to a prune");
             }))
             .await
             .expect("Test failed");
@@ -2156,57 +2194,6 @@ mod tests {
             .await
             .expect("Test failed");
         assert_eq!(warnings.len(), 4, "{warnings:?}");
-    }
-
-    /// A read-only command reports a stale registration and leaves it in the
-    /// store, having no write token to retire it with.
-    #[tokio::test]
-    async fn a_read_only_reader_retires_nothing() {
-        let (immutable_store, mutable_store, execution) =
-            test_store_create().await.expect("Failed to create stores");
-
-        #[allow(clippy::disallowed_methods)]
-        runtime()
-            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
-                let root = TempDir::new("lore-instance-readonly-");
-                let current = InstanceId::generate();
-                let superseded = InstanceId::generate();
-                write_instance_file(&root, current);
-
-                let writer =
-                    test_repository(immutable_store.clone(), mutable_store.clone(), current).await;
-                instance::store_instance_registration(
-                    &writer,
-                    superseded,
-                    &root.display().to_string(),
-                )
-                .await
-                .expect("register superseded instance failed");
-                writer
-                    .flush(lore_storage::FlushOptions::default())
-                    .await
-                    .expect("flush failed");
-                let repository_id = writer.id;
-                drop(writer);
-
-                let reader =
-                    read_only_repository(immutable_store, mutable_store, repository_id, current);
-                assert!(
-                    reader.try_write_token().is_none(),
-                    "the reader must hold no write token"
-                );
-                instance::instance_list(reader.clone())
-                    .await
-                    .expect("instance list failed");
-
-                assert_eq!(
-                    instance_ids(&list_instances(&reader).await.expect("list failed")),
-                    vec![superseded],
-                    "a reader that cannot write leaves the registration for a prune"
-                );
-            }))
-            .await
-            .expect("Test failed");
     }
 
     /// A checkout never retires the registration it is running as, however that
@@ -3186,7 +3173,7 @@ mod tests {
     /// A clone whose destination another instance takes and registers while it copies fails at
     /// the move, and leaves that instance's registration in place.
     #[tokio::test]
-    async fn a_clone_whose_destination_is_taken_meanwhile_retires_no_other_instance() {
+    async fn a_clone_whose_destination_is_taken_meanwhile_fails_at_the_move() {
         let execution = setup_test_execution();
 
         #[allow(clippy::disallowed_methods)]

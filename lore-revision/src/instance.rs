@@ -198,15 +198,12 @@ pub struct InstanceMetadata {
 /// Register an instance in the mutable store by writing its metadata to the
 /// immutable store and storing the metadata hash under the instance key.
 ///
-/// A path holds one checkout, and that checkout's `.lore/instance` names
-/// `instance_id`, so any other instance still registered at `path` was left
-/// behind when the directory was re-created on a mutable store that outlived
-/// its `.lore` directory: `repository create --force` or a re-clone on a
-/// shared store, or a checkout moved onto the path of a deleted one. Those
-/// registrations are retired here, so the instance list never carries two
-/// entries for one root directory. One listing serves the retirement and the
-/// refusal, with `InvalidArguments`, of a path where a virtual instance is
-/// registered, as [`refuse_virtual_instance_among`] refuses it.
+/// Another instance registered at `path` keeps its registration and its anchors. The same
+/// path can name another directory where that instance runs, such as a container's
+/// `/workspace`, so a path match doesn't show that it was replaced. One left behind by
+/// `repository create --force` or by a re-clone is listed as stale until
+/// [`instance_prune`] removes it. A path where a virtual instance is registered is refused
+/// with `InvalidArguments`, as [`refuse_virtual_instance_among`] refuses it.
 pub async fn register_instance(
     repository: &Arc<RepositoryContext>,
     instance_id: InstanceId,
@@ -214,25 +211,17 @@ pub async fn register_instance(
 ) -> Result<(), InstanceRegistryError> {
     let normalized_path = crate::util::path::clean(path.to_owned());
     let others = match list_instances(repository).await {
-        Ok(instances) => Some(others_at_path(instances, instance_id, &normalized_path)),
+        Ok(instances) => others_at_path(instances, instance_id, &normalized_path),
         Err(err) => {
             lore_warn!("Failed to list instances while registering {instance_id}: {err}");
-            None
+            Vec::new()
         }
     };
-    if let Some(others) = others.as_deref().filter(|others| !others.is_empty()) {
+    if !others.is_empty() {
         let state = resolve().forward::<InstanceRegistryError>("resolving the external root")?;
-        refuse_virtual_instance_among(&state, others, &normalized_path).await?;
+        refuse_virtual_instance_among(&state, &others, &normalized_path).await?;
     }
-    store_normalized_registration(repository, instance_id, &normalized_path).await?;
-    for other in others.unwrap_or_default() {
-        lore_debug!(
-            "Retiring instance {other} registered at {normalized_path}, superseded by \
-             {instance_id}"
-        );
-        remove_instance_keys(repository, other).await;
-    }
-    Ok(())
+    store_normalized_registration(repository, instance_id, &normalized_path).await
 }
 
 /// Refuses, with `InvalidArguments`, to place an instance other than `current` at `path`, as
@@ -269,36 +258,75 @@ fn others_at_path(
         .collect()
 }
 
+/// Why an instance registered at a path stops another being placed there.
+#[lore_macro::test_pub]
+#[derive(Debug)]
+enum PathRefusal {
+    /// The config in its external directory names a VFS.
+    Virtual,
+    /// Whether it is a virtual instance can't be told, for this reason.
+    Undetermined(UnreadableVfs),
+}
+
+/// What the VFS read for an instance registered at a path means for placing another there.
+/// `None` where it is an ordinary instance, which stops nothing.
+#[lore_macro::test_pub]
+fn path_refusal(vfs: Result<VfsType, UnreadableVfs>) -> Option<PathRefusal> {
+    match vfs {
+        Ok(VfsType::None) => None,
+        Ok(_) => Some(PathRefusal::Virtual),
+        Err(unreadable) => Some(PathRefusal::Undetermined(unreadable)),
+    }
+}
+
 /// Refuses an instance at `normalized_path` with `InvalidArguments` while one of `others`
 /// registered there is a virtual instance, judged in the external root `state`: its external
 /// directory is present and its config names a VFS or can't be read, or its lookup is unknown.
-/// Registering there would retire it, though its empty mount point only waits for its service or
-/// its root.
+/// Its empty mount point only waits for its service or its root, and would mount over an
+/// instance placed there. The reason names a virtual instance only where the config names a
+/// VFS; otherwise it says why the instance can't be told from one, since an ordinary instance
+/// left registered at the path is refused the same way while the external root is unavailable.
 async fn refuse_virtual_instance_among(
     state: &RootState,
     others: &[InstanceId],
     normalized_path: &str,
 ) -> Result<(), InstanceRegistryError> {
     for &other in others {
-        if !matches!(registered_vfs(state, other).await, Ok(VfsType::None)) {
-            return Err(InvalidArguments {
+        let Some(refusal) = path_refusal(registered_vfs(state, other).await) else {
+            continue;
+        };
+        return Err(match refusal {
+            PathRefusal::Virtual => InvalidArguments {
                 reason: format!(
                     "{normalized_path}: virtual instance {other} is registered there; remove \
                      it, or use another path"
                 ),
             }
-            .into());
-        }
+            .into(),
+            PathRefusal::Undetermined(unreadable) => {
+                let invalid = InvalidArguments {
+                    reason: format!(
+                        "{normalized_path}: instance {other} is registered there, and whether \
+                         it is a virtual instance can't be told: {unreadable}; resolve that, \
+                         remove the instance, or use another path"
+                    ),
+                };
+                match unreadable {
+                    UnreadableVfs::Lookup(_) => invalid.into(),
+                    UnreadableVfs::Config(error) => InstanceRegistryError::InvalidArguments(
+                        invalid.chain_err_from(error, "loading the registered instance's config"),
+                    ),
+                }
+            }
+        });
     }
     Ok(())
 }
 
-/// Write the registration record for `instance_id` at `path` without retiring
-/// other registrations at that path.
-///
-/// [`register_instance`] is the entry point that keeps one registration per
-/// path. This is exposed so tests can build the duplicate state an earlier
-/// client left behind and check that prune and recovery handle it.
+/// Write the registration record for `instance_id` at `path` without listing
+/// the other registrations, so without the refusal [`register_instance`]
+/// makes of a path where a virtual instance is registered. This is exposed so
+/// tests can register instances that have no checkout.
 #[doc(hidden)]
 pub async fn store_instance_registration(
     repository: &Arc<RepositoryContext>,
@@ -390,8 +418,7 @@ async fn remove_instance_keys(
 /// removal and of a failed registration.
 ///
 /// The registration is stored without [`register_instance`], which lists the registrations again.
-/// Any other registration at the path stays until a staleness pass ([`reconcile_instances`])
-/// finds the path holding this instance.
+/// Any other registration at the path stays until a prune.
 ///
 /// A cold path, which a caller boxes rather than holding a registration write in its own future.
 async fn remove_lost_registrations(
@@ -507,12 +534,12 @@ impl StaleInstance {
     }
 }
 
-/// Which stale registrations a reader retires as it reads.
+/// Which stale registrations a caller retires.
 enum RetirePolicy {
-    /// Only one the path's own `.lore/instance` contradicts. A path that holds
-    /// no checkout may be a filesystem that is not mounted at the moment, so
+    /// None. A registration is judged by what this machine finds at its path, and
+    /// its instance may be in use where the path names another directory, so
     /// clearing it is left to an explicit prune.
-    Contradicted,
+    Nothing,
     /// Every registration that describes no live checkout, and every lost one
     /// ([`Registrations::lost`]).
     Stale,
@@ -551,6 +578,7 @@ async fn reconcile_instances(
     report: StaleReport,
 ) -> Result<(Vec<LiveInstance>, Vec<StaleInstance>), InstanceError> {
     let mut stale = Vec::new();
+    let retire = matches!(policy, RetirePolicy::Stale);
     let (instances, mut retired_any) = {
         let Registrations {
             instances,
@@ -559,7 +587,7 @@ async fn reconcile_instances(
         } = registrations(repository)
             .await
             .forward::<InstanceError>("listing registered instances")?;
-        let removed = if matches!(policy, RetirePolicy::Stale) {
+        let removed = if retire {
             remove_lost_and_warn(repository, &lost, failed).await
         } else {
             warn_left_out(lost.len(), failed);
@@ -591,10 +619,6 @@ async fn reconcile_instances(
             continue;
         }
 
-        let retire = match policy {
-            RetirePolicy::Contradicted => staleness == InstanceStaleness::Superseded,
-            RetirePolicy::Stale => true,
-        };
         let mut retired_anchors = None;
         if retire {
             if report == StaleReport::Return {
@@ -784,8 +808,7 @@ pub async fn list_instances(
 /// Check if any other active instance has the given branch checked out.
 ///
 /// Returns the list of active instances on that branch (excluding self). A
-/// stale registration is never returned, and is retired where the path
-/// contradicts it.
+/// stale registration is never returned, and none is retired.
 pub async fn instances_on_branch(
     repository: &Arc<RepositoryContext>,
     target_branch: crate::lore::BranchId,
@@ -794,7 +817,7 @@ pub async fn instances_on_branch(
     let (live, _stale) = reconcile_instances(
         repository,
         &state,
-        RetirePolicy::Contradicted,
+        RetirePolicy::Nothing,
         StaleReport::Discard,
     )
     .await?;
@@ -1372,7 +1395,8 @@ pub enum InstanceStaleness {
     PathMissing,
     /// The path exists but its `.lore/instance` names a different instance:
     /// the directory was re-created or re-cloned and this registration was
-    /// left behind.
+    /// left behind, or its instance is in use where the path names another
+    /// directory.
     Superseded,
     /// The path exists but holds no readable `.lore/instance`, so no checkout
     /// the registration could describe.
@@ -1660,7 +1684,8 @@ pub struct LoreRepositoryInstanceEventData {
     /// Non-zero if the registration no longer describes a live checkout: 1 when
     /// the path no longer exists on disk, 2 when the path holds a repository
     /// whose `.lore/instance` names a different instance (superseded by a
-    /// re-create or re-clone), 3 when the path holds no readable
+    /// re-create or re-clone, or in use where the path names another
+    /// directory), 3 when the path holds no readable
     /// `.lore/instance` at all, 4 when the registration's data is missing from
     /// the local store or malformed, which leaves every other field zero or empty
     pub stale: u8,
@@ -2178,7 +2203,7 @@ pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), Ins
     let (live, stale) = reconcile_instances(
         &repository,
         &state,
-        RetirePolicy::Contradicted,
+        RetirePolicy::Nothing,
         StaleReport::Return,
     )
     .await?;
@@ -2221,8 +2246,7 @@ pub async fn instance_list(repository: Arc<RepositoryContext>) -> Result<(), Ins
 /// store is pruned too. Pruning removes its registration,
 /// current branch, current revision and staged state and leaves its files: the instance then
 /// fails to open, and what it had not committed is recovered only by hand. Nothing else removes
-/// a registration whose path is missing or holds no checkout. One whose path holds another
-/// instance is also retired by [`register_instance`] and by [`instances_on_branch`].
+/// the registration of an instance other than the one a command runs on.
 ///
 /// In a dry run, emits the same events and answers the same count, and removes nothing.
 ///
@@ -2301,8 +2325,8 @@ pub(crate) async fn remove_lost_instances(
     Ok(u32::try_from(removed).unwrap_or(u32::MAX))
 }
 
-/// Update the current instance's metadata path to match the working directory,
-/// retiring any registration another instance left at that path.
+/// Update the current instance's metadata path to match the working directory.
+/// A registration another instance left at that path stays until a prune.
 pub async fn update_path(repository: Arc<RepositoryContext>) -> Result<(), InstanceError> {
     let current_path = repository.path_for_display().to_string();
     register_instance(&repository, repository.instance_id, &current_path)
@@ -3817,10 +3841,10 @@ async fn instance_clone_plan_with(
 /// deleted during the copy fails the clone: `instance move` and `instance delete` take no
 /// repository lock, so the lock does not keep them out, though on Windows the copy's hold on the
 /// directory it lists refuses them. The anchors are written to the shared store, and synced to
-/// disk, before the copy takes the destination, and the registration, which retires other
-/// registrations at the destination, only once it has. A failure before the move removes the
-/// clone's keys as far as the store allows; a crash before it leaves the clone's three anchor keys
-/// and no registration, and a crash after it an instance that registers itself when a write command
+/// disk, before the copy takes the destination, and the registration only once it has. A
+/// failure before the move removes the clone's keys as far as the store allows; a crash before
+/// it leaves the clone's three anchor keys and no registration, and a crash after it an
+/// instance that registers itself when a write command
 /// next opens it. The copied files' data is not synced: after a power loss a copied file can hold
 /// less than its kept time vouches for, as after any copy the system has not written out. A failure
 /// names the in-progress directory and leaves it for [`instance_clone_finish`] to remove.
@@ -4002,10 +4026,10 @@ async fn place_clone(
 /// `anchors`, makes its mount point at the destination, registers it there through `register`,
 /// mounts it at the revision the anchors name, and removes the mark of an instance being cloned.
 ///
-/// The mount point is made before the registration, which retires other registrations at the
-/// destination, so cloning to a destination another cloning has taken since the plan is refused
-/// before it registers. A service that stops part way, as a crash stops it, finds on its next
-/// start either a new instance it has not registered, whose external directory it removes with the
+/// The mount point is made before the registration, so cloning to a destination another cloning
+/// has taken since the plan is refused before it registers. A service that stops part way, as a
+/// crash stops it, finds on its next start either a new instance it has not registered, whose
+/// external directory it removes with the
 /// empty mount point its mark names, or a registered one with its mount point, which it mounts. A
 /// failure removes the mount point and the new instance's keys, as far as the store allows, and
 /// leaves the external directory for [`instance_clone_finish`] to remove.
@@ -4162,8 +4186,8 @@ fn sync_parent_directory(path: &Path) -> io::Result<()> {
 }
 
 /// Refuses a clone to `target_path` while another instance that is not stale is registered
-/// there, as an SWFS instance outside its service is at a path that does not exist:
-/// registering the clone would retire it.
+/// there, as an SWFS instance outside its service is at a path that does not exist: the
+/// clone would take that instance's place.
 async fn refuse_registered_destination(
     repository: &Arc<RepositoryContext>,
     target_path: &str,
@@ -4217,8 +4241,7 @@ async fn require_source_in_place(
     .into())
 }
 
-/// Registers instance `clone` at `target_path`, retiring other registrations there, and flushes
-/// the registration.
+/// Registers instance `clone` at `target_path` and flushes the registration.
 #[lore_macro::test_pub]
 async fn register_clone(
     repository: &Arc<RepositoryContext>,

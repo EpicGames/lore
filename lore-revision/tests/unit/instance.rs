@@ -1847,17 +1847,37 @@ async fn registration_refuses_the_path_of_a_registered_virtual_instance() {
     }
 }
 
+/// An instance registered at a path stops another being placed there as a virtual instance only
+/// where its config names a VFS. One whose VFS can't be read stops it as undetermined, with the
+/// reason, and an ordinary one stops nothing.
+#[test]
+fn a_registered_instance_is_called_virtual_only_where_its_config_names_a_vfs() {
+    assert!(path_refusal(Ok(VfsType::None)).is_none());
+    for vfs in [VfsType::Fuse, VfsType::Swfs] {
+        assert!(
+            matches!(path_refusal(Ok(vfs)), Some(PathRefusal::Virtual)),
+            "{vfs:?}"
+        );
+    }
+    assert!(matches!(
+        path_refusal(Err(UnreadableVfs::Lookup(Unknown::Interrupted))),
+        Some(PathRefusal::Undetermined(UnreadableVfs::Lookup(
+            Unknown::Interrupted
+        )))
+    ));
+}
+
 /// An ordinary instance's registration at the path, with an external directory that names no
-/// virtual instance or none at all, is still retired by a registration there.
+/// virtual instance or none at all, is kept by a registration there.
 #[tokio::test]
-async fn registration_still_retires_an_ordinary_instance_at_its_path() {
+async fn registration_keeps_an_ordinary_instance_at_its_path() {
     for external in [
         RegisteredExternal::Names(b"[vfs]\nvfs_type = \"None\"\n"),
         RegisteredExternal::Names(b"remote_url = \"lore://host\"\n"),
     ] {
-        let global = TempDir::new("lore-register-retire-global-");
-        let volume = TempDir::new("lore-register-retire-volume-");
-        let parent = TempDir::new("lore-register-retire-path-");
+        let global = TempDir::new("lore-register-keep-global-");
+        let volume = TempDir::new("lore-register-keep-volume-");
+        let parent = TempDir::new("lore-register-keep-path-");
         LORE_CONTEXT
             .scope(execution_in(global.path()), async {
                 let (immutable, mutable, _) = test_store_create().await.expect("make the stores");
@@ -1877,8 +1897,8 @@ async fn registration_still_retires_an_ordinary_instance_at_its_path() {
                     .await
                     .expect("the registration goes ahead");
 
-                assert!(!is_registered(&new, ordinary).await, "{external:?}");
-                assert!(!is_registered(&new, without).await);
+                assert!(is_registered(&new, ordinary).await, "{external:?}");
+                assert!(is_registered(&new, without).await);
                 assert!(is_registered(&new, new.instance_id).await);
             })
             .await;

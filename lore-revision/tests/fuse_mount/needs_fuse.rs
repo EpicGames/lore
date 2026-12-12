@@ -2720,8 +2720,8 @@ async fn an_instance_clone_of_a_fuse_instance_that_fails_to_register_leaves_noth
 }
 
 /// Cloning a virtual clone to a destination another takes after the plan, as a second cloning to
-/// the same path does, is refused as a taken destination before it registers, so it retires no
-/// registration there, and leaves the directory found there alone.
+/// the same path does, is refused as a taken destination before it registers, and leaves the
+/// directory found there alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_instance_clone_whose_destination_is_taken_is_refused_before_it_registers() {
     skip_without_fuse!();

@@ -288,10 +288,11 @@ mod shared_store_tests {
     }
 
     /// `lore repository create --force` wipes `.lore` and mints a new instance ID, while the
-    /// shared mutable store keeps the registration of the instance it replaced. The instance
-    /// list must show the one checkout the directory holds, not both.
+    /// shared mutable store keeps the registration of the instance it replaced: the same path
+    /// can name another directory where that instance is in use. The instance list shows the
+    /// live checkout and the replaced instance as superseded, until a prune removes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn recreating_a_repository_on_a_shared_store_keeps_one_instance() {
+    async fn recreating_a_repository_on_a_shared_store_keeps_the_replaced_instance_until_a_prune() {
         let shared_dir = tempdir("recreate-shared");
         create_shared_store(shared_dir.path()).await;
 
@@ -306,6 +307,7 @@ mod shared_store_tests {
         .await;
         let before = list_instances(repo.path()).await;
         assert_eq!(before.len(), 1, "a fresh repository has one instance");
+        let replaced = before[0].instance_id;
 
         create_repo_with(
             repo.path(),
@@ -316,36 +318,36 @@ mod shared_store_tests {
         )
         .await;
 
-        let after = list_instances(repo.path()).await;
-        let listed: Vec<(InstanceId, String, u8)> = after
-            .iter()
-            .map(|data| (data.instance_id, data.path.to_string(), data.stale))
-            .collect();
-        assert_eq!(
-            after.len(),
-            1,
-            "one root directory must be listed once: {listed:?}"
-        );
-        assert_ne!(
-            after[0].instance_id, before[0].instance_id,
-            "re-creating the checkout mints a new instance",
-        );
-        assert_eq!(
-            after[0].stale, 0,
-            "the surviving entry is the live checkout"
-        );
         let on_disk = InstanceId::read_from_file(repo.path().join(DOT_LORE).join(INSTANCE))
             .expect("read .lore/instance");
+        assert_ne!(
+            on_disk, replaced,
+            "re-creating the checkout mints a new instance"
+        );
+        let mut listed: Vec<(InstanceId, u8)> = list_instances(repo.path())
+            .await
+            .iter()
+            .map(|data| (data.instance_id, data.stale))
+            .collect();
+        listed.sort();
+        let mut expected = vec![(on_disk, 0), (replaced, 2)];
+        expected.sort();
         assert_eq!(
-            after[0].instance_id, on_disk,
-            "the listed instance is the one `.lore/instance` names",
+            listed, expected,
+            "the live checkout, and the instance it replaced as superseded"
         );
 
         assert_eq!(
             prune_instances(repo.path()).await,
-            0,
-            "nothing stale is left for prune to remove",
+            1,
+            "a prune removes the replaced instance",
         );
+        let after: Vec<(InstanceId, u8)> = list_instances(repo.path())
+            .await
+            .iter()
+            .map(|data| (data.instance_id, data.stale))
+            .collect();
+        assert_eq!(after, [(on_disk, 0)], "only the live checkout is left");
     }
 
     /// Content written through one repository is readable through another on the same store.
