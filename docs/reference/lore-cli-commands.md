@@ -2299,11 +2299,11 @@ Logfile commands
 
 ###### **Subcommands:**
 
-* `info` — Info
+* `info` — Show the log directory and its files, sizes, and modification times
 
 ## `lore logfile info`
 
-Info
+Show the log directory and its files, sizes, and modification times
 
 **Usage:** `lore logfile info`
 
