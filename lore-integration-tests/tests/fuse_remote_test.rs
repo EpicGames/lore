@@ -811,9 +811,13 @@ mod needs_fuse {
                 for (offset, page) in OFFSETS.iter().zip(&pages) {
                     assert_eq!(page.as_slice(), &fixture.contents[*offset..*offset + PAGE]);
                 }
+                // Not one READ per page: the kernel may serve later pages from its
+                // cache after the first read, so the mount's READ count depends on
+                // readahead and can be below OFFSETS.len(). What must hold is that
+                // the reads went through the mount at all.
                 assert!(
-                    fixture.reads() - reads_before >= OFFSETS.len() as u64,
-                    "each page reached the service"
+                    fixture.reads() - reads_before >= 1,
+                    "the page reads went through the mount"
                 );
                 assert_eq!(
                     fixture.store.content_gets(),
