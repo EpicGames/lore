@@ -6037,6 +6037,63 @@ async fn diff3_stack(
     Ok(stack)
 }
 
+/// The base revision [`search_diff3_base`] resolves.
+pub fn resolve_diff3_base(
+    repository: Arc<RepositoryContext>,
+    source_branch: BranchId,
+    source_revision: Hash,
+    target_branch: BranchId,
+    target_revision: Hash,
+) -> impl Future<Output = Result<Hash, BranchError>> + Send {
+    futures::FutureExt::map(
+        search_diff3_base(
+            repository,
+            source_branch,
+            source_revision,
+            target_branch,
+            target_revision,
+        ),
+        |resolved| resolved.map(|search| search.base),
+    )
+}
+
+/// The base revision [`search_diff3_base`] resolves, and what the search proved about merges
+/// between the two branches: [`revision::MergesAcross::NoneAboveBase`] where the branches differ
+/// and no merge in the repository joins them above the base.
+pub fn resolve_diff3_base_and_merges(
+    repository: Arc<RepositoryContext>,
+    source_branch: BranchId,
+    source_revision: Hash,
+    target_branch: BranchId,
+    target_revision: Hash,
+) -> impl Future<Output = Result<(Hash, revision::MergesAcross), BranchError>> + Send {
+    futures::FutureExt::map(
+        search_diff3_base(
+            repository,
+            source_branch,
+            source_revision,
+            target_branch,
+            target_revision,
+        ),
+        |resolved| resolved.map(|search| (search.base, search.merges)),
+    )
+}
+
+/// What [`search_diff3_base`] resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Diff3BaseSearch {
+    /// The base revision. Never the zero revision.
+    pub base: Hash,
+    /// What the search proved about merges between the two branches:
+    /// [`revision::MergesAcross::NoneAboveBase`] where the branches differ and no merge in the
+    /// repository joins them above the base.
+    pub merges: revision::MergesAcross,
+    /// Whether the walk through merges reached `base` from both revisions, so that it is in the
+    /// history of each. Where it did not, the walk read both histories down to `base` without
+    /// meeting, so `base` is a guess from the branch points that the histories don't bear out.
+    pub reached: bool,
+}
+
 /// Resolve the common-ancestor base revision for a 3-way diff between two
 /// branches' tips. Performs the branch-stack walking, branch-point
 /// matching, and divergence detection that `diff3_collect` would otherwise
@@ -6065,35 +6122,13 @@ async fn diff3_stack(
 /// fails with `BranchError::Divergent` when its two revisions share no history.
 ///
 /// Never returns the zero revision.
-pub fn resolve_diff3_base(
+pub async fn search_diff3_base(
     repository: Arc<RepositoryContext>,
     source_branch: BranchId,
     source_revision: Hash,
     target_branch: BranchId,
     target_revision: Hash,
-) -> impl Future<Output = Result<Hash, BranchError>> + Send {
-    futures::FutureExt::map(
-        resolve_diff3_base_and_merges(
-            repository,
-            source_branch,
-            source_revision,
-            target_branch,
-            target_revision,
-        ),
-        |resolved| resolved.map(|(base, _merges)| base),
-    )
-}
-
-/// [`resolve_diff3_base`], also answering what the search for the base proved about merges
-/// between the two branches: [`revision::MergesAcross::NoneAboveBase`] where the branches differ
-/// and no merge in the repository joins them above the base.
-pub async fn resolve_diff3_base_and_merges(
-    repository: Arc<RepositoryContext>,
-    source_branch: BranchId,
-    source_revision: Hash,
-    target_branch: BranchId,
-    target_revision: Hash,
-) -> Result<(Hash, revision::MergesAcross), BranchError> {
+) -> Result<Diff3BaseSearch, BranchError> {
     lore_debug!(
         "Resolve diff base between source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}"
     );
@@ -6154,6 +6189,7 @@ pub async fn resolve_diff3_base_and_merges(
         common_ancestor,
     ))
     .await?;
+    let reached = search.found.is_some();
     let base_revision = search.found.unwrap_or(common_ancestor);
     // A branch's own history merges into itself, so the search proves nothing between a branch
     // and itself.
@@ -6174,7 +6210,11 @@ pub async fn resolve_diff3_base_and_merges(
         return Err(BranchError::from(Divergent));
     }
 
-    Ok((base_revision, merges))
+    Ok(Diff3BaseSearch {
+        base: base_revision,
+        merges,
+        reached,
+    })
 }
 
 /// `diff3` minus the streaming wrapper. Resolves the common ancestor
@@ -6485,9 +6525,8 @@ async fn revision_number_or_zero(repository: Arc<RepositoryContext>, revision: H
 }
 
 /// Outcome of following one history line back to a revision.
-#[lore_macro::test_pub]
 #[derive(Debug, PartialEq, Eq)]
-enum HistoryLineSearch {
+pub enum HistoryLineSearch {
     /// The line reached the revision, so the two are on one line.
     Reached,
     /// The line passed below the revision's number without reaching it, so the
@@ -6514,8 +6553,7 @@ enum HistoryLineSearch {
 /// revision would have been. [`HistoryLineSearch::Exhausted`] is an absence of
 /// one, and searching the two lines for where they meet - which is bounded the
 /// same way - cannot do better from there.
-#[lore_macro::test_pub]
-async fn find_revision_in_history_line(
+pub async fn find_revision_in_history_line(
     repository: Arc<RepositoryContext>,
     newer_revision: Hash,
     newer_revision_number: u64,

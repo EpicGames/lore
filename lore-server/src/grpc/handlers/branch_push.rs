@@ -1146,6 +1146,7 @@ pub(crate) async fn push_loaded(
             prepare_push(
                 repository.clone(),
                 local_tier,
+                branch,
                 latest,
                 loaded?,
                 force,
@@ -1181,7 +1182,7 @@ pub(crate) async fn push_loaded(
         }
         PreparedPush::Move {
             loaded,
-            head_move: HeadMove::Merge,
+            head_move: HeadMove::Merge { base },
             ..
         } => {
             try_fast_forward_merge(
@@ -1189,6 +1190,7 @@ pub(crate) async fn push_loaded(
                 local_tier,
                 branch,
                 loaded.incoming,
+                base,
                 loaded.head,
                 history_step_size,
                 acceleration,
@@ -1330,16 +1332,18 @@ async fn load_head_and_incoming(
 }
 
 enum HeadMove {
-    /// The incoming revision descends from the head, or the push is forced.
+    /// The incoming revision descends from the latest, or the push is forced.
     Store,
-    /// The head moved past the parent of the incoming revision, and the push asked for a
-    /// fast-forward merge.
-    Merge,
+    /// The push asked for a fast-forward merge, made from `base`, or the empty tree where zero.
+    Merge { base: Hash },
 }
 
-/// How the head moves from `current` to the incoming revision `state`, or `None` when the head
-/// moved past its parent and the push did not ask for a fast-forward merge.
-fn decide_head_move(
+/// How the latest revision of `branch` moves from `current` to the incoming revision `state`, or
+/// `None` when the latest moved past its parent and the push did not ask for a fast-forward merge,
+/// or has no base to merge from.
+async fn decide_head_move(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
     current: Hash,
     state: &State,
     force: bool,
@@ -1358,15 +1362,211 @@ fn decide_head_move(
         return Ok(None);
     }
 
-    Ok(Some(HeadMove::Merge))
+    Box::pin(resolve_fast_forward_merge(
+        repository, branch, current, state,
+    ))
+    .await
 }
 
-/// Decides whether and how the branch's latest revision moves to the incoming revision `latest`.
-/// When it moves, verifies its fragments, which refuses an incoming revision whose metadata holds
-/// a key more than once.
+/// How a fast-forward merge push moves the latest of `branch` from `current` to the incoming
+/// revision `state`, or `None` where the client must sync and merge locally. In order:
+///
+/// - Merge from its only parent, where [`base_on_single_parent_line`] finds it.
+/// - Store it as it is, where `current` is on its line of first parents.
+/// - Merge from the base the three-way diff resolves, where both histories reach it. A merge whose
+///   first parent is in `current`'s history, but not the base's, is merged from that parent.
+/// - Merge a first revision from the empty tree, where the search finds no shared history.
+///
+/// Boxed by its caller as a cold path, to keep the push future small.
+async fn resolve_fast_forward_merge(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    current: Hash,
+    state: &State,
+) -> Result<Option<HeadMove>, Status> {
+    let latest = State::deserialize(repository.clone(), current)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| Status::internal(format!("Failed to load the latest state: {err}")))?;
+    let current_number = latest.revision_number();
+    if let Some(base) = base_on_single_parent_line(repository, latest, state).await? {
+        return Ok(Some(HeadMove::Merge { base }));
+    }
+
+    // A revision numbered at or below the latest can't have it on its line of first parents. A
+    // wrong number falls through to the base search.
+    if state.revision_number() > current_number {
+        let line = lore_revision::branch::find_revision_in_history_line(
+            repository.clone(),
+            state.revision(),
+            state.revision_number(),
+            current,
+            current_number,
+        )
+        .await
+        .filter_slow_down()?
+        .filter_cancelled()?
+        .warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to follow the pushed revision's history to the latest: {err}"
+            ))
+        })?;
+        if line == lore_revision::branch::HistoryLineSearch::Reached {
+            return Ok(Some(HeadMove::Store));
+        }
+    }
+
+    let incoming_branch = match state
+        .recorded_branch(repository.clone())
+        .await
+        .filter_slow_down()?
+    {
+        Ok(named) if named != BranchId::default() => named,
+        _ => branch,
+    };
+    let resolve = async |incoming_branch| {
+        lore_revision::branch::search_diff3_base(
+            repository.clone(),
+            incoming_branch,
+            state.revision(),
+            branch,
+            current,
+        )
+        .await
+        .filter_slow_down()?
+        .filter_cancelled()
+    };
+    let mut resolved = resolve(incoming_branch).await?;
+    if incoming_branch != branch
+        && match &resolved {
+            Ok(search) => !search.reached,
+            Err(err) => err.is_invalid_arguments(),
+        }
+    {
+        // The recorded branch is unknown, shares no branch with `branch`, or has a branch point the
+        // incoming revision's history lacks, as after a force push.
+        resolved = resolve(branch).await?;
+    }
+    let search = match resolved {
+        Ok(search) => search,
+        // No shared history. A first revision has none to lose.
+        Err(err) if err.is_divergent() => {
+            let first = state.parent_self().is_zero() && state.parent_other().is_zero();
+            return Ok(first.then_some(HeadMove::Merge {
+                base: Hash::default(),
+            }));
+        }
+        Err(err) if err.is_max_history_search_depth() => {
+            return Err(Status::resource_exhausted(err.to_string()));
+        }
+        Err(err) => {
+            return Err(warn_error_to_status(&err, |err| {
+                Status::internal(format!(
+                    "Failed to resolve the base for fast-forward merge: {err}"
+                ))
+            }));
+        }
+    };
+    // A base that was not reached is a guess, and a merge from it could undo changes the incoming
+    // revision's history lacks.
+    if !search.reached {
+        return Ok(None);
+    }
+    let parent = state.parent_self();
+    let base = if state.parent_other().is_zero()
+        || search.base == parent
+        || search.base == state.revision()
+        || !is_ancestor(repository, branch, parent, current).await?
+        || is_ancestor(repository, branch, parent, search.base).await?
+    {
+        search.base
+    } else {
+        parent
+    };
+    Ok(Some(HeadMove::Merge { base }))
+}
+
+/// Whether the history of `revision`, through merges, holds `ancestor`.
+async fn is_ancestor(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    ancestor: Hash,
+    revision: Hash,
+) -> Result<bool, Status> {
+    match lore_revision::branch::search_diff3_base(
+        repository.clone(),
+        branch,
+        ancestor,
+        branch,
+        revision,
+    )
+    .await
+    .filter_slow_down()?
+    .filter_cancelled()?
+    {
+        Ok(search) => Ok(search.reached && search.base == ancestor),
+        Err(err) if err.is_divergent() => Ok(false),
+        Err(err) if err.is_max_history_search_depth() => {
+            Err(Status::resource_exhausted(err.to_string()))
+        }
+        Err(err) => Err(warn_error_to_status(&err, |err| {
+            Status::internal(format!(
+                "Failed to search the history for the pushed revision's parent: {err}"
+            ))
+        })),
+    }
+}
+
+/// The only parent of the incoming revision `state`, where `latest`'s line of first parents reaches
+/// it within [`lore_revision::find::BATCH_COUNT`] reads, meeting neither a merge, which may hold
+/// the incoming revision, nor the incoming revision itself. `None` leaves it to the base search.
+///
+/// Costs a read for each revision the branch moved on by.
+async fn base_on_single_parent_line(
+    repository: &Arc<RepositoryContext>,
+    latest: Arc<State>,
+    state: &State,
+) -> Result<Option<Hash>, Status> {
+    let parent = state.parent_self();
+    if parent.is_zero() || !state.parent_other().is_zero() {
+        return Ok(None);
+    }
+    let parent_number = state.revision_number().saturating_sub(1);
+    let mut step = latest;
+    let mut reads = 0;
+    loop {
+        let revision = step.parent_self();
+        if !step.parent_other().is_zero() || revision.is_zero() || revision == state.revision() {
+            return Ok(None);
+        }
+        if revision == parent {
+            return Ok(Some(parent));
+        }
+        if reads == lore_revision::find::BATCH_COUNT {
+            return Ok(None);
+        }
+        check_request_cancelled()?;
+        reads += 1;
+        let Ok(next) = State::deserialize(repository.clone(), revision)
+            .await
+            .filter_slow_down()?
+        else {
+            return Ok(None);
+        };
+        if next.revision_number() <= parent_number {
+            return Ok(None);
+        }
+        step = next;
+    }
+}
+
+/// Decides how the head moves to `latest`. When it moves, verifies the fragments of the incoming
+/// revision, which refuses an incoming revision whose metadata holds a key more than once.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_push(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
+    branch: BranchId,
     latest: Hash,
     loaded: HeadAndIncoming,
     force: bool,
@@ -1383,18 +1583,51 @@ async fn prepare_push(
         }));
     }
 
-    let Some(head_move) =
-        decide_head_move(loaded.head, &loaded.incoming, force, fast_forward_merge)?
+    let Some(head_move) = decide_head_move(
+        &repository,
+        branch,
+        loaded.head,
+        &loaded.incoming,
+        force,
+        fast_forward_merge,
+    )
+    .await?
     else {
         return Ok(PreparedPush::Done(HeadUpdate::declined(loaded.head)));
     };
 
     check_request_cancelled()?;
-    // Both a plain push and a fast-forward merge verify the incoming revision against its own
-    // parents, which do not depend on the head. Without this check a client could reference
-    // fragments that were never fully uploaded.
-    let parents =
-        verify_incoming_fragments(repository, local_tier, loaded.incoming.clone(), report).await?;
+    // Verified against the revision the move starts from, as any revisions between reach the latest
+    // too. Without this check a client could reference fragments that were never fully uploaded, or
+    // bring in a node name the store rules refuse.
+    let from_own_parent = {
+        let from = match head_move {
+            HeadMove::Store if !force => loaded.head,
+            HeadMove::Store => loaded.incoming.parent_self(),
+            HeadMove::Merge { base } => base,
+        };
+        let from_own_parent = from == loaded.incoming.parent_self();
+        if !from_own_parent {
+            let verified = Box::pin(verify_fragments_against(
+                repository.clone(),
+                local_tier,
+                from,
+                loaded.incoming.clone(),
+                report,
+            ))
+            .await;
+            record_verification(report, verified)?;
+        }
+        from_own_parent
+    };
+    let parents = verify_incoming_fragments(
+        repository,
+        local_tier,
+        loaded.incoming.clone(),
+        from_own_parent,
+        report,
+    )
+    .await?;
 
     Ok(PreparedPush::Move {
         loaded,
@@ -1403,13 +1636,14 @@ async fn prepare_push(
     })
 }
 
-/// Loads the parent states of `state` and verifies that every fragment it introduces against
-/// them exists, then that every node name it introduces against its first parent passes the store
-/// rules ([`refuse_introduced_names`]).
+/// Loads the parent states of `state` and, where `verify`, verifies that every fragment it
+/// introduces against them exists, then refuses a node name it introduces against its first parent
+/// that the store rules refuse ([`refuse_introduced_names`]).
 async fn verify_incoming_fragments(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
     state: Arc<State>,
+    verify: bool,
     report: &mut PushReport,
 ) -> Result<VerifiedParents, Status> {
     let parent = State::deserialize(repository.clone(), state.parent_self())
@@ -1419,36 +1653,36 @@ async fn verify_incoming_fragments(
 
     let other = load_other_parent_state(repository.clone(), &state).await?;
 
-    let verified = verify_fragments(
-        repository.clone(),
-        local_tier,
-        parent.clone(),
-        other.clone(),
-        state.clone(),
-        report,
-    )
-    .await;
-    let verified = match verified {
-        Ok(()) => refuse_introduced_names(&repository, &state, &parent).await,
-        failed => failed,
-    };
-    report.verified_at = Some(Instant::now());
-    report.verification_failure = PushFailure::of(&verified);
-    verified?;
+    if verify {
+        let verified = verify_fragments(
+            repository.clone(),
+            local_tier,
+            parent.clone(),
+            other.clone(),
+            state.clone(),
+            report,
+        )
+        .await;
+        let verified = match verified {
+            Ok(()) => refuse_introduced_names(&repository, &state, &parent).await,
+            failed => failed,
+        };
+        record_verification(report, verified)?;
+    }
 
     Ok(VerifiedParents { parent, other })
 }
 
-/// Fails as `INVALID_ARGUMENT`, naming the entry, where `state` introduces against `parent`, its
-/// first parent, a node name the store rules refuse
+/// Fails as `INVALID_ARGUMENT`, naming the entry, where `state` introduces against `from`, the
+/// revision its fragments are verified against, a node name the store rules refuse
 /// ([`introduced_names::first_refused_introduced_name`]). Runs once every fragment of `state` is
 /// known to be stored, so a missing fragment is reported as missing.
 async fn refuse_introduced_names(
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
-    parent: &Arc<State>,
+    from: &Arc<State>,
 ) -> Result<(), Status> {
-    let refused = introduced_names::first_refused_introduced_name(repository, state, parent)
+    let refused = introduced_names::first_refused_introduced_name(repository, state, from)
         .await
         .filter_cancelled()?
         .filter_slow_down()?
@@ -1464,6 +1698,45 @@ async fn refuse_introduced_names(
             refused.path
         ))),
     }
+}
+
+/// Records in `report` when and how the verification of the incoming revision ended.
+fn record_verification(
+    report: &mut PushReport,
+    verified: Result<(), Status>,
+) -> Result<(), Status> {
+    report.verified_at = Some(Instant::now());
+    report.verification_failure = PushFailure::of(&verified);
+    verified
+}
+
+/// Verifies that every fragment `state` introduces against the revision `against` exists, then
+/// refuses a node name it introduces against it that the store rules refuse.
+///
+/// Boxed by its caller as a cold path.
+async fn verify_fragments_against(
+    repository: Arc<RepositoryContext>,
+    local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
+    against: Hash,
+    state: Arc<State>,
+    report: &mut PushReport,
+) -> Result<(), Status> {
+    let from = State::deserialize(repository.clone(), against)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!("Failed to load the state to verify against: {err}"))
+        })?;
+    verify_fragments(
+        repository.clone(),
+        local_tier,
+        from.clone(),
+        None,
+        state.clone(),
+        report,
+    )
+    .await?;
+    refuse_introduced_names(&repository, &state, &from).await
 }
 
 /// Stores the verified incoming revision as the latest revision of `branch`, retrying while
@@ -1510,6 +1783,8 @@ async fn store_new_head(
         // Every pass starts with the latest revision unmoved by this push: the first, or a retry
         // after the latest revision moved underneath it. Once a store lands, the loop returns
         // without checking again.
+        #[cfg(feature = "test-util")]
+        crate::test_util::push_step(crate::test_util::PushStep::StoringLatest).await;
         check_request_cancelled()?;
         report.store_latest_attempts += 1;
         let previous_head = try_store_latest(repository.clone(), branch, current, new_head)
@@ -1541,17 +1816,27 @@ async fn store_new_head(
         // Latest pointer moved during the processing of this push call
         current = previous_head;
 
-        // The fragments were verified against the parents of the incoming revision, which do
-        // not depend on the head, so a retry does not verify them again.
-        match decide_head_move(current, &incoming, force, fast_forward_merge)? {
+        // Every fragment was verified, or is held by the revision it was verified against, so a
+        // retry does not verify them again.
+        match decide_head_move(
+            &repository,
+            branch,
+            current,
+            &incoming,
+            force,
+            fast_forward_merge,
+        )
+        .await?
+        {
             Some(HeadMove::Store) => {}
             None => return Ok(HeadUpdate::declined(current)),
-            Some(HeadMove::Merge) => {
+            Some(HeadMove::Merge { base }) => {
                 return try_fast_forward_merge(
                     repository,
                     local_tier,
                     branch,
                     incoming,
+                    base,
                     current,
                     history_step_size,
                     acceleration,
@@ -1571,11 +1856,11 @@ async fn store_new_head(
 /// - `parent_self` = current branch head (target branch)
 /// - `parent_other` = the incoming merge revision
 ///
-/// Uses a three-way diff between the original merge base, the incoming revision,
-/// and the current head. If conflicts are detected, returns failure so the client
-/// can resolve locally.
+/// Uses a three-way diff between `original_base`, the incoming revision, and the current latest
+/// revision. If conflicts are detected, returns failure so the client can resolve locally.
 ///
-/// Retries via CAS loop if the branch head moves again during processing.
+/// Retries via CAS loop if the branch head moves again during processing, from the same
+/// `original_base`.
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip_all)]
 async fn try_fast_forward_merge(
@@ -1583,13 +1868,13 @@ async fn try_fast_forward_merge(
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
     branch: BranchId,
     incoming_state: Arc<State>,
+    original_base: Hash,
     mut current_head: Hash,
     history_step_size: u64,
     acceleration: crate::grpc::server::RevisionListAcceleration,
     report: &mut PushReport,
 ) -> Result<HeadUpdate, Status> {
     let incoming_revision = incoming_state.revision();
-    let original_base = incoming_state.parent_self();
 
     debug!(
         %incoming_revision, %original_base, %current_head,
@@ -1602,7 +1887,7 @@ async fn try_fast_forward_merge(
         // this push.
         check_request_cancelled()?;
 
-        // Three-way diff: base=original merge target, source=incoming merge, target=current head
+        // Three-way diff: base=original base, source=incoming revision, target=current latest
         debug!(
             %original_base, %incoming_revision, %current_head,
             "Computing diff3 for fast-forward merge"

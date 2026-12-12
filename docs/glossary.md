@@ -325,7 +325,7 @@ Also see: compaction, lazy fetch.
 
 ### Fast-forward merge
 
-A push option that has the server merge the pushed revision into the branch when the branch's latest has moved (`lore push --fast-forward-merge`). The server merges only if there are no conflicts; otherwise pushing fails.
+A push option that has the server merge the pushed revision into the branch when the branch's latest has moved (`lore push --fast-forward-merge`). The server merges from the base revision of the two, and only if there are no conflicts; otherwise pushing fails. Where the latest is on the pushed revision's line of first parents, the server stores the revision as it is.
 
 Compare to: merge.
 

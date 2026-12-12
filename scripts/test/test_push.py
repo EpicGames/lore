@@ -3,9 +3,18 @@
 import logging
 import os
 
+import grpc
+import grpc_probe
 import pytest
 from error_types import LoreException
 from lore_parsers import parse_jsonl, parse_push_stats_json, parse_revision_list_json
+from protobuf_wire import (
+    encode_bytes_field,
+    encode_varint_field,
+    field_bool,
+    field_bytes,
+    parse_fields,
+)
 
 from lore import Lore
 
@@ -892,3 +901,225 @@ def test_push_fast_forward_merge_records_the_merge_a_client_records(new_lore_rep
     assert files["Dir/z.txt"] == ("move", "Dir/a.txt"), deltas
     assert "Dir/b.txt" in files, deltas
     assert "Top.txt" not in files, deltas
+
+
+def _branch_push(
+    grpc_target: str, repo: Lore, branch_id: str, revision: str
+) -> tuple[str, bool]:
+    """A direct `BranchPush` of `revision` onto `branch_id`, with `fast_forward_merge`. Returns
+    the resulting tip, and whether the server merged."""
+    request = (
+        encode_bytes_field(1, bytes.fromhex(branch_id))
+        + encode_bytes_field(2, bytes.fromhex(revision))
+        + encode_varint_field(4, 1)
+    )
+    status, body, message = grpc_probe.call(
+        grpc_target,
+        "/lore.revision.v1.RevisionService/BranchPush",
+        request,
+        metadata=grpc_probe.repository_metadata(repo.get_id()),
+        timeout=30,
+    )
+    assert status == grpc.StatusCode.OK, f"{status}: {message}"
+    fields = parse_fields(body)
+    return field_bytes(fields, 1).hex(), field_bool(fields, 3)
+
+
+def _commit_file(repo: Lore, path: str, message: str, offline: bool = True) -> None:
+    repo.write_files({path: f"{path}\n"})
+    repo.stage(scan=True, offline=offline)
+    repo.commit(message, offline=offline)
+
+
+def _two_commit_feature(repo: Lore) -> tuple[str, str]:
+    """Base on main, then `feature` with two commits. Returns main's id and feature's tip."""
+    _commit_file(repo, "readme.txt", "Base")
+    repo.push()
+    main = repo.branch_info().id
+    repo.branch_create("feature")
+    _commit_file(repo, "first.txt", "First")
+    _commit_file(repo, "second.txt", "Second")
+    repo.push()
+    return main, repo.branch_info().local_latest
+
+
+@pytest.mark.smoke
+def test_server_push_of_several_revisions_onto_an_unmoved_latest_keeps_them_all(
+    new_lore_repo, lore_grpc_target
+):
+    """A revision two revisions ahead of an unmoved latest, pushed with a fast-forward merge,
+    is stored as it is: the latest is where the two histories meet, so both revisions' changes
+    reach main and the server builds no merge.
+    """
+    repo: Lore = new_lore_repo()
+    main, tip = _two_commit_feature(repo)
+
+    result, merged = _branch_push(lore_grpc_target, repo, main, tip)
+
+    assert _collect_repo_files(repo.clone()) == {
+        "readme.txt",
+        "first.txt",
+        "second.txt",
+    }
+    assert (result, merged) == (tip.lower(), False), (
+        "the push should be a plain fast-forward"
+    )
+
+
+@pytest.mark.smoke
+def test_server_push_of_several_revisions_onto_a_moved_latest_keeps_them_all(
+    new_lore_repo, lore_grpc_target
+):
+    """As above, with the latest moved: the server builds a merge from where the two histories
+    meet, which holds both pushed revisions' changes and the latest's own.
+    """
+    repo: Lore = new_lore_repo()
+    main, tip = _two_commit_feature(repo)
+
+    repo.branch_switch("main")
+    clone = repo.clone()
+    _commit_file(clone, "docs.txt", "Concurrent")
+    clone.push()
+
+    _, merged = _branch_push(lore_grpc_target, repo, main, tip)
+
+    assert _collect_repo_files(repo.clone()) == {
+        "readme.txt",
+        "first.txt",
+        "second.txt",
+        "docs.txt",
+    }
+    assert merged, "the latest moved, so the server should build a merge"
+
+
+@pytest.mark.smoke
+def test_server_push_of_a_sync_merge_onto_an_unmoved_latest_keeps_both_sides(
+    new_lore_repo, lore_grpc_target
+):
+    """A branch whose latest is a sync merge, pushed onto an unmoved latest with a fast-forward
+    merge, is stored as it is, with the changes of both sides of the sync merge.
+    """
+    repo: Lore = new_lore_repo()
+    _commit_file(repo, "readme.txt", "Base")
+    repo.push()
+    main = repo.branch_info().id
+    repo.branch_create("feature")
+    _commit_file(repo, "feature.txt", "Feature")
+    repo.push()
+
+    other = repo.clone()
+    other.branch_switch("feature")
+    # Online: a fresh clone switched to feature has none of its metadata blocks cached
+    _commit_file(other, "remote.txt", "Remote", offline=False)
+    other.push()
+
+    with repo.open_file("local.txt", "w+") as f:
+        f.write("local.txt\n")
+    repo.stage("local.txt")
+    repo.commit("Local", local=True)
+    repo.sync()
+    repo.push()
+    tip = repo.branch_info().local_latest
+    assert len(repo.revision_info(tip).merge.split()) == 2, (
+        "the case needs a sync merge tip"
+    )
+
+    result, merged = _branch_push(lore_grpc_target, repo, main, tip)
+
+    assert _collect_repo_files(repo.clone()) == {
+        "readme.txt",
+        "feature.txt",
+        "remote.txt",
+        "local.txt",
+    }
+    assert (result, merged) == (tip.lower(), False), (
+        "the push should be a plain fast-forward"
+    )
+
+
+@pytest.mark.smoke
+def test_server_push_of_work_after_a_merge_of_the_latest_keeps_both_sides(
+    new_lore_repo, lore_grpc_target
+):
+    """A branch that merged main's latest in and then committed again, pushed onto that unmoved
+    latest with a fast-forward merge, is merged onto it, with the changes of both branches.
+    """
+    repo: Lore = new_lore_repo()
+    _commit_file(repo, "readme.txt", "Base")
+    repo.push()
+    main = repo.branch_info().id
+    repo.branch_create("feature")
+    _commit_file(repo, "feature.txt", "Feature")
+    repo.push()
+
+    other = repo.clone()
+    _commit_file(other, "main.txt", "Main")
+    other.push()
+
+    repo.branch_merge("main")
+    _commit_file(repo, "after.txt", "After")
+    repo.push()
+    tip = repo.branch_info().local_latest
+
+    _, merged = _branch_push(lore_grpc_target, repo, main, tip)
+
+    assert _collect_repo_files(repo.clone()) == {
+        "readme.txt",
+        "feature.txt",
+        "main.txt",
+        "after.txt",
+    }
+    assert merged, "the latest is in the pushed history only through a merge"
+
+
+@pytest.mark.smoke
+def test_push_fast_forward_merge_of_a_merge_made_twice_keeps_a_later_removal(
+    new_lore_repo,
+):
+    """Two instances merge `feature` into the same revision of main. The second, pushed with a
+    fast-forward merge after the first removed a file of main's, keeps the file removed.
+    """
+    repo: Lore = new_lore_repo()
+    _commit_file(repo, "readme.txt", "Base")
+    repo.push()
+    repo.branch_create("feature")
+    _commit_file(repo, "first.txt", "First")
+    _commit_file(repo, "second.txt", "Second")
+    repo.push()
+    repo.branch_switch("main")
+    _commit_file(repo, "removed.txt", "Removed later")
+    repo.push()
+    other = repo.clone()
+
+    repo.branch_merge("feature")
+    repo.push()
+    os.remove(os.path.join(repo.path, "removed.txt"))
+    repo.stage(scan=True)
+    repo.commit("Remove")
+    repo.push()
+
+    other.branch_merge("feature")
+    other.push(fast_forward_merge=True)
+
+    assert _collect_repo_files(repo.clone()) == {
+        "readme.txt",
+        "first.txt",
+        "second.txt",
+    }
+
+
+@pytest.mark.smoke
+def test_push_fast_forward_merge_of_a_first_revision_keeps_both(new_lore_repo):
+    """Two instances of an empty repository commit, the second one twice. A push of the second
+    with a fast-forward merge keeps every file.
+    """
+    repo: Lore = new_lore_repo()
+    other = repo.clone()
+    _commit_file(repo, "first.txt", "First")
+    _commit_file(other, "second.txt", "Second")
+    _commit_file(other, "third.txt", "Third")
+    repo.push()
+
+    other.push(fast_forward_merge=True)
+
+    assert _collect_repo_files(repo.clone()) == {"first.txt", "second.txt", "third.txt"}
