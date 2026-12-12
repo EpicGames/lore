@@ -161,6 +161,30 @@ lore sync --view config.view
 
 Each example shows what an instance holds or status reports.
 
+### Stop tracking a file and keep it on disk
+
+You can use this if you've committed something by mistake.
+
+There is no command like `git rm --cached` for Lore. So you have to do the same thing manually.
+
+```bash
+printf "file.dat\n" >> .loreignore
+mv file.dat /tmp/
+lore status --scan
+lore stage --scan .
+lore commit "Remove file.dat"
+lore push
+mv /tmp/file.dat .
+lore status --scan # See the results.
+```
+
+
+The file is not tracked by Lore anymore. The file will be in the working tree but not in the repository.
+
+Warning!
+
+Ask your teammate before removing the file from the repo, because the file will still be in your repository folder but not in their folder if they run `lore sync`.
+
 ### Keep root files without the root directories
 
 ```text
