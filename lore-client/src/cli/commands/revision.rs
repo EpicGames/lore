@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-FileCopyrightText: 2026 yuhina0515
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -2655,21 +2656,21 @@ fn fetch_branch_id_for_revision(globals: LoreGlobalArgs, revision: Hash) -> Opti
 
     let captured: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
     let captured_clone = captured.clone();
-    // Sub-operation callback; safe to ignore error events.
-    let callback =
-        output_formatter().unwrap_or(Some(Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::Metadata(data) => {
-                if data.key.as_str() == metadata::BRANCH
-                    && let LoreMetadata::Context(id) = &data.value
-                {
-                    *captured_clone.lock() = Some(*id);
-                }
+    // Sub-operation callback, private so that its events stay out of the command's output,
+    // including `--json`. Safe to ignore error events.
+    let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| match event {
+        LoreEvent::Metadata(data) => {
+            if data.key.as_str() == metadata::BRANCH
+                && let LoreMetadata::Context(id) = &data.value
+            {
+                *captured_clone.lock() = Some(*id);
             }
-            LoreEvent::Maintenance(data) => {
-                util::handle_maintenance_event(data);
-            }
-            _ => (),
-        })));
+        }
+        LoreEvent::Maintenance(data) => {
+            util::handle_maintenance_event(data);
+        }
+        _ => (),
+    }));
 
     let result = run_command(globals, info_args.into(), callback) as u8;
     if result != 0 {
@@ -2687,17 +2688,17 @@ fn fetch_branch_name(globals: LoreGlobalArgs, branch_id: Context) -> Option<Stri
 
     let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let captured_clone = captured.clone();
-    // Sub-operation callback; safe to ignore error events.
-    let callback =
-        output_formatter().unwrap_or(Some(Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::BranchInfo(data) => {
-                *captured_clone.lock() = Some(data.name.to_string());
-            }
-            LoreEvent::Maintenance(data) => {
-                util::handle_maintenance_event(data);
-            }
-            _ => (),
-        })));
+    // Sub-operation callback, private so that its events stay out of the command's output,
+    // including `--json`. Safe to ignore error events.
+    let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| match event {
+        LoreEvent::BranchInfo(data) => {
+            *captured_clone.lock() = Some(data.name.to_string());
+        }
+        LoreEvent::Maintenance(data) => {
+            util::handle_maintenance_event(data);
+        }
+        _ => (),
+    }));
 
     let result = run_command(globals, info_args.into(), callback) as u8;
     if result != 0 {
