@@ -3385,6 +3385,78 @@ mod tests {
         .await;
     }
 
+    /// A `stage move` of a path a status scan listed as untracked is refused as a path the
+    /// repository does not hold, as it is where no scan has listed the path: the scan's dirty
+    /// mark does not make the untracked path a move's source.
+    #[tokio::test]
+    async fn a_stage_move_of_a_scanned_untracked_directory_is_refused() {
+        in_execution(async {
+            let (repository, tempdir) = committed_repository("", &["B/keep.txt".to_string()]).await;
+            let root = tempdir.to_path_buf();
+
+            std::fs::create_dir_all(root.join("U")).expect("Create directory failed");
+            test_file_write(root.join("U/u1.txt").as_path(), b"u1");
+            test_file_write(root.join("U/u2.txt").as_path(), b"u2");
+
+            lore_revision::repository::status::status_boxed(
+                repository.clone(),
+                None,
+                lore_revision::repository::status::StatusOptions {
+                    staged: false,
+                    scan: true,
+                    check_dirty: false,
+                    reset: false,
+                    sync_point: false,
+                    revision_only: false,
+                    count: false,
+                },
+            )
+            .await
+            .expect("Status scan failed");
+
+            let (_, staged, _) = state::State::deserialize_current_and_staged(repository.clone())
+                .await
+                .expect("Deserialize failed");
+            let staged = staged.expect("The scan persists the node it created");
+            let untracked = staged
+                .find_node_link(repository.clone(), "U")
+                .await
+                .expect("The scan listed U")
+                .node;
+            let node = staged
+                .node(repository.clone(), untracked)
+                .await
+                .expect("Failed to read the scanned node");
+            assert!(
+                node.is_dirty_add() && !node.is_staged(),
+                "the scan left U a dirty add, unstaged"
+            );
+
+            std::fs::rename(root.join("U"), root.join("B/U")).expect("Move failed");
+
+            let error = file::stage::stage_move(
+                repository.clone(),
+                repository
+                    .try_write_token()
+                    .expect("The repository was opened for writing"),
+                root.join("U").to_string_lossy().to_string(),
+                root.join("B/U").to_string_lossy().to_string(),
+                StageOptions::default(),
+            )
+            .await
+            .expect_err("Stage move of a scanned untracked directory succeeded");
+            assert!(
+                error.is_node_not_found(),
+                "stage move of a scanned untracked directory failed as {error:?}, not NodeNotFound"
+            );
+            assert!(
+                !holds(&repository, &next_tree(&repository).await, "B/U").await,
+                "the refused move left B/U staged"
+            );
+        })
+        .await;
+    }
+
     /// Pins that [`stage::stage_single_node`], which staging a link and realizing a tree reach,
     /// asks about a link as the directory it mounts: `Mount/` leaves out a link mounted at `Mount`.
     #[tokio::test]
