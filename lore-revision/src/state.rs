@@ -14183,7 +14183,7 @@ async fn walk_hierarchy(
             .child_tracked_reason(
                 level.states,
                 &path,
-                child_node.is_directory(),
+                child_node.is_directory_or_link(),
                 filter_mode.at_staged(child_node.is_staged()),
                 async || {
                     side.mapping

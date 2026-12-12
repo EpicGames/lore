@@ -36,16 +36,17 @@ use super::CloneContext;
 use super::CloneError;
 use super::CloneWorkItem;
 use super::FileWriteContext;
+use super::MountStates;
 use super::clone_file;
 use super::connect_link;
 use super::ensure_directory;
-use super::mount_link;
 use super::record_write;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
 use crate::lore::Hash;
 use crate::lore::execution_context;
 use crate::lore_debug;
+use crate::lore_info;
 use crate::node::*;
 use crate::repository::RepositoryContext;
 use crate::state;
@@ -712,7 +713,15 @@ struct Found {
     files: u64,
     bytes: u64,
     directories: Vec<WalkEntry>,
-    links: Vec<(Node, RelativePath, TreePosition)>,
+    links: Vec<FoundLink>,
+}
+
+/// A link a walker found, for its link task ([`walk_link`]).
+struct FoundLink {
+    node: Node,
+    path: RelativePath,
+    position: TreePosition,
+    mount_states: MountStates,
 }
 
 /// What a walker reuses from directory to directory.
@@ -794,7 +803,7 @@ impl DirectoryWalk<'_> {
         let (node_states, excluded) = filter.child_emit_excludes(
             self.states,
             entry.path(),
-            node.is_directory(),
+            node.is_directory_or_link(),
             FilterMode::View,
         );
         if excluded {
@@ -814,8 +823,16 @@ impl DirectoryWalk<'_> {
                 found.items.push(Walked::File(file));
             }
         } else if node.is_link() {
-            let child = self.next_position();
-            found.links.push((node, entry.to_path(), child));
+            let position = self.next_position();
+            found.links.push(FoundLink {
+                node,
+                path: entry.to_path(),
+                position,
+                mount_states: MountStates {
+                    parent: self.states,
+                    mount: node_states,
+                },
+            });
         } else if node.is_directory() {
             let created = filter
                 .creates_child_directory(
@@ -865,10 +882,10 @@ impl DirectoryWalk<'_> {
 /// create where the walk reaches it, whatever it holds. Any other directory is created only as an
 /// ancestor of what is written below it, by the write of the first file below it, which creates
 /// the file's parent and each directory above it before writing it ([`ensure_directory`]), with
-/// one exception: a link's mount directory is created by its link task ([`enter_link`]), outside
-/// the write slots and tree order. So a chain of directories is created in one call, with the
-/// first file written below it, and a directory holding nothing the view keeps or names is not
-/// created.
+/// one exception: a link's mount directory the view creates for itself ([`MountStates::creates`])
+/// is created by its link task ([`enter_link`]), outside the write slots and tree order. So a
+/// chain of directories is created in one call, with the first file written below it, and a
+/// directory holding nothing the view keeps or names is not created.
 async fn walk_directory(
     walk: &Arc<TreeWalk>,
     batches: &mpsc::UnboundedSender<WalkedBatch>,
@@ -931,16 +948,10 @@ async fn walk_directory(
             .fetch_add(walking.full_positions, Ordering::Relaxed);
     }
     walk.add(&mut found.directories, found.links.len());
-    for (link, link_path, link_position) in found.links.drain(..) {
+    for link in found.links.drain(..) {
         lore_spawn!(
             links,
-            walk_link(
-                walk.clone(),
-                tree.repository.clone(),
-                link,
-                link_path,
-                link_position
-            )
+            walk_link(walk.clone(), tree.repository.clone(), link)
         );
     }
     Ok(())
@@ -1035,23 +1046,16 @@ async fn post(
     Ok(true)
 }
 
-/// Resolves the link `node` at `link_path` of a tree of `repository` ([`enter_link`]), adds its
-/// tree's root to the work list at the link's `position` where it can be entered, and marks the
-/// link finished. Where the walk stopped, it resolves nothing. A failure stops the walk.
-async fn walk_link(
-    walk: Arc<TreeWalk>,
-    repository: Arc<RepositoryContext>,
-    node: Node,
-    link_path: RelativePath,
-    position: TreePosition,
-) {
+/// Resolves the link `link` found in a tree of `repository` ([`enter_link`]), adds its tree's root
+/// to the work list at the link's position where it can be entered, and marks the link finished. Where the walk stopped, it resolves nothing. A failure stops the walk.
+async fn walk_link(walk: Arc<TreeWalk>, repository: Arc<RepositoryContext>, link: FoundLink) {
     #[cfg(feature = "test-util")]
     while walk.links_wait_for_stop.load(Ordering::Relaxed) && !walk.is_stopped() {
         tokio::task::yield_now().await;
     }
     let mut found = Vec::new();
     if !walk.is_stopped() {
-        match enter_link(&walk, &repository, node, link_path, position).await {
+        match enter_link(&walk, &repository, link).await {
             Ok(Some(entry)) => found.push(entry),
             Ok(None) => {}
             Err(err) => walk.stop(err),
@@ -1060,36 +1064,43 @@ async fn walk_link(
     walk.add(&mut found, 0);
 }
 
-/// The entry of the root of the tree the link `node` at `link_path` mounts, where its remote can
-/// be reached ([`connect_link`]) and the root has entries, after creating the link's directory
-/// ([`mount_link`]), unless the walk stopped meanwhile. Loads the linked tree with
+/// The entry of the root of the tree the link `found` mounts, where its remote can be reached
+/// ([`connect_link`]) and the root has entries, after creating the link's directory where
+/// [`MountStates::creates`] says, unless the walk stopped meanwhile. Loads the linked tree with
 /// [`load_linked_tree`].
 async fn enter_link(
     walk: &TreeWalk,
     repository: &RepositoryContext,
-    node: Node,
-    link_path: RelativePath,
-    position: TreePosition,
+    found: FoundLink,
 ) -> Result<Option<WalkEntry>, CloneError> {
+    let FoundLink {
+        node,
+        path: link_path,
+        position,
+        mount_states,
+    } = found;
     #[cfg(feature = "test-util")]
     walk.links_resolved.fetch_add(1, Ordering::Relaxed);
     let link = node.linked_node();
     let Some((linked_repository, _session)) = connect_link(repository, &link).await else {
         return Ok(None);
     };
-    let (link_state, root_node) =
-        load_linked_tree(linked_repository.clone(), link.revision, link.node).await?;
+    let (link_state, creates, first_child) =
+        load_linked_tree(linked_repository.clone(), link.revision, link.node)
+            .await
+            .map(|(state, root)| {
+                let creates = mount_states.creates(repository, &link_path, &root);
+                (state, creates, root.child())
+            })?;
     if walk.is_stopped() {
         return Ok(None);
     }
-    let states = mount_link(
-        &linked_repository,
-        &link_path,
-        &walk.ctx.operation,
-        &walk.ctx.stats,
-    )
-    .await?;
-    let Some(first_child) = root_node.child() else {
+    lore_info!("Clone link {} in {}", linked_repository.id, link_path);
+    if creates {
+        let dry_run = execution_context().globals().dry_run();
+        ensure_directory(&link_path, &walk.ctx.operation, &walk.ctx.stats, dry_run).await?;
+    }
+    let Some(first_child) = first_child else {
         return Ok(None);
     };
     Ok(Some(WalkEntry {
@@ -1098,7 +1109,7 @@ async fn enter_link(
         first_child,
         directory: link.node,
         path: link_path,
-        states,
+        states: mount_states.mount,
         tree: WalkTree::new(linked_repository, link_state),
     }))
 }
@@ -1107,7 +1118,7 @@ async fn enter_link(
 /// `root` its link mounts, both loaded at the syscall pool's top priority, as the walkers load
 /// every block ([`WalkTree::block`]).
 #[lore_macro::test_pub]
-fn load_linked_tree(
+pub(in crate::repository::clone) fn load_linked_tree(
     repository: Arc<RepositoryContext>,
     signature: Hash,
     root: NodeID,

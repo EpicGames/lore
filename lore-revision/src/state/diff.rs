@@ -530,8 +530,8 @@ fn seed_sides(
 /// Whether the from side and the to side of a walk's root ask about its path as a directory: each
 /// as the node it holds, a link as a directory, and as the other side's node where it holds none.
 fn root_kinds(from: &NodeChangeState, to: &NodeChangeState) -> (bool, bool) {
-    let from_directory = !from.flags.contains(NodeFlags::File);
-    let to_directory = !to.flags.contains(NodeFlags::File);
+    let from_directory = from.flags.is_directory_or_link();
+    let to_directory = to.flags.is_directory_or_link();
     match (
         from.mapping.node.is_valid_or_root_node_id(),
         to.mapping.node.is_valid_or_root_node_id(),
@@ -1355,32 +1355,6 @@ async fn add_change_for_solo_to_node(
     Ok(())
 }
 
-/// The verdict a walk under `path` inherits, given `node`'s own.
-///
-/// The walk continues under `path` as a directory, and a whole-path query folds
-/// every ancestor as one. A directory node was already stepped that way, so
-/// `node_states` stands; a link node was not, and is stepped again as the
-/// directory its content sits in.
-fn subtree_states(
-    nodes: &StateChildrenNodes,
-    parent: FilterStates,
-    path: &RelativePath,
-    node: &Node,
-    node_states: FilterStates,
-    mode: FilterMode,
-    stats: &DiffWalkStats,
-) -> FilterStates {
-    if node.is_directory() {
-        return node_states;
-    }
-    stats.queried();
-    nodes
-        .repository
-        .filter
-        .child_excludes_tree(parent, path, true, mode)
-        .0
-}
-
 /// Whether the to side holds nothing at or under `path`, with the states its children inherit
 /// where the walk goes on to use them.
 ///
@@ -1393,10 +1367,8 @@ fn subtree_states(
 /// read the states.** Unasked they are the parent's, and a caller reading them there would filter
 /// `path`'s children as though `path`'s own rules had never been stepped.
 ///
-/// `is_file` is the to node's, and anything else is asked as a directory, a link included, because
-/// a link's content sits in a directory even though the node is not one. So the answer is the
-/// subtree's and not the node's, and for a link the two diverge: a directory-only rule naming a mount
-/// reaches what is under it without matching the mount itself.
+/// `is_file` is the to node's, and anything else is asked as a directory, a link included, as the
+/// directory it mounts.
 ///
 /// The node is asked about past the slots `mode` keeps where `tracked` answers that the to side's
 /// tree tracks it, as [`Filter::child_tracked_reason`] asks, and only under two views: elsewhere
@@ -1817,15 +1789,7 @@ async fn add_change_for_paired_nodes(
             }
         } else if same_type {
             let child_states = DiffStates {
-                from: subtree_states(
-                    from_nodes,
-                    states.from,
-                    from_path,
-                    from_node,
-                    from_node_states,
-                    filter_mode,
-                    stats,
-                ),
+                from: from_node_states,
                 to: to_subtree_states,
             };
             let child_depth = paths.depth + 1;
@@ -2075,7 +2039,7 @@ async fn add_change_for_paired_nodes(
                 .child_tracked_reason(
                     states.to,
                     &subpath,
-                    to_node.is_directory(),
+                    to_node.is_directory_or_link(),
                     to_filter_mode,
                     || {
                         to_tracks(
@@ -2373,7 +2337,9 @@ async fn get_node_and_path(
 ///
 /// The node is asked about in the mode [`FilterMode::at`] answers, past the ignore rules where
 /// `tracked` answers, from the node's flags, that its tree tracks a change at or below it. It is
-/// asked only where the rules would leave the node out.
+/// asked only where the rules would leave the node out. A link is asked about as the directory it
+/// mounts, so a directory rule naming the mount keeps it, and the verdict returned is the one the
+/// walk below it inherits, as a directory's is.
 pub async fn get_filtered_node_and_path<F>(
     nodes: &StateChildrenNodes,
     node_id: NodeID,
@@ -2389,13 +2355,12 @@ where
         return Ok(None);
     };
     let filter = &nodes.repository.filter;
-    let is_directory = result.node.is_directory();
     let flags = NodeFlags::from_bits_retain(result.node.flags);
     let (states, reason) = filter
         .child_tracked_reason(
             parent_states,
             &result.path,
-            is_directory,
+            result.node.is_directory_or_link(),
             filter_mode,
             || tracked(flags),
         )

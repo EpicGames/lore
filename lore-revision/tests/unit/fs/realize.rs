@@ -2218,9 +2218,91 @@ async fn a_deleted_link_keeps_another_spelling_beside_a_tracked_entry() {
     .await;
 }
 
+/// Removing a link's mount walks a directory the view excludes while a rule re-includes files
+/// below it, and takes the file the link tracks there that the view keeps, as a clone wrote it.
+/// It keeps a file the link doesn't track, a file the link tracks that the view excludes, a
+/// directory the view excludes with everything below it, and the directories holding them. A
+/// walked directory left with nothing goes with the mount.
+#[tokio::test]
+async fn a_removed_link_mount_walks_a_directory_the_view_reaches_into() {
+    Box::pin(with_execution(async {
+        for keeps_entries in [true, false] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let mut filter = Filter::default();
+            filter.view.add_exclusion("/*").unwrap();
+            filter
+                .view
+                .add_inclusion(&format!("/{SOURCE}/Nested/*.txt"))
+                .unwrap();
+            let repository = working_tree_repository_filtered(dir.path(), filter).await;
+            let tracked = ["Nested/kept.txt", "Nested/excluded.bin", "Other/other.txt"];
+            let written: &[&str] = if keeps_entries {
+                &[
+                    "Nested/kept.txt",
+                    "Nested/excluded.bin",
+                    "Nested/untracked.txt",
+                    "Other/other.txt",
+                ]
+            } else {
+                &["Nested/kept.txt"]
+            };
+            let files: Vec<(String, &[u8])> = written
+                .iter()
+                .map(|path| (format!("{SOURCE}/{path}"), b"linked".as_slice()))
+                .collect();
+            let files: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(path, content)| (path.as_str(), *content))
+                .collect();
+            write_working_files(&repository, &files).await;
+            let linked_id: RepositoryId =
+                lore_base::types::Context::from(uuid::Uuid::now_v7()).into();
+            let linked = repository.to_link_context(linked_id).await;
+            let tree = State::new();
+            for name in ["Nested", "Other"] {
+                let parent =
+                    in_memory::add(&tree, linked.clone(), ROOT_NODE, directory(name), name).await;
+                for path in tracked {
+                    if let Some(file) = path.strip_prefix(&format!("{name}/")) {
+                        in_memory::add(&tree, linked.clone(), parent, linked_file(file), file)
+                            .await;
+                    }
+                }
+            }
+
+            let operation = repository.file_system().begin_operation().await.unwrap();
+            Box::pin(remove_link_mount(
+                &operation,
+                &repository.filter,
+                repository.path(),
+                &relative(SOURCE),
+                Some((ROOT_NODE, (linked, tree))),
+                &[],
+            ))
+            .await
+            .expect("the mount is removed");
+
+            if keeps_entries {
+                let mut left = files_below(dir.path().join(SOURCE));
+                left.sort();
+                assert_eq!(
+                    left,
+                    [
+                        "Nested/excluded.bin",
+                        "Nested/untracked.txt",
+                        "Other/other.txt"
+                    ]
+                );
+            } else {
+                assert!(!working_path_exists(&repository, SOURCE).await);
+            }
+        }
+    }))
+    .await;
+}
+
 /// A file node named `name` holding what [`a_removed_link_mount_takes_each_spelling_its_tree_tracks`]
-/// writes.
-#[cfg(target_os = "linux")]
+/// and [`a_removed_link_mount_walks_a_directory_the_view_reaches_into`] write.
 fn linked_file(name: &str) -> Node {
     let mut node = file_node(b"linked");
     node.name_hash = hash::hash_string(name);

@@ -691,7 +691,7 @@ async fn calculate_local_filtered_size_hash(
         .child_tracked_reason(
             parent_states,
             &relative_path,
-            !node.is_file(),
+            node.is_directory_or_link(),
             FilterMode::TRACKED,
             || {
                 tree.state.tracks(
@@ -1337,7 +1337,7 @@ fn calculate_filtered_size_recurse(
             .child_tracked_reason(
                 parent_states,
                 &relative_path,
-                !node.is_file(),
+                node.is_directory_or_link(),
                 tree.mode,
                 || {
                     tree.state.tracks(

@@ -297,7 +297,10 @@ pub(crate) async fn reported_metadata(
 /// [`FilterInstance::add_path_inclusion`](crate::filter::FilterInstance::add_path_inclusion).
 /// Were the blanket exclusion refused, the filter would be empty, and target's
 /// walk would run unscoped and without the repository's view and ignore rules.
-fn filter_from_source_changes(source_changes: &[NodeChange]) -> Filter {
+///
+/// A change below a link is left out: the linked repository merges on its own, and the
+/// conflicts of this diff can only spell nodes of `repository`.
+fn filter_from_source_changes(source_changes: &[NodeChange], repository: RepositoryId) -> Filter {
     let mut filter = match Filter::excluding_all_from_view() {
         Ok(filter) => filter,
         Err(err) => {
@@ -305,7 +308,10 @@ fn filter_from_source_changes(source_changes: &[NodeChange]) -> Filter {
             return Filter::default();
         }
     };
-    for change in source_changes {
+    for change in source_changes
+        .iter()
+        .filter(|change| change.resolved_side().mapping.repository.id == repository)
+    {
         filter.view.add_path_inclusion(change.path());
         if let Some(from_path) = change.move_source() {
             filter.view.add_path_inclusion(from_path);
@@ -548,7 +554,7 @@ pub async fn diff3_with_source_cap(
     let mut conflicting_mounts: Vec<RelativePath> = Vec::new();
 
     let target_filter = if source_changes.len() < SOURCE_FILTER_THRESHOLD {
-        Arc::new(filter_from_source_changes(&source_changes))
+        Arc::new(filter_from_source_changes(&source_changes, repository.id))
     } else {
         repository.filter.clone()
     };

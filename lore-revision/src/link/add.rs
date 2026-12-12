@@ -483,7 +483,7 @@ pub async fn add(
         .send();
 
         let stats = Arc::new(CloneStats::default());
-        let clone_states = link.filter.mount_states(&clone_path);
+        let clone_states = link.filter.exclusion_states(&clone_path);
         let clone_ctx = CloneContext {
             repository: link.clone(),
             state: link_state,

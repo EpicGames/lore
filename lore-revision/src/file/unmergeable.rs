@@ -459,7 +459,7 @@ async fn resolve(
         else {
             return Err(invalid("is not in the staged revision").into());
         };
-        if view.excludes_tree(&spelled, !node.is_file(), FilterMode::View) {
+        if view.excludes_tree(&spelled, node.is_directory_or_link(), FilterMode::View) {
             return Err(invalid("is outside the view, which only a forced call reaches").into());
         }
         resolved.push(Named {
@@ -569,7 +569,7 @@ impl<'a> Files<'a> {
             let (states, passed_by) = self.view.child_excludes_tree(
                 self.parent_states,
                 &self.path,
-                !node.is_file(),
+                node.is_directory_or_link(),
                 FilterMode::View,
             );
             if passed_by

@@ -514,6 +514,29 @@ struct DependencySink {
     context: Arc<DependencyDiscoverContext>,
 }
 
+/// The view's verdicts at a link mount, asked about as a directory, and at its parent, as a clone
+/// walk stepped them.
+#[derive(Clone, Copy)]
+struct MountStates {
+    parent: FilterStates,
+    mount: FilterStates,
+}
+
+impl MountStates {
+    /// Whether the clone creates the mount at `path`, whose linked tree's root is `root`, for
+    /// itself, as it creates a directory ([`filter::Filter::creates_child_directory`]): the view
+    /// keeps it, and the linked tree is empty or the view names it. Any other mount is created
+    /// only as the parent of what the clone writes below it.
+    fn creates(self, repository: &RepositoryContext, path: &RelativePath, root: &Node) -> bool {
+        repository.filter.creates_child_directory(
+            self.parent,
+            self.mount,
+            path,
+            root.child().is_none(),
+        )
+    }
+}
+
 /// Block loads a warm-up walk keeps in flight.
 const WARM_BLOCK_LOADS: usize = 64;
 
@@ -2116,7 +2139,7 @@ pub(crate) async fn clone_node(
         let (child_states, excluded) = repository.filter.child_emit_excludes(
             states,
             &child_repository_path,
-            child_node.is_directory(),
+            child_node.is_directory_or_link(),
             FilterMode::View,
         );
         if !excluded {
@@ -2133,7 +2156,16 @@ pub(crate) async fn clone_node(
                 )
                 .await;
             } else if child_node.is_link() {
-                spawn_clone_link(&mut tasks, ctx.clone(), child_node, child_repository_path);
+                spawn_clone_link(
+                    &mut tasks,
+                    ctx.clone(),
+                    child_node,
+                    child_repository_path,
+                    MountStates {
+                        parent: states,
+                        mount: child_states,
+                    },
+                );
             } else if child_node.is_directory() {
                 let creates = repository.filter.creates_child_directory(
                     states,
@@ -2519,11 +2551,14 @@ fn spawn_clone_file(
     }
 }
 
+/// Clones the tree the link `node` at `repository_path` mounts, where its remote can be reached. The
+/// mount is created as [`MountStates::creates`] says.
 fn spawn_clone_link(
     tasks: &mut JoinSet<Result<(), CloneError>>,
     ctx: CloneContext,
     node: Node,
     repository_path: RelativePath,
+    mount_states: MountStates,
 ) {
     lore_spawn!(tasks, async move {
         let link = node.linked_node();
@@ -2531,16 +2566,18 @@ fn spawn_clone_link(
         else {
             return Ok(());
         };
-        let link_state = State::deserialize(linked_repository.clone(), link.revision)
-            .await
-            .forward::<CloneError>("Failed to load revision state")?;
-        let link_states = mount_link(
-            &linked_repository,
-            &repository_path,
-            &ctx.operation,
-            &ctx.stats,
-        )
-        .await?;
+        let (link_state, creates) =
+            walkers::load_linked_tree(linked_repository.clone(), link.revision, link.node)
+                .await
+                .map(|(state, root)| {
+                    let creates = mount_states.creates(&ctx.repository, &repository_path, &root);
+                    (state, creates)
+                })?;
+        lore_info!("Clone link {} in {}", linked_repository.id, repository_path);
+        if creates {
+            let dry_run = execution_context().globals().dry_run();
+            ensure_directory(&repository_path, &ctx.operation, &ctx.stats, dry_run).await?;
+        }
         clone_child_node(
             CloneContext {
                 repository: linked_repository,
@@ -2550,7 +2587,7 @@ fn spawn_clone_link(
             link_storage,
             repository_path,
             link.node,
-            link_states,
+            mount_states.mount,
         )
         .await
     });
@@ -2576,21 +2613,6 @@ async fn connect_link(
         return None;
     };
     Some((linked_repository, session))
-}
-
-/// Creates the directory at `link_path` that the linked repository `linked_repository` mounts at,
-/// as [`ensure_directory`] does, and answers the view filter's verdict for it, which the walk of
-/// the linked tree steps from.
-async fn mount_link(
-    linked_repository: &RepositoryContext,
-    link_path: &RelativePath,
-    operation: &Arc<InstanceOperationImpl>,
-    stats: &CloneStats,
-) -> Result<FilterStates, CloneError> {
-    lore_info!("Clone link {} in {}", linked_repository.id, link_path);
-    let dry_run = execution_context().globals().dry_run();
-    ensure_directory(link_path, operation, stats, dry_run).await?;
-    Ok(linked_repository.filter.mount_states(link_path))
 }
 
 /// Clones the directory `node` at `repository_path`, whose view verdict is `states`, as

@@ -489,7 +489,7 @@ pub async fn add(
     })
     .send();
 
-    let mount_states = layer_repository.filter.mount_states(&mount_path);
+    let mount_states = layer_repository.filter.exclusion_states(&mount_path);
     // The mount directory and the files cloned under it are in the same filesystem, so one
     // operation covers both, and the layer is saved before it finalizes: an SWFS instance serves
     // layers from the configuration it finds then (ADR-00042).

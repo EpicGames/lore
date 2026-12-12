@@ -2544,7 +2544,7 @@ async fn stage_node_below(
     if !force
         && repository
             .filter
-            .emit_excludes(&relative_path, !node.is_file(), filter_mode)
+            .emit_excludes(&relative_path, node.is_directory_or_link(), filter_mode)
     {
         lore_trace!("Path excluded by filter: {}", relative_path.as_str());
         return Ok(NodeLink::invalid());
@@ -4664,7 +4664,9 @@ async fn stage_child_directory(
             link_relative_path.push(&node_name);
         }
 
-        let link_states = linked_repository.filter.mount_states(&link_relative_path);
+        let link_states = linked_repository
+            .filter
+            .exclusion_states(&link_relative_path);
 
         let result = stage_directory_recurse(
             operation.clone(),

@@ -2035,7 +2035,7 @@ fn reset_walk_named_path(
                         .into());
                     };
                     // The flags alone, so the record is not held across the awaits below.
-                    let (dirty_add, dirty_move, link, directory) = state_staged
+                    let (dirty_add, dirty_move, link, is_directory_or_link) = state_staged
                         .node(repository.clone(), staged_id)
                         .await
                         .forward::<ResetError>("Failed to find staged node")
@@ -2044,7 +2044,7 @@ fn reset_walk_named_path(
                                 node.is_dirty_add(),
                                 node.is_dirty_move(),
                                 node.is_link(),
-                                node.is_directory(),
+                                node.is_directory_or_link(),
                             )
                         })?;
 
@@ -2076,7 +2076,7 @@ fn reset_walk_named_path(
                             FilterMode::empty(),
                             parent_states,
                             &relative_path,
-                            directory,
+                            is_directory_or_link,
                             FilterMode::View,
                         );
                         delete_path = !excluded;
@@ -2875,7 +2875,7 @@ async fn file_on_the_way(
             FilterMode::empty(),
             states,
             &path,
-            node.is_directory(),
+            node.is_directory_or_link(),
             FilterMode::View,
         );
         if excluded {
@@ -2895,7 +2895,7 @@ async fn file_on_the_way(
                 .await
                 .forward::<ResetError>("Failed to deserialize revision state")?;
             node_id = linked.node;
-            states = repository.filter.mount_states(&path);
+            states = repository.filter.exclusion_states(&path);
         }
         node_id = match state
             .locate_node_below(repository.clone(), node_id, name)
@@ -3055,7 +3055,7 @@ fn reset_walk_node(
             FilterMode::empty(),
             parent_states,
             &relative_path,
-            node.is_directory(),
+            node.is_directory_or_link(),
             FilterMode::View,
         );
         if excluded {
@@ -3240,7 +3240,7 @@ async fn reset_walk_link(
         .await
         .forward::<ResetError>("Failed to deserialize revision state")?;
 
-    let link_states = linked_repository.filter.mount_states(&relative_path);
+    let link_states = linked_repository.filter.exclusion_states(&relative_path);
     let staged_base = StagedBase::of(
         &linked_state_current,
         &linked_state_staged,
