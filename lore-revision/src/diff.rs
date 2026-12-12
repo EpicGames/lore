@@ -10,8 +10,17 @@ use tokio::task::JoinSet;
 
 use crate::change;
 use crate::change::NodeChange;
+use crate::errors::AddressNotFound;
 use crate::errors::Cancelled;
+use crate::errors::Disconnected;
 use crate::errors::InvalidArguments;
+use crate::errors::Maintenance;
+use crate::errors::NoRemote;
+use crate::errors::NotAuthenticated;
+use crate::errors::NotAuthorized;
+use crate::errors::NotConnected;
+use crate::errors::NotFound;
+use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
@@ -28,8 +37,17 @@ use crate::util::path::RelativePath;
 
 #[error_set]
 pub enum DiffError {
+    AddressNotFound,
     Cancelled,
+    Disconnected,
     InvalidArguments,
+    Maintenance,
+    NoRemote,
+    NotAuthenticated,
+    NotAuthorized,
+    NotConnected,
+    NotFound,
+    PayloadNotFound,
     SlowDown,
 }
 
@@ -43,9 +61,15 @@ const PATH_LOOKAHEAD: NonZeroUsize = NonZeroUsize::new(256).expect("a nonzero li
 
 /// Calculate the difference between two revisions, as the set of changes
 /// that describe going from revision 'source' to revision 'target',
-/// optionally filtered by a set of paths. Emits each change into `tx` as
-/// the per-path tasks discover them; concurrent per-path tasks may
-/// interleave their items on the channel.
+/// optionally filtered by a set of paths, through `filter`. Emits each change
+/// into `tx` as the per-path tasks discover them; concurrent per-path tasks
+/// may interleave their items on the channel.
+///
+/// [`FilterMode::View`] leaves out the paths the view excludes.
+/// [`FilterMode::empty()`] reports every change between the two states, and
+/// reads the parts of their trees the view excludes from the remote where the
+/// instance does not hold them. A read that fails fails the walk with its
+/// error.
 ///
 /// Each per-path task streams its `state::diff` output directly into the
 /// shared sender, buffering no more than `PATH_LOOKAHEAD`, so a slow
@@ -60,6 +84,7 @@ pub async fn diff_revision_paths(
     state_source: Arc<State>,
     state_target: Arc<State>,
     paths: Option<Vec<RelativePath>>,
+    filter: FilterMode,
     tx: mpsc::Sender<Result<NodeChange, DiffError>>,
 ) -> Result<(), DiffError> {
     let mut tasks: JoinSet<Result<(), DiffError>> = JoinSet::new();
@@ -87,7 +112,7 @@ pub async fn diff_revision_paths(
                         path,
                         None,
                         &changes,
-                        FilterMode::View,
+                        filter,
                     )
                     .await
                 });

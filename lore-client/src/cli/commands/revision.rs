@@ -268,6 +268,11 @@ pub struct RevisionDiffArgs {
 
     #[clap(flatten)]
     patch: FileDiffPatchArgs,
+
+    /// Also list the changes to paths the view excludes, and with `--file-diff` their patches. What
+    /// the instance does not hold of them is read from the remote, so offline the diff can fail
+    #[clap(long, action)]
+    no_view: bool,
 }
 
 #[derive(Subcommand)]
@@ -1603,6 +1608,7 @@ pub fn handle_revision_diff(globals: LoreGlobalArgs, args: &RevisionDiffArgs) ->
         context_lines: args.patch.display.context,
         ignore_whitespace_eol: args.patch.display.ignore_space_at_eol.into(),
         ignore_whitespace_inline: args.patch.display.ignore_space_change.into(),
+        no_view: args.no_view.into(),
     };
 
     let _pager = Pager::new();

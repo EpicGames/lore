@@ -8,6 +8,7 @@ use lore_proto::RevisionDiffRequest;
 use lore_proto::RevisionDiffResponse;
 use lore_revision::change;
 use lore_revision::diff;
+use lore_revision::filter::FilterMode;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::State;
 use lore_revision::util::collect_stream::collect_stream_with_summary;
@@ -77,6 +78,7 @@ pub async fn handler(
                     state_source.clone(),
                     state_target.clone(),
                     None,
+                    FilterMode::View,
                     tx,
                 )
             })

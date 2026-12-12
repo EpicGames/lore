@@ -6013,6 +6013,11 @@ typedef struct lore_revision_diff_args_t {
   uint8_t ignore_whitespace_eol;
   // Collapse runs of internal whitespace to a single space for comparison
   uint8_t ignore_whitespace_inline;
+  // Flag to also list the changes to paths the view excludes, and with `file_diff` send their
+  // patches. A link whose pin changed is listed either way. The diff reads the trees and
+  // content the view excludes from the remote where the instance does not hold them, and fails
+  // where such a read fails, such as offline
+  uint8_t no_view;
 } lore_revision_diff_args_t;
 
 // Arguments for finding revisions by metadata or revision number.

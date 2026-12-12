@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import pytest
+from error_types import NotFound
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
     DEFAULT_LINKED_FILE,
@@ -17,7 +18,7 @@ from link_helpers import (
     remove_link,
     update_link,
 )
-from test_utils import status_by_path, unstaged_actions, without_lines
+from test_utils import status_by_path, unstaged_actions, view_file, without_lines
 from thin_client import (
     ACTION_ADD,
     ACTION_DELETE,
@@ -399,6 +400,46 @@ def test_link_pin_update_revision_diff_reports_link_and_content(new_lore_repo):
         "`lore revision diff` must not report unchanged files inside the "
         f"linked repository.\nOutput:\n{output}"
     )
+
+
+def test_link_pin_update_revision_diff_no_view_reports_content_below_an_excluded_mount(
+    new_lore_repo, scratch_dir
+):
+    """In a clone whose view excludes a link's mount, `lore revision diff` lists
+    the link's own entry when its pin moved, but not the linked repository's
+    changed files below it. With `--no-view` it lists them too, read from the
+    remote, as the parent that moved the pin lists them. Offline, the clone does
+    not hold the linked repository's state, and the diff fails as not found."""
+    link_path = "libs/shared"
+    parent_repo, _, pre_update_revision, pin_v2 = parent_linking_the_first_of_two_pins(
+        new_lore_repo,
+        link_path,
+        {"a.txt": "v1\n", "sub/b.txt": "b1\n"},
+        {"a.txt": "v2\n", "sub/c.txt": "c1\n"},
+    )
+    parent_repo.link_update(link_path, pin=pin_v2)
+    parent_repo.write_files({"README.txt": "baseline touched on this revision\n"})
+    parent_repo.stage("README.txt")
+    parent_repo.commit("Bump link to v2 and touch README")
+    parent_repo.push()
+    expected = parse_revision_diff(
+        parent_repo.revision_diff(pre_update_revision, no_pager=True)
+    )
+    assert ("A", f"{link_path}/sub/c.txt") in expected, expected
+
+    clone = parent_repo.clone(view=view_file(scratch_dir, "view", ["/libs/"]))
+    through_view = parse_revision_diff(
+        clone.revision_diff(pre_update_revision, no_pager=True)
+    )
+    assert through_view == [
+        entry for entry in expected if not entry[1].startswith(f"{link_path}/")
+    ], through_view
+    with pytest.raises(NotFound):
+        clone.revision_diff(pre_update_revision, no_view=True, offline=True)
+    without_view = parse_revision_diff(
+        clone.revision_diff(pre_update_revision, no_view=True, no_pager=True)
+    )
+    assert without_view == expected, without_view
 
 
 @pytest.mark.smoke

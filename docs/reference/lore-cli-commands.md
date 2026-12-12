@@ -1327,6 +1327,8 @@ Diff two revisions
   Default value: `3`
 * `--ignore-space-at-eol` — Treat lines that differ only in trailing whitespace as unchanged
 * `--ignore-space-change` — Collapse runs of internal whitespace to a single space before comparing
+* `--no-view` — Also list the changes to paths the view excludes, and with `--file-diff` their patches. What the
+  instance does not hold of them is read from the remote, so offline the diff can fail
 
 ## `lore revision find`
 
