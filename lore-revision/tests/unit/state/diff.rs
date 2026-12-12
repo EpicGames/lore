@@ -21,6 +21,7 @@ use lore_revision::filter::Filter;
 use lore_revision::filter::FilterInstance;
 use lore_revision::filter::FilterMode;
 use lore_revision::filter::FilterStates;
+use lore_revision::interface::LoreNodeType;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
 use lore_revision::node::NodeFlags;
@@ -71,14 +72,20 @@ fn one_filter_answers_for_both_sides() {
         &filter,
         &filter,
         &path,
-        (true, true),
+        (LoreNodeType::Directory, LoreNodeType::Directory),
         DiffFlags::empty(),
         FilterMode::Full,
     );
 
     assert_eq!(
         (from_states, excluded),
-        seed_states(&filter, &path, true, true, FilterMode::Full),
+        seed_states(
+            &filter,
+            &path,
+            LoreNodeType::Directory,
+            true,
+            FilterMode::Full
+        ),
         "one filter must seed both sides with the one answer it gives"
     );
     assert_eq!(from_states, to_states);
@@ -95,7 +102,7 @@ fn two_filters_seed_each_side_from_its_own() {
         &from,
         &to,
         &path,
-        (true, true),
+        (LoreNodeType::Directory, LoreNodeType::Directory),
         DiffFlags::TwoViews,
         FilterMode::Full,
     );
@@ -1367,7 +1374,7 @@ fn walk_without_view_difference(
         &from.mapping.repository.filter,
         &to.mapping.repository.filter,
         &RelativePath::new(),
-        (true, true),
+        (LoreNodeType::Directory, LoreNodeType::Directory),
         flags,
         mode.at(changed),
     );

@@ -2037,7 +2037,7 @@ pub async fn stage_move(
         )));
     }
 
-    let (is_directory, is_file, added, deleted) = {
+    let (is_directory, is_file, node_type, added, deleted) = {
         let node = state
             .node(repository.clone(), from_node)
             .await
@@ -2045,6 +2045,7 @@ pub async fn stage_move(
         (
             node.is_directory(),
             node.is_file(),
+            node.node_type(),
             node.is_added(),
             node.is_deleted(),
         )
@@ -2053,7 +2054,7 @@ pub async fn stage_move(
     if !execution_context().globals().force()
         && repository
             .filter
-            .emit_excludes(&to_path, !is_file, FilterMode::Full)
+            .emit_excludes(&to_path, !is_file, node_type, FilterMode::Full)
     {
         return Err(StageError::internal(format!("Ignored path {to_path}")));
     }

@@ -779,6 +779,7 @@ async fn process_block_item(
                 item.states,
                 &node_path,
                 true,
+                node.node_type(),
                 FilterMode::View,
             );
             if !excluded {
@@ -840,6 +841,7 @@ async fn process_block_item_dependency(
     if !dispatcher.repository.filter.emit_excludes(
         &item.repository_path,
         node.is_directory(),
+        node.node_type(),
         FilterMode::View,
     ) && node.is_file()
     {
@@ -2117,6 +2119,7 @@ pub(crate) async fn clone_node(
             states,
             &child_repository_path,
             child_node.is_directory(),
+            child_node.node_type(),
             FilterMode::View,
         );
         if !excluded {

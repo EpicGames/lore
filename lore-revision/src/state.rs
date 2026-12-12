@@ -154,6 +154,7 @@ use crate::immutable::ReadFromImmutable;
 use crate::immutable::WriteToImmutable;
 use crate::immutable::read_options_from_repository;
 use crate::instance::InstanceId;
+use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
 use crate::link::LinkFlags;
 use crate::lore::Address;
@@ -6358,15 +6359,15 @@ impl State {
         })
     }
 
-    /// The kind this tree tracks `path` below `root` as ([`State::tracks`]): `Some` of whether a
-    /// filter asks about it as a directory, or `None` where the tree does not track it. The node is
-    /// read through any link the path crosses, and a path the tree cannot resolve is not tracked.
+    /// The kind of node this tree tracks `path` below `root` as ([`State::tracks`]), or `None`
+    /// where the tree does not track it. The node is read through any link the path crosses, and a
+    /// path the tree cannot resolve is not tracked.
     pub async fn relative_path_tracked_as(
         self: &Arc<Self>,
         repository: Arc<RepositoryContext>,
         root: NodeID,
         path: &str,
-    ) -> Result<Option<bool>, StateError> {
+    ) -> Result<Option<LoreNodeType>, StateError> {
         let Some(held) = self
             .locate_held_node_below(repository, root, path)
             .await
@@ -6383,7 +6384,7 @@ impl State {
             .state()
             .tracks(held.repository(), held.id(), flags)
             .await?
-            .then(|| !flags.contains(NodeFlags::File)))
+            .then(|| flags.node_type()))
     }
 
     pub async fn find_node(
@@ -10426,7 +10427,9 @@ fn walk_filter_mode(filter_mode: FilterMode, intent: FilesystemDiffIntent) -> Fi
 /// Resolution reads the trees, and the working tree only at each link mount `path` reaches, so
 /// a filesystem implementation is handed roots it never has to follow a link to find. The filter
 /// is asked about `path` as what the working tree holds there, else as the node `from` holds, a
-/// link as a directory, and as a directory where neither holds anything.
+/// link as a directory, and as a directory where neither holds anything. A `path` the filter
+/// leaves out whatever it holds is not resolved and the working tree is not read for it: it is
+/// reported as the node `from` tracks there, and as a directory where `from` tracks nothing.
 ///
 /// `layer_mounts` is consulted only by the parent's walk to switch context when crossing
 /// into a configured layer. Pass an empty Arc for non-layer-aware callers; the
@@ -10488,12 +10491,12 @@ pub(crate) async fn diff_filesystem_queuing(
             // The tree is searched only for a path the filter would drop whatever it holds, since
             // a path the tree tracks is past the ignore slot.
             if filter.excludes_any_kind(states, path, filter_mode) {
-                let tracked = state_from
+                let tracked_as = state_from
                     .relative_path_tracked_as(repository_from.clone(), ROOT_NODE, path.as_str())
-                    .await?
-                    .is_some();
-                let mode = (filter_mode | FilterMode::KeepTracked).at(tracked);
-                if filter.emit_excludes_any_kind(states, path, mode) {
+                    .await?;
+                let mode = (filter_mode | FilterMode::KeepTracked).at(tracked_as.is_some());
+                let r#type = tracked_as.unwrap_or(LoreNodeType::Directory);
+                if filter.emit_excludes_any_kind(states, path, r#type, mode) {
                     return Ok(ChangeStream::nothing());
                 }
             }
@@ -11133,7 +11136,7 @@ async fn diff_context_at(
         let parent_states = filter.parent_exclusion_states(&path);
         let from = mapping_at(&base.from, &path).await;
         // A path the tree tracks is past the ignore slot, as in a walk, whatever the rules match.
-        let (is_directory, tracked) = if from.node.is_valid_or_root_node_id() {
+        let (is_directory, r#type, tracked) = if from.node.is_valid_or_root_node_id() {
             let node = from.state.node(from.repository.clone(), from.node).await?;
             let is_directory = node.is_directory();
             let tracked = from
@@ -11145,13 +11148,13 @@ async fn diff_context_at(
                     is_directory,
                 )
                 .await?;
-            (is_directory, tracked)
+            (is_directory, node.node_type(), tracked)
         } else {
-            (true, false)
+            (true, LoreNodeType::Directory, false)
         };
         let mode = (base.filter_mode | FilterMode::KeepTracked).at(tracked);
         let (states, excluded) =
-            filter.child_emit_excludes(parent_states, &path, is_directory, mode);
+            filter.child_emit_excludes(parent_states, &path, is_directory, r#type, mode);
         if excluded {
             return Ok(None);
         }
@@ -14198,7 +14201,7 @@ async fn walk_hierarchy(
             )
             .await?;
         let excluded = if changes.announces() {
-            Filter::emit(&path, reason)
+            Filter::emit(&path, child_node.node_type(), reason)
         } else {
             reason.is_some()
         };

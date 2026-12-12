@@ -23,6 +23,7 @@ use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
+use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
 use crate::lore::Context;
 use crate::lore::Hash;
@@ -590,10 +591,12 @@ fn untracked_local_size(
     path: &RelativePath,
     info: FileInfo,
 ) -> u64 {
-    if repository
-        .filter
-        .emit_excludes(path, info.is_dir(), FilterMode::Full)
-    {
+    if repository.filter.emit_excludes(
+        path,
+        info.is_dir(),
+        LoreNodeType::directory_or_file(info.is_dir()),
+        FilterMode::Full,
+    ) {
         0
     } else {
         info.size()
@@ -703,7 +706,7 @@ async fn calculate_local_filtered_size_hash(
         )
         .await
         .forward_any::<InfoError>("reading the revision the measured tree was built on")?;
-    if Filter::emit(&relative_path, reason) {
+    if Filter::emit(&relative_path, node.node_type(), reason) {
         return Ok(LocalFiltered::default());
     }
 
@@ -855,7 +858,11 @@ where
     if asks && tracked().await? {
         reason = repository.filter.tracked_reason(states, path, false, mode);
     }
-    Ok(if Filter::emit(path, reason) { 0 } else { size })
+    Ok(if Filter::emit(path, LoreNodeType::File, reason) {
+        0
+    } else {
+        size
+    })
 }
 
 /// The nearest directory at or above where the local walk stands that the walk has found in the
@@ -1202,6 +1209,7 @@ async fn calculate_local_size(
         parent_states,
         &relative_path,
         true,
+        LoreNodeType::Directory,
         FilterMode::TRACKED.at(held.as_ref().is_some_and(|held| held.is_at(&relative_path))),
     );
     if excluded {
@@ -1276,7 +1284,7 @@ fn local_size_below(
                             .tracked_reason(child_states, &child_path, true, mode);
                 }
             }
-            if Filter::emit(&child_path, reason) {
+            if Filter::emit(&child_path, LoreNodeType::Directory, reason) {
                 continue;
             }
             let child_held = child_held.or_else(|| children.ancestor(&relative_path));
@@ -1349,7 +1357,7 @@ fn calculate_filtered_size_recurse(
             )
             .await
             .forward_any::<InfoError>("reading the revision the measured tree was built on")?;
-        if Filter::emit(&relative_path, reason) {
+        if Filter::emit(&relative_path, node.node_type(), reason) {
             return Ok(0);
         }
         if node.is_file() {

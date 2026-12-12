@@ -151,6 +151,16 @@ typedef enum lore_file_action_t {
   LORE_FILE_ACTION_COPY = 4,
 } lore_file_action_t;
 
+// The kind of a tracked node.
+typedef enum lore_node_type_t {
+  // A directory.
+  LORE_NODE_TYPE_DIRECTORY = 0,
+  // A file.
+  LORE_NODE_TYPE_FILE = 1,
+  // A symbolic link.
+  LORE_NODE_TYPE_LINK = 2,
+} lore_node_type_t;
+
 // Staged change to a link itself, as opposed to content inside it.
 typedef enum lore_link_staged_state_t {
   // The link carries no staged change.
@@ -198,16 +208,6 @@ typedef enum lore_repository_instance_mount_state_t {
   // an ordinary instance, which has no mount
   LORE_REPOSITORY_INSTANCE_MOUNT_STATE_NOT_MOUNTED = 2,
 } lore_repository_instance_mount_state_t;
-
-// The kind of a tracked node.
-typedef enum lore_node_type_t {
-  // A directory.
-  LORE_NODE_TYPE_DIRECTORY = 0,
-  // A file.
-  LORE_NODE_TYPE_FILE = 1,
-  // A symbolic link.
-  LORE_NODE_TYPE_LINK = 2,
-} lore_node_type_t;
 
 // What a revision specifier names on a branch.
 typedef enum lore_revision_resolve_target_t {
@@ -1795,6 +1795,10 @@ typedef struct lore_filter_exclude_event_data_t {
   uint8_t reason;
   // Path that was excluded.
   struct lore_string_t path;
+  // Kind of node: file, directory, or link. A path whose kind isn't read is reported as a
+  // directory, such as one that neither the working tree nor the tree holds, or an untracked
+  // one named below a directory the filter leaves out, which is left out unread.
+  enum lore_node_type_t type;
 } lore_filter_exclude_event_data_t;
 
 // Data for the event emitted when a stage operation begins.

@@ -4,6 +4,7 @@ import logging
 import os
 
 import pytest
+from lore_parsers import parse_jsonl
 from status_util import Operation, verify_operations_in_status
 
 from lore import Lore
@@ -500,4 +501,27 @@ def test_instance_ignore_rules(new_lore_repo):
             (Operation.ADD, "Binaries/Mac/editor"),
             (Operation.MODIFY, "notes.txt"),
         ],
+    )
+
+
+@pytest.mark.smoke
+def test_status_scan_json_reports_the_kind_of_each_ignored_path(new_lore_repo):
+    """
+    `lore --json status --scan` reports each path the ignore file leaves out
+    with a `filterExclude` event that names its kind in `type`, as
+    `repositoryStatusFile` does: an ignored file as a file and an ignored
+    directory as a directory.
+    """
+    repo: Lore = new_lore_repo()
+    with repo.open_file(repo.ignore_file(), "w+") as f:
+        f.write("*.log\nbuild/\n")
+    repo.stage(scan=True)
+    repo.commit("Add the ignore file")
+
+    repo.write_files({"debug.log": "ignored\n", "build/out.o": "ignored\n"})
+
+    excluded = parse_jsonl(repo.status(scan=True, json=True), "filterExclude")
+    kinds = {entry["path"]: entry["type"] for entry in excluded}
+    assert kinds == {"debug.log": "file", "build": "directory"}, (
+        f"status --scan reports the wrong kinds of the ignored paths: {excluded}"
     )

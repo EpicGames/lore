@@ -2035,7 +2035,7 @@ fn reset_walk_named_path(
                         .into());
                     };
                     // The flags alone, so the record is not held across the awaits below.
-                    let (dirty_add, dirty_move, link, directory) = state_staged
+                    let (dirty_add, dirty_move, link, directory, node_type) = state_staged
                         .node(repository.clone(), staged_id)
                         .await
                         .forward::<ResetError>("Failed to find staged node")
@@ -2045,6 +2045,7 @@ fn reset_walk_named_path(
                                 node.is_dirty_move(),
                                 node.is_link(),
                                 node.is_directory(),
+                                node.node_type(),
                             )
                         })?;
 
@@ -2077,6 +2078,7 @@ fn reset_walk_named_path(
                             parent_states,
                             &relative_path,
                             directory,
+                            node_type,
                             FilterMode::View,
                         );
                         delete_path = !excluded;
@@ -2876,6 +2878,7 @@ async fn file_on_the_way(
             states,
             &path,
             node.is_directory(),
+            node.node_type(),
             FilterMode::View,
         );
         if excluded {
@@ -3056,6 +3059,7 @@ fn reset_walk_node(
             parent_states,
             &relative_path,
             node.is_directory(),
+            node.node_type(),
             FilterMode::View,
         );
         if excluded {

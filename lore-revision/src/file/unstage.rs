@@ -1101,7 +1101,7 @@ async fn unstage_node(
             .await
             .forward::<UnstageError>("Failed to read the revision the staged tree was built on")?
     };
-    if Filter::emit(&node_path, reason) {
+    if Filter::emit(&node_path, node.node_type(), reason) {
         lore_debug!("Node excluded by filter: {}", node_path.as_str());
         return Ok(());
     }

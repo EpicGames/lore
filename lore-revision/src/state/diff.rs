@@ -363,7 +363,7 @@ pub(crate) fn diff_subtree_flagged(
         && to.flags.contains(NodeFlags::Dirty)
     {
         let to_filter = &to.mapping.repository.filter;
-        let (_, to_is_directory) = root_kinds(&from, &to);
+        let to_is_directory = root_kinds(&from, &to).1 != LoreNodeType::File;
         if to_filter
             .child_excludes_tree(
                 to_filter.parent_exclusion_states(&path),
@@ -502,8 +502,8 @@ fn view_difference(
 ///
 /// One filter held by both sides is asked once where both sides ask about `path` as the same
 /// kind: the same rules put the same question about the same path answer the same way, and every
-/// caller that is not moving the view holds one filter. `kinds` says whether the from side and the
-/// to side ask about `path` as a directory.
+/// caller that is not moving the view holds one filter. `kinds` says what kind of node the from
+/// side and the to side ask about `path` as, anything but a file being asked as a directory.
 ///
 /// `path` is dropped where both sides exclude it, and only there is the exclusion
 /// announced. The to side is asked last, and in the announcing form only once the
@@ -513,38 +513,38 @@ fn seed_sides(
     from_filter: &Arc<Filter>,
     to_filter: &Arc<Filter>,
     path: &RelativePath,
-    kinds: (bool, bool),
+    kinds: (LoreNodeType, LoreNodeType),
     flags: DiffFlags,
     mode: FilterMode,
 ) -> (FilterStates, FilterStates, bool) {
-    let (from_is_directory, to_is_directory) = kinds;
-    let separate = flags.contains(DiffFlags::TwoViews) || from_is_directory != to_is_directory;
-    let from_seed =
-        separate.then(|| seed_states(from_filter, path, from_is_directory, false, mode));
+    let (from_type, to_type) = kinds;
+    let separate = flags.contains(DiffFlags::TwoViews)
+        || (from_type == LoreNodeType::File) != (to_type == LoreNodeType::File);
+    let from_seed = separate.then(|| seed_states(from_filter, path, from_type, false, mode));
     let announce = from_seed.is_none_or(|(_, excluded)| excluded);
-    let to_seed = seed_states(to_filter, path, to_is_directory, announce, mode);
+    let to_seed = seed_states(to_filter, path, to_type, announce, mode);
     let (from_states, from_excluded) = from_seed.unwrap_or(to_seed);
     (from_states, to_seed.0, from_excluded && to_seed.1)
 }
 
-/// Whether the from side and the to side of a walk's root ask about its path as a directory: each
-/// as the node it holds, a link as a directory, and as the other side's node where it holds none.
-fn root_kinds(from: &NodeChangeState, to: &NodeChangeState) -> (bool, bool) {
-    let from_directory = !from.flags.contains(NodeFlags::File);
-    let to_directory = !to.flags.contains(NodeFlags::File);
+/// The kind of node the from side and the to side of a walk's root ask about its path as: each
+/// as the node it holds, and as the other side's node where it holds none.
+fn root_kinds(from: &NodeChangeState, to: &NodeChangeState) -> (LoreNodeType, LoreNodeType) {
+    let from_type = from.flags.node_type();
+    let to_type = to.flags.node_type();
     match (
         from.mapping.node.is_valid_or_root_node_id(),
         to.mapping.node.is_valid_or_root_node_id(),
     ) {
-        (true, false) => (from_directory, from_directory),
-        (false, true) => (to_directory, to_directory),
-        _ => (from_directory, to_directory),
+        (true, false) => (from_type, from_type),
+        (false, true) => (to_type, to_type),
+        _ => (from_type, to_type),
     }
 }
 
 /// The states a walk rooted at `path` threads into its children, and whether
-/// `filter` excludes `path` with everything below it. `is_directory` is whether
-/// `path` names a directory.
+/// `filter` excludes `path` with everything below it. `r#type` is the kind of
+/// node `path` names, asked about as a directory unless it is a file.
 ///
 /// `path`'s own ancestors are folded here, since a walk starting at it has none
 /// behind it.
@@ -554,13 +554,14 @@ fn root_kinds(from: &NodeChangeState, to: &NodeChangeState) -> (bool, bool) {
 fn seed_states(
     filter: &Filter,
     path: &RelativePath,
-    is_directory: bool,
+    r#type: LoreNodeType,
     announce: bool,
     mode: FilterMode,
 ) -> (FilterStates, bool) {
     let parent = filter.parent_exclusion_states(path);
+    let is_directory = r#type != LoreNodeType::File;
     if announce {
-        filter.child_emit_excludes(parent, path, is_directory, mode)
+        filter.child_emit_excludes(parent, path, is_directory, r#type, mode)
     } else {
         filter.child_excludes_tree(parent, path, is_directory, mode)
     }
@@ -2400,7 +2401,7 @@ where
             || tracked(flags),
         )
         .await?;
-    if Filter::emit(&result.path, reason) {
+    if Filter::emit(&result.path, result.node.node_type(), reason) {
         lore_trace!("Path excluded by filter: {}", path);
         return Ok(None);
     }
@@ -2524,7 +2525,13 @@ async fn removed_directory_changes(
 ) -> Result<DiffWalkStats, StateError> {
     let tracked = from_tracks(&from, true).await?;
     let filter = &from.mapping.repository.filter;
-    let (states, excluded) = seed_states(filter, &path, true, true, filter_mode.at(tracked));
+    let (states, excluded) = seed_states(
+        filter,
+        &path,
+        LoreNodeType::Directory,
+        true,
+        filter_mode.at(tracked),
+    );
     if excluded {
         return Ok(DiffWalkStats::default());
     }

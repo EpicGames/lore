@@ -1173,6 +1173,7 @@ impl Listing {
                 parent_filter,
                 &child_path,
                 !node.is_file(),
+                node.node_type(),
             );
             // A local change stays listed outside the view, as an ordinary working tree keeps a
             // local file a view leaves out: a sync narrowing the view past one refuses unless it

@@ -43,6 +43,7 @@ use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::StageIntent;
 use crate::fs::os::FileListItem;
+use crate::interface::LoreNodeType;
 use crate::lore::*;
 use crate::lore_drain_tasks;
 use crate::lore_trace;
@@ -264,6 +265,8 @@ async fn named_root(
                 ctx.states,
                 path,
                 is_directory,
+                node.as_ref()
+                    .map_or(LoreNodeType::Directory, Node::node_type),
                 Box::pin(tracked_mode(ctx, node.as_ref(), is_directory)).await?,
             );
             return Ok(if excluded {
@@ -285,6 +288,7 @@ async fn named_root(
         ctx.states,
         path,
         listed,
+        LoreNodeType::directory_or_file(listed),
         Box::pin(tracked_mode(ctx, node.as_ref(), listed)).await?,
     );
     if !excluded {
@@ -2065,7 +2069,11 @@ async fn diff_filesystem_directory_walk(
                 },
             )
             .await?;
-        if Filter::emit(entry.path(), reason) {
+        if Filter::emit(
+            entry.path(),
+            LoreNodeType::directory_or_file(is_directory),
+            reason,
+        ) {
             continue;
         }
 
@@ -2682,7 +2690,12 @@ fn untracked_states(ctx: &FilesystemDiffContext, item: &FileListItem) -> Option<
         item.info.is_dir(),
         ctx.filter_mode.at(false),
     );
-    (!Filter::emit(&path, reason)).then_some(states)
+    (!Filter::emit(
+        &path,
+        LoreNodeType::directory_or_file(item.info.is_dir()),
+        reason,
+    ))
+    .then_some(states)
 }
 
 /// Whether a marking walk that does not stage stands in a directory the working tree spells other
@@ -2855,7 +2868,11 @@ async fn diff_filesystem_other_spelling(
                 async || Ok::<_, StateError>(false),
             )
             .await?;
-        if Filter::emit(entry.path(), reason) {
+        if Filter::emit(
+            entry.path(),
+            LoreNodeType::directory_or_file(is_directory),
+            reason,
+        ) {
             continue;
         }
         if !matches!(ctx.intent, FilesystemDiffIntent::ReportTracked) {
@@ -2958,6 +2975,7 @@ pub(crate) async fn diff_filesystem_new_entry(
         ctx.states,
         &child_path,
         item.info.is_dir(),
+        LoreNodeType::directory_or_file(item.info.is_dir()),
         ctx.filter_mode,
     );
     if excluded {
