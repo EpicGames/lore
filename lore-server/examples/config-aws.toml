@@ -29,7 +29,7 @@ mode = "aws"
 s3_bucket = "lore-fragments"
 # s3_endpoint_url = "http://localhost:4566"
 # s3_region = "us-east-1"
-# Path-style addressing, for S3-compatible stores behind non-AWS hostnames such as MinIO
+# Path-style addressing, for S3-compatible stores behind non-AWS hostnames such as RustFS
 # s3_force_path_style = false
 s3_slow_operation_threshold_millis = 5000
 # Time each operation gets, retries included, on both S3 and DynamoDB
