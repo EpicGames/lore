@@ -5492,7 +5492,8 @@ typedef struct lore_file_reset_args_t {
 typedef struct lore_file_reset_to_last_merged_args_t {
   // Pointer to an array of paths
   struct lore_string_array_t paths;
-  // Branch whose last merged revision to reset to
+  // Branch whose last merge to reset to: a branch the current branch was created from, or one
+  // created from the current branch
   struct lore_string_t branch;
   // Delete what the revision does not hold within the view: untracked files, whatever the
   // ignore file says, and files the view excludes. Nested repositories stay

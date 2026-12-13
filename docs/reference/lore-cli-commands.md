@@ -2044,7 +2044,8 @@ Reset changes to a path or file to the current revision, discarding your local c
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 * `--revision <revision>` — Revision to reset files to
 * `--last-merged-from <branch>` — If given, the files will be reset to the last point of merge from this branch, or the
-  branch point from this branch if no merge has been performed
+  branch point from this branch if no merge has been performed. The branch is one the current branch was created
+  from, or one created from the current branch
 * `--mine` — Reset to the version this branch held going into that merge rather than the version the conflict was
   resolved with
 * `--theirs` — Reset to the version the merged branch brought in rather than the version the conflict was resolved with
@@ -2665,7 +2666,8 @@ Reset changes to a file or directory
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 * `--revision <revision>` — Revision to reset files to
 * `--last-merged-from <branch>` — If given, the files will be reset to the last point of merge from this branch, or the
-  branch point from this branch if no merge has been performed
+  branch point from this branch if no merge has been performed. The branch is one the current branch was created
+  from, or one created from the current branch
 * `--mine` — Reset to the version this branch held going into that merge rather than the version the conflict was
   resolved with
 * `--theirs` — Reset to the version the merged branch brought in rather than the version the conflict was resolved with

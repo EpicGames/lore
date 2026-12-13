@@ -1141,7 +1141,8 @@ fn reset_local(
 pub struct LoreFileResetToLastMergedArgs {
     /// Pointer to an array of paths
     pub paths: LoreArray<LoreString>,
-    /// Branch whose last merged revision to reset to
+    /// Branch whose last merge to reset to: a branch the current branch was created from, or one
+    /// created from the current branch
     pub branch: LoreString,
     /// Delete what the revision does not hold within the view: untracked files, whatever the
     /// ignore file says, and files the view excludes. Nested repositories stay

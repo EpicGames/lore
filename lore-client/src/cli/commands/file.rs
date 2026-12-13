@@ -462,7 +462,8 @@ pub struct FileResetArgs {
 
     /// If given, the files will be reset to the last point of merge
     /// from this branch, or the branch point from this branch if no
-    /// merge has been performed.
+    /// merge has been performed. The branch is one the current branch
+    /// was created from, or one created from the current branch.
     #[clap(long, value_name = "branch")]
     last_merged_from: Option<String>,
 

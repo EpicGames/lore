@@ -2357,6 +2357,222 @@ mod tests {
         }
     }
 
+    /// A reset to the last merge from a branch created from the current one, as a feature branch
+    /// is created from `main`, directly or through another branch, restores the file as the branch
+    /// point between the two holds it while no merge from the branch is found, and as the last
+    /// merge from it holds it once one is.
+    #[tokio::test]
+    async fn a_reset_to_the_last_merge_from_a_branch_created_from_the_current_one_restores_that_merge()
+     {
+        in_execution(async {
+            let (repository, tempdir) = committed_repository("", &[]).await;
+            let root = tempdir.to_path_buf();
+            let path = |relative: &str| root.join(relative);
+            let read = |relative: &str| std::fs::read(path(relative)).expect("Failed to read file");
+            let anchor = async || {
+                lore_revision::instance::load_current_anchor_boxed(&repository)
+                    .await
+                    .expect("Failed to load current anchor")
+            };
+            let edit_and_reset = async |relative: &str, branch: &str| {
+                test_file_write(&path(relative), b"edited");
+                file::dirty::dirty(repository.clone(), path_arguments(&root, &[relative]))
+                    .await
+                    .expect("Dirty failed");
+                reset::reset_to_last_merged(
+                    repository.clone(),
+                    path_arguments(&root, &[relative]),
+                    LoreString::from(branch),
+                    ResetMergeSide::Resolved,
+                    ResetOptions::default(),
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("A reset of {relative} to the last merge from {branch} failed: {err}")
+                });
+                read(relative)
+            };
+
+            for relative in ["a.txt", "c.txt", "d.txt"] {
+                test_file_write(&path(relative), b"first");
+            }
+            let first = commit_tree(&repository, &root, "First").await.revision();
+            let main_branch = anchor().await.1;
+            create_branch_on_instance(&repository, "feature", None, "", false)
+                .await
+                .expect("Branch create failed");
+            let feature_branch = anchor().await.1;
+            test_file_write(&path("a.txt"), b"feature");
+            test_file_write(&path("d.txt"), b"feature");
+            commit_tree(&repository, &root, "Feature").await;
+            create_branch_on_instance(&repository, "sub", None, "", false)
+                .await
+                .expect("Branch create failed");
+
+            move_instance(&repository, main_branch, first).await;
+            test_file_write(&path("a.txt"), b"first");
+            test_file_write(&path("d.txt"), b"first");
+            test_file_write(&path("c.txt"), b"main");
+            let main = commit_tree(&repository, &root, "Main").await;
+            // c.txt, which main changed, tells the branch point from the current revision, and
+            // d.txt, which feature changed, tells it from where sub was created on feature.
+            for (relative, branch) in [("c.txt", "feature"), ("d.txt", "sub")] {
+                assert_eq!(
+                    edit_and_reset(relative, branch).await,
+                    b"first",
+                    "no merge from {branch}: {relative} as the branch point holds it"
+                );
+            }
+            reset_to_revision(&repository, &root, &["c.txt"], &main)
+                .await
+                .expect("A reset to the current revision must succeed");
+
+            LORE_CONTEXT
+                .scope(
+                    test_execution_with(LoreGlobalArgs::default().set_offline()),
+                    Box::pin(branch::merge::merge_start(
+                        repository.clone(),
+                        repository
+                            .try_write_token()
+                            .expect("The repository was opened for writing"),
+                        feature_branch,
+                        branch::merge::MergeStartOptions {
+                            message: "Merge feature".to_string(),
+                            link_messages: std::collections::HashMap::new(),
+                            no_commit: false,
+                            scope: branch::merge::MergeScope::MainOnly,
+                            inherit_metadata: Default::default(),
+                        },
+                    )),
+                )
+                .await
+                .expect("Merge failed");
+            test_file_write(&path("a.txt"), b"later");
+            commit_tree(&repository, &root, "Later").await;
+            assert_eq!(edit_and_reset("a.txt", "feature").await, b"feature");
+        })
+        .await;
+    }
+
+    /// A reset to the last merge from a branch is refused with invalid arguments where it names
+    /// the current branch, where neither branch was created from the other, and where the instance
+    /// is on a revision older than the branch point between the two, whichever of them was created
+    /// from the other.
+    #[tokio::test]
+    async fn a_reset_to_the_last_merge_from_a_branch_no_merge_can_have_come_from_is_refused() {
+        in_execution(async {
+            let (repository, tempdir) = committed_repository("", &[]).await;
+            let root = tempdir.to_path_buf();
+            let anchor = async || {
+                lore_revision::instance::load_current_anchor_boxed(&repository)
+                    .await
+                    .expect("Failed to load current anchor")
+            };
+            let reset = async |branch: &str| {
+                reset::reset_to_last_merged(
+                    repository.clone(),
+                    path_arguments(&root, &["a.txt"]),
+                    LoreString::from(branch),
+                    ResetMergeSide::Resolved,
+                    ResetOptions::default(),
+                )
+                .await
+            };
+
+            let (base, main_branch) = anchor().await;
+            test_file_write(&root.join("a.txt"), b"first");
+            let first = commit_tree(&repository, &root, "First").await.revision();
+            create_branch_on_instance(&repository, "feature", None, "", false)
+                .await
+                .expect("Branch create failed");
+            let feature_branch = anchor().await.1;
+            move_instance(&repository, main_branch, first).await;
+            create_branch_on_instance(&repository, "sibling", None, "", false)
+                .await
+                .expect("Branch create failed");
+
+            let mut refusals = vec![("feature on sibling", reset("feature").await)];
+            move_instance(&repository, main_branch, first).await;
+            refusals.push((
+                branch::DEFAULT_DEFAULT_NAME,
+                reset(branch::DEFAULT_DEFAULT_NAME).await,
+            ));
+            move_instance(&repository, main_branch, base).await;
+            refusals.push(("feature before it was created", reset("feature").await));
+            move_instance(&repository, feature_branch, base).await;
+            refusals.push((
+                "main on feature before their branch point",
+                reset(branch::DEFAULT_DEFAULT_NAME).await,
+            ));
+            for (case, refusal) in refusals {
+                assert!(
+                    refusal.is_err_and(|err| err.is_invalid_arguments()),
+                    "a reset to the last merge from {case} is refused as invalid arguments"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// On a revision numbered past the branch point between the two branches, on a line that left
+    /// the current branch's history before that branch point, a reset to the last merge from a
+    /// branch restores a file as the branch point holds it where no merge from the branch is
+    /// found: `seed.txt`, which the line holds, and `b.txt`, which it lacks.
+    #[tokio::test]
+    async fn a_reset_to_the_last_merge_on_a_line_that_left_before_the_branch_point_restores_the_branch_point()
+     {
+        in_execution(async {
+            let (repository, tempdir) = committed_repository("", &[]).await;
+            let root = tempdir.to_path_buf();
+            let path = |relative: &str| root.join(relative);
+            let (base, main_branch) =
+                lore_revision::instance::load_current_anchor_boxed(&repository)
+                    .await
+                    .expect("Failed to load current anchor");
+            for relative in ["seed.txt", "b.txt"] {
+                test_file_write(&path(relative), b"first");
+            }
+            let first = commit_tree(&repository, &root, "First").await.revision();
+            create_branch_on_instance(&repository, "feature", None, "", false)
+                .await
+                .expect("Branch create failed");
+
+            branch::store_latest(
+                repository.clone(),
+                main_branch,
+                first,
+                base,
+                branch::BranchLatestStatus::Divergent,
+            )
+            .await
+            .expect("Failed to move the latest of main back");
+            move_instance(&repository, main_branch, base).await;
+            std::fs::remove_file(path("b.txt")).expect("Failed to remove b.txt");
+            for content in [&b"second"[..], b"third"] {
+                test_file_write(&path("seed.txt"), content);
+                commit_tree(&repository, &root, "Another line").await;
+            }
+
+            for relative in ["seed.txt", "b.txt"] {
+                reset::reset_to_last_merged(
+                    repository.clone(),
+                    path_arguments(&root, &[relative]),
+                    LoreString::from("feature"),
+                    ResetMergeSide::Resolved,
+                    ResetOptions::default(),
+                )
+                .await
+                .unwrap_or_else(|err| panic!("A reset of {relative} failed: {err}"));
+                assert_eq!(
+                    std::fs::read(path(relative)).ok().as_deref(),
+                    Some(&b"first"[..]),
+                    "{relative} as the branch point holds it"
+                );
+            }
+        })
+        .await;
+    }
+
     /// A reset to the last merge from a branch leaves the same working tree and marks whichever
     /// order it names a dirty move's ends in, where they resolve to different revisions: `a.txt`,
     /// which no merge brought in, to the current revision, and `b.txt`, which a merge of `main`
