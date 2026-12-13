@@ -1475,6 +1475,37 @@ async fn common_ancestor_is_absent_only_for_unshared_stacks() {
     .await;
 }
 
+/// A stack naming its parent alone, as a linked repository's branches record it, completes from
+/// the stacks of the branches it names, up to the branch that names none.
+#[tokio::test]
+async fn a_stack_naming_its_parent_alone_completes_from_its_parents_stack() {
+    Box::pin(with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let (main, feature) = (branch_id(1), branch_id(2));
+        for (branch, stack) in [(main, vec![]), (feature, stack_of(&[main]))] {
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata_populate(&mut metadata, branch, "branch", "", "ana", 0, stack)
+                .expect("populating the branch's metadata");
+            let hash = metadata
+                .serialize(writer.clone())
+                .await
+                .expect("storing the branch's metadata");
+            mutable_store_metadata(writer.clone(), branch, hash)
+                .await
+                .expect("storing the branch's local metadata hash");
+        }
+
+        let mut stack = stack_of(&[feature]);
+        complete_stack(writer, &mut stack)
+            .await
+            .expect("completing the stack");
+
+        assert_eq!(stack, stack_of(&[feature, main]));
+    }))
+    .await;
+}
+
 /// An unreadable line cannot be followed, and the search says so rather than
 /// answering with the revision it was asked to look for.
 #[tokio::test]

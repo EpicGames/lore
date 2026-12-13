@@ -29,6 +29,7 @@ from link_helpers import (
     assert_holds_link,
     assert_holds_side,
     assert_holds_side_in_merge,
+    assert_link_holds,
     assert_link_on_branch,
     assert_mains_hold_the_merge,
     assert_merge_settled,
@@ -43,6 +44,7 @@ from link_helpers import (
     assert_warns_once,
     change_actions,
     change_inside_the_folder,
+    commit_through_mount,
     committed_link_pin,
     conflicted_count,
     delete_commit_push,
@@ -3713,3 +3715,38 @@ def test_merge_start_refuses_local_work_before_merging_any_link(new_lore_repo, e
     repo.branch_merge_start("main", message="Merge main")
     for path in changed:
         assert read_text(repo, path) == "theirs\n", f"{path} should hold the merge"
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("linked_branch", ["ahead", "behind"])
+def test_link_merge_takes_the_revision_the_merged_branch_pins(
+    new_lore_repo, linked_branch
+):
+    """A merge brings into a following link what the merged branch pins, where its linked branch
+    has moved past that pin since, or where the remote holds it behind an unpushed pin."""
+    link_path = "linked/repo"
+    repo, source_repo = make_parent_with_link(
+        new_lore_repo, link_path, {"base.txt": "base\n"}
+    )
+    repo.branch_create("feature-branch")
+    commit_through_mount(repo, {"pinned.txt": "pinned\n"}, link_path)
+    repo.push()
+    pinned = {"base.txt": "base\n", "pinned.txt": "pinned\n"}
+    if linked_branch == "ahead":
+        source_repo.branch_switch("feature-branch")
+        source_repo.write_commit_push("Past the pin", {"unpinned.txt": "unpinned\n"})
+    else:
+        commit_through_mount(repo, {"unpushed.txt": "unpushed\n"}, link_path)
+        pinned["unpushed.txt"] = "unpushed\n"
+    repo.branch_switch("main")
+    commit_through_mount(repo, {"main.txt": "main\n"}, link_path)
+    repo.push()
+
+    repo.branch_merge("feature-branch", message="Merge feature-branch")
+    repo.push()
+
+    assert_link_holds(repo, link_path, {**pinned, "main.txt": "main\n"})
+    assert (
+        link_pin(repo, source_repo.get_id())
+        == source_repo.branch_info("main").remote_latest
+    )

@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -2255,4 +2256,39 @@ async fn overlapping_link_mount_reports_staged_links() {
             }
         })
         .await;
+}
+
+/// The merged branch's rows give each repository they follow their branch to its pin, none where
+/// two such rows pin it differently, and nothing for a row naming another branch.
+#[test]
+fn followed_pins_are_one_per_repository_and_none_where_rows_disagree() {
+    let parent = BranchId::from([1; 16]);
+    let (alike, split, named) = (
+        RepositoryId::from([3; 16]),
+        RepositoryId::from([4; 16]),
+        RepositoryId::from([5; 16]),
+    );
+    let row = |repository, pin: &str, branch| LinkReference {
+        repository,
+        signature: lore_storage::hash::hash_slice(pin.as_bytes()),
+        branch,
+        ..LinkReference::default()
+    };
+    let rows = [
+        row(alike, "one", BranchId::default()),
+        row(alike, "one", parent),
+        row(split, "one", BranchId::default()),
+        row(split, "two", BranchId::default()),
+        row(named, "one", BranchId::from([2; 16])),
+    ];
+
+    let pins = lore_revision::branch::merge::followed_pins(&rows, parent);
+
+    assert_eq!(
+        pins,
+        HashMap::from([
+            (alike, Some(lore_storage::hash::hash_slice(b"one"))),
+            (split, None)
+        ])
+    );
 }

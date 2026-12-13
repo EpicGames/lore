@@ -2754,7 +2754,10 @@ linked repository holds no revision of the folder. A deleted or moved folder, a 
 out of it, a deleted folder below it, a link with auto-follow off, a pin this branch holds that
 can't be read, a cherry-pick and a revert keep the conflict at the mount.
 
-The repository of an
+A merge of the parent merges a following link's repository from the revision the merged branch
+pins, on the linked branch that revision was made on, not from the latest of the linked branch of
+the same name, which can hold more or less than the merged branch pins; `branch merge start
+--link` merges that linked branch's latest. The repository of an
 auto-following link the merged branch adds is merged into the linked branch the link lands
 on, and the link pins the result: the pin it was given names a revision of the merged
 branch's counterpart, which the target's need not hold. A link with an explicit branch keeps

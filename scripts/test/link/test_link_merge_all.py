@@ -201,17 +201,11 @@ def test_link_merge_all_refuses_a_conflict_outside_a_subtree_link(new_lore_repo)
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize(
-    "link, outer",
-    [(None, ""), (SUBTREE_LINK, ""), (None, "outer")],
-    ids=["all", "link", "nested"],
-)
-def test_link_merge_all_refuses_deleting_the_subtree_a_link_mounts(
-    new_lore_repo, link, outer
-):
-    """A merge, of every link or of the link alone, whose linked branch deletes the directory
-    holding the subtree a link mounts is refused before it stages anything, leaving the working
-    tree and the pin as they were. `outer` nests the link in a link mounted there."""
+@pytest.mark.parametrize("outer", ["", "outer"], ids=["link", "nested"])
+def test_link_merge_all_refuses_deleting_the_subtree_a_link_mounts(new_lore_repo, outer):
+    """A merge of the link alone whose linked branch deletes the directory holding the subtree
+    the link mounts is refused before it stages anything, leaving the working tree and the pin as
+    they were. `outer` nests the link in a link mounted there."""
     linked_files = {
         "content/assets/a.txt": "a base\n",
         "config/settings.txt": "settings base\n",
@@ -238,7 +232,9 @@ def test_link_merge_all_refuses_deleting_the_subtree_a_link_mounts(
     pin_before = link_pin(parent, linked.get_id())
 
     with pytest.raises(NotSupportedError):
-        parent.branch_merge_start("feature", message="Merge feature", link=link)
+        parent.branch_merge_start(
+            "feature", message="Merge feature", link=f"{p}{SUBTREE_LINK}"
+        )
 
     assert_nothing_staged(parent)
     assert link_pin(parent, linked.get_id()) == pin_before
@@ -1415,7 +1411,9 @@ def test_link_merge_all_of_a_branch_moving_a_link_to_another_path_with_incoming_
     urc.push()
 
     assert registered_links(urc) == {"libs/new": link_repo.get_id()}
-    exposed = ["feature.txt", "linked.txt", "main.txt", "shared.txt"]
+    exposed = sorted(
+        ["linked.txt", "main.txt", "shared.txt"] + ([] if pinned else ["feature.txt"])
+    )
     for repo in [urc, urc.clone()]:
         assert not repo.path_exists("libs/old"), "the merge should remove the old mount"
         assert mount_listing(repo, "libs/new") == exposed, (

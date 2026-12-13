@@ -6016,6 +6016,26 @@ async fn try_auto_resolve_conflict(
     }))
 }
 
+/// Extends `stack` with the stack of the branch it ends on, until that branch names none: a branch
+/// made in a linked repository names its parent alone.
+#[lore_macro::test_pub]
+async fn complete_stack(
+    repository: &Arc<RepositoryContext>,
+    stack: &mut Vec<BranchPoint>,
+) -> Result<(), BranchError> {
+    while let Some(last) = stack.last().map(|point| point.branch) {
+        let further = diff3_stack(repository, last, "ancestor").await?;
+        let looped = further
+            .iter()
+            .any(|point| stack.iter().any(|seen| seen.branch == point.branch));
+        if further.is_empty() || looped {
+            return Ok(());
+        }
+        stack.extend(further);
+    }
+    Ok(())
+}
+
 /// The stack of `branch` from its metadata, read locally or on the remote, and empty when it can't
 /// be read. The remote's refusal of the caller is returned rather than read as no stack. `side`
 /// names the branch in the log.
@@ -6099,20 +6119,31 @@ pub async fn resolve_diff3_base_and_merges(
     );
 
     let common_ancestor = if source_branch != target_branch {
-        let source_stack = diff3_stack(&repository, source_branch, "source").await?;
-        let target_stack = diff3_stack(&repository, target_branch, "target").await?;
-
-        let Some(common_ancestor) = find_common_ancestor_from_branch_points(
-            repository.clone(),
-            source_branch,
-            source_revision,
-            &source_stack,
-            target_branch,
-            target_revision,
-            &target_stack,
-        )
-        .await?
-        else {
+        let mut source_stack = diff3_stack(&repository, source_branch, "source").await?;
+        let mut target_stack = diff3_stack(&repository, target_branch, "target").await?;
+        let mut completed = false;
+        let common_ancestor = loop {
+            let found = find_common_ancestor_from_branch_points(
+                repository.clone(),
+                source_branch,
+                source_revision,
+                &source_stack,
+                target_branch,
+                target_revision,
+                &target_stack,
+            )
+            .await?;
+            if found.is_some() || completed {
+                break found;
+            }
+            Box::pin(async {
+                complete_stack(&repository, &mut source_stack).await?;
+                complete_stack(&repository, &mut target_stack).await
+            })
+            .await?;
+            completed = true;
+        };
+        let Some(common_ancestor) = common_ancestor else {
             return Err(InvalidArguments {
                 reason: format!(
                     "source branch {source_branch} and target branch {target_branch} have no common branch in their branch stacks"

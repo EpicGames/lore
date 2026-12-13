@@ -1624,6 +1624,13 @@ impl LinkReference {
             .then_some(branch)
     }
 
+    /// The pin of this row where it follows its parent's branch under a parent on `parent_branch`.
+    pub(crate) fn followed_pin(&self, parent_branch: BranchId) -> Option<Hash> {
+        self.foreign_branch(parent_branch)
+            .is_none()
+            .then_some(self.signature)
+    }
+
     /// Whether both carry the same pin, flags and branch, each row read under its own parent's
     /// branch, which is all a merge carries of a row.
     #[lore_macro::test_pub]
