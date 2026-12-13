@@ -39,6 +39,7 @@ use crate::branch::restoring;
 use crate::branch::unmarked;
 use crate::errors::AddressNotFound;
 use crate::errors::AlreadyExists;
+use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::FileNotFound;
 use crate::errors::InvalidArguments;
@@ -87,6 +88,7 @@ const RELEASED_CLAIM: &str = "released-claim";
 
 #[error_set]
 pub enum ScopeError {
+    Cancelled,
     AlreadyExists,
     InvalidArguments,
     WriteRequired,

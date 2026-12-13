@@ -1,6 +1,7 @@
 ---
 status: accepted
 date: 2026-12-04
+amended: 2026-12-11
 ---
 
 # ADR-00058: Client calls stop cooperatively, and a cancel leaves what a crash leaves
@@ -45,6 +46,11 @@ the mechanism the server already tests.
   only reads, such as a tree walk that writes nothing or a fetch whose result nobody uses. A task
   that can have a file operation in the I/O engine, a store write or a request to the remote in
   flight is never stopped this way. Each such site says why in its documentation and has a test.
+- **Amended 2026-12-11:** **A call gives up a wait for a lock at a cancel, only where the wait
+  holds nothing part way.** Giving it up leaves the lock as if the call had never waited for it.
+  The call itself is not dropped: it returns `Cancelled` and completes as every call does. A wait
+  that holds something part way, such as a place in a queue that later callers depend on, runs to
+  its end.
 - **A cancel leaves what terminating the process leaves.** On disk and on the remote: the stores
   intact, the instance's records consistent, the instance as a whole possibly part way. In the
   process: the library consistent and usable. The stores, the connections to the remote, the

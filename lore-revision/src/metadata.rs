@@ -301,6 +301,7 @@ impl MetadataInherit {
 
 #[error_set]
 pub enum MetadataError {
+    Cancelled,
     InvalidArguments,
     FileNotFound,
     Oversized,

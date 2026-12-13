@@ -2189,6 +2189,7 @@ fn result_outcome<T>(result: &Result<T, StoreError>) -> &'static str {
         Ok(_) => "ok",
         Err(StoreError::AddressNotFound(_)) => "address_not_found",
         Err(StoreError::PayloadNotFound(_)) => "payload_not_found",
+        Err(StoreError::Cancelled(_)) => "cancelled",
         Err(StoreError::SlowDown(_)) => "slow_down",
         Err(StoreError::Oversized(_)) => "oversized",
         Err(StoreError::NotFound(_)) => "not_found",

@@ -2145,3 +2145,103 @@ async fn a_lock_without_state_leaves_a_deleted_store_directory_to_the_store_to_r
         .expect("recreates the directory");
     assert!(recreated.is_stale(), "the store reloads");
 }
+
+/// The context of a call that `0` cancels, for the acquisitions a cancel stops.
+struct Call(lore_base::cancellation::Cancellation);
+
+/// Runs `work` as the call `cancellation` cancels, with a sweep that cancels it at its first check
+/// or wait that waits, and answers its output, bounded by ten seconds, with where the sweep counted
+/// a check or wait.
+pub(crate) async fn cancelled_at_its_first_wait<F: Future>(
+    work: F,
+) -> (F::Output, Vec<&'static std::panic::Location<'static>>) {
+    use lore_base::cancellation::test_util;
+
+    lore_base::cancellation::find_context_cancellation_with(|context| {
+        context.downcast_ref::<Call>().map(|call| &call.0)
+    });
+    let cancellation = lore_base::cancellation::Cancellation::new();
+    let sweep = test_util::start_sweep(&cancellation, 1);
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        lore_base::runtime::LORE_CONTEXT.scope(Arc::new(Call(cancellation)), work),
+    )
+    .await
+    .expect("the cancel ends the wait");
+    test_util::end_sweep(&sweep);
+    (output, sweep.sites())
+}
+
+/// Whether `acquired` is the cancel of [`StoreLock::acquire_unless_cancelled`], made at a wait of
+/// the store lock, the only check or wait in `sites`.
+fn cancelled_at_one_wait(
+    acquired: &Result<StoreGuard, StoreLockError>,
+    sites: &[&'static std::panic::Location<'static>],
+) -> bool {
+    matches!(acquired, Err(StoreLockError::Cancelled(_)))
+        && matches!(sites, [site] if site.file().ends_with("store_lock.rs"))
+}
+
+/// **A cancel stops an acquisition waiting for the gate** another acquisition holds while it waits
+/// for the flock, and the lock is then taken as before.
+#[tokio::test]
+async fn a_cancel_stops_an_acquisition_waiting_for_the_gate() {
+    let dir = dir("cancel-gate");
+    let lock = store_lock(dir.path());
+    let elsewhere = FSLock::acquire_exact_path(&dir.path().join("lock"))
+        .await
+        .expect("another process takes the flock");
+    let waiting = lore_base::lore_spawn!({
+        let lock = Arc::clone(&lock);
+        async move { lock.acquire(Intent::Read).await }
+    });
+    assert!(eventually(|| lock.gate_is_taken()).await);
+
+    let (acquired, sites) =
+        cancelled_at_its_first_wait(lock.acquire_unless_cancelled(Intent::Read)).await;
+    assert!(cancelled_at_one_wait(&acquired, &sites), "{sites:?}");
+
+    drop(elsewhere);
+    drop(waiting.await.expect("joins").expect("acquires"));
+    drop(lock.acquire(Intent::Read).await.expect("acquires"));
+}
+
+/// **A cancel stops a stale join waiting until no files are in use**, and the lock is then taken
+/// as before.
+#[tokio::test]
+async fn a_cancel_stops_a_stale_join_waiting_for_files_in_use() {
+    let dir = dir("cancel-files");
+    let lock = store_lock(dir.path());
+    let mut span = lock.acquire(Intent::Read).await.expect("acquires");
+    span.note_refreshed();
+    let files = Arc::new(tokio::sync::RwLock::new(()));
+    let _anchor = lock.anchor(Arc::downgrade(&files) as _);
+    let in_use = Arc::clone(&files).read_owned().await;
+
+    let successor = store_lock(dir.path());
+    let (acquired, sites) =
+        cancelled_at_its_first_wait(successor.acquire_unless_cancelled(Intent::Read)).await;
+    assert!(cancelled_at_one_wait(&acquired, &sites), "{sites:?}");
+
+    drop(in_use);
+    drop(successor.acquire(Intent::Read).await.expect("joins"));
+    drop(span);
+}
+
+/// **A cancel stops a nested acquisition waiting for the flock it is nested in**, and the lock is
+/// then taken as before.
+#[tokio::test]
+async fn a_cancel_stops_a_nested_acquisition_waiting_for_the_enclosing_flock() {
+    let (outer_dir, _inner_dir, outer, inner) = nested("cancel-enclosing");
+    let elsewhere = FSLock::acquire_exact_path(&outer_dir.path().join("lock"))
+        .await
+        .expect("another process takes the enclosing flock");
+
+    let (acquired, sites) =
+        cancelled_at_its_first_wait(inner.acquire_unless_cancelled(Intent::Read)).await;
+    assert!(cancelled_at_one_wait(&acquired, &sites), "{sites:?}");
+    assert!(!outer.is_held() && !inner.is_held());
+
+    drop(elsewhere);
+    drop(inner.acquire(Intent::Read).await.expect("acquires"));
+}

@@ -380,7 +380,8 @@ fn error_codes_name_every_registry_code() {
     assert_eq!(declared, expected);
 }
 
-/// Every function that takes a callback says in its reference whether it takes a cancel.
+/// Every function that takes a callback says in its reference whether it takes a cancel: that it
+/// does not, or where a cancel stops it.
 #[test]
 fn every_call_says_whether_it_takes_a_cancel() {
     let header = workspace_file("lore-capi/lore.h");
@@ -413,7 +414,7 @@ fn every_call_says_whether_it_takes_a_cancel() {
             .collect();
         if !reference
             .iter()
-            .any(|line| line.contains("does not take a cancel"))
+            .any(|line| line.contains("does not take a cancel") || line.contains("A cancel stops"))
         {
             silent.push(name.to_string());
         }

@@ -8,6 +8,7 @@ use crate::errors::*;
 #[error_set(clone)]
 pub enum StorageError {
     AddressNotFound,
+    Cancelled,
     PayloadNotFound,
     NotConnected,
     Disconnected,

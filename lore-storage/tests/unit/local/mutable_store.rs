@@ -2354,6 +2354,78 @@ async fn a_store_joins_only_a_claim_it_already_holds() {
     assert!(!lock.is_held());
 }
 
+/// **A cancel stops a store opening while it waits for the flock another process holds**, and the
+/// store then opens as before.
+#[tokio::test]
+async fn a_cancel_stops_an_opening_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+
+    let dir = lore_base::test_util::TempDir::new("ms_cancel_open_");
+    let directory = dir.to_path_buf().join("mutable");
+    std::fs::create_dir_all(&directory).unwrap();
+    let elsewhere = FSLock::acquire_exact_path(&directory.join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let immutable = make_in_memory_immutable().await;
+    let (opened, sites) = super::store_lock::cancelled_at_its_first_wait(LocalMutableStore::new(
+        Some(dir.to_path_buf()),
+        MutableStoreSettings::default(),
+        immutable.clone(),
+    ))
+    .await;
+    assert!(matches!(opened, Err(LocalMutableStoreError::Cancelled(_))));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(
+        LocalMutableStore::new(
+            Some(dir.to_path_buf()),
+            MutableStoreSettings::default(),
+            immutable,
+        )
+        .await
+        .is_ok()
+    );
+}
+
+/// **A cancel stops a span claim waiting for the flock another process holds**, and the span is
+/// then claimed as before.
+#[tokio::test]
+async fn a_cancel_stops_a_span_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+    use lore_storage::immutable_store::StoreError;
+    use lore_storage::mutable_store::MutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("ms_cancel_span_");
+    let store = Arc::new(
+        LocalMutableStore::new(
+            Some(dir.to_path_buf()),
+            MutableStoreSettings::default(),
+            make_in_memory_immutable().await,
+        )
+        .await
+        .unwrap(),
+    );
+    let elsewhere = FSLock::acquire_exact_path(&dir.to_path_buf().join("mutable").join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let (claimed, sites) =
+        super::store_lock::cancelled_at_its_first_wait(store.clone().hold_for_command()).await;
+    assert!(matches!(claimed, Err(StoreError::Cancelled(_))));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(store.clone().hold_for_command().await.unwrap().is_some());
+}
+
 /// **A store reloads at its first claim after its flock was released, although the epoch is
 /// unchanged, unless it reuses its state across holds.** The claim records whether it reloaded.
 #[tokio::test]

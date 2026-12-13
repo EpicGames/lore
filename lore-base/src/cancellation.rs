@@ -226,6 +226,11 @@ impl Cancellation {
     pub fn cancelled(&self) -> CancellationWait {
         #[cfg(feature = "test-util")]
         test_util::at_check(self, std::panic::Location::caller());
+        self.wait()
+    }
+
+    /// [`Self::cancelled`], counted by no sweep.
+    fn wait(&self) -> CancellationWait {
         CancellationWait {
             cancellation: self.clone(),
             token: self.0.token().clone().cancelled_owned(),
@@ -283,6 +288,75 @@ impl Future for CancellationWait {
     }
 }
 
+/// Runs `wait` until it ends or the current call is cancelled, whichever comes first: `wait`'s
+/// output, or `Cancelled`.
+///
+/// `wait` is polled first, so a wait that is ready costs no lookup and no allocation, and a wait
+/// that is ready at its first poll, together with the cancel, ends with its output. Only once `wait` is pending is the
+/// call's cancellation looked up, once. While the task has spent its budget of the runtime, a
+/// pending `wait` can be one that is ready, as a free tokio lock then is: it is polled again once
+/// the task has budget, before the lookup. Outside a call that anything can cancel, this waits for
+/// `wait` alone. Otherwise it also waits for the cancellation, as [`Cancellation::cancelled`]
+/// does, in one allocation of its own beside the token a call's first wait makes, so a
+/// [`no_cancel`] guard holds the cancel back. Dropping
+/// `wait` at a cancel must leave nothing part way.
+#[cfg_attr(feature = "test-util", track_caller)]
+pub fn unless_cancelled<F: Future>(wait: F) -> UnlessCancelled<F> {
+    UnlessCancelled {
+        wait,
+        cancellation: Lookup::NotYet,
+        #[cfg(feature = "test-util")]
+        site: std::panic::Location::caller(),
+    }
+}
+
+/// The future of [`unless_cancelled`].
+#[pin_project]
+pub struct UnlessCancelled<F> {
+    #[pin]
+    wait: F,
+    cancellation: Lookup,
+    /// Where the wait was made, counted by a sweep once the wait is pending. Test builds only.
+    #[cfg(feature = "test-util")]
+    site: &'static std::panic::Location<'static>,
+}
+
+/// The cancellation an [`UnlessCancelled`] waits for beside its wait.
+enum Lookup {
+    /// Not looked up, as the wait has not been pending while the task had budget.
+    NotYet,
+    /// Nothing can cancel the call.
+    Uncancellable,
+    /// Boxed, as only a wait of a call that something can cancel makes it.
+    Waiting(Pin<Box<CancellationWait>>),
+}
+
+impl<F: Future> Future for UnlessCancelled<F> {
+    type Output = Result<F::Output, Cancelled>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        if let Poll::Ready(output) = this.wait.poll(cx) {
+            return Poll::Ready(Ok(output));
+        }
+        if matches!(this.cancellation, Lookup::NotYet) {
+            let _ = ready!(tokio::task::coop::poll_proceed(cx));
+            *this.cancellation = match with_current(|cancellation| {
+                #[cfg(feature = "test-util")]
+                test_util::at_check(cancellation, this.site);
+                Box::pin(cancellation.wait())
+            }) {
+                Some(waiting) => Lookup::Waiting(waiting),
+                None => Lookup::Uncancellable,
+            };
+        }
+        match this.cancellation {
+            Lookup::Waiting(waiting) => waiting.as_mut().poll(cx).map(|()| Err(Cancelled)),
+            Lookup::NotYet | Lookup::Uncancellable => Poll::Pending,
+        }
+    }
+}
+
 /// Cancels its [`Cancellation`] when dropped.
 #[derive(Debug)]
 pub struct CancelOnDrop(Cancellation);
@@ -298,7 +372,6 @@ impl Drop for CancelOnDrop {
 pub mod test_util {
     use std::panic::Location;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -307,12 +380,13 @@ pub mod test_util {
     use super::Cancellation;
 
     /// Counts every check and every cancellable wait of the calls whose cancellation descends from
-    /// `within`, and at the `stop_at`th cancels the call it belongs to, so every other task of the
-    /// call sees the cancel as it would in production.
-    #[derive(Debug, Default)]
+    /// `within`, and at the `stop_at`th calls `at_stop` with the cancellation of the call it
+    /// belongs to, which [`start_sweep`] cancels, so every other task of the call sees the cancel as
+    /// it would in production.
     pub struct Sweep {
         within: Cancellation,
         stop_at: usize,
+        at_stop: Box<dyn Fn(&Cancellation) + Send + Sync>,
         seen: AtomicUsize,
         sites: Mutex<Vec<&'static Location<'static>>>,
         stopped_at: Mutex<Option<&'static Location<'static>>>,
@@ -330,47 +404,69 @@ pub mod test_util {
         }
     }
 
-    static SWEEP: Mutex<Option<Arc<Sweep>>> = Mutex::new(None);
+    /// The sweeps that run, each over calls of its own.
+    static SWEEPS: Mutex<Vec<Arc<Sweep>>> = Mutex::new(Vec::new());
 
-    /// Whether a sweep runs, read before [`SWEEP`]'s lock so a check outside a sweep takes none.
-    static SWEEPING: AtomicBool = AtomicBool::new(false);
+    /// How many sweeps run, read before [`SWEEPS`]' lock so a check outside a sweep takes none.
+    static SWEEPING: AtomicUsize = AtomicUsize::new(0);
 
     /// Starts a sweep over the calls whose cancellation descends from `within`, which cancels at
-    /// the `stop_at`th check or wait, and only counts where `stop_at` is zero. Ends the sweep
-    /// before it.
+    /// the `stop_at`th check or wait, and only counts where `stop_at` is zero. Sweeps over calls
+    /// of different cancellations run side by side.
     pub fn start_sweep(within: &Cancellation, stop_at: usize) -> Arc<Sweep> {
+        start_sweep_with(within, stop_at, Cancellation::cancel)
+    }
+
+    /// [`start_sweep`], calling `at_stop` with the call's cancellation at the `stop_at`th check or
+    /// wait in place of cancelling it. The check or wait goes on once `at_stop` returns.
+    pub fn start_sweep_with(
+        within: &Cancellation,
+        stop_at: usize,
+        at_stop: impl Fn(&Cancellation) + Send + Sync + 'static,
+    ) -> Arc<Sweep> {
         let sweep = Arc::new(Sweep {
             within: within.clone(),
             stop_at,
-            ..Sweep::default()
+            at_stop: Box::new(at_stop),
+            seen: AtomicUsize::new(0),
+            sites: Mutex::default(),
+            stopped_at: Mutex::default(),
         });
-        *SWEEP.lock() = Some(sweep.clone());
-        SWEEPING.store(true, Ordering::Release);
+        SWEEPS.lock().push(sweep.clone());
+        SWEEPING.fetch_add(1, Ordering::Release);
         sweep
     }
 
-    /// Ends the sweep, after which no check is counted.
-    pub fn end_sweep() {
-        SWEEPING.store(false, Ordering::Release);
-        *SWEEP.lock() = None;
+    /// Ends `sweep`, after which it counts no check.
+    pub fn end_sweep(sweep: &Arc<Sweep>) {
+        let mut sweeps = SWEEPS.lock();
+        if let Some(index) = sweeps
+            .iter()
+            .position(|running| Arc::ptr_eq(running, sweep))
+        {
+            sweeps.swap_remove(index);
+            SWEEPING.fetch_sub(1, Ordering::Release);
+        }
     }
 
-    /// Counts a check or wait at `site` of `cancellation`, and cancels it where it is the one the
-    /// sweep stops at.
+    /// Counts a check or wait at `site` of `cancellation`, and calls the sweep's `at_stop` with it
+    /// where it is the one the sweep stops at.
     pub(crate) fn at_check(cancellation: &Cancellation, site: &'static Location<'static>) {
-        if !SWEEPING.load(Ordering::Acquire) {
+        if SWEEPING.load(Ordering::Acquire) == 0 {
             return;
         }
-        let Some(sweep) = SWEEP.lock().clone() else {
+        let Some(sweep) = SWEEPS
+            .lock()
+            .iter()
+            .find(|sweep| descends_from(cancellation, &sweep.within))
+            .cloned()
+        else {
             return;
         };
-        if !descends_from(cancellation, &sweep.within) {
-            return;
-        }
         sweep.sites.lock().push(site);
         if sweep.seen.fetch_add(1, Ordering::Relaxed) + 1 == sweep.stop_at {
             *sweep.stopped_at.lock() = Some(site);
-            cancellation.cancel();
+            (sweep.at_stop)(cancellation);
         }
     }
 

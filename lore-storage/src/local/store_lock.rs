@@ -134,7 +134,10 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::fs::lock::FSLock;
+use lore_error_set::prelude::*;
 use parking_lot::Mutex;
 
 /// File carrying the store's epoch, inside the store directory.
@@ -244,13 +247,53 @@ pub enum Attempt {
     HeldElsewhere,
 }
 
+/// Why [`StoreLock::acquire_unless_cancelled`] took no lock: the call it serves was cancelled
+/// while it waited, or the I/O error of [`StoreLock::acquire`].
+#[error_set]
+pub enum StoreLockError {
+    Cancelled,
+}
+
 /// How an acquisition that has to take the flock treats another process holding it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Contention {
     /// Waits for it, as an operation that has to run now does.
     Wait,
-    /// Answers `None`, as work that can run another time does.
+    /// Waits for it as [`Self::Wait`] does, until the call it serves is cancelled.
+    WaitUnlessCancelled,
+    /// Answers [`Taken::Skipped`], as work that can run another time does.
     Skip,
+}
+
+impl Contention {
+    /// How the flock of a store directory this acquisition has just recreated is taken. A cancel
+    /// no longer stops the wait: the acquisition alone knows that it recreated the directory, and
+    /// has to take the flock to make the store stale.
+    fn in_recreated_directory(self) -> Self {
+        match self {
+            Self::WaitUnlessCancelled => Self::Wait,
+            Self::Wait | Self::Skip => self,
+        }
+    }
+}
+
+/// What a step of an acquisition that holds the gate came to.
+enum Taken<T> {
+    Acquired(T),
+    /// Another process holds the flock, under [`Contention::Skip`].
+    Skipped,
+    /// The call the acquisition serves was cancelled, under [`Contention::WaitUnlessCancelled`].
+    Cancelled,
+}
+
+impl<T> Taken<T> {
+    fn map<U>(self, map: impl FnOnce(T) -> U) -> Taken<U> {
+        match self {
+            Self::Acquired(taken) => Taken::Acquired(map(taken)),
+            Self::Skipped => Taken::Skipped,
+            Self::Cancelled => Taken::Cancelled,
+        }
+    }
 }
 
 /// The flock this process holds on a store directory, with the hold it took on the flock its lock
@@ -610,14 +653,67 @@ impl StoreLock {
         }
         // Boxed: the gate path is a small share of acquisitions, and carried inline its
         // state — the gate wait, the flock wait, the epoch I/O — would be part of the future
-        // of every operation that claims the store. An acquisition that waits never answers
-        // `None`; mapped rather than asserted.
-        Box::pin(async move {
+        // of every operation that claims the store. An acquisition that waits is never skipped
+        // or cancelled; mapped rather than asserted.
+        match Box::pin(async move {
             let gate = Arc::clone(&self.shared.gate).lock_owned().await;
             self.acquire_at_gate(gate, intent, Contention::Wait).await
         })
         .await?
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        {
+            Taken::Acquired(guard) => Ok(guard),
+            Taken::Skipped | Taken::Cancelled => {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            }
+        }
+    }
+
+    /// Takes the lock as [`Self::acquire`] does, unless the call the current task serves is
+    /// cancelled while it waits: for the gate, for files in use, for the lock this one is nested
+    /// in, or for the flock, but not for the flock of a directory it has recreated. A cancel leaves
+    /// the lock as an acquisition that was never made would.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreLockError::Cancelled`] at a cancel, and the I/O error of [`Self::acquire`] as
+    /// `Internal`.
+    pub async fn acquire_unless_cancelled(
+        self: &Arc<Self>,
+        intent: Intent,
+    ) -> Result<StoreGuard, StoreLockError> {
+        match self
+            .take_unless_cancelled(intent)
+            .await
+            .internal("Failed to acquire store lock")?
+        {
+            Taken::Acquired(guard) => Ok(guard),
+            Taken::Cancelled => Err(StoreLockError::from(Cancelled)),
+            Taken::Skipped => Err(StoreLockError::internal("Failed to acquire store lock")),
+        }
+    }
+
+    /// [`Self::acquire_unless_cancelled`], answering a cancel as [`Taken::Cancelled`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::acquire`].
+    async fn take_unless_cancelled(
+        self: &Arc<Self>,
+        intent: Intent,
+    ) -> std::io::Result<Taken<StoreGuard>> {
+        if let Some(guard) = self.try_join(intent) {
+            return Ok(Taken::Acquired(guard));
+        }
+        // Boxed, for the reason `acquire` gives.
+        Box::pin(async move {
+            let Ok(gate) = unless_cancelled(Arc::clone(&self.shared.gate).lock_owned()).await
+            else {
+                return Ok(Taken::Cancelled);
+            };
+            self.acquire_at_gate(gate, intent, Contention::WaitUnlessCancelled)
+                .await
+        })
+        .await
     }
 
     /// Takes the lock for work that can be put off, answering `None` rather than waiting
@@ -642,7 +738,12 @@ impl StoreLock {
             return Ok(None);
         };
         // Boxed, for the reason `acquire` gives.
-        Box::pin(self.acquire_at_gate(gate, intent, Contention::Skip)).await
+        Ok(
+            match Box::pin(self.acquire_at_gate(gate, intent, Contention::Skip)).await? {
+                Taken::Acquired(guard) => Some(guard),
+                Taken::Skipped | Taken::Cancelled => None,
+            },
+        )
     }
 
     /// Takes the lock for a holder that must exclude this process's own work on the store too,
@@ -669,8 +770,8 @@ impl StoreLock {
         // Boxed, for the reason `acquire` gives.
         Ok(
             match Box::pin(self.acquire_at_gate(gate, intent, Contention::Skip)).await? {
-                Some(guard) => Attempt::Acquired(guard),
-                None => Attempt::HeldElsewhere,
+                Taken::Acquired(guard) => Attempt::Acquired(guard),
+                Taken::Skipped | Taken::Cancelled => Attempt::HeldElsewhere,
             },
         )
     }
@@ -680,8 +781,9 @@ impl StoreLock {
     /// is taken after a hold on the flock its lock is nested in, which it keeps, so the two
     /// are taken in one order whichever lock a path reaches first.
     ///
-    /// `None` only under [`Contention::Skip`], when another process holds the flock or the
-    /// one its lock is nested in.
+    /// [`Taken::Skipped`] only under [`Contention::Skip`], when another process holds the flock
+    /// or the one its lock is nested in, and [`Taken::Cancelled`] only under
+    /// [`Contention::WaitUnlessCancelled`].
     ///
     /// # Errors
     ///
@@ -691,11 +793,11 @@ impl StoreLock {
         gate: tokio::sync::OwnedMutexGuard<()>,
         intent: Intent,
         contention: Contention,
-    ) -> std::io::Result<Option<StoreGuard>> {
+    ) -> std::io::Result<Taken<StoreGuard>> {
         // Re-checked under the gate: another task may have taken the flock, advanced
         // the epoch, or finished a refresh while this one waited.
         if let Some(guard) = self.try_join(intent) {
-            return Ok(Some(guard));
+            return Ok(Taken::Acquired(guard));
         }
 
         // **Observed and counted in under one lock.** `release_if_idle` fires only at
@@ -731,7 +833,15 @@ impl StoreLock {
             if stale && self.shared.state.lock().files_in_use() {
                 // Boxed: files in use are rare, and carried inline the wait would be part of
                 // every acquisition's future.
-                Box::pin(self.shared.await_files_idle()).await;
+                let idle = Box::pin(self.shared.await_files_idle());
+                match contention {
+                    Contention::WaitUnlessCancelled => {
+                        if unless_cancelled(idle).await.is_err() {
+                            return Ok(Taken::Cancelled);
+                        }
+                    }
+                    Contention::Wait | Contention::Skip => idle.await,
+                }
             }
             let gate = match advance {
                 // The current epoch is authoritative while the flock is held, so this
@@ -743,21 +853,30 @@ impl StoreLock {
             if stale {
                 guard.keep_gate(gate);
             }
-            return Ok(Some(guard));
+            return Ok(Taken::Acquired(guard));
         }
 
         let enclosing = match (self.shared.enclosing.get(), contention) {
             (None, _) => None,
             (Some(enclosing), Contention::Wait) => Some(enclosing.acquire(Intent::Read).await?),
+            (Some(enclosing), Contention::WaitUnlessCancelled) => {
+                match enclosing.take_unless_cancelled(Intent::Read).await? {
+                    Taken::Acquired(guard) => Some(guard),
+                    Taken::Skipped => return Ok(Taken::Skipped),
+                    Taken::Cancelled => return Ok(Taken::Cancelled),
+                }
+            }
             (Some(enclosing), Contention::Skip) => {
                 match enclosing.try_acquire(Intent::Read).await? {
                     Some(guard) => Some(guard),
-                    None => return Ok(None),
+                    None => return Ok(Taken::Skipped),
                 }
             }
         };
-        let Some((lock, recreated)) = self.shared.take_flock(contention).await? else {
-            return Ok(None);
+        let (lock, recreated) = match self.shared.take_flock(contention).await? {
+            Taken::Acquired(taken) => taken,
+            Taken::Skipped => return Ok(Taken::Skipped),
+            Taken::Cancelled => return Ok(Taken::Cancelled),
         };
         let held = Arc::new(Flock {
             lock: Some(lock),
@@ -794,7 +913,7 @@ impl StoreLock {
         if stale {
             guard.keep_gate(gate);
         }
-        Ok(Some(guard))
+        Ok(Taken::Acquired(guard))
     }
 
     /// Advances the epoch to `stamp` in a task of its own, see [`Self::record_advance`], and
@@ -1156,8 +1275,10 @@ impl PathLock {
     }
 
     /// Takes the flock, waiting for another process holding it as `contention` says, with
-    /// whether the store directory had to be recreated first. `None` only under
-    /// [`Contention::Skip`], when another process holds it.
+    /// whether the store directory had to be recreated first. [`Taken::Skipped`] only under
+    /// [`Contention::Skip`], when another process holds it, and [`Taken::Cancelled`] only under
+    /// [`Contention::WaitUnlessCancelled`], and then only where the directory was not recreated,
+    /// see [`Contention::in_recreated_directory`].
     ///
     /// **A store directory deleted since this process last held it is recreated**, as
     /// opening a store creates its directory: a store this process kept outlives the
@@ -1165,14 +1286,25 @@ impl PathLock {
     /// with the directory, and an absent epoch compares fresh against a store that observed
     /// none, so the acquisition makes a recreated directory stale and begins a new lifetime
     /// in it, whatever the store and every other process observed of its predecessor.
-    async fn take_flock(&self, contention: Contention) -> std::io::Result<Option<(FSLock, bool)>> {
-        let take = || async {
-            match contention {
-                Contention::Wait => FSLock::acquire_exact_path(&self.lock_path).await.map(Some),
-                Contention::Skip => FSLock::try_acquire_exact_path(&self.lock_path).await,
-            }
+    async fn take_flock(&self, contention: Contention) -> std::io::Result<Taken<(FSLock, bool)>> {
+        let take = |contention: Contention| async move {
+            Ok::<_, std::io::Error>(match contention {
+                Contention::Wait => {
+                    Taken::Acquired(FSLock::acquire_exact_path(&self.lock_path).await?)
+                }
+                Contention::WaitUnlessCancelled => {
+                    match unless_cancelled(FSLock::acquire_exact_path(&self.lock_path)).await {
+                        Ok(taken) => Taken::Acquired(taken?),
+                        Err(Cancelled) => Taken::Cancelled,
+                    }
+                }
+                Contention::Skip => match FSLock::try_acquire_exact_path(&self.lock_path).await? {
+                    Some(taken) => Taken::Acquired(taken),
+                    None => Taken::Skipped,
+                },
+            })
         };
-        match take().await {
+        match take(contention).await {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 // Boxed: a deleted directory is rare, and carried inline the recreation would
                 // be part of every acquisition's future.
@@ -1182,7 +1314,9 @@ impl PathLock {
                             .create_dir_all(directory)
                             .await?;
                     }
-                    Ok(take().await?.map(|held| (held, true)))
+                    Ok(take(contention.in_recreated_directory())
+                        .await?
+                        .map(|held| (held, true)))
                 })
                 .await
             }

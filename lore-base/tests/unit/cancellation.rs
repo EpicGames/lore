@@ -64,3 +64,123 @@ mod cancelled {
             .expect("the wait ends at once");
     }
 }
+
+mod unless_cancelled {
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use lore_base::cancellation::find_context_cancellation_with;
+    use lore_base::cancellation::no_cancel;
+    use lore_base::cancellation::unless_cancelled;
+    use lore_base::error::Cancelled;
+    use lore_base::runtime::LORE_CONTEXT;
+
+    use super::*;
+
+    /// The context of a call that `0` cancels.
+    struct Call(Cancellation);
+
+    /// Runs `work` as the call `cancellation` cancels.
+    fn on_call<F: Future>(cancellation: &Cancellation, work: F) -> impl Future<Output = F::Output> {
+        find_context_cancellation_with(|context| {
+            context.downcast_ref::<Call>().map(|call| &call.0)
+        });
+        LORE_CONTEXT.scope(Arc::new(Call(cancellation.clone())), work)
+    }
+
+    /// Whether `future` is still pending after one poll.
+    async fn is_pending<F: Future>(mut future: std::pin::Pin<&mut F>) -> bool {
+        std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
+    }
+
+    #[tokio::test]
+    async fn a_ready_wait_ends_with_its_output_on_a_cancelled_call() {
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        let output = on_call(&cancellation, unless_cancelled(std::future::ready(7))).await;
+        assert!(matches!(output, Ok(7)));
+    }
+
+    #[tokio::test]
+    async fn a_wait_pending_only_for_the_tasks_budget_ends_with_its_output_on_a_cancelled_call() {
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        let mutex = tokio::sync::Mutex::new(());
+        let acquired = on_call(&cancellation, async {
+            let mut waiting = pin!(unless_cancelled(mutex.lock()));
+            let pending = std::future::poll_fn(|cx| {
+                while pin!(tokio::task::coop::consume_budget())
+                    .poll(cx)
+                    .is_ready()
+                {}
+                Poll::Ready(waiting.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            (pending, waiting.await.is_ok())
+        })
+        .await;
+        assert_eq!(acquired, (true, true));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_a_wait_first_pending_while_the_tasks_budget_was_spent() {
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        let call = cancellation.clone();
+        let waiting = lore_base::lore_spawn!(async move {
+            on_call(&call, async {
+                std::future::poll_fn(|cx| {
+                    while tokio::task::coop::has_budget_remaining() {
+                        let _ = pin!(tokio::task::coop::consume_budget()).poll(cx);
+                    }
+                    Poll::Ready(())
+                })
+                .await;
+                unless_cancelled(std::future::pending::<()>()).await
+            })
+            .await
+        });
+        let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert!(matches!(ended, Ok(Ok(Err(Cancelled)))));
+    }
+
+    #[tokio::test]
+    async fn outside_a_call_that_can_be_cancelled_it_waits_for_its_wait() {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let mut waiting = pin!(unless_cancelled(receive));
+        assert!(is_pending(waiting.as_mut()).await);
+        send.send(3).expect("the wait receives");
+        assert!(matches!(waiting.await, Ok(Ok(3))));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_a_pending_wait() {
+        let cancellation = Cancellation::new();
+        let ended = on_call(&cancellation, async {
+            let mut waiting = pin!(unless_cancelled(std::future::pending::<()>()));
+            assert!(is_pending(waiting.as_mut()).await);
+            cancellation.cancel();
+            tokio::time::timeout(Duration::from_secs(5), waiting).await
+        })
+        .await;
+        assert!(matches!(ended, Ok(Err(Cancelled))));
+    }
+
+    #[tokio::test]
+    async fn a_no_cancel_guard_holds_the_cancel_back_until_it_is_dropped() {
+        let cancellation = Cancellation::new();
+        let ended = on_call(&cancellation, async {
+            let guard = no_cancel();
+            let mut waiting = pin!(unless_cancelled(std::future::pending::<()>()));
+            assert!(is_pending(waiting.as_mut()).await);
+            cancellation.cancel();
+            assert!(is_pending(waiting.as_mut()).await);
+            drop(guard);
+            tokio::time::timeout(Duration::from_secs(5), waiting).await
+        })
+        .await;
+        assert!(matches!(ended, Ok(Err(Cancelled))));
+    }
+}

@@ -73,6 +73,7 @@ use crate::Partition;
 use crate::TypedBytes;
 use crate::compress;
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::NotSupported;
 use crate::errors::PayloadNotFound;
 #[cfg(feature = "failure_generator")]
@@ -104,6 +105,7 @@ use crate::store_types::StoreObliterateStats;
 
 #[error_set]
 pub enum LocalImmutableStoreError {
+    Cancelled,
     NotSupported,
     PayloadNotFound,
 }
@@ -1905,13 +1907,9 @@ impl LocalImmutableStore {
             .map(|guard| Some(Claim::Held(guard)))
     }
 
-    /// Claims this store with `intent` and a counted guard of its own: for a span of use, as
-    /// [`crate::immutable_store::ImmutableStore::hold_for_command`] describes, or for a pass
-    /// whose guard has to keep the flock however long it runs.
-    ///
-    /// Always a counted guard, where [`Self::hold`] answers `None` inside a span: the
-    /// span is what the operations inside it rely on, so it must be held even when
-    /// another span already is.
+    /// Claims this store with `intent` and a counted guard of its own, for a pass or a task
+    /// whose guard has to keep the flock however long it runs. Always a counted guard, where
+    /// [`Self::hold`] answers `None` inside a span.
     ///
     /// # Errors
     ///
@@ -1927,6 +1925,28 @@ impl LocalImmutableStore {
             .acquire(intent)
             .await
             .internal("Failed to acquire store lock")?;
+        self.settle_claim(guard).await.map(Some)
+    }
+
+    /// Claims this store for a span of use, as
+    /// [`crate::immutable_store::ImmutableStore::hold_for_command`] describes, as [`Self::claim`]
+    /// does with read intent, unless the call the current task serves is cancelled while it waits,
+    /// see [`StoreLock::acquire_unless_cancelled`]. Always a counted guard: the span is what the
+    /// operations inside it rely on, so it is held even when another span already is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::hold`], and `Cancelled` at a cancel.
+    async fn claim_span(&self) -> Result<Option<StoreGuard>, crate::immutable_store::StoreError> {
+        let Some(lock) = self.lock.as_ref() else {
+            return Ok(None);
+        };
+        let guard = lock
+            .acquire_unless_cancelled(Intent::Read)
+            .await
+            .forward::<crate::immutable_store::StoreError>(
+            "Failed to claim the immutable store for a command",
+        )?;
         self.settle_claim(guard).await.map(Some)
     }
 
@@ -2343,7 +2363,9 @@ impl LocalImmutableStore {
     ///
     /// # Errors
     ///
-    /// [`LocalImmutableStoreError`] if the store cannot be claimed or read.
+    /// [`LocalImmutableStoreError`] if the store cannot be claimed or read, `Cancelled` where the
+    /// call the current task serves is cancelled while it waits for the claim, see
+    /// [`StoreLock::acquire_unless_cancelled`].
     pub async fn new_claimed(
         path: Option<PathBuf>,
         settings: ImmutableStoreSettings,
@@ -2406,9 +2428,11 @@ impl LocalImmutableStore {
         // under the flock, and returned to the caller.
         let mut opening = match lock.as_ref() {
             Some(lock) => Some(
-                lock.acquire(Intent::Read)
+                lock.acquire_unless_cancelled(Intent::Read)
                     .await
-                    .internal("Failed to acquire store lock")?,
+                    .forward::<LocalImmutableStoreError>(
+                        "Failed to claim the immutable store to open it",
+                    )?,
             ),
             None => None,
         };
@@ -5437,7 +5461,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
     async fn hold_for_command(self: Arc<Self>) -> Result<Option<StoreGuard>, StoreError> {
         // Read intent: this hold is for ordering, not for permission. The first write
         // inside the span advances the epoch then.
-        Ok(self.claim(Intent::Read).await?.map(StoreGuard::into_span))
+        Ok(self.claim_span().await?.map(StoreGuard::into_span))
     }
 
     fn try_join_claim(&self) -> Option<StoreGuard> {

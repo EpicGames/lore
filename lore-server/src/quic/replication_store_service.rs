@@ -55,6 +55,7 @@ impl From<&StoreError> for ReplicationServiceErrorCode {
             StoreError::SlowDown(_) => ReplicationServiceErrorCode::SlowDown,
             StoreError::Oversized(_) => ReplicationServiceErrorCode::Oversized,
             StoreError::NotFound(_)
+            | StoreError::Cancelled(_)
             | StoreError::Disconnected(_)
             | StoreError::NotAuthorized(_)
             | StoreError::NotAuthenticated(_)

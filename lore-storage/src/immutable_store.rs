@@ -18,6 +18,7 @@ use crate::FragmentReference;
 use crate::Partition;
 use crate::TypedBytes;
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::Maintenance;
 use crate::errors::NoRemote;
@@ -39,6 +40,7 @@ use crate::store_types::StoreObliterateStats;
 #[error_set(clone)]
 pub enum StoreError {
     AddressNotFound,
+    Cancelled,
     PayloadNotFound,
     SlowDown,
     Oversized,

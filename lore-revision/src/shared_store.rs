@@ -35,6 +35,7 @@ use crate::util::url::normalize_remote_url;
 
 #[error_set]
 pub enum SharedStoreError {
+    Cancelled,
     SharedStoreNotFound,
     AddressNotFound,
     Disconnected,

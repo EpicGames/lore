@@ -790,7 +790,9 @@ async fn completes_promptly(
 
 /// Takes the lock of the immutable store in the Lore directory of the instance at `root` through a
 /// lock file of the test's own, as another process takes it, once whatever holds it lets go.
-async fn hold_immutable_store_elsewhere(root: &std::path::Path) -> lore_base::fs::lock::FSLock {
+pub(crate) async fn hold_immutable_store_elsewhere(
+    root: &std::path::Path,
+) -> lore_base::fs::lock::FSLock {
     let lock = root.join(".lore").join("immutable").join("lock");
     tokio::time::timeout(
         std::time::Duration::from_secs(10),

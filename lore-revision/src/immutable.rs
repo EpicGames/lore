@@ -42,6 +42,7 @@ use crate::store::query_one;
 
 #[error_set]
 pub enum ImmutableError {
+    Cancelled,
     AddressNotFound,
     PayloadNotFound,
     Disconnected,

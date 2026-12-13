@@ -12461,7 +12461,14 @@ void lore_revision_amend_async(const struct lore_global_args_t *globals,
 
 // Retrieve metadata and delta information about a specific revision.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call, as `lore_cancel` describes, while it waits for another call or process
+// to let go of the instance or of one of its stores, before the next revision it walks back
+// through, the next round of the comparison of a branch's local and remote latest, or the next
+// change it reports, and the call completes with `LORE_ERROR_CODE_CANCELLED`. The reads of the
+// stores and the requests to the remote up to that point finish first, which bounds the time from
+// the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a local store an
+// earlier release created, which runs to its end. Events sent before the cancel are still
+// delivered. The call changes nothing a later call can observe, and neither does a cancel.
 //
 // # Events
 //
@@ -12490,7 +12497,14 @@ int32_t lore_revision_info(const struct lore_global_args_t *globals,
 
 // Asynchronous version of `lore_revision_info`.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call, as `lore_cancel` describes, while it waits for another call or process
+// to let go of the instance or of one of its stores, before the next revision it walks back
+// through, the next round of the comparison of a branch's local and remote latest, or the next
+// change it reports, and the call completes with `LORE_ERROR_CODE_CANCELLED`. The reads of the
+// stores and the requests to the remote up to that point finish first, which bounds the time from
+// the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a local store an
+// earlier release created, which runs to its end. Events sent before the cancel are still
+// delivered. The call changes nothing a later call can observe, and neither does a cancel.
 //
 // # Events
 //
@@ -14888,7 +14902,9 @@ lore_cancel_token_t lore_cancel_token_create(void);
 // cancelled stops at a point where stopping is safe, then delivers
 // `LORE_EVENT_COMPLETE` and `LORE_EVENT_END` as every call does. A call whose
 // reference says "This call does not take a cancel yet." runs to its end and
-// reports its own status.
+// reports its own status. A call relayed to the service process runs to its
+// end once relayed, and one whose token is cancelled before it starts still
+// completes at once with `LORE_ERROR_CODE_CANCELLED`.
 //
 // Callable from any thread, more than once, and from inside an event
 // callback. Not safe to call from a signal handler. Does nothing for zero, for

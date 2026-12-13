@@ -83,6 +83,8 @@ use crate::protocol::RemoteFuture;
 use crate::revision;
 use crate::revision::sync;
 use crate::revision::sync::SyncOptions;
+use crate::runtime::no_cancel;
+use crate::runtime::unless_cancelled;
 use crate::shared_store::get_shared_store_for_repo;
 use crate::shared_store::get_shared_store_path_for_repo;
 use crate::state;
@@ -2753,7 +2755,9 @@ fn records_location(config: &RepositoryConfig, in_memory: bool) -> RecordsLocati
 /// they wait for it instead. An exclusive caller waits for the holders alive when it comes; while
 /// it waits, a shared holder admits no more commands, which queue behind it at the gate.
 /// Concurrent first-time initializers are serialized per directory so only one thread calls into
-/// the OS flock for a given path at a time; others wait, then observe the cached entry.
+/// the OS flock for a given path at a time; others wait, then observe the cached entry. A caller
+/// stops with `Cancelled` where the call it serves is cancelled while it waits for another
+/// initializer or for the flock, and a shared caller also while it waits at the gate.
 ///
 /// A holder this call creates keeps the instance's modified-time records in the dot directory
 /// where `instance_records` is set. A cached holder keeps the choice it was created with.
@@ -2803,7 +2807,7 @@ pub(crate) async fn get_or_create_repository_lock(
         LockSharing::Shared => {
             let _waiting = Waiting::new(&gate.shared_waiting);
             LockAdmission::Shared {
-                _guard: gate.admission.clone().read_owned().await,
+                _guard: unless_cancelled(gate.admission.clone().read_owned()).await?,
                 exclusive_waiting: Arc::clone(&gate.exclusive_waiting),
             }
         }
@@ -2816,7 +2820,7 @@ pub(crate) async fn get_or_create_repository_lock(
     };
 
     // Serialize init attempts per directory so only one of them calls into the OS flock.
-    let _guard = gate.init.lock().await;
+    let _guard = unless_cancelled(gate.init.lock()).await?;
 
     // Re-check the cache: another task may have finished initializing while this caller waited at
     // the gate. A shared caller admitted at the gate joins any holder alive, whether or not a
@@ -2833,8 +2837,8 @@ pub(crate) async fn get_or_create_repository_lock(
 
     // The OS flock is taken with non-blocking attempts and async retries,
     // so a contended lock never stalls a runtime thread.
-    let lock = Box::pin(FSLock::acquire_directory_lock(dot_path.clone()))
-        .await
+    let lock = unless_cancelled(Box::pin(FSLock::acquire_directory_lock(dot_path.clone())))
+        .await?
         .internal("Failed to get exclusive access to repository")?;
 
     let records = if instance_records {
@@ -3229,7 +3233,9 @@ pub async fn try_hold_immutable_store(directory: &Path) -> ImmutableStoreHold {
 ///
 /// A caller keeps that claim until its own claim on the store has joined it, so the store is
 /// current at that claim rather than reloading what its opening read: see
-/// [`lore_storage::local::immutable_store::LocalImmutableStore::new_claimed`].
+/// [`lore_storage::local::immutable_store::LocalImmutableStore::new_claimed`]. A cancel of the call
+/// the current task serves stops an open that waits for another open of the store or for its
+/// claim.
 pub async fn create_immutable_store_at_path(
     path: PathBuf,
     create_options: ImmutableStoreCreateOptions,
@@ -3265,7 +3271,7 @@ pub async fn create_immutable_store_at_path(
         }
     };
 
-    let _guard = init_mutex.lock().await;
+    let _guard = unless_cancelled(init_mutex.lock()).await?;
 
     // Re-check the cache — another task may have finished while we waited.
     if let Some(store) = get_cached_immutable_store(&key) {
@@ -3378,7 +3384,7 @@ pub async fn create_mutable_store_at_path(
         }
     };
 
-    let _guard = init_mutex.lock().await;
+    let _guard = unless_cancelled(init_mutex.lock()).await?;
 
     // Re-check the cache — another task may have finished while we waited.
     if let Some(store) = get_cached_mutable_store(&key) {
@@ -3850,6 +3856,88 @@ async fn prepare_open_holding(
     })
 }
 
+/// Upgrades the mutable store of the instance in `dot_path`, opened as `mutable_store` beside
+/// `immutable_store`, to the current version, and opens it again to read back what the upgrade
+/// wrote. Answers the store read back and what `remote` resolved to, which the upgrade reads from.
+///
+/// Takes no cancel: the wait for the remote, the claims and the re-creates of the store run under
+/// a [`no_cancel`] guard, so the upgrade, once started, runs to its end. Boxed by its caller, as
+/// only a mutable store of an earlier version is upgraded.
+///
+/// **Claimed to write across the whole migration, before the live store is dropped.** The
+/// migration rewrites every bucket of every group through a store built by `for_migration`, which
+/// has no lock, so on its own it takes no claim and advances no epoch: another process holding
+/// state for this directory would read the same epoch before and after, and serve the buckets
+/// from before the migration, flushing them back over the migrated files if any were dirty. The
+/// claim is a write claim, so the epoch advances up front: a process that dies during the
+/// migration has already told every other that its state is stale. It marks nothing dirty, as the
+/// rewrite goes straight to disk. The flock belongs to the directory, not to a store object, so
+/// the claim outlives the drop of the live store, which gives the upgrade the data on disk to
+/// itself, and the store re-created afterwards joins it. It is released only once that store
+/// exists, so the directory is never unclaimed between the rewrite and the store that reads it
+/// back.
+///
+/// The store the upgrade runs on is built under that claim, so whether it still needs the upgrade
+/// is decided there: another process may have migrated it while this one waited for its claims.
+async fn upgrade_mutable_store(
+    config: &RepositoryConfig,
+    dot_path: &Path,
+    immutable_store: &Arc<dyn ImmutableStore>,
+    mutable_store: Arc<dyn MutableStore>,
+    remote: &Result<RemoteFuture, ProtocolError>,
+    repository: RepositoryId,
+) -> Result<
+    (
+        Arc<dyn MutableStore>,
+        Result<Arc<Connection>, ProtocolError>,
+    ),
+    RepositoryError,
+> {
+    let _no_cancel = no_cancel();
+    let resolved = match remote {
+        Ok(shared) => shared.clone().await,
+        Err(err) => Err(err.clone()),
+    };
+
+    lore_debug!("Upgrading local mutable store");
+
+    let migrating = {
+        let (store, _opening) =
+            create_client_mutable_store(config, dot_path, immutable_store.clone()).await?;
+        store
+            .hold_to_rewrite()
+            .await
+            .forward_any::<RepositoryError>("claiming the mutable store for its migration")?
+    };
+
+    drop(mutable_store);
+
+    let (upgrade_store, upgrade_opening) =
+        create_client_mutable_store(config, dot_path, immutable_store.clone()).await?;
+    if upgrade_store.needs_upgrade() {
+        let remote_conn = resolved.as_ref().ok().ok_or_else(|| {
+            RepositoryError::internal(
+                "Unable to upgrade local store to current client, need a connection to server",
+            )
+        })?;
+        crate::store::mutable::upgrade(
+            &upgrade_store,
+            immutable_store.clone(),
+            Some(remote_conn),
+            repository,
+        )
+        .await
+        .forward::<RepositoryError>("Failed to create local store")?;
+    }
+    drop((upgrade_store, upgrade_opening));
+
+    let (mutable_store, reopening) =
+        create_client_mutable_store(config, dot_path, immutable_store.clone()).await?;
+    drop((migrating, reopening));
+    lore_debug!("Upgraded local mutable store");
+    Ok((mutable_store as Arc<dyn MutableStore>, resolved))
+}
+
 /// [`PreparedOpen::finish`].
 ///
 /// Instance ID recovery and instance registration are boxed. They run only for
@@ -3957,91 +4045,19 @@ fn finish_open(
 
         // Resolve the remote eagerly only when we need it for the mutable store upgrade.
         // Otherwise keep it pending so local-only commands never block on the connect.
-        let resolved_remote_for_upgrade = if needs_upgrade {
-            match &remote {
-                Ok(shared) => Some(shared.clone().await),
-                Err(err) => Some(Err(err.clone())),
-            }
+        let (mutable_store, resolved_remote_for_upgrade) = if needs_upgrade {
+            let (mutable_store, resolved) = Box::pin(upgrade_mutable_store(
+                &config,
+                &dot_path,
+                &immutable_store,
+                mutable_store,
+                &remote,
+                repository,
+            ))
+            .await?;
+            (mutable_store, Some(resolved))
         } else {
-            None
-        };
-
-        // Deferred mutable store upgrade — requires remote connection.
-        // Drop all refs to the mutable store, run upgrade, then re-create to read back migrated data.
-        let mutable_store = if needs_upgrade {
-            lore_debug!("Upgrading local mutable store");
-
-            // **Claimed to write across the whole migration, before the live store is dropped.**
-            //
-            // The migration rewrites every bucket of every group through a store built by
-            // `for_migration`, whose `lock` is `None` — so on its own it takes no claim and
-            // advances no epoch. Any other process holding retained in-memory state for
-            // this directory would observe the same epoch before and after, read it as
-            // current, and serve pre-migration buckets — flushing them back over the
-            // migrated files if any were dirty.
-            //
-            // A write claim, so the epoch advances up front rather than at the end: a process
-            // that dies mid-migration has already told everyone its state is worthless. It
-            // marks nothing dirty, since the rewrite goes straight to disk and a command that
-            // only reads never flushes the mutable store to clear it. The claim outlives the
-            // `drop` below because the flock belongs to the directory rather than to a store
-            // object, so the store re-created afterwards joins the same one.
-            let migrating = {
-                let (store, _opening) = create_client_mutable_store(
-                    &config,
-                    dot_path.as_path(),
-                    immutable_store.clone(),
-                )
-                .await?;
-                store
-                    .hold_to_rewrite()
-                    .await
-                    .forward_any::<RepositoryError>(
-                        "claiming the mutable store for its migration",
-                    )?
-            };
-
-            // Drop existing mutable store so upgrade has sole ownership of on-disk data
-            drop(mutable_store);
-
-            // Create a temporary store just for the upgrade. Built under the claim above, so
-            // whether the store still needs it is decided again there: another process may have
-            // migrated it while this one waited for its claims, and then there is nothing to do
-            // and nothing to connect for.
-            let (upgrade_store, upgrade_opening) =
-                create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
-                    .await?;
-            if upgrade_store.needs_upgrade() {
-                let remote_conn = resolved_remote_for_upgrade
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .ok_or_else(|| {
-                    RepositoryError::internal(
-                        "Unable to upgrade local store to current client, need a connection to server",
-                    )
-                })?;
-                crate::store::mutable::upgrade(
-                    &upgrade_store,
-                    immutable_store.clone(),
-                    Some(remote_conn),
-                    repository,
-                )
-                .await
-                .forward::<RepositoryError>("Failed to create local store")?;
-            }
-            drop((upgrade_store, upgrade_opening));
-
-            // Re-create to read back the migrated data
-            let (mutable_store, reopening) =
-                create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
-                    .await?;
-            // Released only once the re-created store exists, so the directory is never
-            // unclaimed between the rewrite and the store that reads it back.
-            drop((migrating, reopening));
-            lore_debug!("Upgraded local mutable store");
-            mutable_store as Arc<dyn MutableStore>
-        } else {
-            mutable_store
+            (mutable_store, None)
         };
 
         // If the mutable store upgrade already forced resolution, we can use the resolved

@@ -3,7 +3,8 @@
 
 //! `revision info`: the repository it reads and the revision it reports there, and the pass of
 //! `revision info --delta` that lists the changes inside the links a revision moved, where a
-//! cancelled walk fails it rather than reading as a link whose changes cannot be read.
+//! cancelled walk fails it rather than reading as a link whose changes cannot be read, whatever
+//! failure the walk reports.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -41,6 +42,47 @@ use crate::branch::null_repository;
 use crate::branch::write_line;
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
+use crate::revision::resolve::cancelled_by;
+
+/// A context whose call has been cancelled.
+fn cancelled_execution() -> Arc<ExecutionContext> {
+    let cancellation = Cancellation::new();
+    cancellation.cancel();
+    cancelled_by(cancellation)
+}
+
+/// A pass that fails otherwise while its caller is cancelled, here as the first parent cannot be
+/// read, fails as cancelled, and otherwise leaves the changes unlisted.
+#[tokio::test]
+async fn a_walk_of_the_moved_links_failing_while_cancelled_fails_as_cancelled() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("Failed to create stores");
+            let repository = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let state = State::new();
+            state.set_parent_self(Hash::from([7; 32]));
+            let mounts = [RelativePath::new_from_initial_path("a").expect("valid path")];
+
+            let err = LORE_CONTEXT
+                .scope(
+                    cancelled_execution(),
+                    send_moved_link_deltas(&repository, None, &state, &mounts, None),
+                )
+                .await
+                .expect_err("a cancelled pass fails");
+            assert!(err.is_cancelled(), "{err:?}");
+
+            send_moved_link_deltas(&repository, None, &state, &mounts, None)
+                .await
+                .expect("a pass not cancelled leaves the changes unlisted");
+        })
+        .await;
+}
 
 /// The walk from a revision holding nothing to one holding a few files fails as cancelled when
 /// its caller is, and lists what it finds when it is not.
@@ -70,18 +112,9 @@ async fn a_cancelled_walk_of_the_moved_links_fails_as_cancelled() {
             }
             let mounts = [RelativePath::new_from_initial_path("a").expect("valid path")];
 
-            let cancellation = Cancellation::new();
-            cancellation.cancel();
-            let cancelled = Arc::new(
-                ExecutionContext::new_client(
-                    LoreGlobalArgs::default(),
-                    EventDispatcher::no_dispatch(),
-                )
-                .with_cancellation(cancellation),
-            );
             let err = LORE_CONTEXT
                 .scope(
-                    cancelled,
+                    cancelled_execution(),
                     send_moved_link_deltas(
                         &repository,
                         Some(parent.clone()),

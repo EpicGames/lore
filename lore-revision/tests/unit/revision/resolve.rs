@@ -3,13 +3,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use lore_base::cancellation::test_util::end_sweep;
+use lore_base::cancellation::test_util::start_sweep;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::BranchId;
 use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
+use lore_revision::interface::ExecutionContext;
+use lore_revision::interface::LoreGlobalArgs;
+use lore_revision::relay::EventDispatcher;
+use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::ResolveSearchLocation;
 use lore_revision::revision::resolve_boxed;
+use lore_revision::runtime::Cancellation;
 
 use crate::branch::write_line;
 use crate::helper::setup_test_execution;
@@ -235,12 +242,13 @@ async fn a_lookup_without_a_write_token_caches_the_page_states_locally() {
     assert_eq!(after, [true; 3]);
 }
 
-/// A branch's latest is the local one when the walk between the two latests fails: here the
-/// remote answers each revision list with the revision asked for alone, naming it as its own next
-/// page, which does not continue the line.
-#[tokio::test]
-async fn a_lookup_whose_walk_fails_falls_back_to_the_local_latest() {
-    let branch = BranchId::from([7; 16]);
+/// A remote of `branch` whose latest is a revision above the instance's base, that answers each
+/// revision list with the revision asked for alone, naming it as its own next page, which does not
+/// continue the line, and an instance whose local latest of `branch` is another revision above the
+/// base, which is returned.
+async fn latests_the_walk_cannot_compare(
+    branch: BranchId,
+) -> (Arc<RepositoryContext>, Arc<PagedRemote>, Hash) {
     let base_revision = remote_revision(1, Hash::default(), Hash::from([0xA0; 32])).await;
     let latest_revision = remote_revision(2, base_revision.signature, Hash::from([0xA0; 32])).await;
     let base = base_revision.signature;
@@ -255,7 +263,7 @@ async fn a_lookup_whose_walk_fails_falls_back_to_the_local_latest() {
             )
             .page(Anchor::Signature(base), vec![(1, base)], base),
     );
-    let (repository, writer) = client_and_writer(remote).await;
+    let (repository, writer) = client_and_writer(remote.clone()).await;
     let local_latest = write_line(&writer, base, 2, 1).await[0];
     let store = branch::store_latest(
         writer,
@@ -268,6 +276,14 @@ async fn a_lookup_whose_walk_fails_falls_back_to_the_local_latest() {
         .scope(setup_test_execution(), store)
         .await
         .expect("storing the local latest");
+    (repository, remote, local_latest)
+}
+
+/// A branch's latest is the local one when the walk between the two latests fails.
+#[tokio::test]
+async fn a_lookup_whose_walk_fails_falls_back_to_the_local_latest() {
+    let branch = BranchId::from([7; 16]);
+    let (repository, _remote, local_latest) = latests_the_walk_cannot_compare(branch).await;
 
     let lookup = resolve_boxed(
         repository,
@@ -283,4 +299,58 @@ async fn a_lookup_whose_walk_fails_falls_back_to_the_local_latest() {
     .expect("the local latest answers the lookup");
 
     assert_eq!(resolved, local_latest);
+}
+
+/// A context whose call `cancellation` cancels.
+pub(crate) fn cancelled_by(cancellation: Cancellation) -> Arc<ExecutionContext> {
+    Arc::new(
+        ExecutionContext::new_client(LoreGlobalArgs::default(), EventDispatcher::no_dispatch())
+            .with_cancellation(cancellation),
+    )
+}
+
+/// A cancelled lookup of a branch's latest fails as cancelled before the walk between the two
+/// latests asks the remote for a revision list, rather than answering the local latest.
+#[tokio::test]
+async fn a_cancelled_lookup_of_a_moved_latest_fails_as_cancelled() {
+    let branch = BranchId::from([7; 16]);
+    let (repository, remote, _local_latest) = latests_the_walk_cannot_compare(branch).await;
+    let cancellation = Cancellation::new();
+    cancellation.cancel();
+
+    let lookup = resolve_boxed(
+        repository,
+        format!("{branch}@latest"),
+        ResolveSearchLocation::RemoteOrLocal,
+    );
+    let err = LORE_CONTEXT
+        .scope(cancelled_by(cancellation), lookup)
+        .await
+        .expect_err("the lookup is cancelled");
+
+    assert!(err.is_cancelled(), "{err:?}");
+    assert_eq!(remote.lists(), 0, "the walk asks for no revision list");
+}
+
+/// A search by number cancelled while it walks back from the remote latest fails the lookup as
+/// cancelled, rather than reading as no revision there and searching again from the local latest:
+/// the lookup reaches no check past the one it is cancelled at.
+#[tokio::test]
+async fn a_search_by_number_cancelled_on_the_remote_latest_does_not_search_the_local_latest() {
+    let branch = BranchId::from([7; 16]);
+    let (repository, _remote, _local_latest) = latests_the_walk_cannot_compare(branch).await;
+    let cancellation = Cancellation::new();
+    let sweep = start_sweep(&cancellation, 1);
+
+    let lookup = resolve_boxed(
+        repository,
+        format!("{branch}@2"),
+        ResolveSearchLocation::RemoteOrLocal,
+    );
+    let resolved = LORE_CONTEXT.scope(cancelled_by(cancellation), lookup).await;
+    end_sweep(&sweep);
+
+    let err = resolved.expect_err("the lookup is cancelled");
+    assert!(err.is_cancelled(), "{err:?}");
+    assert_eq!(sweep.sites().len(), 1, "the lookup checks no further");
 }

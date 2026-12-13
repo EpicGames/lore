@@ -26,6 +26,7 @@ fn store_error_exhaustive_match() {
         match err {
             StoreError::AddressNotFound(_)
             | StoreError::PayloadNotFound(_)
+            | StoreError::Cancelled(_)
             | StoreError::SlowDown(_)
             | StoreError::Oversized(_)
             | StoreError::NotFound(_)

@@ -1,49 +1,66 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The sweep that stops a call at each place it can stop, applied to a function whose shared code
-//! already checks, armed only here.
+//! The sweep that stops a call that takes a cancel at each place it can stop, and the tests of the
+//! calls it covers.
 //!
-//! Each run cancels the call's own cancellation at its Nth check or wait, so every task of the
-//! call sees the cancel as in production. After each run the call has delivered `COMPLETE` then
-//! `END` once each, nothing after `END`, and the cancelled status only where the sweep stopped it.
-//! The process carries on after each stop, with no request to the remote, as the instance is
-//! offline: a status with scan, the same call made again unarmed, which reports what it reported
-//! before, a stage and commit of a changed file, a flush, and a close and an open of a storage
-//! handle on the instance each succeed.
+//! A call is swept by naming it as a [`Swept`]: how to run it with a token, the events it delivers
+//! run to its end, and where it checks. The sweep stops the call once at each site, a place in the
+//! code where it checks or waits, however often a run reaches it: each run cancels the call's own
+//! cancellation at the first hit of a site the sweep has not stopped it at, so every task of the
+//! call sees the cancel as in production. After each run the call has delivered the events it
+//! delivers run to its end up to where it stopped, then `COMPLETE` and `END` once each and nothing
+//! after `END`, and the cancelled status exactly where the sweep stopped it. The process carries
+//! on after each stop, with no request to the remote, as the instance is offline: a status with
+//! scan, the same call made again with no token, which reports what it reported before, a stage
+//! and commit of a changed file, a flush, and a close and an open of a storage handle on the
+//! instance each succeed.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::mem::Discriminant;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
-use lore::call::armed;
 use lore::interface::LoreArray;
 use lore::interface::LoreEventCallback;
 use lore::interface::LoreString;
 use lore::storage::handle::LoreStore;
 use lore_base::cancellation::test_util::end_sweep;
 use lore_base::cancellation::test_util::start_sweep;
+use lore_base::cancellation::test_util::start_sweep_with;
 use lore_base::error::Cancelled;
 use lore_base::test_util::TempDir;
 use lore_base::types::Hash;
 use lore_error_set::FfiError;
 use lore_revision::event::LoreEvent;
+use lore_revision::interface::LoreEventCallbackConfig;
 use lore_revision::interface::LoreGlobalArgs;
 
-/// How many times the sweep stops the call at each place it counted before it gives up on a place
-/// it never reached: the tasks of a call run on shared pools, so the order of their checks varies.
+use crate::call::test_support::recording_callback;
+use crate::call::test_support::without_log_lines;
+
+/// How many times the sweep tries to stop the call at a site it has not stopped it at before it
+/// gives up: the tasks of a call run on shared pools, so the order of their checks varies, and a
+/// run can stop at another site than the one aimed at.
 const PASSES: usize = 3;
 
 /// The events a call delivered, as they came.
 type Recorded = Arc<Mutex<Vec<LoreEvent>>>;
 
-fn recording() -> (Recorded, LoreEventCallback) {
-    let events: Recorded = Arc::default();
-    let sink = events.clone();
-    let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| {
-        sink.lock().unwrap().push(event.clone());
-    }));
-    (events, callback)
+/// Whether an event is of a kind a call delivers.
+type EventKind = fn(&LoreEvent) -> bool;
+
+/// A call the sweep stops.
+struct Swept<Call> {
+    /// Runs the call on the swept instance, carrying the token it is given.
+    call: Call,
+    /// The kinds of the events the call delivers run to its end, log lines aside, in order, up to
+    /// `COMPLETE`.
+    events: &'static [EventKind],
+    /// Each file the call checks or waits in, with how many times it does so there run to its end.
+    checks: &'static [(&'static str, usize)],
 }
 
 fn globals_at(root: &std::path::Path) -> LoreGlobalArgs {
@@ -108,66 +125,47 @@ async fn stage_and_commit(root: &std::path::Path, message: &str) {
     assert_eq!(committed, 0, "commit the files");
 }
 
-/// The kinds of the events other than log lines, in order.
-fn kinds(events: &[LoreEvent]) -> Vec<Discriminant<LoreEvent>> {
-    events
-        .iter()
-        .filter(|event| !matches!(event, LoreEvent::Log(_)))
-        .map(std::mem::discriminant)
-        .collect()
+/// Whether `events`, log lines aside, are of `kinds`, in order.
+fn of_kinds(events: &[&LoreEvent], kinds: &[EventKind]) -> bool {
+    events.len() == kinds.len() && events.iter().zip(kinds).all(|(event, kind)| kind(event))
 }
 
-/// The call the sweep stops: the information of the revision before `latest`, a revision
-/// signature, with its changes, which resolves the revision by walking back from `latest`. The
-/// call carries `token`.
-async fn revision_info(
-    root: &std::path::Path,
-    latest: Hash,
-    token: u32,
-    callback: LoreEventCallback,
-) -> i32 {
-    lore::revision::info(
-        globals_with_token(root, token),
-        lore::revision::LoreRevisionInfoArgs {
-            revision: format!("{latest}~1").into(),
-            delta: 1,
-            metadata: 1,
-            repository: Default::default(),
-        },
-        callback,
-    )
-    .await
+/// Whether `events` hold, log lines aside, the events of `kinds` up to some point, then
+/// `COMPLETE` and `END`.
+fn reports_up_to_a_stop(events: &[LoreEvent], kinds: &[EventKind]) -> bool {
+    let events = without_log_lines(events);
+    let reported = &events[..events.len().saturating_sub(2)];
+    reported.len() <= kinds.len() && of_kinds(reported, &kinds[..reported.len()])
 }
 
-/// The signature of the latest revision of the instance at `root`.
-async fn latest_revision(root: &std::path::Path) -> Hash {
-    let (events, callback) = recording();
-    let status = lore::revision::info(
-        globals_at(root),
-        lore::revision::LoreRevisionInfoArgs {
-            revision: LoreString::from_str("latest"),
-            delta: 0,
-            metadata: 0,
-            repository: Default::default(),
-        },
-        callback,
-    )
-    .await;
-    assert_eq!(status, 0, "the latest revision's information");
-    events
-        .lock()
-        .unwrap()
-        .iter()
-        .find_map(|event| match event {
-            LoreEvent::RevisionInfo(data) => Some(data.revision),
-            _ => None,
-        })
-        .expect("the call reports the revision")
+/// Whether `events` hold, log lines aside, the events of `kinds`, then `COMPLETE` and `END`.
+fn reports_to_the_end(events: &[LoreEvent], kinds: &[EventKind]) -> bool {
+    let events = without_log_lines(events);
+    events.len() == kinds.len() + 2 && of_kinds(&events[..kinds.len()], kinds)
+}
+
+/// How many of `sites` lie in each file, by its path with `/` between its parts.
+fn by_file(sites: &[&'static std::panic::Location<'static>]) -> BTreeMap<String, usize> {
+    let mut files = BTreeMap::new();
+    for site in sites {
+        *files.entry(site.file().replace('\\', "/")).or_default() += 1;
+    }
+    files
+}
+
+/// Each site of `sites`, the checks and waits a run counted in order, with the place among them of
+/// its first hit, counted from one.
+fn first_hits(sites: &[&'static std::panic::Location<'static>]) -> BTreeMap<String, usize> {
+    let mut first = BTreeMap::new();
+    for (index, site) in sites.iter().enumerate() {
+        first.entry(site.to_string()).or_insert(index + 1);
+    }
+    first
 }
 
 /// Opens a storage handle on the instance at `root`.
 async fn open_handle(root: &std::path::Path) -> LoreStore {
-    let (events, callback) = recording();
+    let (events, callback) = recording_callback();
     let status = lore::storage::open::open(
         globals_at(root),
         lore::storage::open::LoreStorageOpenArgs {
@@ -184,36 +182,20 @@ async fn open_handle(root: &std::path::Path) -> LoreStore {
     }
 }
 
-/// The read the process makes after a stop: the swept call, unarmed and with no token, which
-/// reports the kinds of events `expected` holds.
-async fn read_as_before(
+/// The calls the process makes after a stop, each of which succeeds: a status with scan, the swept
+/// call with no token, which reports what it reports run to its end, a stage and commit of a
+/// changed file, a flush, and a close of `handle` and an open of another, which is returned.
+/// `round` gives the changed file its content.
+async fn carry_on<Call, Fut>(
     root: &std::path::Path,
-    latest: Hash,
-    expected: &[Discriminant<LoreEvent>],
-) {
-    let (events, callback) = recording();
-    assert_eq!(
-        revision_info(root, latest, 0, callback).await,
-        0,
-        "the read"
-    );
-    assert_eq!(
-        kinds(&events.lock().unwrap()),
-        expected,
-        "the read after a stop reports what it reported before"
-    );
-}
-
-/// The calls the process makes after a stop, each of which succeeds: a status with scan, the read
-/// of [`read_as_before`], a stage and commit of a changed file, a flush, and a close of `handle`
-/// and an open of another, which is returned. `round` gives the changed file its content.
-async fn carry_on(
-    root: &std::path::Path,
-    latest: Hash,
-    expected: &[Discriminant<LoreEvent>],
+    swept: &Swept<Call>,
     handle: LoreStore,
     round: usize,
-) -> LoreStore {
+) -> LoreStore
+where
+    Call: Fn(u32, LoreEventCallback) -> Fut,
+    Fut: Future<Output = i32>,
+{
     let scanned = lore::repository::status(
         globals_at(root),
         lore::repository::LoreRepositoryStatusArgs {
@@ -230,7 +212,12 @@ async fn carry_on(
     )
     .await;
     assert_eq!(scanned, 0, "the status with scan");
-    read_as_before(root, latest, expected).await;
+    let (events, callback) = recording_callback();
+    assert_eq!((swept.call)(0, callback).await, 0, "the call with no token");
+    assert!(
+        reports_to_the_end(&events.lock().unwrap(), swept.events),
+        "the call after a stop reports what it reported before"
+    );
     std::fs::write(root.join("dir0/file0.txt"), format!("after stop {round}"))
         .expect("change a file");
     stage_and_commit(root, &format!("after stop {round}")).await;
@@ -269,63 +256,485 @@ fn assert_completed_once(events: &Recorded, status: i32) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_sweep_stops_an_armed_call_at_each_of_its_checks() {
-    let root = TempDir::new("lore-check-sweep-");
-    instance_with_changes(root.path()).await;
-    let latest = latest_revision(root.path()).await;
-
-    let (events, callback) = recording();
-    let baseline = revision_info(root.path(), latest, 0, callback).await;
-    assert_eq!(baseline, 0, "the call succeeds");
-    let baseline_kinds = kinds(&events.lock().unwrap());
+/// Sweeps `swept`, a successful call on the instance at `root`: counts its checks and waits run to
+/// its end, then stops it once at each site they lie at, and after each stop carries on as
+/// [`carry_on`] does.
+async fn sweep<Call, Fut>(root: &std::path::Path, swept: Swept<Call>)
+where
+    Call: Fn(u32, LoreEventCallback) -> Fut,
+    Fut: Future<Output = i32>,
+{
+    let (events, callback) = recording_callback();
+    assert_eq!((swept.call)(0, callback).await, 0, "the call succeeds");
+    assert!(
+        reports_to_the_end(&events.lock().unwrap(), swept.events),
+        "the call reports its events"
+    );
 
     let token = lore::cancel::create();
-    let swept = lore::cancel::find(token).expect("the token exists");
-    let counting = start_sweep(&swept, 0);
-    let (events, callback) = recording();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    assert_eq!((swept.call)(token, callback).await, 0);
+    end_sweep(&counting);
+    assert_completed_once(&events, 0);
+    let counted = counting.sites();
     assert_eq!(
-        armed(revision_info(root.path(), latest, token, callback)).await,
-        baseline
+        by_file(&counted),
+        swept
+            .checks
+            .iter()
+            .map(|&(file, count)| (file.to_string(), count))
+            .collect(),
+        "the call checks where it is documented to"
     );
-    end_sweep();
-    assert_completed_once(&events, baseline);
-    let counted = counting.sites().len();
-    let sites: BTreeSet<String> = counting.sites().iter().map(ToString::to_string).collect();
-    assert!(counted > 0, "the armed call reaches checks in shared code");
+    let first_hits = first_hits(&counted);
 
-    let mut handle = open_handle(root.path()).await;
+    let mut handle = open_handle(root).await;
     let mut stopped = BTreeSet::new();
     let mut round = 0;
     for _ in 0..PASSES {
-        for stop_at in 1..=counted {
-            let sweep = start_sweep(&swept, stop_at);
-            let (events, callback) = recording();
-            let status = armed(revision_info(root.path(), latest, token, callback)).await;
-            end_sweep();
-            match sweep.stopped_at() {
-                Some(site) => {
-                    stopped.insert(site.to_string());
-                    assert!(
-                        status == Cancelled.ffi_code() || status == baseline,
-                        "stopped at {site}, the call reports {status}"
-                    );
-                }
-                None => assert_eq!(
-                    status, baseline,
-                    "a call not stopped reports its own status"
-                ),
+        for (site, &stop_at) in &first_hits {
+            if stopped.contains(site) {
+                continue;
             }
+            let sweep = start_sweep(&within, stop_at);
+            let (events, callback) = recording_callback();
+            let status = (swept.call)(token, callback).await;
+            end_sweep(&sweep);
             assert_completed_once(&events, status);
-            handle = carry_on(root.path(), latest, &baseline_kinds, handle, round).await;
+            if let Some(site) = sweep.stopped_at() {
+                stopped.insert(site.to_string());
+                assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
+                assert!(
+                    reports_up_to_a_stop(&events.lock().unwrap(), swept.events),
+                    "a stopped call delivers the events it produced"
+                );
+            } else {
+                assert_eq!(status, 0, "a call not stopped reports its own status");
+                assert!(
+                    reports_to_the_end(&events.lock().unwrap(), swept.events),
+                    "a call not stopped delivers its events"
+                );
+            }
+            handle = carry_on(root, &swept, handle, round).await;
             round += 1;
         }
-        if stopped.is_superset(&sites) {
+        if stopped.len() == first_hits.len() {
             break;
         }
     }
     crate::revision_graph::support::close_handle(handle).await;
     lore::cancel::destroy(token);
-    let never: Vec<_> = sites.difference(&stopped).collect();
+    let never: Vec<_> = first_hits
+        .keys()
+        .filter(|site| !stopped.contains(*site))
+        .collect();
     assert!(never.is_empty(), "never stopped at {never:#?}");
+}
+
+fn revision_info_event(event: &LoreEvent) -> bool {
+    matches!(event, LoreEvent::RevisionInfo(_))
+}
+
+fn metadata_event(event: &LoreEvent) -> bool {
+    matches!(event, LoreEvent::Metadata(_))
+}
+
+fn delta_event(event: &LoreEvent) -> bool {
+    matches!(event, LoreEvent::RevisionInfoDelta(_))
+}
+
+/// The arguments of the revision info call the tests make: the revision before `latest`, a
+/// revision signature, with its changes, which resolves the revision by walking back from `latest`.
+fn revision_info_args(latest: Hash) -> lore::revision::LoreRevisionInfoArgs {
+    lore::revision::LoreRevisionInfoArgs {
+        revision: format!("{latest}~1").into(),
+        delta: 1,
+        metadata: 1,
+        repository: Default::default(),
+    }
+}
+
+/// The events of the revision info call of [`revision_info_args`] on the instance of
+/// [`instance_with_changes`]: the revision, its three metadata entries, and its eight changes, the
+/// four files and their directories.
+const REVISION_INFO_EVENTS: &[EventKind] = &[
+    revision_info_event,
+    metadata_event,
+    metadata_event,
+    metadata_event,
+    delta_event,
+    delta_event,
+    delta_event,
+    delta_event,
+    delta_event,
+    delta_event,
+    delta_event,
+    delta_event,
+];
+
+/// The changes [`REVISION_INFO_EVENTS`] holds.
+const REVISION_INFO_CHANGES: usize = 8;
+
+/// Where the revision info call of [`REVISION_INFO_EVENTS`] checks: once in the walk back from
+/// `latest`, and once before each change.
+const REVISION_INFO_CHECKS: &[(&str, usize)] = &[
+    ("lore-revision/src/revision.rs", 1),
+    ("lore-revision/src/revision/info.rs", REVISION_INFO_CHANGES),
+];
+
+/// The signature of the latest revision of the instance at `root`.
+async fn latest_revision(root: &std::path::Path) -> Hash {
+    let (events, callback) = recording_callback();
+    let status = lore::revision::info(
+        globals_at(root),
+        lore::revision::LoreRevisionInfoArgs {
+            revision: LoreString::from_str("latest"),
+            delta: 0,
+            metadata: 0,
+            repository: Default::default(),
+        },
+        callback,
+    )
+    .await;
+    assert_eq!(status, 0, "the latest revision's information");
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            LoreEvent::RevisionInfo(data) => Some(data.revision),
+            _ => None,
+        })
+        .expect("the call reports the revision")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_revision_info_at_each_of_its_checks() {
+    let root = TempDir::new("lore-check-sweep-revision-info-");
+    instance_with_changes(root.path()).await;
+    let latest = latest_revision(root.path()).await;
+    let swept = Swept {
+        call: |token, callback| {
+            lore::revision::info(
+                globals_with_token(root.path(), token),
+                revision_info_args(latest),
+                callback,
+            )
+        },
+        events: REVISION_INFO_EVENTS,
+        checks: REVISION_INFO_CHECKS,
+    };
+    sweep(root.path(), swept).await;
+}
+
+/// An instance of [`instance_with_changes`], made on the library's runtime for a test that calls
+/// the C API, with its latest revision.
+fn instance_for_the_c_api(prefix: &str) -> (TempDir, Hash) {
+    let root = TempDir::new(prefix);
+    let latest = lore::runtime().block_on(async {
+        instance_with_changes(root.path()).await;
+        latest_revision(root.path()).await
+    });
+    (root, latest)
+}
+
+/// The call parks at its first check, where the test cancels its token from its own thread. The
+/// call's thread reports its status on the channel the check reports on, so a call that never
+/// reaches a check fails the test rather than leaving it waiting.
+#[test]
+fn revision_info_cancelled_from_another_thread_while_it_runs_completes_as_cancelled() {
+    let (root, latest) = instance_for_the_c_api("lore-check-sweep-revision-info-c-");
+    let token = lore::interface::lore_cancel_token_create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let (reports, reported) = std::sync::mpsc::channel::<Option<i32>>();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    let resumed = Mutex::new(resumed);
+    let at_check = reports.clone();
+    let parked = start_sweep_with(&within, 1, move |_| {
+        at_check.send(None).expect("the test waits");
+        resumed.lock().unwrap().recv().expect("the test resumes");
+    });
+    let globals = globals_with_token(root.path(), token);
+    let call = std::thread::spawn(move || {
+        let status = lore::interface::lore_revision_info(
+            &globals,
+            &revision_info_args(latest),
+            LoreEventCallbackConfig {
+                user_context: 0,
+                func: None,
+            },
+        );
+        reports.send(Some(status)).expect("the test waits");
+    });
+    let first = reported.recv().expect("the call reports");
+    end_sweep(&parked);
+    assert_eq!(first, None, "the call reaches a check");
+    lore::interface::lore_cancel(token);
+    resume.send(()).expect("the call waits");
+    let status = reported.recv().expect("the call returns");
+    call.join().expect("the call's thread ends");
+    lore::interface::lore_cancel_token_destroy(token);
+    assert_eq!(status, Some(Cancelled.ffi_code()));
+}
+
+/// The token [`cancel_at_the_last_change`] cancels.
+static CANCELLED_AFTER_REPORTING: AtomicU32 = AtomicU32::new(0);
+/// The changes the call is still to report, of which [`cancel_at_the_last_change`] cancels at
+/// the last.
+static CHANGES_TO_REPORT: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn cancel_at_the_last_change(event: &LoreEvent, _user_context: u64) {
+    if delta_event(event) && CHANGES_TO_REPORT.fetch_sub(1, Ordering::AcqRel) == 1 {
+        lore::interface::lore_cancel(CANCELLED_AFTER_REPORTING.load(Ordering::Acquire));
+    }
+}
+
+/// The call sends its last change after its last check, so a cancel from the callback that
+/// receives it arrives once the work is done.
+#[test]
+fn a_cancel_after_revision_info_reported_its_changes_leaves_its_own_status() {
+    let (root, latest) = instance_for_the_c_api("lore-check-sweep-revision-info-done-");
+    let token = lore::interface::lore_cancel_token_create();
+    CANCELLED_AFTER_REPORTING.store(token, Ordering::Release);
+    CHANGES_TO_REPORT.store(REVISION_INFO_CHANGES, Ordering::Release);
+    let status = lore::interface::lore_revision_info(
+        &globals_with_token(root.path(), token),
+        &revision_info_args(latest),
+        LoreEventCallbackConfig {
+            user_context: 0,
+            func: Some(cancel_at_the_last_change),
+        },
+    );
+    assert_eq!(CHANGES_TO_REPORT.load(Ordering::Acquire), 0, "every change");
+    assert!(
+        lore::cancel::find(token).is_some_and(|cancellation| cancellation.is_cancelled()),
+        "the token is cancelled"
+    );
+    lore::interface::lore_cancel_token_destroy(token);
+    assert_eq!(status, 0);
+}
+
+/// The status `call` completes with, which it does within ten seconds.
+async fn within_ten_seconds(call: tokio::task::JoinHandle<i32>) -> i32 {
+    tokio::time::timeout(std::time::Duration::from_secs(10), call)
+        .await
+        .expect("the call completes")
+        .expect("joins")
+}
+
+/// Waits for `condition` for up to ten seconds, answering whether it came to hold.
+async fn until(mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !condition() {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    true
+}
+
+/// A call of `token` held where the sweep of its token found it waiting, at the first check or
+/// wait that waits, until the test cancels it.
+struct Queued {
+    sweep: Arc<lore_base::cancellation::test_util::Sweep>,
+    call: Arc<Mutex<Option<lore_revision::runtime::Cancellation>>>,
+    reached: Arc<tokio::sync::Notify>,
+}
+
+impl Queued {
+    /// Starts the sweep over the calls of `token`, before the call starts.
+    fn sweep(token: u32) -> Self {
+        let within = lore::cancel::find(token).expect("the token exists");
+        let call = Arc::new(Mutex::new(None));
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let (at, notify) = (call.clone(), reached.clone());
+        let sweep = start_sweep_with(&within, 1, move |cancellation| {
+            *at.lock().unwrap() = Some(cancellation.clone());
+            notify.notify_one();
+        });
+        Self {
+            sweep,
+            call,
+            reached,
+        }
+    }
+
+    /// Waits until the call waits, for up to ten seconds.
+    async fn waiting(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.reached.notified())
+            .await
+            .expect("the call waits");
+    }
+
+    /// Cancels the call, which waits, and ends the sweep, answering the file it waits in.
+    fn cancel(self) -> String {
+        self.call
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the sweep found the call")
+            .cancel();
+        end_sweep(&self.sweep);
+        self.sweep
+            .stopped_at()
+            .expect("the call waits")
+            .file()
+            .replace('\\', "/")
+    }
+}
+
+/// Asserts what holds for a revision info call of `token`, cancelled while it waits, recorded in
+/// `cancelled`, once whatever it waited for is released: `COMPLETE` once, with the cancelled
+/// status, and `END` once, and `without_token`, the same call made with no token that waited
+/// beside it, then succeeds, as do the call with `token` and a stage and commit.
+async fn assert_carries_on_after_a_cancelled_wait(
+    root: &std::path::Path,
+    latest: Hash,
+    token: u32,
+    cancelled: &Recorded,
+    without_token: (tokio::task::JoinHandle<i32>, Recorded),
+) {
+    assert_completed_once(cancelled, Cancelled.ffi_code());
+    let (waited, events) = without_token;
+    assert_eq!(waited.await.expect("joins"), 0, "the call with no token");
+    assert!(reports_to_the_end(
+        &events.lock().unwrap(),
+        REVISION_INFO_EVENTS
+    ));
+    let (events, callback) = recording_callback();
+    let again = lore::revision::info(
+        globals_with_token(root, token),
+        revision_info_args(latest),
+        callback,
+    )
+    .await;
+    assert_eq!(again, 0, "the same call");
+    assert!(reports_to_the_end(
+        &events.lock().unwrap(),
+        REVISION_INFO_EVENTS
+    ));
+    std::fs::write(root.join("dir0/file0.txt"), "after a cancelled wait").expect("change a file");
+    stage_and_commit(root, "after a cancelled wait").await;
+}
+
+/// Starts a revision info call on the instance at `root`, carrying `token`, and answers it with
+/// the events it delivers.
+fn start_revision_info(
+    root: &std::path::Path,
+    latest: Hash,
+    token: u32,
+) -> (tokio::task::JoinHandle<i32>, Recorded) {
+    let (events, callback) = recording_callback();
+    let globals = globals_with_token(root, token);
+    let call = lore_base::lore_spawn!(lore::revision::info(
+        globals,
+        revision_info_args(latest),
+        callback
+    ));
+    (call, events)
+}
+
+/// A revision info call queued behind a command that holds the instance alone stops at a cancel,
+/// and leaves that command and a call with no token queued beside it to go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revision_info_queued_behind_a_command_holding_the_instance_alone_stops_at_a_cancel() {
+    let root = TempDir::new("lore-cancel-queued-exclusive-");
+    instance_with_changes(root.path()).await;
+    let latest = latest_revision(root.path()).await;
+    let dot_path = root.path().join(".lore");
+    let (started, holding) = tokio::sync::oneshot::channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let holder = {
+        let (globals, release) = (globals_at(root.path()), release.clone());
+        lore_base::lore_spawn!(lore::call::repository_call_exclusive_planned(
+            globals,
+            None,
+            (),
+            "holder",
+            |_repository, ()| async {
+                Ok::<_, lore_revision::repository::RepositoryError>(Some(()))
+            },
+            async move |_repository, _token, _plan: &()| {
+                let _ = started.send(());
+                release.notified().await;
+                Ok::<(), lore_revision::repository::RepositoryError>(())
+            },
+            |()| async {},
+        ))
+    };
+    holding.await.expect("the command holds the instance alone");
+
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let (cancelled, cancelled_events) = start_revision_info(root.path(), latest, token);
+    queued.waiting().await;
+    let without_token = start_revision_info(root.path(), latest, 0);
+    assert!(until(|| lore_revision::repository::shared_callers_waiting(&dot_path) == 2).await);
+    assert!(queued.cancel().ends_with("lore-revision/src/repository.rs"));
+    assert_eq!(within_ten_seconds(cancelled).await, Cancelled.ffi_code());
+
+    assert_eq!(
+        lore_revision::repository::shared_callers_waiting(&dot_path),
+        1
+    );
+    assert!(!without_token.0.is_finished() && !holder.is_finished());
+    release.notify_one();
+    assert_eq!(holder.await.expect("joins"), 0, "the holder");
+    assert_carries_on_after_a_cancelled_wait(
+        root.path(),
+        latest,
+        token,
+        &cancelled_events,
+        without_token,
+    )
+    .await;
+    lore::cancel::destroy(token);
+}
+
+/// A revision info call queued behind a store lock another process holds stops at a cancel, and
+/// leaves that process's hold and a call with no token queued behind it to go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revision_info_queued_behind_a_store_another_process_holds_stops_at_a_cancel() {
+    let root = TempDir::new("lore-cancel-queued-store-");
+    instance_with_changes(root.path()).await;
+    let latest = latest_revision(root.path()).await;
+    let store_directory = root.path().join(".lore").join("immutable");
+    let store = lore_storage::local::store_lock::StoreLock::new(&store_directory, false)
+        .expect("the store's lock");
+    let elsewhere = crate::call::hold_immutable_store_elsewhere(root.path()).await;
+
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let (cancelled, cancelled_events) = start_revision_info(root.path(), latest, token);
+    queued.waiting().await;
+    let without_token = start_revision_info(root.path(), latest, 0);
+    assert!(
+        queued
+            .cancel()
+            .ends_with("lore-storage/src/local/store_lock.rs")
+    );
+    assert_eq!(within_ten_seconds(cancelled).await, Cancelled.ffi_code());
+
+    assert!(until(|| store.gate_is_taken()).await);
+    assert!(!without_token.0.is_finished());
+    assert!(
+        lore_base::fs::lock::FSLock::try_acquire_exact_path(&store_directory.join("lock"))
+            .await
+            .expect("looks at the flock")
+            .is_none(),
+        "the other process keeps the store"
+    );
+    drop(elsewhere);
+    assert_carries_on_after_a_cancelled_wait(
+        root.path(),
+        latest,
+        token,
+        &cancelled_events,
+        without_token,
+    )
+    .await;
+    lore::cancel::destroy(token);
 }

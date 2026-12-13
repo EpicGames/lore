@@ -8,7 +8,6 @@ use std::sync::Arc;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::repository::*;
 use lore_storage::ImmutableStore;
-#[cfg(unix)]
 use lore_storage::local::immutable_store::ImmutableStoreCreateOptions;
 
 use crate::fs::filesystem_provider::setup_test_execution;
@@ -501,4 +500,138 @@ async fn a_prepared_open_names_the_shared_store_the_config_names() {
             drop(hold);
         })
         .await;
+}
+
+/// Runs `work` as a call that its own cancellation cancels, with a sweep that cancels it at its
+/// first check or wait that waits, and answers its output, bounded by ten seconds, with where the
+/// sweep counted a check or wait.
+async fn cancelled_at_its_first_wait<F: std::future::Future>(
+    work: F,
+) -> (F::Output, Vec<&'static std::panic::Location<'static>>) {
+    use lore_base::cancellation::test_util;
+
+    let cancellation = lore_revision::runtime::Cancellation::new();
+    let sweep = test_util::start_sweep(&cancellation, 1);
+    let execution = lore_revision::interface::ExecutionContext::new_client_with_user_id(
+        lore_revision::interface::LoreGlobalArgs::default(),
+        lore_revision::relay::EventDispatcher::no_dispatch(),
+        "test-user".to_string(),
+    )
+    .with_cancellation(cancellation);
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        LORE_CONTEXT.scope(Arc::new(execution), work),
+    )
+    .await
+    .expect("the cancel ends the wait");
+    test_util::end_sweep(&sweep);
+    (output, sweep.sites())
+}
+
+/// Whether `opened` failed as cancelled at a wait in `repository.rs`, the only check or wait in
+/// `sites`.
+fn cancelled_at_one_wait<T>(
+    opened: &Result<T, RepositoryError>,
+    sites: &[&'static std::panic::Location<'static>],
+) -> bool {
+    matches!(opened, Err(RepositoryError::Cancelled(_)))
+        && matches!(sites, [site] if site.file().ends_with("repository.rs"))
+}
+
+/// **A cancel stops a shared caller waiting for another caller to take the repository flock**, and
+/// the lock is then taken as before.
+#[tokio::test]
+async fn a_cancel_stops_a_caller_waiting_for_another_to_take_the_repository_flock() {
+    let root = lore_base::test_util::TempDir::new("lore-repo-lock-cancel-init-");
+    let dot_path = lock_directory(&root);
+    let elsewhere = lore_base::fs::lock::FSLock::acquire_directory_lock(&dot_path)
+        .await
+        .expect("another process takes the repository flock");
+    let mut taking = std::pin::pin!(shared(&dot_path));
+    assert!(futures::poll!(taking.as_mut()).is_pending());
+
+    let (opened, sites) = cancelled_at_its_first_wait(shared(&dot_path)).await;
+    assert!(cancelled_at_one_wait(&opened, &sites), "{sites:?}");
+
+    drop(elsewhere);
+    let (held, _) = taking.await.expect("takes the lock");
+    let (joined, _) = shared(&dot_path).await.expect("joins the lock");
+    assert!(Arc::ptr_eq(&held, &joined));
+}
+
+/// **A cancel stops a shared caller waiting for the repository flock** another process holds, and
+/// the lock is then taken as before.
+#[tokio::test]
+async fn a_cancel_stops_a_caller_waiting_for_the_repository_flock() {
+    let root = lore_base::test_util::TempDir::new("lore-repo-lock-cancel-flock-");
+    let dot_path = lock_directory(&root);
+    let elsewhere = lore_base::fs::lock::FSLock::acquire_directory_lock(&dot_path)
+        .await
+        .expect("another process takes the repository flock");
+
+    let (opened, sites) = cancelled_at_its_first_wait(shared(&dot_path)).await;
+    assert!(cancelled_at_one_wait(&opened, &sites), "{sites:?}");
+
+    drop(elsewhere);
+    shared(&dot_path).await.expect("takes the lock");
+}
+
+/// **A cancel stops an open of the immutable store waiting for another open of it**, which waits
+/// for the store's flock another process holds, and the store then opens as before.
+#[tokio::test]
+async fn a_cancel_stops_an_open_waiting_for_another_open_of_the_immutable_store() {
+    let root = lore_base::test_util::TempDir::new("lore-store-open-cancel-immutable-");
+    let store = root.path().join("immutable");
+    std::fs::create_dir_all(&store).expect("store directory");
+    let elsewhere = take_elsewhere(&store)
+        .await
+        .expect("takes the store's flock");
+    let open = || {
+        create_immutable_store_at_path(
+            root.path().to_path_buf(),
+            ImmutableStoreCreateOptions::none(),
+            false,
+        )
+    };
+    let mut opening = std::pin::pin!(open());
+    assert!(futures::poll!(opening.as_mut()).is_pending());
+
+    let (opened, sites) = cancelled_at_its_first_wait(open()).await;
+    assert!(cancelled_at_one_wait(&opened, &sites), "{sites:?}");
+
+    drop(elsewhere);
+    let (first, _) = opening.await.expect("opens");
+    let (again, _) = open().await.expect("opens");
+    assert!(Arc::ptr_eq(&first, &again));
+}
+
+/// **A cancel stops an open of the mutable store waiting for another open of it**, which waits for
+/// the store's flock another process holds, and the store then opens as before.
+#[tokio::test]
+async fn a_cancel_stops_an_open_waiting_for_another_open_of_the_mutable_store() {
+    let root = lore_base::test_util::TempDir::new("lore-store-open-cancel-mutable-");
+    let (immutable, opening) = create_immutable_store_at_path(
+        root.path().to_path_buf(),
+        ImmutableStoreCreateOptions::none(),
+        false,
+    )
+    .await
+    .expect("opens the immutable store");
+    drop(opening);
+    let store = root.path().join("mutable");
+    std::fs::create_dir_all(&store).expect("store directory");
+    let elsewhere = take_elsewhere(&store)
+        .await
+        .expect("takes the store's flock");
+    let open = || create_mutable_store_at_path(root.path().to_path_buf(), immutable.clone());
+    let mut opening = std::pin::pin!(open());
+    assert!(futures::poll!(opening.as_mut()).is_pending());
+
+    let (opened, sites) = cancelled_at_its_first_wait(open()).await;
+    assert!(cancelled_at_one_wait(&opened, &sites), "{sites:?}");
+
+    drop(elsewhere);
+    let (first, _) = opening.await.expect("opens");
+    let (again, _) = open().await.expect("opens");
+    assert!(Arc::ptr_eq(&first, &again));
 }

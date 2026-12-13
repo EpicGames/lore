@@ -8,6 +8,7 @@ pub use lore_base::cancellation::NoCancel;
 pub use lore_base::cancellation::check_cancelled;
 pub use lore_base::cancellation::current_cancellation;
 pub use lore_base::cancellation::no_cancel;
+pub use lore_base::cancellation::unless_cancelled;
 pub use lore_base::runtime::LORE_CONTEXT;
 pub use lore_base::runtime::runtime;
 

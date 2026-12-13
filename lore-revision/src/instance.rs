@@ -23,6 +23,7 @@ use zerocopy::IntoBytes;
 
 use crate::anchor::AnchorError;
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::FileNotFound;
 use crate::errors::InvalidArguments;
@@ -1341,6 +1342,7 @@ pub async fn delete_staged_anchor(repository: &Arc<RepositoryContext>) -> Result
 /// and the key that names it in the mutable store.
 #[error_set]
 pub enum InstanceRegistryError {
+    Cancelled,
     WriteRequired,
     NodeNotFound,
     LinkNotFound,
@@ -1363,6 +1365,7 @@ pub enum InstanceRegistryError {
 
 #[error_set]
 pub enum InstanceError {
+    Cancelled,
     WriteRequired,
     NodeNotFound,
     LinkNotFound,

@@ -10,6 +10,7 @@ use tokio::task::JoinSet;
 use zerocopy::IntoBytes;
 
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::FileNotFound;
 use crate::errors::InvalidArguments;
@@ -43,6 +44,7 @@ use crate::state::State;
 
 #[error_set]
 pub enum SetError {
+    Cancelled,
     InvalidArguments,
     NodeNotFound,
     LinkNotFound,

@@ -50,7 +50,6 @@ tokio::task_local! {
 /// cancellation on its execution context, so its checks stop it once its token or shutdown
 /// cancels it. A function is armed at its entry point once it is audited.
 #[lore_macro::test_pub]
-#[cfg_attr(not(feature = "test-util"), expect(dead_code))]
 pub(crate) fn armed<F: Future>(call: F) -> impl Future<Output = F::Output> {
     ARMED.scope((), call)
 }

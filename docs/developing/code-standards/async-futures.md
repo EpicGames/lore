@@ -213,7 +213,13 @@ on the same disk. The rules above apply, with these:
   the stretch under the guard. The guard applies to the call's own
   cancellation, not to a cancellation made as its child. State in the command's documentation
   what bounds the stretch.
-- Check in every stage: in a producer and in each of its consumers.
+- Honor a cancel where the call waits for a lock another call or process holds, with
+  `lore_base::cancellation::unless_cancelled(wait)`, not with a check before the wait: a cancel
+  that arrives after the check would go unseen until the lock is taken. Wrap only a wait that
+  holds nothing part way, which dropping it at the cancel leaves as if it had never started.
+- Check in every stage: in a producer and in each of its consumers. A consumer that does no reads
+  or waits of its own needs no check: its producer's check and the bound of the stream between
+  them bound it.
 - Never check between sending a request that changes the remote and recording its answer.
 - At a swallow site, a place that turns an error into a value or a branch (`.ok()`, `is_err()`,
   `unwrap_or_default`, `let _ =`), either `Cancelled` cannot arrive, or the site lets it through. A

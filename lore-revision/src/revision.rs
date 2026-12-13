@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use lore_base::error::Cancelled;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::options::ReadOptions;
@@ -3566,22 +3567,22 @@ pub enum ResolveSearchLocation {
 ///
 /// `backup_source` is a latest another source has already produced. A usable one
 /// means the resolution can still succeed without this result, so every failure
-/// here becomes `Ok(None)` and the caller falls through to that source. With no
-/// usable `backup_source` this result is the last one that can answer, and a
-/// failure `propagate` selects has to reach the caller rather than arrive as a
-/// missing revision.
+/// here but a cancel becomes `Ok(None)` and the caller falls through to that
+/// source. With no usable `backup_source` this result is the last one that can
+/// answer, and a failure `propagate` selects has to reach the caller rather than
+/// arrive as a missing revision.
 ///
 /// A zero `backup_source` counts as none, leaving this result as the sole
 /// answer.
 #[track_caller]
-fn absent_unless_sole_source<T, Source: ErrorSet>(
+fn absent_unless_sole_source<T, Source: ErrorSet + FfiError>(
     result: Result<T, Source>,
     backup_source: Option<Hash>,
     propagate: impl FnOnce(&Source) -> bool,
     context: &str,
 ) -> Result<Option<T>, StateError> {
     if backup_source.is_some_and(|hash| !hash.is_zero()) {
-        return Ok(result.ok());
+        return absent_unless(result, |err| err.ffi_code() == Cancelled::FFI_CODE, context);
     }
     absent_unless(result, propagate, context)
 }
@@ -3807,7 +3808,8 @@ async fn branch_latests(
 /// The two sides only disagree between syncs. A remote that is ahead and
 /// convergent has revisions this instance has not seen yet and answers for
 /// both; anything else keeps the local one, which is the revision the working
-/// tree was realized against.
+/// tree was realized against, also where the two can't be compared. A cancelled
+/// comparison fails the lookup.
 async fn branch_latest(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -3848,6 +3850,11 @@ async fn branch_latest(
                     } else {
                         local
                     }
+                }
+                Err(err) if err.is_cancelled() => {
+                    return Err(err).forward_any::<StateError>(
+                        "finding the branch point of the local and remote latest",
+                    );
                 }
                 Err(err) => {
                     lore_debug!(

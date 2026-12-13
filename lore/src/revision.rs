@@ -34,6 +34,7 @@ use lore_revision::revision::restore::RestoreOptions;
 use lore_revision::revision::sync;
 use lore_revision::revision::sync::SyncOptions;
 
+use crate::call::armed;
 use crate::call::repository_call_read;
 use crate::call::repository_call_write;
 use crate::call_delegation::dispatch_call;
@@ -325,15 +326,21 @@ fn info_local(
     args: LoreRevisionInfoArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_read(globals, callback, args, info, move |repository, args| {
-        let options = InfoOptions {
-            signature: args.revision.into(),
-            delta: args.delta != 0,
-            metadata: args.metadata != 0,
-            repository: Some(args.repository).filter(|id| !id.is_zero()),
-        };
-        lore_revision::revision::info::info_boxed(repository, options)
-    })
+    armed(repository_call_read(
+        globals,
+        callback,
+        args,
+        info,
+        move |repository, args| {
+            let options = InfoOptions {
+                signature: args.revision.into(),
+                delta: args.delta != 0,
+                metadata: args.metadata != 0,
+                repository: Some(args.repository).filter(|id| !id.is_zero()),
+            };
+            lore_revision::revision::info::info_boxed(repository, options)
+        },
+    ))
 }
 
 /// Arguments for clearing all metadata from the current revision.

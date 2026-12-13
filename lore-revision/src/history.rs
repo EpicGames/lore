@@ -14,6 +14,7 @@ use crate::errors::*;
 use crate::find;
 use crate::lore::Hash;
 use crate::repository::RepositoryContext;
+use crate::runtime::check_cancelled;
 
 #[error_set]
 pub enum HistoryError {
@@ -493,7 +494,8 @@ fn stall<T>(left: Line, right: Line) -> Result<T, HistoryError> {
 /// Each round takes the lines on to where they meet as [`meet`] describes, from where the round
 /// before left them: before the remote is asked, short of the revisions the page will number, as
 /// [`Line::numbered_at`] describes, and after it answers. The walk's time grows with the revisions
-/// it walks. A round that adds no revision to either line would only repeat, so the walk then
+/// it walks, so each round starts with a cancellation check, where a cancelled walk fails with
+/// `Cancelled`. A round that adds no revision to either line would only repeat, so the walk then
 /// fails as [`stall`] describes. A line whose revision numbers do not decrease is out of order,
 /// and may return to a revision and repeat without end, so the walk fails then as well.
 ///
@@ -511,6 +513,7 @@ pub fn find_branch_point(
         // TODO(mjansson): Accelerate by storing last synced hash for each remote and branch
         let mut passed = (0, 0);
         while !left.cursor.is_zero() || !right.cursor.is_zero() {
+            check_cancelled()?;
             let (walk_left, walk_right) = advancing(&left, &right, passed);
             left.added = 0;
             right.added = 0;

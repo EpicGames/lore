@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 
 use crate::branch;
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::lore;
 use crate::lore::Address;
 use crate::lore::RepositoryId;
@@ -39,7 +40,9 @@ use crate::store::query_one;
 
 // Backward compatibility aliases
 #[error_set]
-pub enum MutableStoreError {}
+pub enum MutableStoreError {
+    Cancelled,
+}
 
 pub(crate) type MutableStore = lore_storage::local::mutable_store::LocalMutableStore;
 

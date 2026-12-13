@@ -5,6 +5,7 @@ use std::sync::Arc;
 use lore_error_set::prelude::*;
 
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::FileNotFound;
 use crate::errors::InvalidArguments;
@@ -61,6 +62,7 @@ pub const BUILT_IN_KEYS: &[&str] = &[
 
 #[error_set]
 pub enum RepositoryMetadataError {
+    Cancelled,
     InvalidArguments,
     Disconnected,
     NodeNotFound,
