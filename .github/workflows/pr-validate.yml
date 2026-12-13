@@ -146,12 +146,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # basetemp-arg puts the pytest working data on the tmpfs that the
-          # "Grow /dev/shm" step below resizes.
-          - { name: linux-x86_64, os: ubuntu-latest, basetemp-arg: "--basetemp=/dev/shm/lore-smoke" }
+          # basetemp-arg puts the pytest working data on the runner disk. The
+          # FUSE smoke tests mount at the clone paths under basetemp, and
+          # fusermount3 cannot complete a mount on the /dev/shm tmpfs of the
+          # GitHub-hosted runner (every mount fails with "fusermount3 closed
+          # its end without sending a file descriptor"), so the mount points
+          # must sit on a disk-backed filesystem like /tmp.
+          - { name: linux-x86_64, os: ubuntu-latest, basetemp-arg: "--basetemp=/tmp/lore-smoke" }
           # TODO: re-enable. Only linux-x86_64 runs while this workflow is still
           # being changed.
-          # - { name: linux-aarch64, os: ubuntu-24.04-arm, basetemp-arg: "--basetemp=/dev/shm/lore-smoke" }
+          # - { name: linux-aarch64, os: ubuntu-24.04-arm, basetemp-arg: "--basetemp=/tmp/lore-smoke" }
           # - { name: macos-aarch64, os: macos-latest }
           # Windows needs explicit loopback ports for the local remote server.
           # - name: windows-x86_64
@@ -198,14 +202,16 @@ jobs:
           --features lore-server/failure_generator
           --bin lore --bin loreserver
 
-      # The suite writes about 10 GB of server stores and per-test repositories,
-      # and pytest keeps all of it for the session. Holding that on tmpfs instead
-      # of the runner disk speeds up these I/O-bound tests. /dev/shm defaults to
-      # 8 GB, which the suite exceeds, so raise it to 12 GB. The runners have
-      # 16 GB of RAM, and tmpfs only uses RAM for the data written to it.
-      - name: Grow /dev/shm for smoke test data (tmpfs)
+      # The FUSE smoke tests mount through fusermount3, which needs the fuse
+      # kernel module. The runner image already ships /dev/fuse and a setuid
+      # fusermount3 (the integration job mounts FUSE with no setup at all), so
+      # this only makes sure the module is loaded instead of relying on it
+      # being built into the runner kernel.
+      - name: Ensure the fuse module is loaded
         if: runner.os == 'Linux'
-        run: sudo mount -o remount,size=12G /dev/shm
+        run: |
+          sudo modprobe fuse
+          ls -l /dev/fuse
 
       # `uv run` installs the test dependencies from uv.lock.
       - name: Smoke tests

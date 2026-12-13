@@ -39,13 +39,39 @@ from test_utils import (
 
 from lore import Lore, external_root
 
+
+def fuse_device_usable() -> bool:
+    """Whether /dev/fuse can actually be opened for a mount, not merely read by
+    permission bits: a device node whose kernel module is not loaded answers
+    ENXIO on open, and fusermount3 then fails the mount. This is the same probe
+    the Rust tests make in lore_fuse::test_support::fuse_availability."""
+    try:
+        fd = os.open("/dev/fuse", os.O_RDWR)
+    except OSError as error:
+        # Only the answers that mean "no usable FUSE device here" skip the
+        # tests: ENOENT (no node), EACCES/EPERM (not permitted), ENXIO/ENODEV
+        # (node present, kernel module not loaded). Anything else is
+        # unexpected, and fails fast instead of reading as "no FUSE".
+        if error.errno not in (
+            errno.ENOENT,
+            errno.EACCES,
+            errno.EPERM,
+            errno.ENXIO,
+            errno.ENODEV,
+        ):
+            raise
+        return False
+    os.close(fd)
+    return True
+
+
 # A marker rather than a skip at import: a module skipped while it is collected
 # is reported as skipped even in a run whose marker expression selects none of
 # its tests.
 pytestmark = [
     pytest.mark.skipif(
         platform.system() != "Linux"
-        or not os.access("/dev/fuse", os.R_OK | os.W_OK)
+        or not fuse_device_usable()
         or shutil.which("fusermount3") is None,
         reason="FUSE needs Linux with /dev/fuse and fusermount3",
     ),
