@@ -5,7 +5,7 @@ authors:
   - Mattias Jansson
 status: Draft
 created: 2026-06-21
-updated: 2026-12-04
+updated: 2026-12-13
 discussion: https://github.com/EpicGames/lore/pull/74
 replaces: 2026-05-03-modified-file-tracking
 ---
@@ -18,13 +18,16 @@ This proposal lets a single Lore instance carry several ongoing streams of work 
 **changeset**: a set of changes kept as its own strictly linear history, which reduces to a single net change, applied
 on top of the branch the instance is on. A developer can **attach** a changeset to materialize its changes in the
 working tree, **detach** it to park them off-disk, keep several attached at once, have Lore commit their work onto a
-changeset automatically as they edit, and move a changeset as a unit — committing it onto the current branch's latest
-without first syncing to it, or switching to another branch to commit it there. The changeset folds two mechanisms Lore
+changeset automatically as they edit, and move a changeset as a unit — committing it onto the current branch's latest,
+or switching to another branch to commit it there. Committing never waits for a sync: the committed change stays in the
+working tree under the work still in progress, so on a busy branch a developer commits one changeset after another and
+keeps building on their own committed changes without taking in everyone else's. The changeset folds two mechanisms Lore
 has today — marking files dirty and staging to choose what to commit — into one concept, and on that foundation adds
 what Lore has never had: committing in-progress work automatically, several changesets in one working tree and
 first-class conflict handling. One mechanism thereby covers needs that today go unmet or take separate, partial
-workarounds: automatic backup of work, several streams in flight at once, carrying work across branch switches,
-deferring a conflict to resolve later, toggling changes on and off, and picking up in-progress work on another machine.
+workarounds: automatic backup of work, several streams in flight at once, committing onto a busy branch without syncing
+after each commit, carrying work across branch switches, deferring a conflict to resolve later, toggling changes on and
+off, and picking up in-progress work on another machine.
 
 ## Motivation
 
@@ -70,6 +73,25 @@ and the cost shows up in several ways:
    without it ever shipping. Today a change is either present in the working tree or discarded; there's no durable,
    switchable on/off state for a set of changes.
 
+7. **On a busy branch, committing one stream means taking in everyone else's.** On a branch that many developers commit
+   onto, such as a main branch, the latest moves between any two of one developer's commits. Lore refuses `lore commit`
+   once the branch's latest has moved past the instance's revision (the `BranchAdvanced` check in
+   [`lore-revision/src/commit.rs`](../../lore-revision/src/commit.rs)), so committing a finished stream means syncing
+   first, every time: the sync brings in every revision the branch gained, not just the developer's own, and leaves
+   their remaining streams on a tree they haven't built or tested. `lore push --fast-forward-merge` puts that off for
+   one commit only. The server merges a revision made on an older revision into the branch's latest, writing a merged
+   revision whose parents are the latest and the pushed revision (`try_fast_forward_merge` in
+   [`lore-server/src/grpc/handlers/branch_push.rs`](../../lore-server/src/grpc/handlers/branch_push.rs)), and leaves the
+   instance on the revision it committed, with the branch's local latest set to the server's merged revision
+   ([`lore-revision/src/branch/push.rs`](../../lore-revision/src/branch/push.rs)), so the next `lore commit` is refused
+   the same way, and each such commit adds a revision with two parents to the branch. Many teams sync an instance only
+   to revisions a build machine has produced artifacts for ([raised in this proposal's public
+   discussion](https://github.com/EpicGames/lore/pull/74#issuecomment-4907103547)) and commit onto the branch's latest
+   without first syncing to it, the workflow Perforce supports by letting a submit land on the newest revision, its
+   *head*, while the rest of the workspace stays at the revisions it was synced to. A Lore developer who wants to commit
+   one stream, keep it in the working tree and go on building the next one on top of it, without taking in everyone
+   else's changes after each commit, can't.
+
 The result is that developers either serialize naturally parallel work, pay the overhead of extra branches and instances
 to run it in parallel, or let everything pile into one tree and disentangle it by hand — re-deriving boundaries that
 were obvious while the code was written and are easy to get wrong afterward.
@@ -80,21 +102,6 @@ all-or-nothing modal: the developer must resolve or abort *right now*, before an
 to set a conflict aside and keep working a different stream, to defer a low-priority clash until later, to back up a
 half-finished resolution, or to pick one up on another machine — and a single unresolved conflict freezes the whole
 tree. The more often the branch moves under in-progress work, the more this all-or-nothing model bites.
-
-Committing carries a third kind of friction, for teams that work close to trunk. Many teams sync an instance only to
-revisions a build machine has produced artifacts for, and commit onto the branch's latest without first syncing to it —
-the workflow Perforce supports by letting a submit land on the newest revision, its *head*, while the rest of the
-workspace stays at the revisions it was synced to. Lore supports committing that way only once before it forces a sync.
-`lore push --fast-forward-merge` has the server merge a revision made on an older revision into the branch's latest,
-writing a merged revision whose parents are the latest and the pushed revision (`try_fast_forward_merge` in
-[`lore-server/src/grpc/handlers/branch_push.rs`](../../lore-server/src/grpc/handlers/branch_push.rs)), and leaves the
-instance on the revision it committed, with the branch's local latest set to the server's merged revision
-([`lore-revision/src/branch/push.rs`](../../lore-revision/src/branch/push.rs)). The next `lore commit` is then refused,
-because the instance's revision is no longer the branch's latest (the `BranchAdvanced` check in
-[`lore-revision/src/commit.rs`](../../lore-revision/src/commit.rs)), and the only way forward is a sync that brings in
-every revision the branch gained, not just the developer's own. Committing that way also adds a revision with two
-parents to the branch each time. A developer who wants to keep committing, and keep their committed work in the working
-tree, without taking everyone else's changes, can't.
 
 The need to keep work durable is sharpest in an editor that saves continuously: every save should be kept, so that
 nothing is ever lost, without its user choosing what to commit or when. Lore commits only when asked, so such an editor
@@ -110,8 +117,9 @@ even a cloned one keeps its stream in a tree of its own, and as automated toolin
 must later sort and attribute. The recent move to make per-file modification state a first-class, persistently tracked
 concept ([`2026-05-03-modified-file-tracking`](2026-05-03-modified-file-tracking.md)) closed one part of this gap; the
 remaining need is to let a single instance carry **several ongoing streams of work in one tree** — separable down to the
-hunk, parkable without disturbing the others, movable between branches, and safe from loss as work happens and reachable
-from the developer's other machines.
+hunk, parkable without disturbing the others, movable between branches, committable one at a time onto a busy branch
+while the developer keeps building on what they committed, and safe from loss as work happens and reachable from the
+developer's other machines.
 
 ## Goals / Non-Goals
 
@@ -148,10 +156,11 @@ from the developer's other machines.
    or being lost — instead of resolving or aborting on the spot. A pending merge, cherry-pick or revert still holds up
    syncing and switching until it's committed or aborted, as it does today. *(Motivation: conflict friction.)*
 
-9. **Commit without syncing first.** A developer should commit a changeset onto the current branch's latest while the
-   instance stays on the revision it's on, with the committed changes kept in the working tree and tracked as committed
-   rather than as work in progress — so that syncing to the latest is the developer's choice, never a precondition for
-   committing or for keeping their own committed work. *(Motivation: commit friction.)*
+9. **Commit and keep building on the committed work, without syncing.** On a busy branch, a developer should commit a
+   changeset onto the branch's latest and go on working on top of it — the next changeset, or a fix to what they just
+   committed — while the instance stays on the revision it's on, with the committed changes kept in the working tree and
+   tracked as committed rather than as work in progress. Syncing to the latest is the developer's choice, never a
+   precondition for committing or for keeping their own committed work. *(Motivation 7.)*
 
 ### Non-Goals
 
@@ -211,8 +220,8 @@ attached (see *Ground and branch point*). **Attaching** a changeset applies its 
 pushed changeset merges its net change into a changeset on the copying instance, and **refreshing** a copy replaces its
 net change with its source's current one (see *Copying a changeset*). A file is a **member** of a changeset when the
 changeset holds a change to it, and an **intent-only** member is one whose content Lore commits only when committing the
-changeset onto a branch. An **unmergeable** file is one the repository defines as unmergeable, the set whose edits
-[locks](../glossary.md#lock-n) coordinate
+changeset onto a branch. An **unmergeable** file is one the repository defines as unmergeable, the set the glossary
+calls [unmergeable files](../glossary.md#unmergeable-file), whose edits [locks](../glossary.md#lock-n) coordinate
 ([Unmergeability](2026-06-19-successor-locks-unmergeable-files.md#unmergeability)), or one whose content Lore can't
 merge as text (`infer_is_diffable_by_slice` in [`lore-revision/src/infer.rs`](../../lore-revision/src/infer.rs)), such
 as a binary asset. *Committing onto a changeset* creates a revision of the changeset from its members' content;
@@ -254,17 +263,16 @@ the files it synced (see *Ground advancement*). A changeset's history starts at 
 branch point, which is only its origin: Lore always keeps a changeset's latest current with the ground — attaching and
 ground advancement merge the ground in (below) — so the changeset's net change is the **two-way diff between the current
 ground and its latest**, and the branch point plays no part in computing or committing it. (When the changeset conflicts
-with the ground, its latest holds conflict markers; its net change is then the file's last content without a conflict,
-and the conflict markers are only what the working tree shows — see *Conflicts are first-class*.) Each revision of a
-changeset records the ground it was committed against, as a revision hash in its revision metadata, the way
-`cherry-picked-from` names a revision today ([`lore-revision/src/metadata.rs`](../../lore-revision/src/metadata.rs)).
-The recorded ground is the base revision of every merge that brings the changeset current — attaching it, ground
-advancement and copying it — and the net change of a detached changeset, or of a pushed one read on another machine, is
-the two-way diff between its latest and the ground that latest records, since the reader's own ground can differ. What
-travels between machines is therefore the changeset's history together with the grounds it records: pushing a revision
-of a changeset also pushes its recorded ground when the remote lacks it. A branch revision the instance synced to is on
-the remote already, while a ground that carries revisions is a revision of the instance's own, which the remote never
-has. (*Goal 1.*)
+with the ground, its latest holds the conflict; its net change is then the file's last content without a conflict, and
+the conflict is only what the working tree shows — see *Conflicts are first-class*.) Each revision of a changeset
+records the ground it was committed against, as a revision hash in its revision metadata, the way `cherry-picked-from`
+names a revision today ([`lore-revision/src/metadata.rs`](../../lore-revision/src/metadata.rs)). The recorded ground is
+the base revision of every merge that brings the changeset current — attaching it, ground advancement and copying it —
+and the net change of a detached changeset, or of a pushed one read on another machine, is the two-way diff between its
+latest and the ground that latest records, since the reader's own ground can differ. What travels between machines is
+therefore the changeset's history together with the grounds it records: pushing a revision of a changeset also pushes
+its recorded ground when the remote lacks it. A branch revision the instance synced to is on the remote already, while a
+ground that carries revisions is a revision of the instance's own, which the remote never has. (*Goal 1.*)
 
 Visually, it's an ordinary multi-branch revision graph. The instance is on one revision of its current branch, its
 ground; the changesets apply on top of that ground (the figure shows the v2 picture, with two changesets attached at
@@ -426,10 +434,11 @@ leaving each file as the ground and the remaining attached changesets define it.
 once (in v2), their changes overlaid in the one tree. Detaching parks a changeset off-disk without committing it onto a
 branch or evicting the others: it first commits onto the changeset the files marked dirty since its latest, so no change
 is lost, then removes the changeset from the attached set and its contribution from the working tree, so the core
-invariant holds once it completes (see *Interrupted operations*). Because a conflict is ordinary changeset content, a
-changeset can always be detached — even mid-conflict, parking with its conflict intact for a later attach. A changeset
-stays attached until the developer detaches it, commits it onto a branch or discards it, so changes that never ship can
-be switched in and out for as long as the developer wants. (*Goals 1, 3, 7.*)
+invariant holds once it completes (see *Interrupted operations*). Detaching also releases the locks on the unmergeable
+files the changeset edits, and attaching takes them again (see *Locks*). Because a conflict is ordinary changeset
+content, a changeset can always be detached — even mid-conflict, parking with its conflict intact for a later attach. A
+changeset stays attached until the developer detaches it, commits it onto a branch or discards it, so changes that never
+ship can be switched in and out for as long as the developer wants. (*Goals 1, 3, 7.*)
 
 **Attaching brings the changeset onto the ground.** Attaching brings the changeset current with the ground — a three-way
 merge of the changeset's latest with the ground, taking the ground its latest records as the base revision — and applies
@@ -453,63 +462,68 @@ tree. (*Goals 1, 3, 5.*)
 **Ground advancement.** When the ground advances — a sync or switch, or committing onto the current branch — Lore brings
 each attached changeset current with the new ground, reusing the attach merge, and commits the merged result onto the
 changeset, so its latest follows the new ground and its net change stays the two-way diff against it. A changeset that
-already conflicts doesn't re-merge its conflict markers — Lore discards the conflicted content and re-merges the file's
-last content without a conflict against the new ground (yielding a fresh conflict, or none), so conflicts never compound
-across grounds (see *Conflicts are first-class*). The new ground can also make two attached changesets clash with each
-other though neither changed, for instance by changing the unchanged line that separated their changes. The sync or
-switch still completes: Lore merges the more recently attached of the two onto the new ground with the other's change
-applied, and the clash becomes that changeset's conflicted state, so the other stays clean and the working tree still
-composes. This is the one place attach order matters, and only for the files that clash. The developer resolves it like
-any conflict, for instance by moving the clashing change into one of the two changesets. Until then, Lore refuses to
-commit the conflicted changeset onto a branch, as for any conflict; committing the other one puts its change in the
-ground, which turns the clash into an ordinary conflict with the ground, and detaching the other one merges the
-conflicted changeset again onto the ground alone. Detached changesets stay unchanged until they're next attached, which
-brings them current. A sync or switch also settles the ground's carried revisions, dropping those the new ground
-contains (see *Committing without syncing*). A selective sync (`lore sync --root-file`) advances the ground for the
-files it syncs only: the ground becomes the old ground with those files taken from the target revision, a revision of
-its own like a ground that carries revisions, and the attached changesets re-ground onto it as on any sync. The working
-tree is then still exactly the ground plus the attached changesets, so files it didn't sync don't look changed and the
-files it synced aren't taken for the developer's own changes. Each revision of a changeset records, beside its ground,
-which revisions that ground's files came from — its branch revision, the revision each selective sync since took its
-files from, and its carried revisions — so `lore status`, the changeset's history and another machine copying it can
-tell which files were at which revision. A later sync of the whole tree makes the ground a branch revision again.
-(*Goals 1, 3, 9.*)
+already conflicts doesn't re-merge its conflict — Lore discards the conflicted content, with the merge copies it names,
+and re-merges the file's last content without a conflict against the new ground (yielding a fresh conflict with fresh
+merge copies, or none), so conflicts never compound across grounds (see *Conflicts are first-class*). The new ground can
+also make two attached changesets clash with each other though neither changed, for instance by changing the unchanged
+line that separated their changes. The sync or switch still completes: Lore merges the more recently attached of the two
+onto the new ground with the other's change applied, and the clash becomes that changeset's conflicted state, so the
+other stays clean and the working tree still composes. This is the one place attach order matters, and only for the
+files that clash. The developer resolves it like any conflict, for instance by moving the clashing change into one of
+the two changesets. Until then, Lore refuses to commit the conflicted changeset onto a branch, as for any conflict;
+committing the other one puts its change in the ground, which turns the clash into an ordinary conflict with the ground,
+and detaching the other one merges the conflicted changeset again onto the ground alone. Detached changesets stay
+unchanged until they're next attached, which brings them current. A sync or switch also settles the ground's carried
+revisions, dropping those the new ground contains (see *Committing without syncing*). A selective sync
+(`lore sync --root-file`) advances the ground for the files it syncs only: the ground becomes the old ground with those
+files taken from the target revision, a revision of its own like a ground that carries revisions, and the attached
+changesets re-ground onto it as on any sync. The working tree is then still exactly the ground plus the attached
+changesets, so files it didn't sync don't look changed and the files it synced aren't taken for the developer's own
+changes. Each revision of a changeset records, beside its ground, which revisions that ground's files came from — its
+branch revision, the revision each selective sync since took its files from, and its carried revisions — so
+`lore status`, the changeset's history and another machine copying it can tell which files were at which revision. A
+later sync of the whole tree makes the ground a branch revision again. (*Goals 1, 3, 9.*)
 
 **Conflicts are first-class.** A conflict between a changeset and the ground is ordinary state, not a modal to clear
 before anything else can happen. Lore commits the conflicted content onto the changeset as a revision flagged
-*conflicted*, reusing Lore's existing conflict flags — no new format. A mergeable file's conflict is that one file, with
-its conflict markers, and Lore commits it as that single file, with no versions beside it, where a merge today also
-leaves the file's `~mine`, `~theirs` and `~base` versions on disk; an unmergeable file's conflict is the one case that
-carries them, as described below. So a conflicted changeset can take further revisions, be detached and parked, and
-reach the creator's other machines, then be resolved later — incrementally, file by file, each step of the resolution
-its own revision with full history. Because the conflict comes from the ground, not from the changeset's own content,
-re-grounding stays clean: Lore takes the file's last content without a conflict — the changeset's own version — and
-re-merges that against the new ground, discarding the prior conflict rather than re-merging its markers, so nothing
-compounds across grounds or machines. The one caveat: resolution in progress isn't carried across a re-ground — it stays
-in the changeset's history, recoverable, and a later, smarter rule could re-ground from it instead of the last content
-without a conflict, with no format change. An unmergeable file has no conflict markers. Lore keeps the changeset's
-version at the file's path, since it's the developer's work, flags it *conflicted*, and writes the three versions beside
-it as `<file>~mine`, the changeset's; `<file>~theirs`, the ground's; and `<file>~base`, the base revision's — the names
-a merge gives them today (`MINE_SUFFIX`, `THEIRS_SUFFIX` and `BASE_SUFFIX` in
-[`lore-revision/src/repository.rs`](../../lore-revision/src/repository.rs)), though a merge leaves them on disk in no
-revision. Lore commits the three onto the changeset verbatim, like any other content, so the changeset's revision holds
-the conflict exactly as the working tree shows it: the working tree stays the ground plus the attached changesets, and
-the conflict reaches another machine with no special handling. Carrying them costs no storage, since each is content
-Lore already stores — in the changeset's history, the ground and an earlier ground — and
-[deduplication](../glossary.md#deduplication) stores it once. Resolving keeps one of the versions or a new one at the
-file's path, removes the three files, and commits the result onto the changeset; keeping the changeset's version
-replaces the ground's change to the file once the changeset is committed onto a branch, the lost change that locks on
-the files a repository defines as unmergeable exist to prevent (see *Locks*). A conflicted revision is ordinary
-changeset state: the changeset can be attached and materialized in the working tree, detached, pushed and copied with it
-like any other revision. The one thing a conflict blocks is committing the conflicted files onto a branch: the developer
-can commit the changeset once they resolve the conflict with `lore file resolve`, which commits the resolution onto the
-changeset, and before that they can commit only the staged files without a conflict (see *Committing a changeset*), so a
-branch never receives conflict markers or the versions of an unmergeable file. Conflicts between changesets remain the
-exception: the clean-mergeability requirement keeps two attached changesets from conflicting with each other, so the
-overlay stays well-defined, and the conflicts between them that Lore carries are a clash that ground advancement causes,
-as the more recently attached changeset's conflicted state (see *Ground advancement*), and a clash with a merge,
-cherry-pick or revert, as the conflicted state of the changeset it clashes with (see *Merging, cherry-picking and
-reverting*). (*Goals 3, 4, 8.*)
+*conflicted*, reusing Lore's existing conflict flags and [file metadata](../glossary.md#metadata) — no new format. Every
+conflict comes with the file's three [merge copies](../glossary.md#merge-copy), as a merge writes them today, but they
+never enter the changeset's tree: the conflicted file's metadata names their content, and Lore writes them beside the
+file wherever it materializes the conflict, as described below. A mergeable file's conflict is the file with its
+conflict markers. So a conflicted changeset can take further revisions, be detached and parked, and reach the creator's
+other machines, then be resolved later — incrementally, file by file, each step of the resolution its own revision with
+full history. Because the conflict comes from the ground, not from the changeset's own content, re-grounding stays
+clean: Lore takes the file's last content without a conflict — the changeset's own version — and re-merges that against
+the new ground, discarding the prior conflict and its merge copies rather than re-merging them, so nothing compounds
+across grounds or machines. The one caveat: resolution in progress isn't carried across a re-ground — it stays in the
+changeset's history, recoverable, and a later, smarter rule could re-ground from it instead of the last content without
+a conflict, with no format change. An unmergeable file has no conflict markers, so Lore keeps the changeset's version at
+the file's path, since it's the developer's work, and flags it *conflicted*. For either kind of file, the metadata names
+the content of the changeset's version, the ground's and the base revision's, and whenever Lore materializes the
+conflicted file — as the conflict arises, and each time the changeset is attached, on this machine or another — it
+writes them beside the file as `<file>~mine`, `<file>~theirs` and `<file>~base`, the names a merge gives them today
+(`MINE_SUFFIX`, `THEIRS_SUFFIX` and `BASE_SUFFIX` in
+[`lore-revision/src/repository.rs`](../../lore-revision/src/repository.rs)). Every repository's ignore filter keeps them
+out of scans and staging, as it keeps a merge's out today (`from_instances` in
+[`lore-revision/src/filter.rs`](../../lore-revision/src/filter.rs)), and detaching the changeset removes them with the
+rest of its contribution. So the changeset's revision holds the conflict exactly as the working tree shows it: the
+working tree stays the ground plus the attached changesets, the merge copies being ignored files Lore derives from the
+revision, and the conflict reaches another machine with no special handling. Carrying them costs no storage, since the
+metadata only names content Lore already stores — for a conflict with the ground, in the changeset's history, the ground
+and an earlier ground — and [deduplication](../glossary.md#deduplication) stores it once. Resolving keeps one side's
+content, or new content, at the file's path, clears the metadata naming the merge copies and removes them, and commits
+the result onto the changeset; keeping the changeset's version replaces the ground's change to the file once the
+changeset is committed onto a branch, the lost change that locks on the files a repository defines as unmergeable exist
+to prevent (see *Locks*). A conflicted revision is ordinary changeset state: the changeset can be attached and
+materialized in the working tree, detached, pushed and copied with it like any other revision. The one thing a conflict
+blocks is committing the conflicted files onto a branch: the developer can commit the changeset once they resolve the
+conflict with `lore file resolve`, which commits the resolution onto the changeset, and before that they can commit only
+the staged files without a conflict (see *Committing a changeset*), so a branch never receives conflict markers or a
+conflicted file's merge copies. Conflicts between changesets remain the exception: the clean-mergeability requirement
+keeps two attached changesets from conflicting with each other, so the overlay stays well-defined, and the conflicts
+between them that Lore carries are a clash that ground advancement causes, as the more recently attached changeset's
+conflicted state (see *Ground advancement*), and a clash with a merge, cherry-pick or revert, as the conflicted state of
+the changeset it clashes with (see *Merging, cherry-picking and reverting*). (*Goals 3, 4, 8.*)
 
 **View filter.** In a sparse working tree, attaching materializes only the changeset's in-view paths; changes the
 changeset holds outside the current view stay in it and are committed in full, reaching the disk only if the view later
@@ -523,9 +537,9 @@ then remains only in its earlier revisions. (*Goal 1.*)
 **Choosing where new work goes.** A change to a file an attached changeset already holds goes to that changeset (from
 v2, to the changeset that holds the region it touches, as *Edit attribution* describes). A change to a file no attached
 changeset holds goes to the default changeset, unless the caller overrides the default for its own changes: a caller —
-an editor, a build tool, an agent process or a shell session — can name a changeset on a `lore dirty` call, or once for
-every call its process makes, and its new changes go there instead. The override is the caller's own and never stored in
-the instance, so agents working in parallel in one instance each keep theirs, while every tool still agrees on the one
+an editor, a build tool, an agent process or a shell — can name a changeset on a `lore dirty` call, or once for every
+call its process makes, and its new changes go there instead. The override is the caller's own and never stored in the
+instance, so agents working in parallel in one instance each keep theirs, while every tool still agrees on the one
 default. A file another attached changeset holds still goes to that changeset, and `lore dirty` reports that to the
 caller, so a tool can warn a developer whose change went somewhere they didn't mean — one who started a fix in its own
 changeset and then edited a file the feature changeset holds, say. To change where new work goes for every caller, the
@@ -564,32 +578,32 @@ commits the default changeset, and from v2 the developer names another changeset
 ground is the branch's latest, the new revision's parent is that latest, since the changeset is already materialized on
 the ground; when the branch has moved past the ground, it's a landing onto the latest that leaves the instance on its
 ground (see *Committing without syncing*). Neither case is a cross-branch merge, and neither requires a sync first. Lore
-refuses to commit a changeset with a conflict onto a branch, so a branch never receives conflict markers: the developer
-resolves the conflict, which commits the resolution onto the changeset, and then commits the changeset — or stages only
-the files without a conflict and commits those, leaving the conflicted files in the changeset, still conflicted. In v1,
-where the default changeset holds all of a developer's work, this keeps one conflicted file from blocking every other
-change. By default committing lands the changeset's *whole* net change; if some files are staged (`lore stage`), it
-lands only those, and the rest stay in a changeset whose ground is the new revision: they move to a fresh changeset, and
-Lore discards the emptied original. The default changeset is no exception, and the fresh changeset takes its role. This
-is the classic way of committing staged changes, followed by carrying the rest forward. To commit a changeset onto a
-*different* branch, the developer switches to that branch first — switching re-grounds every attached changeset onto it;
-any conflict against it becomes the changeset's own marked state, resolved before committing there. There's no
-committing onto an arbitrary target. After committing a whole changeset, its net change is in the ground, so it's empty;
-Lore discards it, and its revisions stay recoverable until they're reclaimed (see *Reclaiming discarded changesets*).
-Committing the default changeset whole discards it the same way, and a fresh, empty changeset takes the default role, so
-the default's history reaches back only to the last time it was committed onto a branch rather than growing for the
-instance's whole life. A changeset is never a merge source or target: it reaches a regular branch only by committing it,
-never by merging. Together these let a developer move a changeset between branches and decide where and when it ships,
-treating the whole changeset as one unit. (*Goals 3, 5.*)
+refuses to commit a changeset with a conflict onto a branch, so a branch never receives conflict markers or merge
+copies: the developer resolves the conflict, which commits the resolution onto the changeset, and then commits the
+changeset — or stages only the files without a conflict and commits those, leaving the conflicted files in the
+changeset, still conflicted. In v1, where the default changeset holds all of a developer's work, this keeps one
+conflicted file from blocking every other change. By default committing lands the changeset's *whole* net change; if
+some files are staged (`lore stage`), it lands only those, and the rest stay in a changeset whose ground is the new
+revision: they move to a fresh changeset, and Lore discards the emptied original. The default changeset is no exception,
+and the fresh changeset takes its role. This is the classic way of committing staged changes, followed by carrying the
+rest forward. To commit a changeset onto a *different* branch, the developer switches to that branch first — switching
+re-grounds every attached changeset onto it; any conflict against it becomes the changeset's own marked state, resolved
+before committing there. There's no committing onto an arbitrary target. After committing a whole changeset, its net
+change is in the ground, so it's empty; Lore discards it, and its revisions stay recoverable until they're reclaimed
+(see *Reclaiming discarded changesets*). Committing the default changeset whole discards it the same way, and a fresh,
+empty changeset takes the default role, so the default's history reaches back only to the last time it was committed
+onto a branch rather than growing for the instance's whole life. A changeset is never a merge source or target: it
+reaches a regular branch only by committing it, never by merging. Together these let a developer move a changeset
+between branches and decide where and when it ships, treating the whole changeset as one unit. (*Goals 3, 5.*)
 
 **Merging, cherry-picking and reverting.** Merging a branch into the current one, cherry-picking a revision and
 reverting one keep their commands, and their pending result lives in a changeset rather than the staged anchor. In v1 it
 lives in the default changeset, mirroring today: the result becomes staged members beside the developer's own unstaged
 work, as a merge's result and files marked dirty sit together today, a conflict takes the forms *Conflicts are
-first-class* describes, and the default changeset records the revision being merged, cherry-picked or reverted.
-Committing the default changeset then writes the merge revision, with that revision as its second parent, or a revision
-with the cherry-pick or revert metadata, and Lore commits a pending operation only whole, once its conflicts are
-resolved. As today, Lore refuses to start one while files are staged
+first-class* describes, with the side the operation brings in as `~theirs`, and the default changeset records the
+revision being merged, cherry-picked or reverted. Committing the default changeset then writes the merge revision, with
+that revision as its second parent, or a revision with the cherry-pick or revert metadata, and Lore commits a pending
+operation only whole, once its conflicts are resolved. As today, Lore refuses to start one while files are staged
 ([`lore-revision/src/branch/merge.rs`](../../lore-revision/src/branch/merge.rs)), and aborting resets the changes it
 brought and leaves the developer's own work. From v2, each runs in a changeset of its own instead: Lore creates it from
 the ground, attached, holding the result and its conflicts, so the developer's other changesets stay unchanged;
@@ -602,14 +616,15 @@ is pending, as it does today, since the pending result is staged state
 ([`lore-revision/src/revision/sync.rs`](../../lore-revision/src/revision/sync.rs), and `branch_switch` in
 [`lore-revision/src/repository.rs`](../../lore-revision/src/repository.rs)). (*Goals 1, 8.*)
 
-**Committing without syncing.** Committing lands on the branch's latest even when the latest has moved past the ground,
-and leaves the instance where it is. Lore writes one new revision whose only parent is the latest, holding the
-changeset's net change merged onto it by a three-way merge that takes the ground as its base revision, the changeset's
-content as one side and the latest as the other. Committing lands it on the branch's local latest, merging on the
-client. Pushing lands each revision the instance committed but hasn't pushed on the remote latest, in order, when the
-remote has moved on; this extends the server-side fast-forward merge, which merges the same three trees today but writes
-a merged revision with the pushed revision as its second parent. That merge works on whole files today, refusing any
-file both sides changed (`try_fast_forward_merge` in
+**Committing without syncing.** On a busy branch, the latest moves past the ground between any two of a developer's
+commits, so committing a changeset never waits for a sync: it lands on the branch's latest even when the latest has
+moved past the ground, and leaves the instance where it is. Lore writes one new revision whose only parent is the
+latest, holding the changeset's net change merged onto it by a three-way merge that takes the ground as its base
+revision, the changeset's content as one side and the latest as the other. Committing lands it on the branch's local
+latest, merging on the client. Pushing lands each revision the instance committed but hasn't pushed on the remote
+latest, in order, when the remote has moved on; this extends the server-side fast-forward merge, which merges the same
+three trees today but writes a merged revision with the pushed revision as its second parent. That merge works on whole
+files today, refusing any file both sides changed (`try_fast_forward_merge` in
 [`lore-server/src/grpc/handlers/branch_push.rs`](../../lore-server/src/grpc/handlers/branch_push.rs), with `is_conflict`
 in [`lore-revision/src/change.rs`](../../lore-revision/src/change.rs)). A repository can opt in to having the server
 merge inside files instead, with the text merge the client runs, so edits that don't overlap land even when the branch
@@ -632,7 +647,9 @@ developer made it on the ground, which is the state they built and tested; the r
 what the branch gained since, and that combination reaches the working tree with the developer's next sync. A carried
 change is never committed again, and `lore status` reports each carried revision as committed, with the revision it
 landed as. Later edits to its files are changes against it, like edits to any ground content, so fixing a line just
-committed is an ordinary change in the default changeset, and committing that fix lands on the latest the same way.
+committed is an ordinary change in the default changeset, and committing that fix lands on the latest the same way. A
+developer therefore commits one changeset after another, each building on the ones committed before it, and syncs only
+when they choose to.
 
 Carried revisions settle when the ground moves. Syncing to a revision that contains a carried revision drops it from the
 ground, since that revision now provides its content, so syncing to the latest drops them all. Syncing to a revision
@@ -711,15 +728,16 @@ changesets*). Its pushed changesets stay on the remote as backups, as a lost mac
 `lore changeset list --remote` shows them, naming the instance they belonged to, and the developer copies them to
 recover the work or discards them.
 
-**Virtual instances.** Changesets apply to every kind of instance, a virtual one included, whether
-[SWFS](../glossary.md#swfs) or FUSE provides its directory: what such an instance records today as changed files and
-staged state becomes changeset membership, as on an instance on disk, whatever records it
+**Virtual instances.** Changesets apply to every kind of instance, a [virtual instance](../glossary.md#virtual-instance)
+included, whether [SWFS](../glossary.md#swfs) or FUSE provides its directory: what such an instance records today as
+changed files and staged state becomes changeset membership, as on an [ordinary
+instance](../glossary.md#ordinary-instance), whatever records it
 ([`2026-10-29-swfs-through-the-filesystem-provider`](2026-10-29-swfs-through-the-filesystem-provider.md)). How each kind
 of instance keeps membership is left to implementation.
 
-**Single writer.** A changeset is owned by its creator, and only the creator updates it. The single writer is the user,
-not a machine: from v2, the creator can attach the same pushed changeset on any of their own machines, except the
-default changeset Lore created for an instance, which other machines copy instead. Single ownership removes *foreign*
+**Single writer.** A changeset's creator owns it, and only the creator updates it. The single writer is the user, not a
+machine: from v2, the creator can attach the same pushed changeset on any of their own machines, except the default
+changeset Lore created for an instance, which other machines copy instead. Single ownership removes *foreign*
 concurrency: no other user ever adds a revision to the changeset, so a rewrite — moving or splitting changes — never has
 to merge another person's edits, and there's never a multi-party reconciliation. A multi-writer changeset would instead
 force every rewrite to account for other users' changes — syncing, merging, and conflict handling on each such rewrite —
@@ -758,16 +776,43 @@ edit to any branch, so the server doesn't check it against locks. Committing the
 the branch's local latest, and pushing that revision is the branch push the server checks, as the successor-locks LEP
 describes: under its strict policy, a push whose locks the branch doesn't hold is refused, and the revision stays
 committed on the local latest and unpushed, as any refused push leaves it (see *Committing without syncing*), until the
-developer takes the locks and pushes again. A lock belongs to the branch that holds it, so when a changeset moves to
-another branch — attached there after it was detached elsewhere, or re-grounded there by a switch — the developer can
-move its locks with it. Within one lock scope, the developer moves them as the successor-locks LEP describes ([Moving a
-lock to another branch](2026-06-19-successor-locks-unmergeable-files.md#moving-a-lock-to-another-branch-goal-1)): each
-lock passes to the branch the changeset is now on, checked as an acquisition by that branch, and is never free in
-between. Across scopes, the developer takes the changeset's locks on the branch it's now on and releases them on the
-branch that held them. A client takes a file's lock when the developer starts editing it, as the successor-locks LEP
-describes, not when the changeset is committed onto a branch; taking it automatically when a tool opens the file is the
-transparent locking that LEP leaves to a later proposal
-([Non-Goals](2026-06-19-successor-locks-unmergeable-files.md#non-goals)). (*Goals 4, 5.*)
+developer takes the locks and pushes again. Detaching a changeset releases, without concluding, the locks on the
+unmergeable files it edits, other than one an unpushed carried revision still needs for its push, so a parked changeset
+keeps no file from anyone else; an instance that's offline sends the release when it reconnects. Attaching the changeset
+takes those locks again for the branch it's attached to, each checked as any lock request is (see *Locking against the
+ground*). A lock attaching can't take — because another developer took it in the meantime, or because an edit concluded
+in the meantime leaves the ground behind on the file — doesn't stop the attach: the instance reports the refusal, and
+the developer takes the lock later, as for any file they edit. For a file that's behind, that means bringing in the
+concluded edit the refusal names, which meets the changeset's change to the file as a conflict carrying the file's merge
+copies. A lock belongs to the branch that holds it, so when a switch re-grounds an attached changeset onto another
+branch, the developer can move its locks with it. Within one lock scope, the developer moves them as the successor-locks
+LEP describes ([Moving a lock to another
+branch](2026-06-19-successor-locks-unmergeable-files.md#moving-a-lock-to-another-branch-goal-1)): each lock passes to
+the branch the changeset is now on, checked as an acquisition by that branch, and is never free in between. Across
+scopes, the developer takes the changeset's locks on the branch it's now on and releases them on the branch that held
+them. A client takes a file's lock when the developer starts editing it, as the successor-locks LEP describes, not when
+the changeset is committed onto a branch; taking it automatically when a tool opens the file is the transparent locking
+that LEP leaves to a later proposal ([Non-Goals](2026-06-19-successor-locks-unmergeable-files.md#non-goals)). (*Goals 3,
+4, 5.*)
+
+**Locking against the ground.** This proposal extends the successor-locks LEP's lock check to the instance that asks for
+a lock. That LEP judges a lock request against the file's content at the branch's latest revision as the server holds it
+([Lock acquisition](2026-06-19-successor-locks-unmergeable-files.md#lock-acquisition-goal-1-goal-3)), so moving a local
+anchor changes nothing the check looks at ([Lock-denial error
+surface](2026-06-19-successor-locks-unmergeable-files.md#lock-denial-error-surface-goal-6)). Committing without syncing
+makes a ground that lags the branch's latest the normal state, and under that check a developer could take the lock on
+an unmergeable file their ground holds at older content, edit that content, and see the landing refuse the edit as a
+change both sides made. A lock request from an instance therefore names where its ground's files came from: the branch
+revision it starts from, the revision a selective sync took each file from, and the revisions on the remote its carried
+revisions landed as. The server accepts only revisions of the branch there, and judges caught up and ahead against the
+file's content in that ground rather than at the branch's latest. An instance that hasn't synced past a concluded edit
+to the file is behind, and its remedy is a sync, or a selective sync that takes the file; an edit the instance concluded
+itself, through a revision it committed and still carries, counts, since its ground holds that content. Because the
+branch's latest descends from every revision the request names, a ground that's caught up or ahead means the branch is
+too, so the extension refuses everything the branch check refuses. An old client's request names no ground, and the
+server judges it against the branch's latest, as that LEP describes. The lock still belongs to the branch, and that
+LEP's other rules — scopes, conclusion at a push, leases, moving a lock and enforcement policy — stay as it describes.
+(*Goal 9.*)
 
 **Links and layers.** A changeset belongs to the instance, not to one repository: it holds changes anywhere in the
 instance's working tree, under the mount path of a [link](../glossary.md#link) or a [layer](../glossary.md#layer) as
@@ -824,17 +869,18 @@ describes for a creator's diverged machines arrives with v2. Membership is whole
 deferred to v2. The commit delay is one setting for all files; choosing it by file type is a later extension that
 neither v1 nor v2 depends on (see *Marking files dirty and committing onto a changeset*).
 
-v1 also commits without syncing (Goal 9), and that needs no second changeset: a committed change leaves the attached set
-and becomes a carried revision in the ground, so the working tree stays the ground plus the default. Keeping the
-committed change as an attached changeset until the ground contains it — the design that would pull v2's overlay of
-several changesets into v1 — fails twice over. Work that follows committing routinely edits the lines just committed,
-which the clean-mergeability requirement forbids between two attached changesets, so the default couldn't hold the
-follow-up fix. And a committed change must never be committed again, which every attached changeset is a candidate for.
-Committed work belongs *under* the attached changesets, which is what the ground is. What v1 takes on for Goal 9 is
-instead the landing onto the latest, with its server-side extension, and a ground that carries revisions, with the sync
-rules for them (see *Committing without syncing*). The landing is the server-side fast-forward merge with one parent
-instead of two, merging inside files where the repository opts in, and carrying a revision onto a new ground is the
-three-way merge that ground advancement already runs, so neither waits on v2.
+Committing without syncing (Goal 9) belongs in v1, since a developer on a busy branch commits the default changeset one
+change after another, and it needs no second changeset: a committed change leaves the attached set and becomes a carried
+revision in the ground, so the working tree stays the ground plus the default. Keeping the committed change as an
+attached changeset until the ground contains it — the design that would pull v2's overlay of several changesets into v1
+— fails twice over. Work that follows committing routinely edits the lines just committed, which the clean-mergeability
+requirement forbids between two attached changesets, so the default couldn't hold the follow-up fix. And a committed
+change must never be committed again, which every attached changeset is a candidate for. Committed work belongs *under*
+the attached changesets, which is what the ground is. What v1 takes on for Goal 9 is instead the landing onto the
+latest, with its server-side extension, and a ground that carries revisions, with the sync rules for them (see
+*Committing without syncing*). The landing is the server-side fast-forward merge with one parent instead of two, merging
+inside files where the repository opts in, and carrying a revision onto a new ground is the three-way merge that ground
+advancement already runs, so neither waits on v2.
 
 **v2 — multiple changesets, several attached and overlaid.** The second phase adds non-default changesets and the
 operations over them — creating, attaching, detaching, parking, and reassigning changes between changesets — and
@@ -873,13 +919,14 @@ Questions* lists it.
   default, that instance. Each revision of a changeset also names its ground, the revisions that ground's files came
   from, and, for a revision that copying commits, the changeset and revision it copied, as revision metadata that a
   client which doesn't know it ignores, as it ignores any key it doesn't know (`RevisionMetadata::from_metadata` in
-  [`lore-revision/src/revision.rs`](../../lore-revision/src/revision.rs)). A v(N-1) client never sees a changeset: it
-  appears in no branch listing. A revision landed without syncing is an ordinary revision with one parent, and a ground
-  that carries revisions, or that a selective sync composed, is an ordinary revision, so neither committing without
-  syncing nor a selective sync changes any serialization. The spec names the changeset and revision metadata keys, and
-  the listing request and landing mode that *Client/server protocols* describes; each is additive: a client ignores
-  revision metadata keys it doesn't know, and a client facing a server without the request or the mode keeps its
-  changesets local or falls back, as described there.
+  [`lore-revision/src/revision.rs`](../../lore-revision/src/revision.rs)). A conflicted file in a changeset's revision
+  names its merge copies' content in its file metadata. A v(N-1) client never sees a changeset: it appears in no branch
+  listing. A revision landed without syncing is an ordinary revision with one parent, and a ground that carries
+  revisions, or that a selective sync composed, is an ordinary revision, so neither committing without syncing nor a
+  selective sync changes any serialization. The spec names the changeset, revision and file metadata keys, and the
+  listing request and landing mode that *Client/server protocols* describes; each is additive: a client ignores revision
+  metadata keys it doesn't know, and a client facing a server without the request or the mode keeps its changesets local
+  or falls back, as described there.
 - **Client/server protocols** — Local-only changesets involve no protocol. Pushing a changeset needs a server that
   supports changesets: one that holds their metadata, refuses any change to a changeset from anyone but its creator — a
   push, a change to its metadata or its removal, which a repository administrator can also make, for a departed user's
@@ -970,9 +1017,9 @@ Questions* lists it.
   code of its own that a script can test for, which the spec assigns. Every `lore changeset` operation,
   `lore file resolve`, and every event this proposal adds is part of the C API (`lore-capi`) and the JS bindings, as the
   CLI's other commands are. The service process carries the same commands and events between a tool and the instance, so
-  a client and service that disagree on them are incompatible, which the version handshake
-  [ADR-00025](../developing/decisions/00025-service-version-compatibility.md) proposes refuses up front; Lore refuses an
-  older service an instance a newer Lore upgraded, as it refuses any older Lore.
+  a client and service that disagree on them are incompatible, which the version handshake that
+  [ADR-00025](../developing/decisions/00025-service-version-compatibility.md) describes refuses up front; Lore refuses
+  an older service an instance a newer Lore upgraded, as it refuses any older Lore.
 - **Glossary** — The proposal changes the glossary's entries for *commit* (committing onto a changeset as well as onto a
   branch, and the whole changeset when nothing is staged), *dirty* (a mark that makes a file a member of a changeset),
   *stage* (choosing which members of a changeset to commit onto a branch), *resolve* (settling a conflict in whichever
@@ -982,11 +1029,16 @@ Questions* lists it.
   changeset the ground it records), *scan* (reconciling against the ground and the attached changesets, and marking each
   change dirty on a changeset), *unresolve* (with `lore file unresolve`, in whichever changeset holds the conflict),
   *mine* and *theirs* (in a changeset's conflict with the ground, the changeset's version and the ground's), *shared
-  store* (instances keep changesets rather than staged state), *latest* and *branch point* (a changeset has them too),
-  and *anchor* and *staged revision* (the staged anchor gives way to the changeset), and adds entries for *changeset*,
-  *default changeset*, *attach*, *detach*, *re-ground*, *copy* (a changeset), *refresh* (a copy), *ground*, *carried
-  revision*, *member*, *intent-only*, *unmergeable*, *commit delay*, *land*, *net change* and *clash*. *Changeset* takes
-  over a word Lore uses loosely today for a set of changes, in
+  store* and *repository instance* (instances keep changesets rather than staged state), *conflict* (also from
+  attaching, ground advancement and copying, and committed onto a changeset as its state), *merge copy* (a conflict in a
+  changeset names its merge copies in the conflicted file's metadata, and Lore writes them wherever it materializes the
+  conflict), *reset* (resetting a file in a changeset drops its change in a new revision of the changeset), *unmergeable
+  file* (also a file whose content Lore can't merge as text), *lock (v)*, *caught up*, *ahead* and *behind* (judged, for
+  a lock request from an instance, against the file's content in the instance's ground), *latest* and *branch point* (a
+  changeset has them too), and *anchor* and *staged revision* (the staged anchor gives way to the changeset), and adds
+  entries for *changeset*, *default changeset*, *attach*, *detach*, *re-ground*, *copy* (a changeset), *refresh* (a
+  copy), *ground*, *carried revision*, *member*, *intent-only*, *commit delay*, *land*, *net change* and *clash*.
+  *Changeset* takes over a word Lore uses loosely today for a set of changes, in
   [ADR-00021](../developing/decisions/00021-view-independent-merges-and-subtree-grafting.md) and in two doc comments in
   [`lore/src/file.rs`](../../lore/src/file.rs); those move to other words, *set of changes* and *staged files*. A
   Mercurial changeset is a revision, which a Lore changeset isn't (see *Prior Art*). The [canon language
@@ -1005,6 +1057,16 @@ Questions* lists it.
   library read. Tools and agents depend on it, so the spec names it, and it stays stable across releases.
 - **Notifications** — Unchanged: the remote publishes `branch_pushed` for a branch push, a landing included, and nothing
   for a changeset push, so an older subscriber sees no changeset and automatic committing publishes nothing.
+- **Successor locks** — Extends the lock check of
+  [`2026-06-19-successor-locks-unmergeable-files`](2026-06-19-successor-locks-unmergeable-files.md) for an instance, as
+  *Locking against the ground* describes: a lock request names where the instance's ground's files came from, and the
+  server judges caught up and ahead against the file's content there instead of at the branch's latest, so a sync
+  becomes the remedy for an instance that's behind, where that LEP says a local sync changes nothing the check looks at.
+  The ground is a new, additive part of the lock request: a server without the extension ignores it and judges the
+  branch's latest, refusing what it refuses today, and the landing still refuses a stale edit to an unmergeable file; an
+  old client's request names no ground and is judged as today. Detaching and attaching a changeset release and take its
+  locks through that LEP's own release and acquisition, so they need nothing more from the server. Every other rule of
+  that LEP stays as it describes.
 - **Copy-on-write clone** — A clone that
   [`2026-10-31-copy-on-write-instance-clone`](2026-10-31-copy-on-write-instance-clone.md) makes also copies the source's
   changesets, as *Cloning an instance* describes, so its state still equals the source's, changesets included.
@@ -1068,9 +1130,10 @@ not deferred.
 1. **Lore learns to refuse an instance it can't read.** A Lore release that refuses an instance in a format newer than
    it knows ships first, and reaches developers before changesets do, since no release in use today refuses an instance
    by its format (see *Risks and Assumptions*). Nothing else changes.
-2. **Servers upgrade.** A repository's server gains support for changesets — their metadata, the listing by creator and
-   the landing mode — before its developers get a client with changesets (see *Risks and Assumptions*). Clients see no
-   change: an older client never asks for a changeset or the landing mode.
+2. **Servers upgrade.** A repository's server gains support for changesets — their metadata, the listing by creator, the
+   landing mode and judging a lock request against the ground it names — before its developers get a client with
+   changesets (see *Risks and Assumptions*). Clients see no change: an older client never asks for a changeset or the
+   landing mode.
 3. **Clients upgrade.** A new client upgrades an instance the first time it uses it, and the upgrade is one-way.
    Existing per-file dirty state becomes membership in the default changeset, and any staged files become that
    changeset's staged files, so both uncommitted work and the choice of what to commit are preserved; what goes away is
@@ -1101,13 +1164,13 @@ How each client works with each server, across the phases:
 
 **Rollback.** Each phase has its own signal that it went wrong and its own way back.
 
-- **Clients (phase 3).** The signals are automatic commits or pushes that keep failing, which `lore status` reports as
-  the last push that failed; interrupted operations that don't complete; an instance's local store growing past what its
-  work explains; and a developer who needs a tool only the older client supports, which Lore then refuses the upgraded
-  instance. Rolling back means cloning a fresh instance with the older client, or converting the instance back with a
-  command the new Lore provides, which turns the attached changesets' members back into dirty and staged files and
-  refuses while a changeset holds changes the older client couldn't reach and the remote doesn't hold. Converting back
-  an instance whose ground carries revisions leaves it on the revision holding that ground; the older client's
+- **Clients (phase 3).** The signals are automatic committing or pushing that keeps failing, which `lore status` reports
+  as the last push that failed; interrupted operations that don't complete; an instance's local store growing past what
+  its work explains; and a developer who needs a tool only the older client supports, which Lore then refuses the
+  upgraded instance. Rolling back means cloning a fresh instance with the older client, or converting the instance back
+  with a command the new Lore provides, which turns the attached changesets' members back into dirty and staged files
+  and refuses while a changeset holds changes the older client couldn't reach and the remote doesn't hold. Converting
+  back an instance whose ground carries revisions leaves it on the revision holding that ground; the older client's
   `lore commit` is then refused as behind the branch's latest, as committing after a fast-forward merge is today, and a
   sync to the latest brings the instance back onto the branch, since the latest contains every carried revision. Pushed
   changesets stay on the server through a client rollback.
@@ -1130,11 +1193,15 @@ in-progress work and its membership to the remote — only where the repository 
 changeset pushed, with local-only changesets and intent-only members as the opt-out. The server enforces single-writer
 ownership, so a malicious peer can't alter another user's changeset; the most it can do with its own is offer a net
 change that a user explicitly copies and resolves — and read access to a pushed changeset follows the repository's read
-permissions, no broader — no different in trust terms from using any branch. The creator identity and the local-only or
-pushed setting of a changeset become integrity-sensitive metadata. Committing without syncing has the server write the
-landed revision on the pushing user's behalf, as its fast-forward merge does today, from content the user already has
-the right to push onto that branch; it grants no write the user didn't have, and a protected branch refuses it as it
-refuses any push.
+permissions, no broader — no different in trust terms from using any branch. A repository administrator can remove
+another user's pushed changeset, such as a departed user's, but can't push to it. The creator identity and the
+local-only or pushed setting of a changeset become integrity-sensitive metadata. Committing without syncing has the
+server write the landed revision on the pushing user's behalf, as its fast-forward merge does today, from content the
+user already has the right to push onto that branch; it grants no write the user didn't have, and a protected branch
+refuses it as it refuses any push. A lock request names the requesting instance's ground, which the server can't verify
+the instance holds; naming revisions the instance doesn't hold gains it nothing, since the server accepts only revisions
+of the branch and a ground that's caught up there means the branch is too, as the successor-locks check already
+requires.
 
 ## Privacy Considerations
 
@@ -1245,6 +1312,10 @@ then the remote keeps it, out of every listing (see *Reclaiming discarded change
   `lore commit` ships the whole changeset when nothing is staged and no longer refuses when the branch has moved on,
   `lore push` lands rather than refuses when the remote has moved on, `lore sync` no longer refuses while files are
   staged, and `stage` and `unstage` become selectors over changeset membership.
+- An instance whose ground holds an unmergeable file at content older than a concluded edit has to sync that file before
+  it can take the file's lock, so editing such a file still waits for a sync.
+- Detaching a changeset gives up the locks on the unmergeable files it edits, so even a brief park lets another
+  developer take one, and taking it back can mean resolving a conflict with their concluded edit.
 
 ## Alternatives Considered
 
@@ -1317,6 +1388,19 @@ files, so the developer reassigns, commits or detaches a change first, as attach
 *Rejected because:* it blocks a sync on how the developer has organized their own work, at a moment they may need the
 new ground, where Goal 8 wants a conflict set aside as committed state rather than holding up other work.
 
+### Merge copies as files in the changeset, or none for a mergeable file
+
+Commit each conflict's merge copies onto the changeset as files beside the conflicted file, or give a mergeable file's
+conflict only its conflict markers, with no merge copies or with copies left on disk outside the changeset, as a merge
+leaves them today.
+
+*Rejected because:* as files, the merge copies would enter the changeset's tree, three entries per conflict that every
+repository's ignore filter keeps out of scans everywhere else, and every operation on the changeset would carry them
+like its content. With none, a conflict in a changeset would lose the full sides a merge gives merge tools and
+developers today, and copies left only on disk wouldn't reach another machine with the conflict and would go stale when
+the changeset is re-grounded or detached. Naming them in the conflicted file's metadata keeps them out of the tree while
+every attach can write them.
+
 ### Push changesets by default
 
 Push every changeset unless its developer makes it local-only, as this proposal's first draft did with the default
@@ -1371,6 +1455,17 @@ work leave the working tree on every such sync, until the build machine catches 
 committed work in the tree whichever revision they sync to. A developer who wants the earlier revision without it drops
 the carried revision explicitly (see *Committing without syncing*).
 
+### Keep a parked changeset's locks
+
+Leave a detached changeset's locks held while it's parked, either until their lease runs out, as for any session left
+idle on its file, or renewed for as long as the changeset exists.
+
+*Rejected because:* a lapsing lease lets a short park keep the file and a long one lose it, at a moment the developer
+doesn't see, and renewing the lease for the changeset's lifetime lets parked work that nobody is editing keep everyone
+else off the file indefinitely, the idle session the successor-locks LEP's lease exists to end. Detaching is the point
+the developer chose to stop working on the file, so releasing there is explicit, and attaching takes the lock again
+under the check any lock request gets.
+
 ### An instance-wide active changeset with no per-call override
 
 Keep a single per-instance pointer to an *active* changeset that every new change goes to, switched by whoever needs
@@ -1416,19 +1511,23 @@ the backup it would buy before an upgrade is short-lived.
 Split this proposal in three, each accepted on its own: changesets with only the default changeset, committing without
 syncing, and several attached changesets.
 
-*Rejected because:* the three rest on one model, `working tree = ground + Σ(attached changesets)`, and each would have
-to settle it. Committing without syncing and selective sync change what the ground is, and several attached changesets
-change what's summed on top of it; designed apart, each proposal would define the ground or the overlay for itself, and
-the invariant would hold only if all three happened to agree. The phasing keeps the cost of one proposal down instead:
-v1 is implementable and useful on its own, and v2 builds on it without changing what v1 decides.
+*Rejected because:* committing without syncing is how committing a changeset works on a busy branch, not a feature
+beside it: without it, every changeset committed there forces a sync, which re-grounds the developer's remaining
+changesets onto everyone else's changes, and changesets would leave Motivation 7 unsolved. And the three rest on one
+model, `working tree = ground + Σ(attached changesets)`, and each would have to settle it. Committing without syncing
+and selective sync change what the ground is, and several attached changesets change what's summed on top of it;
+designed apart, each proposal would define the ground or the overlay for itself, and the invariant would hold only if
+all three happened to agree. The phasing keeps the cost of one proposal down instead: v1 is implementable and useful on
+its own, and v2 builds on it without changing what v1 decides.
 
 ### Require a sync before committing
 
 Refuse to commit unless the ground is the branch's latest, as `lore commit` does today and as the first draft of this
 proposal did.
 
-*Rejected because:* committing would take everyone else's changes first, every time, which breaks teams that sync only
-to revisions a build machine produced artifacts for ([raised in this proposal's public
+*Rejected because:* on a busy branch, committing would take everyone else's changes first, every time, and re-ground the
+developer's remaining changesets onto changes they haven't built, which breaks teams that sync only to revisions a build
+machine produced artifacts for ([raised in this proposal's public
 discussion](https://github.com/EpicGames/lore/pull/74#issuecomment-4907103547)), and on a large repository the sync can
 cost far more than committing.
 
