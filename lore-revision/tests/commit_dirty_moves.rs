@@ -4532,3 +4532,70 @@ async fn a_commit_leaving_out_a_dirty_move_of_an_added_directory_onto_a_committe
         );
     }
 }
+
+/// A `lore status --scan` over a staged move keeps the move for the commit that follows it: the
+/// moved files reach the revision with their move recorded, and their nodes keep the ones the
+/// last revision held at their old paths, as the commit without the scan records them.
+#[tokio::test]
+async fn a_scan_over_a_staged_move_keeps_the_move_for_its_commit() {
+    for (moved, to, files, below, dir, kept) in [
+        (
+            "A/A1",
+            "B/A1",
+            &["A/A1/x.txt", "A/A1/y.txt"][..],
+            &["B/A1/x.txt", "B/A1/y.txt"][..],
+            Some(("B/A1", "A/A1")),
+            &["A", "B"][..],
+        ),
+        (
+            "A/A1/x.txt",
+            "B/x.txt",
+            &["A/A1/x.txt"][..],
+            &["B/x.txt"][..],
+            None,
+            &["A", "A/A1", "B"][..],
+        ),
+    ] {
+        with_instance(|instance| async move {
+            let first = committed(&instance, &[files, &["B/keep.txt", "other.txt"]].concat()).await;
+            let held = tree_paths(&instance, &first).await;
+            staged_moved(&instance, moved, to).await;
+            let case = format!("the move of {moved} to {to}");
+
+            scanned(&instance).await;
+
+            let staged = staged_tree(&instance).await;
+            let expected: BTreeSet<_> = [(FileAction::Move as u16, moved.to_string(), held[moved])]
+                .into_iter()
+                .collect();
+            assert_eq!(
+                status_changes(&instance, &first, &staged).await,
+                expected,
+                "{case}: the status after the scan"
+            );
+
+            let revision = test_commit(&instance, "Moved").await;
+            for old in files {
+                assert_eq!(
+                    delta_action(&instance, &revision, held[*old]).await,
+                    Some(FileAction::Move as u16),
+                    "{case}: the delta of {old}"
+                );
+            }
+            let mut moved_pairs: Vec<(&str, &str)> = files
+                .iter()
+                .zip(below)
+                .map(|(old, new)| (*new, *old))
+                .collect();
+            moved_pairs.extend(dir);
+            let untouched: Vec<(&str, NodeID)> = kept
+                .iter()
+                .copied()
+                .chain(["B/keep.txt", "other.txt"])
+                .map(|path| (path, held[path]))
+                .collect();
+            assert_revision_of(&instance, &revision, &held, &moved_pairs, &untouched).await;
+        })
+        .await;
+    }
+}
