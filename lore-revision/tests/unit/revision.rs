@@ -47,6 +47,7 @@ mod moved_out;
 mod remote_comparison;
 mod replaced_mounts;
 mod resolve;
+mod specifier_tests;
 mod stale_directory;
 mod sync;
 mod sync_hold;

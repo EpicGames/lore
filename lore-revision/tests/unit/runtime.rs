@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod spawn_tests;
+
 mod check_cancelled {
     use std::sync::Arc;
 

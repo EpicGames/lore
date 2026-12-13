@@ -41,6 +41,7 @@ mod namespace;
 mod pending;
 mod relocate;
 mod reparent;
+mod repository_tests;
 mod save;
 mod scoped_diff;
 mod served;

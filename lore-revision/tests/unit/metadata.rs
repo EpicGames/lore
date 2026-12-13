@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod keys_tests;
+
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;

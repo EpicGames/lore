@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+//! The token store. A process of its own, as the tests set `LORE_AUTH_PATH` and `LORE_AUTH_STORE`
+//! in the process environment, which other tests running in the process would see.
 mod tests {
     use std::sync::Arc;
     use std::sync::OnceLock;

@@ -12,7 +12,8 @@
 //!   listing and the claim; with the claim
 //!   ignoring the listing's mark, or answering a stale search from its listing without the find
 //!   through the chain; and where a search's answer the listing holds under its old name is left
-//!   unclaimed (the stage listing without a mark is `tests/stage.rs`'s to catch);
+//!   unclaimed (the stage listing without a mark is
+//!   `tests/unit/stage/working_tree_tests.rs`'s to catch);
 //! - the respell scenario where the search tests the directory's count before its walk rather
 //!   than after: a respell moving a child the walk has not reached yet in front of it, its name
 //!   hash the same throughout, is missed; its counter without the walk's `Point::IterStep`; with

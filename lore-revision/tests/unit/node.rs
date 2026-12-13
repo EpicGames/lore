@@ -4,6 +4,7 @@ use lore_base::types::ZeroHeapAlloc;
 use lore_revision::interface::LoreNodeType;
 use zerocopy::IntoBytes;
 
+mod block_tests;
 mod cycle_tests;
 mod name_rules_tests;
 mod reserved_name_tests;

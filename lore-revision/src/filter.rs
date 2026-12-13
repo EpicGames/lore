@@ -2334,7 +2334,7 @@ impl FilterInstance {
     /// something below it; the contents stay excluded unless such a rule
     /// actually matches them. Git prunes there instead and documents
     /// re-inclusion below an excluded directory as impossible -- one of the
-    /// departures `tests/filter_gitignore.rs` enumerates and asserts.
+    /// departures `tests/unit/filter_gitignore.rs` enumerates and asserts.
     #[cfg(feature = "test-util")]
     #[lore_macro::test_pub]
     fn should_descend(&self, state: FilterState, path: &impl FilterPath) -> bool {

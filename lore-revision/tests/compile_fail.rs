@@ -8,6 +8,9 @@
 //! - `ReadHandle` does not expose `store` / `compare_and_swap` / `flush`.
 //! - `write_mutable_store` requires a `&RepositoryWriteToken` in scope, so a
 //!   read-only command callback (which has no token bound) cannot reach it.
+//!
+//! A target of its own, behind the `compile_fail_tests` feature, so a plain `cargo test` leaves it
+//! out: each case runs the compiler.
 
 #[test]
 fn compile_fail_tests() {

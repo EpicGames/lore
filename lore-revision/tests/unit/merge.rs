@@ -3,6 +3,8 @@
 // Fixtures build filesystem state directly; what these test is how the merge reads and writes it.
 #![allow(clippy::disallowed_methods)]
 
+mod text_tests;
+
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::fs::filesystem_provider::FilesystemProvider;
 use lore_revision::fs::filesystem_provider::FsError;

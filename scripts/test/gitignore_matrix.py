@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
 """Generate the gitignore ground-truth table used by
-`lore-revision/tests/filter_gitignore.rs`.
+`lore-revision/tests/unit/filter_gitignore.rs`.
 
 Ground truth comes from git itself, never from a reading of the spec. Each case
 gets a throwaway repository: the patterns are written to `.gitignore`, a fixed

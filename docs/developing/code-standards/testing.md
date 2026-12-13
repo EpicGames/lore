@@ -7,7 +7,7 @@ This document defines the standard patterns for testing across the Lore codebase
 | Type | Location | Framework | Purpose |
 | --- | --- | --- | --- |
 | **Unit tests** | `tests/unit/` in each crate | Rust/tokio | Module-level testing |
-| **Integration tests** | `lore-revision/tests/` | Rust/tokio | Cross-module testing |
+| **Standalone tests** | `tests/<name>.rs` in each crate | Rust/tokio | Tests that need a process of their own |
 | **Smoke tests** | `scripts/test/` | Python/pytest | CLI and server testing |
 | **Load tests** | Internal infrastructure | Internal harness | Performance testing |
 
@@ -266,7 +266,7 @@ async fn test_with_isolated_state() {
 **Key files:**
 
 - `lore-revision/tests/helper.rs` — `test_store_create()`, `setup_test_execution()`.
-- `lore-revision/tests/` — Cross-module integration tests.
+- `lore-revision/tests/<name>.rs` — Tests that need a process of their own, each its own binary.
 - `lore-integration-tests/` — Tests against real infrastructure, without mocking
 
 ### Scratch space on disk

@@ -5,6 +5,9 @@
 //!
 //! Run with:
 //!     `cargo test -p lore-revision --release --test filter_walk_bench -- --nocapture`
+//!
+//! A process of its own, as it reports timings, which other tests running in the process would
+//! distort.
 
 use lore_revision::filter::FilterInstance;
 use lore_revision::util::path::RelativePath;

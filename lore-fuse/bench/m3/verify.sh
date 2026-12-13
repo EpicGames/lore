@@ -27,12 +27,9 @@ crates=(-p lore-revision -p lore-fuse -p lore-io -p lore-integration-tests)
 step clippy cargo clippy "${crates[@]}" --all-targets -- -D warnings
 step fmt cargo fmt "${crates[@]}" --check
 step suites cargo test -p lore-revision --test fuse_allocations --test fuse_lookup_latency --test fuse_mount \
-    --test state --test node_modify
+    --test state
 step unit cargo test -p lore-revision --test unit
-step commands cargo test -p lore-revision --test stage --test stage_intent --test unstage --test commit \
-    --test dirty --test diff_views --test filesystem_diff_stream --test diff3_streaming --test realize_views \
-    --test helper --test reset --test nested_repository --test merge_metadata_inherit \
-    --test sync --test path_allocations --test parallel_reads --test sync_layer_views --test view_change_exactness
+step commands cargo test -p lore-revision --test helper --test path_allocations
 step protocol cargo test -p lore-fuse --test protocol_bench --test mount_read_write
 step fuselib cargo test -p lore-fuse --test unit
 step io cargo test -p lore-io

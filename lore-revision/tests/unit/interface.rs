@@ -7,6 +7,7 @@ mod call_environment_tests;
 mod encoding_tests;
 mod event_interval_tests;
 mod metadata_repr_tests;
+mod serialize_tests;
 
 use lore_revision::auth::AuthMode;
 use lore_revision::interface::*;

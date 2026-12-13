@@ -18,6 +18,9 @@
 //!
 //! Run with:
 //!     `cargo test -p lore-revision --release --test filter_descend_bench -- --nocapture`
+//!
+//! A process of its own, as it reports timings, which other tests running in the process would
+//! distort.
 
 use std::time::Instant;
 

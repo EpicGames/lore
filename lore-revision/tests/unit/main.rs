@@ -7,33 +7,48 @@
 //! separate `tests/*.rs` file instead.
 
 mod auth;
+mod auth_exchange;
 mod branch;
+mod branch_latest;
 /// The operations, model and racers of the branch races, shared with the exhaustive races of
 /// `tests/race_orders`.
 #[path = "../support/branch_races.rs"]
 mod branch_races;
 mod case_folding;
 mod change;
+mod clone;
 mod cluster;
 mod commit;
+mod commit_dirty_moves;
+mod commit_in_memory;
+mod composite_store;
 mod dependency;
-/// The fixtures of the move tests, shared with the process-isolated tests of a commit's dirty
-/// moves.
-#[path = "../support/dirty_move_fixture.rs"]
+mod diff3_streaming;
+mod diff_views;
+mod dirty;
 mod dirty_move_fixture;
+mod errors;
 mod event;
 mod file;
+mod filesystem;
+mod filesystem_diff_stream;
 mod filter;
+mod filter_gitignore;
 mod filter_walk;
 mod find;
+mod fragment;
 mod fs;
 mod global;
+mod hash;
 /// The fixtures the crate's process-isolated tests include, shared with these.
 #[path = "../helper.rs"]
 mod helper;
 mod history;
 mod immutable;
+mod immutablestore;
+mod in_memory_store;
 mod infer;
+mod inflight;
 mod instance;
 mod instance_delete;
 mod instance_in_use_retry;
@@ -42,20 +57,37 @@ mod interface;
 mod layer;
 mod link;
 mod lock;
+mod lore;
 mod merge;
+mod merge_metadata_inherit;
 mod metadata;
+mod mutablestore;
+mod nested_repository;
 mod node;
+mod node_add;
+mod node_add_parallel;
+mod node_delete;
+mod node_modify;
 mod notification;
+mod packstore;
 mod paged_remote;
+mod parallel_reads;
+mod path;
 mod progress;
 mod protocol;
+mod quic;
 /// The repositories and ids of the races, shared with the exhaustive races of `tests/race_orders`.
 #[path = "../support/race_fixture.rs"]
 mod race_fixture;
+mod realize_views;
 mod records;
 mod refusal;
 mod relay;
 mod repository;
+mod repository_format;
+mod repository_prefetch;
+mod reset;
+mod reverted_directory;
 mod revision;
 mod runtime;
 mod scope;
@@ -64,11 +96,23 @@ mod scope;
 #[path = "../support/scope_races.rs"]
 mod scope_races;
 mod service_state;
+mod shared_store;
 mod stage;
+mod stage_intent;
 mod state;
 mod store;
+mod store_error;
+mod swfs_record_diff;
+mod sync;
+mod sync_layer_views;
+mod sync_views;
+mod task_queue;
+mod types_serde;
 mod unmergeable;
+mod unstage;
 mod util;
+mod verify;
+mod view_change_exactness;
 mod view_difference;
 /// The seeded xorshift these tests share with the FUSE tests' own binaries.
 #[path = "../support/xorshift.rs"]

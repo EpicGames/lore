@@ -7,6 +7,8 @@
 //! Mounting needs the `EpicVFS` driver running, and hangs without it, so a machine without the
 //! driver sets `LORE_TEST_NO_SWFS`, which skips the test, as `-m "not swfs"` does the smoke
 //! tests. The test runs on Windows x86-64 only.
+//!
+//! A process of its own, as the mount fixture initializes the process-wide mount manager.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 #[path = "support/swfs_mount_fixture.rs"]

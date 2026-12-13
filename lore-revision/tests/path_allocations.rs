@@ -25,6 +25,9 @@
 //! They stay compiled by every build, which is what catches a platform they no longer build
 //! on. Without the interposer or the system allocator the counts read as absent, as they do
 //! off Linux, and the walk still runs.
+//!
+//! A process of its own, as the interposer counts every allocation the process makes, so other
+//! tests running beside these would add to the counts.
 
 #[cfg(test)]
 mod tests {

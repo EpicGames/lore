@@ -24,10 +24,13 @@
 //!
 //! The counts are deterministic in the tree and the views, so they are asserted against each
 //! other here; the clock is reported. What the counts have to be for a given tree is asserted in
-//! `diff_views.rs` instead, where the tree is small enough to name every path.
+//! `tests/unit/diff_views.rs` instead, where the tree is small enough to name every path.
 //!
 //! Run with:
 //!     `cargo test -p lore-revision --release --test diff_walk_bench -- --ignored --nocapture`
+//!
+//! A process of its own, as it reports timings, which other tests running in the process would
+//! distort.
 
 #[cfg(test)]
 mod tests {

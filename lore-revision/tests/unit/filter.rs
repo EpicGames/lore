@@ -4,8 +4,10 @@
 //! module can reach, the rules [`FilterInstance::add_path_inclusion`]
 //! produces, and the verdicts of authored rules where they depend on which
 //! lines a step visits. The other behaviour of authored rules is asserted in
-//! `tests/filter.rs`, except the subtree companion an escaped trailing `*` does
-//! not get.
+//! `tests/unit/filter/rules.rs`, except the subtree companion an escaped
+//! trailing `*` does not get.
+
+mod rules;
 
 use lore_revision::filter::*;
 use lore_revision::util::path::RelativePath;

@@ -27,6 +27,9 @@
 //! own, in either direction. A change to its size therefore needs a control that
 //! changes only the size -- a dead field of the same width -- before a delta is
 //! read as the cost of work.
+//!
+//! A process of its own, as it reports timings and allocation counts, which other tests running in
+//! the process would distort.
 
 use std::time::Instant;
 
