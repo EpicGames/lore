@@ -454,6 +454,13 @@ pub(crate) fn denied(id: RepositoryId) -> bool {
     crate::runtime::try_execution_context().is_some_and(|context| context.repository_denied(id))
 }
 
+/// Records that the linked repository `id` refused the caller, so the rest of the call skips it.
+fn deny(id: RepositoryId) {
+    if let Some(context) = crate::runtime::try_execution_context() {
+        context.deny_repository(id);
+    }
+}
+
 /// `read` of the repository `id` linked at `path`, or `None` where the repository refuses the
 /// caller, which the rest of the call then skips without reading it again. Any other failure names
 /// the link.
@@ -475,9 +482,7 @@ pub(crate) async fn skip_denied<T, E: ErrorSet + FfiError, P: std::fmt::Display 
                 "Skipping the link at {}, as linked repository {id} refuses access: {err}",
                 display()
             );
-            if let Some(context) = crate::runtime::try_execution_context() {
-                context.deny_repository(id);
-            }
+            deny(id);
             Ok(None)
         }
         Err(err) => {
@@ -4015,7 +4020,9 @@ pub async fn stage_link_pin(
     let in_view = !repository
         .filter
         .excludes_tree(&link_path, true, FilterMode::View);
-    let realize_here = in_view && matches!(realize, LinkPinRealize::WorkingTree);
+    let realize_here = in_view
+        && matches!(realize, LinkPinRealize::WorkingTree)
+        && can_read(&repository, link_context.id);
     let node_target = match mount_source {
         LinkMountSource::Node(node) if !realize_here => node,
         LinkMountSource::SamePath if !realize_here && link_node.mounts_root() => ROOT_NODE,
@@ -4093,8 +4100,10 @@ pub struct PlannedLinkPin {
     link_node: Node,
     target: LinkReference,
     incoming: LinkReference,
-    /// The path the merged branch mounts and its node at the pin the link lands on, for a remount.
-    remount: Option<(RelativePath, NodeID)>,
+    /// The node the link mounts at the pin it lands on, where it may differ from this branch's.
+    remount: Option<NodeID>,
+    /// The path the merged branch's remount exposes.
+    exposes: Option<RelativePath>,
     /// The merged branch's row as this branch would store it, with the node it mounts.
     source: (LinkReference, NodeID),
 }
@@ -4113,8 +4122,8 @@ impl PlannedLinkPin {
 
     /// Where the link's mount lands at the pin it moves to.
     fn mount_source(&self) -> LinkMountSource {
-        match &self.remount {
-            Some((_, node)) => LinkMountSource::Node(*node),
+        match self.remount {
+            Some(node) => LinkMountSource::Node(node),
             None => LinkMountSource::SamePath,
         }
     }
@@ -4189,7 +4198,15 @@ pub(crate) async fn verify_link_pin_change(
     {
         return Ok(());
     }
-    let pin = ResolvedLinkPin::resolve(link_context, target).await?;
+    let link_path = target.link_path.clone();
+    let Some(pin) = skip_denied(
+        (link_context.id, &link_path),
+        ResolvedLinkPin::resolve(link_context, target),
+    )
+    .await?
+    else {
+        return Ok(());
+    };
     let diff = link_pin_diff(link_context, &pin).await?;
     verify_link_pin_diff(
         operation,
@@ -4636,6 +4653,7 @@ async fn classify_link_pins_except(
             None => unchanged.push(link_reference),
         }
     }
+    refuse_unread_rows_left_behind(&repository, &classification.planned, &unchanged)?;
     // One pin holds every link of a repository, so a row carried or kept beside a sibling left to
     // the user is left to the user with it.
     let conflicted: HashMap<RepositoryId, Hash> = classification
@@ -4716,6 +4734,79 @@ async fn kept_beside_a_conflict(
     }))
 }
 
+/// Whether this caller reads linked repository `id`: `repository` grants it, and it refused nothing
+/// earlier in this call.
+pub(crate) fn can_read(repository: &RepositoryContext, id: RepositoryId) -> bool {
+    repository.can_read_link(id) && !denied(id)
+}
+
+/// The states of the two pins of a link, at the target's `link_node` and the incoming
+/// `incoming_node`, and the subtree each mounts, where the two differ. Node ids do not compare
+/// across revisions, so a subtree mount is read as a path from each revision it pins.
+async fn read_remount(
+    link_context: &Arc<RepositoryContext>,
+    (link_node, target_pin): (&Node, Hash),
+    (incoming_node, incoming_pin): (&Node, Hash),
+) -> Result<Option<(Arc<State>, Arc<State>, RelativePath, RelativePath)>, LinkError> {
+    let (state_target_pin, state_incoming_pin) = if incoming_pin == target_pin {
+        let state = State::deserialize(link_context.clone(), target_pin)
+            .await
+            .forward::<LinkError>("Failed deserializing state")?;
+        (state.clone(), state)
+    } else {
+        tokio::try_join!(
+            State::deserialize(link_context.clone(), target_pin),
+            State::deserialize(link_context.clone(), incoming_pin),
+        )
+        .forward::<LinkError>("Failed deserializing state")?
+    };
+    let (current_mount, incoming_mount) = tokio::try_join!(
+        link_source_path(link_context.clone(), &state_target_pin, link_node.child),
+        link_source_path(
+            link_context.clone(),
+            &state_incoming_pin,
+            incoming_node.child
+        ),
+    )
+    .forward::<LinkError>("Failed resolving the subtree a link exposes")?;
+    Ok(
+        (current_mount.as_lowercase_str() != incoming_mount.as_lowercase_str()).then_some((
+            state_target_pin,
+            state_incoming_pin,
+            current_mount,
+            incoming_mount,
+        )),
+    )
+}
+
+/// Refuses where `planned` moves a repository this caller cannot read and one of its rows in
+/// `unchanged` stays at another pin, as one pin holds every link of a repository.
+fn refuse_unread_rows_left_behind(
+    repository: &RepositoryContext,
+    planned: &[PlannedLinkPin],
+    unchanged: &[&LinkReference],
+) -> Result<(), LinkError> {
+    let left_behind = planned.iter().any(|planned| {
+        let id = planned.target.repository;
+        !can_read(repository, id)
+            && unchanged
+                .iter()
+                .any(|row| row.repository == id && row.signature != planned.incoming.signature())
+    });
+    if left_behind {
+        return refuse_unread_merge();
+    }
+    Ok(())
+}
+
+/// The refusal of a merge that has to read a linked repository this caller cannot read. It names
+/// no link, so as not to tell the caller what it cannot read.
+pub(crate) fn refuse_unread_merge<T>() -> Result<T, LinkError> {
+    Err::<T, LinkError>(NotAuthorized.into()).forward(
+        "This merge changes linked content you can't read. Ask someone with access to run it",
+    )
+}
+
 /// [`classify_link_pins`] for one link.
 async fn classify_link_pin(
     repository: &Arc<RepositoryContext>,
@@ -4788,55 +4879,57 @@ async fn classify_link_pin(
         }
         None => None,
     };
-    if base
-        .as_ref()
-        .is_some_and(|(base_node, base_row, base_branch)| {
-            base_node.address == incoming_node.address
-                && base_node.child == incoming_node.child
-                && base_row.same_row(*base_branch, &incoming, sides.incoming_branch)
-        })
-    {
+    let left_at_base = |node: &Node, row: &LinkReference, branch: BranchId| {
+        base.as_ref()
+            .is_some_and(|(base_node, base_row, base_branch)| {
+                base_node.address == node.address
+                    && base_node.child == node.child
+                    && base_row.same_row(*base_branch, row, branch)
+            })
+    };
+    if left_at_base(&incoming_node, &incoming, sides.incoming_branch) {
         return Ok(None);
     }
     let three_way = sides.base.is_some();
     let mut conflicted = false;
+    let carried = incoming_row.carried(sides.incoming_branch, sides.staged_branch);
 
     let link_id: RepositoryId = link_node.address.context.into();
+    // A row this branch changed too cannot be merged without reading the repository.
+    let unread = |link_path, link_node: Node| {
+        if three_way && !left_at_base(&link_node, &target, sides.staged_branch) {
+            return refuse_unread_merge();
+        }
+        Ok(Some(LinkPinClass::Planned(PlannedLinkPin {
+            link_path,
+            link_node,
+            target,
+            incoming: carried,
+            remount: Some(incoming_node.child),
+            exposes: None,
+            source: (carried, incoming_node.child),
+        })))
+    };
+    if !can_read(repository, link_id) {
+        return unread(link_path, link_node);
+    }
     let link_context = repository.to_link_context(link_id).await;
-    // Node ids do not compare across revisions, so a subtree mount is read as a path from each
-    // revision it pins. A linked repository this caller cannot read keeps the mount it has.
-    let mut remount = if (link_node.mounts_root() && incoming_node.mounts_root())
-        || !repository.can_read_link(link_id)
-    {
+    let mut remount = if link_node.mounts_root() && incoming_node.mounts_root() {
         None
     } else {
-        let (state_target_pin, state_incoming_pin) = if incoming_pin == target_pin {
-            let state = State::deserialize(link_context.clone(), target_pin)
-                .await
-                .forward::<LinkError>("Failed deserializing state")?;
-            (state.clone(), state)
-        } else {
-            tokio::try_join!(
-                State::deserialize(link_context.clone(), target_pin),
-                State::deserialize(link_context.clone(), incoming_pin),
-            )
-            .forward::<LinkError>("Failed deserializing state")?
-        };
-        let (current_mount, incoming_mount) = tokio::try_join!(
-            link_source_path(link_context.clone(), &state_target_pin, link_node.child),
-            link_source_path(
-                link_context.clone(),
-                &state_incoming_pin,
-                incoming_node.child
+        let read = skip_denied(
+            (link_id, &link_path),
+            read_remount(
+                &link_context,
+                (&link_node, target_pin),
+                (&incoming_node, incoming_pin),
             ),
         )
-        .forward::<LinkError>("Failed resolving the subtree a link exposes")?;
-        (current_mount.as_lowercase_str() != incoming_mount.as_lowercase_str()).then_some((
-            state_target_pin,
-            state_incoming_pin,
-            current_mount,
-            incoming_mount,
-        ))
+        .await?;
+        match read {
+            Some(remount) => remount,
+            None => return unread(link_path, link_node),
+        }
     };
 
     // This branch's remount, where the merged branch left the mount alone, with the revision the
@@ -4910,16 +5003,7 @@ async fn classify_link_pin(
             .is_ok_and(|found| found.is_valid_or_root());
     }
 
-    let carried = incoming_row.carried(sides.incoming_branch, sides.staged_branch);
-    let readable = repository.can_read_link(link_id);
     let conflict = |source: LinkReference, source_mount: NodeID| {
-        if !readable {
-            return Err(LinkError::internal(format!(
-                "Link conflict at {link_path}: both branches changed a link to a repository this \
-                 user cannot read, so its row cannot be settled here. Merge as a user who can \
-                 read it"
-            )));
-        }
         Ok(Some(LinkPinClass::Conflict(LinkPinConflict {
             link_path: link_path.clone(),
             source,
@@ -4957,12 +5041,14 @@ async fn classify_link_pin(
         return Ok(None);
     }
 
+    let (exposes, remount) = remount.unzip();
     Ok(Some(LinkPinClass::Planned(PlannedLinkPin {
         link_path,
         link_node,
         target,
         incoming: if adopt_row { carried } else { target },
         remount,
+        exposes,
         source: (carried, incoming_node.child),
     })))
 }
@@ -4982,7 +5068,7 @@ pub async fn apply_link_pins(
             link_node,
             target,
             incoming,
-            remount,
+            exposes,
             ..
         } = planned_pin;
 
@@ -4990,14 +5076,14 @@ pub async fn apply_link_pins(
             .to_link_context(link_node.address.context.into())
             .await;
 
-        if target.signature() != incoming.signature() {
+        if target.signature() != incoming.signature() && can_read(&repository, link_context.id) {
             lore_info!(
                 "Link {link_path} pin {} -> {} from merged branch",
                 target.signature(),
                 incoming.signature()
             );
         }
-        if let Some((path, _)) = &remount {
+        if let Some(path) = &exposes {
             lore_info!("Link {link_path} exposes {path} from the merged branch");
         }
 
@@ -5194,19 +5280,17 @@ pub async fn check_link_merge_eligible(
         return LinkMergeEligibility::AutoFollowDisabled;
     }
 
-    let link_remote = match link_context.remote().await {
-        Ok(remote) => remote,
-        Err(_) => return LinkMergeEligibility::Skip,
+    let refused = match link_context.remote().await {
+        Ok(remote) => match branch::load_remote(remote, link_context.id, target_branch).await {
+            Ok(_) => return LinkMergeEligibility::Eligible,
+            Err(err) => is_refusal(&err),
+        },
+        Err(err) => is_refusal(&err),
     };
-
-    if branch::load_remote(link_remote, link_context.id, target_branch)
-        .await
-        .is_err()
-    {
-        return LinkMergeEligibility::Skip;
+    if refused {
+        deny(link_context.id);
     }
-
-    LinkMergeEligibility::Eligible
+    LinkMergeEligibility::Skip
 }
 
 /// Checks whether a linked repository has content divergence between two branches.

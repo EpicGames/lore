@@ -2826,6 +2826,15 @@ updates, auto-follow, and link-scoped operations all run subject to the access p
 of the *linked* partition - the user must have appropriate permissions in the link's
 own partition, not just in the parent.
 
+A merge by a user a linked repository refuses settles only the links to it that one branch
+changed, without reading it, and names none of them. A link only the merged branch moved or changed
+takes its row and pin at every mount of the repository, and a link it adds lands at its pin. Where
+both branches changed a link to the repository, one removed it and the other moved it, this branch
+holds a mount of it the merged branch moves away from, or a folder on one side is a link to it on
+the other, the merge is refused before it stages anything, as `NotAuthorized`, and a user who can
+read the repository runs it. See
+[ADR-00062](../developing/decisions/00062-a-merge-without-access-to-a-linked-repository-refuses-what-it-cannot-settle.md).
+
 ### 23. Layers
 
 §5.7 introduced layers as the local counterpart to links: an overlay of one

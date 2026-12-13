@@ -19,13 +19,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from error_types import BranchAlreadyExistsError, BranchDivergedError
+from error_types import (
+    NOT_AUTHORIZED,
+    BranchAlreadyExistsError,
+    BranchDivergedError,
+    LoreException,
+)
 from link_helpers import (
+    LINKS_TO_ONE_REPOSITORY,
     MOUNTED_TWICE,
     MOUNTED_TWICE_ON_MAIN,
     MountedTwice,
     assert_link_holds,
     assert_mounted_twice_merged,
+    assert_pinned_alike,
     commit_through_mount,
     link_entry,
     link_pin_at,
@@ -33,6 +40,8 @@ from link_helpers import (
     push_revision,
     remote_branch_ids,
     remote_branches_by_name,
+    remount,
+    remove_link,
     repositories_mounted_twice,
     update_link,
 )
@@ -40,6 +49,7 @@ from lore_parsers import parse_complete_json, parse_jsonl
 from oidc_exchange import (
     GRANTED,
     client_with_own_token_store,
+    clone_with_own_token_store,
     commit_a_file,
     created_repository,
     exchange_server,
@@ -48,7 +58,7 @@ from oidc_exchange import (
     repository_maker,
     seed_commit_and_push,
 )
-from test_utils import link_entries, view_file
+from test_utils import current_revision, has_pending_merge, link_entries, view_file
 
 from lore import Lore
 
@@ -722,6 +732,385 @@ def test_link_update_of_a_nested_link_whose_holder_lacks_the_branch_takes_main_t
     assert_link_holds(owner, NESTED, {**SEED, "main.txt": "on main\n"})
     assert sorted(remote_branches_by_name(outer)) == ["feature", "main"]
     assert sorted(remote_branches_by_name(inner)) == ["main"]
+
+
+# Merges by a caller the linked repository refuses
+
+MOUNTS = LINKS_TO_ONE_REPOSITORY["subtrees"]
+FIRST, SECOND = MOUNTS
+
+
+@dataclass
+class RefusedMerge:
+    """`parent`, linking `linked`, with `feature` and main pushed with every grant, and the pin
+    each branch moved the mounts to, by branch."""
+
+    exchange_env: object
+    parent: Lore
+    linked: Lore
+    linked_id: str
+    pins: dict[str, str]
+    readable: bool = False
+
+    def refuse(self, new_lore_repo, scratch_dir, view: list[str] | None = None) -> Lore:
+        """A fresh clone of the parent's main, by a login the linked repository refuses from then
+        on, narrowed to `view` where given."""
+        del self.exchange_env.provider.grants[self.linked_id]
+        denied = clone_with_own_token_store(
+            self.exchange_env,
+            new_lore_repo,
+            scratch_dir,
+            f"denied-auth-store-{self.linked_id}",
+            self.parent,
+        )
+        if view:
+            denied.sync(view=view_file(scratch_dir, "narrow", view))
+        return denied
+
+    def grant(self):
+        self.exchange_env.provider.grants[self.linked_id] = GRANTED
+
+    @property
+    def hidden(self) -> tuple[str, ...]:
+        """What a refusal must not name: the repository and its mounts."""
+        return (self.linked_id, *MOUNTS)
+
+    def pinned_with_access(self) -> str:
+        """The pin both mounts hold in a fresh clone of the parent's main with every grant."""
+        self.grant()
+        return assert_pinned_alike(self.parent.clone(branch="main"))
+
+
+def move_the_pin(merge: RefusedMerge, how: str, content: str):
+    """Moves the pin of every mount of the linked repository on the parent's branch to a new
+    revision holding `<content>.txt`, `how` says: `work` commits through the mount, `pin` and
+    `fixed` pin the link to a revision pushed to the linked repository. Pushes, and records the pin
+    under the branch's name."""
+    if how == "work":
+        for mount in (FIRST, "readable") if merge.readable else (FIRST,):
+            commit_through_mount(
+                merge.parent, {f"{content}.txt": f"{content}\n"}, mount
+            )
+        merge.parent.push()
+    else:
+        pin = push_revision(merge.linked, content, {f"a/{content}.txt": f"{content}\n"})
+        update_link(merge.parent, FIRST, pin=pin)
+    merge.pins[merge.parent.branch_info().name] = link_pin_at(merge.parent, FIRST)
+
+
+def refused_merge(
+    exchange_env,
+    make_repo,
+    how: str,
+    moved: tuple[str, ...] = ("feature", "main"),
+    mounts: tuple[str, ...] = MOUNTS,
+    readable_id: str | None = None,
+) -> RefusedMerge:
+    """The parent linking `mounts`, with branching disabled where `how` is `fixed`, and `readable`
+    to `readable_id` where given, with a file added on `feature`, the pin moved `how` on each branch
+    `moved` names, and a file added on main where main leaves the pin."""
+    linked, linked_id = created_repository(exchange_env, make_repo)
+    linked.write_commit_push("seed", {"a/d.txt": "one\n", "b/d.txt": "one\n"})
+    parent, _ = created_repository(exchange_env, make_repo)
+    seed_commit_and_push(parent)
+    for mount in mounts:
+        parent.link_add(
+            mount, linked_id, mount.rsplit("/", 1)[1], disable_branching=how == "fixed"
+        )
+    if readable_id:
+        parent.link_add("readable", readable_id, "/")
+    parent.commit("Link the mounts")
+    parent.push()
+    merge = RefusedMerge(
+        exchange_env,
+        parent,
+        linked,
+        linked_id,
+        {"base": link_pin_at(parent, mounts[0])},
+        readable=readable_id is not None,
+    )
+    parent.branch_create("feature")
+    commit_a_file(parent, "feature.txt", "feature\n")
+    parent.push()
+    if "feature" in moved:
+        move_the_pin(merge, how, "feature")
+    parent.branch_switch("main")
+    if "main" in moved:
+        move_the_pin(merge, how, "main")
+    else:
+        commit_a_file(parent, "main.txt", "main\n")
+        parent.push()
+    return merge
+
+
+def landed_row(repo: Lore, link_path: str) -> tuple:
+    """The repository, pin, flags, mounted subtree and following of the link at `link_path`."""
+    entry = link_entry(repo, link_path)
+    return tuple(
+        entry[key] for key in ("link", "revision", "flags", "sourcePath", "tracking")
+    )
+
+
+def assert_refused_unnamed(repo: Lore, hidden: tuple[str, ...], merge=None):
+    """Merging `feature` into `repo`, through `merge` where given, is refused for its permissions,
+    naming none of `hidden`, and leaves `repo` as it was, with no merge pending."""
+    files, revision = repo.read_files(), current_revision(repo)
+
+    with pytest.raises(LoreException) as refused:
+        (
+            merge
+            or (lambda: repo.branch_merge_start("feature", message="Merge feature"))
+        )()
+
+    assert refused.value.returncode == NOT_AUTHORIZED
+    shown = str(refused.value)
+    assert [name for name in hidden if name in shown] == []
+    assert not has_pending_merge(repo)
+    assert (repo.read_files(), current_revision(repo)) == (files, revision)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("how", ["work", "pin", "fixed"])
+def test_a_merge_refused_a_repository_both_branches_moved_is_refused_unnamed_and_merges_with_access(
+    exchange_env, make_repo, new_lore_repo, scratch_dir, how
+):
+    """A merge by a caller the linked repository refuses, where both branches moved the pin of its
+    two mounts, is refused before anything is staged, naming nothing. Where both moved it by work, a
+    merge by a caller who reads the repository then merges both branches' work there."""
+    merge = refused_merge(exchange_env, make_repo, how)
+    denied = merge.refuse(new_lore_repo, scratch_dir)
+
+    assert_refused_unnamed(denied, merge.hidden)
+
+    if how == "work":
+        merge.grant()
+        merge.parent.branch_merge_start("feature", message="Merge feature")
+        merge.parent.push()
+        files = merge.parent.clone(branch="main").read_files()
+        assert [files[f"{FIRST}/{side}.txt"] for side in ("feature", "main")] == [
+            "feature\n",
+            "main\n",
+        ]
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("mounts", [(FIRST,), MOUNTS], ids=["one-mount", "two-mounts"])
+@pytest.mark.parametrize("how", ["work", "fixed"])
+def test_a_merge_refused_a_repository_only_the_merged_branch_moved_takes_its_pin(
+    exchange_env, make_repo, new_lore_repo, scratch_dir, how, mounts
+):
+    """A merge by a caller the linked repository refuses, where only the merged branch moved its
+    pin, takes that pin at every mount."""
+    merge = refused_merge(
+        exchange_env, make_repo, how, moved=("feature",), mounts=mounts
+    )
+    denied = merge.refuse(new_lore_repo, scratch_dir)
+
+    denied.branch_merge_start("feature", message="Merge feature")
+    denied.push()
+
+    merge.grant()
+    clone = merge.parent.clone(branch="main")
+    assert {link_pin_at(clone, mount) for mount in mounts} == {merge.pins["feature"]}
+    assert clone.read_files()["feature.txt"] == "feature\n"
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("how", ["work", "fixed"])
+def test_a_merge_refused_a_repository_only_the_current_branch_moved_keeps_its_pin(
+    exchange_env, make_repo, new_lore_repo, scratch_dir, how
+):
+    """A merge by a caller the linked repository refuses, where only the current branch moved its
+    pin, keeps that pin."""
+    merge = refused_merge(exchange_env, make_repo, how, moved=("main",))
+    denied = merge.refuse(new_lore_repo, scratch_dir)
+
+    denied.branch_merge_start("feature", message="Merge feature")
+    denied.push()
+
+    assert merge.pinned_with_access() == merge.pins["main"]
+    assert merge.parent.clone(branch="main").read_files()["feature.txt"] == "feature\n"
+
+
+@pytest.mark.smoke
+def test_a_merge_refused_a_repository_it_moves_away_from_a_mount_only_this_branch_has_is_refused(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """A merge by a caller the linked repository refuses, of a branch that moved the pin of the
+    repository, is refused where this branch added a mount of it the merged branch lacks, as moving
+    that mount reads the repository."""
+    merge = refused_merge(
+        exchange_env, make_repo, "fixed", moved=("feature",), mounts=(FIRST,)
+    )
+    merge.parent.link_add(SECOND, merge.linked_id, "b", disable_branching=True)
+    merge.parent.commit("Link the second mount")
+    merge.parent.push()
+    denied = merge.refuse(new_lore_repo, scratch_dir)
+
+    assert_refused_unnamed(denied, merge.hidden)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("moved", [(), ("feature",)], ids=["pin-kept", "pin-moved"])
+def test_a_merge_refused_a_repository_takes_a_link_to_it_the_merged_branch_adds(
+    exchange_env, make_repo, new_lore_repo, scratch_dir, moved
+):
+    """A merge by a caller the linked repository refuses, of a branch that adds a link to it, takes
+    the link's row and pin as the merged branch holds them, beside the pin it moved the repository's
+    other link to, which the commit records."""
+    merge = refused_merge(exchange_env, make_repo, "work", moved=moved, mounts=(FIRST,))
+    merge.parent.branch_switch("feature")
+    merge.parent.link_add(SECOND, merge.linked_id, "b")
+    merge.parent.commit("Link the second mount")
+    merge.parent.push()
+    added = landed_row(merge.parent, SECOND)
+    merge.parent.branch_switch("main")
+    denied = merge.refuse(new_lore_repo, scratch_dir)
+
+    denied.branch_merge_start("feature", message="Merge feature")
+    denied.push()
+
+    merge.grant()
+    clone = merge.parent.clone(branch="main")
+    assert landed_row(clone, SECOND) == added
+    assert assert_pinned_alike(clone) == added[1]
+
+
+@pytest.mark.smoke
+def test_a_merge_refused_one_repository_both_branches_moved_stages_no_readable_link_either(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """A merge by a caller one of two linked repositories refuses, where both branches moved both
+    links, is refused, naming nothing, and stages the readable link's merge no more than the rest."""
+    readable, readable_id = created_repository(exchange_env, make_repo)
+    readable.write_commit_push("seed", {"r.txt": "one\n"})
+    merge = refused_merge(
+        exchange_env, make_repo, "work", mounts=(FIRST,), readable_id=readable_id
+    )
+    denied = merge.refuse(new_lore_repo, scratch_dir)
+
+    assert_refused_unnamed(denied, merge.hidden)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("remover", ["main", "feature"])
+def test_a_merge_refused_a_repository_one_branch_unlinks_and_the_other_moved_is_refused(
+    exchange_env, make_repo, new_lore_repo, scratch_dir, remover
+):
+    """A merge by a caller the linked repository refuses, where one branch removed the link to it
+    and the other moved its pin, is refused before anything is staged, naming nothing."""
+    mover = "feature" if remover == "main" else "main"
+    merge = refused_merge(
+        exchange_env, make_repo, "work", moved=(mover,), mounts=(FIRST,)
+    )
+    merge.parent.branch_switch(remover)
+    remove_link(merge.parent, FIRST)
+    merge.parent.branch_switch("main")
+    denied = merge.refuse(new_lore_repo, scratch_dir)
+
+    assert_refused_unnamed(denied, merge.hidden)
+
+
+@pytest.mark.smoke
+def test_a_merge_refused_a_repository_it_moved_is_refused_where_the_merged_branch_adds_a_link_at_the_old_pin(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """A merge by a caller the linked repository refuses, of a branch that adds a link to it at the
+    pin this branch moved away from, is refused, as landing it at this branch's pin reads the
+    repository."""
+    merge = refused_merge(
+        exchange_env, make_repo, "work", moved=("main",), mounts=(FIRST,)
+    )
+    merge.parent.branch_switch("feature")
+    merge.parent.link_add(SECOND, merge.linked_id, "b")
+    merge.parent.commit("Link the second mount")
+    merge.parent.push()
+    merge.parent.branch_switch("main")
+    denied = merge.refuse(new_lore_repo, scratch_dir)
+
+    assert_refused_unnamed(denied, merge.hidden)
+
+
+@pytest.mark.smoke
+def test_a_merge_refused_a_repository_takes_the_mount_only_the_merged_branch_moved(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """A merge by a caller the linked repository refuses, where only the merged branch mounted
+    another folder of it at the same pin, takes that mount."""
+    merge = refused_merge(exchange_env, make_repo, "fixed", moved=(), mounts=(FIRST,))
+    merge.parent.branch_switch("feature")
+    remount(
+        merge.parent,
+        FIRST,
+        merge.linked_id,
+        "b",
+        pin=merge.pins["base"],
+        disable_branching=True,
+    )
+    remounted = landed_row(merge.parent, FIRST)
+    merge.parent.branch_switch("main")
+    denied = merge.refuse(new_lore_repo, scratch_dir)
+
+    denied.branch_merge_start("feature", message="Merge feature")
+    denied.push()
+
+    merge.grant()
+    assert landed_row(merge.parent.clone(branch="main"), FIRST) == remounted
+
+
+@pytest.mark.smoke
+def test_a_merge_into_by_a_caller_the_repository_refuses_takes_the_pin_the_branch_moved(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """`merge into` main, by a caller the linked repository refuses, of a branch that moved the pin
+    and holds main merged in, takes that pin."""
+    merge = refused_merge(
+        exchange_env, make_repo, "work", moved=("feature",), mounts=(FIRST,)
+    )
+    merge.parent.branch_switch("feature")
+    merge.parent.branch_merge_start("main", message="Merge main")
+    merge.parent.push()
+    merge.parent.branch_switch("main")
+    denied = merge.refuse(new_lore_repo, scratch_dir)
+    denied.branch_switch("feature")
+
+    denied.branch_merge_into("main", message="Merge feature into main")
+    denied.branch_switch("main")
+    denied.push()
+
+    merge.grant()
+    clone = merge.parent.clone(branch="main")
+    assert link_pin_at(clone, FIRST) == merge.pins["feature"]
+    assert clone.read_files()["feature.txt"] == "feature\n"
+
+
+@pytest.mark.smoke
+def test_a_merge_refused_a_nested_repository_both_branches_moved_is_refused_before_the_outer_merge(
+    exchange_env, make_repo
+):
+    """A merge by a caller the inner of two nested linked repositories refuses, where both branches
+    committed through the nested link, is refused naming nothing, before it merges the outer
+    repository or stages anything."""
+    caller, outer, inner, _ = nested_branch_made_without_access(
+        exchange_env, make_repo, "inner"
+    )
+    parent = caller.instance
+    feature = parent.clone(branch="feature")
+    commit_through_mount(feature, {"feature.txt": "feature\n"}, NESTED)
+    feature.push()
+    parent.branch_switch("main")
+    commit_through_mount(parent, {"main.txt": "main\n"}, NESTED)
+    parent.push()
+    outer_main = latest_of(outer, "main")
+
+    assert_refused_unnamed(
+        parent,
+        (inner.get_id(), NESTED),
+        lambda: caller.run(
+            parent.branch_merge_start, "feature", message="Merge feature"
+        ),
+    )
+    assert latest_of(outer, "main") == outer_main
 
 
 # Commit after a sync

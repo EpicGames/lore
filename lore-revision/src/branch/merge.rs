@@ -27,6 +27,7 @@ use crate::change;
 use crate::change::FileAction;
 use crate::change::Flags;
 use crate::change::NodeChange;
+use crate::change::NodeChangeState;
 use crate::commit;
 use crate::commit::CommitOptions;
 use crate::errors::*;
@@ -497,19 +498,11 @@ pub struct MergeStartOptions {
 }
 
 /// The revisions a merge's three-way diff ran between, other than the target.
-#[derive(Clone, Copy)]
-pub struct MergeDiffEndpoints {
-    pub base: Hash,
-    pub source: Hash,
-}
-
 /// Result of merging a single repository (main or linked).
 pub struct MergeRepositoryResult {
     pub signature: Hash,
     pub has_conflicts: bool,
     pub state_staged: Arc<State>,
-    /// Endpoints for reconciling state the diff does not carry, such as link pins.
-    pub endpoints: MergeDiffEndpoints,
     /// Conflict-realization context: the 3-way merge inputs and the conflict
     /// pairs from the diff. Surfaced so `merge_start_all` can spell them from
     /// the link's mount and call `realize_conflicts` without re-running
@@ -563,8 +556,8 @@ struct MergeSource {
 }
 
 /// Merges the latest of `source_branch` into `current_signature` on `current_branch`, checked
-/// against the working tree, and stages the result. `current` is the revision the merge starts
-/// from, at the path the working tree holds it.
+/// against the working tree, and stages the result, with the states of the merge's base and source.
+/// `current` is the revision the merge starts from, at the path the working tree holds it.
 #[allow(clippy::too_many_arguments)]
 async fn merge_repository(
     repository: Arc<RepositoryContext>,
@@ -574,7 +567,7 @@ async fn merge_repository(
     current_signature: Hash,
     current: NodeMapping,
     inherit: &MetadataInherit,
-) -> Result<MergeRepositoryResult, MergeError> {
+) -> Result<(MergeRepositoryResult, Arc<State>, Arc<State>), MergeError> {
     let source = resolve_merge_source(
         &repository,
         source_branch,
@@ -582,6 +575,7 @@ async fn merge_repository(
         current_signature,
     )
     .await?;
+    let state_current = current.state.clone();
     let merge = prepare_merge(
         repository.clone(),
         source,
@@ -589,7 +583,24 @@ async fn merge_repository(
         LinkSettlement::Rows,
     )
     .await?;
-    apply_prepared_merge(repository, token, merge, inherit).await
+    let (state_base, state_source) = tokio::try_join!(
+        state::State::deserialize(repository.clone(), merge.diff.base),
+        state::State::deserialize(repository.clone(), merge.diff.source),
+    )
+    .forward::<MergeError>("deserializing the merge's states")?;
+    let left_out = links_the_diff_replaces(&repository, &state_current, &merge.diff).await?;
+    check_link_pins(
+        &repository,
+        &state_current,
+        merge.source.current_branch,
+        &state_base,
+        &state_source,
+        &left_out,
+        None,
+    )
+    .await?;
+    let merged = apply_prepared_merge(repository, token, merge, inherit).await?;
+    Ok((merged, state_base, state_source))
 }
 
 /// The revision of `source_branch` a merge into `current_signature` on `current_branch` takes in.
@@ -765,9 +776,12 @@ async fn prepare_merge(
     .await
     .forward::<MergeError>("running diff3 for merge")?;
 
+    let mut diff = prepare_diff(&repository, diff);
+    diff.changes_links |=
+        leave_unread_repins_to_rows(&repository, &mut diff.changes, &mut diff.conflicts)?;
     Ok(PreparedMerge {
         source,
-        diff: prepare_diff(&repository, diff),
+        diff,
         current,
         resumed: None,
     })
@@ -991,10 +1005,6 @@ async fn apply_prepared_merge(
         signature,
         has_conflicts,
         state_staged,
-        endpoints: MergeDiffEndpoints {
-            base: diff_base,
-            source: diff_source,
-        },
         conflict_context,
     })
 }
@@ -1051,13 +1061,16 @@ pub async fn merge_start(
             )
             .await?;
             validate_merge_in_progress(repository.clone()).await?;
-            let MergeRepositoryResult {
-                mut signature,
-                has_conflicts,
-                state_staged,
-                endpoints,
-                ..
-            } = merge_repository(
+            let (
+                MergeRepositoryResult {
+                    mut signature,
+                    has_conflicts,
+                    state_staged,
+                    ..
+                },
+                state_base,
+                state_source,
+            ) = merge_repository(
                 repository.clone(),
                 token,
                 branch,
@@ -1073,12 +1086,6 @@ pub async fn merge_start(
             // The parent's link list is parent state, so `--ignore-links` skips
             // merging the linked repositories, not the comparison. Carrying a
             // row would realize linked content, which the flag does suppress.
-            let state_base = state::State::deserialize(repository.clone(), endpoints.base)
-                .await
-                .forward::<MergeError>("deserializing diff base state")?;
-            let state_source = state::State::deserialize(repository.clone(), endpoints.source)
-                .await
-                .forward::<MergeError>("deserializing diff source state")?;
             warn_of_unmerged_links(&repository, &state_current, &state_base, &state_source).await?;
             let classification = link::classify_link_pins(
                 repository.clone(),
@@ -3742,6 +3749,51 @@ enum IncomingMerge {
     Joins,
 }
 
+/// The links `mounts` to `link_context`, a repository that refused the caller, landing unread,
+/// with no merge, at `pin`. Refused where a mount pins another revision, which landing it would
+/// read the repository to locate its mount in.
+fn landing_unread(
+    link_context: Arc<RepositoryContext>,
+    mounts: Vec<link::IncomingLink>,
+    pin: Hash,
+) -> Result<IncomingPlan, MergeError> {
+    if mounts
+        .iter()
+        .any(|link| link.link_reference.signature != pin)
+    {
+        return link::refuse_unread_merge()
+            .forward::<MergeError>("landing the links the merged branch adds");
+    }
+    Ok(IncomingPlan::Settled(IncomingLinks {
+        link_context,
+        mounts,
+        merge: IncomingMerge::Latest(pin),
+    }))
+}
+
+/// The pin the links of a repository this branch holds at `kept` land at, where the caller cannot
+/// read it: the merged branch's pin, carried to every link of the repository, where this branch
+/// left `kept` at `state_base`, and `kept` otherwise.
+async fn unread_landing_pin(
+    repository: &Arc<RepositoryContext>,
+    state_base: &Arc<State>,
+    link_id: RepositoryId,
+    mounts: &[link::IncomingLink],
+    kept: Hash,
+) -> Result<Hash, MergeError> {
+    let carried = state_base
+        .link_list(repository.clone())
+        .await
+        .forward::<MergeError>("listing the links the merge started from")?
+        .iter()
+        .any(|row| row.repository == link_id && row.signature == kept);
+    Ok(if carried {
+        mounts[0].link_reference.signature
+    } else {
+        kept
+    })
+}
+
 /// The following links a merge of `state_source` into `state_target` brings in, with the merge of
 /// each repository into `target_branch` they take: of the latest of `merged_branch`, or of the
 /// links' pin where the repository holds no such branch. The links to a repository the target
@@ -3820,10 +3872,17 @@ async fn plan_incoming_links(
                     }));
                 }
                 if let Some(&pin) = kept.get(&link_id) {
-                    let target_latest =
-                        branch::load_latest_preferring_remote(&link_context, target_branch)
-                            .await
-                            .forward_any::<MergeError>("loading the linked branch's latest")?;
+                    let Some(target_latest) = link::skip_denied(
+                        (link_id, mounts[0].link_path.as_str()),
+                        branch::load_latest_preferring_remote(&link_context, target_branch),
+                    )
+                    .await
+                    .forward_any::<MergeError>("loading the linked branch's latest")?
+                    else {
+                        let pin = unread_landing_pin(repository, state_base, link_id, &mounts, pin)
+                            .await?;
+                        return landing_unread(link_context, mounts, pin);
+                    };
                     let merge = if target_latest.is_zero() {
                         IncomingMerge::MissingBranch(pin)
                     } else {
@@ -3835,11 +3894,19 @@ async fn plan_incoming_links(
                         merge,
                     }));
                 }
-                let (target_latest, source_latest) = tokio::try_join!(
-                    branch::load_latest_preferring_remote(&link_context, target_branch),
-                    branch::load_latest_preferring_remote(&link_context, merged_branch),
-                )
-                .forward_any::<MergeError>("loading the linked branches' latest")?;
+                let Some((target_latest, source_latest)) =
+                    link::skip_denied((link_id, mounts[0].link_path.as_str()), async {
+                        tokio::try_join!(
+                            branch::load_latest_preferring_remote(&link_context, target_branch),
+                            branch::load_latest_preferring_remote(&link_context, merged_branch),
+                        )
+                    })
+                    .await
+                    .forward_any::<MergeError>("loading the linked branches' latest")?
+                else {
+                    let pin = mounts[0].link_reference.signature;
+                    return landing_unread(link_context, mounts, pin);
+                };
                 let revision = if source_latest.is_zero() {
                     mounts[0].link_reference.signature
                 } else {
@@ -5952,6 +6019,50 @@ impl PreparedDiff {
             && self.grafts.is_empty()
             && !self.changes_links
     }
+}
+
+/// Whether `side` of a change is a link to a repository the caller cannot read.
+fn unread_link(repository: &RepositoryContext, side: &NodeChangeState) -> bool {
+    side.is_link() && !link::can_read(repository, side.address.context.into())
+}
+
+/// Whether `change` moves the pin of a link to a repository the caller cannot read, in place,
+/// which the diff reports at the link node where it cannot read the linked changes.
+fn repins_unread_link(repository: &RepositoryContext, change: &NodeChange) -> bool {
+    change.from.is_link()
+        && change.relocated_from().is_none()
+        && change.from.address.context == change.to.address.context
+        && unread_link(repository, &change.to)
+}
+
+/// Whether `change` removes or replaces a link to a repository the caller cannot read.
+fn removes_unread_link(repository: &RepositoryContext, change: &NodeChange) -> bool {
+    unread_link(repository, &change.from) && !change.to.is_link()
+}
+
+/// Leaves the pin moves of links to repositories the caller cannot read out of a diff's `changes`
+/// and `conflicts`, to the merge's pass over the link rows, which settles them without reading the
+/// linked changes, and returns whether it left any out. Refuses where one side removes such a link
+/// the other moved.
+#[lore_macro::test_pub]
+fn leave_unread_repins_to_rows(
+    repository: &RepositoryContext,
+    changes: &mut Vec<NodeChange>,
+    conflicts: &mut Vec<(NodeChange, NodeChange)>,
+) -> Result<bool, MergeError> {
+    let repins = |change: &NodeChange| repins_unread_link(repository, change);
+    let removes = |change: &NodeChange| removes_unread_link(repository, change);
+    if conflicts
+        .iter()
+        .any(|(from, to)| (repins(from) && removes(to)) || (removes(from) && repins(to)))
+    {
+        return link::refuse_unread_merge()
+            .forward::<MergeError>("merging a link removed on one side and moved on the other");
+    }
+    let (changed, conflicted) = (changes.len(), conflicts.len());
+    changes.retain(|change| !repins(change));
+    conflicts.retain(|(from, to)| !(repins(from) && repins(to)));
+    Ok(changes.len() != changed || conflicts.len() != conflicted)
 }
 
 /// `diff` sorted, without what applying it to `repository` leaves to another repository, and

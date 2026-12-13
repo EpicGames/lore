@@ -85,7 +85,8 @@ struct CarriedFile {
 type Side = (Arc<RepositoryContext>, Node);
 
 /// The folders of `diff` whose changes the merge carries into the link that replaced them, taken
-/// out of it. Each of the rest stands as the conflict at its mount.
+/// out of it. Each of the rest stands as the conflict at its mount. Refused where the caller cannot
+/// read the link's repository.
 ///
 /// A link carries them where:
 /// - [`landing`] finds the revision it lands at, and it is the merge's one link to its repository;
@@ -128,6 +129,10 @@ pub(super) async fn carried_folders(
             .await
             .forward::<MergeError>("resolving the link that replaced a folder")?;
         let linked = link.link_reference.repository();
+        if !link::can_read(repository, linked) {
+            return link::refuse_unread_merge()
+                .forward::<MergeError>("merging a folder a link replaced");
+        }
         let alone = current_links
             .iter()
             .chain(&source_links)

@@ -784,7 +784,11 @@ async fn diff_of_link_edits(
     source: LinkEdit,
     target: LinkEdit,
     path: Option<&str>,
-) -> (lore_revision::revision::DiffResult, RepositoryId) {
+) -> (
+    lore_revision::revision::DiffResult,
+    RepositoryId,
+    Arc<RepositoryContext>,
+) {
     let (immutable, mutable, _execution) = test_store_create().await.expect("making test stores");
     let repository = in_memory::repository(immutable, mutable);
     let merged = RepositoryId::from(uuid::Uuid::now_v7());
@@ -834,7 +838,7 @@ async fn diff_of_link_edits(
     let diff = diff3_collect(repository.clone(), base, source, target, path, true)
         .await
         .expect("diffing the revisions");
-    (diff, merged)
+    (diff, merged, repository)
 }
 
 /// A link one side removes, also with the directory holding it, conflicts at its mount where the
@@ -872,7 +876,7 @@ async fn a_link_removed_on_one_side_conflicts_where_the_other_side_changed_it() 
                 (Remove, Remove, None, &[], &[(Delete, "libs/old")]),
                 (Remove, Keep, None, &[], &[(Delete, "libs/old")]),
             ] {
-                let (diff, merged) = diff_of_link_edits(source, target, path).await;
+                let (diff, merged, _) = diff_of_link_edits(source, target, path).await;
                 let case = format!("{source:?} against {target:?} at {path:?}");
                 let paths: Vec<_> = diff
                     .conflicts
@@ -894,6 +898,47 @@ async fn a_link_removed_on_one_side_conflicts_where_the_other_side_changed_it() 
                 assert_eq!(
                     merge_deletes_link(&changes, "libs/old", merged),
                     !changed.is_empty(),
+                    "{case}"
+                );
+            }
+        })
+        .await;
+}
+
+/// A merge by a caller the linked repository refuses is refused where one side removes the link the
+/// other repinned, which it cannot settle without reading the repository, and a caller who reads
+/// it holds the conflict.
+#[tokio::test]
+async fn a_link_removed_against_a_repin_refuses_a_merge_without_access() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            use LinkEdit::*;
+            for (source, target, readable, refused) in [
+                (Remove, Repin, false, true),
+                (Repin, Remove, false, true),
+                (Remove, Keep, false, false),
+                (Remove, Repin, true, false),
+            ] {
+                let (diff, _, repository) = diff_of_link_edits(source, target, None).await;
+                let caller = if readable {
+                    repository
+                } else {
+                    Arc::new(
+                        repository
+                            .to_filter_context(repository.filter.clone())
+                            .with_link_read(Arc::new(|_| false)),
+                    )
+                };
+                let (mut changes, mut conflicts) = (diff.changes, diff.conflicts);
+                let left = lore_revision::branch::merge::leave_unread_repins_to_rows(
+                    &caller,
+                    &mut changes,
+                    &mut conflicts,
+                );
+                let case = format!("{source:?} against {target:?}, readable: {readable}");
+                assert_eq!(
+                    left.as_ref().err().map(|error| error.is_not_authorized()),
+                    refused.then_some(true),
                     "{case}"
                 );
             }

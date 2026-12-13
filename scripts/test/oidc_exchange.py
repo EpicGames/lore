@@ -13,6 +13,7 @@ grants in `provider.grants`.
 
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 from lore_server import (
@@ -107,6 +108,31 @@ def repository_maker(exchange_env, new_lore_repo, scratch_dir):
     return _make_repo
 
 
+def client_with_own_token_store(
+    exchange_env, new_lore_repo, scratch_dir, store: str, repo_id: str | None = None
+) -> Lore:
+    """A client logged in from a token store of its own, which holds no
+    partition token another client's calls fetched."""
+    client = new_lore_repo(
+        remote_url=exchange_env.remote_url,
+        repo_id=repo_id,
+        create_repo=False,
+        environment_vars={"LORE_AUTH_PATH": str(scratch_dir(store, create=True))},
+    )
+    client.run(urc_args=["auth", "login", exchange_env.remote_url, "--no-browser"])
+    return client
+
+
+def clone_with_own_token_store(
+    exchange_env, new_lore_repo, scratch_dir, store: str, parent: Lore
+) -> Lore:
+    """A fresh clone of `parent` by a client logged in from a token store of its own."""
+    clone = client_with_own_token_store(exchange_env, new_lore_repo, scratch_dir, store)
+    Path(clone.path).mkdir()
+    clone.run(["repository", "clone", parent.remote_path, clone.path])
+    return clone
+
+
 def created_repository(
     exchange_env,
     make_repo,
@@ -155,24 +181,19 @@ def granting_token(provider: MockOidcProvider, repo_ids) -> str:
     )
 
 
-def client_with_own_token_store(
-    exchange_env, new_lore_repo, scratch_dir, store: str, repo_id: str | None = None
-) -> Lore:
-    """A client logged in from a token store of its own, which holds no
-    partition token another client's calls fetched."""
-    client = new_lore_repo(
-        remote_url=exchange_env.remote_url,
-        repo_id=repo_id,
-        create_repo=False,
-        environment_vars={"LORE_AUTH_PATH": str(scratch_dir(store, create=True))},
-    )
-    client.run(urc_args=["auth", "login", exchange_env.remote_url, "--no-browser"])
-    return client
-
-
 def exchanges(provider: MockOidcProvider):
     return [
         r
         for r in provider.requests_to("/token")
         if r.form.get("grant_type") == TOKEN_EXCHANGE_GRANT
     ]
+
+
+def exchanges_naming(exchange_env, repo_id: str) -> int:
+    """The partition exchanges naming `repo_id` the stub received since its requests were last
+    reset."""
+    named = exchange_env.template.replace("{id}", repo_id)
+    return sum(
+        request.form.get(exchange_env.carrier) == named
+        for request in exchanges(exchange_env.provider)
+    )
