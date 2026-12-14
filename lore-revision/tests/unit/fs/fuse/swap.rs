@@ -9,7 +9,6 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -1035,8 +1034,9 @@ async fn swap_with_stale_current_recomputes_diff_from_published() {
     .await;
 }
 
-/// Checks from another thread that the target revision is already published and that the
-/// inode, spelling and served-state locks the notification concerns are free.
+/// Checks, as each notification is sent, that the target revision is already published and that
+/// the shards of the inode table and of the spelling record holding the entries the notification
+/// concerns are unlocked.
 struct OrderingSink {
     fs: Arc<FuseFilesystem>,
     expected_revision: lore_base::types::Hash,
@@ -1045,27 +1045,26 @@ struct OrderingSink {
 }
 
 impl OrderingSink {
+    /// Runs on the notification thread while the swap waits for the batch to be sent, and
+    /// nothing else in the test touches the tables then, so a lock found held is one the swap
+    /// holds across the send.
     fn check(&self, what: String, ino: u64, spelling: Option<(u64, u64)>) {
-        let fs = self.fs.clone();
-        let (done, finished) = mpsc::channel();
-        std::thread::spawn(move || {
-            let revision = fs.served().revision();
-            drop(fs.inodes().get_mut(ino));
-            if let Some((parent, name_hash)) = spelling {
-                drop(fs.spellings().take(parent, name_hash));
-            }
-            let _ = done.send(revision);
-        });
-        match finished.recv_timeout(Duration::from_secs(5)) {
-            Ok(revision) if revision == self.expected_revision => {}
-            Ok(revision) => self
-                .violations
-                .lock()
-                .push(format!("{what}: sent at revision {revision}")),
-            Err(_) => self
-                .violations
-                .lock()
-                .push(format!("{what}: a table lock was held while sending")),
+        let mut violations = self.violations.lock();
+        let revision = self.fs.served().revision();
+        if revision != self.expected_revision {
+            violations.push(format!("{what}: sent at revision {revision}"));
+        }
+        if self.fs.inodes().by_ino.try_get_mut(&ino).is_locked() {
+            violations.push(format!(
+                "{what}: the inode table's shard holding {ino} was locked while sending"
+            ));
+        }
+        if let Some(key) = spelling
+            && self.fs.spellings().keys.try_get_mut(&key).is_locked()
+        {
+            violations.push(format!(
+                "{what}: the spelling record's shard holding {key:?} was locked while sending"
+            ));
         }
     }
 }

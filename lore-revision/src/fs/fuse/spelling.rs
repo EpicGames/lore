@@ -30,6 +30,7 @@ pub struct Spellings {
     pub overflowed: bool,
 }
 
+#[lore_macro::test_pub]
 #[derive(Default)]
 pub struct SpellingRecord {
     keys: DashMap<(u64, u64), Spellings>,
