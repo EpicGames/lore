@@ -54,6 +54,7 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
 use lore_revision::node::NodeExtFlags;
 use lore_revision::node::NodeFlags;
+use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
@@ -3350,133 +3351,164 @@ impl Working {
     }
 }
 
-/// Saves `dir/target.txt` of `w` through a temporary until `stop` is set, as editors save.
-fn save_through_temporaries(
-    w: &Arc<Working>,
-    dir: u64,
-    stop: &Arc<std::sync::atomic::AtomicBool>,
-) -> tokio::task::JoinHandle<u64> {
-    let (w, stop) = (w.clone(), stop.clone());
-    tokio::spawn(
-        LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
-            let mut saves = 0u64;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let tmp = format!("tmp{}", saves % 4);
+/// Runs `diff` for each of `rounds` rounds, with a save of `dir/target.txt` of `w` through a
+/// temporary landing under the walk of `dir/`: whole, or with its temporary already written and
+/// listed and only the rename landing. It lands once the walk has listed `dir/`, before the walk
+/// reads the listed `target.txt`, or before it reads the listed temporary. The four temporaries
+/// rotate, so the walk reads the listed temporary both before and after `target.txt`. Panics if a
+/// round's diff never reaches the point its save waits for.
+async fn saves_under_the_walk(w: &Arc<Working>, rounds: usize, mut diff: impl AsyncFnMut(usize)) {
+    let dir = lookup_ino(&w.fs, ROOT_INO, "dir").await.expect("dir");
+    // A walk enters only a directory holding a change.
+    write_new(&w.fs, dir, "tmp0", b"saved").await;
+    rename(&w.fs, dir, "tmp0", dir, "target.txt").await;
+    let served = w.fs.served();
+    let node_at = async |at: &str| {
+        served
+            .state
+            .find_node_link(served.repository.clone(), at)
+            .await
+            .unwrap_or_else(|error| panic!("{at}: {error}"))
+            .node
+    };
+    let dir_node = node_at("dir").await;
+    /// A save the walk is yet to meet, landing before the walk reads the listed child `before`, or
+    /// once `dir/` is listed where `None`.
+    struct PendingSave {
+        before: Option<NodeID>,
+        temporary: String,
+        write_temporary: bool,
+    }
+    let pending = Arc::new(Mutex::new(None::<PendingSave>));
+    let _hook = lore_revision::state::diff::test_util::set_listed_hook(&served.state, {
+        let (w, pending) = (w.clone(), pending.clone());
+        Arc::new(
+            move |listed, child| -> lore_revision::BoxFuture<'static, ()> {
+                let save = if listed == dir_node {
+                    let mut pending = pending.lock().expect("pending");
+                    match pending.as_ref() {
+                        Some(save) if save.before == child => pending.take(),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let Some(save) = save else {
+                    return Box::pin(std::future::ready(()));
+                };
+                let w = w.clone();
+                Box::pin(
+                    LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
+                        if save.write_temporary {
+                            write_new(&w.fs, dir, &save.temporary, b"saved").await;
+                        }
+                        rename(&w.fs, dir, &save.temporary, dir, "target.txt").await;
+                    }),
+                )
+            },
+        )
+    });
+    in_context(async {
+        for at in 0..rounds {
+            let tmp = format!("tmp{}", (at / 2) % 4);
+            let listed_tmp = at % 2 == 1;
+            if listed_tmp {
                 write_new(&w.fs, dir, &tmp, b"saved").await;
-                rename(&w.fs, dir, &tmp, dir, "target.txt").await;
-                saves += 1;
             }
-            saves
-        }),
-    )
+            let before = match (at / 2) % if listed_tmp { 3 } else { 2 } {
+                0 => None,
+                1 => Some(node_at("dir/target.txt").await),
+                _ => Some(node_at(&format!("dir/{tmp}")).await),
+            };
+            *pending.lock().expect("pending") = Some(PendingSave {
+                before,
+                temporary: tmp,
+                write_temporary: !listed_tmp,
+            });
+            diff(at).await;
+            assert!(
+                pending.lock().expect("pending").is_none(),
+                "round {at}: the walk never reached the point its save waited for"
+            );
+        }
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_marking_diff_raced_by_saves_through_a_temporary_never_duplicates_or_deletes_the_file() {
-    const WINDOWS: usize = 20;
-    const MAX_ROUNDS: usize = 2000;
+    const ROUNDS: usize = 60;
     let owned = saved_directory();
     let files: Vec<(&str, &[u8])> = owned
         .iter()
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
         .collect();
     let w = Arc::new(Box::pin(working(&files)).await);
-    let dir = lookup_ino(&w.fs, ROOT_INO, "dir").await.expect("dir");
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let saver = save_through_temporaries(&w, dir, &stop);
     let mut failures = Vec::new();
-    let (mut windows, mut rounds) = (0, 0);
-    in_context(async {
-        while windows < WINDOWS && rounds < MAX_ROUNDS {
-            let from = State::deserialize(w.repository.clone(), w.current.revision())
+    saves_under_the_walk(&w, ROUNDS, async |at| {
+        let from = State::deserialize(w.repository.clone(), w.current.revision())
+            .await
+            .expect("the revision loads");
+        let (changes, raced) = w.raced_diff(&from, FilesystemDiffIntent::MarkDirty).await;
+        if !raced {
+            failures.push((at, "not raced"));
+        }
+        if changes.iter().any(|change| {
+            change.path().as_str() == "dir/target.txt" && change.action == FileAction::Delete
+        }) {
+            failures.push((at, "reported deleted"));
+        }
+        if matches!(
+            staged_state::dirty_actions(&w.repository, &from)
                 .await
-                .expect("the revision loads");
-            let (changes, raced) = w.raced_diff(&from, FilesystemDiffIntent::MarkDirty).await;
-            rounds += 1;
-            if !raced {
-                continue;
-            }
-            windows += 1;
-            if changes.iter().any(|change| {
-                change.path().as_str() == "dir/target.txt" && change.action == FileAction::Delete
-            }) {
-                failures.push((rounds, "reported deleted"));
-            }
-            if matches!(
-                staged_state::dirty_actions(&w.repository, &from)
-                    .await
-                    .get("dir/target.txt"),
-                Some((Action::Delete, _))
-            ) {
-                failures.push((rounds, "marked deleted"));
-            }
-            if children_named(&w.repository, &from, "dir", "target.txt").await != 1 {
-                failures.push((rounds, "duplicated"));
-            }
+                .get("dir/target.txt"),
+            Some((Action::Delete, _))
+        ) {
+            failures.push((at, "marked deleted"));
+        }
+        if children_named(&w.repository, &from, "dir", "target.txt").await != 1 {
+            failures.push((at, "duplicated"));
         }
     })
     .await;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    saver.await.expect("the saver");
-    assert!(
-        windows >= WINDOWS,
-        "a save landed under the walk in only {windows} of {rounds} rounds"
-    );
-    eprintln!("{windows} windows in {rounds} rounds");
     assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn report_diffs_raced_by_saves_through_a_temporary_name_only_paths_the_mount_serves() {
-    const WINDOWS: usize = 20;
-    const MAX_ROUNDS: usize = 2000;
+    const ROUNDS: usize = 60;
     let owned = saved_directory();
     let files: Vec<(&str, &[u8])> = owned
         .iter()
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
         .collect();
     let w = Arc::new(Box::pin(working(&files)).await);
-    let dir = lookup_ino(&w.fs, ROOT_INO, "dir").await.expect("dir");
-    let served: std::collections::BTreeSet<String> = owned
+    let served_paths: std::collections::BTreeSet<String> = owned
         .iter()
         .map(|(path, _)| path.clone())
         .chain((0..4).map(|i| format!("dir/tmp{i}")))
         .collect();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let saver = save_through_temporaries(&w, dir, &stop);
     let mut failures = Vec::new();
-    let (mut windows, mut rounds) = (0, 0);
-    in_context(async {
-        while windows < WINDOWS && rounds < MAX_ROUNDS {
-            let (changes, raced) = w.raced_diff(&w.current, FilesystemDiffIntent::Report).await;
-            rounds += 1;
-            if !raced {
-                continue;
+    saves_under_the_walk(&w, ROUNDS, async |at| {
+        let (changes, raced) = w.raced_diff(&w.current, FilesystemDiffIntent::Report).await;
+        if !raced {
+            failures.push((at, String::new(), "not raced"));
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        for change in &changes {
+            let path = change.path().to_string();
+            if !served_paths.contains(&path) {
+                failures.push((at, path.clone(), "never served"));
             }
-            windows += 1;
-            let mut paths = std::collections::BTreeSet::new();
-            for change in &changes {
-                let path = change.path().to_string();
-                if !served.contains(&path) {
-                    failures.push((rounds, path.clone(), "never served"));
-                }
-                if path == "dir/target.txt" && change.action == FileAction::Delete {
-                    failures.push((rounds, path.clone(), "reported deleted"));
-                }
-                if !paths.insert(path.clone()) {
-                    failures.push((rounds, path, "reported twice"));
-                }
+            if path == "dir/target.txt" && change.action == FileAction::Delete {
+                failures.push((at, path.clone(), "reported deleted"));
+            }
+            if !paths.insert(path.clone()) {
+                failures.push((at, path, "reported twice"));
             }
         }
     })
     .await;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    saver.await.expect("the saver");
-    assert!(
-        windows >= WINDOWS,
-        "a save landed under the walk in only {windows} of {rounds} rounds"
-    );
-    eprintln!("{windows} windows in {rounds} rounds");
     assert!(failures.is_empty(), "{failures:?}");
 }
 
@@ -4079,6 +4111,27 @@ async fn a_report_diff_of_a_new_directory_raced_by_renames_over_newer_files_repo
     );
     eprintln!("{windows} windows in {rounds} rounds");
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Saves `dir/target.txt` of `w` through a temporary until `stop` is set, as editors save.
+fn save_through_temporaries(
+    w: &Arc<Working>,
+    dir: u64,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<u64> {
+    let (w, stop) = (w.clone(), stop.clone());
+    tokio::spawn(
+        LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
+            let mut saves = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let tmp = format!("tmp{}", saves % 4);
+                write_new(&w.fs, dir, &tmp, b"saved").await;
+                rename(&w.fs, dir, &tmp, dir, "target.txt").await;
+                saves += 1;
+            }
+            saves
+        }),
+    )
 }
 
 /// The bound leaves room for the load of the tests running beside this one, which has slowed a
