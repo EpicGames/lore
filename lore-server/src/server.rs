@@ -33,6 +33,10 @@ use lore_base::version::LORE_LIBRARY_VERSION;
 use lore_revision::cluster::topology::Topology;
 use lore_revision::environment::EnvironmentConfig;
 use lore_revision::lock::LockStore;
+use lore_revision::lock::causal::Clock;
+use lore_revision::lock::causal::Lease;
+use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
+use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lock::util::store_lock_batch_size;
 use lore_revision::notification::NotificationSender;
 use lore_revision::runtime::execution_context;
@@ -95,6 +99,8 @@ use crate::http::LoreHttpServer;
 use crate::http::security_headers::ContentTypePolicy;
 use crate::http::server::LoreHttpServerSettings;
 use crate::http::server::PresignSettings;
+use crate::lock::LockStores;
+use crate::lock::causal::CausalStore;
 use crate::plugins;
 use crate::plugins::PluginRegistry;
 use crate::plugins::traits::NotificationPluginContext;
@@ -122,6 +128,7 @@ use crate::settings::HttpSettings;
 use crate::settings::ImmutableStoreSettings;
 use crate::settings::LocalImmutableStoreSettings;
 use crate::settings::LocalMutableStoreSettings;
+use crate::settings::LockStoreSettings;
 use crate::settings::MutableStoreSettings;
 use crate::settings::NotificationSettings;
 use crate::settings::QuicSettings;
@@ -515,7 +522,7 @@ async fn launch_grpc_server(
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     token_verification: TokenVerification,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     repository_catalog: Arc<dyn RepositoryCatalog>,
@@ -539,7 +546,7 @@ async fn launch_grpc_server(
     let addr =
         SocketAddr::from_str(format!("{}:{}", grpc_settings.host, grpc_settings.port).as_str())?;
 
-    let locks = lock_store.is_some() && service_settings.lock_service.enabled;
+    let locks = lock_stores.legacy.is_some() && service_settings.lock_service.enabled;
 
     info!(
         "Starting Lore GRPC Server: {}, Auth: {} Locks: {}",
@@ -571,7 +578,7 @@ async fn launch_grpc_server(
     narrow_environment_to_stores(
         &mut environment,
         immutable_store.max_query_batch(),
-        lock_store.as_deref(),
+        lock_stores.legacy.as_deref(),
     );
 
     GrpcServerBuilder::new()
@@ -579,7 +586,7 @@ async fn launch_grpc_server(
         .with_feature(feature, branch_list_reads)
         .with_immutable_store(immutable_store, local_store, local_tier)
         .with_mutable_store(mutable_store)
-        .with_lock_store(lock_store)
+        .with_lock_stores(lock_stores)
         .with_notification(notification_sender, notification_service)
         .with_hook_dispatcher(hook_dispatcher)
         .with_tls_config(cert_path, key_path, cert_chain_path)?
@@ -1106,40 +1113,56 @@ async fn configure_mutable_store_via_plugin(
     }
 }
 
-fn configure_lock_store_via_plugin(
+/// The lock stores `lock_store` names: none for mode `none` or no settings, the in-memory stores
+/// for mode `local`, and otherwise the plugin's, whose causal store is absent where the plugin
+/// provides none.
+#[lore_macro::test_pub]
+fn configure_lock_stores(
     registry: &PluginRegistry,
-    settings: &Settings,
-) -> Result<Option<Arc<dyn LockStore>>> {
-    if let Some(lock_settings) = &settings.lock_store {
-        let mode = &lock_settings.mode;
+    lock_store: Option<&LockStoreSettings>,
+    plugins: &HashMap<String, toml::Value>,
+) -> Result<LockStores> {
+    let Some(lock_settings) = lock_store else {
+        return Ok(LockStores::default());
+    };
+    let mode = &lock_settings.mode;
 
-        // The only way to opt out of a store `default.toml` sets.
-        if mode == store_mode::NONE {
-            info!("No lock store configured, LockService will not register");
-            return Ok(None);
-        }
-
-        if mode == store_mode::LOCAL {
-            info!("Creating local (in-memory) lock store");
-            let store = crate::lock::store::LocalLockStore::default();
-            return Ok(Some(Arc::new(store)));
-        }
-
-        // All other modes use the plugin system
-        let plugin_config =
-            resolve_plugin_config_with_fallback(&settings.plugins, mode, "lock_store")
-                .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
-
-        info!(mode, "Creating lock store via plugin system");
-
-        let store = registry
-            .create_lock_store(mode, &plugin_config)
-            .map_err(|e| anyhow!("Failed to create lock store plugin '{mode}': {e}"))?;
-
-        return Ok(Some(store));
+    // The only way to opt out of a store `default.toml` sets.
+    if mode == store_mode::NONE {
+        info!("No lock store configured, LockService will not register");
+        return Ok(LockStores::default());
     }
 
-    Ok(None)
+    if mode == store_mode::LOCAL {
+        info!("Creating local (in-memory) lock stores");
+        let causal = crate::lock::causal::LocalCausalLockStore::new(
+            Lease::default(),
+            Clock::system(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        );
+        return Ok(LockStores {
+            legacy: Some(Arc::new(crate::lock::store::LocalLockStore::default())),
+            causal: Some(CausalStore::Local(Arc::new(causal))),
+        });
+    }
+
+    // All other modes use the plugin system
+    let plugin_config = resolve_plugin_config_with_fallback(plugins, mode, "lock_store")
+        .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
+
+    info!(mode, "Creating lock store via plugin system");
+
+    let legacy = registry
+        .create_lock_store(mode, &plugin_config)
+        .map_err(|e| anyhow!("Failed to create lock store plugin '{mode}': {e}"))?;
+    let causal = registry
+        .create_causal_lock_store(mode, &plugin_config)
+        .map_err(|e| anyhow!("Failed to create causal lock store plugin '{mode}': {e}"))?;
+
+    Ok(LockStores {
+        legacy: Some(legacy),
+        causal: causal.map(CausalStore::Plugin),
+    })
 }
 
 static LOCAL_STORE: OnceLock<Weak<dyn ImmutableStore>> = OnceLock::new();
@@ -2278,7 +2301,11 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         &settings.server.local_store_monitor,
     );
 
-    let lock_store = configure_lock_store_via_plugin(&plugin_registry, &settings)?;
+    let lock_stores = configure_lock_stores(
+        &plugin_registry,
+        settings.lock_store.as_ref(),
+        &settings.plugins,
+    )?;
 
     let connection_close_timeout =
         Duration::from_secs(settings.server.connection_close_timeout_seconds as u64);
@@ -2461,7 +2488,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         lore_spawn!(endpoints, {
             let immutable_store = immutable_store.clone();
             let mutable_store = mutable_store.clone();
-            let lock_store = lock_store.clone();
+            let lock_stores = lock_stores.clone();
             let token_verification = token_verification.clone();
             let repository_authorizer = repository_authorizer.clone();
             let repository_catalog = repository_catalog.clone();
@@ -2483,7 +2510,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 local_immutable_store,
                 local_tier,
                 mutable_store,
-                lock_store,
+                lock_stores,
                 token_verification,
                 repository_authorizer,
                 repository_catalog,
@@ -2519,7 +2546,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 let user_agent_filter = user_agent_filter.clone();
                 let immutable_store = immutable_store.clone();
                 let mutable_store = mutable_store.clone();
-                let lock_store = lock_store.clone();
+                let lock_store = lock_stores.legacy.clone();
                 let notification_sender = notification.clone();
                 let hook_dispatcher = hook_dispatcher.clone();
                 let jwt_verifier = jwt_verifier.clone();

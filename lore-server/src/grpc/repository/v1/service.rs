@@ -51,6 +51,7 @@ use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::timeout_grpc;
 use crate::hooks::HookDispatcher;
+use crate::lock::causal::CausalStore;
 
 type RepositoryListStream =
     Pin<Box<dyn Stream<Item = Result<RepositoryListResponse, Status>> + Send + 'static>>;
@@ -82,6 +83,12 @@ pub struct LoreRepositoryV1Service {
     forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
     rpc_timeout: Duration,
     instrument_provider: RepositoryServiceInstrumentProvider,
+    /// The causal lock store, where the server's lock-store mode builds one.
+    #[expect(
+        dead_code,
+        reason = "held for the scope handlers that read the causal lock store"
+    )]
+    causal_lock_store: Option<CausalStore>,
 }
 
 impl LoreRepositoryV1Service {
@@ -96,6 +103,7 @@ impl LoreRepositoryV1Service {
         hook_dispatcher: Arc<HookDispatcher>,
         forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
         rpc_timeout: Duration,
+        causal_lock_store: Option<CausalStore>,
     ) -> Self {
         Self {
             registry,
@@ -108,6 +116,7 @@ impl LoreRepositoryV1Service {
             forwarded_requests,
             rpc_timeout,
             instrument_provider: RepositoryServiceInstrumentProvider,
+            causal_lock_store,
         }
     }
 }

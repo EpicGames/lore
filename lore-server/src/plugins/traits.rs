@@ -18,6 +18,7 @@ use lore_error_set::prelude::*;
 use lore_revision::cluster::self_address::SelfAddress;
 use lore_revision::cluster::topology::Topology;
 use lore_revision::lock::LockStore;
+use lore_revision::lock::causal::CausalLockStore;
 use lore_revision::notification::NotificationSender;
 use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
@@ -209,6 +210,19 @@ pub trait LockStorePluginFactory: Send + Sync {
     /// * [`PluginError::PluginConfigError`] - Configuration parsing/validation failed
     /// * [`PluginError::PluginInitError`] - Store initialization failed
     fn create(&self, config: &toml::Value) -> Result<Arc<dyn LockStore>, PluginError>;
+
+    /// Creates the plugin's causal lock store from the provided configuration, or `None` where
+    /// the plugin provides none, which is the default.
+    ///
+    /// # Errors
+    /// * [`PluginError::PluginConfigError`] - Configuration parsing/validation failed
+    /// * [`PluginError::PluginInitError`] - Store initialization failed
+    fn create_causal(
+        &self,
+        _config: &toml::Value,
+    ) -> Result<Option<Arc<dyn CausalLockStore>>, PluginError> {
+        Ok(None)
+    }
 
     /// Returns the unique name of this plugin.
     ///

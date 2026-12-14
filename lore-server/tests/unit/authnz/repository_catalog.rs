@@ -22,9 +22,6 @@ use lore_proto::lore::user::v1::RepositoryUnregisterRequest;
 use lore_proto::lore::user::v1::RepositoryUnregisterResponse;
 use lore_proto::lore::user::v1::repository_registry_service_server::RepositoryRegistryService;
 use lore_proto::lore::user::v1::repository_registry_service_server::RepositoryRegistryServiceServer;
-use lore_revision::repository;
-use lore_revision::repository::RepositoryContext;
-use lore_revision::state::allow_all_repositories;
 use lore_server::auth::jwt::AuthorizationToken;
 use lore_server::authnz::repository_authorizer::Action;
 use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
@@ -33,11 +30,11 @@ use lore_server::authnz::repository_catalog::*;
 use lore_server::authnz::resource_grants_authorizer::ResourceGrantsAuthorizer;
 use lore_server::settings::AuthSettings;
 use lore_server::settings::BaselineAccess;
-use lore_storage::ImmutableStore;
-use lore_storage::MutableStore;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
 use tonic::Status;
+
+use crate::util::test_support::stores_holding;
 
 /// Generous enough that no test here hits it by accident.
 const BUDGET: Duration = Duration::from_secs(10);
@@ -52,24 +49,6 @@ fn identifiers(count: u128) -> Vec<RepositoryId> {
     (1..=count)
         .map(|n| repository(&format!("{:032x}", n.wrapping_mul(0x9e37_79b9_7f4a_7c15))))
         .collect()
-}
-
-/// In-memory stores holding `ids`, registered the way `repository
-/// create` registers a new partition.
-async fn stores_holding(ids: &[RepositoryId]) -> (Arc<dyn ImmutableStore>, Arc<dyn MutableStore>) {
-    let (immutable, mutable) = repository::create_client_memory_stores().await.unwrap();
-    let context = Arc::new(RepositoryContext::new_server_context(
-        immutable.clone(),
-        mutable.clone(),
-        Context::default().into(),
-        allow_all_repositories(),
-    ));
-    for (index, id) in ids.iter().enumerate() {
-        repository::store_name_to_id(context.clone(), format!("repository-{index}"), *id)
-            .await
-            .unwrap();
-    }
-    (immutable, mutable)
 }
 
 async fn baseline(baseline: BaselineAccess, held: &[RepositoryId]) -> Arc<dyn RepositoryCatalog> {

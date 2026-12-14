@@ -60,6 +60,23 @@ pub fn hash_function_args_slice(
     hasher.finalize().as_bytes().into()
 }
 
+/// Hash a function name with a domain salt prefix and three byte-slice arguments.
+pub fn hash_function_three_args_slice(
+    salt: &[u8],
+    function: &str,
+    first_arg: &[u8],
+    second_arg: &[u8],
+    third_arg: &[u8],
+) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(salt);
+    hasher.update(function.as_bytes());
+    hasher.update(first_arg);
+    hasher.update(second_arg);
+    hasher.update(third_arg);
+    hasher.finalize().as_bytes().into()
+}
+
 /// Hash a function name with a domain salt prefix and a variable number of string arguments.
 pub fn hash_function_strs_slice(salt: &[u8], function: &str, args: &[&str]) -> Hash {
     let mut hasher = blake3::Hasher::new();

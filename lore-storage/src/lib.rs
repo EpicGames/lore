@@ -95,6 +95,7 @@ pub use hash::hash_function_arg_slice;
 pub use hash::hash_function_args;
 pub use hash::hash_function_args_slice;
 pub use hash::hash_function_strs_slice;
+pub use hash::hash_function_three_args_slice;
 pub use hash::hash_slice;
 pub use hash::hash_string;
 pub use hash::hash_string_bytes;

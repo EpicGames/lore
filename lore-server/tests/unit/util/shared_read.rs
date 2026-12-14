@@ -47,7 +47,7 @@ type Reads = SharedReads<u32, Arc<u32>, Failure>;
 type ReadFuture = std::pin::Pin<Box<dyn Future<Output = Result<Arc<u32>, Failure>> + Send>>;
 
 /// An instrument provider whose instruments a test collects.
-struct Recorder {
+pub(crate) struct Recorder {
     provider: SdkMeterProvider,
     exporter: InMemoryMetricExporter,
 }
@@ -63,7 +63,7 @@ impl InstrumentProvider for Recorder {
 }
 
 impl Recorder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
@@ -91,7 +91,7 @@ impl Recorder {
     }
 
     /// The value of the unlabelled counter `name`.
-    fn counter(&self, name: &str) -> u64 {
+    pub(crate) fn counter(&self, name: &str) -> u64 {
         self.collect(name, |data| match data {
             AggregatedMetrics::U64(MetricData::Sum(sum)) => {
                 sum.data_points().map(|point| point.value()).sum()
@@ -101,11 +101,40 @@ impl Recorder {
     }
 
     /// The number of values the f64 histogram `name` recorded.
-    fn histogram_count(&self, name: &str) -> u64 {
+    pub(crate) fn histogram_count(&self, name: &str) -> u64 {
         self.collect(name, |data| match data {
             AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
                 histogram.data_points().map(|point| point.count()).sum()
             }
+            other => panic!("{name} is not an f64 histogram: {other:?}"),
+        })
+    }
+
+    /// The value of the unlabelled u64 gauge `name`.
+    pub(crate) fn gauge(&self, name: &str) -> u64 {
+        self.collect(name, |data| match data {
+            AggregatedMetrics::U64(MetricData::Gauge(gauge)) => gauge
+                .data_points()
+                .map(|point| point.value())
+                .next()
+                .unwrap_or_else(|| panic!("{name} has no data point")),
+            other => panic!("{name} is not a u64 gauge: {other:?}"),
+        })
+    }
+
+    /// The number of values the f64 histogram `name` recorded with the attribute `key` set to
+    /// `value`.
+    pub(crate) fn histogram_count_where(&self, name: &str, key: &str, value: &str) -> u64 {
+        self.collect(name, |data| match data {
+            AggregatedMetrics::F64(MetricData::Histogram(histogram)) => histogram
+                .data_points()
+                .filter(|point| {
+                    point.attributes().any(|attribute| {
+                        attribute.key.as_str() == key && attribute.value.as_str() == value
+                    })
+                })
+                .map(|point| point.count())
+                .sum(),
             other => panic!("{name} is not an f64 histogram: {other:?}"),
         })
     }

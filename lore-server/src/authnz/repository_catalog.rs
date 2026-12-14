@@ -142,24 +142,6 @@ impl BaselineRepositoryCatalog {
             mutable_store,
         }
     }
-
-    async fn list_held(&self) -> Result<Vec<RepositoryId>, Status> {
-        let repository = Arc::new(RepositoryContext::new_server_context(
-            self.immutable_store.clone(),
-            self.mutable_store.clone(),
-            Context::default().into(),
-            no_link_traversal(),
-        ));
-        let mut stream = repository::list_local(repository)
-            .await
-            .filter_slow_down()?
-            .warn_map_err(|err| Status::internal(format!("Failed to list repositories: {err}")))?;
-        let mut held = Vec::new();
-        while let Some(id) = stream.next().await {
-            held.push(id.into());
-        }
-        Ok(held)
-    }
 }
 
 #[async_trait]
@@ -172,9 +154,36 @@ impl RepositoryCatalog for BaselineRepositoryCatalog {
     ) -> Result<(Vec<RepositoryId>, Option<String>), Status> {
         match self.baseline {
             BaselineAccess::Denied => Ok((Vec::new(), None)),
-            BaselineAccess::Reachable => page(self.list_held().await?, page_size, page_token),
+            BaselineAccess::Reachable => page(
+                list_held(&self.immutable_store, &self.mutable_store).await?,
+                page_size,
+                page_token,
+            ),
         }
     }
+}
+
+/// Every repository the server's stores hold, enumerated from the mutable store, whatever any
+/// caller may see.
+pub async fn list_held(
+    immutable_store: &Arc<dyn ImmutableStore>,
+    mutable_store: &Arc<dyn MutableStore>,
+) -> Result<Vec<RepositoryId>, Status> {
+    let repository = Arc::new(RepositoryContext::new_server_context(
+        immutable_store.clone(),
+        mutable_store.clone(),
+        Context::default().into(),
+        no_link_traversal(),
+    ));
+    let mut stream = repository::list_local(repository)
+        .await
+        .filter_slow_down()?
+        .warn_map_err(|err| Status::internal(format!("Failed to list repositories: {err}")))?;
+    let mut held = Vec::new();
+    while let Some(id) = stream.next().await {
+        held.push(id.into());
+    }
+    Ok(held)
 }
 
 /// One page of a full listing, in identifier order. The continuation token

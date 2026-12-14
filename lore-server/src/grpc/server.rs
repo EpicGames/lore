@@ -20,7 +20,6 @@ use lore_proto::lore::storage::v1::storage_service_server as storage_service_v1_
 use lore_proto::lore::thin_client::v1::thin_client_service_server as thin_client_v1_server;
 use lore_revision::branch::DEFAULT_HISTORY_STEP_SIZE;
 use lore_revision::environment::EnvironmentConfig;
-use lore_revision::lock::LockStore;
 use lore_revision::notification::NotificationSender;
 use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
@@ -75,6 +74,7 @@ use crate::legacy::rpc::environment_service_server::EnvironmentServiceServer;
 use crate::legacy::rpc::repository_service_server::RepositoryServiceServer;
 use crate::legacy::rpc::revision_service_server::RevisionServiceServer;
 use crate::legacy::rpc::storage_service_server::StorageServiceServer;
+use crate::lock::LockStores;
 use crate::util::core_hop::CoreHopLayer;
 
 // Why Tower, why?
@@ -418,10 +418,7 @@ pub struct MaybeLockStore {
 }
 
 impl GrpcServerBuilder<MaybeLockStore> {
-    pub fn with_lock_store(
-        self,
-        lock_store: Option<Arc<dyn LockStore>>,
-    ) -> GrpcServerBuilder<WantsNotification> {
+    pub fn with_lock_stores(self, lock_stores: LockStores) -> GrpcServerBuilder<WantsNotification> {
         GrpcServerBuilder(WantsNotification {
             environment: self.0.environment,
             feature: self.0.feature,
@@ -430,7 +427,7 @@ impl GrpcServerBuilder<MaybeLockStore> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store,
+            lock_stores,
         })
     }
 }
@@ -443,7 +440,7 @@ pub struct WantsNotification {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
 }
 
 impl GrpcServerBuilder<WantsNotification> {
@@ -460,7 +457,7 @@ impl GrpcServerBuilder<WantsNotification> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: sender,
             notification_service: service,
         })
@@ -475,7 +472,7 @@ pub struct MaybeHookDispatcher {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
 }
@@ -493,7 +490,7 @@ impl GrpcServerBuilder<MaybeHookDispatcher> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
             hook_dispatcher,
@@ -509,7 +506,7 @@ pub struct WantsTlsConfig {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -544,7 +541,7 @@ impl GrpcServerBuilder<WantsTlsConfig> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             hook_dispatcher: self.0.hook_dispatcher,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
@@ -561,7 +558,7 @@ pub struct WantsAdminEndpoints {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     hook_dispatcher: Arc<HookDispatcher>,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
@@ -590,7 +587,7 @@ impl GrpcServerBuilder<WantsAdminEndpoints> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
             hook_dispatcher: self.0.hook_dispatcher,
@@ -608,7 +605,7 @@ pub struct WantsHttp2Config {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -650,7 +647,7 @@ impl GrpcServerBuilder<WantsHttp2Config> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
             hook_dispatcher: self.0.hook_dispatcher,
@@ -675,7 +672,7 @@ pub struct MaybeJwtVerifier {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -868,11 +865,12 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             self.0.hook_dispatcher.clone(),
             self.0.forwarded_requests.clone(),
             rpc_timeout,
+            self.0.lock_stores.causal,
         );
 
         let environment_svc = LoreEnvironmentService::new(self.0.environment.clone());
         let environment_v1_svc = LoreEnvironmentV1Service::new(self.0.environment);
-        let lock_svc = self.0.lock_store.map(|lock_store| {
+        let lock_svc = self.0.lock_stores.legacy.map(|lock_store| {
             LoreLockService::new(
                 lock_store,
                 self.0.notification_sender.clone(),

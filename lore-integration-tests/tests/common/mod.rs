@@ -186,7 +186,7 @@ pub(crate) mod net_common {
                 )
                 .with_immutable_store(backend_immutable.clone(), backend_immutable, None)
                 .with_mutable_store(backend_mutable)
-                .with_lock_store(None)
+                .with_lock_stores(lore_server::lock::LockStores::default())
                 .with_notification(notification_sender, Some(notification_service))
                 .with_hook_dispatcher(hook_dispatcher)
                 .with_tls_config(None, None, None)

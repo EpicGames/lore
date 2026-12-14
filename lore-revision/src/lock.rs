@@ -13,6 +13,7 @@ use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
 
+pub mod causal;
 pub mod file;
 pub mod util;
 

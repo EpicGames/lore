@@ -13,6 +13,7 @@ use std::sync::Arc;
 use lore_base::error::PluginNotFound;
 use lore_revision::cluster::topology::Topology;
 use lore_revision::lock::LockStore;
+use lore_revision::lock::causal::CausalLockStore;
 use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
 use opentelemetry_sdk::resource::ResourceDetector;
@@ -432,32 +433,62 @@ impl PluginRegistry {
         plugin_name: &str,
         config: &toml::Value,
     ) -> Result<Arc<dyn LockStore>, PluginError> {
+        self.lock_store_factory(plugin_name)?
+            .create(config)
+            .inspect_err(|e| self.log_lock_store_failure(plugin_name, e))
+    }
+
+    /// Creates the causal lock store of the lock store plugin `plugin_name`, or `None` where the
+    /// plugin provides none.
+    ///
+    /// # Errors
+    /// * [`PluginError::PluginNotFound`] - Plugin is not registered (not compiled in)
+    /// * [`PluginError::PluginConfigError`] - Configuration is invalid
+    /// * [`PluginError::PluginInitError`] - Plugin initialization failed
+    pub fn create_causal_lock_store(
+        &self,
+        plugin_name: &str,
+        config: &toml::Value,
+    ) -> Result<Option<Arc<dyn CausalLockStore>>, PluginError> {
+        self.lock_store_factory(plugin_name)?
+            .create_causal(config)
+            .inspect_err(|e| self.log_lock_store_failure(plugin_name, e))
+    }
+
+    /// The registered lock store plugin `plugin_name`, logging and refusing a name no plugin
+    /// registered.
+    fn lock_store_factory(
+        &self,
+        plugin_name: &str,
+    ) -> Result<&dyn LockStorePluginFactory, PluginError> {
         if let Some(factory) = self.lock_store_factories.get(plugin_name) {
-            factory.create(config).inspect_err(|e| {
-                let available = self.list_lock_store_plugins();
-                error!(
-                    plugin_name = plugin_name,
-                    plugin_type = "lock_store",
-                    error = %e,
-                    available_plugins = ?available,
-                    "Failed to create lock store plugin"
-                );
-            })
-        } else {
-            let available = self.list_lock_store_plugins();
-            error!(
-                plugin_name = plugin_name,
-                plugin_type = "lock_store",
-                error = "Plugin not found",
-                available_plugins = ?available,
-                "Failed to create lock store plugin"
-            );
-            Err(PluginNotFound {
-                plugin_name: plugin_name.to_string(),
-                available_plugins: available,
-            }
-            .into())
+            return Ok(factory.as_ref());
         }
+        let available = self.list_lock_store_plugins();
+        error!(
+            plugin_name = plugin_name,
+            plugin_type = "lock_store",
+            error = "Plugin not found",
+            available_plugins = ?available,
+            "Failed to create lock store plugin"
+        );
+        Err(PluginNotFound {
+            plugin_name: plugin_name.to_string(),
+            available_plugins: available,
+        }
+        .into())
+    }
+
+    /// Logs the failure `e` of the lock store plugin `plugin_name` to create a store.
+    fn log_lock_store_failure(&self, plugin_name: &str, e: &PluginError) {
+        let available = self.list_lock_store_plugins();
+        error!(
+            plugin_name = plugin_name,
+            plugin_type = "lock_store",
+            error = %e,
+            available_plugins = ?available,
+            "Failed to create lock store plugin"
+        );
     }
 
     /// Returns a list of all registered lock store plugin names.
