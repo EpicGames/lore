@@ -322,8 +322,8 @@ pub async fn warm_blocks(
 /// It reads nothing where `repository` cannot fetch, as a context without a remote or one reading
 /// the remote alone cannot ([`immutable::may_cache`]), or where `stopped` is cancelled at the
 /// start. Once `stopped` is cancelled it compares and starts no more blocks and gives up a connect
-/// in progress, and the fetches in flight leave their name tables unfetched. A warm-up that fails
-/// has its fetches in flight aborted, and one that does not logs what it warmed in one line.
+/// in progress, and the fetches in flight leave their name tables unfetched. A warm-up waits for its
+/// fetches in flight to end, and one that does not fail logs what it warmed in one line.
 #[lore_macro::test_pub]
 pub(crate) fn warm_differing_blocks(
     repository: Arc<RepositoryContext>,
@@ -666,10 +666,9 @@ impl InFlight {
         }
     }
 
-    /// Ends the fetches in flight, so that no fetch task outlives the warm-up: where `started`
-    /// holds, waits for every one to end and answers it with what every fetch warmed, or the first
-    /// fetch task that failed; where `started` failed, aborts them and waits for their tasks to end
-    /// before answering its error.
+    /// Ends the fetches in flight, so that no fetch task outlives the warm-up: waits for every one
+    /// to end, then answers the error of `started` where it failed, else the first fetch task that
+    /// failed, else `started` with what every fetch warmed.
     ///
     /// Not an `async fn`, which would hold a second copy of its arguments.
     #[allow(clippy::manual_async_fn)]
@@ -678,13 +677,6 @@ impl InFlight {
         started: Result<T, StateError>,
     ) -> impl Future<Output = Result<(T, WarmedBlocks), StateError>> {
         async move {
-            let started = match started {
-                Ok(started) => started,
-                Err(error) => {
-                    self.blocks.shutdown().await;
-                    return Err(error);
-                }
-            };
             let mut failed = None;
             while let Some(done) = self.blocks.join_next().await {
                 match done {
@@ -694,6 +686,7 @@ impl InFlight {
                     }
                 }
             }
+            let started = started?;
             if let Some(error) = failed {
                 Err(error).internal("Block warm-up task failed")?;
             }

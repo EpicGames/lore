@@ -33,6 +33,8 @@ use lore_revision::test_util::context_with_state;
 use lore_revision::util::path::RelativePath;
 use lore_storage::ReadOptions;
 use lore_storage::hash::hash_slice;
+use lore_storage::test_util::HeldAnswer;
+use lore_storage::test_util::HoldingStore;
 use lore_transport::Connection;
 use lore_transport::ProtocolError;
 use tokio_util::sync::CancellationToken;
@@ -45,11 +47,13 @@ use crate::immutable::serving::Serving;
 use crate::immutable::serving::ServingStorage;
 use crate::immutable::serving::serving_remote;
 use crate::immutable::serving::until;
+use crate::paged_remote::ClientStores;
 use crate::paged_remote::PagedRemote;
 use crate::paged_remote::Reads;
 use crate::paged_remote::client_on_storage;
 use crate::paged_remote::client_stores;
 use crate::paged_remote::counted_client_stores;
+use crate::paged_remote::counted_stores_over;
 
 fn spelled(paths: &[RecordedPath]) -> Vec<(String, bool)> {
     paths
@@ -337,9 +341,23 @@ impl TwoRevisions {
         Arc<State>,
         Arc<State>,
     ) {
+        self.on_cold_stores(&client_stores().await, serving).await
+    }
+
+    /// [`Self::on_a_cold_client`], the client on `stores`.
+    async fn on_cold_stores(
+        &self,
+        stores: &ClientStores,
+        serving: Serving,
+    ) -> (
+        Arc<RepositoryContext>,
+        Arc<ServingStorage>,
+        Arc<State>,
+        Arc<State>,
+    ) {
         let remote = serving_remote(&self.source, serving);
         let client = client_on_storage(
-            &client_stores().await,
+            stores,
             Arc::new(PagedRemote::new(self.branch, self.second)),
             vec![remote.clone()],
         );
@@ -605,6 +623,64 @@ async fn a_diff_warm_up_stopped_with_a_block_in_flight_leaves_its_name_table_unf
                 (warmed.blocks, warmed.name_tables, warmed.failures),
                 (1, 0, 0),
                 "{warmed:?}"
+            );
+        })
+        .await;
+}
+
+/// A warm-up whose comparison with the local store fails while a fetch it started is inside its put
+/// of the fetched node block into the store waits for that fetch, which stores the block, before it
+/// fails. The failing query releases the held put as it fails, so the fetch
+/// is woken and not yet run when the warm-up fails.
+#[tokio::test]
+async fn a_diff_warm_up_failing_with_a_put_in_flight_waits_for_the_put() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let revisions = two_revisions_in_memory().await;
+            let (from_list, to_list) = revisions.block_lists().await;
+            let [put, compared, ..] =
+                differing_blocks(&from_list, &to_list).collect::<Vec<_>>()[..]
+            else {
+                panic!("fewer than two blocks differ");
+            };
+            let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+                .await
+                .expect("in-memory stores should be creatable");
+            let (holding, mut holds) = HoldingStore::wrap(immutable, put, HeldAnswer::Placed);
+            let (stores, counting) = counted_stores_over(holding, mutable);
+            let (client, _, from, to) = revisions.on_cold_stores(&stores, Serving::default()).await;
+            counting.fail_query_of(
+                compared,
+                async move {
+                    let _held = holds.puts.recv().await;
+                }
+                .boxed(),
+            );
+            let holders = Arc::strong_count(&client);
+
+            let warmed = Box::pin(tokio::time::timeout(
+                Duration::from_secs(30),
+                warm_differing_blocks_in_chunks(
+                    client.clone(),
+                    from,
+                    to,
+                    CancellationToken::new(),
+                    1,
+                ),
+            ))
+            .await
+            .expect("the warm-up puts the first block and ends");
+
+            let failed = warmed.expect_err("the comparison with the local store fails");
+            assert!(failed.is_disconnected(), "{failed}");
+            assert_eq!(
+                Arc::strong_count(&client),
+                holders,
+                "a fetch outlived the warm-up"
+            );
+            assert!(
+                lore_revision::immutable::is_stored_local(client, put).await,
+                "the put in flight was not completed"
             );
         })
         .await;
