@@ -1143,8 +1143,10 @@ pub struct ExecutionContext {
     cancellation: Option<crate::runtime::Cancellation>,
     /// The remote's answers to the branch queries of this call, while a [`KeptRemoteBranches`] lives.
     remote_branches: arc_swap::ArcSwapOption<crate::branch::RemoteBranches>,
-    /// The linked repositories that refused this call's caller, which the rest of the call skips.
-    denied_repositories: parking_lot::Mutex<std::collections::HashSet<crate::lore::RepositoryId>>,
+    /// Whether each linked repository this call read granted the caller access, so the rest of the
+    /// call neither skips a readable one nor asks a refusing one again.
+    repository_access:
+        parking_lot::Mutex<std::collections::HashMap<crate::lore::RepositoryId, bool>>,
     /// The context of the work this call starts that may outlive it. See [`Self::detached`].
     detached: OnceLock<Arc<Self>>,
 }
@@ -1353,12 +1355,12 @@ impl ExecutionContext {
         self.remote_branches.load_full()
     }
 
-    pub(crate) fn deny_repository(&self, id: crate::lore::RepositoryId) {
-        self.denied_repositories.lock().insert(id);
+    pub(crate) fn record_repository_access(&self, id: crate::lore::RepositoryId, granted: bool) {
+        self.repository_access.lock().insert(id, granted);
     }
 
-    pub(crate) fn repository_denied(&self, id: crate::lore::RepositoryId) -> bool {
-        self.denied_repositories.lock().contains(&id)
+    pub(crate) fn repository_access(&self, id: crate::lore::RepositoryId) -> Option<bool> {
+        self.repository_access.lock().get(&id).copied()
     }
 }
 
@@ -1386,7 +1388,7 @@ impl Default for ExecutionContext {
             push_stats: OnceLock::new(),
             push_budget: OnceLock::new(),
             remote_branches: Default::default(),
-            denied_repositories: Default::default(),
+            repository_access: Default::default(),
             environment: None,
             cancellation: None,
             detached: OnceLock::new(),

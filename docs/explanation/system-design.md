@@ -2728,9 +2728,10 @@ branch too, up to the link depth limit of 8. It follows four rules:
 Merging the parent carries its link changes as the parent's diff records them. A link the
 merged branch removes is removed, and its repository is not merged, unless this branch changed
 it: outside a linked repository, a link one branch removes and the other changes conflicts at
-the mount, as does a link against a folder, a file or a link to another repository. `theirs`
-takes the merged branch's side whole, landing a link as a merge brings one in; `mine` keeps
-this branch's.
+the mount, as does a link against a folder, a file or a link to another repository, whether or
+not the view excludes the mount. `theirs` takes the merged branch's side whole, landing a link as
+a merge brings one in; `mine` keeps this branch's. A caller the linked repository refuses is
+refused such a merge, at any depth of nested links, before anything is staged.
 
 One branch may replace a folder with an auto-following link while the other branch only changes,
 adds or deletes files in that folder, or adds folders to it. The merge then carries those changes

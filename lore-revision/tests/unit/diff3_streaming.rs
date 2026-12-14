@@ -211,10 +211,11 @@ impl DiffFixture {
         .expect("Failed to stage move");
     }
 
-    /// Stage at `path` an empty link to a repository of its own, not following branches, so
-    /// that the next stage takes the files the working tree holds below `path` into the
-    /// linked repository, as staging below a link's mount does. The rest of the working tree
-    /// is staged first, with `path` set aside, so the staged tree holds the parent of `path`.
+    /// Stage at `path` an empty link to a repository of its own, on a branch of its own and not
+    /// following branches, so that the next stage takes the files the working tree holds below
+    /// `path` into the linked repository, as staging below a link's mount does. The rest of the
+    /// working tree is staged first, with `path` set aside, so the staged tree holds the parent
+    /// of `path`.
     async fn stage_link(&self, path: &str) {
         let mount = self.repo_path.join(path);
         let aside = TempDir::new("diff3-link-mount-");
@@ -274,7 +275,7 @@ impl DiffFixture {
             .link_add(
                 repository.clone(),
                 linked_id,
-                BranchId::default(),
+                BranchId::from(uuid::Uuid::now_v7()),
                 pin,
                 link,
                 lore_revision::link::LinkFlags::DisableAutoFollow,

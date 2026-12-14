@@ -108,6 +108,23 @@ def is_executable(repo: "Lore", path: str) -> bool:
     return bool(os.stat(os.path.join(repo.path, path)).st_mode & stat.S_IXUSR)
 
 
+def assert_merges_agree(control: "Lore", merged: "Lore"):
+    """The merge `merged` made under a view leaves the tree the merge `control`
+    made with no view leaves."""
+    output = control.revision_diff(
+        merged.branch_info().local_latest, target=control.branch_info().local_latest
+    )
+    differences = [
+        line
+        for line in output.splitlines()
+        if line[:2] in {"A ", "M ", "D ", "V ", "C "}
+    ]
+    assert not differences, (
+        "the merge under the view left a tree other than the merge with no view:\n"
+        + output
+    )
+
+
 def view_file(scratch_dir, name: str, rules: list[str]) -> str:
     """A view filter file holding `rules`, one per line, beside the repositories.
 

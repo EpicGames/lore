@@ -6,7 +6,7 @@ import shutil
 
 import pytest
 from lore_parsers import parse_jsonl, parse_status_json
-from test_utils import registered_links
+from test_utils import assert_merges_agree, registered_links
 
 from lore import Lore
 
@@ -320,23 +320,6 @@ def _merge_with_no_view(repo: Lore) -> Lore:
     return control
 
 
-def _assert_merges_agree(control: Lore, merged: Lore):
-    """The merge `merged` made under a view leaves the tree the merge `control`
-    made with no view leaves."""
-    output = control.revision_diff(
-        merged.branch_info().local_latest, target=control.branch_info().local_latest
-    )
-    differences = [
-        line
-        for line in output.splitlines()
-        if line[:2] in {"A ", "M ", "D ", "V ", "C "}
-    ]
-    assert not differences, (
-        "the merge under the view left a tree other than the merge with no view:\n"
-        + output
-    )
-
-
 def _merge_links_under_view(
     new_lore_repo,
     scratch_dir,
@@ -392,7 +375,7 @@ def _merge_links_under_view(
     )
     if control:
         clone.branch_push()
-        _assert_merges_agree(control, clone)
+        assert_merges_agree(control, clone)
     return clone, link_repo
 
 
@@ -734,7 +717,7 @@ def test_merge_grafts_a_repinned_link_as_its_pin(new_lore_repo, scratch_dir):
         "output was:\n" + merge_output
     )
     clone.branch_push()
-    _assert_merges_agree(control, clone)
+    assert_merges_agree(control, clone)
 
     verify = repo.clone(branch="feature-branch")
     for path, content in own.items():

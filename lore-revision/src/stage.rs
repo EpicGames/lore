@@ -49,6 +49,7 @@ use crate::lore_debug;
 use crate::lore_error;
 use crate::lore_limit_drain_tasks;
 use crate::lore_trace;
+use crate::lore_warn;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
 use crate::node::NodeBlock;
@@ -6506,11 +6507,15 @@ impl MountResolve {
         token: &RepositoryWriteToken,
         branch: BranchId,
     ) -> Result<MissingLinkBranches, StageError> {
-        let side = match self.merge_parent {
-            MergeParent::Mine => NodeFlags::StagedMergeMine,
-            MergeParent::CherryPick | MergeParent::Revert | MergeParent::Theirs => {
-                NodeFlags::StagedMergeTheirs
-            }
+        let (side, warning) = match self.merge_parent {
+            MergeParent::Mine => (
+                NodeFlags::StagedMergeMine,
+                "this branch's side: the incoming change there is not taken",
+            ),
+            MergeParent::CherryPick | MergeParent::Revert | MergeParent::Theirs => (
+                NodeFlags::StagedMergeTheirs,
+                "the incoming side: this branch's change there is not kept",
+            ),
         };
         let mut missing = MissingLinkBranches {
             branches: Vec::new(),
@@ -6556,6 +6561,7 @@ impl MountResolve {
                 missing.branches.push(branch);
             }
         }
+        let warns = !execution_context().globals().dry_run();
         for MountSide { mount, .. } in &self.mounts {
             for (node_id, node) in staged_nodes_at(repository, state, mount).await? {
                 let action = NodeFlags::from_bits_retain(node.flags) & NodeFlags::ActionBits;
@@ -6574,6 +6580,9 @@ impl MountResolve {
                     )
                     .await
                     .forward::<StageError>("Failed to mark the link mount conflict resolved")?;
+            }
+            if warns {
+                lore_warn!("Resolved {mount} to {warning}");
             }
         }
         Ok(missing)

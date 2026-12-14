@@ -73,6 +73,7 @@ from link_helpers import (
     make_repo_renumbering_folder,
     merge_main_into_feature,
     mount_conflict,
+    mount_conflict_branches,
     mount_listing,
     mounted_files,
     move_linked_main_inside,
@@ -91,6 +92,7 @@ from link_helpers import (
 )
 from lore_parsers import find_status_entry, parse_jsonl, parse_status_json
 from test_utils import (
+    assert_merges_agree,
     assert_verifies,
     is_executable,
     link_entries,
@@ -2547,6 +2549,46 @@ def test_merge_of_a_folder_change_below_a_link_the_linked_repository_holds_confl
     parent.write_commit_push("Add a file below shared/n/", {"shared/n/z.txt": "z\n"})
 
     assert_mount_conflict(parent, "feature", "Merge feature")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("layout", "into", "excluding", "resolve"),
+    [
+        ("folder_changed", "link", "/shared/", "mine"),
+        ("folder_changed", "folder", "/shared", "theirs"),
+        ("folder_deleted", "link", "/shared", "theirs"),
+        ("link_changed", "link", "/shared", "theirs"),
+    ],
+)
+def test_a_mount_conflict_the_view_excludes_stays_open_and_resolves_as_with_no_view(
+    new_lore_repo, scratch_dir, layout, into, excluding, resolve
+):
+    """A conflict at a mount the view excludes stays open on this branch's side, and resolving it
+    warns of the side not taken and commits the tree the same merge commits with no view."""
+    parent, source, merged, sides = mount_conflict_branches(new_lore_repo, layout, into)
+    current = parent.branch_info().name
+    control = parent.clone(branch=current)
+    parent.sync(view=view_file(scratch_dir, "narrow", [excluding]))
+
+    for repo in (control, parent):
+        repo.branch_merge_start(merged, message=f"Merge {merged}", check=False)
+
+    assert parent.unresolved_paths() == {"shared"}
+    mine_is_link = sides["mine"][0] == "link"
+    assert registered_links(parent) == ({"shared": source.get_id()} if mine_is_link else {})
+    with pytest.raises(UnresolvedConflictError):
+        parent.commit(f"Merge {merged}")
+
+    getattr(control, f"branch_merge_resolve_{resolve}")("shared")
+    warned = getattr(parent, f"branch_merge_resolve_{resolve}")("shared")
+    for repo in (control, parent):
+        repo.commit(f"Merge {merged}")
+    side = {"mine": "this branch's side", "theirs": "the incoming side"}[resolve]
+    assert f"[Warn] Resolved shared to {side}" in warned, warned
+    parent.push()
+    assert_holds_side(parent.clone(branch=current), source, sides[resolve])
+    assert_merges_agree(control, parent)
 
 
 @pytest.mark.smoke

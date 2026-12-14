@@ -1992,7 +1992,21 @@ def assert_mount_conflict(
 def mount_conflict(new_lore_repo, layout: str, into: str):
     """Returns (parent, source, merged, sides) once a merge of the branch `merged` into the
     branch holding `into`, the link or the folder at `shared/`, stops on the conflict at the
-    mount.
+    mount, as `mount_conflict_branches` sets it up."""
+    parent, source, merged, sides = mount_conflict_branches(new_lore_repo, layout, into)
+    output = parent.branch_merge_start(
+        merged, message=f"Merge {merged}", check=False, json=True
+    )
+    assert conflicted_count(output) == 1, f"the merge must conflict:\n{output}"
+    assert parent.unresolved_paths() == {"shared"}, (
+        "the conflict must stand at the mount"
+    )
+    return parent, source, merged, sides
+
+
+def mount_conflict_branches(new_lore_repo, layout: str, into: str):
+    """Returns (parent, source, merged, sides) with the branch holding `into`, the link or the
+    folder at `shared/`, checked out, where merging the branch `merged` conflicts at the mount.
 
     `layout` names what the branches did: `folder_changed` and `folder_deleted` replace the
     folder with a link on one branch and change or delete the folder on the other, the link
@@ -2025,13 +2039,6 @@ def mount_conflict(new_lore_repo, layout: str, into: str):
         (link_branch, folder_branch) if into == "link" else (folder_branch, link_branch)
     )
     parent.branch_switch(current)
-    output = parent.branch_merge_start(
-        merged, message=f"Merge {merged}", check=False, json=True
-    )
-    assert conflicted_count(output) == 1, f"the merge must conflict:\n{output}"
-    assert parent.unresolved_paths() == {"shared"}, (
-        "the conflict must stand at the mount"
-    )
     mine, theirs = (link, folder) if into == "link" else (folder, link)
     return parent, source, merged, {"mine": mine, "theirs": theirs}
 

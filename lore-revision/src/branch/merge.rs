@@ -779,6 +779,7 @@ async fn prepare_merge(
     let mut diff = prepare_diff(&repository, diff);
     diff.changes_links |=
         leave_unread_repins_to_rows(&repository, &mut diff.changes, &mut diff.conflicts)?;
+    refuse_unread_mount_conflicts(&repository, &diff.conflicts).await?;
     Ok(PreparedMerge {
         source,
         diff,
@@ -6230,6 +6231,37 @@ fn leave_unread_repins_to_rows(
     changes.retain(|change| !repins(change));
     conflicts.retain(|(from, to)| !(repins(from) && repins(to)));
     Ok(changes.len() != changed || conflicts.len() != conflicted)
+}
+
+/// Refuses where a conflict sets a link against a node of another kind, or against a link to
+/// another repository, and the caller cannot read a repository linked there. Pin moves of one
+/// repository are left to the merge's pass over the link rows.
+async fn refuse_unread_mount_conflicts(
+    repository: &RepositoryContext,
+    conflicts: &[(NodeChange, NodeChange)],
+) -> Result<(), MergeError> {
+    let mut checked = HashSet::new();
+    let links: Vec<_> = conflicts
+        .iter()
+        .filter(|(from, to)| {
+            !(from.to.is_link()
+                && to.to.is_link()
+                && from.to.address.context == to.to.address.context)
+        })
+        .flat_map(|(from, to)| [&from.to, &to.to])
+        .filter(|side| side.is_link() && checked.insert(side.address.context))
+        .map(|side| {
+            link::require_readable(
+                repository,
+                (side.address.context.into(), side.address.hash),
+                side.mapping.path.as_str(),
+            )
+        })
+        .collect();
+    link::try_join_links(links)
+        .await
+        .forward::<MergeError>("merging a link against another node at its mount")?;
+    Ok(())
 }
 
 /// `diff` sorted, without what applying it to `repository` leaves to another repository, and

@@ -1113,6 +1113,48 @@ def test_a_merge_refused_a_nested_repository_both_branches_moved_is_refused_befo
     assert latest_of(outer, "main") == outer_main
 
 
+@pytest.mark.smoke
+@pytest.mark.parametrize("inner_granted", [True, False], ids=["granted", "refused"])
+def test_a_mount_conflict_inside_a_linked_repository_holds_where_the_caller_reads_the_link(
+    exchange_env, make_repo, new_lore_repo, scratch_dir, inner_granted
+):
+    """A merge that conflicts inside the linked repository at `vendor/outer`, where `feature`
+    replaced its folder `shared/` with a fixed link to `inner` and `main` changed the folder,
+    holds the conflict at the mount where the caller reads `inner`, and is refused naming
+    nothing, before anything is staged, where it cannot."""
+    parent, parent_id = created_repository(exchange_env, make_repo)
+    outer, outer_id = created_repository(exchange_env, make_repo)
+    inner, inner_id = created_repository(exchange_env, make_repo)
+    seed_commit_and_push(parent)
+    seed_commit_and_push(inner)
+    outer.write_commit_push("seed", {"shared/a.txt": "a\n"})
+    parent.link_add("vendor/outer", outer_id, "/")
+    parent.commit("Link outer")
+    parent.push()
+    parent.branch_create("feature")
+    mount = "vendor/outer/shared"
+    parent.rmtree(mount)
+    parent.stage(mount, scan=True)
+    parent.link_add(mount, inner_id, "/", disable_branching=True)
+    parent.commit("Link shared/ in outer")
+    parent.push()
+    parent.branch_switch("main")
+    parent.write_commit_push(
+        "Change shared/ in outer", {f"{mount}/a.txt": "a changed\n"}
+    )
+    if not inner_granted:
+        del exchange_env.provider.grants[inner_id]
+    caller = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "caller-auth-store", parent
+    )
+
+    if inner_granted:
+        caller.branch_merge_start("feature", message="Merge feature", check=False)
+        assert caller.unresolved_paths() == {mount}
+    else:
+        assert_refused_unnamed(caller, (inner_id, mount))
+
+
 # Commit after a sync
 
 
@@ -1169,3 +1211,91 @@ def test_a_caller_refused_other_links_commits_through_a_readable_link_after_a_sy
     assert {
         repo.get_id(): latest_of(repo, "main") for repo in (restricted, outside)
     } == mains
+
+
+# Merges where nothing reads the refused repository before the refusal
+
+LIB = "vendor/lib"
+
+
+def link_added_on_both(parent, branch, linked_id, pins):
+    if branch != "base":
+        pin = pins[0] if branch == "feature" else pins[1]
+        parent.link_add(LIB, linked_id, "/", pin=pin, disable_branching=True)
+        parent.commit("Link lib")
+        parent.push()
+
+
+def folder_replaced_by_a_fixed_link(main_deletes: bool):
+    """A change where `feature` replaces the folder at `LIB` with a fixed link and main changes
+    or deletes the folder."""
+
+    def change(parent, branch, linked_id, pins):
+        if branch == "base":
+            parent.write_commit_push("Add lib/", {f"{LIB}/one.txt": "one\n"})
+        elif branch == "feature":
+            parent.rmtree(LIB)
+            parent.stage(LIB, scan=True)
+            parent.link_add(LIB, linked_id, "/", pin=pins[0], disable_branching=True)
+            parent.commit("Link lib")
+            parent.push()
+        elif main_deletes:
+            parent.rmtree(LIB)
+            parent.stage(LIB, scan=True)
+            parent.commit("Delete lib/")
+            parent.push()
+        else:
+            parent.write_commit_push("Change lib/", {f"{LIB}/one.txt": "changed\n"})
+
+    return change
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("change", "merged_branch", "refuse_lib"),
+    [
+        (link_added_on_both, "feature", True),
+        (folder_replaced_by_a_fixed_link(main_deletes=False), "feature", True),
+        (folder_replaced_by_a_fixed_link(main_deletes=False), "main", True),
+        (folder_replaced_by_a_fixed_link(main_deletes=True), "feature", True),
+        (folder_replaced_by_a_fixed_link(main_deletes=True), "feature", False),
+    ],
+    ids=["added-on-both", "folder-changed", "folder-changed-into-link", "folder-deleted", "other-refused"],
+)
+def test_a_merge_of_a_link_both_branches_changed_is_refused_where_the_caller_cannot_read_it(
+    exchange_env, make_repo, new_lore_repo, scratch_dir, change, merged_branch, refuse_lib
+):
+    """A merge where both branches changed what stands at `LIB`, a fixed link on at least one,
+    is refused naming nothing by a caller the linked repository refuses, though nothing else in
+    the merge reads it, and conflicts at `LIB` where the caller is refused only another one."""
+    linked, linked_id = created_repository(exchange_env, make_repo)
+    pins = [
+        push_revision(linked, name, {f"{name}.txt": f"{name}\n"}) for name in ("one", "two")
+    ]
+    other, other_id = created_repository(exchange_env, make_repo)
+    seed_commit_and_push(other)
+    parent, _ = created_repository(exchange_env, make_repo)
+    seed_commit_and_push(parent)
+    parent.link_add("vendor/other", other_id, "/", disable_branching=True)
+    parent.commit("Link other")
+    parent.push()
+    change(parent, "base", linked_id, pins)
+    parent.branch_create("feature")
+    change(parent, "feature", linked_id, pins)
+    parent.branch_switch("main")
+    change(parent, "main", linked_id, pins)
+    del exchange_env.provider.grants[linked_id if refuse_lib else other_id]
+    denied = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store", parent
+    )
+    if merged_branch == "main":
+        denied.branch_switch("feature")
+
+    def merge(check=True):
+        return denied.branch_merge_start(merged_branch, message="Merge", check=check)
+
+    if refuse_lib:
+        assert_refused_unnamed(denied, (linked_id, LIB), merge)
+    else:
+        merge(check=False)
+        assert denied.unresolved_paths() == {LIB}

@@ -451,13 +451,16 @@ pub(crate) fn unreachable(id: RepositoryId) -> String {
 
 /// Whether the linked repository `id` refused the caller earlier in this call.
 pub(crate) fn denied(id: RepositoryId) -> bool {
-    crate::runtime::try_execution_context().is_some_and(|context| context.repository_denied(id))
+    access(id) == Some(false)
 }
 
-/// Records that the linked repository `id` refused the caller, so the rest of the call skips it.
-fn deny(id: RepositoryId) {
+fn access(id: RepositoryId) -> Option<bool> {
+    crate::runtime::try_execution_context().and_then(|context| context.repository_access(id))
+}
+
+fn record_access(id: RepositoryId, granted: bool) {
     if let Some(context) = crate::runtime::try_execution_context() {
-        context.deny_repository(id);
+        context.record_repository_access(id, granted);
     }
 }
 
@@ -482,7 +485,7 @@ pub(crate) async fn skip_denied<T, E: ErrorSet + FfiError, P: std::fmt::Display 
                 "Skipping the link at {}, as linked repository {id} refuses access: {err}",
                 display()
             );
-            deny(id);
+            record_access(id, false);
             Ok(None)
         }
         Err(err) => {
@@ -4653,7 +4656,7 @@ async fn classify_link_pins_except(
             None => unchanged.push(link_reference),
         }
     }
-    refuse_unread_rows_left_behind(&repository, &classification.planned, &unchanged)?;
+    refuse_unread_rows_left_behind(&repository, &classification.planned, &unchanged).await?;
     // One pin holds every link of a repository, so a row carried or kept beside a sibling left to
     // the user is left to the user with it.
     let conflicted: HashMap<RepositoryId, Hash> = classification
@@ -4740,6 +4743,42 @@ pub(crate) fn can_read(repository: &RepositoryContext, id: RepositoryId) -> bool
     repository.can_read_link(id) && !denied(id)
 }
 
+/// Whether the caller can read the repository `id` linked at `path`. Where no read in this call
+/// answered that yet, reads its revision `pin` to find out.
+pub(crate) async fn readable(
+    repository: &RepositoryContext,
+    (id, pin): (RepositoryId, Hash),
+    path: &str,
+) -> Result<bool, LinkError> {
+    if !repository.can_read_link(id) {
+        return Ok(false);
+    }
+    if let Some(granted) = access(id) {
+        return Ok(granted);
+    }
+    let link_context = repository.to_link_context(id).await;
+    let read = skip_denied((id, path), State::deserialize(link_context, pin))
+        .await
+        .forward::<LinkError>("reading a linked repository")?;
+    if read.is_some() {
+        record_access(id, true);
+    }
+    Ok(read.is_some())
+}
+
+/// [`readable`], refusing the merge where the caller cannot read the repository.
+pub(crate) async fn require_readable(
+    repository: &RepositoryContext,
+    link: (RepositoryId, Hash),
+    path: &str,
+) -> Result<(), LinkError> {
+    if readable(repository, link, path).await? {
+        Ok(())
+    } else {
+        refuse_unread_merge()
+    }
+}
+
 /// The states of the two pins of a link, at the target's `link_node` and the incoming
 /// `incoming_node`, and the subtree each mounts, where the two differ. Node ids do not compare
 /// across revisions, so a subtree mount is read as a path from each revision it pins.
@@ -4781,20 +4820,24 @@ async fn read_remount(
 
 /// Refuses where `planned` moves a repository this caller cannot read and one of its rows in
 /// `unchanged` stays at another pin, as one pin holds every link of a repository.
-fn refuse_unread_rows_left_behind(
+async fn refuse_unread_rows_left_behind(
     repository: &RepositoryContext,
     planned: &[PlannedLinkPin],
     unchanged: &[&LinkReference],
 ) -> Result<(), LinkError> {
-    let left_behind = planned.iter().any(|planned| {
+    for planned in planned {
         let id = planned.target.repository;
-        !can_read(repository, id)
-            && unchanged
-                .iter()
-                .any(|row| row.repository == id && row.signature != planned.incoming.signature())
-    });
-    if left_behind {
-        return refuse_unread_merge();
+        if unchanged
+            .iter()
+            .any(|row| row.repository == id && row.signature != planned.incoming.signature())
+        {
+            require_readable(
+                repository,
+                (id, planned.target.signature),
+                &planned.link_path,
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -4896,8 +4939,9 @@ async fn classify_link_pin(
 
     let link_id: RepositoryId = link_node.address.context.into();
     // A row this branch changed too cannot be merged without reading the repository.
+    let two_sided = three_way && !left_at_base(&link_node, &target, sides.staged_branch);
     let unread = |link_path, link_node: Node| {
-        if three_way && !left_at_base(&link_node, &target, sides.staged_branch) {
+        if two_sided {
             return refuse_unread_merge();
         }
         Ok(Some(LinkPinClass::Planned(PlannedLinkPin {
@@ -4910,7 +4954,12 @@ async fn classify_link_pin(
             source: (carried, incoming_node.child),
         })))
     };
-    if !can_read(repository, link_id) {
+    let reads = if two_sided {
+        readable(repository, (link_id, target_pin), &link_path).await?
+    } else {
+        can_read(repository, link_id)
+    };
+    if !reads {
         return unread(link_path, link_node);
     }
     let link_context = repository.to_link_context(link_id).await;
@@ -5288,7 +5337,7 @@ pub async fn check_link_merge_eligible(
         Err(err) => is_refusal(&err),
     };
     if refused {
-        deny(link_context.id);
+        record_access(link_context.id, false);
     }
     LinkMergeEligibility::Skip
 }

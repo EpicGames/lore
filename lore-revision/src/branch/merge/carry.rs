@@ -129,10 +129,13 @@ pub(super) async fn carried_folders(
             .await
             .forward::<MergeError>("resolving the link that replaced a folder")?;
         let linked = link.link_reference.repository();
-        if !link::can_read(repository, linked) {
-            return link::refuse_unread_merge()
-                .forward::<MergeError>("merging a folder a link replaced");
-        }
+        link::require_readable(
+            repository,
+            (linked, link.link_reference.signature),
+            mount.as_str(),
+        )
+        .await
+        .forward::<MergeError>("merging a folder a link replaced")?;
         let alone = current_links
             .iter()
             .chain(&source_links)

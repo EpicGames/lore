@@ -5731,12 +5731,18 @@ fn realize_file_merge(
         let mut conflict = true;
         let mut size = 0;
 
-        let in_view = !view_filter.excludes_tree(change_to.path(), false, FilterMode::View);
+        let at_mount = change_from.to.is_link() || change_to.to.is_link();
+        let in_view = !view_filter.excludes_tree(
+            change_to.path(),
+            at_mount && !change_to.to.flags.contains(NodeFlags::File),
+            FilterMode::View,
+        );
 
         // A view-excluded path has no working-tree file, so there is nothing to
         // compare and no merge result to edit. Adopt the incoming side, recorded
-        // with the same flag `merge resolve theirs` sets.
-        let take_theirs = !in_view;
+        // with the same flag `merge resolve theirs` sets, except at a link mount,
+        // where adopting a side would add or remove a link unasked.
+        let take_theirs = !in_view && !at_mount;
         if take_theirs {
             conflict = false;
         }
@@ -5760,9 +5766,17 @@ fn realize_file_merge(
             }
 
             if let Some(state_stage) = &state_stage {
+                // The change's own context carries no view filter, so a
+                // view-excluded node reaches the staged state instead of being
+                // filtered out of it.
+                let (stage_repository, working_tree) = if in_view {
+                    (&repository, Some(&*operation))
+                } else {
+                    (&change_to.to.mapping.repository, None)
+                };
                 let staged_size = stage_merged_file(
-                    &repository,
-                    &operation,
+                    stage_repository,
+                    working_tree,
                     state_stage,
                     change_from,
                     change_to,
@@ -6073,8 +6087,9 @@ async fn merge_file_in_view(
     Ok((size, resolved))
 }
 
-/// Stages [`merged_file_node`] and records a conflict on `state_stage` where one is left. Removes
-/// the file where the conflict deletes it. Returns the node's size.
+/// Stages [`merged_file_node`] in `repository`'s context and records a conflict on `state_stage`
+/// where one is left. Where the conflict deletes the file, removes it from `working_tree` where
+/// given. Returns the node's size.
 ///
 /// A deletion at a path this branch lacks is staged as an add taken back: the node is added
 /// staged for deletion, carrying `StagedAdd` beside `StagedDelete`, so that staging the file the
@@ -6085,7 +6100,7 @@ async fn merge_file_in_view(
 #[allow(clippy::too_many_arguments)]
 async fn stage_merged_file(
     repository: &Arc<RepositoryContext>,
-    operation: &InstanceOperationImpl,
+    working_tree: Option<&InstanceOperationImpl>,
     state_stage: &Arc<State>,
     change_from: &NodeChange,
     change_to: &NodeChange,
@@ -6119,21 +6134,15 @@ async fn stage_merged_file(
         "Staging conflict node in target state with flags {:x}",
         node.flags
     );
-    let takes_deletion = take_theirs && !change_from.to.mapping.node.is_valid_node_id();
-    if conflict && !takes_deletion && !change_to.to.mapping.node.is_valid_node_id() {
-        operation.remove(change_to.path()).await?;
+    if let Some(working_tree) = working_tree
+        && conflict
+        && !change_to.to.mapping.node.is_valid_node_id()
+    {
+        working_tree.remove(change_to.path()).await?;
     }
 
-    // The change's own context carries no view filter, so a
-    // view-excluded node reaches the staged state instead of being
-    // filtered out of it.
-    let stage_repository = if take_theirs {
-        change_to.to.mapping.repository.clone()
-    } else {
-        repository.clone()
-    };
     stage::stage_single_node(
-        stage_repository,
+        repository.clone(),
         state_stage.clone(),
         change_to.path().clone(),
         node,
