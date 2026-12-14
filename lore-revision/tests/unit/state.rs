@@ -1530,9 +1530,13 @@ async fn a_file_written_after_the_time_before_the_next_write_carries_a_later_tim
     );
 }
 
-/// A file written right after [`wait_until_settled`] returns for the time the filesystem stamped
-/// a file with carries a later time. Each round can write within the millisecond of the stamp.
-/// The probe directory is in no working tree and holds nothing afterward.
+/// A file written right after [`wait_until_settled`] reports settled for the time the filesystem
+/// stamped a file with carries a later time. Each round can write within the millisecond of the
+/// stamp. The probe directory is in no working tree and holds nothing afterward.
+///
+/// The wait gives up at its limit, which a loaded machine or a clock tick longer than the limit
+/// reaches, so a round waits again until the wait reports settled. No filesystem the tests run on
+/// keeps a tick longer than 2 s, so a round that has not settled in 60 s is a fault.
 #[tokio::test]
 async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
     let dir = lore_base::test_util::TempDir::new("lore-state-test-");
@@ -1554,11 +1558,18 @@ async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
     };
     for round in 0..64u8 {
         let stamped = written(round).await;
-        wait_until_settled(&probe, stamped).await;
+        let mut waits = 1u32;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !wait_until_settled(&probe, stamped).await {
+                waits += 1;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: not settled past {stamped} in 60 s"));
         let after = written(round).await;
         assert!(
             after > stamped,
-            "round {round}: written at {after}, settled past {stamped}"
+            "round {round}: written at {after}, settled past {stamped} after {waits} waits"
         );
     }
     assert_eq!(
@@ -1568,6 +1579,31 @@ async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
         0,
         "the probe is removed"
     );
+}
+
+/// A wait the limit ends, for a time the filesystem never stamps past, reports it did not settle
+/// and leaves no probe behind. Each round can reach the limit with a probe in flight.
+#[tokio::test]
+async fn a_wait_that_does_not_settle_removes_its_probe() {
+    let dir = lore_base::test_util::TempDir::new("lore-state-test-");
+    let probe = dir.child("probe");
+    lore_io::IoDriver::global()
+        .create_dir_all(&probe)
+        .await
+        .expect("create the probe directory");
+    for round in 0..64u8 {
+        assert!(
+            !wait_until_settled(&probe, u64::MAX).await,
+            "round {round}: settled past the last time"
+        );
+        assert_eq!(
+            std::fs::read_dir(&probe)
+                .expect("list the probe directory")
+                .count(),
+            0,
+            "round {round}: the probe is removed"
+        );
+    }
 }
 
 /// A directory that cannot be stamped, or none, gives the process clock.

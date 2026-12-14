@@ -1004,7 +1004,7 @@ State is rebuilt at every mount.
   after its store flush and before it serves the files from the store, synced under `--sync-data`;
   a commit whose records cannot be written back serves none of them from the store
   (`hand_over_committed`, `lore-revision/src/commit.rs`). Before it flips them, the mount waits,
-  up to 10 ms, until the filesystem holding `write/` stamps later than the latest of those times
+  starting no probe after 10 ms, until the filesystem holding `write/` stamps later than the latest of those times
   (`wait_until_settled`), so a write after a flip shows a later time than the one recorded. It
   clears the record of each file it keeps local, whatever time a plain status recorded for it
   before, and writes the records back, so a plain status reads the file rather than compare it by

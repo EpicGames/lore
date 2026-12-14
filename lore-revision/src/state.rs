@@ -12061,7 +12061,7 @@ impl RecordedModifiedTimes {
 /// Name of the file stamped to read the working copy's own clock.
 const MODIFIED_TIME_PROBE: &str = "mtime-probe";
 
-/// The whole time [`wait_until_settled`] may spend on the filesystem's clock.
+/// The time after which [`wait_until_settled`] starts no further probe of the filesystem's clock.
 ///
 /// A filesystem whose stamps do not advance — one keeping a clock coarser than the tick the
 /// wait assumes, one handing out a single time for the whole run, or one failing every probe —
@@ -12176,28 +12176,41 @@ pub(crate) async fn time_before_next_write(dir: Option<&std::path::Path>) -> u64
 /// A file carrying the stamp the filesystem is still handing out can be written again without
 /// that stamp changing, so a time recorded for it cannot tell the two states apart. Holding
 /// the operation open until the filesystem has moved past every time it recorded leaves all
-/// of them able to, at the cost of at most the tick the filesystem is currently in — and never
-/// more than [`MODIFIED_TIME_SETTLE_LIMIT`], which is the ceiling on the whole wait rather than
-/// on the sleeps alone, so a probe that hangs cannot hold the operation either.
+/// of them able to, at the cost of at most the tick the filesystem is currently in — and no
+/// probe starts after [`MODIFIED_TIME_SETTLE_LIMIT`], so the wait ends at most one probe past it.
+/// The probe in flight at the limit is awaited: the IO driver carries out a dropped write, which
+/// could land after the probe is removed.
 ///
 /// A probe that failed says nothing about the clock — least of all that it has moved on — so
 /// the wait asks again rather than reading the failure as settled, and the limit is what ends a
 /// wait that cannot get an answer.
 ///
-/// The probe is removed on the way out however the wait ended, so a stamp file is not left
+/// The probe is removed on the way out however the wait returned, so a stamp file is not left
 /// behind in `dir`.
-pub async fn wait_until_settled(dir: &std::path::Path, mtime_max: u64) {
+///
+/// Answers whether the filesystem stamped later than `mtime_max`, `false` where the limit ended
+/// the wait first.
+pub async fn wait_until_settled(dir: &std::path::Path, mtime_max: u64) -> bool {
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
     let path = dir.join(MODIFIED_TIME_PROBE);
-    let _ = tokio::time::timeout(MODIFIED_TIME_SETTLE_LIMIT, async {
-        while stamp_probe(&path)
-            .await
-            .is_none_or(|stamp| mtime_max >= stamp)
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    let deadline = tokio::time::Instant::now() + MODIFIED_TIME_SETTLE_LIMIT;
+    let settled = loop {
+        if tokio::time::Instant::now() >= deadline {
+            break false;
         }
-    })
-    .await;
+        if stamp_probe(&path)
+            .await
+            .is_some_and(|stamp| stamp > mtime_max)
+        {
+            break true;
+        }
+        if deadline.saturating_duration_since(tokio::time::Instant::now()) <= POLL_INTERVAL {
+            break false;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    };
     let _ = lore_io::IoDriver::global().remove_file(&path).await;
+    settled
 }
 
 /// The key a file's modification time is stored under in the mutable store.
