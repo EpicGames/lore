@@ -16,10 +16,12 @@ use lore_revision::commit::latest_behind_or_advanced;
 use lore_revision::commit::refuse_link_commits;
 use lore_revision::commit::refuse_scoped_link_commit;
 use lore_revision::commit::reject_unmovable_link_mounts;
+use lore_revision::commit::reject_unsettled_discard;
 use lore_revision::commit::repins;
 use lore_revision::link::LinkFlags;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
+use lore_revision::node::NodeFlags;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::state::LinkReference;
 use lore_revision::state::State;
@@ -278,6 +280,53 @@ async fn a_commit_refuses_a_staged_repository_whose_mounts_follow_different_bran
             reject_unmovable_link_mounts(&repository, &state, Some(RepositoryId::from([9; 16])))
                 .await
                 .expect("a commit of another link moves none of these mounts");
+        })
+        .await;
+}
+
+/// A commit refuses to drop a link node whose row the link registry keeps, staged for deletion
+/// itself or below a deleted directory, and a conflict nobody resolved below a deleted directory,
+/// and drops a link whose row is taken out of the registry, as `lore link remove` stages it.
+#[tokio::test]
+async fn a_commit_refuses_to_drop_a_link_the_registry_keeps_or_an_unresolved_conflict() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (state, linked, a, b) =
+                in_memory::linking_twice(&repository, Hash::from_u64(1)).await;
+            let roots = [(RelativePath::new(), ROOT_NODE)];
+            let link = NodeFlags::Link.bits();
+            let directory = (ROOT_NODE + 100, 0);
+
+            let refused = reject_unsettled_discard(&repository, &state, &roots, &[(a, link)], &[])
+                .await
+                .expect_err("the registry keeps the dropped link");
+            assert!(refused.is_invalid_arguments(), "{refused:?}");
+            let refused =
+                reject_unsettled_discard(&repository, &state, &roots, &[directory], &[(b, link)])
+                    .await
+                    .expect_err("the registry keeps the link below the dropped directory");
+            assert!(refused.is_invalid_arguments(), "{refused:?}");
+            let refused = reject_unsettled_discard(
+                &repository,
+                &state,
+                &roots,
+                &[directory],
+                &[(ROOT_NODE + 101, NodeFlags::StagedMergeConflict.bits())],
+            )
+            .await
+            .expect_err("the conflict below the dropped directory is unresolved");
+            assert!(refused.is_conflict(), "{refused:?}");
+
+            state
+                .link_remove(repository.clone(), linked, a)
+                .await
+                .expect("removing the link from the registry");
+            reject_unsettled_discard(&repository, &state, &roots, &[(a, link)], &[])
+                .await
+                .expect("the registry no longer holds the dropped link");
         })
         .await;
 }

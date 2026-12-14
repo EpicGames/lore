@@ -844,8 +844,6 @@ fn diff_subtree_node(
 
         stats.entered();
         diff_subtree_node_walk(
-            &from,
-            &to,
             &cursor.paths,
             cursor.states,
             flags,
@@ -877,8 +875,6 @@ fn diff_subtree_node(
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 #[allow(clippy::while_let_loop)] // Keep the scrutinee out of the await state.
 fn diff_subtree_node_walk(
-    from: &NodeChangeState,
-    to: &NodeChangeState,
     paths: &DiffPaths,
     states: DiffStates,
     flags: DiffFlags,
@@ -915,12 +911,12 @@ fn diff_subtree_node_walk(
             while to_index < to_nodes.children.len()
                 && to_nodes.children[to_index].name < from_named_node.name
             {
-                add_change_for_solo_to_node(context, from, to_index).await?;
+                add_change_for_solo_to_node(context, to_index).await?;
                 to_index += 1;
             }
 
             for _ in 0..same_node_offset(to_nodes, to_index, from_named_node) {
-                add_change_for_solo_to_node(context, from, to_index).await?;
+                add_change_for_solo_to_node(context, to_index).await?;
                 to_index += 1;
             }
             let paired = to_nodes
@@ -986,7 +982,6 @@ fn diff_subtree_node_walk(
                     context,
                     kept_beside,
                     from_named_node,
-                    to,
                     &from_node_search,
                     from_node_states,
                 )
@@ -995,7 +990,7 @@ fn diff_subtree_node_walk(
         }
 
         for to_index in to_index..to_nodes.children.len() {
-            add_change_for_solo_to_node(context, from, to_index).await?;
+            add_change_for_solo_to_node(context, to_index).await?;
         }
 
         Ok(())
@@ -1151,7 +1146,6 @@ async fn add_change_for_solo_from_node(
     context: DiffContext<'_>,
     kept_beside: bool,
     from_named_node: &StateNamedNode,
-    to: &NodeChangeState,
     from_node_search: &NodeSearchResult,
     from_node_states: FilterStates,
 ) -> Result<(), StateError> {
@@ -1215,7 +1209,11 @@ async fn add_change_for_solo_from_node(
 
         add_change(
             from,
-            to.invalid(from_path.clone()),
+            NodeChangeState::absent(
+                to_nodes.repository.clone(),
+                to_nodes.state.clone(),
+                from_path.clone(),
+            ),
             change::FileAction::Delete,
             if kept_beside {
                 change::Flags::KeptBeside
@@ -1251,7 +1249,6 @@ fn keeps_file(
 
 async fn add_change_for_solo_to_node(
     context: DiffContext<'_>,
-    from: &NodeChangeState,
     to_index: usize,
 ) -> Result<(), StateError> {
     let DiffContext {
@@ -1341,11 +1338,16 @@ async fn add_change_for_solo_to_node(
         mode: to_node.mode,
     };
 
-    let from = from.invalid(match file_action {
-        // Empty where the walk could not spell the source, which is a move it reports without one.
-        change::FileAction::Move => from_path.unwrap_or_default(),
-        _ => subpath.clone(),
-    });
+    let from = NodeChangeState::absent(
+        from_nodes.repository.clone(),
+        from_nodes.state.clone(),
+        match file_action {
+            // Empty where the walk could not spell the source, which is a move it reports without
+            // one.
+            change::FileAction::Move => from_path.unwrap_or_default(),
+            _ => subpath.clone(),
+        },
+    );
 
     add_change_where(
         from,

@@ -74,6 +74,7 @@ use crate::revision::sync::SyncVerifyArgs;
 use crate::revision::sync::SyncVerifyStats;
 use crate::stage;
 use crate::state;
+use crate::state::FoundNode;
 use crate::state::HeldNode;
 use crate::state::Mark;
 use crate::state::NameChange;
@@ -5379,12 +5380,12 @@ pub(crate) async fn relink_moved_node(
     to_path: &RelativePath,
     is_merge: bool,
 ) -> Result<NodeID, SyncError> {
-    let new_parent_id = state_stage
-        .locate_node(repository.clone(), to_path.parent().unwrap_or(""))
-        .await
-        .forward::<SyncError>("Failed to stage change")?
-        .identity()
-        .node;
+    let new_parent_id = staged_own_node(
+        state_stage
+            .locate_node(repository.clone(), to_path.parent().unwrap_or(""))
+            .await
+            .forward::<SyncError>("Failed to stage change")?,
+    )?;
 
     let from_name = from_path.name();
     let to_name = to_path.name();
@@ -5471,32 +5472,39 @@ pub(crate) async fn stage_destination_ancestors(
     Ok(())
 }
 
+/// The node `found` names in the staged tree it was looked up in. A lookup that crossed a link names
+/// a node of the linked tree, which a change staged in the tree searched never reaches.
+fn staged_own_node(found: FoundNode) -> Result<NodeID, SyncError> {
+    found
+        .own_node()
+        .ok_or_else(|| SyncError::internal("staging a change below a link"))
+}
+
 /// Stages in `state_stage` the delete `change` realizes, as a merge stages it where `is_merge`
 /// says: the node at its path, where the staged tree holds one, staged for deletion, and a link
 /// taken out of the link registry.
+#[lore_macro::test_pub]
 pub(crate) async fn stage_realized_delete(
     repository: &Arc<RepositoryContext>,
     state_stage: &Arc<State>,
     change: &NodeChange,
     is_merge: bool,
 ) -> Result<(), SyncError> {
-    let node_link = match state_stage
+    let node = match state_stage
         .locate_node(repository.clone(), change.path().as_str())
         .await
     {
-        Ok(found) => found.identity(),
+        Ok(found) if !found.is_valid() => return Ok(()),
+        Ok(found) => staged_own_node(found)?,
         Err(e) if e.is_node_not_found() => return Ok(()),
         Err(err) => return Err(err).forward::<SyncError>("Failed to stage change"),
     };
-    if !node_link.is_valid() {
-        return Ok(());
-    }
 
     stage::stage_delete(
         repository.clone(),
         state_stage.clone(),
         change.path().clone(),
-        node_link.node,
+        node,
         if is_merge {
             NodeFlags::StagedMerge
         } else {
@@ -5510,11 +5518,7 @@ pub(crate) async fn stage_realized_delete(
 
     if change.from.is_link() {
         state_stage
-            .link_remove_if_present(
-                repository.clone(),
-                change.from.address.context.into(),
-                node_link.node,
-            )
+            .link_remove_if_present(repository.clone(), change.from.address.context.into(), node)
             .await
             .forward::<SyncError>("Failed to remove link from the link registry")?;
     }
@@ -5534,6 +5538,7 @@ pub(crate) async fn stage_realized_delete(
 /// make the future of every change staged as large as its own.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 pub(crate) fn stage_realized_change<'a>(
     repository: &'a Arc<RepositoryContext>,
@@ -5547,12 +5552,12 @@ pub(crate) fn stage_realized_change<'a>(
         if change.action == change::FileAction::Move
             && let Some(from_path) = change.move_source()
         {
-            let from_node = state_stage
-                .locate_node(repository.clone(), from_path.as_str())
-                .await
-                .forward::<SyncError>("Failed to stage change")?
-                .identity()
-                .node;
+            let from_node = staged_own_node(
+                state_stage
+                    .locate_node(repository.clone(), from_path.as_str())
+                    .await
+                    .forward::<SyncError>("Failed to stage change")?,
+            )?;
             relink_moved_node(
                 state_stage,
                 repository,

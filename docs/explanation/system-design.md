@@ -2662,6 +2662,11 @@ seamless tree, the view, and the link boundary all interact through the same
 path-resolution machinery. Writes through the link path (staging, committing) work the
 same way at any depth.
 
+A change below a link belongs to the linked repository: a diff that crosses a link reports both
+of its sides in the linked tree, and an operation that applies a diff to a repository stages only
+the changes that belong to it. A path looked up through a link names a node of the linked tree,
+never one of the repository searched.
+
 `lore link add` and `lore link update` refuse a link that would form a cycle: one whose linked
 repository holds the mount or is above it, or whose pinned revision, followed through every link
 it holds up to the link depth limit, links one of those repositories. A linked repository the user
@@ -2737,6 +2742,13 @@ the mount, as does a link against a folder, a file or a link to another reposito
 not the view excludes the mount. `theirs` takes the merged branch's side whole, landing a link as
 a merge brings one in; `mine` keeps this branch's. A caller the linked repository refuses is
 refused such a merge, at any depth of nested links, before anything is staged.
+
+A merge, cherry-pick, revert or restore of the parent stages nothing below a mount. What changes
+inside a linked repository reaches a merge only as that link's own merge or its pin. A cherry-pick
+or revert applies neither: it warns once per link whose changes it leaves, and refuses a revision
+that changes nothing outside links. A restore puts each link back at the pin of the revision it
+restores. A server-side fast-forward merge that would change a linked repository is declined, and
+the client merges.
 
 One branch may replace a folder with an auto-following link while the other branch only changes,
 adds or deletes files in that folder, or adds folders to it. The merge then carries those changes

@@ -6091,15 +6091,79 @@ fn hand_directories(
     );
 }
 
+/// Refuses the discard of `roots`, the nodes of `state` a commit drops, and of `below`, the nodes
+/// below them, each with its flags: with [`Conflict`] where a node below holds a conflict nobody
+/// resolved, whose record the discard would drop, and with [`InvalidArguments`] where a dropped
+/// link keeps its row in the link registry, with no link node left to mount it.
+#[lore_macro::test_pub]
+async fn reject_unsettled_discard(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    walk_roots: &[(RelativePath, NodeID)],
+    roots: &[(NodeID, u16)],
+    below: &[(NodeID, u16)],
+) -> Result<(), CommitError> {
+    if let Some(&(node, _)) = below
+        .iter()
+        .find(|&&(_, flags)| NodeFlags::from_bits_retain(flags).is_staged_merge_unresolved())
+    {
+        return Err(Conflict {
+            path: roots_path_for_message(repository, state, walk_roots, node).await,
+        }
+        .into());
+    }
+    let links: Vec<NodeID> = roots
+        .iter()
+        .chain(below)
+        .filter(|&&(_, flags)| NodeFlags::from_bits_retain(flags).contains(NodeFlags::Link))
+        .map(|&(node, _)| node)
+        .collect();
+    if links.is_empty() {
+        return Ok(());
+    }
+    Box::pin(reject_links_kept_registered(
+        repository, state, walk_roots, &links,
+    ))
+    .await
+}
+
+/// Fails where the link registry of `state` keeps the row of one of `links`, link nodes a commit
+/// drops: the cold path of [`reject_unsettled_discard`].
+async fn reject_links_kept_registered(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    walk_roots: &[(RelativePath, NodeID)],
+    links: &[NodeID],
+) -> Result<(), CommitError> {
+    let link_list = state
+        .link_list(repository.clone())
+        .await
+        .forward::<CommitError>("Failed reading the link registry")?;
+    let Some(&node) = links
+        .iter()
+        .find(|&&node| link_list.iter().any(|row| row.local_node() == node))
+    else {
+        return Ok(());
+    };
+    let path = roots_path_for_message(repository, state, walk_roots, node).await;
+    Err(InvalidArguments {
+        reason: format!(
+            "the link at {path} is staged for deletion but still recorded; run `lore link remove \
+             {path}`"
+        ),
+    }
+    .into())
+}
+
 /// Frees the nodes staged for deletion, `discard`, and the nodes below them a walk collected,
 /// `subnodes_to_discard`, each with its flags, recording each deletion in the delta as `base` says
 /// ([`unrecorded_deletions`]): a root under the flags it is listed with, and a node below one as a
 /// deletion whatever change it is listed with ([`deleted_flags`]). Each root is detached before
 /// anything below it is freed (H6).
 ///
-/// Refuses an unresolved conflict among the nodes below them, which no walk visits, named by its
-/// working-tree path below one of `walk_roots`, the nodes the walks start at, each with its
-/// working-tree path ([`roots_path_for_message`]).
+/// Refuses what [`reject_unsettled_discard`] refuses, named by its working-tree path below one of
+/// `walk_roots`, the nodes the walks start at, each with its working-tree path
+/// ([`roots_path_for_message`]).
 #[allow(clippy::too_many_arguments)]
 async fn commit_discard(
     repository: Arc<RepositoryContext>,
@@ -6124,15 +6188,7 @@ async fn commit_discard(
             collected.len()
         );
 
-        if let Some(&(node, _)) = collected
-            .iter()
-            .find(|&&(_, flags)| NodeFlags::from_bits_retain(flags).is_staged_merge_unresolved())
-        {
-            return Err(Conflict {
-                path: roots_path_for_message(&repository, &state, walk_roots, node).await,
-            }
-            .into());
-        }
+        reject_unsettled_discard(&repository, &state, walk_roots, &roots, &collected).await?;
 
         let records = !matches!(base, DeletionBase::Unrecorded);
         let unrecorded =
@@ -9821,7 +9877,7 @@ pub async fn merge_tree_changes(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     source: &Arc<State>,
-    changes: &mut [change::NodeChange],
+    changes: &mut Vec<change::NodeChange>,
 ) -> Result<(), CommitError> {
     state.set_parent_self(state.revision());
     state.set_parent_other(source.revision());

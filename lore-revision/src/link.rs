@@ -2562,6 +2562,36 @@ impl ResolvedLinkChain {
         Ok((node_id, link_node))
     }
 
+    /// The stale row ([`is_stale_row`]) of the link registry of `innermost` whose local node stands
+    /// at `remainder_path`, `None` where it holds none.
+    pub async fn stale_row(&self) -> Result<Option<LinkReference>, LinkError> {
+        let NodeMapping {
+            repository, state, ..
+        } = &self.innermost;
+        let rows = state
+            .link_list(repository.clone())
+            .await
+            .forward::<LinkError>("Failed to list links")?;
+        for row in rows {
+            let Ok(node) = state.node(repository.clone(), row.local_node).await else {
+                continue;
+            };
+            if is_stale_row(&row, &node)
+                && state
+                    .node_path_below(repository.clone(), row.local_node, self.innermost.node)
+                    .await
+                    .is_ok_and(|path| {
+                        path.is_some_and(|path| {
+                            fold_eq(path.as_str(), self.remainder_path.as_str())
+                        })
+                    })
+            {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
     /// The child (state, repository) mounted by level `index`: the next level's
     /// parent for an intermediate level, or `innermost`'s for the last level.
     /// Used by the inner -> outer folding passes.
@@ -2578,6 +2608,31 @@ impl ResolvedLinkChain {
             )
         }
     }
+}
+
+/// Whether `row`, a row of a link registry, names no live link node: `node`, its local node, is not
+/// a link node mounting the repository the row names, or is discarded or staged for deletion.
+pub(crate) fn is_stale_row(row: &LinkReference, node: &Node) -> bool {
+    !node.is_link()
+        || node.is_discarded()
+        || node.is_staged_delete()
+        || RepositoryId::from(node.address.context) != row.repository
+}
+
+/// Whether `found`, a lookup of [`ResolvedLinkChain::innermost_link`], found a link node not staged
+/// for deletion, which a stale row at its path does not stand for.
+pub(crate) fn is_live_link(found: &Result<(NodeID, Node), LinkError>) -> bool {
+    found
+        .as_ref()
+        .is_ok_and(|(_, node)| !node.is_staged_delete())
+}
+
+/// Warns that the link registry holds a stale row ([`is_stale_row`]) at `path`, and how to repair it.
+pub(crate) fn warn_stale_row(path: &str) {
+    crate::lore_warn!(
+        "{path}: the link is still recorded but its link node is missing; run `lore link remove \
+         {path}`, then `lore link add` with `--pin` to mount it again"
+    );
 }
 
 /// Reserialize each linked state inner -> outer and fold its new signature into

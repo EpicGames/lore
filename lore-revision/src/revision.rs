@@ -963,9 +963,8 @@ fn stands_unwalked(
     merges: MergesAcross,
 ) -> bool {
     merges == MergesAcross::NoneAboveBase
-        && [&source.from, &source.to, &target.from, &target.to]
-            .iter()
-            .all(|side| side.mapping.repository.id == repository)
+        && source.belongs_to(repository)
+        && target.belongs_to(repository)
 }
 
 #[lore_macro::test_pub]

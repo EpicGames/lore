@@ -6583,12 +6583,9 @@ fn prepare_diff(repository: &RepositoryContext, mut diff: DiffResult) -> Prepare
     // linked repository's own merge. Staged here, they would attach under the link node and
     // replace its mount.
     let (changes, conflicts) = (diff.changes.len(), diff.conflicts.len());
-    diff.changes
-        .retain(|c| c.to.mapping.repository.id == repository.id);
-    diff.conflicts.retain(|(from, to)| {
-        from.to.mapping.repository.id == repository.id
-            && to.to.mapping.repository.id == repository.id
-    });
+    diff.changes.retain(|c| c.belongs_to(repository.id));
+    diff.conflicts
+        .retain(|(from, to)| from.belongs_to(repository.id) && to.belongs_to(repository.id));
     let changes_links = diff.changes.len() != changes || diff.conflicts.len() != conflicts;
 
     let grafts: Vec<NodeChange> = diff
@@ -6621,18 +6618,78 @@ pub fn apply_diff<'a>(
     target_branch: BranchId,
     inherit: &'a MetadataInherit,
 ) -> impl Future<Output = Result<ApplyDiffResults, MergeError>> + 'a {
+    let linked: Vec<RelativePath> = diff
+        .changes
+        .iter()
+        .chain(diff.conflicts.iter().flat_map(|(from, to)| [from, to]))
+        .filter(|change| !change.belongs_to(repository.id))
+        .map(|change| change.path().clone())
+        .collect();
     let diff = prepare_diff(&repository, diff);
-    apply_prepared_diff(
-        repository,
-        token,
-        diff,
-        Some(current),
-        None,
-        merge_type,
-        reverse_parents,
-        target_branch,
-        inherit,
-    )
+    async move {
+        if !linked.is_empty() {
+            Box::pin(leave_linked_changes(
+                &repository,
+                &current.state,
+                merge_type,
+                &linked,
+                &diff,
+            ))
+            .await?;
+        }
+        apply_prepared_diff(
+            repository,
+            token,
+            diff,
+            Some(current),
+            None,
+            merge_type,
+            reverse_parents,
+            target_branch,
+            inherit,
+        )
+        .await
+    }
+}
+
+/// Warns once per link of `state` that a cherry-pick or revert leaves the changes at `linked`,
+/// paths below its mounts, which only the linked repository applies, and refuses one that changes
+/// nothing else.
+async fn leave_linked_changes(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    merge_type: MergeType,
+    linked: &[RelativePath],
+    diff: &PreparedDiff,
+) -> Result<(), MergeError> {
+    let operation = if merge_type == MergeType::Revert {
+        "revert"
+    } else {
+        "cherry-pick"
+    };
+    if diff.changes.is_empty() && diff.conflicts.is_empty() && diff.grafts.is_empty() {
+        return Err(NotSupported {
+            operation: format!(
+                "a {operation} of a revision that changes only content inside links"
+            ),
+        }
+        .into());
+    }
+    let mounts =
+        state::collect_link_mounts_below(state, repository, ROOT_NODE, &RelativePath::new())
+            .await
+            .forward::<MergeError>("reading the link mounts")?;
+    for mount in mounts.iter().filter(|mount| {
+        linked
+            .iter()
+            .any(|path| mount.mount_path.covers_ignore_case(path))
+    }) {
+        lore_warn!(
+            "{}: the {operation} applies none of the revision's changes inside this link",
+            mount.mount_path
+        );
+    }
+    Ok(())
 }
 
 /// [`apply_diff`] for a prepared diff. `current` is `None` where the working tree does not hold
@@ -10879,7 +10936,7 @@ pub async fn merge_into(
     // Realizing a linked repository's changes against the parent state attaches
     // its file nodes under the parent's link node and overwrites
     // `link_node.child`. Link contents go through `merge into --link`.
-    changes.retain(|c| c.to.mapping.repository.id == repository.id);
+    changes.retain(|c| c.belongs_to(repository.id));
 
     change::sort_by_path(&mut changes);
 

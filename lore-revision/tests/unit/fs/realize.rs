@@ -4376,3 +4376,78 @@ async fn a_coalesced_move_keeps_the_mark_of_a_kept_file_beside_its_source() {
     }))
     .await;
 }
+
+/// Staging a delete, or a move from, a path below a link fails as an internal error and stages
+/// nothing in the tree searched: the lookup crosses the link and names a node of the linked tree.
+#[tokio::test]
+async fn staging_a_change_below_a_link_fails_and_stages_nothing() {
+    Box::pin(with_execution(async {
+        let (immutable, mutable, _execution) =
+            test_store_create().await.expect("making test stores");
+        let repository = in_memory::repository(immutable, mutable);
+        let linked_id = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision_holding(&repository, linked_id, &["x.txt"]).await;
+        let state = State::new();
+        let link = in_memory::add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            in_memory::link_node("lib", linked_id, pin),
+            "lib",
+        )
+        .await;
+        let other = in_memory::add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            file("other.txt"),
+            "other.txt",
+        )
+        .await;
+        let side = |path: &str| {
+            NodeChangeState::absent(
+                repository.clone(),
+                state.clone(),
+                RelativePath::new_from_initial_path(path).expect("the path"),
+            )
+        };
+        let flags_of = async || {
+            let mut flags = Vec::new();
+            for node in [link, other] {
+                flags.push(
+                    state
+                        .node(repository.clone(), node)
+                        .await
+                        .expect("the node")
+                        .flags,
+                );
+            }
+            flags
+        };
+        let staged_before = flags_of().await;
+
+        let delete = NodeChange {
+            action: FileAction::Delete,
+            flags: change::Flags::None,
+            from: side("lib/x.txt"),
+            to: side("lib/x.txt"),
+        };
+        let refused = stage_realized_delete(&repository, &state, &delete, true)
+            .await
+            .expect_err("the delete lies below the link");
+        assert!(refused.is_internal(), "{refused:?}");
+        let moved = NodeChange {
+            action: FileAction::Move,
+            flags: change::Flags::None,
+            from: side("lib/x.txt"),
+            to: side("moved.txt"),
+        };
+        let refused = stage_realized_change(&repository, &state, &moved, file("moved.txt"), true)
+            .await
+            .expect_err("the move's source lies below the link");
+        assert!(refused.is_internal(), "{refused:?}");
+
+        assert_eq!(flags_of().await, staged_before);
+    }))
+    .await;
+}

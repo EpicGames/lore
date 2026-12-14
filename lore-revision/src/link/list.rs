@@ -169,6 +169,10 @@ async fn level_rows(
                 .node(repository.clone(), reference.local_node)
                 .await
                 .forward::<LinkError>("Specified node is not a link node")?;
+            if super::is_stale_row(&reference, &node) {
+                super::warn_stale_row(path.as_str());
+                continue;
+            }
             let link_context = if let Some(link_context) = link_contexts.get(&reference.repository)
             {
                 Arc::clone(link_context)

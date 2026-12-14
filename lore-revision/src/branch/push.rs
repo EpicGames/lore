@@ -2914,8 +2914,8 @@ fn advanced(context: impl Into<Arc<str>>) -> PushError {
 }
 
 /// [`BranchAdvanced`] where the peer's `response` to an offer carries no revision number, the
-/// peer's refusal of the offer: with `fast_forward_merge`, the merge onto its latest conflicts;
-/// without, its latest moved on.
+/// peer's refusal of the offer: with `fast_forward_merge`, the merge onto its latest conflicts or
+/// changes a linked repository; without, its latest moved on.
 #[lore_macro::test_pub]
 fn refused_answer(
     response: &BranchPushResponse,
@@ -2926,7 +2926,8 @@ fn refused_answer(
     }
     if fast_forward_merge {
         return Err(advanced(
-            "Fast-forward merge failed due to conflicts, sync and merge locally to resolve",
+            "Fast-forward merge failed due to conflicts or a change to a linked repository, sync \
+             and merge locally to resolve",
         ));
     }
     Err(advanced(format!(

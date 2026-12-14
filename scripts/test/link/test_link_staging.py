@@ -1071,3 +1071,20 @@ def test_link_stage_does_not_wait_on_the_remote(
         )
 
     assert status_paths(parent, "flagStaged", offline=True) == sorted(files)
+
+
+@pytest.mark.smoke
+def test_a_folder_holding_a_link_replaced_by_a_file_commits_without_the_link(new_lore_repo):
+    """Replacing a folder that holds a link with a file, staged and committed, takes the link out
+    of the link registry with its node, so the commit lands the file and no link."""
+    parent, _ = make_parent_with_link(new_lore_repo, "vendor/one")
+    parent.rmtree("vendor")
+    parent.write_files({"vendor": "now a file\n"})
+
+    parent.stage("vendor", scan=True)
+    parent.commit("Replace vendor with a file")
+    parent.push()
+
+    fresh = parent.clone()
+    assert registered_links(fresh) == {}
+    assert fresh.read_files() == {DEFAULT_PARENT_FILE: "baseline\n", "vendor": "now a file\n"}

@@ -1275,6 +1275,88 @@ def test_a_caller_refused_other_links_commits_through_a_readable_link_after_a_sy
     } == mains
 
 
+# Merges of deletes through links by a caller refused one of them
+
+
+def deletes_through_links_beside_a_refused_one(
+    exchange_env, make_repo, shape: str
+) -> tuple[Caller, str, str, dict[str, str]]:
+    """A parent holding `f00.txt` to `f11.txt`, with `feature` committing a file, and main
+    deleting a file at the top of each mount: of `RESTRICTED` beside `READABLE` for `beside`, of
+    `RESTRICTED` alone for `alone`, and for `nested`, of `vendor/outer`, linking the restricted
+    repository at `inner`, and of `NESTED`. Returns the caller, refused the restricted repository
+    and granted the rest, on `feature`, the restricted repository's ID and mount, and the files
+    `feature` holds with main's deletes."""
+    restricted, restricted_id = created_repository(exchange_env, make_repo)
+    restricted.write_commit_push("seed", {"lib/x.txt": "x\n", "lib/y.txt": "y\n"})
+    parent, parent_id = created_repository(exchange_env, make_repo)
+    parent.write_commit_push("seed", {f"f{i:02}.txt": f"f{i:02}\n" for i in range(12)})
+    granted = [parent_id]
+    if shape == "nested":
+        outer, outer_id = created_repository(exchange_env, make_repo)
+        outer.write_commit_push("seed", {f"b{i:02}.txt": f"b{i:02}\n" for i in range(12)})
+        outer.link_add("inner", restricted_id, "lib")
+        outer.commit("Link inner")
+        outer.push()
+        parent.link_add("vendor/outer", outer_id, "/")
+        granted.append(outer_id)
+        refused_mount = NESTED
+        deleted = ["vendor/outer/b05.txt", f"{NESTED}/y.txt"]
+    else:
+        if shape == "beside":
+            readable, readable_id = created_repository(exchange_env, make_repo)
+            readable.write_commit_push("seed", {"lib/a.txt": "a\n", "lib/b.txt": "b\n"})
+            parent.link_add(READABLE, readable_id, "lib")
+            granted.append(readable_id)
+        parent.link_add(RESTRICTED, restricted_id, "lib")
+        refused_mount = RESTRICTED
+        deleted = [f"{RESTRICTED}/y.txt"]
+        if shape == "beside":
+            deleted.append(f"{READABLE}/b.txt")
+    parent.commit("Link the repositories")
+    parent.push()
+    parent.branch_create("feature")
+    commit_a_file(parent, "feature.txt", "feature\n")
+    parent.push()
+    parent.branch_switch("main")
+    for path in deleted:
+        parent.remove_file(path)
+    parent.stage(deleted, scan=True)
+    parent.commit("Delete through the links")
+    parent.push()
+    parent.branch_switch("feature")
+    merged = {
+        path: content
+        for path, content in parent.read_files().items()
+        if path not in deleted
+    }
+    caller = Caller(parent, granting_token(exchange_env.provider, granted))
+    return caller, restricted_id, refused_mount, merged
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("shape", ["beside", "alone", "nested"])
+def test_a_merge_by_a_caller_refused_a_link_takes_its_pin_and_the_readable_deletes_alone(
+    exchange_env, make_repo, shape
+):
+    """A merge of main, which deleted a file at the top of each mount, by a caller refused one of
+    the linked repositories, carries the refused link's pin, merges the readable links' deletes,
+    keeps every parent file, and names neither the refused repository nor its mount."""
+    caller, restricted_id, refused_mount, merged = deletes_through_links_beside_a_refused_one(
+        exchange_env, make_repo, shape
+    )
+    parent = caller.instance
+    main_pin = link_pin_at(parent.clone(branch="main"), refused_mount)
+
+    shown = caller.run(parent.branch_merge_start, "main", message="Merge main")
+    shown += caller.run(parent.push)
+
+    assert [name for name in (restricted_id, refused_mount) if name in shown] == []
+    fresh = parent.clone(branch="feature")
+    assert link_pin_at(fresh, refused_mount) == main_pin
+    assert fresh.read_files() == merged
+
+
 # Merges where nothing reads the refused repository before the refusal
 
 LIB = "vendor/lib"

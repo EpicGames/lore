@@ -2164,6 +2164,153 @@ async fn a_commit_refuses_a_staged_revision_lacking_a_folder_another_mount_expos
         .await;
 }
 
+/// A row of the link registry is stale where its link node is staged for deletion, or where its
+/// local node holds something other than a link node to the row's repository. A live link node's
+/// row is not.
+#[tokio::test]
+async fn a_row_is_stale_where_its_local_node_is_no_live_link_node() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (state, linked, a, _) =
+                in_memory::linking_twice(&repository, Hash::from_u64(1)).await;
+            state
+                .node_mark(&repository, a, Mark::staged(NodeFlags::StagedDelete, true))
+                .await
+                .expect("staging the delete of the link node");
+            let file = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                in_memory::file("f"),
+                "f",
+            )
+            .await;
+            state
+                .link_add(
+                    repository.clone(),
+                    linked,
+                    BranchId::default(),
+                    Hash::from_u64(1),
+                    file,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("registering a row at the file");
+            let other = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                link_node("other", RepositoryId::from([3; 16]), Hash::from_u64(1)),
+                "other",
+            )
+            .await;
+            state
+                .link_add(
+                    repository.clone(),
+                    linked,
+                    BranchId::default(),
+                    Hash::from_u64(1),
+                    other,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("registering a row at a link to another repository");
+            let stale_row_at = async |path: &str| {
+                resolve_link_chain(
+                    NodeMapping::root(repository.clone(), state.clone()),
+                    state.clone(),
+                    RelativePath::new_from_initial_path(path).expect("a valid path"),
+                    BranchId::default(),
+                )
+                .await
+                .expect("resolving the path")
+                .stale_row()
+                .await
+                .expect("reading the registry")
+                .map(|row| row.local_node)
+            };
+
+            assert_eq!(
+                [
+                    stale_row_at("a").await,
+                    stale_row_at("f").await,
+                    stale_row_at("other").await,
+                    stale_row_at("b").await
+                ],
+                [Some(a), Some(file), Some(other), None]
+            );
+        })
+        .await;
+}
+
+/// Staging the delete of a directory takes each link below it out of the link registry, at any
+/// depth, and leaves a link beside the directory registered.
+#[tokio::test]
+async fn a_staged_directory_delete_takes_the_links_below_it_out_of_the_registry() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (inside, beside) = (RepositoryId::from([4; 16]), RepositoryId::from([5; 16]));
+            let state = State::new();
+            mount_registered_link(&state, &repository, "d", inside).await;
+            let d = state
+                .find_node_link(repository.clone(), "d")
+                .await
+                .expect("d")
+                .node;
+            let sub = add(&state, repository.clone(), d, directory("sub"), "sub").await;
+            let deep = add(
+                &state,
+                repository.clone(),
+                sub,
+                link_node("deep", inside, Hash::from_u64(0x11)),
+                "deep",
+            )
+            .await;
+            state
+                .link_add(
+                    repository.clone(),
+                    inside,
+                    tracking(),
+                    Hash::from_u64(0x11),
+                    deep,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("registering the deeper link");
+            let kept = mount_registered_link(&state, &repository, "m", beside).await;
+
+            lore_revision::stage::stage_delete(
+                repository.clone(),
+                state.clone(),
+                RelativePath::new_from_initial_path("d").expect("a valid path"),
+                d,
+                NodeFlags::NoFlags,
+                Arc::default(),
+                None,
+            )
+            .await
+            .expect("staging the delete of d");
+
+            let rows = state
+                .link_list(repository.clone())
+                .await
+                .expect("reading the registry");
+            assert_eq!(
+                rows.iter()
+                    .map(|row| (row.repository, row.local_node))
+                    .collect::<Vec<_>>(),
+                [(beside, kept)]
+            );
+        })
+        .await;
+}
+
 /// Mounts a link to `link_id` at `<directory_name>/lib` in `state` and registers it.
 async fn mount_registered_link(
     state: &State,
@@ -2291,6 +2438,81 @@ fn followed_pins_are_one_per_repository_and_none_where_rows_disagree() {
             (split, None)
         ])
     );
+}
+
+/// The changes a mount conflict's resolve realizes at a folder holding a parent file and a link
+/// whose two pins hold different files at the top of the mount are the parent file's alone.
+#[tokio::test]
+async fn the_changes_at_a_mount_are_the_parents_own_where_a_link_below_it_is_repinned() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let target = RepositoryId::from(uuid::Uuid::now_v7());
+            let holding = async |names: &[&str]| {
+                in_memory::linked_revision_holding(&repository, target, names).await
+            };
+            let first = holding(&["x.txt", "y.txt"]).await;
+            let second = holding(&["x.txt", "z.txt"]).await;
+            let parent = async |pin: Hash| {
+                let state = State::new();
+                let shared = add(
+                    &state,
+                    repository.clone(),
+                    ROOT_NODE,
+                    directory("shared"),
+                    "shared",
+                )
+                .await;
+                add(
+                    &state,
+                    repository.clone(),
+                    shared,
+                    in_memory::file("p.txt"),
+                    "p.txt",
+                )
+                .await;
+                let lib = add(
+                    &state,
+                    repository.clone(),
+                    shared,
+                    link_node("lib", target, pin),
+                    "lib",
+                )
+                .await;
+                state
+                    .link_add(
+                        repository.clone(),
+                        target,
+                        tracking(),
+                        pin,
+                        lib,
+                        LinkFlags::NoFlags,
+                    )
+                    .await
+                    .expect("registering the link");
+                let revision =
+                    in_memory::commit(&repository, &state, Hash::default(), branch_id()).await;
+                in_memory::revision_state(&repository, revision).await
+            };
+            let (held, chosen) = (parent(first).await, parent(second).await);
+
+            let changes = lore_revision::stage::mount_changes(
+                &repository,
+                &held,
+                &chosen,
+                &RelativePath::new_from_initial_path("shared").expect("a valid path"),
+            )
+            .await
+            .expect("diffing the mount");
+
+            assert_eq!(
+                crate::helper::test_reported(&changes),
+                [("M".to_string(), "shared/p.txt".to_string())]
+            );
+        })
+        .await;
 }
 
 /// Remote storage holding the revisions `held`, which it answers a query for as full matches and

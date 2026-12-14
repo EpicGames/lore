@@ -186,6 +186,7 @@ pub async fn handler(
             revision: resulting_revision,
             revision_number,
             branch_name,
+            changes_linked_repository,
         } = pushed?;
 
         instrument_provider
@@ -193,7 +194,12 @@ pub async fn handler(
             .add(1, &[]);
 
         if !success {
-            let detail = if fast_forward_merge {
+            let detail = if changes_linked_repository {
+                format!(
+                    "Fast-forward merge changes a linked repository, merge locally; branch \
+                     latest: {resulting_revision}"
+                )
+            } else if fast_forward_merge {
                 format!("Fast-forward merge has conflicts; branch latest: {resulting_revision}")
             } else {
                 format!("Branch push is not a fast-forward; branch latest: {resulting_revision}")

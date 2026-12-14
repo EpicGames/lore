@@ -13795,7 +13795,8 @@ fn collect_new_addresses_recurse(
 
 /// Applies the changes of a 3-way diff to `target_state`, the tree of the revision they merge onto,
 /// staging them as `lore branch merge` stages them in a working tree, without touching any
-/// filesystem: the changes sorted by path, the deletes staged first, deepest first
+/// filesystem: the changes that belong to `repository` ([`NodeChange::belongs_to`]) sorted by
+/// path, the deletes staged first, deepest first
 /// ([`stage_realized_delete`]), the directories above each destination staged
 /// ([`stage_destination_ancestors`]), every other change staged in path order
 /// ([`stage_realized_change`]), and each changed path given the file metadata of the node of
@@ -13810,8 +13811,9 @@ pub(crate) async fn apply_tree_changes(
     repository: Arc<RepositoryContext>,
     target_state: Arc<State>,
     source: &Arc<State>,
-    changes: &mut [NodeChange],
+    changes: &mut Vec<NodeChange>,
 ) -> Result<(), StateError> {
+    changes.retain(|change| change.belongs_to(repository.id));
     crate::change::sort_by_path(changes);
 
     for change in changes

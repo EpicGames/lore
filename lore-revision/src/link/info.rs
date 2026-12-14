@@ -6,6 +6,7 @@ use lore_error_set::prelude::*;
 
 use super::LinkError;
 use crate::branch;
+use crate::errors::LinkPathNotFound;
 use crate::event;
 use crate::event::LoreLinkEntryEventData;
 use crate::event::LoreLinkInfoEventData;
@@ -48,7 +49,15 @@ pub(crate) async fn info(
     let owner_state = chain.innermost.state.clone();
     let owner_branch = chain.owner_branch(parent_branch);
 
-    let (link_node_id, link_node) = chain.innermost_link(&link_path).await?;
+    let found = chain.innermost_link(&link_path).await;
+    if !link::is_live_link(&found) && chain.stale_row().await?.is_some() {
+        link::warn_stale_row(link_path.as_str());
+        return Err(LinkPathNotFound {
+            path: link_path.to_string(),
+        }
+        .into());
+    }
+    let (link_node_id, link_node) = found?;
 
     let link_context = owner_repository
         .to_link_context(link_node.address.context.into())

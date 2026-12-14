@@ -34,6 +34,7 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::revision::sync;
 use crate::state;
+use crate::state::DiffFlags;
 use crate::util::request_tracker::StoreRequestTracker;
 use crate::util::serde::u8_as_bool;
 
@@ -274,12 +275,12 @@ pub(crate) async fn restore(
         .await
         .forward::<RestoreError>("deserializing head state")?;
 
-    let mut changes = state::diff_collect(
+    let mut changes = state::diff_collect_flagged(
         repository.clone(),
         head_state.clone(),
         repository.clone(),
         current_state.clone(),
-        None, /* No subpath */
+        DiffFlags::ReportsLinkNodes,
         FilterMode::View,
     )
     .await

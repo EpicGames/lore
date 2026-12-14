@@ -838,6 +838,115 @@ async fn a_walk_leaving_link_pins_reports_a_link_only_where_its_mount_changes() 
         .await;
 }
 
+/// A walk descending a link whose pin deletes one file at the top of its mount and adds another
+/// reports both sides of each change in the linked repository, as it does a delete deeper inside.
+#[tokio::test]
+async fn a_walk_descending_a_link_reports_changes_at_the_top_of_its_mount_in_the_linked_repository()
+{
+    let (immutable, mutable, execution) = test_store_create().await.expect("creating the stores");
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let repository = in_memory::repository(immutable, mutable);
+            let target_id: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
+            let target = repository.to_link_context(target_id).await;
+            let target_revision = async |files: &[&str], parent: Hash| {
+                let state = State::new();
+                let sub = in_memory::add(
+                    &state,
+                    target.clone(),
+                    ROOT_NODE,
+                    in_memory::directory("sub"),
+                    "sub",
+                )
+                .await;
+                for path in files {
+                    let (directory, name) = match path.split_once('/') {
+                        Some((_, name)) => (sub, name),
+                        None => (ROOT_NODE, *path),
+                    };
+                    in_memory::add(
+                        &state,
+                        target.clone(),
+                        directory,
+                        in_memory::file(name),
+                        name,
+                    )
+                    .await;
+                }
+                in_memory::commit(&target, &state, parent, in_memory::branch_id()).await
+            };
+            let first = target_revision(&["gone.bin", "sub/deep.bin"], Hash::default()).await;
+            let second = target_revision(&["new.bin"], first).await;
+            let parent = async |pin: Hash| {
+                let state = State::new();
+                in_memory::add(
+                    &state,
+                    repository.clone(),
+                    ROOT_NODE,
+                    link_node("lib", target_id, pin, ROOT_NODE),
+                    "lib",
+                )
+                .await;
+                let revision =
+                    in_memory::commit(&repository, &state, Hash::default(), in_memory::branch_id())
+                        .await;
+                in_memory::revision_state(&repository, revision).await
+            };
+            let (from, to) = (parent(first).await, parent(second).await);
+            let (repository_from, repository_to) = (repository.clone(), repository.clone());
+
+            let mut walk = ChangeStream::spawn(async move |changes| {
+                lore_revision::state::diff(
+                    repository_from,
+                    from,
+                    repository_to,
+                    to,
+                    None,
+                    None,
+                    &changes,
+                    FilterMode::empty(),
+                )
+                .await
+            });
+            let mut sides = Vec::new();
+            while let Some(change) = walk.next().await {
+                sides.push((
+                    change.action.as_string_short().to_string(),
+                    change.path().as_str().to_string(),
+                    change.from.mapping.repository.id,
+                    change.to.mapping.repository.id,
+                ));
+            }
+            walk.finish().await.expect("a walk of the two states");
+            sides.sort();
+
+            assert_eq!(
+                sides,
+                [
+                    (
+                        "A".to_string(),
+                        "lib/new.bin".to_string(),
+                        target_id,
+                        target_id
+                    ),
+                    (
+                        "D".to_string(),
+                        "lib/gone.bin".to_string(),
+                        target_id,
+                        target_id
+                    ),
+                    (
+                        "D".to_string(),
+                        "lib/sub/deep.bin".to_string(),
+                        target_id,
+                        target_id
+                    ),
+                ]
+            );
+        })
+        .await;
+}
+
 /// A walk reporting link nodes reports a link whose pin changed as a change of the link node and
 /// reads nothing of the linked repository: the pins here name revisions the store doesn't hold,
 /// which a walk that descends fails to read.

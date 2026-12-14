@@ -22,6 +22,7 @@ use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_warn;
 use crate::node::NodeFlags;
+use crate::node::NodeID;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::stage;
@@ -59,7 +60,28 @@ pub(crate) async fn remove(
     let inner_repository = chain.innermost.repository.clone();
     let inner_state = chain.innermost.state.clone();
 
-    let (link_node_id, link_node) = chain.innermost_link(&link_path).await?;
+    let found = chain.innermost_link(&link_path).await;
+    if !crate::link::is_live_link(&found)
+        && let Some(row) = chain.stale_row().await?
+    {
+        lore_debug!("Removing the stale link row at {link_path}");
+        with_operation::<_, LinkError, _>(repository.file_system(), async |operation| {
+            unregister_link(
+                &repository,
+                token,
+                &chain,
+                &operation,
+                (&state_current, &state_staged),
+                (row.repository, row.local_node),
+            )
+            .await
+        })
+        .await?;
+        send_removed(&link_path, row.repository);
+        return Ok(());
+    }
+
+    let (link_node_id, link_node) = found?;
     lore_debug!("Link node is {link_node_id}");
 
     let link_id: RepositoryId = link_node.address.context.into();
@@ -127,34 +149,59 @@ pub(crate) async fn remove(
             .forward::<LinkError>("Failed to delete link")?;
         }
 
-        inner_state
-            .link_remove(
-                inner_repository.clone(),
-                link_node.address.context.into(),
-                link_node_id,
-            )
-            .await
-            .forward::<LinkError>("Failed to remove link")?;
-
-        // Fold nested link revisions up into the top-level state (no-op if flat).
-        crate::link::propagate_link_chain(&chain, token, crate::link::LinkPinRealize::StateOnly)
-            .await?;
-        crate::link::serve_outermost_link(&operation, &chain).await?;
-
-        state_staged.reparent_onto(state_current.revision());
-
-        // Serialize the staged state
-        let signature = state_staged
-            .serialize(repository.clone(), token)
-            .await
-            .forward::<LinkError>("Failed to serialize state")?;
-
-        crate::instance::store_staged_anchor(&repository, signature)
-            .await
-            .forward::<LinkError>("Failed to serialize anchor")
+        unregister_link(
+            &repository,
+            token,
+            &chain,
+            &operation,
+            (&state_current, &state_staged),
+            (link_id, link_node_id),
+        )
+        .await
     })
     .await?;
 
+    send_removed(&link_path, link_id);
+    Ok(())
+}
+
+/// Takes the row of `link_id` at `local_node` out of the link registry of the innermost state of
+/// `chain`, folds the change up to `state_staged`, the staged state of the
+/// instance's repository, reparented onto `state_current`, and stores it.
+async fn unregister_link(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    chain: &crate::link::ResolvedLinkChain,
+    operation: &Arc<InstanceOperationImpl>,
+    (state_current, state_staged): (&Arc<State>, &Arc<State>),
+    (link_id, local_node): (RepositoryId, NodeID),
+) -> Result<(), LinkError> {
+    chain
+        .innermost
+        .state
+        .link_remove(chain.innermost.repository.clone(), link_id, local_node)
+        .await
+        .forward::<LinkError>("Failed to remove link")?;
+
+    // Fold nested link revisions up into the top-level state (no-op if flat).
+    crate::link::propagate_link_chain(chain, token, crate::link::LinkPinRealize::StateOnly).await?;
+    crate::link::serve_outermost_link(operation, chain).await?;
+
+    state_staged.reparent_onto(state_current.revision());
+
+    // Serialize the staged state
+    let signature = state_staged
+        .serialize(repository.clone(), token)
+        .await
+        .forward::<LinkError>("Failed to serialize state")?;
+
+    crate::instance::store_staged_anchor(repository, signature)
+        .await
+        .forward::<LinkError>("Failed to serialize anchor")
+}
+
+/// Reports the link to `link_id` at `link_path` removed.
+fn send_removed(link_path: &RelativePath, link_id: RepositoryId) {
     event::LoreEvent::LinkChange(LoreLinkChangeEventData::new(
         link_path.as_str(),
         link_id,
@@ -163,8 +210,6 @@ pub(crate) async fn remove(
         LoreFileAction::Delete,
     ))
     .send();
-
-    Ok(())
 }
 
 /// Boxed version of [`remove`] for cross-crate use.
