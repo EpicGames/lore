@@ -1580,6 +1580,7 @@ mod congestion_algorithm {
     use std::sync::Weak;
 
     use lore_transport::auth::AuthEndpoint;
+    use lore_transport::test_util::held_protocol::Unauthenticated;
     use lore_transport::traits::Admin;
     use lore_transport::traits::Environment;
     use lore_transport::traits::Lock;
@@ -1598,15 +1599,6 @@ mod congestion_algorithm {
     impl RecordingProtocol {
         fn opened(&self) -> Vec<CongestionAlgorithm> {
             self.0.lock().clone()
-        }
-    }
-
-    struct NoEndpoints;
-
-    #[async_trait::async_trait]
-    impl Environment for NoEndpoints {
-        async fn get(&self) -> Result<EnvironmentConfig, ProtocolError> {
-            Ok(EnvironmentConfig::default())
         }
     }
 
@@ -1679,7 +1671,7 @@ mod congestion_algorithm {
             _: Weak<Connection>,
             _: &str,
         ) -> Result<Arc<dyn Environment>, ProtocolError> {
-            Ok(Arc::new(NoEndpoints))
+            Ok(Arc::new(Unauthenticated))
         }
     }
 

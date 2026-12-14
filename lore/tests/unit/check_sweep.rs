@@ -37,6 +37,8 @@ use lore_error_set::FfiError;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreEventCallbackConfig;
 use lore_revision::interface::LoreGlobalArgs;
+use lore_transport::test_util::held_protocol::HeldProtocol;
+use lore_transport::test_util::held_protocol::register_scheme;
 
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
@@ -739,109 +741,6 @@ async fn revision_info_queued_behind_a_store_another_process_holds_stops_at_a_ca
     lore::cancel::destroy(token);
 }
 
-/// A remote that holds the answer to every environment request, which every connect makes first,
-/// until `release` has a permit, advertises no authentication, and fails the connect of each of its
-/// services as disconnected, so a call finds no remote latest and reads the local one.
-struct HeldEnvironment {
-    release: Arc<tokio::sync::Semaphore>,
-}
-
-/// The environment of a [`HeldEnvironment`]: no authentication and no endpoint of its own.
-struct Unauthenticated;
-
-#[async_trait::async_trait]
-impl lore_transport::traits::Environment for Unauthenticated {
-    async fn get(
-        &self,
-    ) -> Result<lore_transport::EnvironmentConfig, lore_transport::ProtocolError> {
-        Ok(lore_transport::EnvironmentConfig::default())
-    }
-}
-
-/// The failure of each service connect of a [`HeldEnvironment`].
-fn disconnected<T>() -> Result<T, lore_transport::ProtocolError> {
-    Err(lore_transport::ProtocolError::from(
-        lore_base::error::Disconnected,
-    ))
-}
-
-#[async_trait::async_trait]
-impl lore_transport::traits::Protocol for HeldEnvironment {
-    async fn storage(
-        &self,
-        _: std::sync::Weak<lore_transport::Connection>,
-        _: &str,
-        _: &lore_transport::auth::AuthEndpoint,
-        _: &str,
-        _: lore_base::types::Partition,
-        _: usize,
-        _: &Arc<lore_transport::SuppliedCredentials>,
-        _: lore_transport::quic::client::CongestionAlgorithm,
-    ) -> Result<Arc<dyn lore_transport::traits::Storage>, lore_transport::ProtocolError> {
-        disconnected()
-    }
-
-    async fn revision(
-        &self,
-        _: std::sync::Weak<lore_transport::Connection>,
-        _: &str,
-        _: &lore_transport::auth::AuthEndpoint,
-        _: &str,
-        _: lore_revision::lore::RepositoryId,
-        _: &Arc<lore_transport::SuppliedCredentials>,
-    ) -> Result<Arc<dyn lore_transport::Revision>, lore_transport::ProtocolError> {
-        disconnected()
-    }
-
-    async fn repository(
-        &self,
-        _: std::sync::Weak<lore_transport::Connection>,
-        _: &str,
-        _: &lore_transport::auth::AuthEndpoint,
-        _: &str,
-        _: &Arc<lore_transport::SuppliedCredentials>,
-    ) -> Result<Arc<dyn lore_transport::traits::Repository>, lore_transport::ProtocolError> {
-        disconnected()
-    }
-
-    async fn admin(
-        &self,
-        _: std::sync::Weak<lore_transport::Connection>,
-        _: &str,
-        _: &lore_transport::auth::AuthEndpoint,
-        _: &str,
-        _: lore_revision::lore::RepositoryId,
-        _: &Arc<lore_transport::SuppliedCredentials>,
-    ) -> Result<Arc<dyn lore_transport::traits::Admin>, lore_transport::ProtocolError> {
-        disconnected()
-    }
-
-    async fn lock(
-        &self,
-        _: std::sync::Weak<lore_transport::Connection>,
-        _: &str,
-        _: &lore_transport::auth::AuthEndpoint,
-        _: &str,
-        _: lore_revision::lore::RepositoryId,
-        _: &Arc<lore_transport::SuppliedCredentials>,
-    ) -> Result<Arc<dyn lore_transport::traits::Lock>, lore_transport::ProtocolError> {
-        disconnected()
-    }
-
-    async fn environment(
-        &self,
-        _: std::sync::Weak<lore_transport::Connection>,
-        _: &str,
-    ) -> Result<Arc<dyn lore_transport::traits::Environment>, lore_transport::ProtocolError> {
-        let _released = self
-            .release
-            .acquire()
-            .await
-            .expect("the release stays open");
-        Ok(Arc::new(Unauthenticated))
-    }
-}
-
 /// The globals of a call on the instance at `root` carrying `token`, online, acting as an
 /// identity of its own, so that it opens the instance without connecting first.
 fn online_globals_with_token(root: &std::path::Path, token: u32) -> LoreGlobalArgs {
@@ -885,20 +784,14 @@ fn reports_a_revision(events: &Recorded) -> bool {
 
 /// A revision info call waiting for the connection to the remote to be established stops at a
 /// cancel, and leaves the connect and a call with no token waiting beside it to go on: once the
-/// remote answers, that call, the same call made again and a stage and commit succeed.
+/// remote answers, failing each service connect so that a call finds no remote latest and reads
+/// the local one, that call, the same call made again and a stage and commit succeed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revision_info_waiting_for_the_connection_to_the_remote_stops_at_a_cancel() {
     let root = TempDir::new("lore-cancel-queued-connect-");
     instance_with_changes(root.path()).await;
-    let release = Arc::new(tokio::sync::Semaphore::new(0));
-    let scheme = format!("held-{}", uuid::Uuid::now_v7().simple());
-    lore_transport::connection::add(
-        &scheme,
-        Arc::new(HeldEnvironment {
-            release: release.clone(),
-        }),
-    )
-    .expect("registering the scheme");
+    let protocol = Arc::new(HeldProtocol::holding_environment());
+    let scheme = register_scheme(protocol.clone());
     let config = root.path().join(".lore").join("config.toml");
     let naming = format!(
         "remote_url = \"{scheme}://remote.invalid\"\n{}",
@@ -916,7 +809,7 @@ async fn revision_info_waiting_for_the_connection_to_the_remote_stops_at_a_cance
     assert_completed_once(&cancelled_events, Cancelled.ffi_code());
     assert!(!without_token.is_finished());
 
-    release.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    protocol.release();
     assert_eq!(
         within_ten_seconds(without_token).await,
         0,

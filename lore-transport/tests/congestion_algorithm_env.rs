@@ -15,7 +15,6 @@ use std::sync::Weak;
 use lore_base::error::Disconnected;
 use lore_base::types::Partition;
 use lore_base::types::RepositoryId;
-use lore_transport::EnvironmentConfig;
 use lore_transport::auth::AuthEndpoint;
 use lore_transport::auth::AuthMode;
 use lore_transport::connection::CONGESTION_ALGORITHM_ENV;
@@ -25,6 +24,7 @@ use lore_transport::connection::add;
 use lore_transport::connection::connect;
 use lore_transport::error::ProtocolError;
 use lore_transport::quic::client::CongestionAlgorithm;
+use lore_transport::test_util::held_protocol::Unauthenticated;
 use lore_transport::traits::Admin;
 use lore_transport::traits::Environment;
 use lore_transport::traits::Lock;
@@ -53,15 +53,6 @@ fn name_the_algorithm() {
 /// connects none.
 #[derive(Default)]
 struct RecordingProtocol(parking_lot::Mutex<Vec<CongestionAlgorithm>>);
-
-struct NoEndpoints;
-
-#[async_trait::async_trait]
-impl Environment for NoEndpoints {
-    async fn get(&self) -> Result<EnvironmentConfig, ProtocolError> {
-        Ok(EnvironmentConfig::default())
-    }
-}
 
 #[async_trait::async_trait]
 impl Protocol for RecordingProtocol {
@@ -132,7 +123,7 @@ impl Protocol for RecordingProtocol {
         _: Weak<Connection>,
         _: &str,
     ) -> Result<Arc<dyn Environment>, ProtocolError> {
-        Ok(Arc::new(NoEndpoints))
+        Ok(Arc::new(Unauthenticated))
     }
 }
 

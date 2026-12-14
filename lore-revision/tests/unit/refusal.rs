@@ -80,7 +80,6 @@ use lore_transport::BranchPushResponse;
 use lore_transport::BranchQueryResponse;
 use lore_transport::BranchRecord;
 use lore_transport::Connection;
-use lore_transport::EnvironmentConfig;
 use lore_transport::MetadataSetResult;
 use lore_transport::ProtocolError;
 use lore_transport::Revision;
@@ -90,6 +89,8 @@ use lore_transport::SuppliedCredentials;
 use lore_transport::auth::AuthEndpoint;
 use lore_transport::auth::AuthMode;
 use lore_transport::quic::client::CongestionAlgorithm;
+use lore_transport::test_util::held_protocol::Unauthenticated;
+use lore_transport::test_util::held_protocol::register_scheme;
 use lore_transport::traits::Admin;
 use lore_transport::traits::Environment;
 use lore_transport::traits::Lock;
@@ -281,16 +282,6 @@ impl RefusingProtocol {
     }
 }
 
-/// A server environment that advertises no authentication and no endpoint of its own.
-pub(crate) struct Unauthenticated;
-
-#[async_trait]
-impl Environment for Unauthenticated {
-    async fn get(&self) -> Result<EnvironmentConfig, ProtocolError> {
-        Ok(EnvironmentConfig::default())
-    }
-}
-
 #[async_trait]
 impl Protocol for RefusingProtocol {
     async fn storage(
@@ -383,16 +374,13 @@ impl Drop for CachedConnection {
 
 /// A connection over `protocol` to a remote of its own, opened for `repository` as a command opens
 /// one. The connection cache holds it as it holds a command's, so a link or a layer context
-/// connecting from it is handed it, until the [`CachedConnection`] is dropped. The scheme it
-/// registers for `protocol` stays registered, holding `protocol`, until the process ends: the
-/// transport has no way to remove a scheme.
+/// connecting from it is handed it, until the [`CachedConnection`] is dropped. It registers
+/// `protocol` with [`register_scheme`].
 pub(crate) async fn connected(
     protocol: Arc<dyn Protocol>,
     repository: RepositoryId,
 ) -> CachedConnection {
-    // The protocol a scheme names is process-wide, so each protocol takes a scheme of its own.
-    let scheme = format!("refusal-{}", uuid::Uuid::now_v7().simple());
-    lore_transport::connection::add(&scheme, protocol).expect("registering the scheme");
+    let scheme = register_scheme(protocol);
     CachedConnection(
         lore_transport::connection::connect(
             &format!("{scheme}://remote.invalid"),

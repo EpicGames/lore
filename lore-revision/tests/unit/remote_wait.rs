@@ -5,19 +5,14 @@
 //! at each lookup that lets the cancel through in place of the remote's answer.
 
 use std::sync::Arc;
-use std::sync::Weak;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthorized;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::BranchId;
 use lore_base::types::Hash;
-use lore_base::types::Partition;
 use lore_revision::branch;
 use lore_revision::branch::BranchError;
 use lore_revision::errors::absent_unless_refused;
@@ -36,147 +31,23 @@ use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::revision;
 use lore_revision::state::StateError;
 use lore_revision::test_util::context_with_state;
-use lore_transport::Connection;
 use lore_transport::ProtocolError;
 use lore_transport::Revision;
-use lore_transport::SuppliedCredentials;
-use lore_transport::auth::AuthEndpoint;
 use lore_transport::auth::AuthMode;
 use lore_transport::connection::cached_connection;
-use lore_transport::quic::client::CongestionAlgorithm;
-use lore_transport::traits::Admin;
-use lore_transport::traits::Environment;
-use lore_transport::traits::Lock;
-use lore_transport::traits::Protocol;
-use lore_transport::traits::Repository;
-use lore_transport::traits::Storage;
-use tokio::sync::Semaphore;
+use lore_transport::test_util::held_protocol::HeldProtocol;
+use lore_transport::test_util::held_protocol::register_scheme;
 
 use crate::helper::setup_test_execution;
 use crate::refusal::CachedConnection;
 use crate::refusal::RefusingRevision;
-use crate::refusal::Unauthenticated;
 use crate::refusal::connected;
 use crate::repository::repository_lock_tests::cancelled_at_its_first_wait;
 use crate::repository::repository_lock_tests::cancelled_at_its_first_wait_with;
 
-/// What a [`HeldProtocol`] holds until its permit is released.
-#[derive(Clone, Copy, PartialEq)]
-enum Held {
-    /// The answer to the environment request, which every connect makes first.
-    Environment,
-    /// The connect of the revision service.
-    Revision,
-}
-
-/// A remote that holds one step of a connect until `release` has a permit, answers its revision
-/// service with a service that holds no branch, and fails the connect of every other service as
-/// disconnected. It counts the environment requests it answers.
-struct HeldProtocol {
-    held: Held,
-    release: Arc<Semaphore>,
-    environments: AtomicUsize,
-}
-
-impl HeldProtocol {
-    fn holding(held: Held) -> Self {
-        Self {
-            held,
-            release: Arc::new(Semaphore::new(0)),
-            environments: AtomicUsize::new(0),
-        }
-    }
-
-    /// Waits for the release where the protocol holds `step`.
-    async fn hold(&self, step: Held) {
-        if self.held == step {
-            let _released = self
-                .release
-                .acquire()
-                .await
-                .expect("the release stays open");
-        }
-    }
-
-    /// Lets every held step go on.
-    fn release(&self) {
-        self.release.add_permits(Semaphore::MAX_PERMITS);
-    }
-}
-
-#[async_trait]
-impl Protocol for HeldProtocol {
-    async fn storage(
-        &self,
-        _: Weak<Connection>,
-        _: &str,
-        _: &AuthEndpoint,
-        _: &str,
-        _: Partition,
-        _: usize,
-        _: &Arc<SuppliedCredentials>,
-        _: CongestionAlgorithm,
-    ) -> Result<Arc<dyn Storage>, ProtocolError> {
-        Err(ProtocolError::from(Disconnected))
-    }
-
-    async fn revision(
-        &self,
-        _: Weak<Connection>,
-        _: &str,
-        _: &AuthEndpoint,
-        _: &str,
-        _: RepositoryId,
-        _: &Arc<SuppliedCredentials>,
-    ) -> Result<Arc<dyn Revision>, ProtocolError> {
-        self.hold(Held::Revision).await;
-        Ok(Arc::new(RefusingRevision::holding_none()))
-    }
-
-    async fn repository(
-        &self,
-        _: Weak<Connection>,
-        _: &str,
-        _: &AuthEndpoint,
-        _: &str,
-        _: &Arc<SuppliedCredentials>,
-    ) -> Result<Arc<dyn Repository>, ProtocolError> {
-        Err(ProtocolError::from(Disconnected))
-    }
-
-    async fn admin(
-        &self,
-        _: Weak<Connection>,
-        _: &str,
-        _: &AuthEndpoint,
-        _: &str,
-        _: RepositoryId,
-        _: &Arc<SuppliedCredentials>,
-    ) -> Result<Arc<dyn Admin>, ProtocolError> {
-        Err(ProtocolError::from(Disconnected))
-    }
-
-    async fn lock(
-        &self,
-        _: Weak<Connection>,
-        _: &str,
-        _: &AuthEndpoint,
-        _: &str,
-        _: RepositoryId,
-        _: &Arc<SuppliedCredentials>,
-    ) -> Result<Arc<dyn Lock>, ProtocolError> {
-        Err(ProtocolError::from(Disconnected))
-    }
-
-    async fn environment(
-        &self,
-        _: Weak<Connection>,
-        _: &str,
-    ) -> Result<Arc<dyn Environment>, ProtocolError> {
-        self.environments.fetch_add(1, Ordering::SeqCst);
-        self.hold(Held::Environment).await;
-        Ok(Arc::new(Unauthenticated))
-    }
+/// A revision service that holds no branch.
+fn holding_no_branch() -> Arc<dyn Revision> {
+    Arc::new(RefusingRevision::holding_none())
 }
 
 /// Whether `sites`, where a sweep counted a check or wait, is one wait in a file ending in `file`.
@@ -204,7 +75,7 @@ async fn cached_within_ten_seconds(remote_url: &str) -> CachedConnection {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_stops_a_caller_waiting_for_the_revision_service() {
     let repository = RepositoryId::from(uuid::Uuid::now_v7());
-    let protocol = Arc::new(HeldProtocol::holding(Held::Revision));
+    let protocol = Arc::new(HeldProtocol::holding_revision(holding_no_branch));
     let CachedConnection(connection) = &connected(protocol.clone(), repository).await;
     let mut waiting = std::pin::pin!(connection.revision(repository));
     assert!(futures::poll!(waiting.as_mut()).is_pending());
@@ -234,9 +105,9 @@ async fn a_cancel_stops_a_caller_waiting_for_the_revision_service() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_stops_an_open_waiting_for_a_connect() {
     let repository = RepositoryId::from(uuid::Uuid::now_v7());
-    let protocol = Arc::new(HeldProtocol::holding(Held::Environment));
-    let scheme = format!("held-{}", uuid::Uuid::now_v7().simple());
-    lore_transport::connection::add(&scheme, protocol.clone()).expect("registering the scheme");
+    let protocol =
+        Arc::new(HeldProtocol::holding_environment().serving_revision(holding_no_branch));
+    let scheme = register_scheme(protocol.clone());
     let remote_url = format!("{scheme}://remote.invalid");
 
     let (answer, sites) =
@@ -258,7 +129,7 @@ async fn a_cancel_stops_an_open_waiting_for_a_connect() {
         .await
         .expect("a later open connects");
     assert!(Arc::ptr_eq(&later, &cached.0));
-    assert_eq!(protocol.environments.load(Ordering::SeqCst), 1);
+    assert_eq!(protocol.environment_requests(), 1);
 }
 
 /// **A lookup that takes a failure of the remote as no answer lets a cancel through**, and a
@@ -385,9 +256,9 @@ fn a_lookup_of_a_branch_on_the_remote_passes_a_cancel_on() {
 /// resolves the identity, and the open goes on once that connect has cached its connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_stops_an_open_waiting_to_resolve_its_identity() {
-    let protocol = Arc::new(HeldProtocol::holding(Held::Environment));
-    let scheme = format!("held-{}", uuid::Uuid::now_v7().simple());
-    lore_transport::connection::add(&scheme, protocol.clone()).expect("registering the scheme");
+    let protocol =
+        Arc::new(HeldProtocol::holding_environment().serving_revision(holding_no_branch));
+    let scheme = register_scheme(protocol.clone());
     let remote_url = format!("{scheme}://remote.invalid");
     let root = lore_base::test_util::TempDir::new("lore-open-cancel-identity-");
     LORE_CONTEXT
@@ -431,7 +302,7 @@ async fn a_cancel_stops_an_open_waiting_to_resolve_its_identity() {
         )
         .await;
     assert!(opened.is_ok(), "{:?}", opened.err());
-    assert_eq!(protocol.environments.load(Ordering::SeqCst), 1);
+    assert_eq!(protocol.environment_requests(), 1);
 }
 
 /// The globals of a call that reads the local store alone.
@@ -498,7 +369,7 @@ async fn connected_over(
 /// revision service of an established connection to look the branch up on the remote.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_stops_a_read_of_a_branch_latest_waiting_for_the_revision_service() {
-    let protocol = Arc::new(HeldProtocol::holding(Held::Revision));
+    let protocol = Arc::new(HeldProtocol::holding_revision(holding_no_branch));
     let (repository, _cached) =
         connected_over(protocol.clone(), RepositoryId::from(uuid::Uuid::now_v7())).await;
     let (answer, sites) =
@@ -515,7 +386,7 @@ async fn a_cancel_stops_a_read_of_a_branch_latest_waiting_for_the_revision_servi
 /// established connection to read the remote latest it starts from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_stops_a_walk_from_the_latest_waiting_for_the_revision_service() {
-    let protocol = Arc::new(HeldProtocol::holding(Held::Revision));
+    let protocol = Arc::new(HeldProtocol::holding_revision(holding_no_branch));
     let (repository, _cached) =
         connected_over(protocol.clone(), RepositoryId::from(uuid::Uuid::now_v7())).await;
     let (answer, sites) = cancelled_at_its_first_wait(find::find_revision(
