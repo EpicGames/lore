@@ -491,7 +491,7 @@ pub trait Hook: Send + Sync {
     ///
     /// The hook will only be executed for operations matching these points.
     /// Return an empty slice to disable the hook for all points.
-    fn hook_points(&self) -> &'static [HookPoint];
+    fn hook_points(&self) -> &[HookPoint];
 
     /// Asynchronous pre-handler called BEFORE the operation executes.
     ///

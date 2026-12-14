@@ -147,36 +147,48 @@ setting2 = 42
 
 ## Hook System
 
-Hooks allow custom logic to be executed at specific points in the server's lifecycle.
+Hooks run custom logic at points in the server's lifecycle.
 
 ### Hook Points
 
-| Hook Point | Triggered When |
-|------------|----------------|
-| `BranchPush` | Before a branch push is committed |
-| `BranchCreate` | Before a new branch is created |
-| `BranchDelete` | Before a branch is deleted |
-| `RepositoryCreate` | Before a new repository is created |
-| `Obliterate` | Before content is obliterated |
+| Hook Point | Operation |
+|------------|-----------|
+| `BranchPush` | A push to a branch |
+| `BranchCreate` | The creation of a branch |
+| `BranchDelete` | The deletion of a branch |
+| `RepositoryCreate` | The creation of a repository |
+| `Obliterate` | The obliteration of content |
+
+A hook's pre-handler runs before the operation and can refuse it. Its post-handler runs after the operation succeeds, without delaying the response.
 
 ### Hook Configuration
 
+The server includes the `command` hook, which runs an external program with the operation's inputs as arguments:
+
 ```toml
-[hooks.compliance]
+[hooks.command]
 enabled = true
-deny_patterns = ["^release/.*$"]
-webhook_url = "https://api.example.com/notify"
+
+[[hooks.command.run]]
+hook_points = ["BranchPush"]
+handler = "pre"
+program = "/usr/local/bin/check-push"
+args = ["repository={repository}", "branch={metadata:branch_name}"]
 ```
+
+Set `enabled = true` in a settings file: an environment variable can't enable a hook. See [Hook system config](../docs/reference/lore-server-config.md#hook-system-config) for every field and `examples/config-hooks.toml` for a commented example.
 
 ### Creating a New Hook
 
 #### Step 1: Create the Hook File
 
-Create a new file in `src/hooks/` (e.g., `my_hook.rs`):
+Create a new file in `src/hooks/` (for example, `my_hook.rs`):
 
 ```rust
 use async_trait::async_trait;
-use crate::hooks::{Hook, HookContext, HookError, HookFactory, HookPoint, HookRegistry};
+use crate::hooks::{
+    Hook, HookContext, HookError, HookFactory, HookPoint, HookRegistrationContext, HookRegistry,
+};
 
 // Hook implementation
 pub struct MyHook {
@@ -185,11 +197,16 @@ pub struct MyHook {
 
 #[async_trait]
 impl Hook for MyHook {
-    fn hook_points(&self) -> Vec<HookPoint> {
-        vec![HookPoint::BranchPush, HookPoint::BranchCreate]
+    fn name(&self) -> &'static str {
+        "my_hook"
     }
 
-    async fn execute(&self, context: &HookContext) -> Result<(), HookError> {
+    // The points at which the dispatcher calls this hook's handlers.
+    fn hook_points(&self) -> &[HookPoint] {
+        &[HookPoint::BranchPush, HookPoint::BranchCreate]
+    }
+
+    async fn pre_handler(&self, ctx: &HookContext) -> Result<(), HookError> {
         // Your hook logic
         // Return Err to veto the operation
         Ok(())
@@ -204,18 +221,19 @@ impl HookFactory for MyHookFactory {
         "my_hook"
     }
 
-    fn create(
-        &self,
-        config: &toml::Value,
-    ) -> Result<Box<dyn Hook + Send + Sync>, HookError> {
-        let config: MyHookConfig = config.clone().try_into()?;
+    // `config` is the `[hooks.my_hook]` table without `enabled`.
+    fn create(&self, config: &toml::Value) -> Result<Box<dyn Hook>, HookError> {
+        let config: MyHookConfig = config
+            .clone()
+            .try_into()
+            .map_err(|e| HookError::config_error("my_hook", e.to_string()))?;
         Ok(Box::new(MyHook { config }))
     }
 }
 
-// Registration
-pub fn register(registry: &mut HookRegistry) {
-    registry.register(Box::new(MyHookFactory));
+// Registration, called at startup through the `register_all_hooks()` that build.rs generates
+pub fn register(registry: &mut HookRegistry, _ctx: &HookRegistrationContext) {
+    registry.register_hook(Box::new(MyHookFactory));
 }
 ```
 
@@ -268,7 +286,8 @@ lore-server/
 │   │   ├── traits.rs      # Hook traits
 │   │   ├── registry.rs    # Hook registry
 │   │   ├── context.rs     # Hook context
-│   │   └── dispatch.rs    # Hook dispatcher
+│   │   ├── dispatch.rs    # Hook dispatcher
+│   │   └── command.rs     # Command hook
 │   ├── grpc/              # gRPC services
 │   ├── http/              # HTTP endpoints
 │   ├── quic/              # QUIC protocol

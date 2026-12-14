@@ -62,7 +62,7 @@ Any scalar field can be overridden with an environment variable prefixed `LORE__
 Environment-variable overrides apply last, after every file layer, so they win over anything in the config directory.
 
 > [!NOTE]
-> Only scalar fields can be set this way. Array-valued fields — such as the `peers` list under `[topology.fixed]` — cannot be overridden through a single environment variable; configure those in a file layer instead.
+> Only scalar fields can be set this way. Array-valued fields — such as the `peers` list under `[topology.fixed]` — cannot be overridden through a single environment variable; configure those in a file layer instead. Nor can an environment variable set a hook's fields: the variable's value reaches the hook as text, so a hook's `enabled` flag stays `false` and a number field, such as `max_concurrent`, stops server startup (see [Hook system config](#hook-system-config)).
 
 ## Runtime environment variables
 
@@ -811,13 +811,13 @@ Hooks run custom logic at points in the server lifecycle. Each hook is configure
 
 Hooks fire at these points:
 
-- **`BranchPush`** — before a branch push is committed.
-- **`BranchCreate`** — before a new branch is created.
-- **`BranchDelete`** — before a branch is deleted.
-- **`RepositoryCreate`** — before a new repository is created.
-- **`Obliterate`** — before content is obliterated.
+- **`BranchPush`** — a push to a branch.
+- **`BranchCreate`** — the creation of a branch.
+- **`BranchDelete`** — the deletion of a branch.
+- **`RepositoryCreate`** — the creation of a repository.
+- **`Obliterate`** — the obliteration of content.
 
-A hook's pre-handler runs before the operation, and the operation waits for it. A pre-handler still running after 1 second, or after the timeout the hook sets for itself, is cancelled and the operation fails with `UNAVAILABLE`, so the client can retry. On the v1 `BranchPush`, `BranchCreate`, and `BranchDelete` RPCs, a pre-handler sees the branch name and whether the caller is a service account.
+A hook's pre-handler runs before the operation, and the operation waits for it. A pre-handler still running after 1 second, or after the timeout the hook sets for itself, is cancelled and the operation fails with `UNAVAILABLE`, so the client can retry. A hook's post-handler runs after the operation succeeds, in its own task: the client doesn't wait for it, and its result doesn't reach the client. On the v1 `BranchPush`, `BranchCreate`, and `BranchDelete` RPCs, a hook sees the branch name and whether the caller is a service account.
 
 A hook can veto an operation by returning an error, log or audit it, or trigger an external notification. The example below sketches a compliance hook that denies pushes to protected branch patterns and posts to a webhook on failure. It is illustrative — `deny_patterns`, `allowed_users`, and `webhook_url` are fields a *custom* compliance hook would define; the stock `loreserver` ships no such hook (see note below):
 
@@ -836,7 +836,174 @@ webhook_url = "https://compliance.example.com/notify"
 | Hook-specific fields | Each hook defines its own fields — for example `deny_patterns`, `allowed_users`, and `webhook_url` for a compliance hook, or per-event webhook URLs for a notification hook. |
 
 > [!NOTE]
-> The base `loreserver` binary registers no hooks. A `[hooks.<name>]` table is matched by name against hooks compiled into the binary: a *disabled* table for an unknown hook is ignored, but an **enabled** table naming a hook that isn't compiled in aborts server startup. Custom hooks implement the `Hook` and `HookFactory` traits in Rust and are wired in by `build.rs` at compile time (the registry is populated at startup).
+> The stock `loreserver` binary registers one hook, [`command`](#command-hook). Other hooks must be compiled into the binary. A `[hooks.<name>]` table is matched by name against hooks compiled into the binary: a *disabled* table for an unknown hook is ignored, but an **enabled** table naming a hook that isn't compiled in aborts server startup. Custom hooks implement the `Hook` and `HookFactory` traits in Rust and are wired in by `build.rs` at compile time (the registry is populated at startup).
+
+<!-- -->
+
+> [!IMPORTANT]
+> Set a hook's fields in a settings file. An environment variable's value reaches the hook as text: the server reads a hook's `enabled` flag only as a Boolean, so `LORE__HOOKS__COMMAND__ENABLED=true` leaves the hook disabled, and a number field such as `LORE__HOOKS__COMMAND__MAX_CONCURRENT=8` stops server startup.
+
+### Command hook
+
+The `command` hook runs an external program at the hook points you choose, with the operation's inputs as the program's arguments. It's configured in `[hooks.command]`, and each program it runs in a `[[hooks.command.run]]` entry. While the table is absent or disabled, the hook isn't created, its settings aren't checked, and no hook point runs anything for it.
+
+#### Command hook settings
+
+`[hooks.command]`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | Boolean | `false` | Whether the hook is active. |
+| `max_concurrent` | integer, `1` to `1024` | `32` | Programs running at once, across every entry, pre-handlers and post-handlers together. See [Command hook timeouts and concurrency](#command-hook-timeouts-and-concurrency). |
+| `run` | array of tables | none | The programs to run, one `[[hooks.command.run]]` table each. Required, with at least one entry. |
+
+`[[hooks.command.run]]`:
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hook_points` | array of strings | none | The hook points the entry runs at, by the names in [Hook system config](#hook-system-config): `BranchPush`, `BranchCreate`, `BranchDelete`, `RepositoryCreate`, `Obliterate`. Required, with at least one name. |
+| `handler` | string | none | `"pre"` to run before the operation and decide whether it proceeds, or `"post"` to run after it succeeds. Required. |
+| `program` | string | none | Absolute path of the program to run. Required. |
+| `args` | array of strings | `[]` | The program's arguments, one string each, with [placeholders](#command-hook-placeholders). |
+| `timeout_ms` | integer, `1` to `30000` | `5000` | Milliseconds the run may take, waiting for a free slot included. |
+| `refuse_status` | string | `"PERMISSION_DENIED"` | The gRPC status the client receives when the program refuses the operation: `PERMISSION_DENIED`, `FAILED_PRECONDITION`, `RESOURCE_EXHAUSTED`, `INVALID_ARGUMENT`, `ABORTED`, `INTERNAL`, or `UNAVAILABLE`. Pre entries only. `lore` retries a `RESOURCE_EXHAUSTED` refusal for several minutes, and reads `UNAVAILABLE` as a lost connection: it reconnects and retries a few times, then reports `Disconnected from server` without the program's output. Each retry runs the program again. |
+
+An enabled table that breaks one of these rules stops server startup with a configuration error:
+
+- A field the hook doesn't define, in either table.
+- A value outside its range, or a missing required field.
+- An unknown hook point name, an entry that names a hook point twice, or an unknown status name.
+- `refuse_status` on a `post` entry.
+- Two entries with the same hook point and handler.
+- A `program` path that isn't absolute, doesn't exist, or isn't a file. On Linux and macOS, also one the server's user can't execute. On Windows, also a `.bat` or `.cmd` file, in any letter case and with any trailing dots or spaces in its name, because Windows runs those through `cmd.exe`, which parses the arguments again.
+- An unknown placeholder, an empty metadata key, or an unmatched brace in `args`.
+- A NUL byte in `program` or in an argument of `args`.
+
+Each hook point runs at most one pre entry and one post entry. The server calls the hook's pre-handler and post-handler at every point that has an entry of either kind, and a handler without an entry at that point does nothing.
+
+#### Command hook placeholders
+
+A placeholder in an argument is replaced by an input of the operation. An argument can hold text and several placeholders, such as `branch={metadata:branch_name}`. Write `{{` and `}}` for literal braces. An input the operation doesn't provide renders as an empty string, and the argument stays in its place.
+
+| Placeholder | Renders as | Empty at |
+| --- | --- | --- |
+| `{hook_point}` | The hook point's name, such as `BranchPush`. | Never |
+| `{correlation_id}` | The correlation ID the client sent with the request. | A request without one |
+| `{repository}` | The repository ID, in lowercase hexadecimal. | Never |
+| `{user}` | The caller's identity from its token, or `<unknown>` for a caller without a token. A server without `[server.auth]` or `server.trust_unsigned_identity` reads no token. | Never |
+| `{branch}` | The branch ID, in lowercase hexadecimal. | `RepositoryCreate`, `Obliterate` |
+| `{revision}` | The hash signature of the revision the push request names, in lowercase hexadecimal. | Every point but `BranchPush` |
+| `{revision_number}` | The revision number of the branch's latest revision after the push, in decimal. | Every point but `BranchPush`, and a `BranchPush` pre-handler |
+| `{metadata:<key>}` | The value of the context metadata key `<key>`. | A key the operation doesn't set |
+
+The server sets these metadata keys:
+
+| Key | Set at | Value |
+| --- | --- | --- |
+| `branch_name` | `BranchPush`, `BranchCreate`, and `BranchDelete` on the v1 RPCs (`lore.revision.v1.RevisionService`) | The branch's name: the name requested at `BranchCreate`, the name before deletion at `BranchDelete`, and the name in the branch's metadata at `BranchPush`. |
+| `is_service_account` | The same v1 RPCs | `true` when the caller's token marks it as a service account, `false` otherwise. |
+| `client_ip` | `BranchPush`, on both the v1 and the `urc.rpc` RPCs | The last address in the request's `x-forwarded-for` header when it parses as an IP address, or else the address of the connection. Unset when neither is known. |
+
+The `urc.rpc` RPCs set no `branch_name` or `is_service_account`, so an entry that relies on them sees empty arguments for clients that call those RPCs.
+
+When the server merges the pushed revision (`lore push --fast-forward-merge`) or writes it again, the branch's latest revision after the push has another hash signature than `{revision}`. `{revision_number}` is the number of that latest revision.
+
+#### Command hook program execution
+
+The server starts `program` directly, without a shell, so it doesn't expand variables, wildcards, or quotes. Each string in `args` reaches the program as exactly one argument, empty strings included. An argument that renders with a NUL byte fails the run.
+
+The program inherits the server's environment, every variable included, and reads its standard input from the null device.
+
+The server keeps the first 1 KiB of a pre-handler's standard output and discards the rest, reading it to the end so the program never blocks on a full pipe. A post-handler's standard output goes to the null device. From either handler, the server keeps the first 1 KiB of standard error and logs it on any refusal, failure, or timeout. Standard error never reaches the client.
+
+#### Command hook results
+
+A pre-handler's program decides with its exit status:
+
+| Outcome | What the client receives | `result` label |
+| --- | --- | --- |
+| Exit status `0` | The operation proceeds. | `allowed` |
+| Any other exit status | The entry's `refuse_status`, with the program's standard output as the message: its first 1 KiB, as UTF-8 with invalid bytes replaced, without surrounding whitespace. With no output, a fixed message that names `hooks.command` and the exit status. | `refused` |
+| Ended by a signal, not started, or an argument that renders with a NUL byte | `INTERNAL` | `failed` |
+| Still running at `timeout_ms` | `UNAVAILABLE`, so the client can retry | `timeout` |
+
+The hook fails closed: no setting makes an operation proceed when its pre-handler's program fails or times out. Any exit status other than `0` refuses, including one the program returns when it can't do its own work, such as the status `1` of a Python script that stops on an uncaught exception.
+
+A post-handler runs the same way and is counted under the same labels. Its failures, refusals, and timeouts are logged, and nothing reaches the client.
+
+#### Command hook timeouts and concurrency
+
+`timeout_ms` bounds each run: waiting for a free slot, starting the program, and its run until it exits and its output ends. The hook's own pre-handler timeout is the longest `timeout_ms` of its pre entries plus 100 milliseconds, so the 1-second default doesn't apply to it, and each run ends at its own `timeout_ms`.
+
+A post entry's `timeout_ms` can't outlast the server's 30-second limit on a post-handler. With the maximum of `30000`, the server can stop the post-handler before the hook counts and logs the run. The program is killed either way.
+
+On Linux and macOS, the program starts as the leader of its own process group. When a run hasn't ended at its timeout, because the program is still running or a process it started still holds its output open, or when the server stops waiting for it, the server sends `SIGKILL` to the whole group, so the processes the program started in its group stop with it. A process that moves itself to another process group or session isn't stopped.
+
+On Windows, only the program itself is stopped. Processes it started keep running.
+
+`max_concurrent` limits the programs running at once across every entry. A run at the limit waits for a free slot within its own `timeout_ms`, and a pre-handler that times out waiting refuses with `UNAVAILABLE`. Post-handlers take slots too, so many post-handler runs at once can delay pre-handlers.
+
+#### Command hook metrics and logs
+
+The counter `lore.hooks.command.runs` counts each run, with the labels:
+
+- **`hook_point`:** The hook point's name.
+- **`handler`:** `pre` or `post`.
+- **`result`:** `allowed`, `refused`, `failed`, or `timeout`, as in [Command hook results](#command-hook-results).
+
+Each refusal, failure, and timeout is logged at `warn` with `correlation_id`, `hook_point`, `handler`, `program`, `result`, `exit_status` (the exit code), `signal` (on Unix, the signal that ended the program), `duration_ms`, and the excerpt of standard error read until the run ended. Each successful run is logged at `debug`. The arguments are never logged.
+
+#### Client-controlled values
+
+Clients choose some of the values the placeholders render: the branch name, the correlation ID, the `x-forwarded-for` header behind `client_ip` unless a proxy in front of the server sets it, and, with [`server.trust_unsigned_identity`](#unsigned-identity), the user.
+
+> [!WARNING]
+> A value that starts with `-` can read as an option to the program. Put such values inside a `name=value` argument, such as `branch={metadata:branch_name}`, or after `--` for a program that ends its options there. When `program` is a script, quote its arguments wherever it uses them, so a shell in the script doesn't parse them. On Windows, don't run a batch file through `cmd.exe` as `program`: `cmd.exe` parses the values again as commands.
+
+Other users of the host can read a program's arguments in the process list, and the program reads every variable in the server's environment. Keep secrets out of `args`: put them in a file only the server's user can read, and have the program read them from it.
+
+#### Command hook example
+
+These entries protect branches and keep an audit log of branch creation, with two Python 3 scripts that the server runs directly. Each script starts with a `#!/usr/bin/env python3` line, is executable by the server's user, and splits each argument at its first `=`, so a value that starts with `-` or holds `=` stays a value.
+
+- `protect-branches.py` refuses a push to `main` or a `release/*` branch, and the creation or deletion of such a branch, by a user who isn't on its list of allowed users. The entry runs it at `BranchCreate` as well as `BranchPush`, because a client can create a branch at a revision the server already holds, which needs no push. It prints the reason, which becomes the refusal message, and exits with status `1`. It also refuses a request whose branch name is empty, as from a client that sends the `urc.rpc` requests, so the protection fails closed. Otherwise it exits with status `0`.
+- `audit-branch-create.py` appends one line to the file its `log=` argument names for each branch created: the UTC time, the user, the repository ID, the branch name and the branch ID.
+
+```toml
+[hooks.command]
+enabled = true
+
+# Refuse a push to a protected branch, or its creation or deletion, by a user
+# who isn't on the script's list.
+[[hooks.command.run]]
+hook_points = ["BranchPush", "BranchCreate", "BranchDelete"]
+handler = "pre"
+program = "/opt/lore/hooks/protect-branches.py"
+args = ["branch={metadata:branch_name}", "user={user}"]
+timeout_ms = 5000
+
+# Record each branch created. The client doesn't wait for it.
+[[hooks.command.run]]
+hook_points = ["BranchCreate"]
+handler = "post"
+program = "/opt/lore/hooks/audit-branch-create.py"
+args = [
+    "log=/var/log/lore/branches-created.log",
+    "user={user}",
+    "repository={repository}",
+    "branch={metadata:branch_name}",
+    "branch_id={branch}",
+]
+```
+
+`{user}` names the caller only on a server that verifies tokens with [`[server.auth]`](#authentication). Without it, every caller is `<unknown>`, or the identity an unsigned token claims with [`server.trust_unsigned_identity`](#unsigned-identity), so a list of allowed users can't tell callers apart.
+
+On Windows, the server can't start a script file as `program`. Set `program` to the Python interpreter, and pass the script's path as the first string in `args`. TOML reads a backslash as itself only in a literal string, in single quotes:
+
+```toml
+program = 'C:\Program Files\Python313\python.exe'
+args = ['C:\lore\hooks\protect-branches.py', "branch={metadata:branch_name}", "user={user}"]
+```
 
 ## Telemetry settings
 

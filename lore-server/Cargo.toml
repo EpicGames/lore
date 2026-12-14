@@ -47,7 +47,7 @@ smallvec = { workspace = true }
 socket2 = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["process"] }
 tokio-metrics = { workspace = true }
 tokio-util = { workspace = true }
 tokio-stream = { workspace = true }

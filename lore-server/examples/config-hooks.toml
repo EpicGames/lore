@@ -1,30 +1,111 @@
 # Lore Server Configuration Example: Hooks
 # =====================================================================
 # This configuration demonstrates enabling and configuring hooks.
-# Hooks allow custom logic to be executed at specific points in the
-# server's operation lifecycle.
+# Hooks run custom logic at points in the server's operation lifecycle.
 #
-# Available hook points:
-# - BranchPush: Before a branch push is committed
-# - BranchCreate: Before a new branch is created
-# - BranchDelete: Before a branch is deleted
-# - RepositoryCreate: Before a new repository is created
-# - Obliterate: Before content is obliterated
+# Hook points:
+# - BranchPush: A push to a branch
+# - BranchCreate: The creation of a branch
+# - BranchDelete: The deletion of a branch
+# - RepositoryCreate: The creation of a repository
+# - Obliterate: The obliteration of content
+#
+# A hook's pre-handler runs before the operation, which waits for it and
+# fails when it refuses. A hook's post-handler runs after the operation
+# succeeds; the client doesn't wait for it.
 #
 # Hooks can:
 # - Veto operations by returning an error
 # - Log/audit operations for compliance
 # - Trigger external notifications
+#
+# Set `enabled = true` in a settings file. A hook's `enabled` flag is read
+# only as a Boolean, and an environment variable's value reaches it as text,
+# so LORE__HOOKS__COMMAND__ENABLED=true leaves the hook disabled.
+#
+# See docs/reference/lore-server-config.md, "Hook system config", for every
+# field.
 
 # ---------------------------------------------------------------------
-# Hook Configuration (Plugin-Based)
+# Command Hook (compiled into the stock loreserver)
 # ---------------------------------------------------------------------
-# Hooks are defined in the [hooks.X] sections. Each hook has:
-# - enabled: Whether the hook is active (defaults to false)
-# - Additional configuration fields specific to the hook
+# Runs an external program at the chosen hook points, with the operation's
+# inputs as arguments. The program is started directly, without a shell:
+# each string in `args` is exactly one argument. It inherits the server's
+# environment and reads standard input from the null device.
+#
+# Placeholders in `args`: {hook_point}, {correlation_id}, {repository},
+# {user}, {branch}, {revision}, {revision_number}, {metadata:<key>}.
+# Write {{ and }} for literal braces. An input the operation doesn't
+# provide renders as an empty string.
+#
+# A pre-handler accepts the operation when the program exits with status 0.
+# Any other exit status refuses it with `refuse_status`, and the first
+# 1 KiB of the program's standard output is the message the client sees.
+# A program that can't start or is ended by a signal refuses as INTERNAL,
+# and one still running at `timeout_ms` refuses as UNAVAILABLE.
+#
+# Clients choose some of these values, such as the branch name. A value
+# that starts with "-" can read as an option, so put values inside
+# name=value arguments, as below, or after "--".
+
+[hooks.command]
+enabled = true
+# Programs running at once across every entry (1 to 1024).
+max_concurrent = 32
+
+# Refuse a push to `main` or a `release/*` branch, and the creation or
+# deletion of such a branch, by a user who isn't on the script's list of allowed users. The
+# entry runs at BranchCreate too, because a client can create a branch at a
+# revision the server already holds, which needs no push. The script is a
+# Python 3 file that starts with `#!/usr/bin/env python3` and that the
+# server's user can run. It splits each argument at its first "=", so a
+# value that starts with "-" or holds "=" stays a value. To refuse, it
+# prints the reason, which is the message the client sees, and exits with
+# status 1. It also refuses an empty branch name, since only the v1 branch
+# RPCs set branch_name.
+#
+# {user} names the caller only with [server.auth]. Without it, every caller
+# is <unknown>, or what an unsigned token claims with
+# server.trust_unsigned_identity.
+#
+# On Windows, set `program` to the Python interpreter and pass the script's
+# path as the first argument.
+[[hooks.command.run]]
+hook_points = ["BranchPush", "BranchCreate", "BranchDelete"]
+handler = "pre"
+program = "/opt/lore/hooks/protect-branches.py"
+args = ["branch={metadata:branch_name}", "user={user}"]
+# Milliseconds the run may take, waiting for a free slot included (1 to 30000).
+timeout_ms = 5000
+# The gRPC status of a refusal. Pre entries only.
+refuse_status = "PERMISSION_DENIED"
+
+# Append a line for each branch created to the audit log that `log=` names:
+# the UTC time, the user, the repository ID, the branch name and the branch
+# ID. Its result never reaches the client; a failure is logged and counted
+# in lore.hooks.command.runs.
+[[hooks.command.run]]
+hook_points = ["BranchCreate"]
+handler = "post"
+program = "/opt/lore/hooks/audit-branch-create.py"
+args = [
+    "log=/var/log/lore/branches-created.log",
+    "user={user}",
+    "repository={repository}",
+    "branch={metadata:branch_name}",
+    "branch_id={branch}",
+]
+
+# ---------------------------------------------------------------------
+# Illustrative Hooks (need a custom hook compiled in)
+# ---------------------------------------------------------------------
+# The stock loreserver doesn't include the hooks below. An enabled table
+# that names a hook the binary doesn't include stops server startup, so
+# leave these commented out unless your binary includes such a hook. Their
+# fields are the ones such a hook would define.
 
 # Example: Compliance Hook (validates branch operations)
-# Uncomment to enable
 # [hooks.compliance]
 # enabled = true
 # # Deny branches matching these patterns (regex supported)
@@ -53,29 +134,53 @@
 # # Webhook endpoints for different event types
 # branch_push_url = "https://api.example.com/webhooks/branch-push"
 # branch_create_url = "https://api.example.com/webhooks/branch-create"
-# # HTTP headers to include
-# headers = { "Authorization" = "Bearer ${WEBHOOK_TOKEN}" }
 # # Timeout for webhook calls (seconds)
 # timeout_seconds = 10
 
 # ---------------------------------------------------------------------
 # Creating Custom Hooks
 # ---------------------------------------------------------------------
-# Custom hooks can be created by implementing the Hook trait in Rust.
+# Custom hooks implement the Hook and HookFactory traits in Rust
+# (lore-server/src/hooks/traits.rs).
 #
-# 1. Create a new file in urc-server/src/hooks/ (e.g., my_hook.rs)
+# 1. Create a new file in lore-server/src/hooks/ (for example, my_hook.rs)
 #
-# 2. Implement the Hook and HookFactory traits:
+# 2. Implement the Hook and HookFactory traits, and a register function:
 #    ```rust
-#    pub struct MyHook { ... }
+#    use async_trait::async_trait;
 #
+#    use crate::hooks::{
+#        Hook, HookContext, HookError, HookFactory, HookPoint, HookRegistrationContext,
+#        HookRegistry, StatusCode,
+#    };
+#
+#    pub struct MyHook;
+#
+#    #[async_trait]
 #    impl Hook for MyHook {
-#        fn hook_points(&self) -> Vec<HookPoint> {
-#            vec![HookPoint::BranchPush]
+#        fn name(&self) -> &'static str {
+#            "my_hook"
 #        }
 #
-#        async fn execute(&self, context: &HookContext) -> Result<(), HookError> {
-#            // Your hook logic here
+#        // The points at which the dispatcher calls this hook's handlers.
+#        fn hook_points(&self) -> &[HookPoint] {
+#            &[HookPoint::BranchPush]
+#        }
+#
+#        // Runs before the operation; an error refuses it.
+#        async fn pre_handler(&self, ctx: &HookContext) -> Result<(), HookError> {
+#            if ctx.user() == Some("blocked") {
+#                return Err(HookError::rejected(
+#                    self.name(),
+#                    "This user can't push",
+#                    StatusCode::PermissionDenied,
+#                ));
+#            }
+#            Ok(())
+#        }
+#
+#        // Runs after the operation succeeds; errors are only logged.
+#        async fn post_handler(&self, _ctx: &HookContext) -> Result<(), HookError> {
 #            Ok(())
 #        }
 #    }
@@ -83,19 +188,22 @@
 #    pub struct MyHookFactory;
 #
 #    impl HookFactory for MyHookFactory {
-#        fn name(&self) -> &'static str { "my_hook" }
-#        fn create(&self, config: &toml::Value) -> Result<Box<dyn Hook>, HookError> {
-#            // Parse config and create hook instance
-#            Ok(Box::new(MyHook { ... }))
+#        fn name(&self) -> &'static str {
+#            "my_hook"
+#        }
+#
+#        // `config` is the [hooks.my_hook] table without `enabled`.
+#        fn create(&self, _config: &toml::Value) -> Result<Box<dyn Hook>, HookError> {
+#            Ok(Box::new(MyHook))
 #        }
 #    }
 #
-#    pub fn register(registry: &mut HookRegistry) {
-#        registry.register(Box::new(MyHookFactory));
+#    pub fn register(registry: &mut HookRegistry, _ctx: &HookRegistrationContext) {
+#        registry.register_hook(Box::new(MyHookFactory));
 #    }
 #    ```
 #
-# 3. The build.rs will automatically discover and register your hook
+# 3. build.rs discovers the file and calls its register function at startup
 #
 # 4. Configure it in TOML:
 #    ```toml

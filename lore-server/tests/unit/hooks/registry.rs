@@ -415,3 +415,15 @@ fn test_hook_settings_roundtrip() {
         original.config.as_table().unwrap().get("number")
     );
 }
+
+#[test]
+fn register_all_hooks_registers_the_command_hook() {
+    let mut registry = HookRegistry::new();
+    let ctx = HookRegistrationContext {
+        notification_sender: std::sync::Arc::new(
+            crate::notification::testing::MockNotificationSender::new(),
+        ),
+    };
+    lore_server::hooks::register_all_hooks(&mut registry, &ctx);
+    assert!(registry.has_hook("command"));
+}
