@@ -847,6 +847,8 @@ webhook_url = "https://compliance.example.com/notify"
 
 The `command` hook runs an external program at the hook points you choose, with the operation's inputs as the program's arguments. It's configured in `[hooks.command]`, and each program it runs in a `[[hooks.command.run]]` entry. While the table is absent or disabled, the hook isn't created, its settings aren't checked, and no hook point runs anything for it.
 
+To set it up step by step, see [Run a program at Lore Server hook points](../how-to/run-a-program-at-lore-server-hook-points.md).
+
 #### Command hook settings
 
 `[hooks.command]`:
@@ -968,6 +970,8 @@ These entries protect branches and keep an audit log of branch creation, with tw
 
 - `protect-branches.py` refuses a push to `main` or a `release/*` branch, and the creation or deletion of such a branch, by a user who isn't on its list of allowed users. The entry runs it at `BranchCreate` as well as `BranchPush`, because a client can create a branch at a revision the server already holds, which needs no push. It prints the reason, which becomes the refusal message, and exits with status `1`. It also refuses a request whose branch name is empty, as from a client that sends the `urc.rpc` requests, so the protection fails closed. Otherwise it exits with status `0`.
 - `audit-branch-create.py` appends one line to the file its `log=` argument names for each branch created: the UTC time, the user, the repository ID, the branch name and the branch ID.
+
+The scripts, and the steps to run them, are in [Run a program at Lore Server hook points](../how-to/run-a-program-at-lore-server-hook-points.md).
 
 ```toml
 [hooks.command]
@@ -1101,5 +1105,6 @@ Layers `/etc/lore/config/dev.toml` over the built-in defaults, then `/etc/lore/c
 ## See also
 
 - [Deploy a local Lore Server](../how-to/deploy-local-lore-server.md) — stand up a persistent single-host server step by step.
+- [Run a program at Lore Server hook points](../how-to/run-a-program-at-lore-server-hook-points.md) — set up the `command` hook to protect branches with a Python script, to log each branch created, and to notify a service of each push with `curl`.
 - [Lore CLI configuration reference](lore-cli-config.md) — the client-side `config.toml` and `cli.toml`, distinct from the server settings on this page.
 - [Quickstart](../tutorials/quickstart.md) — clone, stage, commit, and push your first revision.
