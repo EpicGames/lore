@@ -67,28 +67,15 @@ mod cancelled {
 
 mod unless_cancelled {
     use std::pin::pin;
-    use std::sync::Arc;
     use std::task::Poll;
     use std::time::Duration;
 
-    use lore_base::cancellation::find_context_cancellation_with;
     use lore_base::cancellation::no_cancel;
+    use lore_base::cancellation::test_util::on_call;
     use lore_base::cancellation::unless_cancelled;
     use lore_base::error::Cancelled;
-    use lore_base::runtime::LORE_CONTEXT;
 
     use super::*;
-
-    /// The context of a call that `0` cancels.
-    struct Call(Cancellation);
-
-    /// Runs `work` as the call `cancellation` cancels.
-    fn on_call<F: Future>(cancellation: &Cancellation, work: F) -> impl Future<Output = F::Output> {
-        find_context_cancellation_with(|context| {
-            context.downcast_ref::<Call>().map(|call| &call.0)
-        });
-        LORE_CONTEXT.scope(Arc::new(Call(cancellation.clone())), work)
-    }
 
     /// Whether `future` is still pending after one poll.
     async fn is_pending<F: Future>(mut future: std::pin::Pin<&mut F>) -> bool {

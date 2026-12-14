@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use bytes::Bytes;
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
 use lore_storage::Address;
 use lore_storage::Context;
 use lore_storage::Fragment;
@@ -5290,7 +5291,7 @@ async fn a_cancel_stops_an_opening_claim_waiting_for_the_flock() {
         .await
         .expect("another process takes the flock");
 
-    let (opened, sites) = super::store_lock::cancelled_at_its_first_wait(LocalImmutableStore::new(
+    let (opened, sites) = cancelled_at_its_first_wait(LocalImmutableStore::new(
         Some(dir.to_path_buf()),
         quiet_settings(),
     ))
@@ -5327,8 +5328,7 @@ async fn a_cancel_stops_a_span_claim_waiting_for_the_flock() {
         .await
         .expect("another process takes the flock");
 
-    let (claimed, sites) =
-        super::store_lock::cancelled_at_its_first_wait(store.clone().hold_for_command()).await;
+    let (claimed, sites) = cancelled_at_its_first_wait(store.clone().hold_for_command()).await;
     assert!(matches!(claimed, Err(StoreError::Cancelled(_))));
     assert!(
         matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),

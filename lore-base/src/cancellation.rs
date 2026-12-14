@@ -367,17 +367,77 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// A sweep over the places a call can stop, for the tests that stop a call at each of them.
+/// Helpers for the tests that cancel a call: a context that carries its cancellation, and a sweep
+/// over the places it can stop.
 #[cfg(feature = "test-util")]
 pub mod test_util {
+    use std::any::Any;
     use std::panic::Location;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     use parking_lot::Mutex;
 
     use super::Cancellation;
+    use super::find_context_cancellation_with;
+    use crate::runtime::LORE_CONTEXT;
+
+    /// The context of a call that `0` cancels.
+    struct Call(Cancellation);
+
+    /// Runs `work` as the call `cancellation` cancels, in a context of this module for the tests of
+    /// a crate that defines no context of its own.
+    ///
+    /// It registers that context with [`find_context_cancellation_with`], whose first registration
+    /// in a process stays, so it is not for the tests of a crate that registers a context of its
+    /// own.
+    pub fn on_call<F: Future>(
+        cancellation: &Cancellation,
+        work: F,
+    ) -> impl Future<Output = F::Output> {
+        register_call();
+        LORE_CONTEXT.scope(Arc::new(Call(cancellation.clone())), work)
+    }
+
+    /// [`cancelled_at_its_first_wait_in`] the context of [`on_call`], which it registers as
+    /// [`on_call`] does.
+    pub fn cancelled_at_its_first_wait<F: Future>(
+        work: F,
+    ) -> impl Future<Output = (F::Output, Vec<&'static Location<'static>>)> {
+        register_call();
+        cancelled_at_its_first_wait_in(|cancellation| Arc::new(Call(cancellation)), work)
+    }
+
+    /// Runs `work` in the context `context` makes from the call's own cancellation, with a sweep
+    /// that cancels it at its first check or wait that waits, and returns its output with where the
+    /// sweep counted a check or wait. It panics where `work` runs past ten seconds.
+    ///
+    /// The context's type must be the one registered with [`find_context_cancellation_with`], or
+    /// the sweep counts nothing and nothing cancels `work`.
+    pub async fn cancelled_at_its_first_wait_in<C: Any + Send + Sync, F: Future>(
+        context: impl FnOnce(Cancellation) -> Arc<C>,
+        work: F,
+    ) -> (F::Output, Vec<&'static Location<'static>>) {
+        let cancellation = Cancellation::new();
+        let sweep = start_sweep(&cancellation, 1);
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            LORE_CONTEXT.scope(context(cancellation), work),
+        )
+        .await
+        .expect("the cancel ends the wait");
+        end_sweep(&sweep);
+        (output, sweep.sites())
+    }
+
+    /// Registers [`Call`] as the context that carries a call's cancellation.
+    fn register_call() {
+        find_context_cancellation_with(|context| {
+            context.downcast_ref::<Call>().map(|call| &call.0)
+        });
+    }
 
     /// Counts every check and every cancellable wait of the calls whose cancellation descends from
     /// `within`, and at the `stop_at`th calls `at_stop` with the cancellation of the call it

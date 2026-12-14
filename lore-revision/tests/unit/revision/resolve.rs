@@ -3,8 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lore_base::cancellation::test_util::end_sweep;
-use lore_base::cancellation::test_util::start_sweep;
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait_in;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::BranchId;
 use lore_base::types::Hash;
@@ -339,18 +338,15 @@ async fn a_cancelled_lookup_of_a_moved_latest_fails_as_cancelled() {
 async fn a_search_by_number_cancelled_on_the_remote_latest_does_not_search_the_local_latest() {
     let branch = BranchId::from([7; 16]);
     let (repository, _remote, _local_latest) = latests_the_walk_cannot_compare(branch).await;
-    let cancellation = Cancellation::new();
-    let sweep = start_sweep(&cancellation, 1);
 
     let lookup = resolve_boxed(
         repository,
         format!("{branch}@2"),
         ResolveSearchLocation::RemoteOrLocal,
     );
-    let resolved = LORE_CONTEXT.scope(cancelled_by(cancellation), lookup).await;
-    end_sweep(&sweep);
+    let (resolved, sites) = cancelled_at_its_first_wait_in(cancelled_by, lookup).await;
 
     let err = resolved.expect_err("the lookup is cancelled");
     assert!(err.is_cancelled(), "{err:?}");
-    assert_eq!(sweep.sites().len(), 1, "the lookup checks no further");
+    assert_eq!(sites.len(), 1, "the lookup checks no further");
 }

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic;
 
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
 use lore_storage::FlushOptions;
 use lore_storage::Hash;
 use lore_storage::Partition;
@@ -2368,7 +2369,7 @@ async fn a_cancel_stops_an_opening_claim_waiting_for_the_flock() {
         .expect("another process takes the flock");
 
     let immutable = make_in_memory_immutable().await;
-    let (opened, sites) = super::store_lock::cancelled_at_its_first_wait(LocalMutableStore::new(
+    let (opened, sites) = cancelled_at_its_first_wait(LocalMutableStore::new(
         Some(dir.to_path_buf()),
         MutableStoreSettings::default(),
         immutable.clone(),
@@ -2414,8 +2415,7 @@ async fn a_cancel_stops_a_span_claim_waiting_for_the_flock() {
         .await
         .expect("another process takes the flock");
 
-    let (claimed, sites) =
-        super::store_lock::cancelled_at_its_first_wait(store.clone().hold_for_command()).await;
+    let (claimed, sites) = cancelled_at_its_first_wait(store.clone().hold_for_command()).await;
     assert!(matches!(claimed, Err(StoreError::Cancelled(_))));
     assert!(
         matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),

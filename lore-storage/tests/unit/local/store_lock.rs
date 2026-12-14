@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
 use lore_base::fs::lock::FSLock;
 use lore_base::test_util::TempDir;
 use lore_storage::local::store_lock::*;
@@ -2144,32 +2145,6 @@ async fn a_lock_without_state_leaves_a_deleted_store_directory_to_the_store_to_r
         .await
         .expect("recreates the directory");
     assert!(recreated.is_stale(), "the store reloads");
-}
-
-/// The context of a call that `0` cancels, for the acquisitions a cancel stops.
-struct Call(lore_base::cancellation::Cancellation);
-
-/// Runs `work` as the call `cancellation` cancels, with a sweep that cancels it at its first check
-/// or wait that waits, and answers its output, bounded by ten seconds, with where the sweep counted
-/// a check or wait.
-pub(crate) async fn cancelled_at_its_first_wait<F: Future>(
-    work: F,
-) -> (F::Output, Vec<&'static std::panic::Location<'static>>) {
-    use lore_base::cancellation::test_util;
-
-    lore_base::cancellation::find_context_cancellation_with(|context| {
-        context.downcast_ref::<Call>().map(|call| &call.0)
-    });
-    let cancellation = lore_base::cancellation::Cancellation::new();
-    let sweep = test_util::start_sweep(&cancellation, 1);
-    let output = tokio::time::timeout(
-        Duration::from_secs(10),
-        lore_base::runtime::LORE_CONTEXT.scope(Arc::new(Call(cancellation)), work),
-    )
-    .await
-    .expect("the cancel ends the wait");
-    test_util::end_sweep(&sweep);
-    (output, sweep.sites())
 }
 
 /// Whether `acquired` is the cancel of [`StoreLock::acquire_unless_cancelled`], made at a wait of
