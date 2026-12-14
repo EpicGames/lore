@@ -15,6 +15,8 @@ pub enum PushStep {
     /// A fast-forward merge has diffed the pushed revision against the latest and not yet
     /// applied the diff.
     MergeDiffed,
+    /// A push is about to store the pushed revision as the latest.
+    StoringLatest,
 }
 
 /// Where a held task reports each step it reaches, and what it waits for to go on.
