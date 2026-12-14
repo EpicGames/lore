@@ -22,18 +22,25 @@ from error_types import (
 )
 from link_helpers import (
     DEFAULT_LINK_MOUNT,
+    DEFAULT_LINKED_FILE,
     DEFAULT_PARENT_FILE,
+    MAPPED_FOO,
     SAME_SIZE_LINK_FILES,
     add_a_link,
     assert_mount_exposes,
     assert_nothing_staged,
+    assert_refused_as_not_linked,
     assert_scan_matches_linked_files_by_time,
+    commit_through_mount,
     delete_commit_push,
     error_line,
+    files_and_links,
     link_entry,
     link_pin,
     link_pin_at,
+    make_mapped_parent,
     make_parent_with_link,
+    make_parent_with_links,
     make_parent_with_pin_move,
     make_parent_with_remount,
     make_repo,
@@ -1383,6 +1390,134 @@ def test_link_update_refused_for_a_local_change_leaves_the_bits(new_lore_repo):
     parent_repo.link_update(DEFAULT_LINK_MOUNT, pin=pin_two)
     mode = os.stat(tool).st_mode
     assert mode & stat.S_IXUSR, f"{mode:o}"
+
+
+LINKED_A = {"a1.txt": "a1\n", "keep/k.txt": "k\n", "sub/a2.txt": "a2\n"}
+LINKED_B = {"b1.txt": "b1\n", "sub/b2.txt": "b2\n"}
+
+
+def parent_and_another_repository(new_lore_repo, shape: str) -> tuple[Lore, str, Lore]:
+    """Returns (parent, mount, other): the parent mounts a repository holding `LINKED_A` at `mount`
+    as `shape` says, and links `other`, a repository of two pushed revisions, at `vendor/b` unless
+    `shape` is "not linked"."""
+    other_files = {"b1.txt": "b1\n"} if shape == "subfolder without sub" else LINKED_B
+    other = make_repo(new_lore_repo, other_files)
+    push_revision(other, "Second revision", {"b3.txt": "b3\n"})
+    if shape == "mounted twice":
+        parent, _linked = make_mapped_parent(new_lore_repo)
+        mount = MAPPED_FOO
+    else:
+        source_path = "/sub" if shape.startswith("subfolder") else "/"
+        parent, _linked = make_parent_with_links(
+            new_lore_repo, {"vendor/a": LINKED_A}, source_path=source_path
+        )
+        mount = "vendor/a"
+    if shape != "not linked":
+        add_a_link(parent, other, link_path="vendor/b")
+    return parent, mount, other
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("shape", "pin_form"),
+    [
+        ("root", "{}"),
+        ("not linked", "{}"),
+        ("root", "main@{}"),
+        ("root", "{}~1"),
+        ("subfolder with sub", "{}"),
+        ("subfolder without sub", "{}"),
+        ("mounted twice", "{}"),
+    ],
+    ids=[
+        "linked",
+        "not linked",
+        "on a branch",
+        "parent revision",
+        "subfolder the other holds",
+        "subfolder the other lacks",
+        "mounted twice",
+    ],
+)
+def test_link_update_refuses_a_revision_of_another_repository(
+    new_lore_repo, shape, pin_form
+):
+    """A pin naming a revision of another repository is refused before the update changes
+    anything, at every mount of the linked repository."""
+    parent, mount, other = parent_and_another_repository(new_lore_repo, shape)
+    before = files_and_links(parent)
+
+    with pytest.raises(RevisionNotFound) as refused:
+        parent.link_update(mount, pin=pin_form.format(other.branch_info().local_latest))
+
+    assert_refused_as_not_linked(parent, refused, before)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "case", ["new link", "disable branching", "mounted", "created branch"]
+)
+def test_link_add_refuses_a_revision_of_another_repository(new_lore_repo, case):
+    """`link add --pin` naming a revision of another repository adds no link, whether the link
+    follows branches or not, the parent mounts the repository already, or the pin names the
+    branch the add would create."""
+    parent, (other,) = make_parent_with_links(new_lore_repo, {"vendor/b": LINKED_B})
+    linked = make_repo(new_lore_repo, LINKED_A)
+    pin = other.branch_info().local_latest
+    if case == "mounted":
+        add_a_link(parent, linked, link_path="vendor/a0")
+    if case == "created branch":
+        parent.branch_create("feature")
+        pin = f"feature@{pin}"
+    before = files_and_links(parent)
+
+    with pytest.raises(RevisionNotFound) as refused:
+        parent.link_add(
+            "vendor/a",
+            linked.get_id(),
+            "/sub" if case == "mounted" else "/",
+            pin=pin,
+            disable_branching=case == "disable branching",
+        )
+
+    assert_refused_as_not_linked(parent, refused, before)
+    assert not parent.path_exists("vendor/a")
+
+
+@pytest.mark.smoke
+def test_link_update_takes_an_unpushed_revision_of_the_linked_repository(new_lore_repo):
+    """Revisions committed through the mount, never pushed and dropped by a forced update, can be
+    pinned again, whether their history reaches a pushed revision or the revision the link pins."""
+    parent, link_repo = make_parent_with_link(new_lore_repo)
+    link_repo.clone().write_commit_push(
+        "Move linked main", {"linked.txt": "upstream\n"}
+    )
+    commit_through_mount(parent, {"linked.txt": "first\n"})
+    first = link_pin_at(parent, DEFAULT_LINK_MOUNT)
+    commit_through_mount(parent, {"linked.txt": "second\n"})
+    second = link_pin_at(parent, DEFAULT_LINK_MOUNT)
+    parent.link_update(DEFAULT_LINK_MOUNT, force=True)
+    parent.commit("Take the remote latest")
+
+    for pin, content in ((first, "first\n"), (second, "second\n")):
+        parent.link_update(DEFAULT_LINK_MOUNT, pin=pin)
+        parent.commit(f"Pin {content.strip()}")
+
+        assert link_pin_at(parent, DEFAULT_LINK_MOUNT) == pin
+        assert read_text(parent, DEFAULT_LINKED_FILE) == content
+
+
+@pytest.mark.smoke
+def test_link_update_local_takes_a_pushed_revision_not_held_locally(new_lore_repo):
+    """With `--local`, a pin naming a revision of the linked repository that its remote holds and
+    the instance has never fetched is taken."""
+    parent, link_repo = make_parent_with_link(new_lore_repo)
+    pushed = push_revision(link_repo, "Move linked main", {"linked.txt": "pushed\n"})
+
+    parent.link_update(DEFAULT_LINK_MOUNT, pin=pushed, local=True)
+
+    assert link_pin_at(parent, DEFAULT_LINK_MOUNT) == pushed
+    assert read_text(parent, DEFAULT_LINKED_FILE) == "pushed\n"
 
 
 @pytest.mark.smoke

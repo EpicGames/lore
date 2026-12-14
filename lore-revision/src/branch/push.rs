@@ -732,23 +732,15 @@ async fn check_pins_on_remote(
     for revisions in linked.chunk_by(|left, right| left.0 == right.0) {
         let repository_id = revisions[0].0;
         let link_repository = repository.to_link_context(repository_id).await;
-        let session = immutable::pooled_session(
+        let queried = query_revisions_on_remote(
             &link_repository,
-            execution_context().globals().correlation_id.as_str(),
+            revisions.iter().map(|&(_, signature)| signature),
+            max_query_batch,
         )
         .await
         .forward_with::<PushError, _>(|| {
-            format!("opening a storage session on linked repository {repository_id}")
+            format!("querying linked repository {repository_id} for the revisions linked")
         })?;
-        let addresses = revisions
-            .iter()
-            .map(|&(_, signature)| Address::zero_context_hash(signature))
-            .collect();
-        let queried = push_query(session, addresses, max_query_batch, &PushStats::new(false))
-            .await
-            .forward_with::<PushError, _>(|| {
-                format!("querying linked repository {repository_id} for the revisions linked")
-            })?;
         if let Some(missing) = absent_linked_revision(&queried) {
             return Err(PushError::from(RevisionNotFound {
                 revision: format!("{repository_id}@{missing}"),
@@ -756,6 +748,33 @@ async fn check_pins_on_remote(
         }
     }
     Ok(())
+}
+
+/// The remote's answer for which of `revisions` the repository of `repository` holds, asked
+/// through the storage sessions of that context in queries of `max_query_batch`.
+pub(crate) async fn query_revisions_on_remote(
+    repository: &Arc<RepositoryContext>,
+    revisions: impl IntoIterator<Item = Hash>,
+    max_query_batch: Option<usize>,
+) -> Result<PushQueryResult, PushError> {
+    let repository_id = repository.id;
+    let session = immutable::pooled_session(
+        repository,
+        execution_context().globals().correlation_id.as_str(),
+    )
+    .await
+    .forward_with::<PushError, _>(|| {
+        format!("opening a storage session on repository {repository_id}")
+    })?;
+    let addresses = revisions
+        .into_iter()
+        .map(Address::zero_context_hash)
+        .collect();
+    push_query(session, addresses, max_query_batch, &PushStats::new(false))
+        .await
+        .forward_with::<PushError, _>(|| {
+            format!("querying repository {repository_id} for revisions")
+        })
 }
 
 /// A linked revision the remote's answer `queried` says it doesn't hold as one, at the address of a

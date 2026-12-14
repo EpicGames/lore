@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 import pytest
 from error_types import (
+    REVISION_NOT_FOUND,
     BranchAlreadyExistsError,
     OverlappingLinkError,
     UnresolvedConflictError,
@@ -18,17 +19,16 @@ from lore_parsers import parse_jsonl, parse_status_json, parse_status_summary_js
 from test_utils import (
     assert_verifies,
     current_revision,
+    has_staged_anchor,
     link_entries,
     read_text,
     registered_links,
     source_paths_by_link_path,
     staged_revision,
-    has_staged_anchor,
     status_paths,
     unstaged_entries,
     working_tree_files,
 )
-
 from thin_client import NODE_TYPE_LINK, revision_diff, wire_identity
 
 from lore import Lore
@@ -62,6 +62,26 @@ def assert_nothing_staged(repo: Lore, message: str = "nothing may be staged"):
     """`repo` stages nothing, failing with `message` otherwise."""
     staged = parse_status_json(repo.status(json=True))
     assert staged == [], f"{message}, got {staged}"
+
+
+def files_and_links(repo: Lore) -> tuple[dict[str, str], list[dict]]:
+    """Every file `repo`'s working tree holds, with its content, and every link it lists."""
+    files = {path: read_text(repo, path) for path in working_tree_files(repo)}
+    return files, link_entries(repo)
+
+
+def assert_refused_as_not_linked(
+    repo: Lore,
+    refused: pytest.ExceptionInfo,
+    before: tuple[dict[str, str], list[dict]],
+):
+    """`refused` refuses a revision that is not one of the linked repository's, and `repo` holds
+    the files and links it did `before`, stages nothing and scans clean."""
+    assert refused.value.returncode == REVISION_NOT_FOUND, refused.value
+    assert files_and_links(repo) == before
+    assert_nothing_staged(repo)
+    scanned = parse_status_json(repo.status(json=True, scan=True))
+    assert scanned == [], scanned
 
 
 def make_repo_renumbering_folder(

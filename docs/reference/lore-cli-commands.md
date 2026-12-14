@@ -2360,8 +2360,8 @@ Link to the given point in the repository and subpath from the given repository
 
 ###### **Options:**
 
-* `--pin <pin>` — Branch or specific revision to pin the link to, defaulting to latest on the main branch, or to the
-  revision the other mounts of the repository pin
+* `--pin <pin>` — A branch or revision of the linked repository to pin the link to, defaulting to latest on the main
+  branch, or to the revision the other mounts of the repository pin
 * `--disable-branching` — Disable automatic branch creation in the linked repository
 
 ## `lore link remove`
@@ -2386,7 +2386,8 @@ Update every mount of the linked repository to a new pin
 
 ###### **Options:**
 
-* `--pin <pin>` — Branch or specific revision to pin the link to, defaulting to latest on the current branch
+* `--pin <pin>` — A branch or revision of the linked repository to pin the link to, defaulting to latest on the
+  current branch
 
 ## `lore link list`
 

@@ -52,8 +52,8 @@ pub struct LinkAddArgs {
     #[clap(value_name = "source_path")]
     source_path: String,
 
-    /// Branch or specific revision to pin the link to, defaulting to latest on the main branch, or
-    /// to the revision the other mounts of the repository pin
+    /// A branch or revision of the linked repository to pin the link to, defaulting to latest on
+    /// the main branch, or to the revision the other mounts of the repository pin
     #[clap(long, value_name = "pin")]
     pin: Option<String>,
 
@@ -75,7 +75,8 @@ pub struct LinkUpdateArgs {
     #[clap(value_name = "link_path")]
     link_path: String,
 
-    /// Branch or specific revision to pin the link to, defaulting to latest on the current branch
+    /// A branch or revision of the linked repository to pin the link to, defaulting to latest on
+    /// the current branch
     #[clap(long, value_name = "pin")]
     pin: Option<String>,
 }

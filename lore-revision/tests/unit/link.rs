@@ -2292,3 +2292,249 @@ fn followed_pins_are_one_per_repository_and_none_where_rows_disagree() {
         ])
     );
 }
+
+/// Remote storage holding the revisions `held`, which it answers a query for as full matches and
+/// every other as not found, or refusing every query with `refusal`. It counts the addresses it is
+/// asked about.
+#[derive(Default)]
+struct HoldingStorage {
+    held: Vec<Hash>,
+    refusal: Option<lore_transport::ProtocolError>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl lore_transport::Storage for HoldingStorage {
+    async fn session_start(
+        &self,
+        _: lore_base::types::Partition,
+        _: &str,
+    ) -> Result<u32, lore_transport::ProtocolError> {
+        Ok(1)
+    }
+
+    async fn session_stop(&self, _: u32) -> Result<(), lore_transport::ProtocolError> {
+        Ok(())
+    }
+
+    async fn get(
+        &self,
+        _: u32,
+        _: &Address,
+    ) -> Result<(lore_base::types::Fragment, bytes::Bytes), lore_transport::ProtocolError> {
+        Err(lore_transport::ProtocolError::internal(
+            "the holding remote serves no gets",
+        ))
+    }
+
+    async fn put(
+        &self,
+        _: u32,
+        _: Address,
+        _: lore_base::types::Fragment,
+        _: Option<bytes::Bytes>,
+    ) -> Result<(), lore_transport::ProtocolError> {
+        Err(lore_transport::ProtocolError::internal(
+            "the holding remote takes no puts",
+        ))
+    }
+
+    async fn query(
+        &self,
+        _: u32,
+        addresses: &[Address],
+    ) -> Result<bytes::Bytes, lore_transport::ProtocolError> {
+        use lore_transport::quic::storage_service::QueryStatus;
+        self.asked
+            .fetch_add(addresses.len(), std::sync::atomic::Ordering::SeqCst);
+        if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
+        }
+        Ok(addresses
+            .iter()
+            .map(|address| {
+                if self.held.contains(&address.hash) {
+                    QueryStatus::ExistFullMatch as u8
+                } else {
+                    QueryStatus::NotFound as u8
+                }
+            })
+            .collect())
+    }
+
+    async fn verify(
+        &self,
+        _: u32,
+        _: &Address,
+        _: bool,
+    ) -> Result<lore_base::types::VerifyResult, lore_transport::ProtocolError> {
+        Err(lore_transport::ProtocolError::internal(
+            "the holding remote verifies nothing",
+        ))
+    }
+
+    async fn copy(
+        &self,
+        _: u32,
+        _: lore_base::types::Partition,
+        _: Address,
+        _: Context,
+    ) -> Result<(), lore_transport::ProtocolError> {
+        Err(lore_transport::ProtocolError::internal(
+            "the holding remote copies nothing",
+        ))
+    }
+}
+
+/// Whether `revision` is a revision of a repository whose local store holds a line of `count`
+/// revisions, oldest first, where the mounts pin `held(line)` and the remote holds `storage(line)`,
+/// with the line and the addresses the remote was asked about.
+async fn revision_of_a_line(
+    count: u64,
+    revision: impl FnOnce(&[Hash]) -> Hash,
+    held: impl FnOnce(&[Hash]) -> Vec<Hash>,
+    storage: impl FnOnce(&[Hash]) -> HoldingStorage,
+) -> (Result<bool, LinkError>, usize) {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let stores = crate::paged_remote::client_stores().await;
+            let line = crate::branch::write_line(&stores.writer, Hash::default(), 1, count).await;
+            let storage = Arc::new(storage(&line));
+            let link = crate::paged_remote::client_on_storage(
+                &stores,
+                Arc::new(crate::paged_remote::PagedRemote::new(
+                    BranchId::default(),
+                    Hash::default(),
+                )),
+                vec![storage.clone()],
+            );
+
+            let answer = is_revision_of(&link, revision(&line), &held(&line)).await;
+
+            (
+                answer,
+                storage.asked.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        })
+        .await
+}
+
+/// A revision a mount pins is the linked repository's even where the remote doesn't hold it.
+#[tokio::test]
+async fn a_revision_a_mount_pins_is_the_linked_repositorys() {
+    let (answer, asked) = revision_of_a_line(
+        1,
+        |line| line[0],
+        |line| vec![line[0]],
+        |_| HoldingStorage::default(),
+    )
+    .await;
+
+    assert!(answer.expect("the remote answers"));
+    assert_eq!(asked, 1);
+}
+
+/// A revision the linked repository's remote holds is one of its own.
+#[tokio::test]
+async fn a_revision_the_remote_holds_is_the_linked_repositorys() {
+    let (answer, asked) = revision_of_a_line(
+        2,
+        |line| line[1],
+        |_| Vec::new(),
+        |line| HoldingStorage {
+            held: line.to_vec(),
+            ..HoldingStorage::default()
+        },
+    )
+    .await;
+
+    assert!(answer.expect("the remote answers"));
+    assert_eq!(asked, 1);
+}
+
+/// A local revision whose history reaches a pinned revision, or one the remote holds, is the
+/// linked repository's.
+#[tokio::test]
+async fn a_local_revision_built_on_the_linked_repository_is_its_own() {
+    let (on_a_pin, _) = revision_of_a_line(
+        3,
+        |line| line[2],
+        |line| vec![line[0]],
+        |_| HoldingStorage::default(),
+    )
+    .await;
+    let (on_the_remote, _) = revision_of_a_line(
+        3,
+        |line| line[2],
+        |_| Vec::new(),
+        |line| HoldingStorage {
+            held: vec![line[0]],
+            ..HoldingStorage::default()
+        },
+    )
+    .await;
+
+    assert!(on_a_pin.expect("the history reaches the pin"));
+    assert!(on_the_remote.expect("the remote answers"));
+}
+
+/// A revision in the local store that neither the remote holds nor whose history reaches a
+/// revision of the linked repository is another repository's.
+#[tokio::test]
+async fn a_local_revision_of_another_repository_is_not_the_linked_repositorys() {
+    let (answer, asked) = revision_of_a_line(
+        3,
+        |line| line[2],
+        |_| vec![Hash::from([7; 32])],
+        |_| HoldingStorage::default(),
+    )
+    .await;
+
+    assert!(!answer.expect("the remote answers"));
+    assert_eq!(
+        asked, 3,
+        "the revision, then its two ancestors in one query"
+    );
+}
+
+/// The history is followed back no further than its bound, so a revision of the linked
+/// repository past it is not reached.
+#[tokio::test]
+async fn the_history_is_followed_no_further_than_its_bound() {
+    let length = lore_revision::branch::MAX_DIVERGENT_HISTORY_LENGTH as u64 + 2;
+    let (answer, asked) = revision_of_a_line(
+        length,
+        |line| line[line.len() - 1],
+        |line| vec![line[0]],
+        |line| HoldingStorage {
+            held: vec![line[0]],
+            ..HoldingStorage::default()
+        },
+    )
+    .await;
+
+    assert!(!answer.expect("the remote answers"));
+    assert_eq!(
+        asked,
+        1 + lore_revision::branch::MAX_DIVERGENT_HISTORY_LENGTH
+    );
+}
+
+/// The remote's refusal of the caller is returned as it is, even for a revision a mount pins.
+#[tokio::test]
+async fn the_remotes_refusal_is_returned() {
+    let (answer, _) = revision_of_a_line(
+        1,
+        |line| line[0],
+        |line| vec![line[0]],
+        |_| HoldingStorage {
+            refusal: Some(lore_transport::ProtocolError::from(
+                lore_base::error::NotAuthorized,
+            )),
+            ..HoldingStorage::default()
+        },
+    )
+    .await;
+
+    assert!(answer.expect_err("the remote refuses").is_not_authorized());
+}

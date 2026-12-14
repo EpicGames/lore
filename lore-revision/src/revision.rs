@@ -3618,7 +3618,7 @@ async fn recorded_branch(
 /// share. Naming a branch is what picks that revision's other side, and it is
 /// answered from the branch's own metadata, so it is taken first and costs no
 /// read of the revision.
-async fn resolved_branch(
+pub(crate) async fn resolved_branch(
     repository: Arc<RepositoryContext>,
     revision: Hash,
     named: Option<(BranchId, Hash)>,

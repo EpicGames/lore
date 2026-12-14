@@ -52,6 +52,7 @@ use crate::revision::sync;
 use crate::revision::sync::SyncOptions;
 use crate::revision::sync::SyncVerifyArgs;
 use crate::revision::sync::sync_verify_filesystem;
+use crate::runtime::CancellationCheck;
 use crate::stage;
 use crate::state;
 use crate::state::Clear;
@@ -1614,25 +1615,113 @@ pub(crate) async fn current_or_staged_state(
     Ok((staged.unwrap_or(current), branch))
 }
 
+/// The revision `pin` names in `link`, the repository linked at `path`, and the branch it is taken
+/// on. Refuses a revision that is not one of the linked repository's
+/// ([`is_revision_of`]), `held` being the pins of its mounts.
 pub async fn resolve_pin(
     link: Arc<RepositoryContext>,
     pin: String,
+    path: &RelativePath,
+    held: &[Hash],
 ) -> Result<(Hash, Context), LinkError> {
-    let resolved = revision::resolve_in_branch(
+    let (pin_signature, named_branch) = revision::resolve_revision(
         link.clone(),
         pin,
+        revision::ImpliedBranch::Current,
         execution_context().globals().search_location(),
     )
     .await
-    .forward::<LinkError>("Invalid pin specified")?;
+    .forward::<LinkError>("Invalid pin specified")
+    .forward_with::<LinkError, _>(|| unreachable(link.id))?;
+
+    refuse_revision_of_another(&link, pin_signature, path, held).await?;
 
     // A caller that tracks a branch of its own overrides the branch pinned here.
-    let pin_signature = resolved.revision;
-    let pin_branch = resolved.branch;
+    let pin_branch = revision::resolved_branch(link.clone(), pin_signature, named_branch)
+        .await
+        .forward::<LinkError>("Invalid pin specified")
+        .forward_with::<LinkError, _>(|| unreachable(link.id))?;
 
     lore_debug!("Resolved link pin with revision {pin_signature} on branch {pin_branch}");
 
     Ok((pin_signature, pin_branch))
+}
+
+/// Fails with `RevisionNotFound`, naming `revision` and `path` alone, unless `revision` is a
+/// revision of `link`, the repository linked at `path` ([`is_revision_of`]).
+pub(crate) async fn refuse_revision_of_another(
+    link: &Arc<RepositoryContext>,
+    revision: Hash,
+    path: &RelativePath,
+    held: &[Hash],
+) -> Result<(), LinkError> {
+    if Box::pin(is_revision_of(link, revision, held)).await? {
+        return Ok(());
+    }
+    Err(RevisionNotFound {
+        revision: format!("{revision} in the repository linked at '{path}'"),
+    }
+    .into())
+}
+
+/// Whether `revision` is a revision of `link`'s repository: one its remote holds, one of `held`,
+/// or a local revision whose history, read from the local store alone and at most
+/// [`branch::MAX_DIVERGENT_HISTORY_LENGTH`] revisions back, reaches one of those. The remote is
+/// asked first, so a caller it refuses is refused even for a pinned revision, and its partition
+/// answers only for its own repository's revisions.
+#[lore_macro::test_pub]
+async fn is_revision_of(
+    link: &Arc<RepositoryContext>,
+    revision: Hash,
+    held: &[Hash],
+) -> Result<bool, LinkError> {
+    let remote_holds_any = async |revisions: Vec<Hash>| -> Result<bool, LinkError> {
+        if revisions.is_empty() {
+            return Ok(false);
+        }
+        let remote = link
+            .remote()
+            .await
+            .forward_with::<LinkError, _>(|| unreachable(link.id))?;
+        let queried = branch::push::query_revisions_on_remote(
+            link,
+            revisions,
+            remote.environment.max_query_batch(),
+        )
+        .await
+        .forward_any_with::<LinkError, _>(|| unreachable(link.id))?;
+        Ok(!queried.present.is_empty())
+    };
+    if remote_holds_any(vec![revision]).await? || held.contains(&revision) {
+        return Ok(true);
+    }
+
+    let local = link.to_local_link_context(link.id);
+    let mut ancestors = Vec::new();
+    let mut next = revision;
+    let cancellation = CancellationCheck::current();
+    while ancestors.len() < branch::MAX_DIVERGENT_HISTORY_LENGTH {
+        cancellation.check()?;
+        let state = match State::deserialize(local.clone(), next).await {
+            Ok(state) => state,
+            Err(err) if err.is_cancelled() => {
+                return Err(err).forward_any::<LinkError>("reading the history of a pin");
+            }
+            Err(err) => {
+                lore_debug!("Stopped reading the history of {next}: {err}");
+                break;
+            }
+        };
+        next = state.parent_self();
+        if next.is_zero() {
+            break;
+        }
+        if held.contains(&next) {
+            return Ok(true);
+        }
+        ancestors.push(next);
+    }
+    remote_holds_any(ancestors).await
 }
 
 /// The subtree a link exposes once a change to it lands.
@@ -3384,20 +3473,27 @@ async fn realize_link_pin_diff(
 
 /// Realizes each of `pins`, a pin move of the linked repository its context names, verifying the
 /// working tree at every mount before it writes to any, so a local modification at one leaves
-/// every mount as it was. Where the provider holds its state, serves each link at its new pin
-/// instead ([`serve_resolved_link_pin`]).
+/// every mount as it was.
 pub(crate) async fn realize_resolved_link_pins_in_operation(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
 ) -> Result<(), LinkError> {
+    let verified = verify_resolved_link_pins(operation, pins).await?;
+    apply_verified_link_pins(operation, repository, pins, verified).await
+}
+
+/// The changes that realize each of `pins` in the working tree, verified against it at every
+/// mount. Of the working tree this writes only the executable bit of a file already holding its
+/// new content. Where the provider holds its state, there is nothing to verify.
+pub(crate) async fn verify_resolved_link_pins(
+    operation: &Arc<InstanceOperationImpl>,
+    pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
+) -> Result<Vec<VerifiedChanges>, LinkError> {
     if operation.holds_state() {
-        for (_, pin) in pins {
-            serve_resolved_link_pin(operation, pin).await?;
-        }
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let verified = futures::future::try_join_all(pins.iter().map(async |(link_context, pin)| {
+    futures::future::try_join_all(pins.iter().map(async |(link_context, pin)| {
         let diff = link_pin_diff(link_context, pin).await?;
         verify_link_pin_diff(
             operation,
@@ -3408,7 +3504,24 @@ pub(crate) async fn realize_resolved_link_pins_in_operation(
         )
         .await
     }))
-    .await?;
+    .await
+}
+
+/// Realizes `pins` with `verified`, the changes [`verify_resolved_link_pins`] verified, in the
+/// working tree. Where the provider holds its state, serves each link at its new pin instead
+/// ([`serve_resolved_link_pin`]).
+pub(crate) async fn apply_verified_link_pins(
+    operation: &Arc<InstanceOperationImpl>,
+    repository: Arc<RepositoryContext>,
+    pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
+    verified: Vec<VerifiedChanges>,
+) -> Result<(), LinkError> {
+    if operation.holds_state() {
+        for (_, pin) in pins {
+            serve_resolved_link_pin(operation, pin).await?;
+        }
+        return Ok(());
+    }
     futures::future::try_join_all(
         verified
             .into_iter()

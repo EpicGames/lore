@@ -2694,7 +2694,9 @@ the parent, not whether the pin moves on its own. Two modes:
 Either way, the parent revision pins a specific revision of the linked content.
 Updating the link to a different revision is an explicit `link update` operation that
 produces a new parent revision; the previous parent revision still pins the previous
-linked revision.
+linked revision. The revision pinned must be one of the linked repository's: one its remote
+holds, or a local revision built on one or on the revision the link pins. `link update` and
+`link add` refuse any other before they change anything.
 
 A parent may link one repository at several paths, each mount exposing another folder of
 it. The mounts share one pin, branch and flags:

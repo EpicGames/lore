@@ -121,18 +121,20 @@ pub async fn add(
     let inner_state = chain.innermost.state.clone();
     let remainder_path = chain.remainder_path.clone();
 
-    let mounted = inner_state
+    let rows: Vec<_> = inner_state
         .link_list(inner_repository.clone())
         .await
         .forward::<LinkError>("Failed reading the link registry")?
         .into_iter()
-        .find(|row| row.repository() == link.id);
+        .filter(|row| row.repository() == link.id)
+        .collect();
+    let held: Vec<_> = rows.iter().map(|row| row.signature()).collect();
+    let mounted = rows.first().copied();
 
     let resolve_pin = async |pin: Option<String>| match pin {
-        Some(pin) => link::resolve_pin(link.clone(), pin)
+        Some(pin) => link::resolve_pin(link.clone(), pin, &link_path, &held)
             .await
-            .map(Some)
-            .forward_with::<LinkError, _>(|| link::unreachable(link.id)),
+            .map(Some),
         None => Ok(None),
     };
     let (link_revision, base_branch, branching) = if let Some(row) = mounted {
@@ -140,6 +142,8 @@ pub async fn add(
             &link,
             row,
             pin,
+            &link_path,
+            &held,
             disable_branching,
             chain.owner_branch(current_branch),
         )
@@ -167,9 +171,16 @@ pub async fn add(
             let (parent_latest, parent) = default_branch_latest(&link, &link_remote).await?;
             let pinned = match pinned {
                 Err(err) if err.is_revision_not_found() => Some(
-                    pin_on_created_branch(&repository, &link, current_branch, parent, pin)
-                        .await?
-                        .ok_or(err)?,
+                    pin_on_created_branch(
+                        &repository,
+                        &link,
+                        &link_path,
+                        current_branch,
+                        parent,
+                        pin,
+                    )
+                    .await?
+                    .ok_or(err)?,
                 ),
                 pinned => pinned?,
             };
@@ -716,11 +727,14 @@ async fn create_link_mount(
 
 /// The pin a new mount of a repository the parent already mounts takes, on the branch `row`, one
 /// of its rows, resolves to: the committed revision its mounts are built on. Refuses a `pin`
-/// resolving to another revision, and `disable_branching` where its mounts follow branches.
+/// resolving to another revision, and `disable_branching` where its mounts follow branches. `held`
+/// are the mounts' pins, and the link is added at `link_path`.
 async fn mounted_pin(
     link: &Arc<RepositoryContext>,
     row: LinkReference,
     pin: Option<String>,
+    link_path: &RelativePath,
+    held: &[Hash],
     disable_branching: bool,
     parent_branch: BranchId,
 ) -> Result<(Hash, BranchId), LinkError> {
@@ -738,20 +752,20 @@ async fn mounted_pin(
         .await
         .forward_with::<LinkError, _>(|| link::unreachable(link.id))?
         .committed_revision();
-    if let Some(pin) = pin {
-        let (pinned, _) = link::resolve_pin(link.clone(), pin)
-            .await
-            .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
-        if pinned != revision {
-            return Err(InvalidArguments {
-                reason: format!(
-                    "linked repository {} is already mounted at {revision}; every mount of it \
-                     pins the same revision",
-                    link.id
-                ),
-            }
-            .into());
+    let Some(pin) = pin else {
+        return Ok((revision, row.resolve_branch(parent_branch)));
+    };
+    let held: Vec<_> = held.iter().copied().chain([revision]).collect();
+    let (pinned, _) = link::resolve_pin(link.clone(), pin, link_path, &held).await?;
+    if pinned != revision {
+        return Err(InvalidArguments {
+            reason: format!(
+                "linked repository {} is already mounted at {revision}; every mount of it pins \
+                 the same revision",
+                link.id
+            ),
         }
+        .into());
     }
     Ok((revision, row.resolve_branch(parent_branch)))
 }
@@ -762,6 +776,7 @@ async fn mounted_pin(
 async fn pin_on_created_branch(
     repository: &Arc<RepositoryContext>,
     link: &Arc<RepositoryContext>,
+    link_path: &RelativePath,
     branch: BranchId,
     parent: BranchId,
     pin: Option<String>,
@@ -792,6 +807,7 @@ async fn pin_on_created_branch(
     )
     .await
     .forward_with::<LinkError, _>(|| link::unreachable(link.id))?;
+    link::refuse_revision_of_another(link, revision, link_path, &[]).await?;
     Ok(Some((revision, parent)))
 }
 

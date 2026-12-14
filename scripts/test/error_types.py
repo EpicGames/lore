@@ -94,11 +94,17 @@ ALREADY_EXISTS = 59
 #: The exit status of a command that names a resource the remote doesn't hold.
 NOT_FOUND = 79
 
+#: The exit status of a command that names a revision the repository doesn't hold.
+REVISION_NOT_FOUND = 88
+
 #: The exit status of a command that names a repository the remote doesn't hold.
 REPOSITORY_NOT_FOUND = 89
 
 #: The exit status of an operation the remote or the environment doesn't support.
 NOT_SUPPORTED = 9
+
+#: The exit status of a command the remote refuses for the caller's identity.
+NOT_AUTHENTICATED = 16
 
 #: The exit status of a command the remote refuses for the caller's permissions.
 NOT_AUTHORIZED = 17

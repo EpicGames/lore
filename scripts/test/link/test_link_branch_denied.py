@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 from error_types import (
+    NOT_AUTHENTICATED,
     NOT_AUTHORIZED,
     BranchAlreadyExistsError,
     BranchDivergedError,
@@ -32,8 +33,11 @@ from link_helpers import (
     MountedTwice,
     assert_link_holds,
     assert_mounted_twice_merged,
+    assert_nothing_staged,
     assert_pinned_alike,
+    assert_refused_as_not_linked,
     commit_through_mount,
+    files_and_links,
     link_entry,
     link_pin_at,
     link_tracks,
@@ -126,11 +130,12 @@ class BranchWithoutAccess:
         return self.parent.clone(branch=branch)
 
 
-def branch_made_without_access(
+def links_by_a_caller_refused(
     exchange_env, make_repo, readable: bool = True
-) -> BranchWithoutAccess:
-    """`feature` made and pushed by a caller refused the repository linked at `RESTRICTED`, and,
-    unless `readable`, the one linked at `READABLE`."""
+) -> tuple[Caller, Lore, Lore]:
+    """A caller, from a parent linking `readable` at `READABLE` and `restricted` at `RESTRICTED`,
+    refused the repository linked at `RESTRICTED`, and, unless `readable`, the one linked at
+    `READABLE`. Returns the caller and the two linked repositories."""
     parent, parent_id = created_repository(exchange_env, make_repo)
     granted, granted_id = created_repository(exchange_env, make_repo)
     restricted, restricted_id = created_repository(exchange_env, make_repo)
@@ -146,6 +151,18 @@ def branch_made_without_access(
             exchange_env.provider, [parent_id, granted_id] if readable else [parent_id]
         ),
     )
+    return caller, granted, restricted
+
+
+def branch_made_without_access(
+    exchange_env, make_repo, readable: bool = True
+) -> BranchWithoutAccess:
+    """`feature` made and pushed by a caller refused the repository linked at `RESTRICTED`, and,
+    unless `readable`, the one linked at `READABLE`."""
+    caller, granted, restricted = links_by_a_caller_refused(
+        exchange_env, make_repo, readable
+    )
+    parent = caller.instance
     main_latest = parent.branch_info().local_latest
 
     created = caller.run(parent.branch_create, "feature", json=True)
@@ -732,6 +749,51 @@ def test_link_update_of_a_nested_link_whose_holder_lacks_the_branch_takes_main_t
     assert_link_holds(owner, NESTED, {**SEED, "main.txt": "on main\n"})
     assert sorted(remote_branches_by_name(outer)) == ["feature", "main"]
     assert sorted(remote_branches_by_name(inner)) == ["main"]
+
+
+# A pin of another repository
+
+
+@pytest.mark.smoke
+def test_link_update_refuses_a_pin_of_a_repository_the_caller_is_refused(
+    exchange_env, make_repo
+):
+    """A caller refused one linked repository, pinning another link to a revision of it, is
+    refused as for any revision that is not the linked repository's, and nothing changes."""
+    caller, _readable, restricted = links_by_a_caller_refused(exchange_env, make_repo)
+    before = files_and_links(caller.instance)
+
+    with pytest.raises(LoreException) as refused:
+        caller.run(
+            caller.instance.link_update,
+            READABLE,
+            pin=restricted.branch_info().local_latest,
+        )
+
+    assert_refused_as_not_linked(caller.instance, refused, before)
+
+
+@pytest.mark.smoke
+def test_link_update_to_its_own_pin_by_a_caller_refused_is_refused_as_unauthorized(
+    exchange_env, make_repo
+):
+    """A caller refused the linked repository, pinning the link at the revision it pins already,
+    is refused as unauthorized, and nothing changes."""
+    caller, _readable, _restricted = links_by_a_caller_refused(exchange_env, make_repo)
+    before = files_and_links(caller.instance)
+
+    with pytest.raises(LoreException) as refused:
+        caller.run(
+            caller.instance.link_update,
+            RESTRICTED,
+            pin=link_pin_at(caller.instance, RESTRICTED),
+        )
+
+    assert refused.value.returncode in (NOT_AUTHENTICATED, NOT_AUTHORIZED), (
+        refused.value
+    )
+    assert files_and_links(caller.instance) == before
+    assert_nothing_staged(caller.instance)
 
 
 # Merges by a caller the linked repository refuses

@@ -93,9 +93,8 @@ pub(crate) async fn update(
 
     // If a pin is specified, attempt to resolve it
     let (link_revision, link_branch) = if let Some(pin) = pin {
-        link::resolve_pin(link.clone(), pin)
-            .await
-            .forward_with::<LinkError, _>(unreachable)?
+        let held: Vec<_> = rows.iter().map(|row| row.signature()).collect();
+        link::resolve_pin(link.clone(), pin, &link_path, &held).await?
     } else {
         let read_branch =
             branch::link_read_branch(&inner_repository, &link, &link_reference, owner_branch)
@@ -225,24 +224,29 @@ pub(crate) async fn update(
     // The staged state is stored before the operation that realizes the new pin finalizes: an
     // SWFS instance serves the link from what is stored then (ADR-00042).
     with_operation::<_, LinkError, _>(repository.file_system(), async |operation| {
-        link::realize_resolved_link_pins_in_operation(&operation, repository.clone(), &pins)
-            .await?;
-
-        // Fold nested link revisions up into the top-level state (no-op if flat).
+        let verified = link::verify_resolved_link_pins(&operation, &pins).await?;
         link::propagate_link_chain(&chain, token, link::LinkPinRealize::StateOnly).await?;
-        link::serve_outermost_link(&operation, &chain).await?;
-
         state_staged.reparent_onto(state_current.revision());
-
-        // Serialize the staged state
         let signature = state_staged
             .serialize(repository.clone(), token)
             .await
             .forward::<LinkError>("Failed to serialize state")?;
-
-        crate::instance::store_staged_anchor(&repository, signature)
-            .await
-            .forward::<LinkError>("Failed to serialize anchor")
+        async {
+            link::apply_verified_link_pins(&operation, repository.clone(), &pins, verified)
+                .await?;
+            link::serve_outermost_link(&operation, &chain).await?;
+            crate::instance::store_staged_anchor(&repository, signature)
+                .await
+                .forward::<LinkError>("Failed to serialize anchor")
+        }
+        .await
+        .inspect_err(|_| {
+            for mount_path in &mount_paths {
+                lore_warn!(
+                    "The link at '{mount_path}' may be partly updated and still pins {current_link_revision}. Run `lore reset {mount_path}` to restore it."
+                );
+            }
+        })
     })
     .await?;
 

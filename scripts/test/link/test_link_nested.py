@@ -8,11 +8,14 @@ from error_types import (
     LOCAL_MODIFICATIONS,
     ImproperArgumentsError,
     LocalChanges,
+    RevisionNotFound,
 )
 from link_helpers import (
     add_a_link,
+    assert_refused_as_not_linked,
     build_nested_link_repos_at,
     fail_unless_holds,
+    files_and_links,
     link_pin,
     link_pin_at,
     make_parent_with_link,
@@ -778,6 +781,28 @@ def test_link_update_takes_a_revision_linking_elsewhere(new_lore_repo):
 
     assert link_pin(repo_a, repo_b.get_id()) == repo_b.branch_info().local_latest
     fail_unless_holds(repo_a, "libs/b/c/c.txt", "c\n")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("other", ["third", "outer"])
+def test_link_update_refuses_a_nested_pin_of_another_repository(new_lore_repo, other):
+    """A nested link refuses a pin naming a revision of another repository, a third one or the
+    one holding the link, and nothing changes."""
+    repo_a, repo_b, _repo_c, _outer, nested = build_nested_link_repos_at(
+        new_lore_repo, "outer", "inner"
+    )
+    if other == "third":
+        pinned = make_repo(new_lore_repo, {"d.txt": "d\n"})
+        add_a_link(repo_a, pinned, link_path="d")
+    else:
+        pinned = repo_b
+    before = files_and_links(repo_a)
+
+    with pytest.raises(RevisionNotFound) as refused:
+        repo_a.link_update(nested, pin=pinned.branch_info().local_latest)
+
+    assert_refused_as_not_linked(repo_a, refused, before)
+    fail_unless_holds(repo_a, f"{nested}/c-data/inner.txt", "content from repository C\n")
 
 
 @pytest.mark.smoke
