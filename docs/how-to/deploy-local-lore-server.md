@@ -172,6 +172,8 @@ The binary and Docker paths are mutually exclusive, and each is complete on its 
 
     This is the minimal recommended config for a persistent Lore server: it targets a persistent path for both stores and replaces the ephemeral QUIC certificate with your own.
 
+    Make the store directory writable only by the user the server runs as. Keeping it that way is your responsibility as the operator: the server doesn't check who can write to it. Don't use a directory someone else created or could have written to. Such a directory can hold symbolic links placed there to redirect the server's writes. Use one you created, or one you checked holds nothing but the server's own store.
+
     With the config now defined, start the server and pass in the location of the config directory:
 
     <!-- tabs:start -->

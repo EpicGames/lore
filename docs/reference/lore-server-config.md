@@ -90,6 +90,11 @@ With no config files loaded, the server runs as a self-contained, single-node in
 > [!WARNING]
 > The zero-config store lives under `<temp>/lore-server`, which the OS can clear on reboot — taking every fragment and branch pointer with it. Set an explicit `path` on the local stores for any data that must survive a reboot.
 
+<!-- -->
+
+> [!WARNING]
+> Make each local store directory writable only by the user the server runs as. Keeping it that way is the operator's responsibility: the server doesn't check who can write to it. Don't use a directory someone else created or could have written to. Such a directory can hold symbolic links placed there to redirect the server's writes. Use one you created, or one you checked holds nothing but the server's own store.
+
 ## Server and endpoint settings
 
 The `[server]` table and its sub-tables configure the network endpoints, graceful-shutdown behavior, and the disk space check on the local stores.
