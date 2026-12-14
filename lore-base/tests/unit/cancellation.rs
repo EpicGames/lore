@@ -171,3 +171,41 @@ mod unless_cancelled {
         assert!(matches!(ended, Ok(Err(Cancelled))));
     }
 }
+
+mod sweep {
+    use lore_base::cancellation::test_util::end_sweep;
+    use lore_base::cancellation::test_util::start_sweep;
+    use lore_base::cancellation::test_util::start_sweep_at;
+
+    use super::*;
+
+    /// Checks `call` at two sites, answering whether it is cancelled after each.
+    fn check_twice(call: &Cancellation) -> [bool; 2] {
+        drop(call.cancelled());
+        let first = call.is_cancelled();
+        drop(call.cancelled());
+        [first, call.is_cancelled()]
+    }
+
+    #[test]
+    fn a_sweep_at_a_site_cancels_at_its_first_hit_alone() {
+        let call = Cancellation::new();
+        let counting = start_sweep(&call, 0);
+        check_twice(&call);
+        end_sweep(&counting);
+        let sites = counting.sites();
+        assert_eq!(sites.len(), 2);
+
+        let aimed = start_sweep_at(&call, sites[1]);
+        let cancelled = check_twice(&call.child());
+        let after = check_twice(&call.child());
+        end_sweep(&aimed);
+        assert_eq!(cancelled, [false, true]);
+        assert_eq!(after, [false, false], "the sweep stops once");
+        assert_eq!(aimed.stopped_at(), Some(sites[1]));
+        assert!(
+            !call.is_cancelled(),
+            "the sweep cancels the call it stops alone"
+        );
+    }
+}

@@ -10,10 +10,10 @@
 //! call sees the cancel as in production. After each run the call has delivered the events it
 //! delivers run to its end up to where it stopped, then `COMPLETE` and `END` once each and nothing
 //! after `END`, and the cancelled status exactly where the sweep stopped it. The process carries
-//! on after each stop, with no request to the remote, as the instance is offline: a status with
-//! scan, the same call made again with no token, which reports what it reported before, a stage
-//! and commit of a changed file, a flush, and a close and an open of a storage handle on the
-//! instance each succeed.
+//! on after each stop: a status with scan, the same call made again with no token, which reports
+//! what it reported before, a stage and commit of a changed file, a flush, and a close and an open
+//! of a storage handle on the instance each succeed. Only a swept call whose globals are online
+//! reaches the remote; the other calls run offline.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -29,6 +29,7 @@ use lore::interface::LoreString;
 use lore::storage::handle::LoreStore;
 use lore_base::cancellation::test_util::end_sweep;
 use lore_base::cancellation::test_util::start_sweep;
+use lore_base::cancellation::test_util::start_sweep_at;
 use lore_base::cancellation::test_util::start_sweep_with;
 use lore_base::error::Cancelled;
 use lore_base::test_util::TempDir;
@@ -44,8 +45,8 @@ use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
 
 /// How many times the sweep tries to stop the call at a site it has not stopped it at before it
-/// gives up: the tasks of a call run on shared pools, so the order of their checks varies, and a
-/// run can stop at another site than the one aimed at.
+/// gives up: a wait counts only where it is pending, so a run can pass a site without waiting
+/// there.
 const PASSES: usize = 3;
 
 /// The events a call delivered, as they came.
@@ -155,14 +156,11 @@ fn by_file(sites: &[&'static std::panic::Location<'static>]) -> BTreeMap<String,
     files
 }
 
-/// Each site of `sites`, the checks and waits a run counted in order, with the place among them of
-/// its first hit, counted from one.
-fn first_hits(sites: &[&'static std::panic::Location<'static>]) -> BTreeMap<String, usize> {
-    let mut first = BTreeMap::new();
-    for (index, site) in sites.iter().enumerate() {
-        first.entry(site.to_string()).or_insert(index + 1);
-    }
-    first
+/// Each site of `sites`, by its place in the code.
+fn distinct_sites(
+    sites: &[&'static std::panic::Location<'static>],
+) -> BTreeMap<String, &'static std::panic::Location<'static>> {
+    sites.iter().map(|&site| (site.to_string(), site)).collect()
 }
 
 /// Opens a storage handle on the instance at `root`.
@@ -259,7 +257,8 @@ fn assert_completed_once(events: &Recorded, status: i32) {
 }
 
 /// Sweeps `swept`, a successful call on the instance at `root`: counts its checks and waits run to
-/// its end, then stops it once at each site they lie at, and after each stop carries on as
+/// its end, with each open connected to the remote before it goes on, so the count holds no wait
+/// for the connect, then stops it once at each site they lie at, and after each stop carries on as
 /// [`carry_on`] does.
 async fn sweep<Call, Fut>(root: &std::path::Path, swept: Swept<Call>)
 where
@@ -277,7 +276,10 @@ where
     let within = lore::cancel::find(token).expect("the token exists");
     let counting = start_sweep(&within, 0);
     let (events, callback) = recording_callback();
-    assert_eq!((swept.call)(token, callback).await, 0);
+    assert_eq!(
+        lore_revision::test_util::open_connected((swept.call)(token, callback)).await,
+        0
+    );
     end_sweep(&counting);
     assert_completed_once(&events, 0);
     let counted = counting.sites();
@@ -290,17 +292,17 @@ where
             .collect(),
         "the call checks where it is documented to"
     );
-    let first_hits = first_hits(&counted);
+    let sites = distinct_sites(&counted);
 
     let mut handle = open_handle(root).await;
     let mut stopped = BTreeSet::new();
     let mut round = 0;
     for _ in 0..PASSES {
-        for (site, &stop_at) in &first_hits {
+        for (site, &location) in &sites {
             if stopped.contains(site) {
                 continue;
             }
-            let sweep = start_sweep(&within, stop_at);
+            let sweep = start_sweep_at(&within, location);
             let (events, callback) = recording_callback();
             let status = (swept.call)(token, callback).await;
             end_sweep(&sweep);
@@ -322,13 +324,13 @@ where
             handle = carry_on(root, &swept, handle, round).await;
             round += 1;
         }
-        if stopped.len() == first_hits.len() {
+        if stopped.len() == sites.len() {
             break;
         }
     }
     crate::revision_graph::support::close_handle(handle).await;
     lore::cancel::destroy(token);
-    let never: Vec<_> = first_hits
+    let never: Vec<_> = sites
         .keys()
         .filter(|site| !stopped.contains(*site))
         .collect();
@@ -388,19 +390,26 @@ const REVISION_INFO_CHECKS: &[(&str, usize)] = &[
 
 /// The signature of the latest revision of the instance at `root`.
 async fn latest_revision(root: &std::path::Path) -> Hash {
+    resolved_revision(root, "latest").await
+}
+
+/// The arguments of a revision info call of `revision` on the instance's repository, without its
+/// changes.
+fn revision_info_of(revision: &str) -> lore::revision::LoreRevisionInfoArgs {
+    lore::revision::LoreRevisionInfoArgs {
+        revision: LoreString::from_str(revision),
+        delta: 0,
+        metadata: 0,
+        repository: Default::default(),
+    }
+}
+
+/// The signature of the revision `specifier` names on the instance at `root`, offline.
+async fn resolved_revision(root: &std::path::Path, specifier: &str) -> Hash {
     let (events, callback) = recording_callback();
-    let status = lore::revision::info(
-        globals_at(root),
-        lore::revision::LoreRevisionInfoArgs {
-            revision: LoreString::from_str("latest"),
-            delta: 0,
-            metadata: 0,
-            repository: Default::default(),
-        },
-        callback,
-    )
-    .await;
-    assert_eq!(status, 0, "the latest revision's information");
+    let status =
+        lore::revision::info(globals_at(root), revision_info_of(specifier), callback).await;
+    assert_eq!(status, 0, "the revision's information");
     events
         .lock()
         .unwrap()
@@ -751,17 +760,6 @@ fn online_globals_with_token(root: &std::path::Path, token: u32) -> LoreGlobalAr
     }
 }
 
-/// The arguments of a revision info call of the latest revision, which compares the branch's
-/// remote and local latest.
-fn latest_revision_info_args() -> lore::revision::LoreRevisionInfoArgs {
-    lore::revision::LoreRevisionInfoArgs {
-        revision: LoreString::from_str("latest"),
-        delta: 0,
-        metadata: 0,
-        repository: Default::default(),
-    }
-}
-
 /// Starts a revision info call of the latest revision on the instance at `root`, online,
 /// carrying `token`, and answers it with the events it delivers.
 fn start_online_revision_info(
@@ -771,7 +769,7 @@ fn start_online_revision_info(
     let (events, callback) = recording_callback();
     let call = lore_base::lore_spawn!(lore::revision::info(
         online_globals_with_token(root, token),
-        latest_revision_info_args(),
+        revision_info_of("latest"),
         callback
     ));
     (call, events)
@@ -791,13 +789,7 @@ async fn revision_info_waiting_for_the_connection_to_the_remote_stops_at_a_cance
     let root = TempDir::new("lore-cancel-queued-connect-");
     instance_with_changes(root.path()).await;
     let protocol = Arc::new(HeldProtocol::holding_environment());
-    let scheme = register_scheme(protocol.clone());
-    let config = root.path().join(".lore").join("config.toml");
-    let naming = format!(
-        "remote_url = \"{scheme}://remote.invalid\"\n{}",
-        std::fs::read_to_string(&config).expect("read the config")
-    );
-    std::fs::write(&config, naming).expect("name the remote");
+    name_the_remote(root.path(), protocol.clone());
 
     let token = lore::cancel::create();
     let queued = Queued::sweep(token);
@@ -827,4 +819,207 @@ async fn revision_info_waiting_for_the_connection_to_the_remote_stops_at_a_cance
     .expect("change a file");
     stage_and_commit(root.path(), "after a cancelled connect").await;
     lore::cancel::destroy(token);
+}
+
+/// Names `remote` as the remote of the instance at `root`, under a scheme of its own.
+fn name_the_remote(root: &std::path::Path, remote: Arc<HeldProtocol>) {
+    let scheme = register_scheme(remote);
+    let config = root.join(".lore").join("config.toml");
+    let naming = format!(
+        "remote_url = \"{scheme}://remote.invalid\"\n{}",
+        std::fs::read_to_string(&config).expect("read the config")
+    );
+    std::fs::write(&config, naming).expect("name the remote");
+}
+
+/// Names a remote of the instance at `root` that answers every branch query with `latest` as the
+/// branch's latest and lists no revisions.
+fn name_a_remote_with_latest(root: &std::path::Path, latest: Hash) {
+    use crate::revision_graph::support::ListAnswer;
+    use crate::revision_graph::support::NamingRevision;
+    use crate::revision_graph::support::QueryAnswer;
+    let answer = lore_transport::BranchQueryResponse {
+        latest,
+        ..Default::default()
+    };
+    let protocol = HeldProtocol::holding_environment().serving_revision(move || {
+        NamingRevision::listing(QueryAnswer::Answer(answer.clone()), ListAnswer::NotFound)
+    });
+    protocol.release();
+    name_the_remote(root, Arc::new(protocol));
+}
+
+fn revision_resolve_event(event: &LoreEvent) -> bool {
+    matches!(event, LoreEvent::RevisionResolve(_))
+}
+
+/// The events of a revision info call online, without the revision's changes, on the instance of
+/// [`instance_with_changes`]: how the revision is resolved, the revision and its three metadata
+/// entries.
+const RESOLVED_REVISION_INFO_EVENTS: &[EventKind] = &[
+    revision_resolve_event,
+    revision_info_event,
+    metadata_event,
+    metadata_event,
+    metadata_event,
+];
+
+/// The revision info call online, carrying `token`, of `revision`, without its changes.
+fn online_revision_info(
+    root: &std::path::Path,
+    token: u32,
+    revision: &str,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    lore::revision::info(
+        online_globals_with_token(root, token),
+        revision_info_of(revision),
+        callback,
+    )
+}
+
+/// The remote latest is the revision before the instance's latest when the sweep starts, so the
+/// call compares it with the local latest, which the follow-up commits move on, in a walk of the
+/// local store alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_revision_info_of_the_latest_in_the_walk_to_the_remote_latest() {
+    let root = TempDir::new("lore-check-sweep-revision-info-remote-latest-");
+    instance_with_changes(root.path()).await;
+    let remote_latest = resolved_revision(root.path(), "latest~1").await;
+    name_a_remote_with_latest(root.path(), remote_latest);
+    let swept = Swept {
+        call: |token, callback| online_revision_info(root.path(), token, "latest", callback),
+        events: RESOLVED_REVISION_INFO_EVENTS,
+        checks: &[("lore-revision/src/history.rs", 1)],
+    };
+    sweep(root.path(), swept).await;
+}
+
+/// The remote lists no revisions, so the call searches from the remote latest, the second
+/// revision, and reads it and the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_revision_info_of_a_number_in_the_search_from_the_remote_latest() {
+    let root = TempDir::new("lore-check-sweep-revision-info-remote-number-");
+    instance_with_changes(root.path()).await;
+    let remote_latest = resolved_revision(root.path(), "latest~1").await;
+    name_a_remote_with_latest(root.path(), remote_latest);
+    let swept = Swept {
+        call: |token, callback| online_revision_info(root.path(), token, "1", callback),
+        events: RESOLVED_REVISION_INFO_EVENTS,
+        checks: &[("lore-revision/src/find.rs", 2)],
+    };
+    sweep(root.path(), swept).await;
+}
+
+/// Writes to the store of the instance at `root` a repository of its own whose second revision
+/// moves its link `lib` from a revision of a linked repository holding `a.txt` to one holding
+/// `a.txt` and `b.txt`, and returns that repository and its second revision.
+async fn revision_moving_a_link(root: &std::path::Path) -> (lore_base::types::Partition, Hash) {
+    use lore_revision::node::NodeFlags;
+    use lore_revision::node::ROOT_NODE;
+    use lore_revision::state::LinkPin;
+    use lore_revision::state::Mark;
+    use lore_revision::test_util::in_memory;
+    let handle = open_handle(root).await;
+    let linking = lore_base::types::Partition::from(uuid::Uuid::now_v7());
+    let repository = in_memory::repository_in(
+        lore::storage::handle::immutable_for_test(handle).expect("the store's immutable store"),
+        lore::storage::handle::mutable_for_test(handle).expect("the store's mutable store"),
+        linking,
+    );
+    let moved = crate::storage::under_globals(LoreGlobalArgs::default(), async {
+        let linked = lore_base::types::Partition::from(uuid::Uuid::now_v7());
+        let from = in_memory::linked_revision_holding(&repository, linked, &["a.txt"]).await;
+        let to = in_memory::linked_revision_holding(&repository, linked, &["a.txt", "b.txt"]).await;
+        let state = lore_revision::state::State::new();
+        let link = in_memory::add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            in_memory::link_node("lib", linked, from),
+            "lib",
+        )
+        .await;
+        state
+            .link_add(
+                repository.clone(),
+                linked,
+                lore_base::types::BranchId::default(),
+                from,
+                link,
+                lore_revision::link::LinkFlags::NoFlags,
+            )
+            .await
+            .expect("registering the link");
+        let branch = in_memory::branch_id();
+        let linking_first = in_memory::commit(&repository, &state, Hash::default(), branch).await;
+        let state = in_memory::revision_state(&repository, linking_first).await;
+        state
+            .node_set_link_target(&repository, link, LinkPin::Revision(to))
+            .await
+            .expect("moving the link");
+        state
+            .node_mark(
+                &repository,
+                link,
+                Mark::staged_and_dirty(NodeFlags::StagedModify, NodeFlags::DirtyModify),
+            )
+            .await
+            .expect("staging the move");
+        state
+            .link_update(
+                repository.clone(),
+                linked,
+                lore_base::types::BranchId::default(),
+                to,
+                link,
+            )
+            .await
+            .expect("moving the link's row");
+        in_memory::commit(&repository, &state, linking_first, branch).await
+    })
+    .await;
+    crate::revision_graph::support::close_handle(handle).await;
+    (linking, moved)
+}
+
+/// The events of the revision info call of the revision of [`revision_moving_a_link`] with its
+/// changes: the revision, its two metadata entries, the link, and the two files inside it.
+const MOVED_LINK_REVISION_INFO_EVENTS: &[EventKind] = &[
+    revision_info_event,
+    metadata_event,
+    metadata_event,
+    delta_event,
+    delta_event,
+    delta_event,
+];
+
+/// The call checks before the link's change and before each of the two changes inside the link,
+/// and the walk of the moved link checks before it takes each directory it compares and once it
+/// finds none left, four times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_revision_info_in_the_walk_of_a_moved_link() {
+    let root = TempDir::new("lore-check-sweep-revision-info-moved-link-");
+    instance_with_changes(root.path()).await;
+    let (linking, moved) = revision_moving_a_link(root.path()).await;
+    let swept = Swept {
+        call: |token, callback| {
+            lore::revision::info(
+                globals_with_token(root.path(), token),
+                lore::revision::LoreRevisionInfoArgs {
+                    revision: moved.to_string().into(),
+                    delta: 1,
+                    metadata: 0,
+                    repository: linking,
+                },
+                callback,
+            )
+        },
+        events: MOVED_LINK_REVISION_INFO_EVENTS,
+        checks: &[
+            ("lore-revision/src/revision/info.rs", 3),
+            ("lore-revision/src/state/diff.rs", 4),
+        ],
+    };
+    sweep(root.path(), swept).await;
 }

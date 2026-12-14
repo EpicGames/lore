@@ -37,24 +37,8 @@ pub async fn test_store_create() -> Result<
         .await
 }
 
-#[allow(dead_code)]
-pub fn default_repository_creation_args(
-    immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
-    mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
-) -> lore_revision::repository::RepositoryContextCreationArgs {
-    lore_revision::repository::RepositoryContextCreationArgs {
-        paths: None,
-        immutable_store,
-        mutable_store,
-        id: lore_base::types::Context::from(uuid::Uuid::now_v7()).into(),
-        instance_id: lore_revision::instance::InstanceId::generate(),
-        remote: Err(lore_transport::ProtocolError::from(
-            lore_base::error::NoRemote,
-        )),
-        filter: std::sync::Arc::default(),
-        filesystem_provider: None,
-    }
-}
+#[allow(unused_imports)]
+pub use lore_revision::test_util::default_repository_creation_args;
 
 #[allow(dead_code)]
 pub trait RepositoryContextCreationArgsExt {
@@ -1536,34 +1520,22 @@ pub mod in_memory {
     use lore_base::types::Hash;
     use lore_base::types::TypedBytes as _;
     use lore_revision::commit::BasedOn;
-    use lore_revision::commit::commit_in_memory_revision;
     use lore_revision::commit::weave_changes;
     use lore_revision::link::LinkFlags;
     use lore_revision::lore::RepositoryId;
-    use lore_revision::metadata::Metadata;
     use lore_revision::node::Node;
     use lore_revision::node::NodeDelta;
     use lore_revision::node::NodeFlags;
     use lore_revision::node::NodeID;
     use lore_revision::node::ROOT_NODE;
-    use lore_revision::repository::InMemoryContext;
     use lore_revision::repository::RepositoryContext;
-    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::state::Content;
     use lore_revision::state::Mark;
     use lore_revision::state::Rewrite;
     use lore_revision::state::State;
+    #[allow(unused_imports)]
+    pub use lore_revision::test_util::in_memory::*;
     use lore_storage::hash::hash_string;
-
-    use super::RepositoryContextCreationArgsExt;
-
-    struct Marker;
-    impl InMemoryContext for Marker {}
-    const MARKER: Marker = Marker;
-
-    pub fn token() -> RepositoryWriteToken {
-        RepositoryWriteToken::in_memory(&MARKER)
-    }
 
     /// A path-less repository on the stores, writing through [`token`].
     pub fn repository(
@@ -1571,34 +1543,6 @@ pub mod in_memory {
         mutable: Arc<dyn lore_storage::MutableStore>,
     ) -> Arc<RepositoryContext> {
         repository_in(immutable, mutable, RepositoryId::from(uuid::Uuid::now_v7()))
-    }
-
-    /// [`repository`] as a new instance of the repository `id`.
-    pub fn repository_in(
-        immutable: Arc<dyn lore_storage::ImmutableStore>,
-        mutable: Arc<dyn lore_storage::MutableStore>,
-        id: RepositoryId,
-    ) -> Arc<RepositoryContext> {
-        Arc::new(
-            RepositoryContext::new(
-                super::default_repository_creation_args(immutable, mutable).with_id(id),
-            )
-            .with_write_token(token()),
-        )
-    }
-
-    pub fn file(name: &str) -> Node {
-        Node {
-            flags: NodeFlags::File.bits(),
-            mode: 0o644,
-            size: 10,
-            address: Address {
-                hash: Hash::from_u64(0x5a),
-                context: Context::from(uuid::Uuid::now_v7()),
-            },
-            name_hash: hash_string(name),
-            ..Default::default()
-        }
     }
 
     pub fn directory(name: &str) -> Node {
@@ -1610,45 +1554,12 @@ pub mod in_memory {
         }
     }
 
-    pub fn branch_id() -> BranchId {
-        Context::from(uuid::Uuid::now_v7())
-    }
-
-    /// A link named `name` to the root of the revision `pin` of `link_repository`.
-    pub fn link_node(name: &str, link_repository: RepositoryId, pin: Hash) -> Node {
-        Node {
-            flags: NodeFlags::Link.bits(),
-            mode: 0o755,
-            name_hash: hash_string(name),
-            child: ROOT_NODE,
-            address: Address {
-                hash: pin,
-                context: Context::from(link_repository),
-            },
-            ..Default::default()
-        }
-    }
-
     /// A revision of the repository `link_repository` holding `l.txt`.
     pub async fn linked_revision(
         repository: &Arc<RepositoryContext>,
         link_repository: RepositoryId,
     ) -> Hash {
         linked_revision_holding(repository, link_repository, &["l.txt"]).await
-    }
-
-    /// A revision of the repository `link_repository` holding a file at each of `names`.
-    pub async fn linked_revision_holding(
-        repository: &Arc<RepositoryContext>,
-        link_repository: RepositoryId,
-        names: &[&str],
-    ) -> Hash {
-        let linked = repository.to_link_context(link_repository).await;
-        let state = State::new();
-        for name in names {
-            add(&state, linked.clone(), ROOT_NODE, file(name), name).await;
-        }
-        commit(&linked, &state, Hash::default(), branch_id()).await
     }
 
     /// What [`linked_revision_storing`] places at a path.
@@ -1730,72 +1641,6 @@ pub mod in_memory {
         commit(&linked, &state, Hash::default(), branch_id()).await
     }
 
-    /// Adds `node` as `name` under `parent`, staged as an add. Every write verb marks its staged
-    /// action and dirties the ancestors, which is what the freeze walks; `node_add` alone leaves
-    /// neither.
-    pub async fn add(
-        state: &State,
-        repository: Arc<RepositoryContext>,
-        parent: NodeID,
-        node: Node,
-        name: &str,
-    ) -> NodeID {
-        add_staged(state, repository, parent, node, name, NodeFlags::StagedAdd).await
-    }
-
-    /// Adds `node` as `name` under `parent`, staged with `staged`, such as an add a merge takes
-    /// from its other side.
-    pub async fn add_staged(
-        state: &State,
-        repository: Arc<RepositoryContext>,
-        parent: NodeID,
-        node: Node,
-        name: &str,
-        staged: NodeFlags,
-    ) -> NodeID {
-        let node_id = state
-            .node_add(repository.clone(), parent, node, name)
-            .await
-            .expect("adding the node must succeed");
-        state
-            .node_mark(
-                &repository,
-                node_id,
-                Mark::staged_and_dirty(staged, NodeFlags::DirtyAdd),
-            )
-            .await
-            .expect("marking the addition must succeed");
-        node_id
-    }
-
-    pub fn metadata_on(branch: BranchId) -> Metadata {
-        let mut metadata = Metadata::new();
-        metadata
-            .set_branch(branch)
-            .expect("setting the branch must succeed");
-        metadata
-    }
-
-    /// Commits `state` on top of `current` on `branch`.
-    pub async fn commit(
-        repository: &Arc<RepositoryContext>,
-        state: &Arc<State>,
-        current: Hash,
-        branch: BranchId,
-    ) -> Hash {
-        commit_in_memory_revision(
-            repository.clone(),
-            &token(),
-            state.clone(),
-            metadata_on(branch),
-            current,
-            Hash::default(),
-            branch,
-        )
-        .await
-        .expect("committing the revision must succeed")
-    }
-
     /// A State linking a new repository at `a` and `b`, both pinned at `pin`, with that repository
     /// and the nodes of the two mounts.
     pub async fn linking_twice(
@@ -1828,12 +1673,6 @@ pub mod in_memory {
             mounts.push(node);
         }
         (state, linked, mounts[0], mounts[1])
-    }
-
-    pub async fn revision_state(repository: &Arc<RepositoryContext>, revision: Hash) -> Arc<State> {
-        State::deserialize(repository.clone(), revision)
-            .await
-            .expect("deserializing the revision must succeed")
     }
 
     /// Sets the content of file `node_id` of `state` to `address`, staged with `staged`.

@@ -3848,6 +3848,8 @@ async fn prepare_open_holding(
     }
 
     let remote = connect(repository, global, &config, identity);
+    #[cfg(feature = "test-util")]
+    crate::test_util::opening_connected(&remote).await;
 
     // Setup data store with loaded configuration
     let config_store = config.store.as_ref();

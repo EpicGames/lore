@@ -440,12 +440,12 @@ pub mod test_util {
     }
 
     /// Counts every check and every cancellable wait of the calls whose cancellation descends from
-    /// `within`, and at the `stop_at`th calls `at_stop` with the cancellation of the call it
-    /// belongs to, which [`start_sweep`] cancels, so every other task of the call sees the cancel as
-    /// it would in production.
+    /// `within`, and at the check or wait it was started to stop at calls `at_stop` with the
+    /// cancellation of the call it belongs to, which [`start_sweep`] and [`start_sweep_at`] cancel,
+    /// so every other task of the call sees the cancel as it would in production.
     pub struct Sweep {
         within: Cancellation,
-        stop_at: usize,
+        stop: Stop,
         at_stop: Box<dyn Fn(&Cancellation) + Send + Sync>,
         seen: AtomicUsize,
         sites: Mutex<Vec<&'static Location<'static>>>,
@@ -458,10 +458,25 @@ pub mod test_util {
             self.sites.lock().clone()
         }
 
-        /// Where the sweep cancelled the call, `None` where it counted fewer than `stop_at`.
+        /// Where the sweep cancelled the call, `None` where the call made no check or wait it stops
+        /// at.
         pub fn stopped_at(&self) -> Option<&'static Location<'static>> {
             *self.stopped_at.lock()
         }
+
+        /// Records the stop at `site`, answering whether the sweep had not stopped before.
+        fn stop_once_at(&self, site: &'static Location<'static>) -> bool {
+            let mut stopped_at = self.stopped_at.lock();
+            stopped_at.is_none() && stopped_at.replace(site).is_none()
+        }
+    }
+
+    /// The check or wait a [`Sweep`] stops at.
+    enum Stop {
+        /// The one counted in this position, from one; zero names none.
+        Counted(usize),
+        /// The first one made at this site.
+        At(&'static Location<'static>),
     }
 
     /// The sweeps that run, each over calls of its own.
@@ -477,6 +492,12 @@ pub mod test_util {
         start_sweep_with(within, stop_at, Cancellation::cancel)
     }
 
+    /// [`start_sweep`], cancelling at the first check or wait made at `site` in place of the
+    /// `stop_at`th, however many come before it.
+    pub fn start_sweep_at(within: &Cancellation, site: &'static Location<'static>) -> Arc<Sweep> {
+        register(within, Stop::At(site), Box::new(Cancellation::cancel))
+    }
+
     /// [`start_sweep`], calling `at_stop` with the call's cancellation at the `stop_at`th check or
     /// wait in place of cancelling it. The check or wait goes on once `at_stop` returns.
     pub fn start_sweep_with(
@@ -484,10 +505,20 @@ pub mod test_util {
         stop_at: usize,
         at_stop: impl Fn(&Cancellation) + Send + Sync + 'static,
     ) -> Arc<Sweep> {
+        register(within, Stop::Counted(stop_at), Box::new(at_stop))
+    }
+
+    /// Starts a sweep over the calls whose cancellation descends from `within`, which calls
+    /// `at_stop` at `stop`.
+    fn register(
+        within: &Cancellation,
+        stop: Stop,
+        at_stop: Box<dyn Fn(&Cancellation) + Send + Sync>,
+    ) -> Arc<Sweep> {
         let sweep = Arc::new(Sweep {
             within: within.clone(),
-            stop_at,
-            at_stop: Box::new(at_stop),
+            stop,
+            at_stop,
             seen: AtomicUsize::new(0),
             sites: Mutex::default(),
             stopped_at: Mutex::default(),
@@ -524,8 +555,12 @@ pub mod test_util {
             return;
         };
         sweep.sites.lock().push(site);
-        if sweep.seen.fetch_add(1, Ordering::Relaxed) + 1 == sweep.stop_at {
-            *sweep.stopped_at.lock() = Some(site);
+        let seen = sweep.seen.fetch_add(1, Ordering::Relaxed) + 1;
+        let aimed = match sweep.stop {
+            Stop::Counted(stop_at) => seen == stop_at,
+            Stop::At(aimed) => *aimed == *site,
+        };
+        if aimed && sweep.stop_once_at(site) {
             (sweep.at_stop)(cancellation);
         }
     }
