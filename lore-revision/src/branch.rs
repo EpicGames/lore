@@ -851,9 +851,9 @@ pub fn claim_name_unless_held(
 /// local store, then the remote's, then the id derived from `name` when the local store holds a
 /// latest revision for it and no metadata that says it is archived or names it otherwise. A failed
 /// read of the local mapping counts as none. A remote that refuses the caller fails the lookup, as
-/// does a failed read of the derived id's latest, metadata key or metadata blob, and a name found
-/// nowhere answers `BranchNotFound`. A mapping found at the remote, or a derived one, is cached as
-/// `load_name_to_id_unmapped` describes.
+/// do a cancel of the call and a failed read of the derived id's latest, metadata key or metadata
+/// blob, and a name found nowhere answers `BranchNotFound`. A mapping found at the remote, or a
+/// derived one, is cached as `load_name_to_id_unmapped` describes.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -893,8 +893,8 @@ fn load_name_to_id_located(
 /// The id `name` maps to where the local store holds no mapping for it: the remote's mapping, then
 /// the id derived from `name` when the local store holds a latest revision for it and no metadata
 /// that says it is archived or names it otherwise. A remote that refuses the caller fails the
-/// lookup, as does a failed read of the derived id's latest, metadata key or metadata blob, and a
-/// name found at neither answers `BranchNotFound`.
+/// lookup, as do a cancel of the call and a failed read of the derived id's latest, metadata key or
+/// metadata blob, and a name found at neither answers `BranchNotFound`.
 ///
 /// A mapping found at the remote, or a derived one, is cached in the local store with a claim from
 /// none, so a mapping another writer made after the caller's read stays. The remote's mapping is
@@ -912,10 +912,10 @@ fn load_name_to_id_unmapped(
 ) -> impl Future<Output = Result<(Context, bool), BranchError>> {
     async move {
         if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
-            repository.remote().await,
+            repository.remote_unless_cancelled().await,
             "connecting to the remote",
         )? && let Some(revision_service) = absent_unless_refused::<_, _, BranchError>(
-            remote.revision(repository.id).await,
+            remote.revision_unless_cancelled(repository.id).await,
             "connecting to the remote revision service",
         )? && let Some((branch, metadata)) = absent_unless_refused::<_, _, BranchError>(
             revision_service
@@ -1171,7 +1171,7 @@ async fn query_remote(
     branch: BranchId,
 ) -> Result<BranchStatus, BranchError> {
     let revision = remote
-        .revision(repository)
+        .revision_unless_cancelled(repository)
         .await
         .forward::<BranchError>("Failed to connect to remote revision service")?;
     let response = revision
@@ -1261,6 +1261,8 @@ pub(crate) async fn resolve_remote_latest(
     }
 }
 
+/// The latest revision of `branch` in the local store, or zero where the branch has metadata but no
+/// latest. A refusal of the caller and a cancel of the call fail the read.
 pub async fn load_latest(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -1274,7 +1276,7 @@ pub async fn load_latest(
             // In case no revision is yet pushed return a zero hash
             match metadata_hash(repository, branch).await {
                 Ok(_metadata) => Ok(Hash::default()),
-                Err(refused) if is_refusal(&refused) => Err(refused),
+                Err(failed) if refused_or_cancelled(&failed) => Err(failed),
                 Err(_) => Err(err),
             }
         }
@@ -1339,7 +1341,7 @@ pub async fn load_remote_latest(
     branch: BranchId,
 ) -> Result<Hash, BranchError> {
     remote
-        .revision(repository)
+        .revision_unless_cancelled(repository)
         .await
         .forward::<BranchError>("Failed to connect to remote revision service")?
         .branch_query(Some(branch), None)
@@ -1652,8 +1654,8 @@ impl BranchValue {
 
 /// The `value` of `branch` in the local store and `true`, or where the local store holds none it
 /// can read, the non-zero value the remote's status of the branch holds and `false`. Only a
-/// refusal by the remote fails in place of the local read: no remote, one that can't be reached,
-/// and one without the value answer the local read's error.
+/// refusal by the remote and a cancel of the call fail in place of the local read: no remote, one
+/// that can't be reached, and one without the value answer the local read's error.
 async fn load_local_or_remote(
     repository: Arc<RepositoryContext>,
     value: BranchValue,
@@ -1665,7 +1667,7 @@ async fn load_local_or_remote(
     }
 
     if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
-        repository.remote().await,
+        repository.remote_unless_cancelled().await,
         "connecting to the remote",
     )? && let Some(status) = absent_unless_refused::<_, _, BranchError>(
         load_remote(remote, repository.id, branch).await,
@@ -1794,11 +1796,11 @@ async fn resolve_remote(
     branch: &str,
 ) -> Result<BranchStatus, BranchError> {
     let remote = repository
-        .remote()
+        .remote_unless_cancelled()
         .await
         .map_err(|err| remote_lookup_failure(err, branch))?;
     let service = remote
-        .revision(repository.id)
+        .revision_unless_cancelled(repository.id)
         .await
         .forward::<BranchError>("Failed to connect to remote revision service")?;
     let response = if let Ok(id) = Context::from_str(branch) {
@@ -1810,10 +1812,11 @@ async fn resolve_remote(
 }
 
 /// `err`, the failed connect of a lookup of `branch` on the remote, as the lookup's failure. A
-/// refusal of the credentials passes on; any other failure is `BranchNotFound`, as the branch is
-/// unknown without the remote.
+/// refusal of the credentials and a cancel of the call pass on; any other failure is
+/// `BranchNotFound`, as the branch is unknown without the remote.
+#[lore_macro::test_pub]
 fn remote_lookup_failure(err: ProtocolError, branch: &str) -> BranchError {
-    if is_refusal(&err) {
+    if refused_or_cancelled(&err) {
         return err.forward("connecting to remote for branch lookup");
     }
     BranchError::BranchNotFound(
@@ -1874,11 +1877,11 @@ async fn resolve_default(
         id
     } else {
         let remote = repository
-            .remote()
+            .remote_unless_cancelled()
             .await
             .map_err(|err| remote_lookup_failure(err, branch))?;
         let response = remote
-            .revision(repository.id)
+            .revision_unless_cancelled(repository.id)
             .await
             .forward::<BranchError>("Failed to connect to remote revision service")?
             .branch_query(None, Some(branch))
@@ -1904,7 +1907,7 @@ async fn resolve_default(
     }
 
     if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
-        repository.remote().await,
+        repository.remote_unless_cancelled().await,
         "connecting to the remote",
     )? && let Some(status) = absent_unless_refused::<_, _, BranchError>(
         load_remote(remote, repository.id, id).await,
@@ -1982,7 +1985,7 @@ pub fn local_metadata_blob(
 /// read. Keeping the remote's metadata hash locally is best effort, a compare-and-swap from the
 /// value the local read found, so a context that cannot write still reads the remote's metadata,
 /// and metadata another writer stored locally since that read stays. The remote's refusal of the
-/// caller is returned.
+/// caller, and a cancel of the call, are returned.
 pub async fn metadata(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -1996,7 +1999,7 @@ pub async fn metadata(
             Err(err) => (Err(err), Hash::default()),
         };
     match local_metadata {
-        Err(err) if !is_refusal(&err) => {
+        Err(err) if !refused_or_cancelled(&err) => {
             Box::pin(remote_metadata(repository, branch, expected, err)).await
         }
         local_metadata => local_metadata,
@@ -2018,7 +2021,7 @@ async fn remote_metadata(
     local: BranchError,
 ) -> Result<Metadata, BranchError> {
     if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
-        repository.remote().await,
+        repository.remote_unless_cancelled().await,
         "connecting to the remote",
     )? && let Some(status) = absent_unless_refused::<_, _, BranchError>(
         load_remote(remote, repository.id, branch).await,

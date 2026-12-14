@@ -83,6 +83,7 @@ mod realize_views;
 mod records;
 mod refusal;
 mod relay;
+mod remote_wait;
 mod repository;
 mod repository_format;
 mod repository_prefetch;

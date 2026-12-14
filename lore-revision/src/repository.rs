@@ -1249,7 +1249,10 @@ impl RepositoryContext {
     ) -> Arc<Self> {
         let parent = self.remote.clone();
         let connect = protocol::lazy_shared_connect(async move {
-            resolve_remote(&parent).await?.connect_module(id).await
+            resolve_remote(&parent, to_its_end)
+                .await?
+                .connect_module(id)
+                .await
         });
         Arc::new(self.mounted(id, mount, RemoteState::Pending(connect)))
     }
@@ -1809,7 +1812,16 @@ impl RepositoryContext {
     /// `Shared` future. After resolution, the state is promoted so subsequent calls
     /// hit the read-lock fast path.
     pub fn remote(&self) -> impl Future<Output = Result<Arc<Connection>, ProtocolError>> + '_ {
-        resolve_remote(&self.remote)
+        resolve_remote(&self.remote, to_its_end)
+    }
+
+    /// [`Self::remote`], giving up the wait for the pending connect at a cancel of the current
+    /// call, with `Cancelled`. The connect runs on as the library's work, and the context stays
+    /// pending on it, so the next caller takes its outcome.
+    pub fn remote_unless_cancelled(
+        &self,
+    ) -> impl Future<Output = Result<Arc<Connection>, ProtocolError>> + '_ {
+        resolve_remote(&self.remote, |connect| unless_cancelled(connect))
     }
 
     /// The storage session pool for this repository under `correlation_id`, resolved once and
@@ -3465,9 +3477,23 @@ fn connect_remote(
     remote_connect(repository, correlation_id, config, identity).map(protocol::shared_connect)
 }
 
-/// The connection `remote` holds, as [`RepositoryContext::remote`] answers it. Only the connect
-/// awaited is promoted, not one armed in its place since.
-async fn resolve_remote(remote: &SharedRemote) -> Result<Arc<Connection>, ProtocolError> {
+/// The wait of [`RepositoryContext::remote`] for a pending connect, which runs to the connect's end.
+fn to_its_end(
+    connect: RemoteFuture,
+) -> impl Future<Output = Result<Result<Arc<Connection>, ProtocolError>, Cancelled>> {
+    futures::FutureExt::map(connect, Ok)
+}
+
+/// The connection `remote` holds, as [`RepositoryContext::remote`] answers it, waiting for a
+/// pending connect through `wait`, which gives up with `Cancelled` where it gives up. Only the
+/// connect awaited is promoted, not one armed in its place since.
+async fn resolve_remote<Wait>(
+    remote: &SharedRemote,
+    wait: impl FnOnce(RemoteFuture) -> Wait,
+) -> Result<Arc<Connection>, ProtocolError>
+where
+    Wait: Future<Output = Result<Result<Arc<Connection>, ProtocolError>, Cancelled>>,
+{
     // Fast path: resolved states take only the read lock and return immediately.
     let fut = match &*remote.read().await {
         RemoteState::Offline => return Err(ProtocolError::from(NoRemote)),
@@ -3478,7 +3504,7 @@ async fn resolve_remote(remote: &SharedRemote) -> Result<Arc<Connection>, Protoc
 
     // Slow path: await the shared future. All concurrent callers awaken together
     // when it resolves.
-    let result = fut.clone().await;
+    let result = wait(fut.clone()).await?;
 
     // Opportunistically promote to the terminal state so future calls skip the
     // shared future entirely. Racing writers are harmless — the guard makes the
@@ -3787,13 +3813,19 @@ async fn prepare_open_holding(
         // than reconnecting. Skipped when --offline: the connection would
         // fail and picking blindly from the cache risks the wrong
         // identity.
-        if let Ok(conn) = protocol::connect(remote_url, "", repository).await {
-            let resolved = conn.identity();
-            if !resolved.is_empty() {
-                lore_debug!("Using cached auth identity: {resolved}");
-                identity = Some(resolved.to_string());
-                identity_resolved_from_auth = true;
+        match protocol::connect_unless_cancelled(remote_url, "", repository).await {
+            Ok(conn) => {
+                let resolved = conn.identity();
+                if !resolved.is_empty() {
+                    lore_debug!("Using cached auth identity: {resolved}");
+                    identity = Some(resolved.to_string());
+                    identity_resolved_from_auth = true;
+                }
             }
+            Err(err) if err.is_cancelled() => {
+                return Err(err).forward::<RepositoryError>("connecting to resolve the identity");
+            }
+            Err(_) => {}
         }
     }
 
@@ -5612,6 +5644,10 @@ pub async fn list_local(
     Ok(UnboundedReceiverStream::new(stream.channel()).map(|(_, id)| id.to_context()))
 }
 
+/// The hash of the repository's metadata in the local store, or where the local store holds none
+/// it can read, the hash the remote answers, cached in the local store. The local read's failure
+/// where the remote can't answer, and `Cancelled` where the call is cancelled while it waits for
+/// the connect.
 pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, RepositoryError> {
     let (key, key_type) = mutable_key(repository.salt(), METADATA, repository.id);
     let result = repository
@@ -5623,8 +5659,11 @@ pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, R
         return result;
     }
 
-    if let Ok(remote) = repository.remote().await
-        && let Ok(repository_service) = remote.repository().await
+    if let Some(remote) = absent_unless::<_, _, RepositoryError>(
+        repository.remote_unless_cancelled().await,
+        ProtocolError::is_cancelled,
+        "connecting to the remote",
+    )? && let Ok(repository_service) = remote.repository().await
         && let Ok(response) = repository_service.query(Some(repository.id), None).await
     {
         let _ = metadata_store_hash(repository.clone(), response.metadata).await;
@@ -5636,17 +5675,20 @@ pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, R
 
 /// The default branch of `repository`, read from the local store or the remote.
 ///
-/// A refusal of the caller's credentials fails as that refusal: [`metadata_hash`] reports any
-/// failure of its remote query as the local miss.
+/// A refusal of the caller's credentials fails as that refusal, and a cancel while it waits for the
+/// connect as `Cancelled`: [`metadata_hash`] reports any other failure of its remote query as the
+/// local miss.
+#[lore_macro::test_pub]
 pub(crate) async fn default_branch(
     repository: &Arc<RepositoryContext>,
 ) -> Result<BranchId, RepositoryError> {
     let hash = match metadata_hash(repository.clone()).await {
         Ok(hash) => hash,
+        Err(err) if err.is_cancelled() => return Err(err),
         Err(err) => {
             let answer = async {
                 repository
-                    .remote()
+                    .remote_unless_cancelled()
                     .await?
                     .repository()
                     .await?
@@ -5655,8 +5697,8 @@ pub(crate) async fn default_branch(
             }
             .await;
             return match answer {
-                Err(refusal) if is_refusal(&refusal) => {
-                    Err(refusal).forward::<RepositoryError>("querying repository metadata")
+                Err(failed) if refused_or_cancelled(&failed) => {
+                    Err(failed).forward::<RepositoryError>("querying repository metadata")
                 }
                 _ => Err(err),
             };

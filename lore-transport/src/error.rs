@@ -12,6 +12,7 @@ use crate::grpc::carries_branch_advanced;
 
 #[error_set(clone)]
 pub enum ProtocolError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -28,6 +29,7 @@ pub enum ProtocolError {
 /// push onto a branch latest that has moved on.
 #[error_set(clone)]
 pub enum BranchPushError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -53,6 +55,7 @@ impl From<ProtocolError> for BranchPushError {
 /// refuses, and a rename the remote can have stopped after its checks passed.
 #[error_set(clone)]
 pub enum RepositoryRenameError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -134,6 +137,7 @@ pub(crate) fn repository_rename_error(
 /// holds already, and a request the remote refuses for its arguments or the scope's state.
 #[error_set(clone)]
 pub enum ScopeRequestError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -252,6 +256,7 @@ impl From<ProtocolError> for tonic::Status {
                 tonic::Status::new(tonic::Code::Unavailable, msg)
             }
             ProtocolError::NotSupported(_) => tonic::Status::new(tonic::Code::Unimplemented, msg),
+            ProtocolError::Cancelled(_) => tonic::Status::new(tonic::Code::Cancelled, msg),
             ProtocolError::NoRemote(_) | ProtocolError::Internal(_) => {
                 tonic::Status::new(tonic::Code::Internal, msg)
             }

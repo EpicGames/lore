@@ -280,6 +280,17 @@ fn a_missing_address_round_trips_through_a_status() {
     );
 }
 
+/// A cancel of the call answers a peer with `CANCELLED`, and a peer's `CANCELLED` is not read as a
+/// cancel of the call.
+#[test]
+fn a_cancel_is_cancelled_on_the_wire_and_a_peers_cancelled_is_not_a_cancel() {
+    let status = Status::from(ProtocolError::from(lore_base::error::Cancelled));
+    assert_eq!(status.code(), tonic::Code::Cancelled);
+
+    let error = ProtocolError::from(status);
+    assert!(!error.is_cancelled(), "{error:?}");
+}
+
 /// The details are a trailer, so the round trip has to hold across the
 /// headers a peer actually reads.
 #[test]

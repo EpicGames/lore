@@ -738,3 +738,200 @@ async fn revision_info_queued_behind_a_store_another_process_holds_stops_at_a_ca
     .await;
     lore::cancel::destroy(token);
 }
+
+/// A remote that holds the answer to every environment request, which every connect makes first,
+/// until `release` has a permit, advertises no authentication, and fails the connect of each of its
+/// services as disconnected, so a call finds no remote latest and reads the local one.
+struct HeldEnvironment {
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+/// The environment of a [`HeldEnvironment`]: no authentication and no endpoint of its own.
+struct Unauthenticated;
+
+#[async_trait::async_trait]
+impl lore_transport::traits::Environment for Unauthenticated {
+    async fn get(
+        &self,
+    ) -> Result<lore_transport::EnvironmentConfig, lore_transport::ProtocolError> {
+        Ok(lore_transport::EnvironmentConfig::default())
+    }
+}
+
+/// The failure of each service connect of a [`HeldEnvironment`].
+fn disconnected<T>() -> Result<T, lore_transport::ProtocolError> {
+    Err(lore_transport::ProtocolError::from(
+        lore_base::error::Disconnected,
+    ))
+}
+
+#[async_trait::async_trait]
+impl lore_transport::traits::Protocol for HeldEnvironment {
+    async fn storage(
+        &self,
+        _: std::sync::Weak<lore_transport::Connection>,
+        _: &str,
+        _: &lore_transport::auth::AuthEndpoint,
+        _: &str,
+        _: lore_base::types::Partition,
+        _: usize,
+        _: &Arc<lore_transport::SuppliedCredentials>,
+        _: lore_transport::quic::client::CongestionAlgorithm,
+    ) -> Result<Arc<dyn lore_transport::traits::Storage>, lore_transport::ProtocolError> {
+        disconnected()
+    }
+
+    async fn revision(
+        &self,
+        _: std::sync::Weak<lore_transport::Connection>,
+        _: &str,
+        _: &lore_transport::auth::AuthEndpoint,
+        _: &str,
+        _: lore_revision::lore::RepositoryId,
+        _: &Arc<lore_transport::SuppliedCredentials>,
+    ) -> Result<Arc<dyn lore_transport::Revision>, lore_transport::ProtocolError> {
+        disconnected()
+    }
+
+    async fn repository(
+        &self,
+        _: std::sync::Weak<lore_transport::Connection>,
+        _: &str,
+        _: &lore_transport::auth::AuthEndpoint,
+        _: &str,
+        _: &Arc<lore_transport::SuppliedCredentials>,
+    ) -> Result<Arc<dyn lore_transport::traits::Repository>, lore_transport::ProtocolError> {
+        disconnected()
+    }
+
+    async fn admin(
+        &self,
+        _: std::sync::Weak<lore_transport::Connection>,
+        _: &str,
+        _: &lore_transport::auth::AuthEndpoint,
+        _: &str,
+        _: lore_revision::lore::RepositoryId,
+        _: &Arc<lore_transport::SuppliedCredentials>,
+    ) -> Result<Arc<dyn lore_transport::traits::Admin>, lore_transport::ProtocolError> {
+        disconnected()
+    }
+
+    async fn lock(
+        &self,
+        _: std::sync::Weak<lore_transport::Connection>,
+        _: &str,
+        _: &lore_transport::auth::AuthEndpoint,
+        _: &str,
+        _: lore_revision::lore::RepositoryId,
+        _: &Arc<lore_transport::SuppliedCredentials>,
+    ) -> Result<Arc<dyn lore_transport::traits::Lock>, lore_transport::ProtocolError> {
+        disconnected()
+    }
+
+    async fn environment(
+        &self,
+        _: std::sync::Weak<lore_transport::Connection>,
+        _: &str,
+    ) -> Result<Arc<dyn lore_transport::traits::Environment>, lore_transport::ProtocolError> {
+        let _released = self
+            .release
+            .acquire()
+            .await
+            .expect("the release stays open");
+        Ok(Arc::new(Unauthenticated))
+    }
+}
+
+/// The globals of a call on the instance at `root` carrying `token`, online, acting as an
+/// identity of its own, so that it opens the instance without connecting first.
+fn online_globals_with_token(root: &std::path::Path, token: u32) -> LoreGlobalArgs {
+    LoreGlobalArgs {
+        offline: 0,
+        identity: LoreString::from_str("test-identity"),
+        ..globals_with_token(root, token)
+    }
+}
+
+/// The arguments of a revision info call of the latest revision, which compares the branch's
+/// remote and local latest.
+fn latest_revision_info_args() -> lore::revision::LoreRevisionInfoArgs {
+    lore::revision::LoreRevisionInfoArgs {
+        revision: LoreString::from_str("latest"),
+        delta: 0,
+        metadata: 0,
+        repository: Default::default(),
+    }
+}
+
+/// Starts a revision info call of the latest revision on the instance at `root`, online,
+/// carrying `token`, and answers it with the events it delivers.
+fn start_online_revision_info(
+    root: &std::path::Path,
+    token: u32,
+) -> (tokio::task::JoinHandle<i32>, Recorded) {
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(lore::revision::info(
+        online_globals_with_token(root, token),
+        latest_revision_info_args(),
+        callback
+    ));
+    (call, events)
+}
+
+/// Whether `events` report a revision.
+fn reports_a_revision(events: &Recorded) -> bool {
+    events.lock().unwrap().iter().any(revision_info_event)
+}
+
+/// A revision info call waiting for the connection to the remote to be established stops at a
+/// cancel, and leaves the connect and a call with no token waiting beside it to go on: once the
+/// remote answers, that call, the same call made again and a stage and commit succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revision_info_waiting_for_the_connection_to_the_remote_stops_at_a_cancel() {
+    let root = TempDir::new("lore-cancel-queued-connect-");
+    instance_with_changes(root.path()).await;
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let scheme = format!("held-{}", uuid::Uuid::now_v7().simple());
+    lore_transport::connection::add(
+        &scheme,
+        Arc::new(HeldEnvironment {
+            release: release.clone(),
+        }),
+    )
+    .expect("registering the scheme");
+    let config = root.path().join(".lore").join("config.toml");
+    let naming = format!(
+        "remote_url = \"{scheme}://remote.invalid\"\n{}",
+        std::fs::read_to_string(&config).expect("read the config")
+    );
+    std::fs::write(&config, naming).expect("name the remote");
+
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let (cancelled, cancelled_events) = start_online_revision_info(root.path(), token);
+    queued.waiting().await;
+    let (without_token, without_token_events) = start_online_revision_info(root.path(), 0);
+    assert!(queued.cancel().ends_with("lore-revision/src/repository.rs"));
+    assert_eq!(within_ten_seconds(cancelled).await, Cancelled.ffi_code());
+    assert_completed_once(&cancelled_events, Cancelled.ffi_code());
+    assert!(!without_token.is_finished());
+
+    release.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    assert_eq!(
+        within_ten_seconds(without_token).await,
+        0,
+        "the call with no token"
+    );
+    assert_completed_once(&without_token_events, 0);
+    assert!(reports_a_revision(&without_token_events));
+    let (again, again_events) = start_online_revision_info(root.path(), token);
+    assert_eq!(within_ten_seconds(again).await, 0, "the same call");
+    assert!(reports_a_revision(&again_events));
+    std::fs::write(
+        root.path().join("dir0/file0.txt"),
+        "after a cancelled connect",
+    )
+    .expect("change a file");
+    stage_and_commit(root.path(), "after a cancelled connect").await;
+    lore::cancel::destroy(token);
+}

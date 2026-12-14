@@ -204,8 +204,12 @@ pub struct InfoOptions {
 /// returns `Cancelled` from its next check: before each revision a `~<count>` suffix walks back,
 /// each revision a search by number reads, each round of the walk that compares a branch's local
 /// and remote latest, each change of the delta, each directory the walk of the moved links
-/// compares, and each change inside a moved link. The store reads and the requests to the remote up
-/// to that check finish first.
+/// compares, and each change inside a moved link. It also returns `Cancelled` from a wait for the
+/// connection to the remote, or for its revision service, where it looks up a revision or a branch
+/// there ([`RepositoryContext::remote_unless_cancelled`],
+/// [`Connection::revision_unless_cancelled`](lore_transport::Connection::revision_unless_cancelled)).
+/// The store reads, which wait for the connection where they need the remote, and the requests to
+/// the remote up to that point finish first.
 pub(crate) async fn info(
     repository: Arc<RepositoryContext>,
     options: InfoOptions,

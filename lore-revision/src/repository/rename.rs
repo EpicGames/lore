@@ -18,6 +18,7 @@ use crate::protocol;
 /// can have stopped after its checks passed, which the same rename, run again, completes.
 #[error_set]
 pub enum RenameError {
+    Cancelled,
     InvalidArguments,
     InvalidPath,
     NoRemote,

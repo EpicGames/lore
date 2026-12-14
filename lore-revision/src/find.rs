@@ -7,6 +7,7 @@ use std::sync::Arc;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::options::ReadOptions;
+use lore_transport::ProtocolError;
 use lore_transport::RevisionListIdentifier;
 use lore_transport::RevisionListStart;
 use serde::Serialize;
@@ -19,6 +20,7 @@ use crate::branch;
 use crate::errors::Cancelled;
 use crate::errors::SlowDown;
 use crate::errors::absent_unless;
+use crate::errors::slowed_or_cancelled;
 use crate::event;
 use crate::immutable;
 use crate::immutable::ImmutableError;
@@ -71,19 +73,25 @@ where
     let mut revision = revision;
     if revision.is_zero() {
         if !execution_context().globals().offline_or_local()
-            && let Ok(remote) = repository.remote().await
+            && let Some(remote) = absent_unless::<_, _, FindError>(
+                repository.remote_unless_cancelled().await,
+                ProtocolError::is_cancelled,
+                "connecting to the remote",
+            )?
         {
-            // no propagation here: a throttled or unreachable remote is what
-            // the local fallback below exists for, so it stays a zero latest
-            // rather than a failure.
-            revision = branch::load_remote_latest(remote, repository.id, branch)
-                .await
-                .unwrap_or_default();
+            // A throttled or unreachable remote is what the local fallback below exists for, so
+            // it stays a zero latest rather than a failure.
+            revision = absent_unless::<_, _, FindError>(
+                branch::load_remote_latest(remote, repository.id, branch).await,
+                branch::BranchError::is_cancelled,
+                "loading the remote branch latest",
+            )?
+            .unwrap_or_default();
         }
         if revision.is_zero() {
             revision = absent_unless::<_, _, FindError>(
                 branch::load_latest(repository.clone(), branch).await,
-                branch::BranchError::is_slow_down,
+                slowed_or_cancelled,
                 "loading branch latest",
             )?
             .unwrap_or_default();

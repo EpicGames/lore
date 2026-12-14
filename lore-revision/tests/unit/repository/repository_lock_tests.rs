@@ -505,7 +505,15 @@ async fn a_prepared_open_names_the_shared_store_the_config_names() {
 /// Runs `work` as a call that its own cancellation cancels, with a sweep that cancels it at its
 /// first check or wait that waits, and answers its output, bounded by ten seconds, with where the
 /// sweep counted a check or wait.
-async fn cancelled_at_its_first_wait<F: std::future::Future>(
+pub(crate) fn cancelled_at_its_first_wait<F: std::future::Future>(
+    work: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<&'static std::panic::Location<'static>>)> {
+    cancelled_at_its_first_wait_with(lore_revision::interface::LoreGlobalArgs::default(), work)
+}
+
+/// [`cancelled_at_its_first_wait`] for a call made with `globals`.
+pub(crate) async fn cancelled_at_its_first_wait_with<F: std::future::Future>(
+    globals: lore_revision::interface::LoreGlobalArgs,
     work: F,
 ) -> (F::Output, Vec<&'static std::panic::Location<'static>>) {
     use lore_base::cancellation::test_util;
@@ -513,7 +521,7 @@ async fn cancelled_at_its_first_wait<F: std::future::Future>(
     let cancellation = lore_revision::runtime::Cancellation::new();
     let sweep = test_util::start_sweep(&cancellation, 1);
     let execution = lore_revision::interface::ExecutionContext::new_client_with_user_id(
-        lore_revision::interface::LoreGlobalArgs::default(),
+        globals,
         lore_revision::relay::EventDispatcher::no_dispatch(),
         "test-user".to_string(),
     )

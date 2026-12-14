@@ -3,6 +3,7 @@
 use std::sync::Weak;
 use std::time::Duration;
 
+use lore_base::error::Cancelled;
 use lore_credential::UserInfo;
 use lore_credential::domain_from_url_or_url;
 use lore_credential::insecure_decode_token;
@@ -47,6 +48,7 @@ use crate::lore_info;
 
 #[error_set]
 pub enum LoginError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,
@@ -62,6 +64,7 @@ pub enum LoginError {
 
 #[error_set]
 pub enum InteractiveLoginError {
+    Cancelled,
     Disconnected,
     SlowDown,
     NotAuthorized,

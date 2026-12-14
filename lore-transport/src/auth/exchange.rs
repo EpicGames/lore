@@ -5,6 +5,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use lore_base::error::AddressNotFound;
+use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;
 use lore_base::error::Maintenance;
 use lore_base::error::NoRemote;
@@ -38,6 +39,7 @@ use crate::connection::credential_store;
 
 #[error_set(clone)]
 pub enum ExchangeError {
+    Cancelled,
     NotAuthenticated,
     NotAuthorized,
     Disconnected,

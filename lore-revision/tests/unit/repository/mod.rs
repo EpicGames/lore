@@ -15,7 +15,7 @@ mod path_optional_tests;
 mod prefetch;
 mod remote_state_tests;
 mod rename_tests;
-mod repository_lock_tests;
+pub(crate) mod repository_lock_tests;
 mod root_text_tests;
 mod status;
 mod store_config_tests;

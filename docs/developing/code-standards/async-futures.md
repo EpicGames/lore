@@ -217,6 +217,8 @@ on the same disk. The rules above apply, with these:
   `lore_base::cancellation::unless_cancelled(wait)`, not with a check before the wait: a cancel
   that arrives after the check would go unseen until the lock is taken. Wrap only a wait that
   holds nothing part way, which dropping it at the cancel leaves as if it had never started.
+  Honor it the same way where the call waits for a connection to the remote that the library's
+  own work establishes, which runs to its end and leaves the connection to a later call.
 - Check in every stage: in a producer and in each of its consumers. A consumer that does no reads
   or waits of its own needs no check: its producer's check and the bound of the stream between
   them bound it.

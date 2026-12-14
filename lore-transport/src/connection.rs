@@ -9,6 +9,7 @@ use std::sync::Weak;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use lore_base::cancellation::unless_cancelled;
 use lore_base::env::AUTH_PATH_VAR;
 use lore_base::error::is_refusal;
 use lore_base::lore_debug;
@@ -537,24 +538,17 @@ pub async fn connect(
     congestion_algorithm: Option<CongestionAlgorithm>,
 ) -> Result<Arc<Connection>, ProtocolError> {
     let (remote_url, protocol) = parse(remote_url)?;
-
-    // Try early out by reusing a known existing connection
-    let identity = identity.to_string();
-    let from_supplied_credentials = !identity_token.is_empty() || !access_token.is_empty();
-    if let Some(connection) = find_connection(
-        remote_url.as_str(),
-        identity.as_str(),
-        from_supplied_credentials,
+    if let Some(connection) = cached_at(
+        &remote_url,
+        identity,
+        identity_token,
+        access_token,
         auth_mode,
     ) {
-        return Ok(shared_with_call(
-            connection,
-            &identity,
-            identity_token,
-            access_token,
-        ));
+        return Ok(connection);
     }
 
+    let identity = identity.to_string();
     let identity_token = identity_token.to_string();
     let access_token = access_token.to_string();
     Box::pin(async move {
@@ -572,6 +566,45 @@ pub async fn connect(
         .await
     })
     .await
+}
+
+/// The live connection the cache holds for a [`connect`] to `remote_url` as `identity` with these
+/// credentials and `auth_mode`, adopting the credentials as [`connect`] does, without connecting.
+/// `None` where the cache holds none, or where `remote_url` does not parse to a protocol [`connect`]
+/// can use.
+pub fn cached_connection(
+    remote_url: &str,
+    identity: &str,
+    identity_token: &str,
+    access_token: &str,
+    auth_mode: AuthMode,
+) -> Option<Arc<Connection>> {
+    let (remote_url, _protocol) = parse(remote_url).ok()?;
+    cached_at(
+        &remote_url,
+        identity,
+        identity_token,
+        access_token,
+        auth_mode,
+    )
+}
+
+/// [`cached_connection`] for a URL already parsed.
+fn cached_at(
+    remote_url: &Url,
+    identity: &str,
+    identity_token: &str,
+    access_token: &str,
+    auth_mode: AuthMode,
+) -> Option<Arc<Connection>> {
+    let from_supplied_credentials = !identity_token.is_empty() || !access_token.is_empty();
+    find_connection(
+        remote_url.as_str(),
+        identity,
+        from_supplied_credentials,
+        auth_mode,
+    )
+    .map(|connection| shared_with_call(connection, identity, identity_token, access_token))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -639,20 +672,16 @@ async fn connect_impl(
         }
     }
 
-    let from_supplied_credentials = !identity_token.is_empty() || !access_token.is_empty();
-    if let Some(connection) = find_connection(
-        remote_url.as_str(),
-        identity.as_str(),
-        from_supplied_credentials,
+    if let Some(connection) = cached_at(
+        &remote_url,
+        &identity,
+        &identity_token,
+        &access_token,
         auth_mode,
     ) {
-        return Ok(shared_with_call(
-            connection,
-            &identity,
-            &identity_token,
-            &access_token,
-        ));
+        return Ok(connection);
     }
+    let from_supplied_credentials = !identity_token.is_empty() || !access_token.is_empty();
 
     let credentials = Arc::new(SuppliedCredentials::new(&identity_token, &access_token));
 
@@ -1658,6 +1687,26 @@ impl Connection {
         repository: RepositoryId,
     ) -> Result<Arc<dyn Revision>, ProtocolError> {
         self.ensure_revision_connected().await?;
+        self.connected_revision(repository).await
+    }
+
+    /// [`Self::revision`], giving up the wait for the revision service to connect at a cancel of
+    /// the current call, with `Cancelled`. The service's connect runs on as the connection's work,
+    /// and the next caller takes its outcome.
+    pub async fn revision_unless_cancelled(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+    ) -> Result<Arc<dyn Revision>, ProtocolError> {
+        unless_cancelled(self.ensure_revision_connected()).await??;
+        self.connected_revision(repository).await
+    }
+
+    /// The revision service for `repository` on this connection, whose revision service has
+    /// connected: the one held for it, or one connected for it now and held.
+    async fn connected_revision(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+    ) -> Result<Arc<dyn Revision>, ProtocolError> {
         if let Some(entry) = self.revision.get(&repository) {
             return Ok(entry.value().clone());
         }

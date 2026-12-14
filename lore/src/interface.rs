@@ -6045,14 +6045,19 @@ pub type LoreRevisionInfoArgs = crate::revision::LoreRevisionInfoArgs;
 
 /// Retrieve metadata and delta information about a specific revision.
 ///
-/// A cancel stops the call, as `lore_cancel` describes, while it waits for another call or process
-/// to let go of the instance or of one of its stores, before the next revision it walks back
-/// through, the next round of the comparison of a branch's local and remote latest, or the next
-/// change it reports, and the call completes with `LORE_ERROR_CODE_CANCELLED`. The reads of the
-/// stores and the requests to the remote up to that point finish first, which bounds the time from
-/// the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a local store an
-/// earlier release created, which runs to its end. Events sent before the cancel are still
-/// delivered. The call changes nothing a later call can observe, and neither does a cancel.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call or process to let go
+/// of the instance or of one of its stores, and while it waits for the connection to the remote to
+/// be established, at the open of the instance or before a lookup of a revision or a branch on the
+/// remote. It also stops before the next revision it walks back through, the next round of the
+/// comparison of a branch's local and remote latest, or the next change it reports. A connect the
+/// call waited for runs to its end without it, and a later call takes the connection it
+/// established. The reads of the stores, which wait for the connection where they need the
+/// remote, and the requests to the remote up to that point finish first, which bounds the time
+/// from the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a local store
+/// an earlier release created, which runs to its end. Events sent before the cancel are still
+/// delivered. Apart from that connection, the call changes nothing a later call can observe, and
+/// neither does a cancel.
 ///
 /// # Events
 ///
@@ -6086,14 +6091,19 @@ pub extern "C" fn lore_revision_info(
 
 /// Asynchronous version of `lore_revision_info`.
 ///
-/// A cancel stops the call, as `lore_cancel` describes, while it waits for another call or process
-/// to let go of the instance or of one of its stores, before the next revision it walks back
-/// through, the next round of the comparison of a branch's local and remote latest, or the next
-/// change it reports, and the call completes with `LORE_ERROR_CODE_CANCELLED`. The reads of the
-/// stores and the requests to the remote up to that point finish first, which bounds the time from
-/// the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a local store an
-/// earlier release created, which runs to its end. Events sent before the cancel are still
-/// delivered. The call changes nothing a later call can observe, and neither does a cancel.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call or process to let go
+/// of the instance or of one of its stores, and while it waits for the connection to the remote to
+/// be established, at the open of the instance or before a lookup of a revision or a branch on the
+/// remote. It also stops before the next revision it walks back through, the next round of the
+/// comparison of a branch's local and remote latest, or the next change it reports. A connect the
+/// call waited for runs to its end without it, and a later call takes the connection it
+/// established. The reads of the stores, which wait for the connection where they need the
+/// remote, and the requests to the remote up to that point finish first, which bounds the time
+/// from the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a local store
+/// an earlier release created, which runs to its end. Events sent before the cancel are still
+/// delivered. Apart from that connection, the call changes nothing a later call can observe, and
+/// neither does a cancel.
 ///
 /// # Events
 ///

@@ -136,8 +136,20 @@ where
     }
 }
 
-/// [`absent_unless`] holding back a refusal of the caller. `Target` must declare both refusal
-/// variants, as [`forward_refusal_or`] requires, so a refusal cannot become `Internal`.
+/// Whether `error` is the remote's refusal of the caller or a cancel of the call.
+pub(crate) fn refused_or_cancelled<E: FfiError>(error: &E) -> bool {
+    is_refusal(error) || error.ffi_code() == Cancelled::FFI_CODE
+}
+
+/// Whether `error` is a throttled request or a cancel of the call.
+pub(crate) fn slowed_or_cancelled<E: FfiError>(error: &E) -> bool {
+    error.ffi_code() == SlowDown::FFI_CODE || error.ffi_code() == Cancelled::FFI_CODE
+}
+
+/// [`absent_unless`] holding back a refusal of the caller and a cancel of the call. `Target` must
+/// declare both refusal variants, as [`forward_refusal_or`] requires, and `Cancelled`, so none can
+/// become `Internal`.
+#[lore_macro::test_pub]
 #[track_caller]
 pub(crate) fn absent_unless_refused<T, Source, Target>(
     result: Result<T, Source>,
@@ -145,7 +157,7 @@ pub(crate) fn absent_unless_refused<T, Source, Target>(
 ) -> Result<Option<T>, Target>
 where
     Source: ErrorSet + FfiError,
-    Target: ErrorSet + Has<NotAuthenticated> + Has<NotAuthorized>,
+    Target: ErrorSet + Has<NotAuthenticated> + Has<NotAuthorized> + Has<Cancelled>,
 {
-    absent_unless(result, is_refusal, context)
+    absent_unless(result, refused_or_cancelled, context)
 }

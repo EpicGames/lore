@@ -282,7 +282,7 @@ impl RefusingProtocol {
 }
 
 /// A server environment that advertises no authentication and no endpoint of its own.
-struct Unauthenticated;
+pub(crate) struct Unauthenticated;
 
 #[async_trait]
 impl Environment for Unauthenticated {

@@ -752,3 +752,43 @@ async fn cancelled_awaiter_does_not_break_subsequent_callers() {
     let state = ctx.remote.read().await;
     assert!(matches!(*state, RemoteState::Failed(_)));
 }
+
+/// **A cancel stops a caller waiting for the pending connect** of a context, a caller with no
+/// cancel waiting on the same connect is unaffected, and a later caller takes the connection the
+/// connect established.
+#[tokio::test]
+async fn a_cancel_stops_a_caller_waiting_for_the_pending_connect() {
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let connection = lore_transport::Connection::detached(Vec::new());
+    let established = connection.clone();
+    let gated: BoxFuture<'static, _> = async move {
+        let _ = released.await;
+        Ok::<_, ProtocolError>(established)
+    }
+    .boxed();
+    let ctx = context_with_state(RemoteState::Pending(gated.shared())).await;
+    let mut waiting = std::pin::pin!(ctx.remote());
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+
+    let (answer, sites) =
+        super::repository_lock_tests::cancelled_at_its_first_wait(ctx.remote_unless_cancelled())
+            .await;
+    assert!(
+        matches!(answer, Err(ProtocolError::Cancelled(_))),
+        "{:?}",
+        answer.err()
+    );
+    assert!(
+        crate::remote_wait::one_wait_in(&sites, "repository.rs"),
+        "{sites:?}"
+    );
+
+    release.send(()).expect("the connect is still pending");
+    let waited = waiting.await.expect("the caller with no cancel connects");
+    assert!(Arc::ptr_eq(&waited, &connection));
+    let later = ctx
+        .remote_unless_cancelled()
+        .await
+        .expect("a later caller connects");
+    assert!(Arc::ptr_eq(&later, &connection));
+}
