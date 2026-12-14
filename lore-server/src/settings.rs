@@ -461,7 +461,7 @@ fn trace_config_error_to_config(err: TraceConfigError) -> config::ConfigError {
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct AuthSettings {
-    /// Optional JWK override. Verification is enabled by `[server.auth]`.
+    /// Optional JWK settings. Verification is enabled by `[server.auth]`.
     /// If this or its `endpoint` is absent, the JWKS endpoint is
     /// resolved through OIDC discovery against `jwt_issuer`.
     pub jwk: Option<JWKServiceSettings>,

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use base64::Engine as _;
@@ -304,6 +305,31 @@ fn key_may_be_stale(error: &JwtVerifierError) -> bool {
     ))
 }
 
+/// Fetch `jwk_service`'s keys again each time they are older than `max_age`, until `shutdown`
+/// is set. A fetch in flight at shutdown is dropped, which leaves the cache as it was.
+/// `issuer` names the key set in the warning of a failed fetch.
+async fn refresh_until_shutdown(
+    jwk_service: &dyn JWKService,
+    issuer: Option<&str>,
+    max_age: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.wait_for(|&stop| stop) => return,
+            result = jwk_service.refresh_when_older_than(max_age) => {
+                if let Err(error) = result {
+                    warn!(
+                        issuer,
+                        ?error,
+                        "Failed to refresh the key set. The cached keys stay accepted"
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl JwtVerifier {
     /// The verifier `auth` describes, with the login issuer's keys and those of a separate
     /// token exchange issuer fetched. Fails when either key set can't be resolved or fetched.
@@ -329,6 +355,42 @@ impl JwtVerifier {
             jwt_typ: auth.jwt_typ.clone(),
             exchange_issuer,
         })
+    }
+
+    /// Fetch the key sets of the login issuer and of a separate token exchange issuer again
+    /// each time they are older than `max_age`, until `shutdown` is set, so a key an issuer
+    /// withdraws stops verifying tokens within `max_age`, or within 10 seconds when `max_age`
+    /// is shorter. A failed fetch keeps the cached keys. Returns `Ok` at shutdown, and never
+    /// earlier.
+    pub async fn refresh_keys(
+        self,
+        max_age: Duration,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> anyhow::Result<()> {
+        let exchange = async {
+            if let Some(exchange) = self.exchange_issuer.as_ref() {
+                refresh_until_shutdown(
+                    exchange.jwk_service.as_ref(),
+                    Some(&exchange.issuer),
+                    max_age,
+                    shutdown.clone(),
+                )
+                .await;
+            }
+        };
+        tokio::join!(
+            refresh_until_shutdown(
+                self.jwk_service.as_ref(),
+                self.jwt_issuer
+                    .as_deref()
+                    .and_then(<[String]>::first)
+                    .map(String::as_str),
+                max_age,
+                shutdown.clone()
+            ),
+            exchange
+        );
+        Ok(())
     }
 
     /// Verify a token, re-fetching the signing key once if the cached one looks stale.

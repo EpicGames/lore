@@ -17,6 +17,8 @@ use lore_server::auth::jwk::*;
 use serde_json::json;
 use tokio::net::TcpListener;
 
+use crate::auth::jwt::jwt_verifier::verifier_for;
+
 async fn jwks_handler(State(requests): State<Arc<AtomicUsize>>) -> Json<serde_json::Value> {
     let kid = if requests.fetch_add(1, Ordering::SeqCst) == 0 {
         "old-kid"
@@ -59,6 +61,7 @@ async fn fetch_new_keys_refreshes_when_desired_key_is_missing() {
     let address = spawn_jwks_server(requests.clone()).await;
     let service = JwkServiceImpl::new(JWKServiceSettings {
         endpoint: Some(format!("http://{address}/jwks")),
+        ..Default::default()
     });
 
     service
@@ -94,6 +97,7 @@ async fn loads_keys_from_file_url() {
         .to_string();
     let settings = JWKServiceSettings {
         endpoint: Some(endpoint),
+        ..Default::default()
     };
     let service = JwkServiceImpl::new(settings);
 
@@ -111,6 +115,7 @@ async fn loads_keys_from_file_url() {
 async fn file_url_missing_file_returns_error() {
     let settings = JWKServiceSettings {
         endpoint: Some("file:///tmp/jwk_test_file_that_does_not_exist.json".to_string()),
+        ..Default::default()
     };
     let service = JwkServiceImpl::new(settings);
 
@@ -122,6 +127,7 @@ async fn file_url_missing_file_returns_error() {
 fn service() -> JwkServiceImpl {
     JwkServiceImpl::new(JWKServiceSettings {
         endpoint: Some("http://127.0.0.1:1/jwks".to_string()),
+        ..Default::default()
     })
 }
 
@@ -486,6 +492,7 @@ fn service_over_jwks(
     (
         JwkServiceImpl::new(JWKServiceSettings {
             endpoint: Some(endpoint),
+            ..Default::default()
         }),
         path,
         dir,
@@ -602,14 +609,16 @@ async fn no_usable_keys_errors_and_keeps_the_cache() {
     std::fs::remove_file(&path).ok();
 }
 
-fn jwks_with(kids: &[&str]) -> String {
-    let keys: Vec<String> = kids
-        .iter()
-        .map(|kid| {
-            format!(r#"{{"kty":"RSA","use":"sig","kid":"{kid}","n":"{RSA_N}","e":"{RSA_E}"}}"#)
-        })
-        .collect();
+/// A key set with one key per id in `kids`, each written by `key`.
+fn key_set_of(kids: &[&str], key: impl Fn(&str) -> String) -> String {
+    let keys: Vec<String> = kids.iter().map(|kid| key(kid)).collect();
     format!(r#"{{"keys":[{}]}}"#, keys.join(","))
+}
+
+fn jwks_with(kids: &[&str]) -> String {
+    key_set_of(kids, |kid| {
+        format!(r#"{{"kty":"RSA","use":"sig","kid":"{kid}","n":"{RSA_N}","e":"{RSA_E}"}}"#)
+    })
 }
 
 /// Let the throttle lapse without waiting out [`MIN_REFRESH_INTERVAL`] in real time.
@@ -666,6 +675,249 @@ async fn refreshing_a_revoked_key_reports_no_key() {
     assert!(service.get_cached_key("going").is_none());
 
     std::fs::remove_file(&path).ok();
+}
+
+/// The HMAC secret of every key in [`hmac_jwks_with`].
+const HMAC_SECRET: &[u8] = b"secret";
+
+/// A key set of HS256 keys under `kids`, each with [`HMAC_SECRET`].
+fn hmac_jwks_with(kids: &[&str]) -> String {
+    key_set_of(kids, |kid| {
+        format!(r#"{{"kty":"oct","alg":"HS256","kid":"{kid}","k":"c2VjcmV0"}}"#)
+    })
+}
+
+/// A key the issuer withdraws stops verifying tokens once the cached key set is older than
+/// the maximum age, though no token names an unknown key id, and the keys still listed
+/// verify on.
+#[tokio::test]
+async fn a_withdrawn_key_stops_verifying_once_the_key_set_is_older_than_the_max_age() {
+    let (service, path, _dir) = service_over_jwks(
+        "a_withdrawn_key_stops_verifying",
+        &hmac_jwks_with(&["withdrawn", "kept"]),
+    );
+    service.fetch_new_keys(None).await.expect("initial fetch");
+    let service = Arc::new(service);
+    let verifier = verifier_for(service.clone());
+    let withdrawn = signed_token_by("https://issuer.example", "withdrawn", HMAC_SECRET);
+    let kept = signed_token_by("https://issuer.example", "kept", HMAC_SECRET);
+    verifier
+        .verify_token(&withdrawn)
+        .await
+        .expect("the key is listed");
+
+    std::fs::write(&path, hmac_jwks_with(&["kept"])).expect("rewrite test jwks");
+    expire_the_throttle(&service);
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let refresh = lore_base::lore_spawn!(
+        verifier
+            .clone()
+            .refresh_keys(MIN_REFRESH_INTERVAL, shutdown_rx)
+    );
+
+    wait_until_dropped(&service, "withdrawn").await;
+    assert!(matches!(
+        verifier.verify_token(&withdrawn).await,
+        Err(lore_server::auth::jwt::JwtVerifierError::KeyNotFound(
+            JWKServiceError::NotFound
+        ))
+    ));
+    verifier
+        .verify_token(&kept)
+        .await
+        .expect("a key still listed verifies");
+
+    stop_the_refresh(shutdown, refresh).await;
+}
+
+/// Set `shutdown` and check that `refresh` then returns `Ok` within five seconds.
+async fn stop_the_refresh(
+    shutdown: tokio::sync::watch::Sender<bool>,
+    refresh: tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    shutdown.send(true).expect("the refresh listens");
+    tokio::time::timeout(Duration::from_secs(5), refresh)
+        .await
+        .expect("the refresh ends at shutdown")
+        .expect("the refresh task completes")
+        .expect("the refresh returns Ok");
+}
+
+/// Wait until `condition` holds, for at most five seconds, failing with `failure` past that.
+async fn wait_until(condition: impl Fn() -> bool, failure: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "{failure}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Wait until `service` drops `kid`, which only a fetch of its key set does.
+async fn wait_until_dropped(service: &JwkServiceImpl, kid: &str) {
+    wait_until(
+        || service.get_cached_key(kid).is_none(),
+        "the key set was not fetched again",
+    )
+    .await;
+}
+
+/// A key set whose every refresh fails, counting the attempts.
+#[derive(Default)]
+struct FailingRefresh {
+    attempts: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl JWKService for FailingRefresh {
+    async fn get_key(
+        &self,
+        _kid: &str,
+    ) -> Result<(DecodingKey, jsonwebtoken::Algorithm), JWKServiceError> {
+        Err(JWKServiceError::NotFound)
+    }
+
+    fn get_cached_key(&self, _kid: &str) -> Option<(DecodingKey, jsonwebtoken::Algorithm)> {
+        None
+    }
+
+    async fn refresh_key(
+        &self,
+        _kid: &str,
+    ) -> Result<Option<(DecodingKey, jsonwebtoken::Algorithm)>, JWKServiceError> {
+        Ok(None)
+    }
+
+    async fn refresh_when_older_than(&self, _max_age: Duration) -> Result<(), JWKServiceError> {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        tokio::task::yield_now().await;
+        Err(JWKServiceError::InternalError)
+    }
+}
+
+/// A failed refresh is followed by the next one rather than ending the refresh, which would
+/// end the server, and the refresh still returns `Ok` at shutdown.
+#[tokio::test]
+async fn the_refresh_goes_on_after_a_failed_fetch() {
+    let service = Arc::new(FailingRefresh::default());
+    let verifier = verifier_for(service.clone());
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let refresh = lore_base::lore_spawn!(verifier.refresh_keys(MIN_REFRESH_INTERVAL, shutdown_rx));
+
+    wait_until(
+        || service.attempts.load(Ordering::Relaxed) >= 2,
+        "the refresh ended after a failed fetch",
+    )
+    .await;
+
+    stop_the_refresh(shutdown, refresh).await;
+}
+
+/// The key set of a separate token exchange issuer is fetched again once it is older than
+/// the maximum age, as the login issuer's is.
+#[tokio::test]
+async fn a_withdrawn_exchange_issuer_key_is_dropped_once_older_than_the_max_age() {
+    let (login, _login_path, _login_dir) = service_over_jwks(
+        "a_withdrawn_exchange_issuer_key_login",
+        &hmac_jwks_with(&["login"]),
+    );
+    login
+        .fetch_new_keys(None)
+        .await
+        .expect("initial login fetch");
+    let (exchange, path, _dir) = service_over_jwks(
+        "a_withdrawn_exchange_issuer_key",
+        &hmac_jwks_with(&["withdrawn", "kept"]),
+    );
+    exchange
+        .fetch_new_keys(None)
+        .await
+        .expect("initial exchange fetch");
+    let exchange = Arc::new(exchange);
+    let mut verifier = verifier_for(Arc::new(login));
+    verifier.exchange_issuer = Some(lore_server::auth::jwt::ExchangeIssuer {
+        issuer: "https://exchange.example".to_string(),
+        jwk_service: exchange.clone(),
+    });
+
+    std::fs::write(&path, hmac_jwks_with(&["kept"])).expect("rewrite test jwks");
+    expire_the_throttle(&exchange);
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let refresh = lore_base::lore_spawn!(verifier.refresh_keys(MIN_REFRESH_INTERVAL, shutdown_rx));
+
+    wait_until_dropped(&exchange, "withdrawn").await;
+    assert!(exchange.get_cached_key("kept").is_some());
+
+    stop_the_refresh(shutdown, refresh).await;
+}
+
+/// A key set younger than the maximum age is not fetched, though it is older than
+/// [`MIN_REFRESH_INTERVAL`].
+#[tokio::test]
+async fn a_key_set_younger_than_the_max_age_is_not_fetched() {
+    let (service, path, _dir) = service_over_jwks(
+        "a_key_set_younger_than_the_max_age",
+        &hmac_jwks_with(&["withdrawn"]),
+    );
+    service.fetch_new_keys(None).await.expect("initial fetch");
+    std::fs::write(&path, hmac_jwks_with(&["kept"])).expect("rewrite test jwks");
+    expire_the_throttle(&service);
+
+    let waited = tokio::time::timeout(
+        Duration::from_millis(100),
+        service.refresh_when_older_than(Duration::from_secs(DEFAULT_MAX_AGE_SECONDS)),
+    )
+    .await;
+
+    assert!(waited.is_err(), "the refresh waits for the max age");
+    assert!(service.get_cached_key("withdrawn").is_some());
+}
+
+/// A maximum age below [`MIN_REFRESH_INTERVAL`] waits for the interval, since a fetch any
+/// sooner is throttled.
+#[tokio::test]
+async fn a_max_age_below_the_refresh_interval_waits_for_the_interval() {
+    let (service, path, _dir) = service_over_jwks(
+        "a_max_age_below_the_refresh_interval",
+        &hmac_jwks_with(&["withdrawn"]),
+    );
+    service.fetch_new_keys(None).await.expect("initial fetch");
+    std::fs::write(&path, hmac_jwks_with(&["kept"])).expect("rewrite test jwks");
+
+    let waited = tokio::time::timeout(
+        Duration::from_millis(100),
+        service.refresh_when_older_than(Duration::ZERO),
+    )
+    .await;
+
+    assert!(waited.is_err(), "the refresh waits for the interval");
+    assert!(service.get_cached_key("withdrawn").is_some());
+}
+
+/// A key set the issuer cannot serve at refresh time leaves the cached keys accepted.
+#[tokio::test]
+async fn a_failed_refresh_keeps_the_cached_keys() {
+    let (service, path, _dir) = service_over_jwks(
+        "a_failed_refresh_keeps_the_cached_keys",
+        &hmac_jwks_with(&["cached"]),
+    );
+    service.fetch_new_keys(None).await.expect("initial fetch");
+    std::fs::remove_file(&path).expect("remove test jwks");
+    expire_the_throttle(&service);
+
+    let refreshed = service.refresh_when_older_than(MIN_REFRESH_INTERVAL).await;
+
+    assert!(matches!(refreshed, Err(JWKServiceError::InternalError)));
+    assert!(service.get_cached_key("cached").is_some());
+}
+
+/// A `[server.auth.jwk]` table that leaves the maximum age out takes the default.
+#[test]
+fn the_max_age_defaults_when_unset() {
+    let settings: JWKServiceSettings =
+        serde_json::from_str(r#"{"endpoint":"https://issuer.example/jwks"}"#)
+            .expect("parse settings");
+
+    assert_eq!(settings.max_age_seconds, DEFAULT_MAX_AGE_SECONDS);
 }
 
 /// The throttle has to lapse, or the first fetch after start-up would be the last one and
@@ -779,6 +1031,7 @@ async fn concurrent_misses_collapse_into_one_request() {
     .await;
     let service = JwkServiceImpl::new(JWKServiceSettings {
         endpoint: Some(format!("http://{address}/jwks")),
+        ..Default::default()
     });
 
     let attempts: Vec<_> = (0..8)
@@ -832,6 +1085,7 @@ async fn an_oversized_chunked_response_is_refused_while_reading() {
     let address = spawn_chunked_oversized_server().await;
     let service = JwkServiceImpl::new(JWKServiceSettings {
         endpoint: Some(format!("http://{address}/jwks")),
+        ..Default::default()
     });
 
     let result = service.fetch_new_keys(None).await;
@@ -1003,8 +1257,13 @@ async fn spawn_provider(
 /// A token from `issuer` for `alice`, valid for a minute, signed with HS256 under the key
 /// id the stub key sets use.
 fn signed_token(issuer: &str, secret: &[u8]) -> String {
+    signed_token_by(issuer, "sig", secret)
+}
+
+/// A token from `issuer` for `alice`, valid for a minute, signed with HS256 under `kid`.
+fn signed_token_by(issuer: &str, kid: &str, secret: &[u8]) -> String {
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
-    header.kid = Some("sig".to_string());
+    header.kid = Some(kid.to_string());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1020,7 +1279,7 @@ fn signed_token(issuer: &str, secret: &[u8]) -> String {
 
 fn discovering_service(provider: &DiscoveryProvider) -> JwkServiceImpl {
     JwkServiceImpl::with_issuers(
-        JWKServiceSettings { endpoint: None },
+        JWKServiceSettings::default(),
         Some(std::slice::from_ref(&provider.base)),
     )
     .expect("an issuer URL resolves discovery")
@@ -1059,6 +1318,7 @@ async fn an_explicit_endpoint_skips_discovery() {
     let service = JwkServiceImpl::with_issuers(
         JWKServiceSettings {
             endpoint: Some(format!("{}/jwks", provider.base)),
+            ..Default::default()
         },
         Some(std::slice::from_ref(&provider.base)),
     )
@@ -1186,6 +1446,7 @@ async fn an_explicit_endpoint_may_still_redirect() {
     let provider = spawn_discovery_provider_serving(None, None, false, false, true).await;
     let service = JwkServiceImpl::new(JWKServiceSettings {
         endpoint: Some(format!("{}/jwks", provider.base)),
+        ..Default::default()
     });
 
     service
@@ -1252,7 +1513,7 @@ async fn discovery_runs_once_per_issuer() {
 async fn discovery_uses_the_first_of_several_issuers() {
     let provider = spawn_discovery_provider(None, false).await;
     let service = JwkServiceImpl::with_issuers(
-        JWKServiceSettings { endpoint: None },
+        JWKServiceSettings::default(),
         Some(&[provider.base.clone(), "https://old.example.com".to_string()]),
     )
     .expect("the first issuer is a URL");
@@ -1266,7 +1527,7 @@ async fn discovery_uses_the_first_of_several_issuers() {
 #[test]
 fn no_endpoint_and_no_issuer_url_fails_construction() {
     let keyword_issuer = JwkServiceImpl::with_issuers(
-        JWKServiceSettings { endpoint: None },
+        JWKServiceSettings::default(),
         Some(&["LEGACY_AUTH_KEYWORD".to_string()]),
     );
     assert!(matches!(
@@ -1274,7 +1535,7 @@ fn no_endpoint_and_no_issuer_url_fails_construction() {
         Err(JWKServiceError::EndpointUnresolvable)
     ));
 
-    let no_issuers = JwkServiceImpl::with_issuers(JWKServiceSettings { endpoint: None }, None);
+    let no_issuers = JwkServiceImpl::with_issuers(JWKServiceSettings::default(), None);
     assert!(matches!(
         no_issuers,
         Err(JWKServiceError::EndpointUnresolvable)
@@ -1296,6 +1557,7 @@ async fn an_oversized_jwks_response_is_refused() {
     .await;
     let service = JwkServiceImpl::new(JWKServiceSettings {
         endpoint: Some(format!("http://{address}/jwks")),
+        ..Default::default()
     });
     cache_a_key(&service);
 

@@ -2434,6 +2434,16 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
     });
 
     if !is_maintenance {
+        if let Some(auth) = settings.server.auth.as_ref()
+            && let Some(jwt_verifier) = jwt_verifier.clone()
+        {
+            let max_age = auth.jwk.clone().unwrap_or_default().max_age();
+            lore_spawn!(
+                endpoints,
+                jwt_verifier.refresh_keys(max_age, _shutdown_rx.clone())
+            );
+        }
+
         // Subscribe authorizes from the request body, so its check is made in
         // the handler rather than by the partition-access layer. It is the
         // same kind of check either way, so it answers to the same

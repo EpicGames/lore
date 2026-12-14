@@ -1,11 +1,18 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
 import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
+import time
+import urllib.error
+import urllib.request
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -134,23 +141,35 @@ def _write_throwaway_jwks(path: Path) -> None:
     )
 
 
-@contextmanager
-def _server_with_auth_url(request, tmp_path_factory, lore_server_executable_path):
-    """Launches a server instance whose advertised environment carries an auth
-    URL and no OIDC issuer, and yields the port it serves on. The session
-    server is authless, so tests of the authenticated case need their own.
+_AUTH_URL = "https://auth.test.invalid/realms/lore"
 
-    The URL is never contacted: the client fails before reaching it, and the
-    server's OIDC discovery against it is lazy — no token ever arrives to
-    verify.
+
+class _AuthServer(NamedTuple):
+    port: int
+    http_port: int
+    jwks_path: Path
+
+
+@contextmanager
+def _server_with_auth_url(
+    request, tmp_path_factory, lore_server_executable_path, jwk_settings: str = ""
+):
+    """Launches a server instance whose advertised environment carries an auth
+    URL and no OIDC issuer, and yields its ports and the path of its JWKS file.
+    The session server is authless, so tests of the authenticated case need
+    their own. `jwk_settings` adds lines to its `[server.auth.jwk]` table.
+
+    The URL never answers: `.invalid` names no host, so the client fails
+    before reaching it, and the server's authorizer fails on a token it has
+    verified.
 
     `auth_url` without `[server.auth]` is a config error (tokens would go
     unverified), so the server also gets a `[server.auth]` block naming the
-    same never-contacted issuer. Both go in `local.toml` following the
-    pattern in test_forwarded_requests.py. The server fetches its JWKS
+    same issuer. Both go in `local.toml` following the pattern in
+    test_forwarded_requests.py. The server fetches its JWKS
     eagerly at startup and refuses to start without a usable signing key,
     so the block points `[server.auth.jwk]` at a `file://` JWKS holding a
-    throwaway public key that never verifies anything."""
+    throwaway public key, which a test may replace at the yielded path."""
 
     shared_port = allocate_free_port()
     ports = {
@@ -160,7 +179,7 @@ def _server_with_auth_url(request, tmp_path_factory, lore_server_executable_path
         "internal": allocate_free_port(),
     }
     (server_root, server_env) = generate_server_config(request, tmp_path_factory, ports)
-    auth_url = "https://auth.test.invalid/realms/lore"
+    auth_url = _AUTH_URL
     jwks_path = server_root / "jwks.json"
     _write_throwaway_jwks(jwks_path)
     with open(
@@ -175,11 +194,12 @@ def _server_with_auth_url(request, tmp_path_factory, lore_server_executable_path
         f.write('jwt_audience = ["lore-service"]\n')
         f.write("[server.auth.jwk]\n")
         f.write(f'endpoint = "{jwks_path.as_uri()}"\n')
+        f.write(jwk_settings)
     server_proc, server_log_path, server_log_fd = launch_lore_server(
         server_root, server_env, lore_server_executable_path
     )
     try:
-        yield shared_port
+        yield _AuthServer(shared_port, ports["http"], jwks_path)
     finally:
         _kill_server_by_pid(server_proc.pid, server_log_path, label="auth-url server")
         server_log_fd.close()
@@ -206,9 +226,9 @@ def test_auth_user_info_not_authenticated_with_auth_endpoint(
 
     with _server_with_auth_url(
         request, tmp_path_factory, lore_server_executable_path
-    ) as port:
+    ) as server:
         repo: Lore = new_lore_repo(
-            remote_url=f"lore://127.0.0.1:{port}/", create_repo=False
+            remote_url=f"lore://127.0.0.1:{server.port}/", create_repo=False
         )
         repo.repository_create(offline=True)
 
@@ -233,9 +253,9 @@ def test_auth_login_asking_for_oidc_fails_when_the_server_advertises_none(
 
     with _server_with_auth_url(
         request, tmp_path_factory, lore_server_executable_path
-    ) as port:
+    ) as server:
         repo: Lore = new_lore_repo(
-            remote_url=f"lore://127.0.0.1:{port}/", create_repo=False
+            remote_url=f"lore://127.0.0.1:{server.port}/", create_repo=False
         )
         repo.repository_create(offline=True)
 
@@ -250,3 +270,91 @@ def test_auth_login_asking_for_oidc_fails_when_the_server_advertises_none(
                     "--no-browser",
                 ]
             )
+
+
+_HMAC_SECRET = b"withdrawn-key-test-secret"
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _hmac_jwks(kids: list[str]) -> str:
+    """A JWKS of HS256 keys under `kids`, each with `_HMAC_SECRET`."""
+    keys = [
+        {"kty": "oct", "alg": "HS256", "kid": kid, "k": _b64url(_HMAC_SECRET)}
+        for kid in kids
+    ]
+    return json.dumps({"keys": keys})
+
+
+def _publish_jwks(path: Path, kids: list[str]) -> None:
+    """Replace the JWKS at `path` with `_hmac_jwks(kids)` in one rename, so the
+    server never reads a partly written file."""
+    staged = path.with_suffix(".tmp")
+    staged.write_text(_hmac_jwks(kids), encoding="utf-8")
+    os.replace(staged, path)
+
+
+def _hmac_token(kid: str, issuer: str) -> str:
+    """A token for `alice` from `issuer`, valid for an hour, signed under `kid`."""
+    now = int(time.time())
+    header = _b64url(json.dumps({"alg": "HS256", "typ": "JWT", "kid": kid}).encode())
+    claims = _b64url(
+        json.dumps(
+            {
+                "iss": issuer,
+                "sub": "alice",
+                "aud": "lore-service",
+                "iat": now,
+                "exp": now + 3600,
+            }
+        ).encode()
+    )
+    signature = hmac.new(
+        _HMAC_SECRET, f"{header}.{claims}".encode(), hashlib.sha256
+    ).digest()
+    return f"{header}.{claims}.{_b64url(signature)}"
+
+
+def _http_status(http_port: int, token: str) -> int:
+    """The status of a content read through the HTTP API with `token`. A token
+    that fails verification answers 403; any other status is past it."""
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{http_port}/v1/repository/{uuid.uuid4()}/content/0",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    try:
+        return urllib.request.urlopen(request, timeout=10).status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
+@pytest.mark.smoke
+def test_a_withdrawn_signing_key_is_refused_once_the_key_set_is_older_than_the_max_age(
+    request, tmp_path_factory, lore_server_executable_path
+):
+    """A key the issuer withdraws from its key set stops verifying tokens once
+    the cached key set is older than `[server.auth.jwk] max_age_seconds`, while
+    the keys it still lists verify on."""
+    max_age_seconds = 10
+    with _server_with_auth_url(
+        request,
+        tmp_path_factory,
+        lore_server_executable_path,
+        jwk_settings=f"max_age_seconds = {max_age_seconds}\n",
+    ) as server:
+        withdrawn = _hmac_token("withdrawn", _AUTH_URL)
+        _publish_jwks(server.jwks_path, ["withdrawn", "kept"])
+        deadline = time.monotonic() + max_age_seconds + 15
+        while _http_status(server.http_port, withdrawn) == 403:
+            assert time.monotonic() < deadline, "the listed key never verified"
+            time.sleep(0.25)
+
+        _publish_jwks(server.jwks_path, ["kept"])
+        deadline = time.monotonic() + max_age_seconds + 15
+        while _http_status(server.http_port, withdrawn) != 403:
+            assert time.monotonic() < deadline, "the withdrawn key still verifies"
+            time.sleep(0.25)
+
+        assert _http_status(server.http_port, _hmac_token("kept", _AUTH_URL)) != 403

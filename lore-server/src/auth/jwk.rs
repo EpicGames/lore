@@ -42,12 +42,36 @@ struct JWKServiceKey {
     algorithm: jsonwebtoken::Algorithm,
 }
 
-#[derive(Clone, Default, Deserialize, Debug)]
+#[derive(Clone, Deserialize, Debug)]
+#[serde(default)]
 pub struct JWKServiceSettings {
     /// Where to fetch the key set. Optional: when unset the `jwks_uri` is
     /// resolved through OIDC discovery against `jwt_issuer`, so this is the
     /// override for providers with non-standard discovery.
     pub endpoint: Option<String>,
+    /// The age, in seconds, past which a cached key set is fetched again. A value below the
+    /// shortest interval between two fetches, 10 seconds, is raised to it.
+    pub max_age_seconds: u64,
+}
+
+/// The default of [`JWKServiceSettings::max_age_seconds`].
+#[lore_macro::test_pub]
+const DEFAULT_MAX_AGE_SECONDS: u64 = 600;
+
+impl Default for JWKServiceSettings {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            max_age_seconds: DEFAULT_MAX_AGE_SECONDS,
+        }
+    }
+}
+
+impl JWKServiceSettings {
+    /// The age past which a cached key set is fetched again.
+    pub fn max_age(&self) -> Duration {
+        Duration::from_secs(self.max_age_seconds)
+    }
 }
 
 #[derive(Error, Debug)]
@@ -110,6 +134,13 @@ pub trait JWKService: Send + Sync {
         &self,
         kid: &str,
     ) -> Result<Option<(DecodingKey, jsonwebtoken::Algorithm)>, JWKServiceError>;
+
+    /// Wait until the cached key set is older than `max_age`, then fetch it again, which
+    /// drops the keys the issuer no longer lists. The default never completes, for an
+    /// implementation whose keys never go stale.
+    async fn refresh_when_older_than(&self, _max_age: Duration) -> Result<(), JWKServiceError> {
+        std::future::pending().await
+    }
 }
 
 /// Caps on the JWKS request. The auth interceptor reaches this through
@@ -407,8 +438,9 @@ pub struct JwkServiceImpl {
     /// Held for the duration of a refresh so only one runs at a time. Readers stay
     /// lock-free on `cached_set`; only refreshers contend here.
     refresh: Arc<tokio::sync::Mutex<()>>,
-    /// When the last refresh completed, for [`MIN_REFRESH_INTERVAL`]. Separate from
-    /// `refresh` so a throttled caller answers without queueing behind a live fetch.
+    /// When the last fetch started or completed, which [`MIN_REFRESH_INTERVAL`] and the
+    /// maximum age are measured from. Separate from `refresh` so a throttled caller answers
+    /// without queueing behind a live fetch.
     last_refresh: Arc<std::sync::Mutex<Option<Instant>>>,
     settings: JWKServiceSettings,
     /// The issuer discovery resolves against when no explicit endpoint is configured.
@@ -502,19 +534,22 @@ impl JwkServiceImpl {
     /// the cache is empty, so start-up and total-loss recovery are never throttled.
     #[lore_macro::test_pub]
     fn throttled(&self) -> bool {
-        if self.cached_set.is_empty() {
-            return false;
-        }
-        self.last_refresh
-            .lock()
-            .ok()
-            .and_then(|last| *last)
-            .is_some_and(|at| at.elapsed() < MIN_REFRESH_INTERVAL)
+        !self.cached_set.is_empty() && !self.time_until_older_than(MIN_REFRESH_INTERVAL).is_zero()
     }
 
     /// The raw key material behind a key id, for comparing a cache entry across a refresh.
     fn cached_jwk(&self, kid: &str) -> Option<Jwk> {
         self.cached_set.get(kid).map(|key| key.jwk.clone())
+    }
+
+    /// How long until the cached key set is older than `max_age`, measured from the end of
+    /// the last fetch, or from the start of a failed one. Zero when no fetch was attempted.
+    fn time_until_older_than(&self, max_age: Duration) -> Duration {
+        self.last_refresh
+            .lock()
+            .ok()
+            .and_then(|last| *last)
+            .map_or(Duration::ZERO, |at| max_age.saturating_sub(at.elapsed()))
     }
 
     #[lore_macro::test_pub]
@@ -777,6 +812,21 @@ impl JWKService for JwkServiceImpl {
         };
 
         Ok(Some(rotated))
+    }
+
+    /// The wait is measured again after each sleep, since a fetch for an unknown key id may
+    /// have refreshed the set meanwhile. `max_age` is raised to [`MIN_REFRESH_INTERVAL`],
+    /// below which the fetch would be throttled.
+    async fn refresh_when_older_than(&self, max_age: Duration) -> Result<(), JWKServiceError> {
+        let max_age = max_age.max(MIN_REFRESH_INTERVAL);
+        loop {
+            let wait = self.time_until_older_than(max_age);
+            if wait.is_zero() {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+        }
+        self.fetch_new_keys(None).await
     }
 }
 

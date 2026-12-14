@@ -251,7 +251,7 @@ mod claim_at {
     }
 }
 
-mod jwt_verifier {
+pub(super) mod jwt_verifier {
 
     use std::error::Error;
     use std::ops::Add;
@@ -384,7 +384,8 @@ mod jwt_verifier {
         }
     }
 
-    fn verifier_for(service: Arc<RotatingJWKService>) -> JwtVerifier {
+    /// A verifier over `service` that accepts any issuer and the audience `Lore`.
+    pub(in crate::auth) fn verifier_for(service: Arc<dyn JWKService>) -> JwtVerifier {
         JwtVerifier {
             jwk_service: service,
             jwt_issuer: None,
