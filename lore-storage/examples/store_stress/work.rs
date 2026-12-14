@@ -880,7 +880,19 @@ impl Work {
             if spawned.is_empty() {
                 return;
             }
-            while spawned.join_next().await.is_some() {}
+            while let Some(joined) = spawned.join_next().await {
+                self.check_spawned(joined);
+            }
+        }
+    }
+
+    /// A panic in a task spawned to outlive its operation is a violation, as a worker's is: the
+    /// `release` profile unwinds, so the panic does not end the process.
+    fn check_spawned(&self, joined: Result<(), tokio::task::JoinError>) {
+        if let Err(err) = joined
+            && err.is_panic()
+        {
+            self.violation("spawned-panic", 0, 0, &format!("{err}"));
         }
     }
 
@@ -1223,7 +1235,9 @@ impl Work {
             let store = self.dyn_store();
             let joined = store.try_join_claim();
             let mut spawned = self.spawned.lock();
-            while spawned.try_join_next().is_some() {}
+            while let Some(joined) = spawned.try_join_next() {
+                self.check_spawned(joined);
+            }
             lore_base::lore_spawn!(
                 spawned,
                 SPAWNED.scope((), self.clone().spawned_flush(store, joined, kind))
@@ -1239,7 +1253,9 @@ impl Work {
             let joined = store.try_join_claim();
             let seed = rng.next();
             let mut spawned = self.spawned.lock();
-            while spawned.try_join_next().is_some() {}
+            while let Some(joined) = spawned.try_join_next() {
+                self.check_spawned(joined);
+            }
             lore_base::lore_spawn!(
                 spawned,
                 SPAWNED.scope(

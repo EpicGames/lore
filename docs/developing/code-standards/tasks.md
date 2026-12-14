@@ -93,7 +93,7 @@ than one such task, spawn them into a `DetachingJoinSet` (from `lore_base::runti
 dropped. The owner still joins them before it returns: they are detached only where the owner is dropped first. Other
 tasks go in a `JoinSet`, which aborts them when dropped.
 
-A panic aborts the process: the release profile, which the shipped build inherits, sets `panic = "abort"`. So no task
+A panic aborts the process: the shipped build's profile, `release-lto`, sets `panic = "abort"`. So no task
 carries a guard against a panic, and no test checks what a panic that unwinds leaves.
 
 Stop request work through the request's cancellation rather than by aborting its tasks. A spawned task inherits the

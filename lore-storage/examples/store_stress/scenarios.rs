@@ -115,8 +115,8 @@ pub async fn main(args: &Args) -> u8 {
         Err(code) => return code,
     };
     if selected.len() > 1 {
-        // Each in a process of its own: the release profile aborts on a panic, as from a debug
-        // assertion, which would end the others with it.
+        // Each in a process of its own, so that what one scenario leaves behind, a panicked
+        // task or a held lock, cannot fail the next.
         return run_each_in_a_process(&selected, &scratch, args.flag("keep"));
     }
     let mut failed = 0;

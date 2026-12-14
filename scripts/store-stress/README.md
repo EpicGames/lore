@@ -99,7 +99,9 @@ and faults at the operations' own steps that none has hit yet in the campaign.
     count and availability every 250 ms claims a span for each sample. With `--spawn-flushes
     <share>` and `--spawn-ops <share>`, that share of flushes, and of puts and copies, runs in tasks
     outliving their operation on the claim it joined, in spans or not; a panic in such a task is
-    classed apart, as `<panic> in a spawned task`. Without `--spans`, each operation claims the
+    classed apart, as `<panic> in a spawned task`, and fails the run as `spawned-panic`. A panic in a
+    worker fails it as `panic`. Both go to the journal, so every later `verify` of the directory
+    reports them again as `online-panic` or `online-spawned-panic`. Without `--spans`, each operation claims the
     store for itself. `--compaction-groups`, `--target-capacity` and
     `--target-size` set the store's compaction parallel groups and target percentages, and
     `--evictor-floor` lowers the periodic evictor's floor of a million fragments, so that its passes
@@ -231,7 +233,7 @@ python3 scripts/store-stress/stress.py all --minutes 20   # every mode in turn, 
 `build` makes two harness builds:
 
 - **Production, `target/stress-production/`.** Debug assertions off, as in a release. The
-  workload modes use it, so that a defect shows as the damage it does rather than an abort.
+  workload modes use it, so that a defect shows as the damage it does rather than a failed assertion.
 - **Assertions, `target/release/`.** The `release` profile builds with debug assertions on.
   Scenarios also run under this build, where an assertion can fail first.
 

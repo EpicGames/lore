@@ -275,7 +275,6 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 incremental = true
 debug-assertions = true
-panic = "abort"
 
 # Faster to build than the `release` profile, for rapid iteration when debugging
 [profile.iteration]
@@ -292,6 +291,9 @@ debug = "line-tables-only"
 lto = "fat"
 codegen-units = 4
 debug-assertions = false
+# Only here, not in `release`: tests always build with unwind, so an abort in `release` makes
+# `cargo test --release` compile every library twice, once per panic strategy. See ADR-00063.
+panic = "abort"
 
 # Package overrides. Use this if you want to generate debug info or de-optimise a specific package
 #[profile.release.package.lore-revision]

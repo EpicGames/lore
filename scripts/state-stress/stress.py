@@ -43,8 +43,7 @@ SUITES = {
 # The variants a chaos run draws from, as the harness names them.
 VARIANTS = ("plain", "drop", "fault")
 
-# How a process that aborted exits: killed by SIGABRT, or 134 where a shell ran it. The release
-# build aborts on a panic.
+# How a process that aborted exits: killed by SIGABRT, or 134 where a shell ran it.
 ABORTED = (-6, 134)
 
 
@@ -305,7 +304,7 @@ def soak(campaign):
 
 
 def build(args):
-    """The harness in the release build, which aborts on a panic, and the suites' tests."""
+    """The harness in the release build, and the suites' tests."""
     subprocess.run(["cargo", "build", "--release", "--example", "state_stress", "-p", "lore-revision",
                     "--features", "state-stress"], cwd=REPO, check=True)
     for command in SUITES.values():

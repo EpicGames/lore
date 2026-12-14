@@ -109,10 +109,10 @@ Useful options:
 - `--hang-seconds` is how long a chaos process may go with no run ending before it counts itself
   hung; `--suite-timeout` how long a deterministic suite may run.
 
-The harness builds in the `release` profile, which aborts on a panic, as `store_stress` does. A
+The harness builds in the `release` profile, which unwinds on a panic, as `store_stress` does. A
 panic inside a run is a finding, whatever panicked: the driver counts each `panicked at` line as a
 violation of class `panic: <where it panicked>`, as store-stress's driver does, an abort with no
-such line as `<mix>-abort`, and a hang as `<mix>-hang`, each noting the run it ended from the last
+such line, as a stack overflow leaves, as `<mix>-abort`, and a hang as `<mix>-hang`, each noting the run it ended from the last
 `NOTE running` line before it. A chaos process still running twice `--hang-seconds` past its time,
 and a suite past `--suite-timeout`, is killed with everything it started and counted as a hang.
 
@@ -148,12 +148,13 @@ Results go to `target/state-stress/results/<mode>-<time>-<pid>/`:
   class one of `log` (a record or a point with no task, or one pushed into a full buffer), `calls`
   (a record held by no operation's call, or by two), `model` (the model's replay of a burst) and
   `checkpoint` (the State at a burst's end); and `HANG: ...`. An operation that answers what its
-  mix leaves it no room to panics, as do the log's own checks, which aborts the process; a build
-  that unwinds, as the tests do, reports the operation's as class `op` instead.
+  mix leaves it no room to panics, as do the log's own checks; the run fails as class `op`, or
+  `model` where the panic was in a task the library joins, and the process goes on to the next
+  run. The driver counts such a panic twice: as `panic: <where it panicked>` and as its class.
 
 Exit codes: 0 clean, 1 violations, 2 usage, an unknown option included, 99 stopped at the first
 violation (`--stop-on-violation`), 100 a hang: a task that didn't end within a minute, or no run
-ending for `--hang-seconds`. A panic aborts the process.
+ending for `--hang-seconds`. A panic fails its run, not the process.
 
 A single run by hand:
 

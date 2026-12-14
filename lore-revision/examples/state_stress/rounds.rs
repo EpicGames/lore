@@ -3,9 +3,9 @@
 //! `chaos`: runs of the harness's mixes until the time or the run count is up, each on settings
 //! drawn from the seed, each checked by the model's replay of its log and the checkpoint at its
 //! end. Its lines follow `store_stress`'s: on stdout `NOTE`, `COVERAGE` and `COVERAGE-GAP`, and its
-//! own `RUN` per run and `REPORT` summary; on stderr `VIOLATION` and `HANG`. A panic ends the
-//! process, as the release build aborts on one: the `NOTE running` line before each run names the
-//! run it ended.
+//! own `RUN` per run and `REPORT` summary; on stderr `VIOLATION` and `HANG`. A panic in a run's
+//! tasks fails the run; one on the driver thread, as in the log's checks, ends the process. The
+//! `NOTE running` line before each run names the run a crash or a hang ended.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -27,7 +27,7 @@ use crate::harness::mixes::Settings;
 use crate::harness::mixes::Variant;
 
 /// The exit codes: no violation; violations; a usage error; stopped at the first violation; a
-/// hang. A panic aborts the process instead.
+/// hang. A panic on the driver thread ends the process with Rust's 101 instead.
 pub const CLEAN: u8 = 0;
 pub const VIOLATIONS: u8 = 1;
 pub const USAGE: u8 = 2;
@@ -335,8 +335,7 @@ pub fn main(args: &Args) -> u8 {
             seed,
             variant,
         };
-        // Before the run, and flushed, so a run that aborts the process on a panic, or hangs, is
-        // named.
+        // Before the run, and flushed, so a run that crashes the process, or hangs, is named.
         println!("NOTE running {label}");
         let _ = std::io::stdout().flush();
         let result = mixes::replayed_on_workers(mix, &ops, settings);

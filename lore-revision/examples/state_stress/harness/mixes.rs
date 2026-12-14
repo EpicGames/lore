@@ -472,8 +472,7 @@ impl Modelled for Mixed {
 /// What failed a mix's run, by class: `op`, an operation's task panicked, as one does that answers
 /// what its mix leaves it no room to; `log`, a record or a point with no task; `calls`, a record
 /// held by no call or by two; `model`, the model's replay of the log; `checkpoint`, the checkpoint
-/// at the run's end. A panic anywhere else fails the run as a panic. So does an operation's in a
-/// build that aborts on a panic, as the release build does, where the process ends with it.
+/// at the run's end. A panic anywhere else fails the run as a panic.
 #[derive(Clone, Debug)]
 pub struct Failure {
     pub class: &'static str,
