@@ -63,6 +63,9 @@ You must review every change locally with the `review-change` skill (`.claude/sk
 2. Verify the work by hand to prove it works. Run the changed behaviour and check the result. These steps become the CR's test plan.
 3. Commit with a message that carries no authorship or tool attribution, such as a `Written with`, `Generated with` or `Co-Authored-By` line. Record a co-author as revision metadata instead, with `lore revision metadata set co-author "<name> <email>"` before `lore commit`.
 4. Create the CR, with a description that follows `.crowd/change_request_template.md` and carries no such attribution either.
+   - Prefix the title with the main crate the work relates to, such as `lore-revision: `.
+   - Describe only the final result. Leave out review rounds, the findings they raised and their fixes, and the iterations of the development loop.
+   - List follow-up work and deferred items in a condensed list, one sentence each, not as work items. When there are none, add no section for them.
 
 For a pull request on GitHub, follow `CONTRIBUTING.md` for steps 3 and 4 instead: sign off every commit, and disclose the AI tools used.
 
