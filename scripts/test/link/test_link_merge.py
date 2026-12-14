@@ -1580,17 +1580,11 @@ def test_link_conflict_abort_keeps_to_the_view(
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("same_file", [False, True], ids=["apart", "same-file"])
-def test_link_fixed_on_the_merged_branch_conflicts_with_its_own_merge(
-    new_lore_repo, same_file
-):
-    """A link both branches changed inside, which the merged branch also made fixed, holds its
-    own merge's result against the merged branch's fixed row, and abort restores the pre-merge
-    row and the files inside the link, a conflict there resolved included.
-
-    The link's own merge produces a revision on the linked branch this branch follows, so the
-    merged branch's flags cannot land on it.
-    """
+def test_link_fixed_on_the_merged_branch_holds_its_row_open(new_lore_repo):
+    """A link both branches changed inside, which the merged branch also made fixed, holds this
+    branch's row against the merged branch's fixed row with no merge of its repository, which
+    would land on the linked branch this branch follows, and abort restores the pre-merge row and
+    the files inside the link."""
     link_path = "linked/repo"
     repo = make_repo(new_lore_repo, {"main-file.txt": "main\n"})
     source_repo = make_repo(
@@ -1612,11 +1606,7 @@ def test_link_fixed_on_the_merged_branch_conflicts_with_its_own_merge(
     )
     feature_pin = link_pin(repo, source_repo.get_id())
     repo.branch_switch("main")
-    commit_inside_the_link(
-        "link-file.txt" if same_file else "other.txt",
-        "main\n",
-        "Main edits inside the link",
-    )
+    commit_inside_the_link("other.txt", "main\n", "Main edits inside the link")
     repo.link_remove(link_path)
     repo.commit("Remove the link", non_interactive=True)
     repo.push()
@@ -1626,10 +1616,6 @@ def test_link_fixed_on_the_merged_branch_conflicts_with_its_own_merge(
     main_pin = link_pin(repo, source_repo.get_id())
 
     repo.branch_switch("feature-branch")
-    if same_file:
-        repo.branch_merge_start("main", message="Merge main", non_interactive=True)
-        repo.write_files({f"{link_path}/link-file.txt": "main\n"})
-        repo.branch_merge_resolve(f"{link_path}/link-file.txt")
     output = repo.branch_merge_start("main", message="Merge main", non_interactive=True)
     assert f"Link conflict: {link_path}" in output, (
         f"The merge should hold the row open - Got:\n{output}"
@@ -1644,7 +1630,7 @@ def test_link_fixed_on_the_merged_branch_conflicts_with_its_own_merge(
     repo.branch_merge_abort()
     assert link_flags(repo, link_path) == 0
     assert link_pin(repo, source_repo.get_id()) == feature_pin, (
-        "Abort should restore the row this branch held before the link's own merge"
+        "Abort should restore the row this branch held"
     )
     assert mounted_files(repo, link_path) == {
         "link-file.txt": "feature\n",
@@ -3792,3 +3778,202 @@ def test_link_merge_takes_the_revision_the_merged_branch_pins(
         link_pin(repo, source_repo.get_id())
         == source_repo.branch_info("main").remote_latest
     )
+
+
+def following_link_at_three(
+    new_lore_repo, link_path: str
+) -> tuple[Lore, Lore, list[str]]:
+    """A parent on main following a link to a repository whose main went through three revisions
+    of `core.txt`, pinned at the third, and those three revisions."""
+    repo, source_repo = make_parent_with_link(
+        new_lore_repo, link_path, {"core.txt": "one\n"}
+    )
+    revisions = [link_pin(repo, source_repo.get_id())]
+    for name in ("two", "three"):
+        revisions.append(push_revision(source_repo, name, {"core.txt": f"{name}\n"}))
+    update_link(repo, link_path)
+    return repo, source_repo, revisions
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("theirs_move", "side"),
+    [("pin", "theirs"), ("commit", "mine"), ("commit", "theirs")],
+)
+def test_pins_chosen_on_both_branches_of_a_following_link_are_held_for_the_user(
+    new_lore_repo, theirs_move, side
+):
+    """Main pins an older revision of a following link. The merged branch pins another, or works
+    through the link. The merge holds the row until the user picks a side, writes nothing to the
+    linked repository, and the side picked lands and pushes."""
+    link_path = "linked/repo"
+    repo, source_repo, (one, two, three) = following_link_at_three(
+        new_lore_repo, link_path
+    )
+    repo.branch_create("feature-branch")
+    if theirs_move == "pin":
+        update_link(repo, link_path, pin=one)
+        theirs = {"core.txt": "one\n"}
+    else:
+        commit_through_mount(repo, {"feature.txt": "feature\n"}, link_path)
+        repo.push()
+        theirs = {"core.txt": "three\n", "feature.txt": "feature\n"}
+    repo.branch_switch("main")
+    update_link(repo, link_path, pin=two)
+
+    repo.branch_merge_start("feature-branch", message="Merge feature-branch")
+
+    assert link_row_conflicts(repo) == [link_path]
+    if side == "mine":
+        repo.branch_merge_resolve_mine(link_path)
+    else:
+        repo.branch_merge_resolve_theirs(link_path)
+    repo.commit("Merge feature-branch")
+    repo.push()
+    assert_link_holds(
+        repo, link_path, {"core.txt": "two\n"} if side == "mine" else theirs
+    )
+    assert source_repo.branch_info("main").remote_latest == three
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("merged_before", [False, True], ids=["first", "again"])
+def test_a_pin_chosen_on_the_target_survives_a_merge_of_a_branch_that_left_the_link(
+    new_lore_repo, merged_before
+):
+    """Main pins an older revision of a following link after branching, or after merging the
+    branch's work through the link. Merging the branch, which left the link since, keeps main's
+    pin."""
+    link_path = "linked/repo"
+    repo, source_repo, (one, _, _) = following_link_at_three(new_lore_repo, link_path)
+    repo.branch_create("feature-branch")
+    if merged_before:
+        commit_through_mount(repo, {"feature.txt": "feature\n"}, link_path)
+        repo.push()
+        repo.branch_switch("main")
+        repo.branch_merge("feature-branch", message="Merge feature-branch")
+        repo.push()
+        repo.branch_switch("feature-branch")
+    repo.write_commit_push("Edit outside the link", {DEFAULT_PARENT_FILE: "feature\n"})
+    repo.branch_switch("main")
+    update_link(repo, link_path, pin=one)
+
+    repo.branch_merge("feature-branch", message="Merge feature-branch")
+    repo.push()
+
+    assert_link_holds(repo, link_path, {"core.txt": "one\n"})
+    assert link_pin(repo, source_repo.get_id()) == one
+    assert read_text(repo, DEFAULT_PARENT_FILE) == "feature\n"
+
+
+@pytest.mark.smoke
+def test_a_pin_chosen_on_the_merged_branch_lands_with_no_linked_merge(new_lore_repo):
+    """The merged branch pins an older revision of a following link main left alone. The merge
+    lands that pin and writes nothing to the linked repository."""
+    link_path = "linked/repo"
+    repo, source_repo, (one, _, three) = following_link_at_three(new_lore_repo, link_path)
+    repo.branch_create("feature-branch")
+    update_link(repo, link_path, pin=one)
+    repo.branch_switch("main")
+    repo.write_commit_push("Edit outside the link", {DEFAULT_PARENT_FILE: "main\n"})
+
+    repo.branch_merge("feature-branch", message="Merge feature-branch")
+    repo.push()
+
+    assert link_pin(repo, source_repo.get_id()) == one
+    assert_link_holds(repo, link_path, {"core.txt": "one\n"})
+    assert source_repo.branch_info("main").remote_latest == three
+
+
+@pytest.mark.smoke
+def test_linked_work_taken_in_through_a_merge_of_the_link_alone_is_merged_as_work(
+    new_lore_repo,
+):
+    """The feature branch merges main ignoring links, then takes main's later work through the
+    link alone. Its pin holds the merge base's only through that link merge, and merging it into
+    main still merges the linked repository."""
+    link_path = "linked/repo"
+    repo, source_repo = make_parent_with_link(
+        new_lore_repo, link_path, {"core.txt": "one\n"}
+    )
+    repo.branch_create("feature-branch")
+    commit_through_mount(repo, {"feature.txt": "feature\n"}, link_path)
+    repo.push()
+    repo.branch_switch("main")
+    commit_through_mount(repo, {"first.txt": "first\n"}, link_path)
+    repo.push()
+    repo.branch_switch("feature-branch")
+    repo.branch_merge_start("main", message="Merge main", ignore_links=True)
+    repo.push()
+    repo.branch_switch("main")
+    commit_through_mount(repo, {"second.txt": "second\n"}, link_path)
+    repo.push()
+    repo.branch_switch("feature-branch")
+    repo.branch_merge_start("main", message="Merge main's link", link=link_path)
+    repo.push()
+    repo.branch_switch("main")
+
+    repo.branch_merge("feature-branch", message="Merge feature-branch")
+    repo.push()
+
+    assert link_row_conflicts(repo) == []
+    assert_link_holds(
+        repo,
+        link_path,
+        {
+            "core.txt": "one\n",
+            "feature.txt": "feature\n",
+            "first.txt": "first\n",
+            "second.txt": "second\n",
+        },
+    )
+
+
+@pytest.mark.smoke
+def test_a_pin_rolled_back_short_of_the_merge_base_is_held_for_the_user(new_lore_repo):
+    """Main moves a following link on, then pins it back to a revision that still holds the merge
+    base's pin, behind the linked branch's latest. The merged branch works through the link. The
+    merge holds the row for the user and writes nothing to the linked repository."""
+    link_path = "linked/repo"
+    repo, source_repo = make_parent_with_link(
+        new_lore_repo, link_path, {"core.txt": "one\n"}
+    )
+    repo.branch_create("feature-branch")
+    commit_through_mount(repo, {"feature.txt": "feature\n"}, link_path)
+    repo.push()
+    repo.branch_switch("main")
+    two = push_revision(source_repo, "two", {"core.txt": "two\n"})
+    three = push_revision(source_repo, "three", {"core.txt": "three\n"})
+    update_link(repo, link_path)
+    update_link(repo, link_path, pin=two)
+
+    repo.branch_merge_start("feature-branch", message="Merge feature-branch")
+
+    assert link_row_conflicts(repo) == [link_path]
+    assert source_repo.branch_info("main").remote_latest == three
+    repo.branch_merge_resolve_mine(link_path)
+    repo.commit("Merge feature-branch")
+    repo.push()
+    assert link_pin(repo, source_repo.get_id()) == two
+
+
+@pytest.mark.smoke
+def test_link_merge_alone_of_a_link_pinned_to_another_branch_is_refused(new_lore_repo):
+    """A merge of the link alone, where this branch pinned it to a revision of another linked
+    branch, is refused before it stages anything: its merge would land on that other branch."""
+    link_path = "linked/repo"
+    repo, source_repo, (one, _, _) = following_link_at_three(new_lore_repo, link_path)
+    repo.branch_create("feature-branch")
+    update_link(repo, link_path, pin=one)
+    repo.branch_switch("main")
+    commit_through_mount(repo, {"main.txt": "main\n"}, link_path)
+    repo.push()
+    linked_main = source_repo.branch_info("main").remote_latest
+    repo.branch_switch("feature-branch")
+
+    with pytest.raises(NotSupportedError):
+        repo.branch_merge_start("main", message="Merge main", link=link_path)
+
+    assert_nothing_staged(repo)
+    assert link_pin(repo, source_repo.get_id()) == one
+    assert source_repo.branch_info("main").remote_latest == linked_main

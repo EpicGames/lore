@@ -6,6 +6,7 @@ import os
 import pytest
 from error_types import (
     ImproperArgumentsError,
+    LinkPinsDivergeError,
     LocalChanges,
     NotInProgress,
     NotSupportedError,
@@ -2661,6 +2662,90 @@ def test_link_merge_all_refuses_a_link_the_merged_branch_adds_on_another_branch(
 
     assert_nothing_staged(urc)
     assert [d.branch_info(b).remote_latest for b in ("main", "feature")] == latests
+
+
+@pytest.mark.smoke
+def test_link_merge_all_lands_a_link_added_beside_a_pin_the_target_chose(new_lore_repo):
+    """Main rolls back the links to a repository with `link update --pin`, and the merged branch,
+    which left them, adds another link to it. The added link lands at main's rolled-back pin, with
+    no merge of the repository, and the merge commits and pushes all three mounts there."""
+    urc, d, _ = links_to_one_repository(new_lore_repo, "subtrees")
+    rolled_back = link_pin(urc, d.get_id())
+    newer = push_revision(d, "Newer d", {"a/d.txt": "newer\n"})
+    update_link(urc, "libs/a", pin=newer)
+    urc.branch_create("feature")
+    add_a_link(urc, d, "c", "libs/c", message="Link d a third time")
+    urc.branch_switch("main")
+    update_link(urc, "libs/a", pin=rolled_back)
+    latest = d.branch_info("main").remote_latest
+
+    urc.branch_merge_start("feature", message="Merge feature")
+    urc.push()
+
+    assert d.branch_info("main").remote_latest == latest
+    for repo in [urc, urc.clone()]:
+        assert [link_pin_at(repo, mount) for mount in ("libs/a", "libs/b", "libs/c")] == [
+            rolled_back
+        ] * 3
+        assert_files_hold(
+            repo, {"libs/a/d.txt": "base\n", "libs/b/d.txt": "base\n", "libs/c/d.txt": "base\n"}
+        )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("main", ["leaves", "moves"])
+def test_link_merge_all_refuses_a_link_added_to_a_repository_whose_pin_a_branch_chose(
+    new_lore_repo, main
+):
+    """The merged branch rolls back the links to a repository with `link update --pin` and adds
+    another link to it. The added link can't land beside the other links' rows, which name their
+    branch, so the merge is refused before anything is written."""
+    urc, d, _ = links_to_one_repository(new_lore_repo, "subtrees")
+    rolled_back = link_pin(urc, d.get_id())
+    newer = push_revision(d, "Newer d", {"a/d.txt": "newer\n"})
+    update_link(urc, "libs/a", pin=newer)
+    urc.branch_create("feature")
+    update_link(urc, "libs/a", pin=rolled_back)
+    add_a_link(urc, d, "c", "libs/c", message="Link d a third time")
+    urc.branch_switch("main")
+    if main == "moves":
+        urc.write_commit_push("Change d on main", {"libs/a/main.txt": "main\n"})
+    pin = link_pin(urc, d.get_id())
+    latest = d.branch_info("main").remote_latest
+
+    with pytest.raises(LinkPinsDivergeError):
+        urc.branch_merge_start("feature", message="Merge feature")
+
+    assert_nothing_staged(urc)
+    assert link_pin(urc, d.get_id()) == pin
+    assert d.branch_info("main").remote_latest == latest
+
+
+@pytest.mark.smoke
+def test_link_merge_all_refuses_a_pin_chosen_under_one_holder_and_worked_under_another(
+    new_lore_repo,
+):
+    """Two holders link one repository. The merged branch rolls the pin back under one and works
+    through the other, so one link would take a merge of the repository and the other its row's
+    pin. The merge is refused before anything is written."""
+    urc, d, _ = links_to_one_repository(new_lore_repo, "nested")
+    first, second = LINKS_TO_ONE_REPOSITORY["nested"]
+    rolled_back = link_pin_at(urc, first)
+    change_through_both_links(urc, "nested", {"d.txt": "newer\n"})
+    urc.branch_create("feature")
+    update_link(urc, first, pin=rolled_back)
+    urc.write_commit_push(
+        "Change d through the second link", {f"{second}/feature.txt": "feature\n"}
+    )
+    urc.branch_switch("main")
+    change_through_both_links(urc, "nested", {"main.txt": "main\n"})
+    latest = d.branch_info("main").remote_latest
+
+    with pytest.raises(ImproperArgumentsError):
+        urc.branch_merge_start("feature", message="Merge feature")
+
+    assert_nothing_staged(urc)
+    assert d.branch_info("main").remote_latest == latest
 
 
 @pytest.mark.smoke

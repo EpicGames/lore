@@ -2785,8 +2785,16 @@ A link's row, its pin, the branch it follows, its flags and the folder it mounts
 three ways against the common ancestor. A row only the merged branch changed lands whole. A
 row both branches changed is a conflict the merge holds open: the user settles it to either
 side's whole row with `branch merge resolve mine|theirs`, or to this branch's row with a plain
-`branch merge resolve`, and the commit is refused until then. Where both sides follow their own
-parent's branch, only the pin differs: it is left to the link's own merge, and otherwise stays.
+`branch merge resolve`, and the commit is refused until then. Where both rows follow their own
+parent's branch with the same flags, the linked repository's history decides instead. A pin moved
+by work holds the pin of the common ancestor, on its own history or through merges of the linked
+branches. Where both pins hold it, the link's own merge settles the pin. Any other move is a
+choice, such as `link update --pin` back in history, behind the latest of the linked branch it
+reads, or to another branch's revision, which no merge of the repository makes: the row merges
+three ways, pin included, and no linked revision is written. A link the merged branch adds to a
+repository whose pin a branch chose lands at this branch's pin where the merged branch's rows pin
+it as this branch's do, or as the common ancestor's did; the merge is refused otherwise, where a link the merged branch adds brings the repository in before a chosen
+link reaches it, or where a branch chose the pin of one link to a repository and not of another.
 A row's branch is read under its own parent's branch, so a row following its parent names the
 same branch on either side. A row of a nested link is held open and settled the same way, in the
 merge of the link holding it. Which side was chosen is bookkeeping for the merge in progress and
@@ -2818,6 +2826,9 @@ repositories that have changes. Two operations are scoped to a single link:
   leaves the parent's own staged changes in place. The other mounts of the link's repository
   in the repository holding it take the same merge, abort and commit. A link reached through a
   repository mounted several times is refused, and the merge of every link handles it.
+  A link whose row names another branch is refused, as its merge would land on that branch. A
+  following link rolled back on its own linked branch is merged from that pin, which leaves a
+  merge revision that doesn't hold the linked branch's latest.
 
 Both operations exist because the cascading default isn't always what the user wants.
 Working on a single linked repository at a time, with the parent quiet, matches the

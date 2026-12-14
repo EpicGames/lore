@@ -291,6 +291,8 @@ pub enum LinkMergeSkipReason {
     AlreadyAtSource = 2,
     /// Source and current revisions agree on every file — no synthetic merge needed.
     NoContentDivergence = 3,
+    /// A branch chose the link's pin rather than moving it by work, so its row merges instead.
+    PinChosen = 4,
 }
 
 /// Data for the event sent when a link is skipped during a merge.
@@ -593,9 +595,8 @@ async fn merge_repository(
         &repository,
         &state_current,
         merge.source.current_branch,
-        &state_base,
-        &state_source,
-        &left_out,
+        (&state_base, &state_source),
+        (&left_out, &[]),
         None,
     )
     .await?;
@@ -796,12 +797,7 @@ async fn merge_source_of_pin(
     current_branch: BranchId,
     current_signature: Hash,
 ) -> Result<(MergeSource, Arc<State>), MergeError> {
-    let state = state::State::deserialize(repository.clone(), pin)
-        .await
-        .forward::<MergeError>("deserializing the merged pin's state")?;
-    let source_branch = link::parent_branch(&state, repository)
-        .await
-        .forward::<MergeError>("reading the branch the merged pin is on")?;
+    let (state, source_branch) = pin_with_branch(repository, pin).await?;
     let source = MergeSource {
         source_branch,
         current_branch,
@@ -889,9 +885,8 @@ async fn check_link_pins(
     repository: &Arc<RepositoryContext>,
     state_current: &Arc<State>,
     current_branch: BranchId,
-    state_base: &Arc<State>,
-    state_source: &Arc<State>,
-    left_out: &[NodeID],
+    (state_base, state_source): (&Arc<State>, &Arc<State>),
+    (left_out, chosen): (&[NodeID], &[NodeID]),
     mount: Option<&Mount>,
 ) -> Result<(Vec<link::LinkPinConflict>, bool), MergeError> {
     let link::LinkPinClassification {
@@ -904,6 +899,7 @@ async fn check_link_pins(
         state_source,
         link::LinkPinResolution::ThreeWay(state_base.clone()),
         left_out,
+        chosen,
     )
     .await
     .forward::<MergeError>("comparing link pins with the merged branch")?;
@@ -1114,7 +1110,7 @@ pub async fn merge_start(
                 current_branch,
                 &state_source,
                 link::LinkPinResolution::ThreeWay(state_base),
-                &[],
+                (&[], &[]),
             )
             .await
             .forward::<MergeError>("comparing link pins")?;
@@ -1273,6 +1269,15 @@ async fn merge_start_link(
                 "Link {link_path} has auto-follow disabled"
             )));
         }
+    }
+    if link_reference.foreign_branch(owner_branch).is_some() {
+        return Err(NotSupported {
+            operation: format!(
+                "merging the link at {link_path} alone, which is pinned to a revision of another \
+                 branch rather than following this one. Merge the branch whole to settle its pin"
+            ),
+        }
+        .into());
     }
     let holder_ids: Vec<RepositoryId> = chain
         .holders()
@@ -1588,6 +1593,9 @@ struct FirstReach {
     branch: BranchId,
     /// Why the link takes no merge, where it takes none.
     skipped: Option<LinkMergeSkipReason>,
+    /// For a link whose pin a branch chose, the pin a link the merged branch adds to its repository
+    /// lands at, where it can land.
+    lands: Option<Hash>,
     /// Whether its merge can conflict: in it, in a merge nested in it, in a pin both sides moved
     /// there, or in the merge of a link it brings in.
     conflicts: bool,
@@ -1610,6 +1618,7 @@ impl FirstReach {
             signature: link.link_reference.signature,
             branch: link.resolved_branch,
             skipped,
+            lands: None,
             conflicts: false,
             shared: false,
             brought_in: false,
@@ -1626,6 +1635,7 @@ impl FirstReach {
             signature: Hash::default(),
             branch: BranchId::default(),
             skipped: None,
+            lands: None,
             conflicts: true,
             shared: false,
             brought_in: true,
@@ -1642,6 +1652,7 @@ impl FirstReach {
             signature: merged.link_reference.signature,
             branch: merged.link_reference.resolve_branch(current_branch),
             skipped: None,
+            lands: None,
             conflicts: false,
             shared: false,
             brought_in: false,
@@ -1673,6 +1684,8 @@ struct NestedLinkMerges {
     sources: Vec<RelativePath>,
     /// The paths of the rows both sides moved that `mount` leaves out.
     unheld: Vec<String>,
+    /// The links whose pin a branch chose, whose rows merge three ways.
+    chosen: Vec<NodeID>,
     /// The base and source of the link's merge, between which the pins of the links not merged
     /// in their own right are carried.
     state_base: Arc<State>,
@@ -1906,14 +1919,23 @@ async fn enumerate_eligible_links(
     Ok(eligible_links)
 }
 
-/// The revision of each repository the links of `eligible`, links `holder` holds, reach, that
-/// `state_source`, the merged branch's state of `holder`, pins where its row follows its branch.
-/// Refuses a repository `state_source` pins at different revisions, which would merge it twice.
+/// What the merge of each repository the links of `eligible`, links `holder` holds on
+/// `current_branch`, reach, takes of what `state_source`, the merged branch's state of `holder`,
+/// pins. Refuses a repository `state_source` pins at different revisions, which would merge it
+/// twice.
+///
+/// A pin moved by work holds the one `state_base`, the merge's common ancestor, has, where both
+/// rows follow their branch with the same flags. Where both pins moved by work, the repository is
+/// merged from the merged branch's pin. Any other move is a choice, such as `link update --pin` back
+/// in history or to another branch's revision, and the link's row merges three ways. So is a pin
+/// this branch moved behind the latest of the linked branch it reads. Every pin holds a repository
+/// the common ancestor doesn't link, so links both branches added are merged.
 async fn merged_pins(
     holder: &Arc<RepositoryContext>,
-    state_source: &Arc<State>,
+    (state_base, state_source): (&Arc<State>, &Arc<State>),
+    current_branch: BranchId,
     eligible: &[EligibleLink],
-) -> Result<HashMap<RepositoryId, Hash>, MergeError> {
+) -> Result<HashMap<RepositoryId, MergedPin>, MergeError> {
     let (rows, source_branch) = tokio::try_join!(
         async {
             state_source
@@ -1929,17 +1951,190 @@ async fn merged_pins(
     )?;
     let followed = followed_pins(&rows, source_branch);
     let mut pins = HashMap::new();
+    let mut moved = Vec::new();
+    let mut chosen = Vec::new();
     for link in eligible {
         let repository = link.link_context.id;
+        let mine = &link.link_reference;
+        let mut theirs = rows.iter().filter(|row| row.repository == repository);
         match followed.get(&repository) {
-            Some(Some(pin)) => {
-                pins.insert(repository, *pin);
-            }
+            None if theirs.next().is_none() => {}
             Some(None) => return Err(merged_pinned_differently(repository, link.shown_path())),
-            None => {}
+            Some(&Some(pin))
+                if mine.foreign_branch(current_branch).is_none()
+                    && theirs.all(|row| {
+                        row.foreign_branch(source_branch).is_none() && row.flags == mine.flags
+                    }) =>
+            {
+                if pins.contains_key(&repository) {
+                    continue;
+                }
+                pins.insert(repository, MergedPin::Merge(pin));
+                if mine.signature != pin {
+                    moved.push((link, pin));
+                }
+            }
+            _ => chosen.push(link),
         }
     }
+    if moved.is_empty() && chosen.is_empty() {
+        return Ok(pins);
+    }
+    let base_rows = state_base
+        .link_list(holder.clone())
+        .await
+        .forward::<MergeError>("listing the merge base's links")?;
+    let base_row =
+        |repository: RepositoryId| base_rows.iter().find(|row| row.repository == repository);
+    let worked = link::try_join_links(
+        moved
+            .iter()
+            .map(async |(link, pin)| {
+                let base =
+                    base_row(link.link_context.id).map_or_else(Hash::default, |row| row.signature);
+                let mine = link.link_reference.signature;
+                Ok::<_, MergeError>(
+                    holds(&link.link_context, *pin, base).await?
+                        && holds(&link.link_context, mine, base).await?
+                        && (mine == base || holds_read_latest(link).await?),
+                )
+            })
+            .collect(),
+    )
+    .await?;
+    chosen.extend(
+        moved
+            .iter()
+            .zip(worked)
+            .filter(|(_, worked)| !worked)
+            .map(|((link, _), _)| *link),
+    );
+    for link in chosen {
+        let repository = link.link_context.id;
+        let lands = chosen_landing(link, &rows, base_row(repository));
+        let lands = match pins.get(&repository) {
+            Some(MergedPin::Chosen { lands: before }) => lands.filter(|pin| *before == Some(*pin)),
+            _ => lands,
+        };
+        pins.insert(repository, MergedPin::Chosen { lands });
+    }
     Ok(pins)
+}
+
+/// The pin a link the merged branch adds to the repository of `link`, whose pin a branch chose,
+/// lands at: the pin of `link`, where the merged branch's rows `theirs` pin the repository as it
+/// does, or as `base`, the merge base's row, did, leaving the choice to this branch. `None`
+/// otherwise, as the merge stages the added link before the rows merge.
+fn chosen_landing(
+    link: &EligibleLink,
+    theirs: &[state::LinkReference],
+    base: Option<&state::LinkReference>,
+) -> Option<Hash> {
+    let mine = &link.link_reference;
+    let row = |row: &state::LinkReference| (row.signature, row.branch, row.flags);
+    let theirs = theirs
+        .iter()
+        .filter(|row| row.repository == link.link_context.id);
+    theirs.clone().next()?;
+    let all_pin = |pinned| theirs.clone().all(|other| row(other) == row(pinned));
+    let left = base.is_some_and(|base| base.flags == mine.flags && all_pin(base));
+    (left || all_pin(mine)).then_some(mine.signature)
+}
+
+/// Whether the pin of `link` holds the local latest of the linked branch it reads, which a pin
+/// moved back in history doesn't. The local latest, as an instance behind the remote pins no
+/// revision its local latest lacks. A branch the instance doesn't hold has nothing to hold.
+async fn holds_read_latest(link: &EligibleLink) -> Result<bool, MergeError> {
+    let latest = branch::load_latest_local(link.link_context.clone(), link.read_branch)
+        .await
+        .unwrap_or_default();
+    if latest.is_zero() {
+        return Ok(true);
+    }
+    holds(&link.link_context, link.link_reference.signature, latest).await
+}
+
+/// What a link's merge takes of the revision of its repository the merged branch pins.
+#[derive(Clone, Copy)]
+enum MergedPin {
+    /// The merge takes in this revision.
+    Merge(Hash),
+    /// A branch chose its pin: the repository takes no merge, and the link's row merges three
+    /// ways. `lands` is the pin a link the merged branch adds to the repository lands at, where it
+    /// can land ([`chosen_landing`]).
+    Chosen { lands: Option<Hash> },
+}
+
+/// Whether `revision` of `link_context` holds `ancestor`: `ancestor` is on its first-parent
+/// history ([`branch::is_on_history_of`]), or is the common ancestor of the two that a merge of them
+/// resolves, which follows merges between their branches.
+async fn holds(
+    link_context: &Arc<RepositoryContext>,
+    revision: Hash,
+    ancestor: Hash,
+) -> Result<bool, MergeError> {
+    if branch::is_on_history_of(link_context, ancestor, revision).await {
+        return Ok(true);
+    }
+    Box::pin(holds_through_merges(link_context, revision, ancestor)).await
+}
+
+/// [`holds`] by the common ancestor of `revision` and `ancestor`, where histories that share no
+/// ancestor, or branches that share no branch, hold neither. Boxed: a cold path, taken where the
+/// first-parent walk finds no `ancestor`, whose search would otherwise make every caller's future
+/// as large as its own.
+async fn holds_through_merges(
+    link_context: &Arc<RepositoryContext>,
+    revision: Hash,
+    ancestor: Hash,
+) -> Result<bool, MergeError> {
+    let ((_, branch), (_, ancestor_branch)) = tokio::try_join!(
+        pin_with_branch(link_context, revision),
+        pin_with_branch(link_context, ancestor),
+    )?;
+    match branch::resolve_diff3_base(
+        link_context.clone(),
+        ancestor_branch,
+        ancestor,
+        branch,
+        revision,
+    )
+    .await
+    {
+        Ok(base) => Ok(base == ancestor),
+        Err(branch::BranchError::Divergent(_) | branch::BranchError::InvalidArguments(_)) => {
+            Ok(false)
+        }
+        Err(err) => Err(err).forward::<MergeError>("resolving the common ancestor of two pins"),
+    }
+}
+
+/// The state of `pin`, a revision of `repository`, and the branch it was committed on.
+async fn pin_with_branch(
+    repository: &Arc<RepositoryContext>,
+    pin: Hash,
+) -> Result<(Arc<State>, BranchId), MergeError> {
+    let state = state::State::deserialize(repository.clone(), pin)
+        .await
+        .forward::<MergeError>("deserializing a pin's state")?;
+    let branch = link::parent_branch(&state, repository)
+        .await
+        .forward::<MergeError>("reading the branch a pin is on")?;
+    Ok((state, branch))
+}
+
+/// The nodes of the links of `eligible` whose pin a branch chose, as `pins` says.
+fn chosen_nodes(eligible: &[EligibleLink], pins: &HashMap<RepositoryId, MergedPin>) -> Vec<NodeID> {
+    eligible
+        .iter()
+        .filter(|link| {
+            matches!(
+                pins.get(&link.link_context.id),
+                Some(MergedPin::Chosen { .. })
+            )
+        })
+        .map(|link| link.link_reference.local_node)
+        .collect()
 }
 
 /// The pin of each repository `rows`, link rows under a parent on `parent_branch`, follow their
@@ -2491,7 +2686,14 @@ async fn merge_start_all(
         }
         kept_by_the_merge(eligible, &removed_links)
     });
-    let pins = merged_pins(&repository, &state_source, &eligible_links).await?;
+    let pins = merged_pins(
+        &repository,
+        (&state_base, &state_source),
+        current_branch,
+        &eligible_links,
+    )
+    .await?;
+    let chosen = chosen_nodes(&eligible_links, &pins);
     let mut reached: FirstReaches = merged_links
         .iter()
         .map(|merged| {
@@ -2547,9 +2749,8 @@ async fn merge_start_all(
         &repository,
         &state_current,
         current_branch,
-        &state_base,
-        &state_source,
-        &left_out,
+        (&state_base, &state_source),
+        (&left_out, &chosen),
         Some(&Mount::root()),
     )
     .await?;
@@ -2643,8 +2844,7 @@ async fn merge_start_all(
         carried,
         nested,
         &mut reached,
-        &state_base,
-        &state_source,
+        (&state_base, &state_source, &chosen),
         dry_run,
     ))
     .await
@@ -2706,7 +2906,8 @@ impl LinkCheck {
 
 /// Checks the merge of `branch` into each of `eligible` against what `check` says, with the merges
 /// of the links nested in each, leaving out each link whose merge would change nothing. A link to a
-/// repository in `pins` takes in the revision it maps to, and any other the latest of `branch`.
+/// repository in `pins` takes in the revision it maps to, or is left out where a branch chose its
+/// pin, and any other takes in the latest of `branch`.
 /// `holders` are the repositories holding `eligible`, the main repository first.
 ///
 /// A link to a repository in `reached`, which a link planned before reaches, is checked at its
@@ -2722,7 +2923,7 @@ impl LinkCheck {
 /// revisions to be written.
 async fn plan_link_merges(
     eligible: Vec<EligibleLink>,
-    pins: &HashMap<RepositoryId, Hash>,
+    pins: &HashMap<RepositoryId, MergedPin>,
     branch: BranchId,
     holders: &[RepositoryId],
     reached: &mut FirstReaches,
@@ -2732,20 +2933,21 @@ async fn plan_link_merges(
         eligible
             .iter()
             .map(async |eligible| match pins.get(&eligible.link_context.id) {
-                Some(&pin) => merge_source_of_pin(
+                Some(&MergedPin::Merge(pin)) => merge_source_of_pin(
                     &eligible.link_context,
                     pin,
                     eligible.read_branch,
                     eligible.link_reference.signature,
                 )
                 .await
-                .map(|(source, _)| LinkSource::Pin(source)),
+                .map(|(source, _)| Some(LinkSource::Pin(source))),
+                Some(MergedPin::Chosen { .. }) => Ok(None),
                 // `merge into --link` may have pushed to the remote without touching the local
                 // latest.
                 None => branch::load_latest_preferring_remote(&eligible.link_context, branch)
                     .await
                     .forward_any::<MergeError>("loading the merged branch's latest")
-                    .map(LinkSource::Latest),
+                    .map(|latest| Some(LinkSource::Latest(latest))),
             })
             .collect(),
     )
@@ -2755,6 +2957,7 @@ async fn plan_link_merges(
     for (index, (link, source)) in eligible.iter().zip(&sources).enumerate() {
         let repository = link.link_context.id;
         if last_link.insert(repository, index).is_none()
+            && let Some(source) = source
             && reached
                 .get(&repository)
                 .is_none_or(|first| first.brought_in)
@@ -2780,10 +2983,19 @@ async fn plan_link_merges(
         } else {
             None
         };
+        let Some(source) = source else {
+            let lands = match pins.get(&repository) {
+                Some(&MergedPin::Chosen { lands }) => lands,
+                _ => None,
+            };
+            skip_chosen(&eligible, holder, lands, reached)?;
+            continue;
+        };
         if let Some(first_reach) = reached.get_mut(&repository)
             && !first_reach.brought_in
         {
             refuse_reaching_again(first_reach, &eligible, holder)?;
+            refuse_choosing_apart(first_reach, &eligible, false)?;
             if let Some(reason) = first_reach.skipped {
                 skip_link(&eligible, reason);
                 continue;
@@ -2935,6 +3147,44 @@ async fn plan_link_merges(
     Ok(planned_links)
 }
 
+/// Leaves out `eligible`, whose pin a branch chose and whose row lands at `lands` where this branch
+/// left it, as a first link to its repository from `holder` that takes no merge, or as a further
+/// link that pins what the first does. Refuses a repository a link the merged branch adds brought
+/// in, whose merge the row can't land at.
+fn skip_chosen(
+    eligible: &EligibleLink,
+    holder: RepositoryId,
+    lands: Option<Hash>,
+    reached: &mut FirstReaches,
+) -> Result<(), MergeError> {
+    let reason = LinkMergeSkipReason::PinChosen;
+    match reached.get_mut(&eligible.link_context.id) {
+        Some(first_reach) if first_reach.brought_in => {
+            return Err(adding_to_a_chosen_pin(
+                eligible.link_context.id,
+                &first_reach.link_path,
+                eligible.shown_path(),
+            ));
+        }
+        Some(first_reach) => {
+            refuse_reaching_again(first_reach, eligible, holder)?;
+            refuse_choosing_apart(first_reach, eligible, true)?;
+        }
+        None => {
+            reached.insert(
+                eligible.link_context.id,
+                FirstReach {
+                    lands,
+                    ..FirstReach::of(eligible, holder, Some(reason))
+                },
+            );
+        }
+    }
+    lore_debug!("Skipping link at {}: {reason:?}", eligible.shown_path());
+    skip_link(eligible, reason);
+    Ok(())
+}
+
 /// Keeps the mount of `eligible`, which materializes `source` of its repository, in `mounts`,
 /// where `check` is [`LinkCheck::WorkingTree`].
 fn keep_mount(
@@ -3023,8 +3273,8 @@ async fn fast_forward(
 enum LinkSource {
     /// The revision the merged branch pins, merged from the branch it was made on.
     Pin(MergeSource),
-    /// The latest of the merged branch, for a merge of the link alone, a link whose merged row
-    /// names another branch, and a repository the merged branch doesn't pin.
+    /// The latest of the merged branch, for a merge of the link alone and a repository the merged
+    /// branch doesn't pin.
     Latest(Hash),
 }
 
@@ -3173,6 +3423,45 @@ fn refuse_reaching_again(
     Ok(())
 }
 
+/// The refusal of a merge that adds the link at `added` to `repository`, whose pin at `chosen` a
+/// branch chose, where the merge can't tell where the added link lands.
+fn adding_to_a_chosen_pin(repository: RepositoryId, added: &str, chosen: &str) -> MergeError {
+    InvalidArguments {
+        reason: format!(
+            "the merged branch adds the link at {} to repository {repository}, whose pin at {} a \
+             branch chose rather than moved by work, so the merge can't tell where the added link \
+             lands. Pin the links to the repository alike on one branch and merge again",
+            link::display_path(added),
+            link::display_path(chosen)
+        ),
+    }
+    .into()
+}
+
+/// Refuses `again`, a later link to the repository `first` reaches, where a branch chose the pin of
+/// one of the two, as `chosen` says of `again`, and not of the other: one would take a merge of the
+/// repository and the other its row's pin.
+fn refuse_choosing_apart(
+    first: &FirstReach,
+    again: &EligibleLink,
+    chosen: bool,
+) -> Result<(), MergeError> {
+    if (first.skipped == Some(LinkMergeSkipReason::PinChosen)) == chosen {
+        return Ok(());
+    }
+    Err(InvalidArguments {
+        reason: format!(
+            "the links at {} and {} reach repository {}, and a branch chose the pin of only one of \
+             them rather than moving it by work. Pin the repository alike under both links on each \
+             branch and merge again",
+            link::display_path(&first.link_path),
+            link::display_path(again.shown_path()),
+            again.link_context.id
+        ),
+    }
+    .into())
+}
+
 /// The refusal of a merge of `repository` into the link at `path`, which the merged branch pins at
 /// different revisions.
 fn merged_pinned_differently(repository: RepositoryId, path: &str) -> MergeError {
@@ -3297,13 +3586,20 @@ async fn plan_nested_link_merges(
         }
         kept_by_the_merge(nested, &removed)
     });
-    let pins = merged_pins(link_context, &state_source, &eligible).await?;
     let mut left_out = links_the_diff_replaces(link_context, link_state, &checked.diff).await?;
     let base = checked.diff.base;
 
     let state_base = state::State::deserialize(link_context.clone(), base)
         .await
         .forward::<MergeError>("deserializing the link's diff base state")?;
+    let pins = merged_pins(
+        link_context,
+        (&state_base, &state_source),
+        link_branch,
+        &eligible,
+    )
+    .await?;
+    let chosen = chosen_nodes(&eligible, &pins);
     let planned = plan_link_merges(eligible, &pins, branch, &chain, reached, check).await?;
     let incoming = if at_limit {
         Vec::new()
@@ -3329,9 +3625,8 @@ async fn plan_nested_link_merges(
         link_context,
         link_state,
         link_branch,
-        &state_base,
-        &state_source,
-        &left_out,
+        (&state_base, &state_source),
+        (&left_out, &chosen),
         held,
     )
     .await?;
@@ -3363,6 +3658,7 @@ async fn plan_nested_link_merges(
         mounts: Vec::new(),
         sources: Vec::new(),
         unheld,
+        chosen,
         state_base,
         state_source,
     })
@@ -3601,7 +3897,7 @@ async fn stage_nested(
         link_branch,
         &nested.state_source,
         nested.state_base,
-        &merged_nodes,
+        (&merged_nodes, &nested.chosen),
         write.dry_run,
     )
     .await?;
@@ -3634,7 +3930,8 @@ async fn stage_nested(
 
 /// Carries onto `state`, the merge of `link_context` on `link_branch` from `state_base`, the pins
 /// of the links only `state_source`, the merged side, moved, but for those of `merged_nodes`,
-/// merged in their own right, and for all of them on a `dry_run`. Returns the rows both branches
+/// merged in their own right, and for all of them on a `dry_run`. The rows of `chosen`, whose pin
+/// a branch chose, merge three ways, pin included. Returns the rows both branches
 /// moved, and whether a pin was carried.
 #[allow(clippy::too_many_arguments)]
 async fn carry_link_pins(
@@ -3643,7 +3940,7 @@ async fn carry_link_pins(
     link_branch: BranchId,
     state_source: &Arc<State>,
     state_base: Arc<State>,
-    merged_nodes: &[NodeID],
+    (merged_nodes, chosen): (&[NodeID], &[NodeID]),
     dry_run: bool,
 ) -> Result<(Vec<link::LinkPinConflict>, bool), MergeError> {
     let link::LinkPinClassification { planned, conflicts } = link::classify_link_pins(
@@ -3652,7 +3949,7 @@ async fn carry_link_pins(
         link_branch,
         state_source,
         link::LinkPinResolution::ThreeWay(state_base),
-        merged_nodes,
+        (merged_nodes, chosen),
     )
     .await
     .forward::<MergeError>("comparing link pins with the merged branch")?;
@@ -3971,6 +4268,13 @@ async fn plan_incoming_links(
         else {
             continue;
         };
+        if first.skipped == Some(LinkMergeSkipReason::PinChosen) && first.lands.is_none() {
+            return Err(adding_to_a_chosen_pin(
+                *link_id,
+                &shown_link_path(mount, &mounts[0].link_path),
+                &first.link_path,
+            ));
+        }
         // The links land at that link's merge, which is written even where its own link goes.
         first.shared |= first.skipped.is_none();
         if first.conflicts_beyond(holder) {
@@ -4529,7 +4833,7 @@ fn joined_pin(
         .ok_or_else(|| MergeError::internal(format!("link not found: {link_path}")))?;
     match (first.merged, first.skipped) {
         (Some(merged), _) => Ok((merged, first.signature)),
-        (None, Some(_)) => Ok((first.signature, first.signature)),
+        (None, Some(_)) => Ok((first.lands.unwrap_or(first.signature), first.signature)),
         (None, None) => Err(NotSupported {
             operation: format!(
                 "merging repository {link_id}, which the link at {} the merged branch adds reaches \
@@ -5010,8 +5314,7 @@ async fn finalize_main_merge(
     carried: Vec<carry::Carry>,
     mut nested: LinkMergeOutcome,
     reached: &mut FirstReaches,
-    state_base: &Arc<State>,
-    state_source: &Arc<State>,
+    (state_base, state_source, chosen): (&Arc<State>, &Arc<State>, &[NodeID]),
     dry_run: bool,
 ) -> Result<Hash, MergeError> {
     let MergeRepositoryResult {
@@ -5147,7 +5450,7 @@ async fn finalize_main_merge(
         current_branch,
         state_source,
         link::LinkPinResolution::ThreeWay(state_base.clone()),
-        &merged_nodes,
+        (&merged_nodes, chosen),
     )
     .await
     .forward::<MergeError>("comparing link pins with the merged branch")?;
@@ -10390,7 +10693,7 @@ async fn commit_nested_into(
         link_branch,
         &nested.state_source,
         nested.state_base,
-        &merged_nodes,
+        (&merged_nodes, &nested.chosen),
         false,
     )
     .await?;

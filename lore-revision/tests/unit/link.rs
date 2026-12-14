@@ -1652,7 +1652,7 @@ async fn a_conflicting_row_leaves_its_sibling_rows_to_the_user() {
                 BranchId::default(),
                 &incoming,
                 LinkPinResolution::ThreeWay(base),
-                &[],
+                (&[], &[]),
             )
             .await
             .expect("classifying the rows");
@@ -1708,7 +1708,7 @@ async fn a_conflicting_row_leaves_a_sibling_row_only_this_branch_holds_to_the_us
                 BranchId::default(),
                 &incoming,
                 LinkPinResolution::ThreeWay(base),
-                &[],
+                (&[], &[]),
             )
             .await
             .expect("classifying the rows");

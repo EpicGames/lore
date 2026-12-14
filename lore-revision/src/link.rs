@@ -4547,14 +4547,15 @@ struct LinkPinSides<'a> {
 /// here instead. Where both sides follow their own parent's branch, the pin only
 /// means something on the parent branch whose mirror produced it, so it moves by
 /// the link's own branch merge. Links whose node is in `skip_nodes` keep the pin
-/// that merge gave them.
+/// that merge gave them. Those in `chosen`, whose pin a branch chose, merge the pin three ways
+/// with the rest of the row.
 pub fn classify_link_pins<'a>(
     repository: Arc<RepositoryContext>,
     state_staged: &'a Arc<State>,
     staged_branch: BranchId,
     state_incoming: &'a Arc<State>,
     resolution: LinkPinResolution,
-    skip_nodes: &'a [NodeID],
+    (skip_nodes, chosen): (&'a [NodeID], &'a [NodeID]),
 ) -> impl Future<Output = Result<LinkPinClassification, LinkError>> + 'a {
     classify_link_pins_except(
         repository,
@@ -4562,7 +4563,7 @@ pub fn classify_link_pins<'a>(
         staged_branch,
         state_incoming,
         resolution,
-        skip_nodes,
+        (skip_nodes, chosen),
         &[],
     )
 }
@@ -4579,6 +4580,7 @@ pub fn classify_link_pins_before_merge<'a>(
     state_incoming: &'a Arc<State>,
     resolution: LinkPinResolution,
     left_out: &'a [NodeID],
+    chosen: &'a [NodeID],
 ) -> impl Future<Output = Result<LinkPinClassification, LinkError>> + 'a {
     classify_link_pins_except(
         repository,
@@ -4586,7 +4588,7 @@ pub fn classify_link_pins_before_merge<'a>(
         current_branch,
         state_incoming,
         resolution,
-        &[],
+        (&[], chosen),
         left_out,
     )
 }
@@ -4598,7 +4600,7 @@ async fn classify_link_pins_except(
     staged_branch: BranchId,
     state_incoming: &Arc<State>,
     resolution: LinkPinResolution,
-    skip_nodes: &[NodeID],
+    (skip_nodes, chosen): (&[NodeID], &[NodeID]),
     left_out: &[NodeID],
 ) -> Result<LinkPinClassification, LinkError> {
     let mut link_list = state_staged
@@ -4641,7 +4643,7 @@ async fn classify_link_pins_except(
         link_list
             .iter()
             .map(|link_reference| {
-                classify_link_pin(&repository, &sides, skip_nodes, link_reference)
+                classify_link_pin(&repository, &sides, (skip_nodes, chosen), link_reference)
             })
             .collect(),
     )
@@ -4854,7 +4856,7 @@ pub(crate) fn refuse_unread_merge<T>() -> Result<T, LinkError> {
 async fn classify_link_pin(
     repository: &Arc<RepositoryContext>,
     sides: &LinkPinSides<'_>,
-    skip_nodes: &[NodeID],
+    (skip_nodes, chosen): (&[NodeID], &[NodeID]),
     link_reference: &LinkReference,
 ) -> Result<Option<LinkPinClass>, LinkError> {
     let link_path = sides
@@ -5018,8 +5020,10 @@ async fn classify_link_pin(
     let mut adopt_row = !row_unchanged;
 
     // Rows following their own parent's branch on both sides differ in the pin alone, which
-    // resolves against whichever branch the state ends up on, so it moves by the link's own merge.
+    // resolves against whichever branch the state ends up on, so it moves by the link's own merge,
+    // except where a branch chose the pin.
     if adopt_row
+        && !chosen.contains(&link_reference.local_node)
         && incoming.foreign_branch(sides.incoming_branch).is_none()
         && target.foreign_branch(sides.staged_branch).is_none()
     {
@@ -5284,7 +5288,7 @@ pub async fn merge_link_pins(
         staged_branch,
         state_incoming,
         resolution,
-        skip_nodes,
+        (skip_nodes, &[]),
     )
     .await?;
     // Only a three-way comparison leaves a row for the user to settle.
