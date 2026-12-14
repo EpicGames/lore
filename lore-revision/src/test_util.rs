@@ -393,6 +393,9 @@ pub enum MoveStep {
     /// A move's final switch has failed and let go of the store locks, and its recovery has not
     /// yet begun.
     SwitchFailed,
+    /// Recovery in the background has waited between two attempts and not yet made the next one,
+    /// which it makes however the test answers.
+    Retry,
 }
 
 /// Where a task run under [`step_moves`] reports each step it reaches, with the sender a test

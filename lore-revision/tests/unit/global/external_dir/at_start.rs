@@ -31,6 +31,8 @@ use lore_revision::global::external_dir::recovery::report_default_location;
 use lore_revision::global::external_dir::resolve::Availability;
 use lore_revision::global::external_dir::setting::RootId;
 use lore_revision::global::external_dir::setting::Setting;
+use lore_revision::test_util::MoveStep;
+use lore_revision::test_util::step_moves;
 use lore_storage::local::store_lock::Intent;
 use lore_storage::local::store_lock::StoreLock;
 
@@ -480,9 +482,13 @@ fn collect_held_store_logs(_level: lore_base::log::LoreLogLevel, _location: &str
 }
 
 /// Recovery in the background that finds a store held across several attempts logs the wait
-/// once, and recovers the move once the holder lets go. The messages are told from other tests'
-/// by the name of this fixture's stores directory, which every spelling of the store's path
-/// shares, as an 8.3 short form or a verbatim prefix doesn't change a name made here.
+/// once, and recovers the move once the holder lets go. The holder lets go as the attempt after
+/// the last held one begins, so each held attempt finds the store held however long it takes. The
+/// log capture is held from before the start until the messages are read, since another test's
+/// collector would otherwise take the wait message the start logs, and another test clears the
+/// messages. The messages are told from other tests' by the name of this
+/// fixture's stores directory, which every spelling of the store's path shares, as an 8.3 short
+/// form or a verbatim prefix doesn't change a name made here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_store_held_across_retries_logs_the_wait_once() {
     let fixture = Fixture::new();
@@ -494,27 +500,32 @@ async fn a_store_held_across_retries_logs_the_wait_once() {
         .await
         .expect("look at the flock")
         .expect("hold the store");
+    let capture = crate::helper::LOG_CAPTURE.lock().await;
     assert_eq!(fixture.at_start().await, AtStart::Retry);
     let attempts = 2;
-    let held_for = lore_revision::global::external_dir::recovery::RETRY_INTERVAL
-        .saturating_add(lore_revision::global::external_dir::locks::LOCK_POLL)
-        .saturating_mul(attempts)
-        .saturating_add(Duration::from_secs(1));
-    let releasing = tokio::spawn(async move {
-        tokio::time::sleep(held_for).await;
+    let (reached, mut steps) =
+        tokio::sync::mpsc::unbounded_channel::<(MoveStep, tokio::sync::oneshot::Sender<bool>)>();
+    let releasing = async move {
+        for _ in 0..attempts {
+            let (step, answer) = steps.recv().await.expect("a held attempt");
+            assert_eq!(step, MoveStep::Retry);
+            let _ = answer.send(true);
+        }
+        let (step, _answer) = steps.recv().await.expect("the attempt after the held ones");
+        assert_eq!(step, MoveStep::Retry);
         drop(other);
-    });
-    let capture = crate::helper::LOG_CAPTURE.lock().await;
+    };
     let level = lore_base::log::log_level();
     lore_base::log::set_log_level(lore_base::log::LoreLogLevel::Info);
     lore_base::log::set_log_callback(Some(collect_held_store_logs));
 
-    fixture.in_background(async {}).await;
+    tokio::join!(
+        step_moves(reached, fixture.in_background(async {})),
+        releasing
+    );
 
     lore_base::log::set_log_callback(None);
     lore_base::log::set_log_level(level);
-    drop(capture);
-    releasing.await.expect("the release");
     let stores = fixture
         .stores
         .path()
@@ -522,15 +533,18 @@ async fn a_store_held_across_retries_logs_the_wait_once() {
         .expect("the stores' directory has a name")
         .to_string_lossy()
         .into_owned();
-    let logged = HELD_STORE_LOGS
+    let logged: Vec<String> = HELD_STORE_LOGS
         .lock()
         .expect("the log collector lock is not poisoned")
         .iter()
         .filter(|message| message.contains(&stores))
-        .count();
+        .cloned()
+        .collect();
+    drop(capture);
     assert_eq!(
-        logged, 1,
-        "the wait is logged once over {attempts} attempts"
+        logged.len(),
+        1,
+        "the wait is logged once over {attempts} held attempts: {logged:?}"
     );
     assert!(fixture.record().is_none());
     assert_eq!(fixture.availability(), Availability::Available(target));
