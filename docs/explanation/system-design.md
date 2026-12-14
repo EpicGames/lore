@@ -609,7 +609,10 @@ revision involved. An application opens a storage handle and operates on content
   the same way, without its payload. A write to the remote can first ask whether the remote
   already holds each fragment at its exact address, and send no payload for one it holds: a store
   that knows nothing of content the remote has, such as one on a fresh machine, then uploads only
-  what the remote lacks, at the cost of a round trip per fragment.
+  what the remote lacks, at the cost of a round trip per fragment. A write that finds an upload
+  of the same content in flight to its partition, through the same session with the remote, waits
+  for it: it asks the remote to copy the association the upload leaves, keeps the content local
+  where the remote throttled the upload, and uploads the content itself where the upload failed.
 - *File ingest and extract.* The same handle reads a file directly into content-addressed
   fragments - chunking and hashing it through the storage subsystem's own machinery (§8) - and
   writes a stored payload straight back to a filesystem path, without the caller assembling bytes

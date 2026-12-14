@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 mod established_decisions;
 mod remote_query;
+mod upload_flight;
 
 use std::path::PathBuf;
 
@@ -2829,7 +2830,11 @@ mod remote_copy_retry {
         slow_downs: usize,
         refusal: Option<ProtocolError>,
     ) -> (CopyOutcome, usize) {
-        let peer = Arc::new(StubPeer::default().with_copy_answers(slow_downs, refusal));
+        let peer = Arc::new(
+            StubPeer::default()
+                .with_held(vec![(source(), Fragment::default())])
+                .with_copy_answers(slow_downs, refusal),
+        );
         let session = peer.session(own());
         let outcome =
             remote_copy_retry(&session, partition, source(), Context::from([0xE4; 16])).await;

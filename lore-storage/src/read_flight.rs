@@ -61,7 +61,8 @@ impl std::hash::Hash for ReadFlightKey {
     }
 }
 
-fn leading_word(bytes: &[u8]) -> u64 {
+/// The first eight bytes of `bytes`, which must hold at least eight, as a little-endian word.
+pub(crate) fn leading_word(bytes: &[u8]) -> u64 {
     let mut word = [0; 8];
     word.copy_from_slice(&bytes[..8]);
     u64::from_le_bytes(word)

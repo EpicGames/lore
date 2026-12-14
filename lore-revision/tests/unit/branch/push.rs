@@ -824,7 +824,14 @@ mod duplicate_association {
         let repository = null_repository().await;
         let wanted = address(seed);
         store_local(&repository, wanted).await;
-        let peer = Arc::new(StubPeer::default().with_copy_answers(slow_downs, refusal));
+        let peer = Arc::new(
+            StubPeer::default()
+                .with_held(vec![(
+                    Address::zero_context_hash(wanted.hash),
+                    Fragment::default(),
+                )])
+                .with_copy_answers(slow_downs, refusal),
+        );
         let session = peer.session(repository.id);
         let progress = PushProgress::new(Arc::new(PushStats::new(false)));
 

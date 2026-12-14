@@ -61,6 +61,7 @@ thread_local! {
     static GATE: RefCell<Option<Arc<Notify>>> = const { RefCell::new(None) };
     static FOLLOWERS: Cell<usize> = const { Cell::new(0) };
     static MIDPOINT: RefCell<Option<Midpoint>> = const { RefCell::new(None) };
+    static UPLOAD_MIDPOINT: RefCell<Option<UploadMidpoint>> = const { RefCell::new(None) };
     static PAUSES: RefCell<Vec<(PausePoint, Arc<Pause>)>> = const { RefCell::new(Vec::new()) };
     static FAILED_WRITES: Cell<usize> = const { Cell::new(0) };
     static FAILED_SYNCS: Cell<usize> = const { Cell::new(0) };
@@ -502,6 +503,8 @@ pub(crate) fn hold_interrupted() {
 
 type Midpoint = Box<dyn Fn(Address, bool)>;
 
+type UploadMidpoint = Box<dyn Fn(bool)>;
+
 /// Records one payload decode on this thread.
 pub fn count_decode() {
     DECODES.with(|count| count.set(count.get() + 1));
@@ -599,6 +602,28 @@ pub(crate) fn guard_midpoint(address: Address, in_flight: impl FnOnce() -> bool)
     MIDPOINT.with(|midpoint| {
         if let Some(hook) = midpoint.borrow().as_ref() {
             hook(address, in_flight());
+        }
+    });
+}
+
+/// Runs `hook` inside every upload guard this thread drops, between the removal of its entry and
+/// its outcome going out, with whether its entry is still in flight, until
+/// [`clear_upload_midpoint`].
+pub fn set_upload_midpoint(hook: impl Fn(bool) + 'static) {
+    UPLOAD_MIDPOINT.with(|midpoint| *midpoint.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Stops running the hook [`set_upload_midpoint`] set on this thread.
+pub fn clear_upload_midpoint() {
+    UPLOAD_MIDPOINT.with(|midpoint| *midpoint.borrow_mut() = None);
+}
+
+/// Runs the hook [`set_upload_midpoint`] set on this thread, telling it whether the upload's entry
+/// is still in flight as `in_flight` answers.
+pub(crate) fn upload_midpoint(in_flight: impl FnOnce() -> bool) {
+    UPLOAD_MIDPOINT.with(|midpoint| {
+        if let Some(hook) = midpoint.borrow().as_ref() {
+            hook(in_flight());
         }
     });
 }
