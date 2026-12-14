@@ -17644,11 +17644,14 @@ async fn an_empty_file_written_during_its_commit_is_committed_next() {
 }
 
 /// The commit of one file beside `deleted` of `files` tracked files deleted and not staged, in
-/// one directory or, where `spread`, one per sibling directory: how long it takes.
-async fn commit_beside_deletions(files: usize, deleted: usize, spread: bool) -> Duration {
+/// one directory or, where `spread`, one per sibling directory: the State find and children walk
+/// steps taken on the calling thread while the commit runs, which on a current-thread runtime
+/// runs the tasks the commit spawns with `lore_spawn!`.
+async fn commit_beside_deletions(files: usize, deleted: usize, spread: bool) -> u64 {
     use lore_revision::interface::LoreArray;
     use lore_revision::interface::LoreString;
     use lore_revision::repository::RepositoryWriteToken;
+    use lore_revision::state::step_counting;
 
     let path_of = |i: usize| {
         if spread {
@@ -17693,7 +17696,9 @@ async fn commit_beside_deletions(files: usize, deleted: usize, spread: bool) -> 
             )
             .await
             .expect("stage keep.txt");
-            let started = std::time::Instant::now();
+            let steps = || step_counting::thread_chain_steps() + step_counting::thread_walk_steps();
+            step_counting::set_chain_step_counting(true);
+            let before = steps();
             lore_revision::commit::commit_boxed(
                 context.clone(),
                 &token,
@@ -17701,7 +17706,7 @@ async fn commit_beside_deletions(files: usize, deleted: usize, spread: bool) -> 
             )
             .await
             .expect("commit");
-            let took = started.elapsed();
+            let took = steps() - before;
             drop(token);
             assert_eq!(fs.commit_outcomes(), (1, 0));
             took
@@ -17709,25 +17714,18 @@ async fn commit_beside_deletions(files: usize, deleted: usize, spread: bool) -> 
         .await
 }
 
-/// A commit's cost grows linearly with the deletions it leaves listed, in one directory and one
-/// per sibling directory: 3,200 of 4,000 cost at most a bounded multiple of 800 of 1,000, where
-/// resolving each path or directory from the root costs some sixteen times. Each takes the
-/// fastest of three runs, so load on the machine skews the ratio less.
-#[tokio::test(flavor = "multi_thread")]
+/// A commit's State steps grow linearly with the deletions it leaves listed, in one directory and
+/// one per sibling directory: 3,200 of 4,000 take under eight times the steps of 800 of 1,000. A
+/// linear cost takes at most four times, and `n log n` some five, where resolving each path or
+/// directory from the root takes some sixteen. Work outside the State is not counted.
+#[tokio::test(flavor = "current_thread")]
 async fn a_commit_is_linear_in_the_deletions_it_leaves_listed() {
     for spread in [false, true] {
-        let mut small = Duration::MAX;
-        let mut large = Duration::MAX;
-        for _ in 0..3 {
-            small = small.min(commit_beside_deletions(1000, 800, spread).await);
-            large = large.min(commit_beside_deletions(4000, 3200, spread).await);
-        }
-        println!(
-            "commit beside 800 of 1,000 deleted: {small:?}; 3,200 of 4,000: {large:?}; one per directory {spread}"
-        );
+        let small = commit_beside_deletions(1000, 800, spread).await;
+        let large = commit_beside_deletions(4000, 3200, spread).await;
         assert!(
             large < small * 8,
-            "3,200 deletions took {large:?} against {small:?} for 800, one per directory {spread}"
+            "3,200 deletions took {large} steps against {small} for 800, one per directory {spread}"
         );
     }
 }
