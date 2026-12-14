@@ -271,3 +271,46 @@ async fn a_cut_session_start_is_not_sent_again() {
     assert_eq!(started.session_code, "code");
     assert_eq!(starts.load(Ordering::Acquire), 2);
 }
+
+/// A call that fails with a hyper error removes the channel cached for its URL, so that the next
+/// call dials a new connection. A call the service fails keeps it.
+#[tokio::test]
+async fn a_call_failed_by_hyper_drops_the_shared_channel() {
+    let url = "http://127.0.0.1:1/a_call_failed_by_hyper_drops_the_shared_channel";
+    let unsent = tonic::Status::from_error(Box::new(crate::grpc::unsent_request_error().await));
+    let answered = once_on_shared_channel(url, |_| async { Err::<(), _>(unsent) })
+        .await
+        .expect("a channel to the URL");
+    assert!(answered.is_err());
+    assert!(!test_util::caches_channel(url));
+
+    let answered = once_on_shared_channel(url, |_| async {
+        Err::<(), _>(tonic::Status::unavailable("the service is unavailable"))
+    })
+    .await
+    .expect("a channel to the URL");
+    assert!(answered.is_err());
+    assert!(test_util::caches_channel(url));
+}
+
+/// A call that fails on an older channel does not evict a newer channel another call has already
+/// cached for the same URL.
+#[tokio::test]
+async fn a_stale_hyper_failure_keeps_a_newer_shared_channel() {
+    let url = "http://127.0.0.1:1/a_stale_hyper_failure_keeps_a_newer_shared_channel";
+    let unsent_a = tonic::Status::from_error(Box::new(crate::grpc::unsent_request_error().await));
+    let unsent_b = tonic::Status::from_error(Box::new(crate::grpc::unsent_request_error().await));
+
+    let answered = once_on_shared_channel(url, |_| async move {
+        // Another call fails on the same generation, evicting it, and a third call caches a new one.
+        let _ = once_on_shared_channel(url, |_| async move { Err::<(), _>(unsent_a) }).await;
+        assert!(!test_util::caches_channel(url));
+        let _ = once_on_shared_channel(url, |_| async { Ok::<(), tonic::Status>(()) }).await;
+        assert!(test_util::caches_channel(url));
+        Err::<(), _>(unsent_b)
+    })
+    .await
+    .expect("a channel to the URL");
+    assert!(answered.is_err());
+    assert!(test_util::caches_channel(url));
+}

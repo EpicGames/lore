@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
-use std::error::Error;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -84,11 +85,15 @@ fn resource_id(repository: RepositoryId) -> String {
 /// call waits on a connection that died while idle.
 const CHANNEL_IDLE_LIMIT: Duration = Duration::from_secs(60);
 
-/// A channel calls share, and when a call last took it.
+/// A channel calls share, its generation, and when a call last took it.
 struct SharedChannel {
     channel: Channel,
+    generation: u64,
     used: Instant,
 }
+
+/// Monotonic generation assigned to each new [`SharedChannel`].
+static NEXT_CHANNEL_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// The channel to each service this process has reached through [`shared_channel`], by URL.
 static CHANNELS: LazyLock<Mutex<HashMap<String, SharedChannel>>> = LazyLock::new(Default::default);
@@ -123,36 +128,64 @@ fn lazy_channel(auth_url: &str) -> Result<Channel, ProtocolError> {
 }
 
 /// The channel to `url` this process shares, made on first use and after [`CHANNEL_IDLE_LIMIT`]
-/// unused. Calls on it share one connection. Drops the channels idle past that limit, so that it
-/// holds only the URLs in recent use.
-fn shared_channel(url: &str) -> Result<Channel, ProtocolError> {
+/// unused, with its generation. Calls on it share one connection. Drops the channels idle past
+/// that limit, so that it holds only the URLs in recent use.
+fn shared_channel(url: &str) -> Result<(Channel, u64), ProtocolError> {
     let mut channels = CHANNELS.lock();
     channels.retain(|_, shared| shared.used.elapsed() < CHANNEL_IDLE_LIMIT);
     if let Some(shared) = channels.get_mut(url) {
         shared.used = Instant::now();
-        return Ok(shared.channel.clone());
+        return Ok((shared.channel.clone(), shared.generation));
     }
     let channel = lazy_channel(url)?;
+    let generation = NEXT_CHANNEL_GENERATION.fetch_add(1, Ordering::Relaxed);
     channels.insert(
         url.to_string(),
         SharedChannel {
             channel: channel.clone(),
+            generation,
             used: Instant::now(),
         },
     );
-    Ok(channel)
+    Ok((channel, generation))
 }
 
-/// Whether `status` is a failure of the connection a call was sent on, rather than an answer from
-/// the service or a failure to connect.
+/// Whether `status` is a failure of the connection a call was given to, sent or not, rather than an
+/// answer from the service or a failure to connect.
 fn connection_broke(status: &tonic::Status) -> bool {
-    std::iter::successors(status.source(), |&error| error.source())
-        .any(|error| error.is::<hyper::Error>())
+    crate::error::hyper_errors(status).next().is_some()
 }
 
-/// Runs `call` on the channel to `url` this process shares, and once more when the connection
-/// breaks while the call runs, for a call the service may receive twice. The channel dials a new
-/// connection for it.
+/// Runs `call` once on the channel to `url` this process shares. When the call fails with a hyper
+/// error, removes the channel cached for `url` if it is still the one this call used, so that the
+/// next call dials a new connection without evicting a newer channel dialed concurrently. A
+/// channel hands calls to a connection until its dispatch task sees the connection close, and hyper
+/// fails those calls unsent.
+#[lore_macro::test_pub]
+async fn once_on_shared_channel<T, Call, Fut>(
+    url: &str,
+    call: Call,
+) -> Result<Result<T, tonic::Status>, ProtocolError>
+where
+    Call: FnOnce(Channel) -> Fut,
+    Fut: Future<Output = Result<T, tonic::Status>>,
+{
+    let (channel, generation) = shared_channel(url)?;
+    let answered = call(channel).await;
+    if answered.as_ref().is_err_and(connection_broke) {
+        let mut channels = CHANNELS.lock();
+        if channels
+            .get(url)
+            .is_some_and(|shared| shared.generation == generation)
+        {
+            channels.remove(url);
+        }
+    }
+    Ok(answered)
+}
+
+/// Runs `call` on the channel to `url` this process shares, and once more on a new connection when
+/// the connection breaks while the call runs, for a call the service may receive twice.
 pub(super) async fn on_shared_channel<T, Call, Fut>(
     url: &str,
     call: Call,
@@ -161,10 +194,18 @@ where
     Call: Fn(Channel) -> Fut,
     Fut: Future<Output = Result<T, tonic::Status>>,
 {
-    let channel = shared_channel(url)?;
-    match call(channel.clone()).await {
-        Err(status) if connection_broke(&status) => Ok(call(channel).await?),
-        answered => Ok(answered?),
+    match once_on_shared_channel(url, &call).await? {
+        Err(status) if connection_broke(&status) => {}
+        answered => return Ok(answered?),
+    }
+    Ok(once_on_shared_channel(url, call).await??)
+}
+
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    /// Whether this process caches a channel to `url`.
+    pub fn caches_channel(url: &str) -> bool {
+        super::CHANNELS.lock().contains_key(url)
     }
 }
 
@@ -216,10 +257,11 @@ impl Authentication for UcsAuthentication {
             client_state: client_state.to_string(),
         };
         // Sent once, so that a broken connection does not start two sessions.
-        let session = client(shared_channel(auth_url)?)
-            .start_auth_session(request)
-            .await?
-            .into_inner();
+        let session = once_on_shared_channel(auth_url, |channel| async move {
+            client(channel).start_auth_session(request).await
+        })
+        .await??
+        .into_inner();
         Ok(AuthSession {
             session_code: session.session_code,
             login_url: session.login_url,
@@ -277,10 +319,13 @@ impl Authentication for UcsAuthentication {
             token_type: token_type.to_string(),
         };
         // Sent once, as a credential exchange the service may act on.
-        let exchanged = client(shared_channel(auth_url)?)
-            .exchange_external_token_for_user_token(request)
-            .await?
-            .into_inner();
+        let exchanged = once_on_shared_channel(auth_url, |channel| async move {
+            client(channel)
+                .exchange_external_token_for_user_token(request)
+                .await
+        })
+        .await??
+        .into_inner();
 
         let user_token = exchanged
             .user_token

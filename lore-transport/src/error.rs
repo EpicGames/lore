@@ -120,6 +120,9 @@ pub(crate) fn repository_rename_error(
         tonic::Code::AlreadyExists => {
             with_remote_reason(RepositoryRenameError::from(AlreadyExists), &status)
         }
+        tonic::Code::Cancelled if cancelled_unsent(&status) => {
+            RepositoryRenameError::from(ProtocolError::from(status))
+        }
         tonic::Code::Aborted
         | tonic::Code::Internal
         | tonic::Code::Cancelled
@@ -164,6 +167,7 @@ impl From<tonic::Status> for ProtocolError {
     fn from(value: tonic::Status) -> Self {
         match value.code() {
             tonic::Code::Unavailable | tonic::Code::Unknown => ProtocolError::from(Disconnected),
+            tonic::Code::Cancelled if cancelled_unsent(&value) => ProtocolError::from(Disconnected),
             tonic::Code::Unauthenticated => {
                 with_remote_reason(ProtocolError::from(NotAuthenticated), &value)
             }
@@ -187,6 +191,18 @@ impl From<tonic::Status> for ProtocolError {
             _ => ProtocolError::internal(value.to_string()),
         }
     }
+}
+
+/// The hyper errors in the source chain of `status`.
+pub(crate) fn hyper_errors(status: &tonic::Status) -> impl Iterator<Item = &hyper::Error> {
+    std::iter::successors(std::error::Error::source(status), |&error| error.source())
+        .filter_map(|error| error.downcast_ref::<hyper::Error>())
+}
+
+/// Whether hyper cancelled the call `status` reports before handing it to a connection, as it does
+/// for a call queued on a connection that closes before taking it.
+fn cancelled_unsent(status: &tonic::Status) -> bool {
+    hyper_errors(status).any(hyper::Error::is_canceled)
 }
 
 /// The error of a branch push the remote answered with `status`: `FAILED_PRECONDITION` with the

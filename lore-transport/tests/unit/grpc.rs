@@ -315,6 +315,43 @@ fn unauthenticated_maps_to_not_authenticated() {
     assert!(error.is_not_authenticated(), "{error:?}");
 }
 
+/// The error hyper gives a request queued on a connection that closes before taking it.
+pub(crate) async fn unsent_request_error() -> hyper::Error {
+    let (io, _peer) = tokio::io::duplex(1 << 16);
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(io),
+    )
+    .await
+    .expect("an HTTP/2 handshake");
+    let response = sender.send_request(http::Request::new(String::new()));
+    drop(connection);
+    response
+        .await
+        .expect_err("a request on a closed connection fails")
+}
+
+/// A call hyper cancels before it is sent is `Disconnected`, and a cancellation from the remote is
+/// not. A repository rename cancelled unsent is also `Disconnected`, while a remote cancellation
+/// reports an incomplete rename.
+#[tokio::test]
+async fn a_call_cancelled_unsent_is_disconnected() {
+    let unsent = Status::from_error(Box::new(unsent_request_error().await));
+    assert_eq!(unsent.code(), tonic::Code::Cancelled);
+    let error = ProtocolError::from(unsent);
+    assert!(error.is_disconnected(), "{error:?}");
+
+    let error = ProtocolError::from(Status::cancelled("cancelled by the remote"));
+    assert!(!error.is_disconnected(), "{error:?}");
+
+    let unsent = Status::from_error(Box::new(unsent_request_error().await));
+    let rename = rename_error(unsent);
+    assert!(rename.is_disconnected(), "{rename:?}");
+
+    let rename = rename_error(Status::cancelled("cancelled by the remote"));
+    assert!(rename.is_repository_rename_incomplete(), "{rename:?}");
+}
+
 /// A refusal keeps the remote's reason for it on its trace.
 #[test]
 fn a_refusal_keeps_the_remotes_reason_on_its_trace() {
