@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use lore_base::types::Hash;
+use lore_revision::node::Newest;
 use lore_revision::node::Node;
 use lore_revision::node::NodeBlock;
 use lore_revision::node::NodeExtFlags;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
 use lore_revision::node::NodeIDExt;
+use lore_revision::node::PatchKind;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::AttachOutcome;
@@ -58,6 +60,7 @@ use super::word_records;
 use super::words_of;
 use crate::current_thread;
 use crate::harness::catalogue::modelled::Labels;
+use crate::harness::catalogue::ops;
 use crate::harness::catalogue::ops::Settle;
 use crate::harness::catalogue::ops::directory;
 use crate::harness::catalogue::ops::file;
@@ -2342,4 +2345,73 @@ fn a_readers_head_read_is_recorded_under_its_blocks_read_lock() {
     })));
     drop(installed);
     assert_eq!(*scheduler.held.lock().unwrap(), [1, 1, 1]);
+}
+
+/// A served claim of a clean directory logs its level's `Word` of it in `ServedMark`; a claim that
+/// finds it dirty logs none.
+#[test]
+fn a_served_claim_logs_its_level_only_where_it_turns_its_directory() {
+    let (records, tree) = logged(
+        || {
+            Box::pin(async {
+                let tree = Tree::new(&["d/e/"]).await;
+                tree.state.mark_served();
+                tree
+            })
+        },
+        Box::new(|tree: Arc<Tree>| {
+            Box::pin(async move {
+                let e = tree.id("d/e");
+                assert_eq!(ops::served_claim(&tree, e).await, Some(true));
+                assert_eq!(ops::served_claim(&tree, e).await, Some(false));
+            })
+        }),
+    );
+    let records = of(&records, &tree.state);
+    let e = tree.id("d/e");
+    let words = word_records(&records, e);
+    assert_eq!(words.len(), 1, "one level wrote 'd/e': {words:#?}");
+    assert_eq!(words[0].section, Section::ServedMark);
+    assert!(words_of(&records, e)[0].is_dirty());
+}
+
+/// A relist logs no record of the State, and its patch in the directory's chain log: an attach of
+/// the node, under its name.
+#[test]
+fn a_relist_logs_no_record_and_its_patch_in_the_chain_log() {
+    let (records, tree) = logged(
+        || {
+            Box::pin(async {
+                let tree = Tree::new(&["d/f"]).await;
+                tree.state.mark_served();
+                assert!(ops::served_mark_dir(&tree, tree.id("d")).await);
+                let d = tree.id("d");
+                let block = (tree.state.resident_block(NodeBlock::index(d))).expect("'d''s block");
+                let _ = block.watch_chain(Node::index(d), None);
+                tree
+            })
+        },
+        Box::new(|tree: Arc<Tree>| {
+            Box::pin(async move {
+                ops::served_relist(&tree, tree.id("d/f"), tree.id("d")).await;
+            })
+        }),
+    );
+    let records = of(&records, &tree.state);
+    assert!(
+        records
+            .iter()
+            .all(|record| matches!(record.effect, Effect::Arm(Arm::Contended { .. }))),
+        "the relist logged a record: {records:#?}"
+    );
+    let (d, f) = (tree.id("d"), tree.id("d/f"));
+    let block = (tree.state.resident_block(NodeBlock::index(d))).expect("'d''s block");
+    let reader = block.read();
+    let log = reader.chain_log(Node::index(d)).expect("'d''s chain log");
+    match log.newest(hash_string("f"), 0) {
+        Newest::Patch(patch) => {
+            assert_eq!((patch.node, patch.kind), (f, PatchKind::Attached));
+        }
+        newest => panic!("no patch of 'f' in 'd''s log: {newest:?}"),
+    }
 }

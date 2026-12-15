@@ -122,6 +122,34 @@ kinds! {
         sections: &[Section::ServedMark],
     }
 
+    /// The kind of [`ops::served_claim`].
+    SERVED_CLAIM {
+        name: "served claim",
+        primitive: "ServedNodes::node_claim",
+        mode: "a directory the view hides, which a create takes over",
+        tier: Tier::Served,
+        role: Role::Writer,
+        runs: Runs::Beside,
+        cancellable: true,
+        writes: &[Writes::Served],
+        sections: &[Section::ServedMark],
+    }
+
+    /// The kind of [`ops::served_relist`].
+    SERVED_RELIST {
+        name: "served relist",
+        primitive: "ServedNodes::node_relist",
+        mode: "a live child of its directory, its attach logged with the chain unchanged, in a \
+               call nothing drops",
+        tier: Tier::Served,
+        role: Role::Writer,
+        runs: Runs::Beside,
+        cancellable: false,
+        // Its section writes the directory's chain log alone, which no record carries.
+        writes: &[],
+        sections: &[Section::Publish],
+    }
+
     /// The kind of [`ops::served_create`].
     SERVED_CREATE {
         name: "served create",

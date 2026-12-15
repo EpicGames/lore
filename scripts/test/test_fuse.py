@@ -1546,6 +1546,33 @@ def test_a_directory_a_fuse_instance_leaves_out_of_its_listing_is_still_found(
     assert "d" in os.listdir(a)
 
 
+@pytest.mark.smoke
+def test_a_build_writes_below_a_directory_the_view_excludes_as_on_an_ordinary_instance(
+    new_lore_repo, fuse_mounts, scratch_dir
+):
+    """Under a view excluding `/Binaries/`, which the revision holds, `mkdir -p` and a write
+    below it work on a FUSE instance as on an ordinary one, and both then hold the same tree:
+    the directories made and the file written, and nothing else the view excludes. Status
+    reports neither, as the view excludes the path."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    commit_and_push_files(repo, ["Binaries/Linux/game.so", "Binaries/notes.txt", "top.txt"])
+    view = view_file(scratch_dir, "binaries", ["/Binaries/"])
+    plain: Lore = repo.clone(view=view)
+    fuse = repo.clone(view=view, vfs="fuse", use_shared_store=True)
+    fuse_mounts.append(fuse.path)
+
+    for instance in (plain, fuse):
+        assert not os.path.exists(os.path.join(instance.path, "Binaries"))
+        os.makedirs(os.path.join(instance.path, "Binaries", "Linux"))
+        Path(instance.path, "Binaries", "Linux", "game.so").write_bytes(b"built")
+
+    held = working_tree_files(plain, directories=True)
+    assert "Binaries/notes.txt" not in held
+    assert working_tree_files(fuse, directories=True) == held
+    assert cat(os.path.join(fuse.path, "Binaries", "Linux", "game.so")) == b"built"
+    assert status_of(plain) == status_of(fuse) == {}
+
+
 def status_of(instance: Lore) -> dict[str, bool]:
     """The paths `lore status` reports of `instance`, each with whether it is staged."""
     return {

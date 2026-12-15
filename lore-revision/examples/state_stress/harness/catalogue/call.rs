@@ -363,6 +363,8 @@ pub enum Answer {
     Node(NodeID),
     /// The live child holding the name, which it changed in place of an attach.
     Held(NodeID),
+    /// Whether a served claim turned its directory dirty.
+    Claimed(bool),
     /// A reattach's move, and whether the node counted as added as it moved.
     Moved { added: bool },
     /// A find's node, or none.

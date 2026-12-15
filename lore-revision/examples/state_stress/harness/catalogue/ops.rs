@@ -193,6 +193,30 @@ pub async fn served_mark_dir(tree: &Tree, dir: NodeID) -> bool {
     .await
 }
 
+/// A served claim of directory `dir`, as FUSE's take-over of a directory the view hides makes one:
+/// whether it turned the directory dirty; `None` where a concurrent removal took the directory, or
+/// where it failed.
+pub async fn served_claim(tree: &Tree, dir: NodeID) -> Option<bool> {
+    call(&tree.state, (&super::SERVED_CLAIM, Some(dir)), async {
+        match tree.state.served().node_claim(&tree.repository, dir).await {
+            Ok(claimed) => (Some(claimed), Outcome::Done(Answer::Claimed(claimed))),
+            Err(error) if error.is_node_not_found() => (None, GONE),
+            Err(error) => (None, failed(&error)),
+        }
+    })
+    .await
+}
+
+/// A log of `node`'s attach to directory `parent`'s chain log, the chain unchanged, as FUSE's
+/// take-over of a node the view hides makes one once it claimed or copied the node up.
+pub async fn served_relist(tree: &Tree, node: NodeID, parent: NodeID) {
+    call(&tree.state, (&super::SERVED_RELIST, Some(node)), async {
+        tree.state.served().node_relist(node, parent);
+        ((), Outcome::Done(Answer::None))
+    })
+    .await;
+}
+
 /// A served create of file `name` in `dir`, as the provider's `attach_local` makes one: the node
 /// added and holding local content. The node where it attached; `None` where the name is held or
 /// the directory is gone, which the provider answers with an error.

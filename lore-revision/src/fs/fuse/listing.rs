@@ -515,12 +515,18 @@ impl Listing {
     /// Whether a listed entry under `name_hash`, of any spelling or view state, still holds its
     /// node.
     fn holds(&self, name_hash: u64) -> bool {
+        self.hash_run(name_hash)
+            .any(|index| self.current_entry(index).is_some())
+    }
+
+    /// The indices of the rows whose name hash is `name_hash`, which the rows' order keeps
+    /// adjacent.
+    fn hash_run(&self, name_hash: u64) -> impl Iterator<Item = usize> + '_ {
         let start = self
             .entries
             .partition_point(|entry| entry.name_hash < name_hash);
         (start..self.entries.len())
-            .take_while(|&index| self.entries[index].name_hash == name_hash)
-            .any(|index| self.current_entry(index).is_some())
+            .take_while(move |&index| self.entries[index].name_hash == name_hash)
     }
 
     /// The entry at `index` with its node's record as it stands: the record, read from the block
@@ -535,6 +541,17 @@ impl Listing {
         }
         let node = self.blocks[listed.block as usize].node(Node::index(self.node_ids[index]));
         describes(listed, &node, self.dir).then(|| refreshed(listed, &node))
+    }
+
+    /// The row spelled as `name` under any case-fold-equivalent spelling that the build found
+    /// view-excluded, with its entry as its node's record stands, where the node still holds the
+    /// name: a node the view hides, which LOOKUP answers absent. `None` for a listing no directory
+    /// backs, whose rows no node record confirms. Takes one block read lock per candidate and
+    /// allocates nothing.
+    pub fn hidden_row(&self, name: &str) -> Option<(usize, ListingEntry)> {
+        self.dir_block.as_ref()?;
+        self.fold_run(name, true)
+            .find_map(|index| Some((index, self.current_entry(index)?)))
     }
 
     /// Whether the node listed at `index` holds the entry's name, read from its record as it
@@ -610,20 +627,19 @@ impl Listing {
     /// The indices of every child spelled as `name` under any case-fold-equivalent spelling,
     /// skipping view-excluded ones: the run sharing `name`'s folded hash, fold-compared.
     pub fn folding_to<'a>(&'a self, name: &'a str) -> impl Iterator<Item = usize> + 'a {
-        let target_hash = hash_string(name);
-        let start = self
-            .entries
-            .partition_point(|entry| entry.name_hash < target_hash);
-        (start..self.entries.len())
-            .take_while(move |&index| self.entries[index].name_hash == target_hash)
-            .filter(move |&index| {
-                // Every name in the arena was validated as UTF-8 before it was stored
-                // (`validate_node_name_for_store` takes `&str`), so a failed conversion is a
-                // corrupt arena.
-                self.entries[index].flags & entry_flags::VIEW_EXCLUDED == 0
-                    && std::str::from_utf8(self.name(index))
-                        .is_ok_and(|candidate| fold_eq(candidate, name))
-            })
+        self.fold_run(name, false)
+    }
+
+    /// The indices of the rows spelled as `name` under any case-fold-equivalent spelling whose
+    /// view-excluded bit is `excluded`. Every name in the arena was validated as UTF-8 before it
+    /// was stored (`validate_node_name_for_store` takes `&str`), so a failed conversion is a
+    /// corrupt arena.
+    fn fold_run<'a>(&'a self, name: &'a str, excluded: bool) -> impl Iterator<Item = usize> + 'a {
+        self.hash_run(hash_string(name)).filter(move |&index| {
+            (self.entries[index].flags & entry_flags::VIEW_EXCLUDED != 0) == excluded
+                && std::str::from_utf8(self.name(index))
+                    .is_ok_and(|candidate| fold_eq(candidate, name))
+        })
     }
 
     /// The record of the directory listed at `index`, where it still holds the entry's name.
@@ -741,15 +757,10 @@ impl Listing {
         if self.answers.is_empty() {
             return None;
         }
-        let start = self
-            .entries
-            .partition_point(|entry| entry.name_hash < name_hash);
-        (start..self.entries.len())
-            .take_while(|&index| self.entries[index].name_hash == name_hash)
-            .find(|&index| {
-                self.node_ids[index] == node_id
-                    && self.entries[index].flags & entry_flags::UNDECIDED != 0
-            })
+        self.hash_run(name_hash).find(|&index| {
+            self.node_ids[index] == node_id
+                && self.entries[index].flags & entry_flags::UNDECIDED != 0
+        })
     }
 
     /// The answer recorded at the row of the directory `node_id`, whose name hash is `name_hash`,

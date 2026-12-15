@@ -243,6 +243,39 @@ async fn a_served_mark_keeps_the_flags_of_a_directory_already_dirty() {
     .await;
 }
 
+/// A served claim marks a clean directory and its ancestors as a served mark does, and answers
+/// whether it turned the directory dirty: a second claim, or one of a directory a change below
+/// already dirtied, answers `false` and keeps its flags.
+#[tokio::test]
+async fn a_served_claim_answers_whether_it_turned_the_directory_dirty() {
+    with_state(|repository, state| async move {
+        let dirs = chain(&state, &repository, ROOT_NODE, &["a", "b", "c"]).await;
+        let claim = async |node| {
+            state
+                .served()
+                .node_claim(&repository, node)
+                .await
+                .expect("the claim succeeds")
+        };
+
+        assert!(claim(dirs[1]).await, "the first claim turns b dirty");
+        assert!(is_dirty(&state, &repository, dirs[0]).await);
+        assert!(!is_dirty(&state, &repository, dirs[2]).await);
+        assert!(!claim(dirs[1]).await, "a second claim finds b dirty");
+        mark(
+            &state,
+            &repository,
+            dirs[2],
+            NodeFlags::DirtyAdd,
+            NodeExtFlags::LocalContent,
+        )
+        .await;
+        assert!(!claim(dirs[2]).await, "c is dirty already");
+        assert!(record(&state, &repository, dirs[2]).await.is_dirty_add());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_served_mark_drops_the_pending_clear_of_every_level_it_marks() {
     with_state(|repository, state| async move {

@@ -18,6 +18,8 @@ use std::ptr::NonNull;
 
 use crate::hash::hash_string;
 use crate::lore_warn;
+use crate::node::NodeExtFlags;
+use crate::node::NodeFlags;
 use crate::node::validate_node_name_for_store;
 
 /// What an entry under `write/` is.
@@ -27,6 +29,20 @@ pub(crate) enum LocalKind {
     File,
     Dir,
     Symlink,
+}
+
+impl LocalKind {
+    /// The kind flags and extension flags of a local-content node of this kind.
+    pub(crate) fn node_flags(self) -> (NodeFlags, NodeExtFlags) {
+        match self {
+            Self::Dir => (NodeFlags::NoFlags, NodeExtFlags::LocalContent),
+            Self::File => (NodeFlags::File, NodeExtFlags::LocalContent),
+            Self::Symlink => (
+                NodeFlags::File,
+                NodeExtFlags::LocalContent | NodeExtFlags::Symlink,
+            ),
+        }
+    }
 }
 
 /// One entry under `write/`.

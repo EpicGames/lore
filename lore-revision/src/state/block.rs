@@ -1266,9 +1266,11 @@ pub enum PatchKind {
     Detached,
 }
 
-/// One change to a directory's child chain: `node`, under `name_hash`, attached or detached.
-/// `block` is the node's block, weak so a patch pins nothing and forms no cycle: a VFS listing
-/// reads an attached node's record from it with no State lock.
+/// One change to a directory's child chain: `node`, under `name_hash`, attached or detached, or
+/// an attach of a child the chain holds already, logged for a listing that left it out
+/// ([`crate::state::ServedNodes::node_relist`]). `block` is the node's block, weak so a patch
+/// pins nothing and forms no cycle: a VFS listing reads an attached node's record from it with
+/// no State lock.
 #[derive(Clone, Debug)]
 pub struct ChainPatch {
     pub name_hash: u64,

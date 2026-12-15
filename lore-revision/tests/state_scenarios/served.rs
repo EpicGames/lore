@@ -5,7 +5,9 @@
 //! change below a directory a settle clears. Beside them, RMDIRs against a create or a swap's copy
 //! into their directory (H11) and against its settle, a commit's flip against a rename of its file,
 //! and H20's renames of a created file over a held name, beside a removal of the holder or a
-//! settle.
+//! settle. And the take-over of a node the view hides: claims of one clean directory, a claim
+//! against a settle or a removal of its directory, and a relist against a removal or a rename of
+//! its node.
 
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -13,14 +15,19 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use lore_revision::node::Newest;
+use lore_revision::node::Node;
+use lore_revision::node::NodeBlock;
 use lore_revision::node::NodeExtFlags;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
+use lore_revision::node::PatchKind;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::AttachOutcome;
 use lore_revision::state::Ext;
 use lore_revision::state::Mark;
 use lore_revision::state::State;
+use lore_storage::hash::hash_string;
 
 use crate::harness::catalogue::modelled::Modelling;
 use crate::harness::catalogue::ops;
@@ -45,6 +52,8 @@ struct Context {
     settle: OnceLock<ops::Settle>,
     /// The nodes a setup made past the tree's paths, in the order it made them.
     made: OnceLock<Vec<NodeID>>,
+    /// How many claims answered that they turned their directory dirty.
+    claims: AtomicUsize,
 }
 
 impl Modelled for Context {
@@ -75,6 +84,7 @@ async fn served(tree: Tree, marked: &[&str]) -> Context {
         created: AtomicBool::new(false),
         settle: OnceLock::new(),
         made: OnceLock::new(),
+        claims: AtomicUsize::new(0),
     }
 }
 
@@ -1779,4 +1789,141 @@ fn a_swaps_clean_detach_and_a_removal_of_its_parent() {
         |_, _| {},
     )
     .some_refused(name);
+}
+
+/// A served claim of directory `path`, counting in `claims` a claim that turned it dirty, which
+/// answers done.
+fn claiming(path: &'static str) -> Op<Context> {
+    Box::new(move |c: Arc<Context>| {
+        Box::pin(async move {
+            let turned = ops::served_claim(&c.tree, c.tree.id(path)).await == Some(true);
+            c.claims.fetch_add(usize::from(turned), Ordering::Relaxed);
+            c.done.fetch_or(turned, Ordering::Relaxed);
+        })
+    })
+}
+
+/// Two served claims of one clean directory: exactly one turns it dirty, and it ends dirty.
+#[test]
+fn two_claims_of_a_clean_directory() {
+    explore_all_done(
+        "served: two claims of one clean directory",
+        (&["a/d/"], &[]),
+        vec![claiming("a/d"), claiming("a/d")],
+        |c, report| {
+            assert_eq!(c.claims.load(Ordering::Relaxed), 1, "claims that turned it");
+            live_and_dirty(c, report, "a/d");
+        },
+    );
+}
+
+/// [`two_claims_of_a_clean_directory`], the second claim dropped at each point it parks at: one
+/// claim at most turns the directory dirty.
+#[test]
+fn a_claim_and_a_cancelled_claim_of_a_clean_directory() {
+    explore_from(
+        "served: a claim against a cancelled claim of one clean directory",
+        Box::new(|| Box::pin(served_tree(&["a/d/"], &[]))),
+        (vec![claiming("a/d"), claiming("a/d")], &[1]),
+        (false, |c, report| {
+            assert_eq!(c.claims.load(Ordering::Relaxed), 1, "claims that turned it");
+            live_and_dirty(c, report, "a/d");
+        }),
+    );
+}
+
+/// A claim of a dirty directory a settle clears: it turns the directory dirty only once the
+/// settle cleared it, which then stays dirty; a claim meeting it dirty, its clear pending or not,
+/// answers that it found it dirty.
+#[test]
+fn a_claim_and_a_settle_of_its_directory() {
+    let name = "served: a claim against a settle of its directory";
+    explore(
+        name,
+        SETTLED,
+        vec![claiming("a/d"), settle("a/d")],
+        |c, report| {
+            live_and_dirty(c, report, "a/d");
+        },
+    )
+    .some_refused(name);
+}
+
+/// A claim of a clean directory and a served removal of it: the claim turns it dirty, or finds it
+/// gone.
+#[test]
+fn a_claim_and_a_removal_of_its_directory() {
+    let name = "served: a claim against a removal of its directory";
+    explore(
+        name,
+        (&["a/d/"], &["a"]),
+        vec![claiming("a/d"), remove("a/d")],
+        |_, _| {},
+    )
+    .some_refused(name);
+}
+
+/// A relist of `path` in directory `dir`, which answers done.
+fn relisting(path: &'static str, dir: &'static str) -> Op<Context> {
+    Box::new(move |c: Arc<Context>| {
+        Box::pin(async move {
+            ops::served_relist(&c.tree, c.tree.id(path), c.tree.id(dir)).await;
+            c.done.store(true, Ordering::Relaxed);
+        })
+    })
+}
+
+/// The relist race's tree: `d/f` below dirty `d`, whose chain a listing watches, and `x` dirty as
+/// a rename's destination.
+async fn relisted_tree() -> Context {
+    let c = served_tree(&["d/f", "x/"], &["d", "x"]).await;
+    let d = c.tree.id("d");
+    let block = (c.tree.state.resident_block(NodeBlock::index(d))).expect("'d''s block");
+    let _ = block.watch_chain(Node::index(d), None);
+    c
+}
+
+/// Asserts `d`'s chain log agrees with where `d/f` stands once a relist of it ran: its newest patch
+/// of the name an attach of `d/f` while it stands in `d`, and its detach once it left.
+fn logged_where_it_stands(c: &Context, report: &Report) {
+    let (d, f) = (c.tree.id("d"), c.tree.id("d/f"));
+    let block = (c.tree.state.resident_block(NodeBlock::index(d))).expect("'d''s block");
+    let reader = block.read();
+    let log = reader.chain_log(Node::index(d)).expect("'d''s chain log");
+    let stands = report.nodes.get(&f).is_some_and(|node| node.parent == d);
+    match log.newest(hash_string("f"), 0) {
+        Newest::Patch(patch) => assert_eq!(
+            (patch.node, patch.kind == PatchKind::Attached),
+            (f, stands),
+            "the newest patch of 'f', an attach where it stands in 'd'"
+        ),
+        newest => panic!("no patch of 'f' in 'd''s log: {newest:?}"),
+    }
+}
+
+/// A relist of a file and a served removal of it: a relist landing after the removal logs nothing,
+/// so the log's last word on the name is the removal's.
+#[test]
+fn a_relist_and_a_removal_of_its_node() {
+    explore_from(
+        "served: a relist against a removal of its node",
+        Box::new(|| Box::pin(relisted_tree())),
+        (vec![relisting("d/f", "d"), remove("d/f")], &[]),
+        (true, logged_where_it_stands),
+    );
+}
+
+/// A relist of a file and a served rename moving it to another directory: a relist landing after
+/// the rename logs nothing in the directory the file left.
+#[test]
+fn a_relist_and_a_rename_of_its_node() {
+    explore_from(
+        "served: a relist against a rename of its node",
+        Box::new(|| Box::pin(relisted_tree())),
+        (
+            vec![relisting("d/f", "d"), rename(Moving::File, "d/f", "x", "f")],
+            &[],
+        ),
+        (true, logged_where_it_stands),
+    );
 }

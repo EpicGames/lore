@@ -265,6 +265,9 @@ pub struct StateModel {
     pending: BTreeSet<NodeID>,
     /// The plan of each sweep whose call the replay stands in, by the call's id ([`sweeps`]).
     sweeps: BTreeMap<u64, sweeps::SweepPlan>,
+    /// Each directory a served claim answered it turned dirty, by the claim's call id, until a
+    /// `Word` leaves the directory clean or a free gives its slot back.
+    claimed: BTreeMap<NodeID, u64>,
 }
 
 /// A record the model could not apply, or one its rules refuse.
@@ -678,6 +681,7 @@ impl StateModel {
             swaps_unknown: false,
             pending: BTreeSet::new(),
             sweeps: BTreeMap::new(),
+            claimed: BTreeMap::new(),
         };
         if let Some(root) = model.slot_mut(ROOT_NODE) {
             root.status = Status::Chained;
@@ -942,6 +946,7 @@ impl Replay<'_> {
             .flatten()
             .map(|node| (node, self.state.breaches_about(node)));
         self.called();
+        self.unclaimed();
         let changes = changes(&self.record.effect);
         self.state.written |= changes;
         self.state.changed |= changes;

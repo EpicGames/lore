@@ -233,6 +233,44 @@ impl<'s> ServedNodes<'s> {
         self.state
             .attach_child::<Served>(repository, parent, node, name, resident_only, absent)
     }
+
+    /// Logs an attach of `node_id`, a child of directory `parent`, to `parent`'s chain log with
+    /// the chain unchanged, so a listing that left the node out, as a view hides it, finds it in
+    /// the log. Logs nothing where the node is detached or no longer below `parent`, which its
+    /// leaving logged, or where `parent`'s block, which holds the log, is not in memory; where the
+    /// node's block is not, the log leaves every reader stale. Writes no record, and reads nothing
+    /// from the store; a served State keeps no lookup index, which would take the patch for a new
+    /// child.
+    pub fn node_relist(self, node_id: NodeID, parent: NodeID) {
+        let state = self.state;
+        let Some(parent_block) = state.resident_block(NodeBlock::index(parent)) else {
+            return;
+        };
+        let block = state.resident_block(NodeBlock::index(node_id));
+        #[cfg(feature = "state-hooks")]
+        let _label = log::label(log::Section::Publish);
+        let mut locks = BlockLocks::lock([
+            Some((NodeBlock::index(parent), &parent_block)),
+            block
+                .as_ref()
+                .map(|block| (NodeBlock::index(node_id), block)),
+        ]);
+        match locks.node(node_id) {
+            Some(node) if !node.is_discarded() && node.parent == parent => {
+                locks.note_attach(parent, node.name_hash, node_id, 0);
+            }
+            Some(_) => {}
+            None => {
+                if let Some(log) = locks
+                    .entry(parent)
+                    .and_then(|held| held.writer.chain_log_mut(Node::index(parent)))
+                {
+                    log.skip(PatchKind::Attached);
+                }
+            }
+        }
+        locks.release(state);
+    }
 }
 
 /// What [`SwapNodes::node_attach_tree`] found at its name.

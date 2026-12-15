@@ -805,6 +805,87 @@ fn a_served_mark_answers_done_where_its_target_admits_a_served_change_in_its_int
     caught(&judged(&served(), &within, mark(A, 5), PLAIN), 5, missed);
 }
 
+/// A served claim answers that it turned its directory dirty only where its own level found the
+/// directory clean, or dirty with a clear pending, and that it found the directory dirty only where
+/// its level did not find it clean and the directory was dirty at some `seq` of its interval. Of the
+/// claims of one directory with no clear between them, one at most answers that it turned it.
+#[test]
+fn a_served_claim_answers_whether_its_own_level_turned_its_directory_dirty() {
+    let claim = |(begin, end), claimed| {
+        call(
+            &catalogue::SERVED_CLAIM,
+            (begin, end),
+            Some(A),
+            Outcome::Done(Answer::Claimed(claimed)),
+        )
+    };
+    let level = |seq| {
+        section(
+            seq,
+            Section::ServedMark,
+            vec![word(A, marked(&served(), A, DIRTY), false)],
+        )
+    };
+    let mut pending = dirty(served(), A);
+    pending.blocks[0].clear_pending[A as usize] = true;
+    // Turned from clean, or from dirty with its clear pending, by its own level.
+    clean(&judged(
+        &served(),
+        &level(1),
+        vec![claim((1, 2), true)],
+        PLAIN,
+    ));
+    clean(&judged(
+        &pending,
+        &level(1),
+        vec![claim((1, 2), true)],
+        PLAIN,
+    ));
+    caught(
+        &judged(&dirty(served(), A), &[], vec![claim((1, 2), true)], PLAIN),
+        2,
+        "answered it turned Some(1) dirty, its own level finding it None",
+    );
+    // Found dirty: so at some seq, and not turned by its own level.
+    clean(&judged(
+        &dirty(served(), A),
+        &[],
+        vec![claim((1, 2), false)],
+        PLAIN,
+    ));
+    caught(
+        &judged(&served(), &[], vec![claim((1, 2), false)], PLAIN),
+        2,
+        "its claim Dirty(1) holding at no seq",
+    );
+    caught(
+        &judged(&served(), &level(1), vec![claim((1, 2), false)], PLAIN),
+        2,
+        "answered it found Some(1) dirty, its own level finding it clean",
+    );
+    // A second claim turning it after a settle's first phase set its clear pending, with no clear
+    // between; and after a clear.
+    let between = |clears: bool| {
+        let flags = if clears { 0 } else { DIRTY };
+        by(
+            1,
+            section(
+                2,
+                Section::Unlabelled,
+                vec![word(A, marked(&served(), A, flags), !clears)],
+            ),
+        )
+    };
+    let twice = |clears| [level(1), between(clears), level(3)].concat();
+    let claims = || vec![claim((1, 2), true), claim((3, 4), true)];
+    caught(
+        &judged(&served(), &twice(false), claims(), PLAIN),
+        3,
+        "which another call of it, 1, answered turning dirty with no clear between",
+    );
+    clean(&judged(&served(), &twice(true), claims(), PLAIN));
+}
+
 /// A call of `kind` by task 0 over `[1, 3)` on `target`, moving it into `destination` under
 /// `name` where they are given, refused for `reason`.
 fn refusing(

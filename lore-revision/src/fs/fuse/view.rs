@@ -76,6 +76,21 @@ pub(crate) fn child_filter_in(
     (states, true)
 }
 
+/// [`child_filter`] that sends no event for an exclusion it finds.
+pub(crate) fn child_view_states(
+    repository: &RepositoryContext,
+    parent: FilterStates,
+    path: &RelativePath,
+    is_directory: bool,
+) -> (FilterStates, bool) {
+    repository.filter.child_excludes_tree(
+        within(&repository.filter, parent),
+        path,
+        is_directory,
+        FilterMode::View,
+    )
+}
+
 /// Packs the two slots' excluded bits into one byte.
 ///
 /// Lossy: a `FilterState` also carries the line it was decided at

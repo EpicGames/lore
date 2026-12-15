@@ -246,6 +246,7 @@ fn the_served_chain_rule_admits_by_the_parents_word_through_served_entry_points(
     );
     for (kind, section_of) in [
         (&catalogue::SERVED_MARK, Section::ServedMark),
+        (&catalogue::SERVED_CLAIM, Section::ServedMark),
         (&catalogue::SERVED_COPY_UP, Section::Rewrite),
     ] {
         let written = |node| section(1, section_of, vec![word(node, marked(node, DIRTY), false)]);
@@ -914,4 +915,26 @@ fn a_calls_labelled_records_come_in_its_kinds_sections() {
     // An unlabelled record is any call's; another task's record is not the call's.
     clean(&mark(Section::Unlabelled, 0));
     clean(&mark(Section::Rewrite, 1));
+}
+
+/// A relist's section writes no field of a node, and its records come in that section alone.
+#[test]
+fn a_relists_records_change_no_field() {
+    let admitting = with(&[(A, DIRTY)], true);
+    let relist = |records: Vec<Record>| {
+        judged(
+            &admitting,
+            &records,
+            vec![on(G, done(&catalogue::SERVED_RELIST, (1, 2)))],
+            Vec::new(),
+        )
+    };
+    clean(&relist(Vec::new()));
+    let written = |section_of| section(1, section_of, vec![word(G, marked(G, DIRTY), false)]);
+    caught(&relist(written(Section::Publish)), 1, "Publish wrote");
+    caught(
+        &relist(written(Section::ServedMark)),
+        1,
+        "a record in ServedMark in a call of 'served relist', whose kind writes in [Publish]",
+    );
 }

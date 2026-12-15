@@ -442,7 +442,8 @@ pub enum Section {
     /// An unpublished slot handed back: after a failed load or initialization, a refused
     /// publish, an attach that ended unattached, a refused build add, an abandon's frees.
     Release,
-    /// A publish: an attach's, an add's, a build's root.
+    /// A publish: an attach's, an add's, a build's root; and a relist's log of an attach, which
+    /// writes no record.
     Publish,
     /// A build's private add.
     BuildAdd,

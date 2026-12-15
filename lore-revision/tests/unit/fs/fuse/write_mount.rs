@@ -3435,6 +3435,15 @@ fn view_excluding(globs: &[&str]) -> lore_revision::filter::Filter {
 /// The provider over a fresh rebuild of `instance` under a view of `globs`, each excluding, or
 /// re-including where it starts with `!`.
 async fn viewed_provider(instance: &Instance, globs: &[&str]) -> Arc<FuseFilesystem> {
+    viewed_provider_of(instance, globs, instance.fixture.state.clone()).await
+}
+
+/// [`viewed_provider`] serving `state`.
+async fn viewed_provider_of(
+    instance: &Instance,
+    globs: &[&str],
+    state: Arc<lore_revision::state::State>,
+) -> Arc<FuseFilesystem> {
     use fuse_fixture::RepositoryContextCreationArgsExt as _;
     let viewed = Arc::new(lore_revision::repository::RepositoryContext::new(
         fuse_fixture::default_repository_creation_args(
@@ -3448,7 +3457,7 @@ async fn viewed_provider(instance: &Instance, globs: &[&str]) -> Arc<FuseFilesys
     ));
     FuseFilesystem::new_writable(
         viewed,
-        instance.fixture.state.clone(),
+        state,
         AttrContext::for_mounting_user(MAX_READ, BASE_TIME),
         instance.external.path(),
     )
@@ -3456,10 +3465,11 @@ async fn viewed_provider(instance: &Instance, globs: &[&str]) -> Arc<FuseFilesys
     .expect("writable provider")
 }
 
-/// A name the view excludes is listed only hidden, and its node still holds the name: a CREATE
-/// of it answers `EEXIST`.
+/// A CREATE of a file the view hides makes an empty local file in its place, as an ordinary
+/// instance, which holds nothing at the name, makes one: the node that held the name takes the
+/// local content, so the directory holds the name once.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_create_of_a_view_excluded_name_answers_eexist() {
+async fn a_create_of_a_view_excluded_file_makes_an_empty_local_file() {
     let instance = Instance::new(&[("keep.txt", b"k"), ("secret.txt", b"s")]).await;
     LORE_CONTEXT
         .scope(fuse_fixture::setup_test_execution(), async {
@@ -3478,17 +3488,1019 @@ async fn a_create_of_a_view_excluded_name_answers_eexist() {
                     0o022,
                     CREATE_FLAGS,
                 )
-                .await;
-            assert!(
-                matches!(created, Err(Errno::EEXIST)),
-                "the State holds the name"
-            );
+                .await
+                .expect("the create of secret.txt")
+                .entry
+                .ino;
+            assert_eq!(lookup(&fs, ROOT_INO, "secret.txt").await, Ok(created));
+            assert_eq!(read(&fs, created, 16).await, b"", "the file is empty");
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt", "secret.txt"]);
             let children = fs
                 .state()
                 .node_children(instance.fixture.repository.clone(), ROOT_NODE)
                 .await
                 .expect("the root's children");
             assert_eq!(children.len(), 2, "keep.txt and secret.txt, once each");
+        })
+        .await;
+}
+
+/// A MKDIR of a directory the view hides makes it as an ordinary instance makes it: listed and
+/// found, with what the view hides below it still hidden, and a create below it made. A
+/// `mkdir -p` of a path through it makes each directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mkdir_of_a_view_excluded_directory_shows_it_with_its_content_hidden() {
+    let instance = Instance::new(&[
+        ("keep.txt", b"k"),
+        ("Binaries/Linux/game.so", b"so"),
+        ("Binaries/notes.txt", b"n"),
+    ])
+    .await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["Binaries/"]).await;
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt"]);
+            assert_eq!(lookup(&fs, ROOT_INO, "Binaries").await, Err(Errno::ENOENT));
+            let binaries = fs
+                .mkdir(
+                    &request(),
+                    ROOT_INO,
+                    b"Binaries",
+                    libc::S_IFDIR | 0o755,
+                    0o022,
+                )
+                .await
+                .expect("the mkdir of Binaries")
+                .ino;
+            assert_eq!(lookup(&fs, ROOT_INO, "Binaries").await, Ok(binaries));
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["Binaries", "keep.txt"]);
+            assert_eq!(listed(&fs, binaries).await, Vec::<String>::new());
+            assert_eq!(lookup(&fs, binaries, "notes.txt").await, Err(Errno::ENOENT));
+            let linux = fs
+                .mkdir(&request(), binaries, b"Linux", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("the mkdir of Binaries/Linux")
+                .ino;
+            assert_eq!(lookup(&fs, linux, "game.so").await, Err(Errno::ENOENT));
+            let built = create_with(&fs, linux, "game.so", b"built").await;
+            assert_eq!(read(&fs, built, 16).await, b"built");
+            assert_eq!(listed(&fs, binaries).await, vec!["Linux"]);
+            assert_eq!(listed(&fs, linux).await, vec!["game.so"]);
+        })
+        .await;
+}
+
+/// A directory made over one the view hides, holding what was written into it, stays made across
+/// a remount, which builds the State from `write/`, as an ordinary instance keeps the directory on
+/// disk; an empty one is hidden again, as a host directory left once its content went is, and a
+/// MKDIR makes it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remount_keeps_a_directory_made_over_one_the_view_hides() {
+    let instance = Instance::new(&[
+        ("keep.txt", b"k"),
+        ("hid/secret.txt", b"s"),
+        ("left/old.txt", b"o"),
+    ])
+    .await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["hid/", "left/"]).await;
+            let hid = fs
+                .mkdir(&request(), ROOT_INO, b"hid", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("the mkdir of hid")
+                .ino;
+            create_with(&fs, hid, "new.txt", b"new").await;
+            fs.mkdir(&request(), ROOT_INO, b"left", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("the mkdir of left");
+            drop(fs);
+
+            let fs = viewed_provider(&instance, &["hid/", "left/"]).await;
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["hid", "keep.txt"]);
+            let hid = lookup(&fs, ROOT_INO, "hid").await.expect("hid");
+            assert_eq!(listed(&fs, hid).await, vec!["new.txt"]);
+            fs.mkdir(&request(), ROOT_INO, b"left", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("the mkdir of left again, over its host directory");
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["hid", "keep.txt", "left"]);
+        })
+        .await;
+}
+
+/// A SYMLINK at a file the view hides makes the symlink, and a RENAME onto one replaces it, as on
+/// an ordinary instance, which holds nothing at either name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_symlink_at_or_a_rename_onto_a_view_excluded_file_takes_the_name() {
+    let instance =
+        Instance::new(&[("keep.txt", b"k"), ("link.txt", b"l"), ("out.o", b"old")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["link.txt", "out.o"]).await;
+            // Listed first, so READDIR finds the listing built before the symlink stale: the
+            // take-over's patch moved the directory's log.
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt"]);
+            let link = fs
+                .symlink(&request(), ROOT_INO, b"link.txt", b"keep.txt")
+                .await
+                .expect("the symlink at link.txt")
+                .ino;
+            assert_eq!(lookup(&fs, ROOT_INO, "link.txt").await, Ok(link));
+            let entries = listed_entries(&fs, ROOT_INO).await;
+            assert_eq!(
+                entries.iter().find(|(name, _, _)| name == "link.txt"),
+                Some(&("link.txt".to_owned(), link, u32::from(libc::DT_LNK))),
+                "READDIR reports the symlink with the inode LOOKUP answers"
+            );
+            create_with(&fs, ROOT_INO, "out.o.tmp", b"new").await;
+            fs.rename(&request(), ROOT_INO, b"out.o.tmp", ROOT_INO, b"out.o", 0)
+                .await
+                .expect("the rename onto out.o");
+            let out = lookup(&fs, ROOT_INO, "out.o").await.expect("out.o");
+            assert_eq!(read(&fs, out, 16).await, b"new");
+            assert_eq!(lookup(&fs, ROOT_INO, "out.o.tmp").await, Err(Errno::ENOENT));
+            let children = fs
+                .state()
+                .node_children(instance.fixture.repository.clone(), ROOT_NODE)
+                .await
+                .expect("the root's children");
+            assert_eq!(children.len(), 3, "keep.txt, link.txt and out.o, once each");
+        })
+        .await;
+}
+
+/// CREATEs taking over files the view hides keep their directory's listing, which finds each
+/// node taken over in the directory's log: a build writing its outputs over hidden files builds
+/// the listing once, and LOOKUP answers each output.
+#[tokio::test(flavor = "multi_thread")]
+async fn creates_taking_over_view_excluded_files_keep_the_directory_listing() {
+    let instance = Instance::new(&[("keep.txt", b"k"), ("a.o", b"a"), ("b.o", b"b")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["a.o", "b.o"]).await;
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt"]);
+            let built = fs.listings_built();
+            let a = create_with(&fs, ROOT_INO, "a.o", b"new a").await;
+            let b = create_with(&fs, ROOT_INO, "b.o", b"new b").await;
+            assert_eq!(lookup(&fs, ROOT_INO, "a.o").await, Ok(a));
+            assert_eq!(lookup(&fs, ROOT_INO, "b.o").await, Ok(b));
+            assert_eq!(fs.listings_built(), built, "no listing built again");
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["a.o", "b.o", "keep.txt"]);
+        })
+        .await;
+}
+
+/// A MKDIR at a file the view hides, or a CREATE or a file's RENAME at a directory it hides,
+/// answers `EEXIST`: a create or a rename takes over a hidden node only of its own kind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_of_another_kind_at_a_view_excluded_name_answers_eexist() {
+    let instance = Instance::new(&[("keep.txt", b"k"), ("file", b"f"), ("dir/a.txt", b"a")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["file", "dir/"]).await;
+            let made = fs
+                .mkdir(&request(), ROOT_INO, b"file", libc::S_IFDIR | 0o755, 0o022)
+                .await;
+            assert!(matches!(made, Err(Errno::EEXIST)), "file holds the name");
+            let created = fs
+                .create(
+                    &request(),
+                    ROOT_INO,
+                    b"dir",
+                    libc::S_IFREG | 0o644,
+                    0o022,
+                    CREATE_FLAGS,
+                )
+                .await;
+            assert!(matches!(created, Err(Errno::EEXIST)), "dir holds the name");
+            let renamed = fs
+                .rename(&request(), ROOT_INO, b"keep.txt", ROOT_INO, b"dir", 0)
+                .await;
+            assert_eq!(renamed, Err(Errno::EEXIST), "a rename onto dir too");
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt"]);
+        })
+        .await;
+}
+
+/// A CREATE, a MKDIR or a RENAME onto a link the view hides fails, as a take-over takes no link:
+/// the link stays as the revision holds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_or_rename_at_a_view_excluded_link_fails() {
+    use crate::helper::in_memory;
+
+    let instance = Instance::new(&[("keep.txt", b"k")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let writer = in_memory_writer(&instance);
+            let linked = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
+            let pin = in_memory::linked_revision(&writer, linked).await;
+            let link = in_memory::link_node("vendor", linked, pin);
+            let revision =
+                revision_adding(&instance, in_memory::branch_id(), [(link, "vendor")]).await;
+            let state = state_at(&instance, revision).await;
+            let fs = viewed_provider_of(&instance, &["vendor"], state).await;
+            let made = fs
+                .mkdir(
+                    &request(),
+                    ROOT_INO,
+                    b"vendor",
+                    libc::S_IFDIR | 0o755,
+                    0o022,
+                )
+                .await;
+            assert!(
+                matches!(made, Err(Errno::EEXIST)),
+                "vendor holds the name: {:?}",
+                made.as_ref().map(|entry| entry.ino)
+            );
+            let created = fs
+                .create(
+                    &request(),
+                    ROOT_INO,
+                    b"vendor",
+                    libc::S_IFREG | 0o644,
+                    0o022,
+                    CREATE_FLAGS,
+                )
+                .await;
+            assert!(matches!(created, Err(Errno::EEXIST)), "a CREATE too");
+            let renamed = fs
+                .rename(&request(), ROOT_INO, b"keep.txt", ROOT_INO, b"vendor", 0)
+                .await;
+            assert_eq!(renamed, Err(Errno::EROFS), "a RENAME onto vendor");
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt"]);
+            assert!(fs_node(&instance, &fs, "vendor").await.is_link());
+            assert!(
+                std::fs::symlink_metadata(instance.write_dir().join("vendor")).is_err(),
+                "no host entry"
+            );
+        })
+        .await;
+}
+
+/// A CREATE at a symlink the view hides, and a file's RENAME onto one, takes it over as a regular
+/// file: the node loses its symlink flag, and LOOKUP and READDIR report a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_made_over_a_view_excluded_symlink_is_a_regular_file() {
+    use lore_revision::node::NodeExtFlags;
+
+    let instance = Instance::new(&[("keep.txt", b"k")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let symlink = |name| {
+                let mut node = crate::helper::in_memory::file(name);
+                node.ext_flags = NodeExtFlags::Symlink.bits();
+                (node, name)
+            };
+            let branch = crate::helper::in_memory::branch_id();
+            let revision =
+                revision_adding(&instance, branch, [symlink("latest"), symlink("moved")]).await;
+            let state = state_at(&instance, revision).await;
+            let fs = viewed_provider_of(&instance, &["latest", "moved"], state).await;
+            let latest = create_with(&fs, ROOT_INO, "latest", b"file").await;
+            create_with(&fs, ROOT_INO, "moved.tmp", b"moved").await;
+            fs.rename(&request(), ROOT_INO, b"moved.tmp", ROOT_INO, b"moved", 0)
+                .await
+                .expect("the rename onto moved");
+            let moved = lookup(&fs, ROOT_INO, "moved").await.expect("moved");
+            for (name, ino) in [("latest", latest), ("moved", moved)] {
+                let ext = fs_node(&instance, &fs, name).await.ext_flags;
+                assert_eq!(
+                    ext & NodeExtFlags::Symlink.bits(),
+                    0,
+                    "{name} keeps the symlink flag"
+                );
+                let attr = fs.getattr(&request(), ino).await.expect("getattr");
+                assert_eq!(attr.attr.mode & libc::S_IFMT, libc::S_IFREG, "{name}");
+            }
+            let entries = listed_entries(&fs, ROOT_INO).await;
+            let kinds: Vec<_> = entries
+                .iter()
+                .map(|(name, _, kind)| (name.as_str(), *kind))
+                .collect();
+            let file = u32::from(libc::DT_REG);
+            assert_eq!(
+                kinds,
+                vec![("keep.txt", file), ("latest", file), ("moved", file)]
+            );
+            assert_eq!(read(&fs, latest, 16).await, b"file");
+        })
+        .await;
+}
+
+/// A CREATE or a RENAME onto a name the view hides whose node carries a staged change answers
+/// `EEXIST`, the RENAME over a stale listing too, so the staged content stays what a commit
+/// takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_or_rename_at_a_view_excluded_name_carrying_a_staged_change_answers_eexist() {
+    let instance =
+        Instance::new(&[("keep.txt", b"k"), ("churn", b"c"), ("secret.txt", b"s")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["secret.txt"]).await;
+            let repository = instance.fixture.repository.clone();
+            let secret = node_at(&instance, &fs, "secret.txt").await;
+            fs.state()
+                .node_mark(
+                    &repository,
+                    secret,
+                    lore_revision::state::Mark::staged(NodeFlags::StagedModify, false),
+                )
+                .await
+                .expect("the staged mark");
+            let created = fs
+                .create(
+                    &request(),
+                    ROOT_INO,
+                    b"secret.txt",
+                    libc::S_IFREG | 0o644,
+                    0o022,
+                    CREATE_FLAGS,
+                )
+                .await;
+            assert!(
+                matches!(created, Err(Errno::EEXIST)),
+                "the staged node holds the name"
+            );
+            create_with(&fs, ROOT_INO, "secret.tmp", b"built").await;
+            let renamed = fs
+                .rename(
+                    &request(),
+                    ROOT_INO,
+                    b"secret.tmp",
+                    ROOT_INO,
+                    b"secret.txt",
+                    0,
+                )
+                .await;
+            assert_eq!(renamed, Err(Errno::EEXIST), "a rename onto it too");
+            listed(&fs, ROOT_INO).await;
+            respell(&instance, &fs, ROOT_NODE, "churn", "CHURN").await;
+            let renamed = fs
+                .rename(
+                    &request(),
+                    ROOT_INO,
+                    b"secret.tmp",
+                    ROOT_INO,
+                    b"secret.txt",
+                    0,
+                )
+                .await;
+            assert_eq!(renamed, Err(Errno::EEXIST), "over a stale listing too");
+            let node = fs.state().node(repository, secret).await.expect("the node");
+            assert!(
+                node.is_staged() && !node.is_dirty(),
+                "the node keeps its staged change"
+            );
+            assert!(
+                std::fs::symlink_metadata(instance.write_dir().join("secret.txt")).is_err(),
+                "no host entry"
+            );
+        })
+        .await;
+}
+
+/// Two MKDIRs taking over one directory the view hides, the second landing once the first made
+/// the host directory: one takes the directory and the other answers `EEXIST`, so no inode the
+/// first made is orphaned, and the host directory stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn racing_mkdirs_at_a_view_excluded_directory_take_it_once() {
+    use std::sync::atomic::Ordering;
+
+    use lore_revision::fs::fuse::filesystem::WriteStep;
+
+    let instance = Instance::new(&[("keep.txt", b"k"), ("hid/secret.txt", b"s")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["hid/"]).await;
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let second = Arc::new(std::sync::Mutex::new(None));
+            let runtime = tokio::runtime::Handle::current();
+            fs.set_write_hook(Arc::new({
+                let (fs, armed, second) = (Arc::downgrade(&fs), armed.clone(), second.clone());
+                move |step| {
+                    if matches!(step, WriteStep::HostEntryMade { parent: ROOT_INO })
+                        && armed.swap(false, Ordering::SeqCst)
+                        && let Some(fs) = fs.upgrade()
+                    {
+                        let (done_tx, done_rx) = std::sync::mpsc::channel();
+                        runtime.spawn(LORE_CONTEXT.scope(
+                            fuse_fixture::setup_test_execution(),
+                            async move {
+                                let made = fs
+                                    .mkdir(&request(), ROOT_INO, b"hid", libc::S_IFDIR | 0o755, 0)
+                                    .await
+                                    .map(|entry| entry.ino);
+                                let _ = done_tx.send(made);
+                            },
+                        ));
+                        let made = tokio::task::block_in_place(|| {
+                            done_rx.recv_timeout(Duration::from_secs(30))
+                        });
+                        *second.lock().expect("the second") = made.ok();
+                    }
+                    true
+                }
+            }));
+            let first = fs
+                .mkdir(&request(), ROOT_INO, b"hid", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .map(|entry| entry.ino);
+            let second = second
+                .lock()
+                .expect("the second")
+                .take()
+                .expect("the race ran");
+            let made = second.expect("the second MKDIR takes hid");
+            assert_eq!(first, Err(Errno::EEXIST), "the first finds hid taken");
+            assert_eq!(lookup(&fs, ROOT_INO, "hid").await, Ok(made));
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["hid", "keep.txt"]);
+            assert!(
+                instance.write_dir().join("hid").is_dir(),
+                "the host directory stays"
+            );
+        })
+        .await;
+}
+
+/// A MKDIR taking over a directory the view hides that a sync removes once the host directory is
+/// made answers `ENOENT`, as LOOKUP then does, and the sync removes the host directory, so a later
+/// MKDIR makes the name again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mkdir_at_a_view_excluded_directory_a_sync_removes_meanwhile_leaves_no_host_directory() {
+    use std::sync::atomic::Ordering;
+
+    use lore_revision::fs::fuse::filesystem::WriteStep;
+
+    let instance = Arc::new(
+        Instance::with_revisions(&[&[("keep.txt", b"k")], &[("hid/secret.txt", b"s")]]).await,
+    );
+    let first = instance.fixture.state.parent_self();
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["hid/"]).await;
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let synced = Arc::new(std::sync::Mutex::new(None));
+            let runtime = tokio::runtime::Handle::current();
+            fs.set_write_hook(Arc::new({
+                let (fs, instance) = (Arc::downgrade(&fs), instance.clone());
+                let (armed, synced) = (armed.clone(), synced.clone());
+                move |step| {
+                    if matches!(step, WriteStep::HostEntryMade { parent: ROOT_INO })
+                        && armed.swap(false, Ordering::SeqCst)
+                        && let Some(fs) = fs.upgrade()
+                    {
+                        let (done_tx, done_rx) = std::sync::mpsc::channel();
+                        let instance = instance.clone();
+                        runtime.spawn(LORE_CONTEXT.scope(
+                            fuse_fixture::setup_test_execution(),
+                            async move {
+                                let result =
+                                    sync_through(&instance, &fs, first, Default::default()).await;
+                                let _ = done_tx.send(result.map_err(|error| format!("{error:?}")));
+                            },
+                        ));
+                        let result = tokio::task::block_in_place(|| {
+                            done_rx.recv_timeout(Duration::from_secs(30))
+                        });
+                        *synced.lock().expect("the sync") = result.ok();
+                    }
+                    true
+                }
+            }));
+            let made = fs
+                .mkdir(&request(), ROOT_INO, b"hid", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .map(|entry| entry.ino);
+            let synced = synced
+                .lock()
+                .expect("the sync")
+                .take()
+                .expect("the sync ran");
+            synced.expect("the sync removes hid");
+            assert_eq!(made, Err(Errno::ENOENT));
+            assert!(
+                std::fs::symlink_metadata(instance.write_dir().join("hid")).is_err(),
+                "the host directory is removed"
+            );
+            assert_eq!(lookup(&fs, ROOT_INO, "hid").await, Err(Errno::ENOENT));
+            fs.mkdir(&request(), ROOT_INO, b"hid", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("a later MKDIR makes hid");
+        })
+        .await;
+}
+
+/// A MKDIR at a directory the view hides takes it over where a change staged below it marks it
+/// staged, as a take-over only marks the directory dirty: the staged change stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mkdir_at_a_view_excluded_directory_holding_a_staged_change_below_takes_it() {
+    let instance = Instance::new(&[("keep.txt", b"k"), ("hid/merged.txt", b"m")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["hid/"]).await;
+            let repository = instance.fixture.repository.clone();
+            let merged = node_at(&instance, &fs, "hid/merged.txt").await;
+            fs.state()
+                .node_mark(
+                    &repository,
+                    merged,
+                    lore_revision::state::Mark::staged(NodeFlags::StagedModify, false),
+                )
+                .await
+                .expect("the staged mark");
+            let hid = node_at(&instance, &fs, "hid").await;
+            let node = fs.state().node(repository.clone(), hid).await.expect("hid");
+            assert!(node.is_staged(), "the staged mark climbs to hid");
+            let made = fs
+                .mkdir(&request(), ROOT_INO, b"hid", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("the mkdir of hid")
+                .ino;
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["hid", "keep.txt"]);
+            assert_eq!(listed(&fs, made).await, Vec::<String>::new());
+            let node = fs
+                .state()
+                .node(repository, merged)
+                .await
+                .expect("merged.txt");
+            assert!(node.is_staged(), "merged.txt keeps its staged change");
+        })
+        .await;
+}
+
+/// A CREATE, MKDIR or RENAME at a name the view hides in another case answers `EEXIST` before any
+/// host entry: the host entry and the inode would carry the requested spelling, which the hidden
+/// node doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_or_rename_at_a_view_excluded_name_spelled_in_another_case_answers_eexist() {
+    let instance = Instance::new(&[
+        ("keep.txt", b"k"),
+        ("Secret.txt", b"s"),
+        ("Binaries/a.so", b"a"),
+    ])
+    .await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["Secret.txt", "Binaries/"]).await;
+            let created = fs
+                .create(
+                    &request(),
+                    ROOT_INO,
+                    b"secret.txt",
+                    libc::S_IFREG | 0o644,
+                    0o022,
+                    CREATE_FLAGS,
+                )
+                .await;
+            assert!(
+                matches!(created, Err(Errno::EEXIST)),
+                "Secret.txt holds the name"
+            );
+            let made = fs
+                .mkdir(
+                    &request(),
+                    ROOT_INO,
+                    b"binaries",
+                    libc::S_IFDIR | 0o755,
+                    0o022,
+                )
+                .await;
+            assert!(
+                matches!(made, Err(Errno::EEXIST)),
+                "Binaries holds the name"
+            );
+            create_with(&fs, ROOT_INO, "secret.tmp", b"built").await;
+            let renamed = fs
+                .rename(
+                    &request(),
+                    ROOT_INO,
+                    b"secret.tmp",
+                    ROOT_INO,
+                    b"secret.txt",
+                    0,
+                )
+                .await;
+            assert_eq!(renamed, Err(Errno::EEXIST), "a rename onto it too");
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt", "secret.tmp"]);
+        })
+        .await;
+}
+
+/// A MKDIR or CREATE on the kernel's thread at a name the view hides answers `WouldFetch`,
+/// changing no node, and the worker then takes the name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_at_a_view_excluded_name_defers_to_the_worker_and_changes_nothing() {
+    let instance = Instance::new(&[
+        ("keep.txt", b"k"),
+        ("hid/a.txt", b"a"),
+        ("secret.txt", b"s"),
+    ])
+    .await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["hid/", "secret.txt"]).await;
+            let repository = instance.fixture.repository.clone();
+            // Listed first, so the root's listing and blocks are in memory and the requests reach
+            // the take-over rather than defer for the build.
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt"]);
+            let deferred = fs
+                .mkdir_local(&request(), ROOT_INO, b"hid", libc::S_IFDIR | 0o755, 0o022)
+                .await;
+            assert!(
+                matches!(deferred, Err(ReadFault::WouldFetch)),
+                "MKDIR defers"
+            );
+            let deferred = fs
+                .create_local(
+                    &request(),
+                    ROOT_INO,
+                    b"secret.txt",
+                    libc::S_IFREG | 0o644,
+                    0o022,
+                    CREATE_FLAGS,
+                )
+                .await;
+            assert!(
+                matches!(deferred, Err(ReadFault::WouldFetch)),
+                "CREATE defers"
+            );
+            for path in ["hid", "secret.txt"] {
+                assert!(
+                    !instance.write_dir().join(path).exists(),
+                    "no host entry at {path}"
+                );
+                let node = fs
+                    .state()
+                    .node(repository.clone(), node_at(&instance, &fs, path).await)
+                    .await
+                    .expect("the node");
+                assert!(!node.is_dirty(), "{path} is not changed");
+            }
+            assert_eq!(lookup(&fs, ROOT_INO, "hid").await, Err(Errno::ENOENT));
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt"]);
+
+            fs.mkdir(&request(), ROOT_INO, b"hid", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("the mkdir of hid on the worker");
+            create_with(&fs, ROOT_INO, "secret.txt", b"new").await;
+            assert_eq!(
+                listed(&fs, ROOT_INO).await,
+                vec!["hid", "keep.txt", "secret.txt"]
+            );
+        })
+        .await;
+}
+
+/// A CREATE on the kernel's thread at a name the view hides, in a directory in view with no
+/// host directory, answers `WouldFetch` before making any host entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_at_a_view_excluded_name_below_the_root_defers_before_any_host_entry() {
+    let instance = Instance::new(&[("dir/keep.txt", b"k"), ("dir/secret.txt", b"s")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["dir/secret.txt"]).await;
+            let dir = lookup(&fs, ROOT_INO, "dir").await.expect("dir");
+            assert_eq!(listed(&fs, dir).await, vec!["keep.txt"]);
+            let deferred = fs
+                .create_local(
+                    &request(),
+                    dir,
+                    b"secret.txt",
+                    libc::S_IFREG | 0o644,
+                    0o022,
+                    CREATE_FLAGS,
+                )
+                .await;
+            assert!(
+                matches!(deferred, Err(ReadFault::WouldFetch)),
+                "CREATE defers"
+            );
+            assert!(
+                std::fs::symlink_metadata(instance.write_dir().join("dir")).is_err(),
+                "no host directory"
+            );
+        })
+        .await;
+}
+
+/// A remount keeps nested directories made over ones the view hides, each listing only what was
+/// written into it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remount_keeps_nested_directories_made_over_ones_the_view_hides() {
+    let instance = Instance::new(&[("keep.txt", b"k"), ("hid/Linux/a.so", b"a")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["hid/"]).await;
+            let hid = fs
+                .mkdir(&request(), ROOT_INO, b"hid", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("the mkdir of hid")
+                .ino;
+            let linux = fs
+                .mkdir(&request(), hid, b"Linux", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("the mkdir of hid/Linux")
+                .ino;
+            create_with(&fs, linux, "b.so", b"b").await;
+            drop(fs);
+
+            let fs = viewed_provider(&instance, &["hid/"]).await;
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["hid", "keep.txt"]);
+            let hid = lookup(&fs, ROOT_INO, "hid").await.expect("hid");
+            assert_eq!(listed(&fs, hid).await, vec!["Linux"]);
+            let linux = lookup(&fs, hid, "Linux").await.expect("hid/Linux");
+            assert_eq!(listed(&fs, linux).await, vec!["b.so"]);
+        })
+        .await;
+}
+
+/// A RENAME on the kernel's thread onto a file the view hides answers `WouldFetch`, with the
+/// source left at its name and the hidden node unchanged, and the RENAME on the worker takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_onto_a_view_excluded_file_defers_to_the_worker_and_changes_nothing() {
+    let instance = Instance::new(&[("keep.txt", b"k"), ("out.o", b"old")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["out.o"]).await;
+            let repository = instance.fixture.repository.clone();
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt"]);
+            create_with(&fs, ROOT_INO, "out.o.tmp", b"built").await;
+            let deferred = fs
+                .rename_local(&request(), ROOT_INO, b"out.o.tmp", ROOT_INO, b"out.o", 0)
+                .await;
+            assert!(
+                matches!(deferred, Err(ReadFault::WouldFetch)),
+                "RENAME defers"
+            );
+            let node = fs
+                .state()
+                .node(repository.clone(), node_at(&instance, &fs, "out.o").await)
+                .await
+                .expect("the node");
+            assert!(!node.is_dirty(), "out.o is not changed");
+            let tmp = lookup(&fs, ROOT_INO, "out.o.tmp").await.expect("out.o.tmp");
+            assert_eq!(read(&fs, tmp, 16).await, b"built");
+            assert_eq!(lookup(&fs, ROOT_INO, "out.o").await, Err(Errno::ENOENT));
+
+            fs.rename(&request(), ROOT_INO, b"out.o.tmp", ROOT_INO, b"out.o", 0)
+                .await
+                .expect("the rename onto out.o on the worker");
+            let out = lookup(&fs, ROOT_INO, "out.o").await.expect("out.o");
+            assert_eq!(read(&fs, out, 16).await, b"built");
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt", "out.o"]);
+        })
+        .await;
+}
+
+/// A RENAME of a directory or a symlink onto a name the view hides answers `EEXIST` before any
+/// host entry moves, with the source left at its name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_of_a_directory_or_symlink_onto_a_view_excluded_name_answers_eexist() {
+    let instance = Instance::new(&[
+        ("keep.txt", b"k"),
+        ("hid/a.txt", b"a"),
+        ("secret.txt", b"s"),
+    ])
+    .await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["hid/", "secret.txt"]).await;
+            fs.mkdir(&request(), ROOT_INO, b"made", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("the mkdir of made");
+            fs.symlink(&request(), ROOT_INO, b"link", b"keep.txt")
+                .await
+                .expect("the symlink at link");
+            for (from, to) in [("made", "hid"), ("link", "secret.txt")] {
+                let renamed = fs
+                    .rename(
+                        &request(),
+                        ROOT_INO,
+                        from.as_bytes(),
+                        ROOT_INO,
+                        to.as_bytes(),
+                        0,
+                    )
+                    .await;
+                assert_eq!(renamed, Err(Errno::EEXIST), "{from} onto {to}");
+                assert!(
+                    std::fs::symlink_metadata(instance.write_dir().join(from)).is_ok(),
+                    "{from} stays on the host"
+                );
+                assert!(
+                    std::fs::symlink_metadata(instance.write_dir().join(to)).is_err(),
+                    "nothing at {to} on the host"
+                );
+            }
+            assert_eq!(
+                listed(&fs, ROOT_INO).await,
+                vec!["keep.txt", "link", "made"]
+            );
+        })
+        .await;
+}
+
+/// A RENAME with `RENAME_NOREPLACE` onto a file the view hides takes the name, as on an
+/// ordinary instance, which holds nothing there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_replace_rename_onto_a_view_excluded_file_takes_it() {
+    let instance = Instance::new(&[("keep.txt", b"k"), ("out.o", b"old")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["out.o"]).await;
+            create_with(&fs, ROOT_INO, "out.o.tmp", b"built").await;
+            fs.rename(
+                &request(),
+                ROOT_INO,
+                b"out.o.tmp",
+                ROOT_INO,
+                b"out.o",
+                libc::RENAME_NOREPLACE,
+            )
+            .await
+            .expect("the no-replace rename onto out.o");
+            let out = lookup(&fs, ROOT_INO, "out.o").await.expect("out.o");
+            assert_eq!(read(&fs, out, 16).await, b"built");
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt", "out.o"]);
+        })
+        .await;
+}
+
+/// A MKNOD of a regular file the view hides makes an empty local file in its place, as a CREATE
+/// does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mknod_of_a_view_excluded_file_makes_an_empty_local_file() {
+    let instance = Instance::new(&[("keep.txt", b"k"), ("secret.txt", b"s")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["secret.txt"]).await;
+            let made = fs
+                .mknod(
+                    &request(),
+                    ROOT_INO,
+                    b"secret.txt",
+                    libc::S_IFREG | 0o644,
+                    0,
+                    0o022,
+                )
+                .await
+                .expect("the mknod of secret.txt")
+                .ino;
+            assert_eq!(lookup(&fs, ROOT_INO, "secret.txt").await, Ok(made));
+            assert_eq!(read(&fs, made, 16).await, b"", "the file is empty");
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["keep.txt", "secret.txt"]);
+        })
+        .await;
+}
+
+/// A write through the operation a command writes the working tree through, below a directory
+/// the view hides, makes the directory over the hidden one, as a MKDIR does, and the file in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_write_below_a_view_excluded_directory_makes_it() {
+    use lore_revision::fs::filesystem_provider::InstanceOperation as _;
+
+    let instance = Instance::new(&[("keep.txt", b"k"), ("hid/a.txt", b"a")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["hid/"]).await;
+            let operation = lore_revision::fs::fuse::operation::FuseOperation::new(fs.clone());
+            operation
+                .write_file(&relative("hid/new.txt"), bytes::Bytes::from_static(b"new"))
+                .await
+                .expect("the write of hid/new.txt");
+            let hid = lookup(&fs, ROOT_INO, "hid").await.expect("hid");
+            assert_eq!(listed(&fs, hid).await, vec!["new.txt"]);
+            let new = lookup(&fs, hid, "new.txt").await.expect("new.txt");
+            assert_eq!(read(&fs, new, 16).await, b"new");
+        })
+        .await;
+}
+
+/// A CREATE and a RENAME, `RENAME_NOREPLACE` too, onto a file the view hides take the name where
+/// the directory's listing is stale, so the name resolves from the State and finds the hidden
+/// node holding it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_or_rename_at_a_view_excluded_name_over_a_stale_listing_takes_it() {
+    let instance = Instance::new(&[
+        ("keep.txt", b"k"),
+        ("churn", b"c"),
+        ("secret.txt", b"s"),
+        ("out.o", b"old"),
+    ])
+    .await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["secret.txt", "out.o"]).await;
+            assert_eq!(listed(&fs, ROOT_INO).await, vec!["churn", "keep.txt"]);
+            respell(&instance, &fs, ROOT_NODE, "churn", "CHURN").await;
+            let created = create_with(&fs, ROOT_INO, "secret.txt", b"new").await;
+            assert_eq!(lookup(&fs, ROOT_INO, "secret.txt").await, Ok(created));
+
+            respell(&instance, &fs, ROOT_NODE, "CHURN", "churn").await;
+            create_with(&fs, ROOT_INO, "out.o.tmp", b"built").await;
+            fs.rename(
+                &request(),
+                ROOT_INO,
+                b"out.o.tmp",
+                ROOT_INO,
+                b"out.o",
+                libc::RENAME_NOREPLACE,
+            )
+            .await
+            .expect("the no-replace rename onto out.o");
+            let out = lookup(&fs, ROOT_INO, "out.o").await.expect("out.o");
+            assert_eq!(read(&fs, out, 16).await, b"built");
+            let children = fs
+                .state()
+                .node_children(instance.fixture.repository.clone(), ROOT_NODE)
+                .await
+                .expect("the root's children");
+            assert_eq!(children.len(), 4, "each name once");
+        })
+        .await;
+}
+
+/// A symlink made over a file the view hides, in a directory in view holding no change, whose
+/// listing was built before, is listed by READDIR and by a READDIRPLUS, plain or not, as a
+/// symlink with the inode LOOKUP answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_symlink_over_a_view_excluded_file_in_a_clean_directory_is_listed_as_one() {
+    let instance = Instance::new(&[("dir/keep.txt", b"k"), ("dir/link.txt", b"l")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["dir/link.txt"]).await;
+            let dir = lookup(&fs, ROOT_INO, "dir").await.expect("dir");
+            assert_eq!(listed(&fs, dir).await, vec!["keep.txt"]);
+            let link = fs
+                .symlink(&request(), dir, b"link.txt", b"keep.txt")
+                .await
+                .expect("the symlink at dir/link.txt")
+                .ino;
+            assert_eq!(lookup(&fs, dir, "link.txt").await, Ok(link));
+            let symlink = u32::from(libc::DT_LNK);
+            let entries = listed_entries(&fs, dir).await;
+            assert_eq!(
+                entries.iter().find(|(name, _, _)| name == "link.txt"),
+                Some(&("link.txt".to_owned(), link, symlink)),
+                "READDIR"
+            );
+            let record = async || {
+                plus_records(&fs, dir)
+                    .await
+                    .into_iter()
+                    .find(|(name, _, _)| name == "link.txt")
+                    .map(|(_, entry, kind)| (entry.nodeid, entry.attr.ino, kind))
+            };
+            assert_eq!(
+                record().await,
+                Some((link, link, symlink)),
+                "a READDIRPLUS record"
+            );
+            fs.set_readdirplus_plain_first(true);
+            assert_eq!(
+                record().await,
+                Some((0, link, symlink)),
+                "a plain READDIRPLUS record"
+            );
+        })
+        .await;
+}
+
+/// A file made over one the view hides is that node as a local modification, its content the
+/// host file's, and a remount, which builds the State from `write/`, serves it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_made_over_one_the_view_hides_is_a_local_modification_across_a_remount() {
+    let instance = Instance::new(&[("keep.txt", b"k"), ("out/game.so", b"old")]).await;
+    LORE_CONTEXT
+        .scope(fuse_fixture::setup_test_execution(), async {
+            let fs = viewed_provider(&instance, &["out/"]).await;
+            let out = fs
+                .mkdir(&request(), ROOT_INO, b"out", libc::S_IFDIR | 0o755, 0o022)
+                .await
+                .expect("the mkdir of out")
+                .ino;
+            create_with(&fs, out, "game.so", b"built").await;
+            let node = fs
+                .state()
+                .node(
+                    instance.fixture.repository.clone(),
+                    node_at(&instance, &fs, "out/game.so").await,
+                )
+                .await
+                .expect("the node");
+            assert!(node.is_dirty_modify(), "the revision's node is modified");
+            assert!(
+                node.ext_flags()
+                    .contains(lore_revision::node::NodeExtFlags::LocalContent)
+            );
+            drop(fs);
+
+            let fs = viewed_provider(&instance, &["out/"]).await;
+            let out = lookup(&fs, ROOT_INO, "out").await.expect("out");
+            assert_eq!(listed(&fs, out).await, vec!["game.so"]);
+            let game = lookup(&fs, out, "game.so").await.expect("game.so");
+            assert_eq!(read(&fs, game, 16).await, b"built");
         })
         .await;
 }
@@ -4025,6 +5037,16 @@ async fn a_lookup_through_a_listing_older_than_its_child_serves_the_child_record
 
 /// The names READDIR lists in `dir` through a fresh stream.
 async fn listed(fs: &FuseFilesystem, dir: u64) -> Vec<String> {
+    listed_entries(fs, dir)
+        .await
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect()
+}
+
+/// The entries READDIR lists in `dir` through a fresh stream, but `.` and `..`, sorted by name:
+/// each name with the inode number and the type it reports.
+async fn listed_entries(fs: &FuseFilesystem, dir: u64) -> Vec<(String, u64, u32)> {
     let fh = fs.opendir(&request(), dir).expect("opendir").fh;
     let mut buffer = vec![0u8; 64 * 1024];
     let mut writer = lore_fuse::codec::dirent::DirentWriter::new(&mut buffer);
@@ -4033,19 +5055,21 @@ async fn listed(fs: &FuseFilesystem, dir: u64) -> Vec<String> {
         .expect("readdir");
     let used = writer.finish();
     fs.releasedir(dir, fh);
-    let mut names = Vec::new();
+    let mut entries = Vec::new();
     let mut at = 0;
     while at + 24 <= used {
+        let ino = u64::from_ne_bytes(buffer[at..at + 8].try_into().expect("u64"));
         let namelen =
             u32::from_ne_bytes(buffer[at + 16..at + 20].try_into().expect("u32")) as usize;
+        let kind = u32::from_ne_bytes(buffer[at + 20..at + 24].try_into().expect("u32"));
         let name = String::from_utf8_lossy(&buffer[at + 24..at + 24 + namelen]).into_owned();
         if name != "." && name != ".." {
-            names.push(name);
+            entries.push((name, ino, kind));
         }
         at += (24 + namelen).div_ceil(8) * 8;
     }
-    names.sort();
-    names
+    entries.sort();
+    entries
 }
 
 /// A detach moves its directory's chain change count, so a listing built before it is not
@@ -4929,9 +5953,9 @@ async fn a_local_symlink_is_served_as_a_symlink_through_its_directory_listing() 
                 .expect("READLINK");
             assert_eq!(&target[..len], b"keep.txt");
             let plus = plus_records(&fs, ROOT_INO).await;
-            let (_, record) = plus
+            let (_, record, _) = plus
                 .iter()
-                .find(|(name, _)| name == "link")
+                .find(|(name, _, _)| name == "link")
                 .expect("READDIRPLUS lists link");
             assert_eq!(record.attr.mode & libc::S_IFMT, libc::S_IFLNK);
         })
@@ -12375,8 +13399,11 @@ async fn a_commit_after_a_copy_up_in_a_listed_directory_stores_the_edit() {
         .await;
 }
 
-/// Every READDIRPLUS record of `dir` from a fresh stream, with the entry it carries.
-async fn plus_records(fs: &FuseFilesystem, dir: u64) -> Vec<(String, lore_fuse::abi::EntryOut)> {
+/// Every READDIRPLUS record of `dir` from a fresh stream, with the entry and the type it carries.
+async fn plus_records(
+    fs: &FuseFilesystem,
+    dir: u64,
+) -> Vec<(String, lore_fuse::abi::EntryOut, u32)> {
     use zerocopy::FromBytes as _;
     let fh = fs.opendir(&request(), dir).expect("opendir").fh;
     let mut page = vec![0u8; 64 * 1024];
@@ -12394,8 +13421,9 @@ async fn plus_records(fs: &FuseFilesystem, dir: u64) -> Vec<(String, lore_fuse::
             lore_fuse::abi::EntryOut::read_from_prefix(&page[at..]).expect("an entry record");
         at += entry_out;
         let namelen = u32::from_ne_bytes(page[at + 16..at + 20].try_into().expect("u32")) as usize;
+        let kind = u32::from_ne_bytes(page[at + 20..at + 24].try_into().expect("u32"));
         let name = String::from_utf8_lossy(&page[at + 24..at + 24 + namelen]).into_owned();
-        records.push((name, entry));
+        records.push((name, entry, kind));
         at += (24 + namelen).div_ceil(8) * 8;
     }
     records
@@ -12421,9 +13449,9 @@ async fn readdirplus_after_a_flip_reports_the_new_size_and_attributes() {
 
             let records = plus_records(&fs, dir).await;
 
-            let (_, a) = records
+            let (_, a, _) = records
                 .iter()
-                .find(|(name, _)| name == "a.txt")
+                .find(|(name, _, _)| name == "a.txt")
                 .expect("a.txt is listed");
             assert_eq!(a.nodeid, ino, "a.txt is listed with its attributes");
             assert_eq!(a.attr.size, 14, "the flipped size");
@@ -24864,21 +25892,33 @@ async fn merge_a_link_to(
     linked: lore_revision::lore::RepositoryId,
     pin: Hash,
 ) {
-    use crate::helper::in_memory;
-
     let feature = create_branch_id_through(instance, fs, "feature").await;
-    let writer = in_memory_writer(instance);
-    let base = instance.fixture.state.revision();
-    let state = in_memory::revision_state(&writer, base).await;
-    let link = in_memory::link_node("vendor", linked, pin);
-    in_memory::add(&state, writer.clone(), ROOT_NODE, link, "vendor").await;
-    in_memory::commit(&writer, &state, base, feature).await;
+    let link = crate::helper::in_memory::link_node("vendor", linked, pin);
+    revision_adding(instance, feature, [(link, "vendor")]).await;
     switch_through(instance, fs, lore_revision::branch::DEFAULT_DEFAULT_NAME)
         .await
         .expect("switch back");
     merge_through(instance, fs, feature)
         .await
         .expect("the merge");
+}
+
+/// A revision on `branch` over the instance's base, committed in memory, adding each node at
+/// its name in the root.
+async fn revision_adding<const N: usize>(
+    instance: &Instance,
+    branch: lore_revision::lore::BranchId,
+    nodes: [(Node, &str); N],
+) -> Hash {
+    use crate::helper::in_memory;
+
+    let writer = in_memory_writer(instance);
+    let base = instance.fixture.state.revision();
+    let state = in_memory::revision_state(&writer, base).await;
+    for (node, name) in nodes {
+        in_memory::add(&state, writer.clone(), ROOT_NODE, node, name).await;
+    }
+    in_memory::commit(&writer, &state, base, branch).await
 }
 
 /// Runs `lore link remove <link_path>` through `fs`.

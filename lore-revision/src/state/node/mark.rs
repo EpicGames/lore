@@ -575,6 +575,46 @@ impl<'s> ServedNodes<'s> {
     {
         self.state.served_mark(repository, node)
     }
+
+    /// [`Self::node_mark`] of directory `node`, answering whether this mark turned it dirty, read
+    /// under the block lock that marks it: of marks racing on one clean directory, one answers
+    /// `true`. Its ancestors are marked first, then `node` alone under the pair lock with its
+    /// parent. A directory found dirty answers `false` unmarked, keeping any pending clear.
+    pub async fn node_claim(
+        self,
+        repository: &Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> Result<bool, StateError> {
+        let state = self.state;
+        for _ in 0..state.chain_change_attempts() {
+            let block = state
+                .block(repository.clone(), NodeBlock::index(node))
+                .await?;
+            let parent = {
+                let reader = block.read();
+                let held = reader.node(Node::index(node));
+                if held.is_discarded() {
+                    return Err(NodeNotFound.into());
+                }
+                if held.is_dirty() {
+                    return Ok(false);
+                }
+                held.parent
+            };
+            state.served_mark(repository, parent).await?;
+            let parent_block = state
+                .block(repository.clone(), NodeBlock::index(parent))
+                .await?;
+            match state.served_mark_level((parent, &parent_block), (node, &block)) {
+                (Pass::Done, claimed) => return Ok(claimed),
+                (Pass::NotFound, _) => return Err(NodeNotFound.into()),
+                _ => {}
+            }
+        }
+        #[cfg(feature = "state-hooks")]
+        log::arm(&state.hooks, log::Arm::SlowDown);
+        Err(StateError::from(SlowDown))
+    }
 }
 
 /// Whether every node of `path`, a served mark's climb from its target, or the part of it below
@@ -757,7 +797,7 @@ impl State {
                         crate::state::node::hooks::Point::DescentStep,
                     )
                     .await;
-                    match self.served_mark_level(parent, (*child, child_block)) {
+                    match self.served_mark_level(parent, (*child, child_block)).0 {
                         Pass::Done => parent = (*child, child_block),
                         // A detached level is the target's only where the path below still
                         // hangs from it.
@@ -900,12 +940,13 @@ impl State {
 
     /// One level of a served mark's descent: under the pair lock, `child`, still below `parent`,
     /// which still admits a served change, takes `Dirty` and loses any pending clear. Reaching the
-    /// root dirties its block, as every walk that marks up to the root does.
+    /// root dirties its block, as every walk that marks up to the root does. Answers how the level
+    /// ended, and whether it turned `child` dirty.
     fn served_mark_level(
         &self,
         (parent, parent_block): (NodeID, &Arc<NodeBlock>),
         (child, child_block): (NodeID, &Arc<NodeBlock>),
-    ) -> Pass {
+    ) -> (Pass, bool) {
         #[cfg(feature = "state-hooks")]
         let _label = log::label(log::Section::ServedMark);
         let mut locks = PairLock::lock((parent, parent_block), (child, child_block));
@@ -916,11 +957,11 @@ impl State {
         if discarded {
             #[cfg(feature = "state-hooks")]
             hook_level_gone(self, child, child, locks.child());
-            return Pass::NotFound;
+            return (Pass::NotFound, false);
         }
         // A child moved away from `parent` follows its new path, whatever became of `parent`.
         if below != parent {
-            return Pass::Retry;
+            return (Pass::Retry, false);
         }
         if parent != ROOT_NODE {
             let held = locks.parent();
@@ -928,12 +969,12 @@ impl State {
             if held.is_discarded() {
                 #[cfg(feature = "state-hooks")]
                 hook_level_gone(self, child, parent, held);
-                return Pass::NotFound;
+                return (Pass::NotFound, false);
             }
             if !held.is_dirty() || parent_block.clear_pending(Node::index(parent)) {
                 drop(locks);
                 self.served_refused();
-                return Pass::Retry;
+                return (Pass::Retry, false);
             }
         }
         if !dirty {
@@ -947,7 +988,7 @@ impl State {
         if parent == ROOT_NODE && !(written && NodeBlock::index(child) == 0) {
             self.dirty_block(parent_block, 0);
         }
-        Pass::Done
+        (Pass::Done, !dirty)
     }
 
     /// Dirties block 0 and the State, as a mark reaching the root does. A mark of the root, or of

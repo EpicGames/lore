@@ -118,7 +118,6 @@ use crate::lore_warn;
 use crate::node::BLOCK_NODE_COUNT;
 use crate::node::Node;
 use crate::node::NodeBlock;
-use crate::node::NodeExtFlags;
 use crate::node::NodeFileMode;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
@@ -1043,14 +1042,7 @@ async fn add_local_node(
     entry: &LocalEntry,
     existing: Option<(NodeID, Node)>,
 ) -> Result<(NodeID, bool), StateError> {
-    let (flags, ext) = match entry.kind {
-        LocalKind::Dir => (NodeFlags::NoFlags, NodeExtFlags::LocalContent),
-        LocalKind::File => (NodeFlags::File, NodeExtFlags::LocalContent),
-        LocalKind::Symlink => (
-            NodeFlags::File,
-            NodeExtFlags::LocalContent | NodeExtFlags::Symlink,
-        ),
-    };
+    let (flags, ext) = entry.kind.node_flags();
     let mode = if entry.executable {
         NodeFileMode::Executable.bits()
     } else {
