@@ -25,6 +25,7 @@ use opentelemetry::KeyValue;
 use serde::Deserialize;
 use serde::Serialize;
 use smallvec::SmallVec;
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::info;
@@ -389,10 +390,8 @@ impl AwsMutableStore {
         key_type: KeyType,
         consistency: ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
-        let (stream, sender) = KeyValueStream::new();
-
         if key_type == KeyType::Untyped {
-            return Ok(stream);
+            return Ok(KeyValueStream::new().0);
         }
 
         let query = ListQuery {
@@ -400,79 +399,94 @@ impl AwsMutableStore {
             key_type,
             consistency,
         };
-        let table_name = self.mutable_store_table_name.clone();
-        let store = self.clone();
+        Ok(KeyValueStream::spawn(|sender| {
+            self.list_pages(query, sender).in_current_span()
+        }))
+    }
 
-        lore_base::lore_spawn!(
-            async move {
-                let mut last_evaluated_key = None;
-                let mut pages = 0u64;
-                'pages: loop {
-                    pages += 1;
+    /// Sends the pairs `query` lists, page by page, on `sender`, until the last page or until the
+    /// receiver is dropped, which ends the listing before its next request. A page shed by the
+    /// table is asked for again while the store retry ladder has a wait left. Not an `async fn`,
+    /// which would hold a second copy of its arguments.
+    ///
+    /// # Errors
+    ///
+    /// [`SlowDown`] for a page still shed once the ladder runs out, and an internal error for a page
+    /// that fails otherwise or answers with the cursor it resumed from: the pairs sent before it are
+    /// not the whole listing.
+    ///
+    /// [`SlowDown`]: lore_base::error::SlowDown
+    #[allow(clippy::manual_async_fn)]
+    fn list_pages(
+        self: Arc<Self>,
+        query: ListQuery,
+        sender: UnboundedSender<(Hash, Hash)>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send + 'static {
+        async move {
+            let table_name = &self.mutable_store_table_name;
+            let mut last_evaluated_key = None;
+            let mut pages = 0u64;
+            loop {
+                pages += 1;
 
-                    // A ladder per page rather than one for the whole listing: a listing is as many
-                    // requests as it has pages, and a budget shared across them would spend itself
-                    // on the first congested page and then cut the rest of the stream short.
-                    let mut backoff = lore_storage::store_retry();
+                // A ladder per page rather than one for the whole listing: a listing is as many
+                // requests as it has pages, and a budget shared across them would spend itself on the
+                // first congested page and then fail a listing whose other pages would be served.
+                let mut backoff = lore_storage::store_retry();
 
-                    let output = loop {
-                        match store
-                            .dynamodb
-                            .query_page(&table_name, query, &last_evaluated_key)
-                            .await
-                        {
-                            Ok(output) => break output,
-                            Err(err) if is_store_overloaded(&err) && backoff.wait().await => {
-                                debug!(
-                                    {REPOSITORY_ID} = %repository,
-                                    error = ?err,
-                                    "A mutable store listing page was shed, backing off"
-                                );
-                            }
-                            Err(err) => {
-                                // The stream carries values and nothing else, so a consumer cannot
-                                // tell a listing that ended from one that gave up. That makes this
-                                // the only record that the answer was incomplete.
-                                warn!(
-                                    {REPOSITORY_ID} = %repository,
-                                    error = ?err,
-                                    "Mutable store listing gave up part way; the stream ends short \
-                                     of the full answer"
-                                );
-                                break 'pages;
-                            }
-                        }
-                    };
-
-                    if let Some(items) = output.items {
-                        for item in items {
-                            if let Ok(entry) = from_item::<MutableStoreEntry>(item).map_err(|e| {
-                                warn!(error = ?e, "Error converting DDB item to MutableStoreEntry");
-                            }) && let Some(value) = entry.value
-                                && !value.is_zero()
-                                && let Err(err) = sender.send((entry.key, value))
-                            {
-                                debug!(err = %err, "Failed sending mutable list result");
-                                return;
-                            }
-                        }
+                let output = loop {
+                    if sender.is_closed() {
+                        return Ok(());
                     }
-
-                    let Some(key) = output.last_evaluated_key.filter(|key| !key.is_empty()) else {
-                        break 'pages;
-                    };
-                    if ensure_cursor_advanced(&table_name, pages, last_evaluated_key.as_ref(), &key)
-                        .is_err()
+                    match self
+                        .dynamodb
+                        .query_page(table_name, query, &last_evaluated_key)
+                        .await
                     {
-                        break 'pages;
+                        Ok(output) => break output,
+                        Err(err) if is_store_overloaded(&err) && backoff.wait().await => {
+                            debug!(
+                                {REPOSITORY_ID} = %query.repository,
+                                error = ?err,
+                                "A mutable store listing page was shed, backing off"
+                            );
+                        }
+                        Err(err) => {
+                            return Err(store_failure(
+                                err,
+                                "DynamoDB query failed for a mutable store listing page",
+                            ));
+                        }
                     }
-                    last_evaluated_key = Some(key);
-                }
-            }
-            .in_current_span()
-        );
+                };
 
-        Ok(stream)
+                if let Some(items) = output.items {
+                    for item in items {
+                        if let Ok(entry) = from_item::<MutableStoreEntry>(item).map_err(|e| {
+                            warn!(error = ?e, "Error converting DDB item to MutableStoreEntry");
+                        }) && let Some(value) = entry.value
+                            && !value.is_zero()
+                            && let Err(err) = sender.send((entry.key, value))
+                        {
+                            debug!(err = %err, "Failed sending mutable list result");
+                            return Ok(());
+                        }
+                    }
+                }
+
+                let Some(key) = output.last_evaluated_key.filter(|key| !key.is_empty()) else {
+                    return Ok(());
+                };
+                ensure_cursor_advanced(table_name, pages, last_evaluated_key.as_ref(), &key)
+                    .map_err(|err| {
+                        StoreError::internal_with_context(
+                            err,
+                            "DynamoDB repeated a mutable store listing cursor",
+                        )
+                    })?;
+                last_evaluated_key = Some(key);
+            }
+        }
     }
 }
 

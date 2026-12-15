@@ -718,8 +718,14 @@ async fn a_list_leaves_out_no_key_a_fan_out_moves_while_it_walks() {
 
 /// The keys `stream` sends, sorted.
 async fn listed_keys(stream: lore_storage::store_types::KeyValueStream) -> Vec<Hash> {
-    use futures::StreamExt;
-    sorted_keys(stream.map(|(key, _)| key).collect::<Vec<_>>().await)
+    use futures::TryStreamExt;
+    sorted_keys(
+        stream
+            .map_ok(|(key, _)| key)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("the listing ends without an error"),
+    )
 }
 
 /// `keys`, typed as branch metadata as the store keeps them, sorted.
@@ -3297,7 +3303,7 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
             .unwrap();
         let mut found_phase1: Vec<(Hash, Hash)> = Vec::new();
         while let Some(item) = stream.next().await {
-            found_phase1.push(item);
+            found_phase1.push(item.unwrap());
         }
         assert_eq!(
             found_phase1.len(),
@@ -3380,8 +3386,8 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
             .await
             .unwrap();
         let mut found_phase3: Vec<Hash> = Vec::new();
-        while let Some((_k, v)) = stream.next().await {
-            found_phase3.push(v);
+        while let Some(item) = stream.next().await {
+            found_phase3.push(item.unwrap().1);
         }
         found_phase3.sort();
         let mut expected = vec![v_inst1, v_inst2, v_inst3];
@@ -3439,8 +3445,8 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
                 .await
                 .unwrap();
             let mut found_phase4: Vec<Hash> = Vec::new();
-            while let Some((_k, v)) = stream.next().await {
-                found_phase4.push(v);
+            while let Some(item) = stream.next().await {
+                found_phase4.push(item.unwrap().1);
             }
             found_phase4.sort();
             let mut expected = vec![v_inst1, v_inst2, v_inst3];

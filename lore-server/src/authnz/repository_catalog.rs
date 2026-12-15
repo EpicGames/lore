@@ -18,6 +18,7 @@ use lore_proto::lore::user::v1::RepositoryListResponse;
 use lore_revision::lore_debug;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::RepositoryError;
 use lore_revision::state::no_link_traversal;
 use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
@@ -165,25 +166,51 @@ impl RepositoryCatalog for BaselineRepositoryCatalog {
 
 /// Every repository the server's stores hold, enumerated from the mutable store, whatever any
 /// caller may see.
+///
+/// # Errors
+///
+/// `RESOURCE_EXHAUSTED` where the store asks the caller to back off, and `INTERNAL` for any other
+/// failure to list every repository.
 pub async fn list_held(
     immutable_store: &Arc<dyn ImmutableStore>,
     mutable_store: &Arc<dyn MutableStore>,
 ) -> Result<Vec<RepositoryId>, Status> {
+    let (held, error) = list_held_until_error(immutable_store, mutable_store).await;
+    error.map_or(Ok(held), Err)
+}
+
+/// The repositories the server's stores hold, enumerated from the mutable store as
+/// [`list_held`] does, up to the point where the listing failed, with the status its failure
+/// maps to: `RESOURCE_EXHAUSTED` where the store asks the caller to back off, and `INTERNAL`
+/// otherwise. Without a status, the list holds every repository the listing read.
+pub async fn list_held_until_error(
+    immutable_store: &Arc<dyn ImmutableStore>,
+    mutable_store: &Arc<dyn MutableStore>,
+) -> (Vec<RepositoryId>, Option<Status>) {
     let repository = Arc::new(RepositoryContext::new_server_context(
         immutable_store.clone(),
         mutable_store.clone(),
         Context::default().into(),
         no_link_traversal(),
     ));
-    let mut stream = repository::list_local(repository)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| Status::internal(format!("Failed to list repositories: {err}")))?;
     let mut held = Vec::new();
-    while let Some(id) = stream.next().await {
-        held.push(id.into());
+    let listed: Result<(), RepositoryError> = async {
+        let mut stream = repository::list_local(repository).await?;
+        loop {
+            let Some(id) = stream.next().await else {
+                return Ok(());
+            };
+            held.push(RepositoryId::from(id?));
+        }
     }
-    Ok(held)
+    .await;
+    let error = match listed.filter_slow_down() {
+        Err(status) => Some(status),
+        Ok(listed) => listed
+            .warn_map_err(|err| Status::internal(format!("Failed to list repositories: {err}")))
+            .err(),
+    };
+    (held, error)
 }
 
 /// One page of a full listing, in identifier order. The continuation token

@@ -60,6 +60,7 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 ctor = { workspace = true }
+futures = { workspace = true }
 lore = { workspace = true, features = ["test-util"] }
 lore-base = { workspace = true, features = ["test-util"] }
 lore-server = { workspace = true, features = ["test-util"] }

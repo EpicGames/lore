@@ -49,10 +49,7 @@ A read shared this way uses `lore_server::util::shared_read::SharedReads`:
 ### Consequences
 
 - Good, because a repository costs at most one read per window per server process, whatever the
-  call rate, on success and on a list that fails as it starts, whose error is shared.
-- Bad, because a read whose list the store cuts short is shared too. The AWS mutable store ends a
-  list early, without an error, at a page still throttled after its retries, so every caller in
-  the window gets the same short listing.
+  call rate, on success and on a list that fails, as it starts or part way, whose error is shared.
 - Good, because the building block is generic over the key, the result and the error, so another
   repository-wide read can share the same way.
 - Bad, because a caller can get a result up to the window older than the read alone allows.

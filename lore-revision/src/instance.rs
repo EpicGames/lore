@@ -756,9 +756,11 @@ pub(crate) async fn registrations(
         failed: 0,
     };
     loop {
-        let Some((key, metadata_hash)) = stream.next().await else {
+        let Some(listed) = stream.next().await else {
             return Ok(registrations);
         };
+        let (key, metadata_hash) =
+            listed.forward::<InstanceRegistryError>("failed to list instances")?;
         if metadata_hash.is_zero() {
             continue;
         }
@@ -939,10 +941,12 @@ fn visit_records<'a>(
         let state = resolve().forward::<InstanceError>("resolving the external root")?;
         let (mut lost, mut failed) = (0, 0);
         loop {
-            let Some((_, metadata_hash)) = registrations.next().await else {
+            let Some(listed) = registrations.next().await else {
                 warn_left_out(lost, failed);
                 return Ok(());
             };
+            let (_, metadata_hash) =
+                listed.forward::<InstanceError>("listing registered instances")?;
             if metadata_hash.is_zero() {
                 continue;
             }

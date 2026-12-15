@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tonic::Status;
 use tracing::warn;
 
-use crate::authnz::repository_catalog::list_held;
+use crate::authnz::repository_catalog::list_held_until_error;
 use crate::lock::causal::CausalStore;
 
 /// How often the sampler reads the store's item count by default, in milliseconds: 60 seconds.
@@ -28,16 +28,21 @@ pub const DEFAULT_REAP_INTERVAL_MS: u64 = 60_000;
 /// Reaps every repository the server's stores hold, in one call to the store, counting what it
 /// released in `lock.abandoned` and `lock.expired`, and the repositories whose reap failed in
 /// `reap.failed`. Returns what the sweep released.
+///
+/// # Errors
+///
+/// The status of a listing of the repositories that failed, as [`list_held_until_error`] maps it,
+/// once the repositories listed before the failure are reaped and counted.
 pub async fn reap_all(
     store: &CausalStore,
     immutable_store: &Arc<dyn ImmutableStore>,
     mutable_store: &Arc<dyn MutableStore>,
     metrics: &CausalLockMetrics,
 ) -> Result<Reaped, Status> {
-    let repositories = list_held(immutable_store, mutable_store).await?;
+    let (repositories, error) = list_held_until_error(immutable_store, mutable_store).await;
     let reaped = store.reap(&repositories).await;
     metrics.count_reaped(reaped);
-    Ok(reaped)
+    error.map_or(Ok(reaped), Err)
 }
 
 /// Sets `latest.live_entries` to the store's item count, and returns it.

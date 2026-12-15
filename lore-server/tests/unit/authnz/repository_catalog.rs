@@ -79,6 +79,25 @@ async fn reachable_lists_everything_the_server_holds() {
     );
 }
 
+/// A listing of the repositories the store gives up part way answers
+/// `RESOURCE_EXHAUSTED` rather than the repositories listed before it.
+#[tokio::test]
+async fn reachable_fails_where_the_listing_gives_up() {
+    let (immutable, mutable) = stores_holding(&identifiers(3)).await;
+    let mutable = lore_storage::test_util::HookedStore::giving_up_listing(
+        mutable,
+        lore_base::types::KeyType::RepositoryId,
+    );
+    let catalog = BaselineRepositoryCatalog::new(BaselineAccess::Reachable, immutable, mutable);
+
+    let listed = catalog.list_repositories(None, None, None).await;
+
+    assert_eq!(
+        listed.map_err(|status| status.code()),
+        Err(Code::ResourceExhausted)
+    );
+}
+
 /// Two pages of a listing return every partition once: no overlap,
 /// nothing dropped.
 #[tokio::test]

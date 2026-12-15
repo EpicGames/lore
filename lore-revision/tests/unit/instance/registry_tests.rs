@@ -412,8 +412,8 @@ async fn list_instances_returns_registered_entries() {
                 .expect("list instances failed");
 
             let mut found_values = Vec::new();
-            while let Some((_key, value)) = stream.next().await {
-                found_values.push(value);
+            while let Some(listed) = stream.next().await {
+                found_values.push(listed.expect("the listing ends without an error").1);
             }
 
             assert!(

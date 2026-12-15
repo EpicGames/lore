@@ -2094,6 +2094,7 @@ dependencies = [
  "axum",
  "bytes",
  "ctor",
+ "futures",
  "http",
  "libc",
  "lore",

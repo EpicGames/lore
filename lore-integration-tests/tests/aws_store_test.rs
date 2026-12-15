@@ -1365,15 +1365,13 @@ mod aws_store_tests {
                     .store(repository, key3, value3, KeyType::BranchId)
                     .await?;
 
-                let stream = mutable_store
+                let mut stream = mutable_store
                     .clone()
                     .list(repository, KeyType::BranchId, ReadConsistency::Strong)
                     .await?;
-
-                let mut channel = stream.channel();
                 let mut results = Vec::new();
-                while let Some(pair) = channel.recv().await {
-                    results.push(pair);
+                while let Some(pair) = futures::StreamExt::next(&mut stream).await {
+                    results.push(pair.expect("the listing ends without an error"));
                 }
 
                 assert_eq!(results.len(), 3);
@@ -1400,15 +1398,13 @@ mod aws_store_tests {
         let (_immutable_store, mutable_store, execution) = initialize_store().await?;
         LORE_CONTEXT
             .scope(execution.clone(), async move {
-                let stream = mutable_store
+                let mut stream = mutable_store
                     .clone()
                     .list(repository, KeyType::BranchId, ReadConsistency::Strong)
                     .await?;
-
-                let mut channel = stream.channel();
                 let mut results = Vec::new();
-                while let Some(pair) = channel.recv().await {
-                    results.push(pair);
+                while let Some(pair) = futures::StreamExt::next(&mut stream).await {
+                    results.push(pair.expect("the listing ends without an error"));
                 }
 
                 assert!(results.is_empty());
@@ -1443,27 +1439,25 @@ mod aws_store_tests {
                     )
                     .await?;
 
-                let mut branch_channel = mutable_store
+                let mut branch_stream = mutable_store
                     .clone()
                     .list(repository, KeyType::BranchId, ReadConsistency::Strong)
-                    .await?
-                    .channel();
+                    .await?;
                 let mut branch_results = Vec::new();
-                while let Some(pair) = branch_channel.recv().await {
-                    branch_results.push(pair);
+                while let Some(pair) = futures::StreamExt::next(&mut branch_stream).await {
+                    branch_results.push(pair.expect("the listing ends without an error"));
                 }
 
                 assert_eq!(branch_results.len(), 1);
                 assert_eq!(branch_results[0].1, branch_value);
 
-                let mut metadata_channel = mutable_store
+                let mut metadata_stream = mutable_store
                     .clone()
                     .list(repository, KeyType::BranchMetadata, ReadConsistency::Strong)
-                    .await?
-                    .channel();
+                    .await?;
                 let mut metadata_results = Vec::new();
-                while let Some(pair) = metadata_channel.recv().await {
-                    metadata_results.push(pair);
+                while let Some(pair) = futures::StreamExt::next(&mut metadata_stream).await {
+                    metadata_results.push(pair.expect("the listing ends without an error"));
                 }
 
                 assert_eq!(metadata_results.len(), 1);
@@ -1497,14 +1491,13 @@ mod aws_store_tests {
                         .await?;
                 }
 
-                let mut channel = mutable_store
+                let mut stream = mutable_store
                     .clone()
                     .list(repository, KeyType::BranchId, ReadConsistency::Strong)
-                    .await?
-                    .channel();
+                    .await?;
                 let mut results = Vec::new();
-                while let Some(pair) = channel.recv().await {
-                    results.push(pair);
+                while let Some(pair) = futures::StreamExt::next(&mut stream).await {
+                    results.push(pair.expect("the listing ends without an error"));
                 }
 
                 assert_eq!(results.len(), count);

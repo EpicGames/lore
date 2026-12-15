@@ -702,13 +702,13 @@ impl lore_storage::MutableStore for ListOmittingStore {
         key_type: lore_base::types::KeyType,
         consistency: lore_storage::ReadConsistency,
     ) -> Result<lore_storage::KeyValueStream, StoreError> {
-        let listed: Vec<_> = futures::StreamExt::collect(
+        let listed: Vec<_> = futures::TryStreamExt::try_collect(
             self.inner
                 .clone()
                 .list(partition, key_type, consistency)
                 .await?,
         )
-        .await;
+        .await?;
         let (stream, sender) = lore_storage::KeyValueStream::new();
         for (key, value) in listed {
             if !self.omitted.contains(&key) {

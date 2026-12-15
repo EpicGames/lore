@@ -146,7 +146,7 @@ async fn list_remote(
     };
     build_records(
         records,
-        stream::iter(one_record_per_branch(listed)),
+        stream::iter(one_record_per_branch(listed).into_iter().map(Ok)),
         |record| remote_record_builder(filter, &ctx, record),
         |record| emit_branch(args.id, LoreBranchLocation::Remote, record),
     )
@@ -202,7 +202,7 @@ async fn list_local(
         .forward_any::<RevisionGraphError>("listing the branches")?;
     build_records(
         records,
-        branches,
+        branches.map(|listed| listed.forward_any::<RevisionGraphError>("listing the branches")),
         |branch| {
             (!branch.is_zero() && live_branches.insert(branch))
                 .then(|| live_branch_record(ctx.clone(), branch, filter.clone()))
@@ -235,7 +235,9 @@ async fn list_local(
         .forward_any::<RevisionGraphError>("listing the branch metadata keys")?;
     build_records(
         records,
-        metadata_keys,
+        metadata_keys.map(|listed| {
+            listed.forward_any::<RevisionGraphError>("listing the branch metadata keys")
+        }),
         |(_, metadata)| {
             (!metadata.is_zero() && !live_metadata.contains(&metadata))
                 .then(|| archived_branch_record(ctx.clone(), metadata, filter.clone()))
@@ -316,13 +318,13 @@ fn creator_filter(args: &LoreRevisionGraphBranchListArgs) -> Option<&str> {
 ///
 /// # Errors
 ///
-/// The error of the first builder that fails, which ends the run once every builder still running
-/// has stopped, so that no read outlives the run.
+/// The error of `items`, or of the first builder that fails, whichever comes first, which ends the
+/// run once every builder still running has stopped, so that no read outlives the run.
 #[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn build_records<I, T, B>(
     records: &mut u64,
-    mut items: impl Stream<Item = I> + Unpin,
+    mut items: impl Stream<Item = Result<I, RevisionGraphError>> + Unpin,
     mut build: impl FnMut(I) -> Option<B>,
     mut emit: impl FnMut(T) -> u64,
 ) -> impl Future<Output = Result<(), RevisionGraphError>>
@@ -337,7 +339,7 @@ where
                 let Some(item) = items.next().await else {
                     break;
                 };
-                let Some(builder) = build(item) else {
+                let Some(builder) = build(item?) else {
                     continue;
                 };
                 lore_spawn!(builders, builder);

@@ -788,6 +788,47 @@ async fn records_by_branch_groups_instances_and_lists_once() {
         .await;
 }
 
+/// A listing of the registrations that gives up part way fails the list and the lookup by branch
+/// with its error, rather than answering with the instances it listed.
+#[tokio::test]
+async fn a_registration_listing_that_gives_up_fails_the_list_and_the_lookup() {
+    let global = TempDir::new("lore-registrations-give-up-global-");
+    LORE_CONTEXT
+        .scope(execution_in(global.path()), async {
+            let (immutable, mutable, _) = test_store_create().await.expect("make the stores");
+            let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+            let parent = TempDir::new("lore-registrations-give-up-");
+            let repository =
+                in_memory::repository_in(immutable.clone(), mutable.clone(), repository_id);
+            let path = parent.path().join("listed");
+            write_checkout(&path, repository.instance_id);
+            register_on(
+                &repository,
+                &path,
+                BranchId::from([1; 16]),
+                Hash::from([2; 32]),
+            )
+            .await;
+            let giving_up = HookedStore::giving_up_listing(mutable, KeyType::Instance);
+            let reader = in_memory::repository_in(immutable, giving_up, repository_id);
+
+            let listed = list_instances(&reader).await;
+            let by_branch = records_by_branch(&reader).await;
+
+            assert!(
+                listed
+                    .as_ref()
+                    .is_err_and(InstanceRegistryError::is_slow_down),
+                "{listed:?}"
+            );
+            assert!(
+                by_branch.as_ref().is_err_and(InstanceError::is_slow_down),
+                "{by_branch:?}"
+            );
+        })
+        .await;
+}
+
 /// A registration whose blob the store doesn't hold is a miss: the lookup leaves it out and
 /// reports the instances it can read.
 #[tokio::test]

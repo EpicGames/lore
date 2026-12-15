@@ -45,6 +45,7 @@ lore-telemetry = { workspace = true }
 mockall = { workspace = true, optional = true }
 
 [dev-dependencies]
+futures = { workspace = true }
 mockall = { workspace = true }
 # `testing` for the in-memory exporter the metric tests read measurements back from.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

@@ -17,6 +17,7 @@ mod hash;
 mod holes;
 mod hooked_immutable_store;
 mod immutable_store;
+mod key_value_stream;
 mod local;
 mod maintenance;
 mod mutable_conformance;

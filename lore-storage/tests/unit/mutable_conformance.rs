@@ -311,7 +311,7 @@ impl MutableStore for ListsRemovedKeys {
         }
         let (stream, sender) = KeyValueStream::new();
         while let Some(item) = listed.next().await {
-            let _ = sender.send(item);
+            let _ = sender.send(item?);
         }
         for (removed_partition, key, removed_type) in
             self.removed.lock().expect("the removed keys' lock").iter()

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use lore_base::types::Context;
 use lore_base::types::Hash;
+use lore_base::types::KeyType;
 use lore_revision::lock::causal::Clock;
 use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::Reaped;
@@ -109,6 +110,36 @@ async fn a_reap_of_every_held_repository_counts_abandoned_and_expired_locks() {
         }
     );
     assert_eq!(recorder.counter("test.lock.abandoned"), 1);
+    assert_eq!(recorder.counter("test.lock.expired"), 2);
+}
+
+/// A listing of the repositories that gives up part way still reaps the repositories it listed
+/// before the failure, and the sweep then reports the listing's error.
+#[tokio::test]
+async fn a_sweep_whose_listing_gives_up_reaps_the_listed_repositories_and_fails() {
+    let clock = Clock::manual(1_700_000_000_000);
+    let recorder = Recorder::new();
+    let metrics = CausalLockMetrics::new(&recorder);
+    let local = local_store(&clock, &metrics);
+    let store = CausalStore::Local(Arc::clone(&local));
+    let repositories: [RepositoryId; 2] =
+        std::array::from_fn(|_| RepositoryId::from(uuid::Uuid::new_v4()));
+    let mut keys = Vec::new();
+    for repository in repositories {
+        keys.push(lock(&store, repository, true).await);
+    }
+    clock.advance(LEASE.lock_ms + 1);
+    let (immutable, held) = stores_holding(&repositories).await;
+    let mutable: Arc<dyn MutableStore> =
+        HookedStore::giving_up_listing(held, KeyType::RepositoryId);
+
+    let swept = reap_all(&store, &immutable, &mutable, &metrics).await;
+
+    assert_eq!(
+        swept.map_err(|status| status.code()),
+        Err(tonic::Code::ResourceExhausted)
+    );
+    assert!(keys.iter().all(|key| !local.has_item(key)));
     assert_eq!(recorder.counter("test.lock.expired"), 2);
 }
 

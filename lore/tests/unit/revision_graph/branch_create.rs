@@ -2137,11 +2137,10 @@ async fn a_create_that_loses_its_name_claim_reports_it_at_the_local_store_and_ro
             .clone()
             .list(repository, KeyType::BranchMetadata, ReadConsistency::Strong)
             .await
-            .expect("lists the metadata keys")
-            .channel();
+            .expect("lists the metadata keys");
         let mut held = 0;
-        while let Some((_, value)) = listed.recv().await {
-            held += usize::from(!value.is_zero());
+        while let Some(pair) = futures::StreamExt::next(&mut listed).await {
+            held += usize::from(!pair.expect("the listing ends without an error").1.is_zero());
         }
         held
     })

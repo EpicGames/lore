@@ -148,7 +148,9 @@ pub(crate) fn open_counted_handle(
         HookedStore::wrap(
             state.mutable.clone(),
             move |call, key, key_type| {
-                counted_mutable.record(call, key, key_type);
+                if call != StoreCall::ListEnd {
+                    counted_mutable.record(call, key, key_type);
+                }
                 Ok(())
             },
             answered,

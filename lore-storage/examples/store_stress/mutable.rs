@@ -126,11 +126,10 @@ pub async fn list(store: &Arc<dyn MutableStore>) -> Result<Vec<(Hash, Hash)>, St
         .clone()
         .list(partition(), KEY_TYPE, ReadConsistency::Strong)
         .await
-        .map_err(|err| err.to_string())?
-        .channel();
+        .map_err(|err| err.to_string())?;
     let mut pairs = vec![];
-    while let Some(pair) = listed.recv().await {
-        pairs.push(pair);
+    while let Some(pair) = futures::StreamExt::next(&mut listed).await {
+        pairs.push(pair.map_err(|err| err.to_string())?);
     }
     Ok(pairs)
 }

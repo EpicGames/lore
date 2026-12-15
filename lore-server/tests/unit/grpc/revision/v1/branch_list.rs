@@ -243,10 +243,10 @@ mod direct_handling {
             .expect("stream must carry an error")
     }
 
-    /// A throttled range read must end the stream with `RESOURCE_EXHAUSTED`
-    /// rather than completing successfully with branches absent: a client
-    /// cannot tell an omitted branch from one that does not exist, so a
-    /// silently short listing is worse than an error.
+    /// A range read throttled as it starts or part way must end the stream with
+    /// `RESOURCE_EXHAUSTED` rather than completing successfully with branches
+    /// absent: a client cannot tell an omitted branch from one that does not
+    /// exist, so a silently short listing is worse than an error.
     #[tokio::test]
     async fn throttled_range_read_ends_the_stream() {
         let repository = random::<RepositoryId>();
@@ -262,17 +262,22 @@ mod direct_handling {
             ));
             create_root_branch(&repository_context, "main", "alice").await;
 
-            for key_type in [
-                KeyType::BranchId,
-                KeyType::BranchMetadata,
-                KeyType::BranchLatestPointer,
-            ] {
+            let throttled_calls = [
+                lore_storage::test_util::StoreCall::List,
+                lore_storage::test_util::StoreCall::ListEnd,
+            ];
+            for (throttled_call, key_type) in throttled_calls.into_iter().flat_map(|call| {
+                [
+                    KeyType::BranchId,
+                    KeyType::BranchMetadata,
+                    KeyType::BranchLatestPointer,
+                ]
+                .map(|key_type| (call, key_type))
+            }) {
                 let throttled = lore_storage::test_util::HookedStore::wrap(
                     mutable_store.clone(),
                     move |call, _key, called_type| {
-                        if call == lore_storage::test_util::StoreCall::List
-                            && called_type == key_type
-                        {
+                        if call == throttled_call && called_type == key_type {
                             return Err(lore_storage::StoreError::from(lore_base::error::SlowDown));
                         }
                         Ok(())
@@ -294,10 +299,55 @@ mod direct_handling {
                 assert_eq!(
                     status.code(),
                     tonic::Code::ResourceExhausted,
-                    "{key_type:?}"
+                    "{throttled_call:?} {key_type:?}"
                 );
                 assert_eq!(status.message(), OVERLOADED);
             }
+        }))
+        .await;
+    }
+
+    /// A range read that fails part way other than by being throttled ends the stream with
+    /// `INTERNAL`, so no client reads the branches listed before the failure as every branch.
+    #[tokio::test]
+    async fn range_read_failing_part_way_ends_the_stream() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            create_root_branch(&repository_context, "main", "alice").await;
+
+            let failing = lore_storage::test_util::HookedStore::wrap(
+                mutable_store.clone(),
+                |call, _key, key_type| {
+                    if call == lore_storage::test_util::StoreCall::ListEnd
+                        && key_type == KeyType::BranchId
+                    {
+                        return Err(lore_storage::StoreError::internal("the listing gives up"));
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            let response = handler(
+                make_request(repository, None, false),
+                immutable_store.clone(),
+                failing,
+                &None, /* no forwarded requests */
+                DEFAULT_BRANCH_LIST_CONCURRENCY,
+                &unshared_reads(),
+            )
+            .await
+            .expect("handler returns a stream");
+
+            assert_eq!(final_status(response).await.code(), tonic::Code::Internal);
         }))
         .await;
     }

@@ -17,6 +17,7 @@ mod handle;
 mod held;
 mod lent;
 mod lock_interleave;
+mod mutable_list;
 mod open;
 mod put;
 mod put_stats;

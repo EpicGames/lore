@@ -4,14 +4,17 @@ use std::sync::Arc;
 
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
+use lore_base::types::BranchMetadata;
 use lore_proto::BranchListRequest;
 use lore_proto::BranchListResponse;
 use lore_revision::branch;
+use lore_revision::branch::BranchError;
 use lore_revision::lore::BranchId;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;
 use tokio::task::JoinSet;
+use tokio_stream::Stream;
 use tokio_stream::StreamExt;
 use tonic::Request;
 use tonic::Response;
@@ -60,7 +63,7 @@ pub async fn handler(
 async fn branch_list_handler(
     repository: Arc<RepositoryContext>,
 ) -> Result<Response<BranchListResponse>, Status> {
-    let mut branch_list = match branch::list(repository.clone()).await.filter_slow_down()? {
+    let branch_list = match branch::list(repository.clone()).await.filter_slow_down()? {
         Ok(branch_list) => branch_list,
         Err(err) if err.is_branch_not_found() => {
             warn!("No branches found for repository: {}", repository.id);
@@ -74,23 +77,7 @@ async fn branch_list_handler(
 
     // TODO(mjansson): Change this to a streaming response
     let mut branch_meta_tasks = JoinSet::new();
-    while let Some(branch) = branch_list.next().await {
-        let repository = repository.clone();
-        let span = info_span!("retrieve_metadata", %branch);
-        lore_spawn!(
-            branch_meta_tasks,
-            async move {
-                let metadata = branch::metadata(repository.clone(), branch)
-                    .await
-                    .inspect_err(|err| warn!(?err, "Failed to retrieve branch metadata"))?;
-
-                branch::branch_metadata(repository.clone(), branch, &metadata)
-                    .await
-                    .inspect_err(|err| warn!(?err, "Failed to resolve branch metadata"))
-            }
-            .instrument(span)
-        );
-    }
+    spawn_metadata_reads(&repository, branch_list, &mut branch_meta_tasks).await?;
 
     let mut branches: Vec<lore_proto::Branch> = vec![];
     while let Some(task_result) = branch_meta_tasks.join_next().await {
@@ -138,6 +125,49 @@ async fn branch_list_handler(
     }
 
     Ok(Response::new(BranchListResponse { branches }))
+}
+
+/// Spawns a read of each listed branch's metadata into `tasks`, as the listing reads the branch.
+/// It takes the listing's stream, so the handler's later states don't hold it.
+///
+/// # Errors
+///
+/// `RESOURCE_EXHAUSTED` where the store asks the caller to back off part way through the
+/// listing, and `INTERNAL` for any other failure to list every branch, once the reads spawned
+/// before the failure have ended.
+async fn spawn_metadata_reads(
+    repository: &Arc<RepositoryContext>,
+    mut branch_list: impl Stream<Item = Result<BranchId, BranchError>> + Unpin,
+    tasks: &mut JoinSet<Result<BranchMetadata, BranchError>>,
+) -> Result<(), Status> {
+    let listed = loop {
+        let branch = match branch_list.next().await {
+            None => break Ok(()),
+            Some(Ok(branch)) => branch,
+            Some(Err(err)) => break Err(err),
+        };
+        let repository = repository.clone();
+        let span = info_span!("retrieve_metadata", %branch);
+        lore_spawn!(
+            tasks,
+            async move {
+                let metadata = branch::metadata(repository.clone(), branch)
+                    .await
+                    .inspect_err(|err| warn!(?err, "Failed to retrieve branch metadata"))?;
+
+                branch::branch_metadata(repository.clone(), branch, &metadata)
+                    .await
+                    .inspect_err(|err| warn!(?err, "Failed to resolve branch metadata"))
+            }
+            .instrument(span)
+        );
+    };
+    if listed.is_err() {
+        while tasks.join_next().await.is_some() {}
+    }
+    listed
+        .filter_slow_down()?
+        .warn_map_err(|err| Status::internal(format!("Failed to list every branch: {err}")))
 }
 
 /// Claims `name` for `default_branch`, the default branch the listing found missing, unless another

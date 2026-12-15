@@ -395,7 +395,7 @@ async fn collect_list(
         .map_err(|e| format!("list({key_type:?}) failed: {e:?}"))?;
     let mut items = Vec::new();
     while let Some(item) = stream.next().await {
-        items.push(item);
+        items.push(item.map_err(|e| format!("list({key_type:?}) gave up part way: {e:?}"))?);
     }
     Ok(items)
 }

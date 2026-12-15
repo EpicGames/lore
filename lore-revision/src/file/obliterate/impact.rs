@@ -371,8 +371,15 @@ async fn check(repository: &Arc<RepositoryContext>, target: Address) {
     let mut branches = Vec::new();
     match branch::list(repository.clone()).await {
         Ok(mut stream) => loop {
-            let Some(branch) = stream.next().await else {
-                break;
+            let branch = match stream.next().await {
+                None => break,
+                Some(Ok(branch)) => branch,
+                Some(Err(error)) => {
+                    lore_warn!(
+                        "Could not list every local branch: {error}. The obliteration impact on the branches left out is unknown."
+                    );
+                    break;
+                }
             };
             if branch.is_zero() {
                 continue;

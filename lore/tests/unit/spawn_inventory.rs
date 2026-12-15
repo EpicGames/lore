@@ -311,6 +311,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore-storage/src/read.rs", "read_resolved_stream", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-storage/src/read.rs", "stream_root", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-storage/src/resume.rs", "finish", "lore_spawn!", Form::Direct, 1, Call),
+    ("lore-storage/src/store_types.rs", "spawn", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-storage/src/write.rs", "start_window_read", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-storage/src/write_tracker.rs", "spawn", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-transport/src/auth/exchange.rs", "refresh_if_expired", "lore_spawn_guarded!", Form::Direct, 1, Call),

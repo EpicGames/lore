@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use futures::StreamExt;
 use lore_aws::aws::dynamodb::GetItemOutput;
 use lore_aws::aws::dynamodb::QueryOutput;
 use lore_aws::aws::dynamodb::WriteOutput;
@@ -32,8 +33,10 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::KeyType;
+use lore_storage::KeyValueStream;
 use lore_storage::MutableStore;
 use lore_storage::ReadConsistency;
+use lore_storage::StoreError;
 use mockall::predicate::eq;
 use rand::random;
 
@@ -83,6 +86,28 @@ fn initialize_mutable_store(dynamodb: DynamoDb) -> AwsMutableStore {
     ));
 
     AwsMutableStore::new(dynamodb, &settings)
+}
+
+/// The pairs `stream` lists, and how it ended: `Ok` where it listed every pair. Checks that an
+/// error is the stream's last item.
+async fn drain(mut stream: KeyValueStream) -> (Vec<(Hash, Hash)>, Result<(), StoreError>) {
+    let mut pairs = Vec::new();
+    while let Some(listed) = stream.next().await {
+        match listed {
+            Ok(pair) => pairs.push(pair),
+            Err(err) => {
+                assert!(stream.next().await.is_none(), "an error ends the stream");
+                return (pairs, Err(err));
+            }
+        }
+    }
+    (pairs, Ok(()))
+}
+
+/// The pairs `stream` lists, or the error it ends with.
+async fn listed(stream: KeyValueStream) -> Result<Vec<(Hash, Hash)>, StoreError> {
+    let (pairs, ended) = drain(stream).await;
+    ended.map(|()| pairs)
 }
 
 /// The `:value` a condition carries.
@@ -312,25 +337,20 @@ async fn test_list_pages_until_the_cursor_is_exhausted() {
         });
 
     let store = Arc::new(initialize_mutable_store(dynamodb_mock));
-    let mut channel = store
-        .list(repository.into(), key_type, ReadConsistency::Strong)
-        .await
-        .expect("listing starts")
-        .channel();
-
-    let mut listed = Vec::new();
-    while let Some((key, value)) = channel.recv().await {
-        listed.push((key, value));
-    }
+    let listed = listed(
+        store
+            .list(repository.into(), key_type, ReadConsistency::Strong)
+            .await
+            .expect("listing starts"),
+    )
+    .await
+    .expect("the listing ends without an error");
 
     assert_eq!(listed, vec![(first, values[0]), (second, values[1])]);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
-/// A shed page waits and asks again, because the alternative is a short answer nobody can detect.
-///
-/// The stream carries values only, so a listing that stopped early is indistinguishable from one
-/// that finished — a caller would read a partial set of branches as the whole set.
+/// A shed page waits and asks again, so a page shed once costs the listing nothing.
 #[tokio::test(start_paused = true)]
 async fn a_shed_listing_page_is_retried_rather_than_truncating_the_stream() {
     let repository = random::<Context>();
@@ -358,16 +378,14 @@ async fn a_shed_listing_page_is_retried_rather_than_truncating_the_stream() {
         });
 
     let store = Arc::new(initialize_mutable_store(dynamodb_mock));
-    let mut channel = store
-        .list(repository.into(), key_type, ReadConsistency::Strong)
-        .await
-        .expect("listing starts")
-        .channel();
-
-    let mut listed = Vec::new();
-    while let Some(row) = channel.recv().await {
-        listed.push(row);
-    }
+    let listed = listed(
+        store
+            .list(repository.into(), key_type, ReadConsistency::Strong)
+            .await
+            .expect("listing starts"),
+    )
+    .await
+    .expect("the listing ends without an error");
 
     assert_eq!(
         listed,
@@ -381,41 +399,131 @@ async fn a_shed_listing_page_is_retried_rather_than_truncating_the_stream() {
     );
 }
 
-/// A failure that is not congestion ends the listing after the one request, and the stream ends
-/// with it.
-///
-/// Pinned deliberately: the stream has no way to carry the failure, so this is the shape a caller
-/// sees. Giving it an error channel is a `lore-storage` change rather than one this store can make.
+/// One page of a listing, holding `pair` and naming `cursor` as the page after it.
+fn page_with_cursor(repository: Context, pair: (Hash, Hash), cursor: &Item) -> QueryOutput {
+    QueryOutput {
+        items: Some(vec![
+            to_item(MutableStoreEntry::new(repository, pair.0).with_value(pair.1)).unwrap(),
+        ]),
+        last_evaluated_key: Some(cursor.clone()),
+        ..QueryOutput::default()
+    }
+}
+
+/// A page still shed once the retry ladder runs out ends the listing with `SlowDown`, after the
+/// pairs of the pages before it, so a caller can't read the pairs it got as the whole listing.
 #[tokio::test(start_paused = true)]
-async fn a_terminal_listing_failure_ends_the_stream() {
+async fn a_listing_page_shed_past_the_ladder_ends_the_stream_with_slow_down() {
     let repository = random::<Context>();
     let key_type = KeyType::BranchId;
+    let pair = (
+        AwsMutableStore::typed_key(random::<Hash>(), key_type),
+        random::<Hash>(),
+    );
+    let cursor = to_item(MutableStoreEntry::new(repository, pair.0)).unwrap();
+
+    let mut dynamodb_mock = MockDynamoDb::default();
+    dynamodb_mock.expect_query_page().returning(
+        move |_, _: ListQuery, start_key| match start_key {
+            None => Ok(page_with_cursor(repository, pair, &cursor)),
+            Some(_) => Err(shedding()),
+        },
+    );
+
+    let (pairs, ended) = drain(
+        Arc::new(initialize_mutable_store(dynamodb_mock))
+            .list(repository.into(), key_type, ReadConsistency::Strong)
+            .await
+            .expect("listing starts"),
+    )
+    .await;
+
+    assert_eq!(pairs, vec![pair]);
+    assert!(
+        ended.as_ref().is_err_and(StoreError::is_slow_down),
+        "{ended:?}"
+    );
+}
+
+/// A listing whose stream is dropped while its page is shed asks for the page no more, rather than
+/// going on through the retry ladder for a receiver that is gone.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_listing_stops_retrying_a_shed_page() {
+    let repository = random::<Context>();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    let mut dynamodb_mock = MockDynamoDb::default();
+    dynamodb_mock
+        .expect_query_page()
+        .returning(move |_, _: ListQuery, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(shedding())
+        });
+
+    let stream = Arc::new(initialize_mutable_store(dynamodb_mock))
+        .list(
+            repository.into(),
+            KeyType::BranchId,
+            ReadConsistency::Strong,
+        )
+        .await
+        .expect("listing starts");
+    // Yielding leaves the paused clock where it is, so the shed page's back-off doesn't run while
+    // the test waits, and the wall clock limits the wait.
+    let waiting = std::time::Instant::now();
+    while requests.load(Ordering::SeqCst) == 0 {
+        assert!(
+            waiting.elapsed() < std::time::Duration::from_secs(5),
+            "the listing asks for its first page within 5 seconds"
+        );
+        tokio::task::yield_now().await;
+    }
+    drop(stream);
+    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+/// A page that fails other than by being shed ends the listing with an internal error without
+/// asking for the failing page again, after the pairs of the pages before it.
+#[tokio::test(start_paused = true)]
+async fn a_listing_page_that_fails_ends_the_stream_with_its_error() {
+    let repository = random::<Context>();
+    let key_type = KeyType::BranchId;
+    let pair = (
+        AwsMutableStore::typed_key(random::<Hash>(), key_type),
+        random::<Hash>(),
+    );
+    let cursor = to_item(MutableStoreEntry::new(repository, pair.0)).unwrap();
 
     let mut dynamodb_mock = MockDynamoDb::default();
     dynamodb_mock
         .expect_query_page()
-        .times(1)
-        .returning(move |_, _: ListQuery, _| {
-            Err(service_failure(DynamoErrorCode::ValidationException))
+        .times(2)
+        .returning(move |_, _: ListQuery, start_key| match start_key {
+            None => Ok(page_with_cursor(repository, pair, &cursor)),
+            Some(_) => Err(service_failure(DynamoErrorCode::ValidationException)),
         });
 
-    let store = Arc::new(initialize_mutable_store(dynamodb_mock));
-    let mut channel = store
-        .list(repository.into(), key_type, ReadConsistency::Strong)
-        .await
-        .expect("listing starts")
-        .channel();
+    let (pairs, ended) = drain(
+        Arc::new(initialize_mutable_store(dynamodb_mock))
+            .list(repository.into(), key_type, ReadConsistency::Strong)
+            .await
+            .expect("listing starts"),
+    )
+    .await;
 
+    assert_eq!(pairs, vec![pair]);
     assert!(
-        channel.recv().await.is_none(),
-        "a listing that cannot proceed ends rather than hanging"
+        ended.as_ref().is_err_and(StoreError::is_internal),
+        "{ended:?}"
     );
 }
 
 /// A page answered with the cursor it resumed from would be asked for again indefinitely, so the
-/// listing ends there, having delivered the rows it was given.
+/// listing ends there with an internal error, having delivered the rows it was given.
 #[tokio::test]
-async fn a_listing_whose_cursor_stops_advancing_ends() {
+async fn a_listing_whose_cursor_stops_advancing_ends_with_an_error() {
     LORE_CONTEXT
         .scope(crate::store::setup_execution("test".to_string()), async {
             let repository = random::<Context>();
@@ -439,18 +547,19 @@ async fn a_listing_whose_cursor_stops_advancing_ends() {
                     })
                 });
 
-            let mut channel = Arc::new(initialize_mutable_store(dynamodb_mock))
-                .list(repository.into(), key_type, ReadConsistency::Strong)
-                .await
-                .expect("listing starts")
-                .channel();
+            let (pairs, ended) = drain(
+                Arc::new(initialize_mutable_store(dynamodb_mock))
+                    .list(repository.into(), key_type, ReadConsistency::Strong)
+                    .await
+                    .expect("listing starts"),
+            )
+            .await;
 
-            let mut listed = Vec::new();
-            while let Some(row) = channel.recv().await {
-                listed.push(row);
-            }
-
-            assert_eq!(listed, vec![(key, value), (key, value)]);
+            assert_eq!(pairs, vec![(key, value), (key, value)]);
+            assert!(
+                ended.as_ref().is_err_and(StoreError::is_internal),
+                "{ended:?}"
+            );
         })
         .await;
 }
@@ -501,16 +610,14 @@ async fn a_listing_skips_zero_values_and_rows_it_cannot_decode() {
                     })
                 });
 
-            let mut channel = Arc::new(initialize_mutable_store(dynamodb_mock))
-                .list(repository.into(), key_type, ReadConsistency::Strong)
-                .await
-                .expect("listing starts")
-                .channel();
-
-            let mut listed = Vec::new();
-            while let Some(row) = channel.recv().await {
-                listed.push(row);
-            }
+            let listed = listed(
+                Arc::new(initialize_mutable_store(dynamodb_mock))
+                    .list(repository.into(), key_type, ReadConsistency::Strong)
+                    .await
+                    .expect("listing starts"),
+            )
+            .await
+            .expect("the listing ends without an error");
 
             assert_eq!(listed, vec![(listed_key, value)]);
         })
@@ -574,17 +681,15 @@ async fn a_stored_key_is_listed_as_stored_typed_key_gives_it() {
                     .store(repository.into(), key, value, key_type)
                     .await
                     .expect("the store succeeds");
-                let mut channel = store
-                    .clone()
-                    .list(repository.into(), key_type, ReadConsistency::Strong)
-                    .await
-                    .expect("listing starts")
-                    .channel();
-
-                let mut listed = Vec::new();
-                while let Some(row) = channel.recv().await {
-                    listed.push(row);
-                }
+                let listed = listed(
+                    store
+                        .clone()
+                        .list(repository.into(), key_type, ReadConsistency::Strong)
+                        .await
+                        .expect("listing starts"),
+                )
+                .await
+                .expect("the listing ends without an error");
 
                 assert_eq!(
                     listed,
@@ -615,12 +720,15 @@ async fn a_listing_reads_with_the_consistency_it_is_given() {
                 Ok(QueryOutput::default())
             });
 
-        let mut channel = Arc::new(initialize_mutable_store(dynamodb_mock))
-            .list(random::<Context>().into(), KeyType::BranchId, consistency)
-            .await
-            .expect("listing starts")
-            .channel();
-        assert!(channel.recv().await.is_none());
+        let listed = listed(
+            Arc::new(initialize_mutable_store(dynamodb_mock))
+                .list(random::<Context>().into(), KeyType::BranchId, consistency)
+                .await
+                .expect("listing starts"),
+        )
+        .await
+        .expect("the listing ends without an error");
+        assert!(listed.is_empty());
 
         assert_eq!(
             *asked.lock().unwrap(),
@@ -638,17 +746,20 @@ async fn an_untyped_listing_is_empty() {
             let mut dynamodb_mock = MockDynamoDb::default();
             dynamodb_mock.expect_query_page::<ListQuery>().never();
 
-            let mut channel = Arc::new(initialize_mutable_store(dynamodb_mock))
-                .list(
-                    random::<Context>().into(),
-                    KeyType::Untyped,
-                    ReadConsistency::Strong,
-                )
-                .await
-                .expect("listing starts")
-                .channel();
+            let listed = listed(
+                Arc::new(initialize_mutable_store(dynamodb_mock))
+                    .list(
+                        random::<Context>().into(),
+                        KeyType::Untyped,
+                        ReadConsistency::Strong,
+                    )
+                    .await
+                    .expect("listing starts"),
+            )
+            .await
+            .expect("the listing ends without an error");
 
-            assert!(channel.recv().await.is_none());
+            assert!(listed.is_empty());
         })
         .await;
 }

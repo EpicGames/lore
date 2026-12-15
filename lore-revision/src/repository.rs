@@ -45,7 +45,6 @@ use lore_transport::RepositoryData;
 use lore_transport::SessionPool;
 use serde::Deserialize;
 use serde::Serialize;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use zerocopy::IntoBytes;
 
 use crate::branch;
@@ -5630,9 +5629,11 @@ fn mutable_name_key(salt: &[u8], function: &str, name: &str) -> (Hash, KeyType) 
     (key, key_type)
 }
 
+/// The ids of the repositories the mutable store of `repository` holds, each as `Ok`, then, where
+/// the listing gave up part way, its error as the last item.
 pub async fn list_local(
     repository: Arc<RepositoryContext>,
-) -> Result<impl tokio_stream::Stream<Item = Context>, RepositoryError> {
+) -> Result<impl tokio_stream::Stream<Item = Result<Context, RepositoryError>>, RepositoryError> {
     let stream = repository
         .read_mutable_store()
         .list(
@@ -5641,9 +5642,13 @@ pub async fn list_local(
             ReadConsistency::Strong,
         )
         .await
-        .forward::<RepositoryError>("Failed to store repository metadata")?;
+        .forward::<RepositoryError>("Failed to list repositories")?;
 
-    Ok(UnboundedReceiverStream::new(stream.channel()).map(|(_, id)| id.to_context()))
+    Ok(stream.map(|listed| {
+        listed
+            .map(|(_, id)| id.to_context())
+            .forward::<RepositoryError>("Failed to list repositories")
+    }))
 }
 
 /// The hash of the repository's metadata in the local store, or where the local store holds none

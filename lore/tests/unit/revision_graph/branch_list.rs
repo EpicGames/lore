@@ -25,6 +25,7 @@ use lore::storage::handle::LoreStore;
 use lore::storage::store::StoreInternal;
 use lore::storage::store::in_memory_for_tests;
 use lore_base::error::Disconnected;
+use lore_base::error::SlowDown;
 use lore_base::lore_spawn;
 use lore_base::test_util::TempDir;
 use lore_base::types::BranchId;
@@ -364,6 +365,32 @@ async fn a_filtered_out_branch_costs_no_latest_load() {
     assert_eq!(latest_loads(kept), [1, 1]);
     assert_eq!(latest_loads(live_left_out), [0, 0]);
     assert_eq!(latest_loads(archived_left_out), [0, 0]);
+}
+
+/// A local listing that gives up part way, of the name mappings or, with `include_archived`, of
+/// the metadata keys, fails the call with the listing's error rather than ending with the branches
+/// it listed.
+#[tokio::test]
+async fn a_local_listing_that_gives_up_fails_the_call() {
+    for (key_type, include_archived) in
+        [(KeyType::BranchId, false), (KeyType::BranchMetadata, true)]
+    {
+        let store = in_memory_for_tests("graph-branch-list-gives-up").await;
+        let repository = new_repository();
+        create_in_store(&store, repository, new_branch(), "kept", "ana", hash(2)).await;
+        let giving_up = HookedStore::giving_up_listing(store.mutable.clone(), key_type);
+        let handle = handle::register(Arc::new(with_mutable_store(&store, giving_up)));
+
+        let (status, events) = list(handle, repository, include_archived, "").await;
+        close_handle(handle).await;
+
+        assert_eq!(status, SlowDown::FFI_CODE, "{key_type:?}");
+        assert_eq!(
+            local_complete(&events).error.error_code,
+            SlowDown::FFI_CODE,
+            "{key_type:?}"
+        );
+    }
 }
 
 /// With `include_archived` and a creator filter, each metadata blob is read once: the archived
@@ -890,7 +917,7 @@ async fn record_builders_run_at_most_sixteen_at_once() {
     let (built, ()) = tokio::join!(
         build_records(
             &mut records,
-            stream::iter(0..items),
+            stream::iter((0..items).map(Ok)),
             |item| {
                 let (running, most, permits) = (running.clone(), most.clone(), permits.clone());
                 Some(async move {
@@ -933,37 +960,47 @@ impl Drop for SetOnDrop {
     }
 }
 
-/// A builder that fails ends the run only once every other builder has stopped, so no read a
-/// builder makes outlives the call. On the test's current-thread runtime, a builder aborted
-/// without waiting for it is dropped only once the test's task yields, so a run that ends sooner
-/// fails the check.
+/// A builder that fails, or items that end with an error, end the run only once every other
+/// builder has stopped, so no read a builder makes outlives the call. On the test's
+/// current-thread runtime, a builder aborted without waiting for it is dropped only once the
+/// test's task yields, so a run that ends sooner fails the check.
 #[tokio::test]
 async fn a_failing_builder_stops_the_others_before_the_run_ends() {
-    let stopped = Arc::new(AtomicBool::new(false));
-    let mut records = 0;
+    for fails_in_items in [false, true] {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut records = 0;
+        let failure = if fails_in_items {
+            Err(RevisionGraphError::internal("the items end with an error"))
+        } else {
+            Ok(true)
+        };
 
-    let built = build_records(
-        &mut records,
-        stream::iter([false, true]),
-        |fails| {
-            let pending = (!fails).then(|| SetOnDrop(stopped.clone()));
-            Some(async move {
-                if fails {
-                    return Err(RevisionGraphError::internal("the builder fails"));
-                }
-                let _pending = pending;
-                std::future::pending::<()>().await;
-                Ok(())
-            })
-        },
-        |()| 1,
-    )
-    .await;
+        let built = build_records(
+            &mut records,
+            stream::iter([Ok(false), failure]),
+            |fails| {
+                let pending = (!fails).then(|| SetOnDrop(stopped.clone()));
+                Some(async move {
+                    if fails {
+                        return Err(RevisionGraphError::internal("the builder fails"));
+                    }
+                    let _pending = pending;
+                    std::future::pending::<()>().await;
+                    Ok(())
+                })
+            },
+            |()| 1,
+        )
+        .await;
 
-    assert!(matches!(&built, Err(err) if err.is_internal()), "{built:?}");
-    assert!(
-        stopped.load(Ordering::SeqCst),
-        "the pending builder stopped before the run ended"
-    );
-    assert_eq!(records, 0);
+        assert!(
+            matches!(&built, Err(err) if err.is_internal()),
+            "{fails_in_items}: {built:?}"
+        );
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "{fails_in_items}: the pending builder stopped before the run ended"
+        );
+        assert_eq!(records, 0, "{fails_in_items}");
+    }
 }

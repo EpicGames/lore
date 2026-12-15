@@ -129,7 +129,9 @@ pub trait MutableStore: Send + Sync {
 
     /// List all the key-value pairs of a given type for the given partition, leaving out the keys
     /// that hold zero, read with `consistency`.
-    /// If the partition is null, it must match all partitions the user have access to
+    /// If the partition is null, it must match all partitions the user has access to.
+    /// A listing that gives up part way ends its stream with the error it gave up with:
+    /// [`SlowDown`](lore_base::error::SlowDown) where the store stays overloaded past its retries.
     async fn list(
         self: Arc<Self>,
         partition: Partition,

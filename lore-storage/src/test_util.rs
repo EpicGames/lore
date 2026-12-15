@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use tokio::sync::Notify;
 
@@ -898,10 +899,14 @@ pub enum StoreCall {
     Store,
     CompareAndSwap,
     List,
+    /// The end of a listing, once every pair the wrapped store listed has been forwarded.
+    ListEnd,
 }
 
 /// Runs before a [`HookedStore`] forwards a call, with the key and key type the call names, and a
-/// zero key for a list. An error fails the call, which then reaches no store.
+/// zero key for a list. An error fails the call, which then reaches no store. Runs again with
+/// [`StoreCall::ListEnd`] at the end of a listing that ended without an error, where an error ends
+/// the listing with it, after the pairs it listed.
 type Hook = Box<dyn Fn(StoreCall, Hash, KeyType) -> Result<(), StoreError> + Send + Sync>;
 
 /// Awaited after a [`HookedStore`] forwards a load, store or compare-and-swap that the store
@@ -923,22 +928,26 @@ pub type Answered = Box<
 type Flushed = Box<dyn Fn() + Send + Sync>;
 
 /// A mutable store that forwards every call to `inner`, after its hook sees each load, store,
-/// compare-and-swap and list, and before its `answered` hook, if any, sees each load, store and
-/// compare-and-swap the store answers without an error, and its `flushed` hook, if any, each
-/// flush. One that keeps zero keys answers a load of a key `inner` holds no value for with zero,
-/// where `inner` answers `AddressNotFound`, as a store that keeps a key set to zero answers.
+/// compare-and-swap and list, and the end of each listing, and before its `answered` hook, if
+/// any, sees each load, store and compare-and-swap the store answers without an error, and its
+/// `flushed` hook, if any, each flush. One that keeps zero keys answers a load of a key `inner`
+/// holds no value for with zero, where `inner` answers `AddressNotFound`, as a store that keeps a
+/// key set to zero answers. One that gives up listings ends each listing of its key type with
+/// [`SlowDown`](lore_base::error::SlowDown) after its count of pairs.
 pub struct HookedStore {
     inner: Arc<dyn MutableStore>,
     hook: Hook,
     answered: Option<Answered>,
     flushed: Option<Flushed>,
     keeps_zero_keys: bool,
+    /// The key type whose listings give up, and after how many pairs.
+    gives_up: Option<(KeyType, usize)>,
 }
 
 impl HookedStore {
-    /// `inner`, with `hook` run before each load, store, compare-and-swap and list it forwards, and
-    /// `answered`, if any, after each load, store and compare-and-swap the store answers without an
-    /// error.
+    /// `inner`, with `hook` run before each load, store, compare-and-swap and list it forwards and
+    /// at the end of each listing, and `answered`, if any, after each load, store and
+    /// compare-and-swap the store answers without an error.
     pub fn wrap(
         inner: Arc<dyn MutableStore>,
         hook: impl Fn(StoreCall, Hash, KeyType) -> Result<(), StoreError> + Send + Sync + 'static,
@@ -970,6 +979,7 @@ impl HookedStore {
             answered,
             flushed,
             keeps_zero_keys: false,
+            gives_up: None,
         })
     }
 
@@ -981,6 +991,31 @@ impl HookedStore {
             answered: None,
             flushed: None,
             keeps_zero_keys: true,
+            gives_up: None,
+        })
+    }
+
+    /// `inner`, giving up each listing of `key_type`: the listing ends with
+    /// [`SlowDown`](lore_base::error::SlowDown) after every pair `inner` lists.
+    pub fn giving_up_listing(inner: Arc<dyn MutableStore>, key_type: KeyType) -> Arc<Self> {
+        Self::giving_up_listing_after(inner, key_type, usize::MAX)
+    }
+
+    /// `inner`, giving up each listing of `key_type` after its first `pairs` pairs, or after every
+    /// pair `inner` lists where it lists fewer: the listing ends there with
+    /// [`SlowDown`](lore_base::error::SlowDown).
+    pub fn giving_up_listing_after(
+        inner: Arc<dyn MutableStore>,
+        key_type: KeyType,
+        pairs: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            hook: Box::new(|_, _, _| Ok(())),
+            answered: None,
+            flushed: None,
+            keeps_zero_keys: false,
+            gives_up: Some((key_type, pairs)),
         })
     }
 
@@ -1093,10 +1128,34 @@ impl MutableStore for HookedStore {
         consistency: ReadConsistency,
     ) -> Result<KeyValueStream, StoreError> {
         (self.hook)(StoreCall::List, Hash::default(), key_type)?;
-        self.inner
+        let mut listed = self
+            .inner
             .clone()
             .list(partition, key_type, consistency)
-            .await
+            .await?;
+        let gives_up_after = match self.gives_up {
+            Some((listed_type, pairs)) if listed_type == key_type => Some(pairs),
+            _ => None,
+        };
+        Ok(KeyValueStream::spawn(move |sender| async move {
+            let mut sent = 0;
+            loop {
+                if gives_up_after == Some(sent) {
+                    return Err(StoreError::from(lore_base::error::SlowDown));
+                }
+                let Some(pair) = listed.next().await else {
+                    break;
+                };
+                if sender.send(pair?).is_err() {
+                    return Ok(());
+                }
+                sent += 1;
+            }
+            if gives_up_after.is_some() {
+                return Err(StoreError::from(lore_base::error::SlowDown));
+            }
+            (self.hook)(StoreCall::ListEnd, Hash::default(), key_type)
+        }))
     }
 
     async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {

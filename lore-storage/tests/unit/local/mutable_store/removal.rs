@@ -103,7 +103,7 @@ async fn listed(store: &Arc<LocalMutableStore>) -> Vec<(Hash, Hash)> {
         .expect("lists");
     let mut pairs = Vec::new();
     while let Some(pair) = stream.next().await {
-        pairs.push(pair);
+        pairs.push(pair.expect("the listing ends without an error"));
     }
     pairs.sort();
     pairs

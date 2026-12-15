@@ -9,6 +9,7 @@ use serde::Serialize;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_stream::Stream;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::Context;
 use crate::Fragment;
@@ -223,19 +224,47 @@ pub struct StoreObliterateStats {
     pub num_payloads: AtomicUsize,
 }
 
+/// The key-value pairs a [`MutableStore::list`] call lists, each as `Ok`, then, where the listing
+/// gave up part way, the error it gave up with as the last item. A stream that ends without an
+/// error listed every pair it could read.
+///
+/// The pairs travel on their own channel, and the error comes from the producer's task once the
+/// channel has drained, so a pair costs what it costs on a channel that carries pairs alone.
+///
+/// [`MutableStore::list`]: crate::mutable_store::MutableStore::list
 pub struct KeyValueStream {
     channel: UnboundedReceiver<(Hash, Hash)>,
+    producer: Option<AbortOnDropHandle<Result<(), StoreError>>>,
 }
 
 impl KeyValueStream {
+    /// A stream of the pairs sent on the returned sender, which ends once the sender and every copy
+    /// of it are dropped. For a producer that can't give up part way: the stream ends with no error.
     pub fn new() -> (Self, UnboundedSender<(Hash, Hash)>) {
         // Unbounded, so that a send never waits while the producer holds its group's layout.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (Self { channel: rx }, tx)
+        (
+            Self {
+                channel: rx,
+                producer: None,
+            },
+            tx,
+        )
     }
 
-    pub fn channel(self) -> UnboundedReceiver<(Hash, Hash)> {
-        self.channel
+    /// A stream of the pairs sent on the sender given to `producer`, whose future runs as a task of
+    /// its own. The stream ends with the task's error where the task returns one, and with an
+    /// internal error where the task doesn't run to its end. Dropping the stream aborts the task,
+    /// so `producer` must leave nothing half done where it stops at an await.
+    pub fn spawn<F>(producer: impl FnOnce(UnboundedSender<(Hash, Hash)>) -> F) -> Self
+    where
+        F: Future<Output = Result<(), StoreError>> + Send + 'static,
+    {
+        let (mut stream, sender) = Self::new();
+        stream.producer = Some(AbortOnDropHandle::new(lore_base::lore_spawn!(producer(
+            sender
+        ))));
+        stream
     }
 }
 
@@ -243,13 +272,29 @@ impl Stream for KeyValueStream
 where
     Self: Unpin,
 {
-    type Item = (Hash, Hash);
+    type Item = Result<(Hash, Hash), StoreError>;
 
     fn poll_next(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        self.get_mut().channel.poll_recv(cx)
+        let this = self.get_mut();
+        if let Some(pair) = std::task::ready!(this.channel.poll_recv(cx)) {
+            return std::task::Poll::Ready(Some(Ok(pair)));
+        }
+        let Some(producer) = this.producer.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        let ended = std::task::ready!(std::pin::Pin::new(producer).poll(cx));
+        this.producer = None;
+        std::task::Poll::Ready(match ended {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(Err(err)),
+            Err(err) => Some(Err(StoreError::internal_with_context(
+                err,
+                "running a mutable store listing",
+            ))),
+        })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

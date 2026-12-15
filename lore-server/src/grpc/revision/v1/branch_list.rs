@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: MIT
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::convert::identity;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
+use futures::TryStreamExt;
 use futures::stream;
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
@@ -24,7 +26,6 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::Metadata;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;
-use lore_storage::KeyValueStream;
 use lore_storage::ReadConsistency;
 use lore_telemetry::InstrumentProvider;
 use lore_telemetry::tracing::fields::CORRELATION_ID;
@@ -433,31 +434,44 @@ async fn read_branch_entries(
     listed: &ListedEntriesMetrics,
 ) -> Result<BranchEntries, Status> {
     let (ids, metadata, latest) = tokio::try_join!(
-        list_entries(repository, KeyType::BranchId),
-        list_entries(repository, KeyType::BranchMetadata),
-        list_entries(repository, KeyType::BranchLatestPointer),
+        list_entries::<HashSet<BranchId>, _>(repository, KeyType::BranchId, |(_key, id)| {
+            id.to_context()
+        }),
+        list_entries::<HashMap<Hash, Hash>, _>(repository, KeyType::BranchMetadata, identity),
+        list_entries::<HashMap<Hash, Hash>, _>(repository, KeyType::BranchLatestPointer, identity),
     )?;
-    let ids: HashSet<BranchId> = ids.map(|(_key, id)| id.to_context()).collect().await;
-    let metadata: HashMap<Hash, Hash> = metadata.collect().await;
-    let latest: HashMap<Hash, Hash> = latest.collect().await;
     listed.record(ids.len(), metadata.len(), latest.len());
     Ok(BranchEntries::join(repository, ids, metadata, latest))
 }
 
-/// List the entries of `key_type` in `repository`, eventually consistent.
-async fn list_entries(
+/// Collect the entries of `key_type` in `repository`, eventually consistent, each through `entry`.
+///
+/// # Errors
+///
+/// `RESOURCE_EXHAUSTED` where the store asks the caller to back off, before the listing starts or
+/// part way through it, and `INTERNAL` for any other failure to list every entry.
+async fn list_entries<C, T>(
     repository: &RepositoryContext,
     key_type: KeyType,
-) -> Result<KeyValueStream, Status> {
-    repository
-        .read_mutable_store()
-        .list(repository.id, key_type, ReadConsistency::Eventual)
-        .await
-        .filter_slow_down()?
-        .map_err(|err| {
-            warn!(?err, ?key_type, "Failed to list branch keys");
-            Status::internal(err.to_string())
-        })
+    entry: impl FnMut((Hash, Hash)) -> T,
+) -> Result<C, Status>
+where
+    C: Default + Extend<T>,
+{
+    let listed = async {
+        repository
+            .read_mutable_store()
+            .list(repository.id, key_type, ReadConsistency::Eventual)
+            .await?
+            .map_ok(entry)
+            .try_collect::<C>()
+            .await
+    }
+    .await;
+    listed.filter_slow_down()?.map_err(|err| {
+        warn!(?err, ?key_type, "Failed to list branch keys");
+        Status::internal(err.to_string())
+    })
 }
 
 /// Send one response per branch of `entries` that passes `creator_filter`, deleted branches only
