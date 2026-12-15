@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: MIT
 //! Stub peers for tests that drive a [`StorageSession`] without a server behind it, a stub
 //! repository service for tests that send scope requests, a stub auth service in
-//! [`auth_stub`], and a test protocol that holds a connect until the test releases it in
-//! [`held_protocol`].
+//! [`auth_stub`], a test protocol that holds a connect until the test releases it in
+//! [`held_protocol`], and a revision service whose replies the test scripts in
+//! [`revision_server`].
 
 pub mod auth_stub;
 pub mod held_protocol;
+pub mod revision_server;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -476,10 +478,11 @@ pub enum ScopeAnswer {
 }
 
 /// A repository service that answers the scope requests as its [`ScopeAnswer`] says, and counts
-/// the lookups and the writes it answers. A repository query answers `NotFound`, and every other
-/// request fails.
+/// the lookups and the writes it answers. A repository query fails with its query failure,
+/// `NotFound` unless [`Self::querying`] names another, and every other request fails.
 pub struct ScopeService {
     answer: ScopeAnswer,
+    query_failure: ProtocolError,
     lookups: AtomicUsize,
     writes: AtomicUsize,
 }
@@ -487,8 +490,14 @@ pub struct ScopeService {
 impl ScopeService {
     /// A service that answers as `answer` says.
     pub fn new(answer: ScopeAnswer) -> Arc<Self> {
+        Self::querying(answer, ProtocolError::from(NotFound))
+    }
+
+    /// A service that answers as `answer` says, and fails every repository query with `failure`.
+    pub fn querying(answer: ScopeAnswer, failure: ProtocolError) -> Arc<Self> {
         Arc::new(Self {
             answer,
+            query_failure: failure,
             lookups: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
         })
@@ -570,7 +579,7 @@ impl Repository for ScopeService {
         _: Option<RepositoryId>,
         _: Option<&str>,
     ) -> Result<RepositoryData, ProtocolError> {
-        Err(ProtocolError::from(NotFound))
+        Err(self.query_failure.clone())
     }
 
     async fn list(&self) -> Result<Vec<RepositoryData>, ProtocolError> {

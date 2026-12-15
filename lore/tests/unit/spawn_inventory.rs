@@ -337,6 +337,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore-transport/src/quic/storage_service/sessions.rs", "rebind", "lore_spawn_net!", Form::Direct, 1, Call),
     ("lore-transport/src/session.rs", "drop", "lore_spawn_net!", Form::OutsideCall, 1, Library),
     ("lore-transport/src/session.rs", "session_pool", "lore_spawn_net!", Form::Direct, 1, Call),
+    ("lore-transport/src/test_util/revision_server.rs", "serve", "lore_spawn_nocontext!", Form::Direct, 1, Library),
     ("lore-transport/src/uds/mod.rs", "spawn_io", "lore_spawn_net_nocontext!", Form::Direct, 1, Library),
     ("lore/src/call_delegation.rs", "spawn_call", "lore_spawn_nocontext!", Form::Direct, 1, Library),
     ("lore/src/call_delegation.rs", "starts_a_service", "lore_spawn_blocking!", Form::Direct, 1, Call),

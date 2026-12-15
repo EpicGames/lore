@@ -1806,9 +1806,9 @@ async fn resolve_remote(
     queried_status(response, branch)
 }
 
-/// `err`, the failure of a lookup of `branch` on the remote while `context`, as the lookup's
-/// failure. A refusal of the credentials and a cancel of the call pass on; any other failure is
-/// `BranchNotFound`, as the branch is unknown without the remote.
+/// `err`, the failure of a lookup of `branch` on the remote, with `context` on its trace, as the
+/// lookup's failure. A refusal of the credentials and a cancel of the call pass on; any other
+/// failure is `BranchNotFound`, as the branch is unknown without an answer of the remote.
 #[lore_macro::test_pub]
 fn remote_lookup_failure(err: ProtocolError, branch: &str, context: &str) -> BranchError {
     if refused_or_cancelled(&err) {
@@ -1851,8 +1851,8 @@ fn queried_status(
 
 /// Default branch resolution: prefer local, fall back to remote. A name lookup that fails other
 /// than as not found fails the resolution, as a refusal or a failed read of the derived id's latest
-/// or metadata does ([`load_name_to_id`]). A cancel of the call fails it too, the read of a branch's
-/// latest included.
+/// or metadata does ([`load_name_to_id`]). A cancel of the call fails it too, the read of a
+/// branch's latest included.
 ///
 /// `load_name_to_id` opportunistically writes the discovered name->id and
 /// metadata mappings to the local mutable store via `try_write_mutable_store`;

@@ -275,6 +275,23 @@ async fn start_copy_service() -> (StorageService, Arc<Mutex<Vec<Bytes>>>) {
     (StorageService::new(connection), copied)
 }
 
+/// A storage client over `connection`, with session 0 open.
+fn storage_over(
+    connection: &Arc<lore_transport::grpc::GRPCConnection>,
+) -> lore_transport::grpc::GRPCStorage {
+    let storage = lore_transport::grpc::GRPCStorage {
+        connection: connection.clone(),
+        client: StorageService::new(connection.clone()),
+        auth_endpoint: AuthEndpoint::none(),
+        identity: String::new(),
+        credentials: Arc::new(lore_transport::connection::SuppliedCredentials::default()),
+        session_counter: std::sync::atomic::AtomicU32::new(1),
+        sessions: DashMap::new(),
+    };
+    storage.sessions.insert(0, Arc::new(test_context()));
+    storage
+}
+
 /// The same server and a connection over it, for tests that drive the connection directly
 /// rather than through a storage client.
 async fn start_test_connection(
@@ -572,16 +589,7 @@ async fn a_storage_operation_recovers_across_a_reconnect() {
     let (connection, accepted, _, _) = start_test_connection(KillMode::RefuseFirstOpen).await;
     let epoch_before = connection.reconnect.load(Ordering::SeqCst);
 
-    let storage = lore_transport::grpc::GRPCStorage {
-        connection: connection.clone(),
-        client: StorageService::new(connection.clone()),
-        auth_endpoint: AuthEndpoint::none(),
-        identity: String::new(),
-        credentials: Arc::new(lore_transport::connection::SuppliedCredentials::default()),
-        session_counter: std::sync::atomic::AtomicU32::new(1),
-        sessions: DashMap::new(),
-    };
-    storage.sessions.insert(0, Arc::new(test_context()));
+    let storage = storage_over(&connection);
 
     let address = Address::zero_context_hash(Hash::from([0x66u8; 32]));
     let (fragment, payload) = storage
@@ -696,4 +704,49 @@ async fn copies_to_one_target_coalesce() {
     first_copy.expect("first copy");
     second_copy.expect("second copy");
     assert_eq!(copied.lock().unwrap().len(), 1);
+}
+
+/// A storage operation of a cancelled call whose reconnect waits for the reconnect permit runs to
+/// its end: the store reads' reconnect takes no cancel, and the operation succeeds on the rebuilt
+/// channel once the permit is free.
+#[tokio::test]
+async fn a_storage_operation_reconnects_to_its_end_in_a_cancelled_call() {
+    use lore_transport::traits::Storage;
+
+    let (connection, accepted, _, _) = start_test_connection(KillMode::RefuseFirstOpen).await;
+    let epoch_before = connection.reconnect.load(Ordering::SeqCst);
+    let storage = Arc::new(storage_over(&connection));
+    let reconnecting = connection
+        .reconnector
+        .acquire()
+        .await
+        .expect("the reconnect permit");
+    let call = lore_base::cancellation::Cancellation::new();
+    call.cancel();
+
+    let fetched = lore_base::lore_spawn!({
+        let (call, storage) = (call.clone(), storage.clone());
+        async move {
+            let address = Address::zero_context_hash(Hash::from([0x66u8; 32]));
+            lore_base::cancellation::test_util::on_call(&call, storage.get(0, &address))
+                .await
+                .map(|(_, payload)| payload)
+        }
+    });
+    crate::quic::storage_service::test_server::wait_until(
+        || accepted.load(Ordering::SeqCst) == 1,
+        "the refused open reaches the server",
+    )
+    .await;
+    drop(reconnecting);
+
+    let payload = fetched
+        .await
+        .expect("joins")
+        .expect("the operation reconnects to its end");
+    assert_eq!(payload.as_ref(), TEST_PAYLOAD);
+    assert_eq!(
+        connection.reconnect.load(Ordering::SeqCst),
+        epoch_before + 1
+    );
 }

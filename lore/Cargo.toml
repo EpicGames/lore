@@ -67,10 +67,6 @@ lore-transport = { workspace = true, features = ["test-util"] }
 pin-project = { workspace = true }
 rand = { workspace = true }
 serial_test = { workspace = true }
-# The revision server the sweep of revision info online answers through.
-lore-proto = { workspace = true }
-tokio-stream = { workspace = true, features = ["net"] }
-tonic = { workspace = true }
 lore = { workspace = true, features = ["test-util"] }
 
 [[example]]

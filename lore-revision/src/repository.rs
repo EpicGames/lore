@@ -5654,7 +5654,7 @@ pub async fn list_local(
 /// The hash of the repository's metadata in the local store, or where the local store holds none
 /// it can read, the hash the remote answers, cached in the local store. The local read's failure
 /// where the remote can't answer, and `Cancelled` where the call is cancelled while it waits for
-/// the connect.
+/// the connect or while the remote's query waits.
 pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, RepositoryError> {
     let (key, key_type) = mutable_key(repository.salt(), METADATA, repository.id);
     let result = repository
@@ -5671,7 +5671,11 @@ pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, R
         ProtocolError::is_cancelled,
         "connecting to the remote",
     )? && let Ok(repository_service) = remote.repository().await
-        && let Ok(response) = repository_service.query(Some(repository.id), None).await
+        && let Some(response) = absent_unless::<_, _, RepositoryError>(
+            repository_service.query(Some(repository.id), None).await,
+            ProtocolError::is_cancelled,
+            "querying the remote repository",
+        )?
     {
         let _ = metadata_store_hash(repository.clone(), response.metadata).await;
         return Ok(response.metadata);
@@ -5683,8 +5687,8 @@ pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, R
 /// The default branch of `repository`, read from the local store or the remote.
 ///
 /// A refusal of the caller's credentials fails as that refusal, and a cancel while it waits for the
-/// connect as `Cancelled`: [`metadata_hash`] reports any other failure of its remote query as the
-/// local miss.
+/// connect or for the remote's query as `Cancelled`: [`metadata_hash`] reports any other failure
+/// of its remote query as the local miss.
 #[lore_macro::test_pub]
 pub(crate) async fn default_branch(
     repository: &Arc<RepositoryContext>,

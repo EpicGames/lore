@@ -40,6 +40,8 @@ use lore_revision::interface::LoreEventCallbackConfig;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_transport::test_util::held_protocol::HeldProtocol;
 use lore_transport::test_util::held_protocol::register_scheme;
+use lore_transport::test_util::revision_server::Reply;
+use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
@@ -1024,139 +1026,6 @@ async fn the_sweep_stops_revision_info_in_the_walk_of_a_moved_link() {
     sweep(root.path(), swept).await;
 }
 
-/// A revision server that answers the branch gets it receives in turns of three:
-/// `RESOURCE_EXHAUSTED`, then `UNAVAILABLE`, then the branch with no latest, from the first of
-/// `answered` on. A request is so answered after a throttle wait and a reconnect. It refuses every
-/// other request.
-struct ThrottlingThenDisconnecting {
-    answered: Arc<AtomicUsize>,
-}
-
-/// The status a [`ThrottlingThenDisconnecting`] refuses a request it doesn't serve with.
-fn not_served<T>() -> Result<T, tonic::Status> {
-    Err(tonic::Status::unimplemented("not served"))
-}
-
-#[tonic::async_trait]
-impl lore_proto::lore::revision::v1::revision_service_server::RevisionService
-    for ThrottlingThenDisconnecting
-{
-    async fn branch_create(
-        &self,
-        _: tonic::Request<lore_proto::lore::revision::v1::BranchCreateRequest>,
-    ) -> Result<tonic::Response<lore_proto::lore::revision::v1::BranchCreateResponse>, tonic::Status>
-    {
-        not_served()
-    }
-
-    async fn branch_delete(
-        &self,
-        _: tonic::Request<lore_proto::lore::revision::v1::BranchDeleteRequest>,
-    ) -> Result<tonic::Response<lore_proto::lore::revision::v1::BranchDeleteResponse>, tonic::Status>
-    {
-        not_served()
-    }
-
-    async fn branch_get(
-        &self,
-        _: tonic::Request<lore_proto::lore::revision::v1::BranchGetRequest>,
-    ) -> Result<tonic::Response<lore_proto::lore::revision::v1::BranchGetResponse>, tonic::Status>
-    {
-        match self.answered.fetch_add(1, Ordering::SeqCst) % 3 {
-            0 => Err(tonic::Status::resource_exhausted("slow down")),
-            1 => Err(tonic::Status::unavailable("going away")),
-            _ => Ok(tonic::Response::new(
-                lore_proto::lore::revision::v1::BranchGetResponse {
-                    branch: Some(Default::default()),
-                },
-            )),
-        }
-    }
-
-    type BranchListStream = tokio_stream::Empty<
-        Result<lore_proto::lore::revision::v1::BranchListResponse, tonic::Status>,
-    >;
-
-    async fn branch_list(
-        &self,
-        _: tonic::Request<lore_proto::lore::revision::v1::BranchListRequest>,
-    ) -> Result<tonic::Response<Self::BranchListStream>, tonic::Status> {
-        not_served()
-    }
-
-    async fn branch_push(
-        &self,
-        _: tonic::Request<lore_proto::lore::revision::v1::BranchPushRequest>,
-    ) -> Result<tonic::Response<lore_proto::lore::revision::v1::BranchPushResponse>, tonic::Status>
-    {
-        not_served()
-    }
-
-    async fn branch_metadata_get(
-        &self,
-        _: tonic::Request<lore_proto::lore::revision::v1::BranchMetadataGetRequest>,
-    ) -> Result<
-        tonic::Response<lore_proto::lore::revision::v1::BranchMetadataGetResponse>,
-        tonic::Status,
-    > {
-        not_served()
-    }
-
-    async fn branch_metadata_set(
-        &self,
-        _: tonic::Request<lore_proto::lore::revision::v1::BranchMetadataSetRequest>,
-    ) -> Result<
-        tonic::Response<lore_proto::lore::revision::v1::BranchMetadataSetResponse>,
-        tonic::Status,
-    > {
-        not_served()
-    }
-
-    async fn revision_list(
-        &self,
-        _: tonic::Request<lore_proto::lore::revision::v1::RevisionListRequest>,
-    ) -> Result<tonic::Response<lore_proto::lore::revision::v1::RevisionListResponse>, tonic::Status>
-    {
-        not_served()
-    }
-}
-
-/// A gRPC revision client over a [`ThrottlingThenDisconnecting`] served on a loopback listener for
-/// the rest of the test, which reconnects to it, and the server's count of answered branch gets.
-async fn throttling_then_disconnecting_revision()
--> (Arc<dyn lore_transport::Revision>, Arc<AtomicUsize>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind a loopback listener");
-    let address = listener.local_addr().expect("the listener's address");
-    let answered = Arc::new(AtomicUsize::new(0));
-    let server =
-        lore_proto::lore::revision::v1::revision_service_server::RevisionServiceServer::new(
-            ThrottlingThenDisconnecting {
-                answered: answered.clone(),
-            },
-        );
-    lore_base::lore_spawn!(
-        tonic::transport::Server::builder()
-            .add_service(server)
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-    );
-    let connection =
-        lore_transport::grpc::connect(std::sync::Weak::new(), &format!("http://{address}"), false)
-            .await
-            .expect("connect to the revision server");
-    let revision = lore_transport::grpc::revision_client(
-        connection,
-        &lore_transport::auth::AuthEndpoint::none(),
-        "",
-        Default::default(),
-        &Arc::new(lore_transport::SuppliedCredentials::default()),
-    )
-    .await
-    .expect("the revision client");
-    (revision, answered)
-}
-
 /// The sweep stops revision info of the latest in the wait after a throttled answer to its query of
 /// the branch's remote latest, and the process carries on after each stop. The reconnect after the
 /// disconnected answer that follows, to a remote that answers, connects at once and is not a wait.
@@ -1164,13 +1033,14 @@ async fn throttling_then_disconnecting_revision()
 async fn the_sweep_stops_revision_info_in_its_wait_after_a_throttled_answer() {
     let root = TempDir::new("lore-check-sweep-revision-info-resend-");
     instance_with_changes(root.path()).await;
-    let (revision, answered) = throttling_then_disconnecting_revision().await;
+    let server = ScriptedRevisionServer::new(Default::default());
+    let revision = server.revision().await;
     let protocol = HeldProtocol::holding_environment().serving_revision(move || revision.clone());
     protocol.release();
     name_the_remote(root.path(), Arc::new(protocol));
     let swept = Swept {
         call: |token, callback| {
-            answered.store(0, Ordering::SeqCst);
+            server.script_gets([Reply::Throttled, Reply::Disconnected, Reply::Answered]);
             online_revision_info(root.path(), token, "latest", callback)
         },
         events: RESOLVED_REVISION_INFO_EVENTS,

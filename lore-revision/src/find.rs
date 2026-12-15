@@ -1080,12 +1080,13 @@ async fn remote_page(
         lore_debug!("Query remote for revision state history");
     }
 
-    let response = match revision_protocol.revision_list(revision.into()).await {
-        Ok(response) => response,
-        Err(err) if err.is_cancelled() => {
-            return Err(err).forward_any::<FindError>("listing the remote revisions");
-        }
-        Err(_) => return Ok(None),
+    let Some(response) = absent_unless::<_, _, FindError>(
+        revision_protocol.revision_list(revision.into()).await,
+        ProtocolError::is_cancelled,
+        "listing the remote revisions",
+    )?
+    else {
+        return Ok(None);
     };
 
     lore_debug!("Got {} revisions", response.items.len(),);

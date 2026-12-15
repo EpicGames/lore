@@ -369,11 +369,11 @@ fn defers(left: &Line, right: &Line, passed: (usize, usize)) -> bool {
 
 /// Ask the remote for the page holding the cursor of each line the round asks for, take the
 /// answers, and cache the states the pages carry as [`find::cache_page_states`] describes. When
-/// both lines are asked, the right line's request runs as a task beside the left line's, which a
-/// walk that fails on the left line's page waits for, and is aborted if the walk is dropped. A
-/// round that asks for one line spawns nothing. A remote that cannot be reached stops every line
-/// asked for, and a page that does not continue its line fails the walk, as [`Line::extend`]
-/// describes.
+/// both lines are asked, the right line's request runs as a task beside the left line's, in the
+/// call's context, so its waits take the call's cancel; a walk that fails on the left line's page
+/// waits for it, and it is aborted if the walk is dropped. A round that asks for one line spawns
+/// nothing. A remote that cannot be reached stops every line asked for, and a page that does not
+/// continue its line fails the walk, as [`Line::extend`] describes.
 async fn ask_remote(
     repository: &Arc<RepositoryContext>,
     left: &mut Line,

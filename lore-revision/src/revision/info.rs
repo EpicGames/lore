@@ -210,10 +210,11 @@ pub struct InfoOptions {
 /// [`Connection::revision_unless_cancelled`](lore_transport::Connection::revision_unless_cancelled)),
 /// and from a lookup there that a cancel ends while it waits to be sent again, after the remote
 /// asked it to slow down, or while the connection to the remote reconnects, waiting for another
-/// call's reconnect or between its connect attempts. The store reads, which wait for the connection
-/// where they need the remote, the requests to the remote up to that point and a connect attempt in
-/// flight, which ends within 10 seconds, and the request sent again on the connection it makes
-/// finish first.
+/// reconnect or between its connect attempts. These finish first: the store reads, which wait for
+/// the connection where they need the remote; the requests to the remote up to that point; a
+/// connect attempt in flight, which ends within 10 seconds, and the request sent again on the
+/// connection it makes; and the update of the client after a reconnect, which waits for the
+/// requests in flight on that client.
 pub(crate) async fn info(
     repository: Arc<RepositoryContext>,
     options: InfoOptions,

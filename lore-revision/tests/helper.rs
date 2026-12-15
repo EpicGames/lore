@@ -755,6 +755,21 @@ pub fn setup_test_execution() -> std::sync::Arc<lore_revision::interface::Execut
     test_execution_with(lore_revision::interface::LoreGlobalArgs::default())
 }
 
+/// A client execution that `cancellation` cancels.
+#[allow(dead_code)]
+pub fn cancellable_test_execution(
+    cancellation: lore_revision::runtime::Cancellation,
+) -> std::sync::Arc<lore_revision::interface::ExecutionContext> {
+    std::sync::Arc::new(
+        lore_revision::interface::ExecutionContext::new_client_with_user_id(
+            lore_revision::interface::LoreGlobalArgs::default(),
+            lore_revision::relay::EventDispatcher::no_dispatch(),
+            "test-user".to_string(),
+        )
+        .with_cancellation(cancellation),
+    )
+}
+
 /// An execution whose global arguments are `args`.
 pub fn test_execution_with(
     args: lore_revision::interface::LoreGlobalArgs,

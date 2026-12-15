@@ -12466,19 +12466,20 @@ void lore_revision_amend_async(const struct lore_global_args_t *globals,
 // of the instance or of one of its stores, and while it waits for the connection to the remote to
 // be established, at the open of the instance or before a lookup of a revision or a branch on the
 // remote. It stops while a lookup on the remote waits to be sent again: after the remote asked it
-// to slow down, and while the connection to the remote reconnects, waiting for another call's
-// reconnect or between its connect attempts. It also stops before the next revision it walks back
-// through, the next round of the comparison of a branch's local and remote latest, or the next
-// change it reports. A connect the call waited for runs to its end without it, and a later call
-// takes the connection it established. A reconnect the call stops leaves the connection as it was,
-// and a later request on it that fails reconnects; one it waits for in another call goes on. The
-// reads of the stores, which wait for the connection where they need the remote, the requests to
-// the remote up to that point, a connect attempt of a reconnect in flight, which ends within 10
-// seconds, and the request sent again on the connection it makes, finish first, which bounds the
-// time from the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a local
-// store an earlier release created, which runs to its end. Events sent before the cancel are still
-// delivered. Apart from that connection, the call changes nothing a later call can observe, and
-// neither does a cancel.
+// to slow down, and while the connection to the remote reconnects, waiting for another reconnect
+// or between its connect attempts. It also stops before the next revision it walks back through,
+// the next round of the comparison of a branch's local and remote latest, or the next change it
+// reports. A connect the call waited for runs to its end without it, and a later call takes the
+// connection it established. A reconnect the call stops leaves the connection as it was, and a
+// later request on it that fails reconnects; one it waits for in another call goes on. The reads
+// of the stores, which wait for the connection where they need the remote, the requests to the
+// remote up to that point, a connect attempt of a reconnect in flight, which ends within 10
+// seconds, the request sent again on the connection it makes, and the other requests already under
+// way on the client the reconnect updates, which that update waits for, finish first, which bounds
+// the time from the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a
+// local store an earlier release created, which runs to its end. Events sent before the cancel are
+// still delivered. Apart from that connection, the call changes nothing a later call can observe,
+// and neither does a cancel.
 //
 // # Events
 //
@@ -12512,19 +12513,20 @@ int32_t lore_revision_info(const struct lore_global_args_t *globals,
 // of the instance or of one of its stores, and while it waits for the connection to the remote to
 // be established, at the open of the instance or before a lookup of a revision or a branch on the
 // remote. It stops while a lookup on the remote waits to be sent again: after the remote asked it
-// to slow down, and while the connection to the remote reconnects, waiting for another call's
-// reconnect or between its connect attempts. It also stops before the next revision it walks back
-// through, the next round of the comparison of a branch's local and remote latest, or the next
-// change it reports. A connect the call waited for runs to its end without it, and a later call
-// takes the connection it established. A reconnect the call stops leaves the connection as it was,
-// and a later request on it that fails reconnects; one it waits for in another call goes on. The
-// reads of the stores, which wait for the connection where they need the remote, the requests to
-// the remote up to that point, a connect attempt of a reconnect in flight, which ends within 10
-// seconds, and the request sent again on the connection it makes, finish first, which bounds the
-// time from the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a local
-// store an earlier release created, which runs to its end. Events sent before the cancel are still
-// delivered. Apart from that connection, the call changes nothing a later call can observe, and
-// neither does a cancel.
+// to slow down, and while the connection to the remote reconnects, waiting for another reconnect
+// or between its connect attempts. It also stops before the next revision it walks back through,
+// the next round of the comparison of a branch's local and remote latest, or the next change it
+// reports. A connect the call waited for runs to its end without it, and a later call takes the
+// connection it established. A reconnect the call stops leaves the connection as it was, and a
+// later request on it that fails reconnects; one it waits for in another call goes on. The reads
+// of the stores, which wait for the connection where they need the remote, the requests to the
+// remote up to that point, a connect attempt of a reconnect in flight, which ends within 10
+// seconds, the request sent again on the connection it makes, and the other requests already under
+// way on the client the reconnect updates, which that update waits for, finish first, which bounds
+// the time from the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a
+// local store an earlier release created, which runs to its end. Events sent before the cancel are
+// still delivered. Apart from that connection, the call changes nothing a later call can observe,
+// and neither does a cancel.
 //
 // # Events
 //

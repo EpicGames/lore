@@ -160,6 +160,65 @@ async fn a_connect_to_a_remote_that_never_answers_ends_as_disconnected() {
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 }
 
+/// A connect attempt whose caller's runtime shuts down goes on in its net-runtime task, whose
+/// timer that runtime does not hold: the remote's connection stays open past the shutdown, until
+/// the attempt ends at [`CONNECT_ATTEMPT_TIMEOUT`].
+#[test]
+fn a_connect_attempt_outlives_the_runtime_of_its_caller() {
+    let remote = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback listener");
+    let address = remote.local_addr().expect("the listener's address");
+    let caller = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("the caller's runtime");
+    caller.spawn(async move {
+        let _ = connect(std::sync::Weak::new(), &format!("https://{address}"), false).await;
+    });
+    remote
+        .set_nonblocking(true)
+        .expect("a nonblocking listener");
+    let accepting = std::sync::Mutex::new(None);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the test's runtime")
+        .block_on(crate::quic::storage_service::test_server::wait_until(
+            || {
+                let accepted = remote.accept().ok();
+                let reached = accepted.is_some();
+                *accepting.lock().expect("the accepted connection") = accepted;
+                reached
+            },
+            "the connect attempt reaches the remote",
+        ));
+    let (mut accepted, _) = accepting
+        .into_inner()
+        .expect("the accepted connection")
+        .expect("the connect attempt reaches the remote");
+    caller.shutdown_timeout(std::time::Duration::from_secs(1));
+
+    accepted
+        .set_nonblocking(false)
+        .expect("a blocking connection");
+    accepted
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .expect("a read timeout");
+    let mut received = [0u8; 4096];
+    let closed = loop {
+        match std::io::Read::read(&mut accepted, &mut received) {
+            Ok(0) => break true,
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => break true,
+            Err(_) => break false,
+        }
+    };
+    assert!(
+        !closed,
+        "the connect attempt ended with its caller's runtime"
+    );
+}
+
 /// Whether `sites` holds one wait, made in this crate's gRPC client.
 pub(crate) fn one_wait_in_the_grpc_client(
     sites: &[&'static std::panic::Location<'static>],
