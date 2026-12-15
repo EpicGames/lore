@@ -597,6 +597,70 @@ mod authorized_session {
             assert_eq!(matched, expected);
         }
     }
+
+    /// Starts a session on the connection `context` describes.
+    async fn start_session_on(
+        service: &StorageServiceV4,
+        context: &Arc<AttributeMap>,
+        repository: lore_revision::lore::RepositoryId,
+        token: &str,
+    ) -> Result<Vec<Bytes>, MessageHandleError> {
+        service
+            .run_request_handler(
+                context.clone(),
+                ParsedStorageRequestV4::AuthorizeStart {
+                    repository,
+                    correlation_id: "corr".to_string(),
+                    auth_token: token.as_bytes().to_vec(),
+                },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_connection_is_authorized_once_a_session_verifies_its_token() {
+        let service = authenticated_service().await;
+        let context = Arc::new(AttributeMap::default());
+        let repository = random::<lore_revision::lore::RepositoryId>();
+        assert!(!service.connection_authorized(&context));
+
+        let refused = start_session_on(&service, &context, repository, "not-a-token").await;
+        assert!(
+            matches!(refused, Err(MessageHandleError::AuthorizationFailure(_))),
+            "got {refused:?}"
+        );
+        assert!(!service.connection_authorized(&context));
+
+        let token = signed_token(&[&format!("urc-{repository}")], &["read"]);
+        start_session_on(&service, &context, repository, &token)
+            .await
+            .expect("a verified token starts a session");
+        assert!(service.connection_authorized(&context));
+    }
+
+    #[tokio::test]
+    async fn a_connection_stays_unauthorized_when_its_verified_token_is_denied_access() {
+        let service = authenticated_service().await;
+        let context = Arc::new(AttributeMap::default());
+        let token = signed_token(&["urc-somewhere-else"], &["read"]);
+
+        let refused = start_session_on(&service, &context, random(), &token).await;
+        assert!(
+            matches!(refused, Err(MessageHandleError::AuthorizationFailure(_))),
+            "got {refused:?}"
+        );
+
+        assert!(!service.connection_authorized(&context));
+    }
+
+    #[tokio::test]
+    async fn every_connection_is_authorized_without_a_token_verifier() {
+        let (immutable_store, mutable_store, _execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let service = make_service(immutable_store, mutable_store);
+
+        assert!(service.connection_authorized(&AttributeMap::default()));
+    }
 }
 
 /// Without a verifier the session still stores the allow-all grants, so a

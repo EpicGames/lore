@@ -28,6 +28,19 @@ use crate::protocol::storage::messages::MessageParseError;
 use crate::protocol::storage::messages::Response;
 use crate::util::get_user_id_from_token;
 
+/// Marks a connection on which a verified token has been granted access to a repository.
+pub struct TokenVerified;
+
+/// Whether a connection of a storage service has passed its authorization: always without a token
+/// verifier, which leaves no authorization step, and otherwise once a verified token has been
+/// granted access to a repository on it.
+pub fn connection_authorized(
+    token_verification: &TokenVerification,
+    context: &AttributeMap,
+) -> bool {
+    token_verification.verifier().is_none() || context.get::<TokenVerified>().is_some()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Connect {
     pub repository: RepositoryId,
@@ -121,6 +134,7 @@ impl Message for Connect {
                     // check (copy's source) can rebuild a `VerifiedToken`.
                     context.insert(RawToken(auth_token.clone()));
                     context.insert(authorization.clone());
+                    context.insert(TokenVerified);
                     if let Some(span) = context.get::<tracing::Span>() {
                         span.record(USER_ID, get_user_id_from_token(Some(authorization)));
                     }

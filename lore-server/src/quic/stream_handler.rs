@@ -13,8 +13,11 @@ use lore_base::lore_spawn_core;
 use lore_base::lore_spawn_net;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::runtime::execution_context;
+use lore_transport::quic::HELD_OVER_CAP_CLOSE_CODE;
 use lore_transport::quic::QuicServiceError;
+use lore_transport::quic::chunking::ChunkRefusal;
 use lore_transport::quic::chunking::ChunkingMetric;
+use lore_transport::quic::chunking::Held;
 use lore_transport::quic::chunking::ParallelChunking;
 use lore_transport::quic::command_header::CommandHeader;
 use lore_transport::quic::frame_queue::FrameChunks;
@@ -25,6 +28,7 @@ use quinn::RecvStream;
 use quinn::SendStream;
 use quinn::VarInt;
 use quinn::WriteError;
+use thiserror::Error;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
@@ -135,6 +139,76 @@ pub struct AdmissionLimits {
     pub slow_send_threshold: Option<Duration>,
 }
 
+/// The default cap of `[server.quic]` on what a stream may hold that is not yet framed into
+/// messages, while its connection is not authorized.
+pub const DEFAULT_UNAUTHORIZED_STREAM_HELD: Held = Held {
+    bytes: 10 << 20,
+    chunks: 1 << 10,
+};
+
+/// The default cap of `[server.quic]` on what a stream may hold that is not yet framed into
+/// messages, once its connection is authorized.
+pub const DEFAULT_AUTHORIZED_STREAM_HELD: Held = Held {
+    bytes: 50 << 20,
+    chunks: 1 << 14,
+};
+
+/// The bytes each chunk of a whole message is taken to carry at least, for the minimum of a held
+/// chunks cap. A STREAM frame that fills a datagram of the smallest size QUIC allows, 1200 bytes,
+/// carries more.
+#[lore_macro::test_pub]
+const MIN_CHUNK_BYTES: u64 = 1024;
+
+/// Caps on the bytes and chunks a stream's assembler holds that are not yet framed into messages.
+/// The server closes the connection of a stream over its cap.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct HeldLimits {
+    /// The cap while the connection is not authorized.
+    pub unauthorized: Held,
+    /// The cap once the connection is authorized.
+    pub authorized: Held,
+}
+
+/// A held bytes or held chunks cap below its minimum.
+#[derive(Debug, Error, PartialEq)]
+pub enum HeldLimitTooLow {
+    #[error("a stream held bytes cap of {limit} is below its minimum of {minimum}")]
+    Bytes { limit: u64, minimum: u64 },
+    #[error("a stream held chunks cap of {limit} is below its minimum of {minimum}")]
+    Chunks { limit: u64, minimum: u64 },
+}
+
+impl HeldLimits {
+    /// The cap of a stream whose connection is `authorized`.
+    pub fn cap(self, authorized: bool) -> Held {
+        if authorized {
+            self.authorized
+        } else {
+            self.unauthorized
+        }
+    }
+
+    /// Returns the caps, or the first that is too low: an unauthorized cap below one whole
+    /// message of `whole_message` bytes, the header and largest payload, in chunks of
+    /// [`MIN_CHUNK_BYTES`], or an authorized cap below its unauthorized cap.
+    pub fn checked(self, whole_message: u64) -> Result<Self, HeldLimitTooLow> {
+        let bytes =
+            |limit, minimum| (limit < minimum).then_some(HeldLimitTooLow::Bytes { limit, minimum });
+        let chunks = |limit, minimum| {
+            (limit < minimum).then_some(HeldLimitTooLow::Chunks { limit, minimum })
+        };
+        let (unauthorized, authorized) = (self.unauthorized, self.authorized);
+        match bytes(unauthorized.bytes, whole_message)
+            .or_else(|| bytes(authorized.bytes, unauthorized.bytes))
+            .or_else(|| chunks(unauthorized.chunks, whole_message.div_ceil(MIN_CHUNK_BYTES)))
+            .or_else(|| chunks(authorized.chunks, unauthorized.chunks))
+        {
+            Some(error) => Err(error),
+            None => Ok(self),
+        }
+    }
+}
+
 pub struct StreamHandler<ServiceType>
 where
     ServiceType: QuicService,
@@ -155,6 +229,8 @@ where
     /// short request deadline wins over the permit budget.
     permit_acquire_timeout: Duration,
     slow_send_threshold: Option<Duration>,
+    /// Unset, a stream's assembler holds what it is sent without a cap.
+    held_limits: Option<HeldLimits>,
 
     service_metrics: async_channel::Sender<ServiceMetricEvent>,
     stream_metrics: async_channel::Sender<StreamMetricEvent>,
@@ -193,8 +269,43 @@ where
                 .unwrap_or(DEFAULT_PERMIT_ACQUIRE_TIMEOUT)
                 .min(handler_duration_timeout),
             slow_send_threshold: limits.slow_send_threshold,
+            held_limits: None,
             service_metrics,
             stream_metrics,
+        }
+    }
+
+    /// Caps the bytes and chunks each stream holds that are not yet framed into messages at
+    /// `limits`. Without it, a stream holds what it is sent without a cap.
+    pub fn with_held_limits(mut self, limits: HeldLimits) -> Self {
+        self.held_limits = Some(limits);
+        self
+    }
+
+    /// Whether the connection passed the service's authorization, or presented a verified client
+    /// certificate.
+    fn connection_authorized(&self) -> bool {
+        self.service.connection_authorized(&self.context)
+            || self
+                .context
+                .get::<QuinnConnection>()
+                .is_some_and(|connection| connection.0.peer_identity().is_some())
+    }
+
+    /// Closes the connection of a stream holding `held`, over its cap of `cap`.
+    fn close_over_held_cap(&self, held: Held, cap: Held, metrics: &StreamMetricSender) {
+        warn!(
+            held_bytes = held.bytes,
+            held_bytes_cap = cap.bytes,
+            held_chunks = held.chunks,
+            held_chunks_cap = cap.chunks,
+            "Stream held more than its cap, closing the connection"
+        );
+        metrics.held_over_cap();
+        if let Some(connection) = self.context.get::<QuinnConnection>() {
+            connection
+                .0
+                .close(VarInt::from_u32(HELD_OVER_CAP_CLOSE_CODE), b"held over cap");
         }
     }
 
@@ -725,6 +836,7 @@ where
         };
         // Kept across the loop so a chunk carrying several requests costs no allocation.
         let mut messages = Vec::new();
+        let mut authorized = false;
 
         loop {
             // quinn's reads never use tokio's budget, and neither does handing a request to its
@@ -747,12 +859,32 @@ where
                 break;
             };
 
-            chunk_resolver
-                .resolve_into(chunk, &mut messages)
-                .map_err(|command_header| {
-                    warn!(?command_header, "Bad header");
-                    StreamHandlerError::BadHeader(command_header)
-                })?;
+            let resolved = match self.held_limits {
+                None => chunk_resolver.resolve_into(chunk, &mut messages),
+                Some(limits) => {
+                    match chunk_resolver.resolve_capped_into(
+                        chunk,
+                        limits.cap(authorized),
+                        &mut messages,
+                    ) {
+                        Ok(()) => Ok(()),
+                        Err(ChunkRefusal::BadHeader(command_header)) => Err(command_header),
+                        Err(ChunkRefusal::HeldOverCap(held)) => {
+                            authorized = authorized || self.connection_authorized();
+                            let cap = limits.cap(authorized);
+                            if held.exceeds(cap) {
+                                self.close_over_held_cap(held, cap, &stream_metrics);
+                                return Ok(());
+                            }
+                            Ok(())
+                        }
+                    }
+                }
+            };
+            resolved.map_err(|command_header| {
+                warn!(?command_header, "Bad header");
+                StreamHandlerError::BadHeader(command_header)
+            })?;
 
             for message in messages.drain(..) {
                 // A request cannot report an error.

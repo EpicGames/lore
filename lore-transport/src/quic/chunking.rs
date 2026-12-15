@@ -23,6 +23,32 @@ pub struct QuicMessage {
     pub header_at: Option<Instant>,
 }
 
+/// Bytes and chunks a [`ParallelChunking`] holds that are not yet framed into messages, or a cap
+/// on them. A held chunk keeps alive the whole buffer it was received in, so the chunks bound the
+/// memory held where the bytes do not.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Held {
+    pub bytes: u64,
+    pub chunks: u64,
+}
+
+impl Held {
+    /// Whether the bytes or the chunks are over their cap in `cap`.
+    pub fn exceeds(self, cap: Held) -> bool {
+        self.bytes > cap.bytes || self.chunks > cap.chunks
+    }
+}
+
+/// Why [`ParallelChunking::resolve_capped_into`] refused a chunk.
+#[derive(Debug)]
+pub enum ChunkRefusal {
+    /// A header naming a payload larger than the maximum chunk size, or bytes at an offset
+    /// already framed past. Carries the offending header, or the default header for the latter.
+    BadHeader(CommandHeader),
+    /// What was held once the chunk was taken, which exceeds the cap.
+    HeldOverCap(Held),
+}
+
 pub enum ChunkingMetric {
     Stall(Duration),
     PendingChunks(usize),
@@ -808,6 +834,10 @@ pub struct ParallelChunking {
     /// Ordered by start offset. The last boundary is always open, so every byte the peer can
     /// still send belongs to one of these.
     pending_boundaries: Vec<PendingBoundary>,
+
+    /// Bytes taken from chunks and not yet handed on in a message, and the chunks in the queues
+    /// of every boundary.
+    held: Held,
 }
 
 impl ParallelChunking {
@@ -826,6 +856,7 @@ impl ParallelChunking {
             stall_start: Instant::now(),
             arrived: None,
             pending_boundaries: vec![PendingBoundary::open_at(0)],
+            held: Held::default(),
         }
     }
 
@@ -863,7 +894,10 @@ impl ParallelChunking {
 
             if self.pending_boundaries[index].header.is_none() {
                 let header_size = self.header_size;
-                self.pending_boundaries[index].absorb_queued_header_bytes(header_size);
+                let boundary = &mut self.pending_boundaries[index];
+                let queued = boundary.pending_chunks.len();
+                boundary.absorb_queued_header_bytes(header_size);
+                self.held.chunks -= (queued - boundary.pending_chunks.len()) as u64;
 
                 if self.pending_boundaries[index].header_bytes.len() < header_size {
                     index += 1;
@@ -885,10 +919,32 @@ impl ParallelChunking {
         Ok(())
     }
 
+    /// As [`Self::resolve_into`], returning [`ChunkRefusal::HeldOverCap`] when what is held once
+    /// the chunk is taken exceeds `held_cap`.
+    ///
+    /// The cap is checked after the chunk is framed, so what is framed into messages never counts
+    /// against it, and a message received in part counts while it is held. A refused chunk is
+    /// taken all the same, messages it completes are appended whether or not it is refused, and
+    /// the assembler stays consistent: a caller may resume with a higher cap.
+    pub fn resolve_capped_into(
+        &mut self,
+        new_chunk: Chunk,
+        held_cap: Held,
+        messages: &mut Vec<QuicMessage>,
+    ) -> Result<(), ChunkRefusal> {
+        self.resolve_into(new_chunk, messages)
+            .map_err(ChunkRefusal::BadHeader)?;
+        if self.held.exceeds(held_cap) {
+            return Err(ChunkRefusal::HeldOverCap(self.held));
+        }
+        Ok(())
+    }
+
     /// Hands a chunk's bytes to the boundaries that own them, splitting it where it crosses a
     /// framed message's end.
     fn distribute_chunk(&mut self, mut new_chunk: Chunk) -> Result<(), CommandHeader> {
         let header_size = self.header_size;
+        self.held.bytes += new_chunk.bytes.len() as u64;
 
         while !new_chunk.bytes.is_empty() {
             let Some(index) = self.boundary_for_offset(new_chunk.offset) else {
@@ -929,10 +985,12 @@ impl ParallelChunking {
                         offset: new_chunk.offset,
                         bytes: head,
                     });
+                    self.held.chunks += 1;
                     new_chunk.offset = end;
                 }
                 _ => {
                     boundary.push_chunk(new_chunk);
+                    self.held.chunks += 1;
                     break;
                 }
             }
@@ -983,10 +1041,13 @@ impl ParallelChunking {
         // Only the open boundary has an unframed header, and it is always the last, so the next
         // message starts where this one ends.
         debug_assert_eq!(index + 1, self.pending_boundaries.len());
-        let end = self.pending_boundaries[index]
+        let boundary = &mut self.pending_boundaries[index];
+        let end = boundary
             .end_offset_exclusive(self.header_size)
             .expect("the header was just framed");
-        let surplus = self.pending_boundaries[index].split_off_surplus(end);
+        let queued = boundary.pending_chunks.len();
+        let surplus = boundary.split_off_surplus(end);
+        self.held.chunks += (boundary.pending_chunks.len() + surplus.len() - queued) as u64;
 
         self.pending_boundaries
             .insert(index + 1, PendingBoundary::open_at(end));
@@ -1008,6 +1069,7 @@ impl ParallelChunking {
         let payload_size = payload_size(&header);
 
         if payload_size == 0 {
+            self.held.bytes -= self.header_size as u64;
             let boundary = self.pending_boundaries.remove(index);
             return Some(QuicMessage {
                 header,
@@ -1019,6 +1081,8 @@ impl ParallelChunking {
         if !self.pending_boundaries[index].holds_whole_payload(payload_size) {
             return None;
         }
+        self.held.bytes -= self.header_size as u64 + payload_size;
+        self.held.chunks -= self.pending_boundaries[index].pending_chunks.len() as u64;
         let payload = self.pending_boundaries[index].take_payload(payload_size as usize);
         let boundary = self.pending_boundaries.remove(index);
 

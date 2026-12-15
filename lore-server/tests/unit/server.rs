@@ -680,3 +680,132 @@ mod store_limit_narrowing {
         assert_eq!(query_limit(&zero), Some(100));
     }
 }
+
+mod stream_held_limits {
+    use lore_server::quic::stream_handler::DEFAULT_AUTHORIZED_STREAM_HELD;
+    use lore_server::quic::stream_handler::DEFAULT_UNAUTHORIZED_STREAM_HELD;
+    use lore_server::quic::stream_handler::HeldLimitTooLow;
+    use lore_server::quic::stream_handler::HeldLimits;
+    use lore_server::quic::stream_handler::MIN_CHUNK_BYTES;
+    use lore_server::server::PUBLIC_WHOLE_MESSAGE;
+    use lore_server::server::stream_held_limits;
+    use lore_server::settings::QuicSettings;
+    use lore_transport::quic::chunking::Held;
+
+    /// One [`PUBLIC_WHOLE_MESSAGE`] in chunks of [`MIN_CHUNK_BYTES`].
+    const WHOLE_MESSAGE_CHUNKS: u64 = (PUBLIC_WHOLE_MESSAGE as u64).div_ceil(MIN_CHUNK_BYTES);
+
+    const LOWEST: Held = Held {
+        bytes: PUBLIC_WHOLE_MESSAGE as u64,
+        chunks: WHOLE_MESSAGE_CHUNKS,
+    };
+
+    fn settings(unauthorized: Held, authorized: Held) -> QuicSettings {
+        toml::from_str(&format!(
+            "host = \"0.0.0.0\"\nport = 41337\n\
+             unauthorized_stream_held_bytes_limit = {}\n\
+             authorized_stream_held_bytes_limit = {}\n\
+             unauthorized_stream_held_chunks_limit = {}\n\
+             authorized_stream_held_chunks_limit = {}",
+            unauthorized.bytes, authorized.bytes, unauthorized.chunks, authorized.chunks
+        ))
+        .expect("[server.quic] should deserialize")
+    }
+
+    #[test]
+    fn the_default_caps_are_accepted() {
+        let quic: QuicSettings = toml::from_str("host = \"0.0.0.0\"\nport = 41337")
+            .expect("[server.quic] should deserialize");
+
+        assert_eq!(
+            stream_held_limits(&quic),
+            Ok(HeldLimits {
+                unauthorized: DEFAULT_UNAUTHORIZED_STREAM_HELD,
+                authorized: DEFAULT_AUTHORIZED_STREAM_HELD,
+            })
+        );
+    }
+
+    #[test]
+    fn caps_of_one_whole_message_are_accepted() {
+        assert_eq!(
+            stream_held_limits(&settings(LOWEST, LOWEST)),
+            Ok(HeldLimits {
+                unauthorized: LOWEST,
+                authorized: LOWEST,
+            })
+        );
+    }
+
+    #[test]
+    fn an_unauthorized_bytes_cap_below_one_whole_message_is_refused() {
+        let below = Held {
+            bytes: LOWEST.bytes - 1,
+            ..LOWEST
+        };
+
+        assert_eq!(
+            stream_held_limits(&settings(below, LOWEST)),
+            Err(HeldLimitTooLow::Bytes {
+                limit: below.bytes,
+                minimum: LOWEST.bytes,
+            })
+        );
+    }
+
+    #[test]
+    fn an_authorized_bytes_cap_below_the_unauthorized_cap_is_refused() {
+        let unauthorized = Held {
+            bytes: LOWEST.bytes + 2,
+            ..LOWEST
+        };
+        let authorized = Held {
+            bytes: LOWEST.bytes + 1,
+            ..LOWEST
+        };
+
+        assert_eq!(
+            stream_held_limits(&settings(unauthorized, authorized)),
+            Err(HeldLimitTooLow::Bytes {
+                limit: authorized.bytes,
+                minimum: unauthorized.bytes,
+            })
+        );
+    }
+
+    #[test]
+    fn an_unauthorized_chunks_cap_below_one_whole_message_is_refused() {
+        let below = Held {
+            chunks: LOWEST.chunks - 1,
+            ..LOWEST
+        };
+
+        assert_eq!(
+            stream_held_limits(&settings(below, LOWEST)),
+            Err(HeldLimitTooLow::Chunks {
+                limit: below.chunks,
+                minimum: LOWEST.chunks,
+            })
+        );
+    }
+
+    #[test]
+    fn an_authorized_chunks_cap_below_the_unauthorized_cap_is_refused() {
+        let unauthorized = Held {
+            chunks: LOWEST.chunks + 2,
+            ..LOWEST
+        };
+        let authorized = Held {
+            chunks: LOWEST.chunks + 1,
+            ..LOWEST
+        };
+
+        assert_eq!(
+            stream_held_limits(&settings(unauthorized, authorized)),
+            Err(HeldLimitTooLow::Chunks {
+                limit: authorized.chunks,
+                minimum: unauthorized.chunks,
+            })
+        );
+    }
+}

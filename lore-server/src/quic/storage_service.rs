@@ -36,6 +36,7 @@ use crate::correlation::CorrelationId;
 use crate::protocol::attribute_map::AttributeMap;
 use crate::protocol::attribute_map::ConnectionId;
 use crate::protocol::client_identify::UserAgentValue;
+use crate::protocol::storage::connect::connection_authorized;
 use crate::protocol::storage::connect::connection_permits;
 use crate::protocol::storage::messages::LoreResponse;
 use crate::protocol::storage::messages::Message;
@@ -594,6 +595,10 @@ impl QuicService for StorageService {
 
     fn max_chunk_size(&self) -> usize {
         MAX_CHUNK_SIZE
+    }
+
+    fn connection_authorized(&self, context: &AttributeMap) -> bool {
+        connection_authorized(&self.token_verification, context)
     }
 
     fn build_request_span(

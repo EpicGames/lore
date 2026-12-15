@@ -39,6 +39,10 @@ pub type QuicErrorStatus = u32;
 
 pub const RESERVED_ERROR_CODE_START: u32 = 200;
 
+/// The application close code of a connection the server closed because one of its streams held
+/// more bytes or chunks not yet framed into messages than the stream's cap allows.
+pub const HELD_OVER_CAP_CLOSE_CODE: u32 = 1;
+
 /// These are the error status that a service can return.
 /// Service-agnostic errors can occur (such as failing to read bytes) surfaced
 /// by the server scaffolding, and some errors might be raised by the service

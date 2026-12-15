@@ -171,6 +171,12 @@ Compare to: revert.
 
 Also see: conflict.
 
+### Chunk (stream)
+
+A piece of a QUIC stream's data as the server reads it, about one per STREAM frame received. The server caps the chunks a stream holds that are not yet framed into messages.
+
+Compare to: fragment, chunking.
+
 ### Chunking
 
 Splitting a file into a sequence of smaller fragments, each addressed independently, so an edit re-stores only the affected fragments and any byte range can be read without materializing the whole file. Lore supports content-defined and fixed-size chunking.

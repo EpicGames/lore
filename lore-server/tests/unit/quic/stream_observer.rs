@@ -131,6 +131,9 @@ fn finished_peaks(event: &StreamMetricEvent) -> FinishedPeaks {
         StreamMetricEvent::ChunkStall(stall) => {
             panic!("expected a finished report, got a stall of {stall:?}")
         }
+        StreamMetricEvent::HeldOverCap => {
+            panic!("expected a finished report, got a held cap report")
+        }
     }
 }
 
@@ -138,6 +141,9 @@ fn stall_duration(event: &StreamMetricEvent) -> Duration {
     match event {
         StreamMetricEvent::ChunkStall(stall) => *stall,
         StreamMetricEvent::Finished { .. } => panic!("expected a stall, got a finished report"),
+        StreamMetricEvent::HeldOverCap => {
+            panic!("expected a stall, got a held cap report")
+        }
     }
 }
 

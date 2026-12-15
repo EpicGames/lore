@@ -40,9 +40,11 @@ use lore_server::quic::tests::TEST_PROTOCOL_V4;
 use lore_server::quic::tests::TestHandlerFactory;
 use lore_server::quic::tests::server_certs;
 use lore_server::quic::tests::test_data_path;
+use lore_transport::quic::HELD_OVER_CAP_CLOSE_CODE;
 use lore_transport::quic::QuicErrorStatus;
 use lore_transport::quic::QuicOpCode;
 use lore_transport::quic::QuicServiceError;
+use lore_transport::quic::chunking::Held;
 use lore_transport::quic::client::CertificateSettings;
 use lore_transport::quic::client::ClientCerts;
 use lore_transport::quic::client::CongestionAlgorithm;
@@ -132,20 +134,31 @@ async fn serve_and_connect(
     factory: Box<dyn StreamHandlerFactory>,
     protocol: &'static str,
 ) -> Harness {
-    serve_and_connect_with_window(factory, protocol, None).await
+    serve_and_connect_with_window(factory, protocol, None, None).await
 }
 
 /// Serves and connects as the harness does, with the client granting each stream `stream_window`
 /// bytes of credit when set, so that a response larger than it stalls the server's writer until
-/// the client reads.
+/// the client reads, and with the server verifying client certificates and the client presenting
+/// `client_cert`, its certificate and key paths, when set.
 async fn serve_and_connect_with_window(
     factory: Box<dyn StreamHandlerFactory>,
     protocol: &'static str,
     stream_window: Option<u32>,
+    client_cert: Option<(PathBuf, PathBuf)>,
 ) -> Harness {
     let (builder, server_addr) = config_on_loopback_socket();
 
-    let (cert_path, key_path, _) = server_certs().expect("Bad cert paths");
+    let (cert_path, key_path, ca_cert) = server_certs().expect("Bad cert paths");
+    let builder = if client_cert.is_some() {
+        builder
+            .cert_chain(Some(ca_cert.clone()))
+            .client_cert_verifier(
+                build_cert_verifier(ca_cert).expect("Failed client cert verifier"),
+            )
+    } else {
+        builder
+    };
     let server = QuinnServer::start(
         builder
             .cert_file(cert_path)
@@ -156,10 +169,19 @@ async fn serve_and_connect_with_window(
     )
     .expect("Failed Quinn server start");
 
-    let mut crypto_config = rustls::ClientConfig::builder()
+    let crypto_builder = rustls::ClientConfig::builder()
         .dangerous()
-        .with_custom_certificate_verifier(insecure_client_auth::SkipServerVerification::new())
-        .with_no_client_auth();
+        .with_custom_certificate_verifier(insecure_client_auth::SkipServerVerification::new());
+    let mut crypto_config = if let Some((cert, key)) = client_cert {
+        crypto_builder
+            .with_client_auth_cert(
+                lore_transport::tls::load_certs(cert).expect("Bad client cert"),
+                lore_transport::tls::load_private_key(key).expect("Bad client key"),
+            )
+            .expect("Failed client auth config")
+    } else {
+        crypto_builder.with_no_client_auth()
+    };
     crypto_config.alpn_protocols = vec![protocol.as_bytes().into()];
 
     let mut client_config = ClientConfig::new(Arc::new(
@@ -235,7 +257,12 @@ enum MockBehaviour {
     Delay,
     /// Record the request's command ID in [`HANDLED_MARKS`], then answer.
     Mark(u32),
+    /// Authorize the connection, then answer.
+    Authorize,
 }
+
+/// Marks a connection a [`MockBehaviour::Authorize`] request authorized.
+struct MockAuthorized;
 
 impl MockBehaviour {
     fn opcode(self) -> QuicOpCode {
@@ -246,6 +273,7 @@ impl MockBehaviour {
             MockBehaviour::Large => 4,
             MockBehaviour::Delay => 5,
             MockBehaviour::Mark(_) => 6,
+            MockBehaviour::Authorize => 7,
         }
     }
 
@@ -257,6 +285,7 @@ impl MockBehaviour {
             MockBehaviour::Large,
             MockBehaviour::Delay,
             MockBehaviour::Mark(0),
+            MockBehaviour::Authorize,
         ]
         .into_iter()
         .find(|behaviour| behaviour.opcode() == opcode)
@@ -346,10 +375,14 @@ impl QuicService for MockService {
 
     async fn run_request_handler(
         &self,
-        _context: Arc<AttributeMap>,
+        context: Arc<AttributeMap>,
         request: MockBehaviour,
     ) -> Result<Vec<Bytes>, MockError> {
         match request {
+            MockBehaviour::Authorize => {
+                context.insert(MockAuthorized);
+                Ok(vec![Bytes::new()])
+            }
             MockBehaviour::Block => {
                 tokio::time::sleep(BLOCKING_HANDLER_SLEEP).await;
                 Ok(vec![Bytes::new()])
@@ -386,6 +419,10 @@ impl QuicService for MockService {
 
     fn max_chunk_size(&self) -> usize {
         MOCK_MAX_CHUNK
+    }
+
+    fn connection_authorized(&self, context: &AttributeMap) -> bool {
+        context.get::<MockAuthorized>().is_some()
     }
 
     fn build_request_span(
@@ -427,15 +464,25 @@ impl SingleServiceFactory {
         make_service: fn() -> ServiceType,
         limits: AdmissionLimits,
     ) -> Self {
+        Self::serving(protocol, make_service, limits, None)
+    }
+
+    /// As [`Self::new`], with each stream's held bytes and chunks capped at `held_limits` when set.
+    fn serving<ServiceType: QuicService + 'static>(
+        protocol: &'static str,
+        make_service: fn() -> ServiceType,
+        limits: AdmissionLimits,
+        held_limits: Option<HeldLimits>,
+    ) -> Self {
         let mut service_store = ServiceStore::default();
         service_store.add_service(
             protocol,
             Box::new(move |context: Arc<AttributeMap>| {
-                Box::new(StreamHandler::new(
-                    Arc::new(make_service()),
-                    context,
-                    limits,
-                )) as Box<dyn StreamDataHandler>
+                let handler = StreamHandler::new(Arc::new(make_service()), context, limits);
+                Box::new(match held_limits {
+                    Some(held_limits) => handler.with_held_limits(held_limits),
+                    None => handler,
+                }) as Box<dyn StreamDataHandler>
             }) as StreamDataHandlerBuilder,
         );
         Self { service_store }
@@ -1936,6 +1983,7 @@ mod write_responses {
             )),
             MOCK_PROTOCOL,
             Some(STALLING_WINDOW),
+            None,
         )
         .await;
         request(&mut harness.send, MockBehaviour::Large, stall_id).await;
@@ -2006,6 +2054,7 @@ mod write_responses {
                 )),
                 MOCK_PROTOCOL,
                 Some(STALLING_WINDOW),
+                None,
             )
             .await;
 
@@ -2380,4 +2429,251 @@ mod handle_stream {
             })
             .await;
     }
+}
+
+/// Byte caps below one [`MOCK_MAX_CHUNK`] message, so that a part of one passes them.
+const TEST_HELD_BYTES_LIMITS: HeldLimits = HeldLimits {
+    unauthorized: Held {
+        bytes: 256,
+        chunks: u64::MAX,
+    },
+    authorized: Held {
+        bytes: 2048,
+        chunks: u64::MAX,
+    },
+};
+
+/// Chunk caps that a part of one [`MOCK_MAX_CHUNK`] message, sent one byte per chunk, passes.
+const TEST_HELD_CHUNKS_LIMITS: HeldLimits = HeldLimits {
+    unauthorized: Held {
+        bytes: u64::MAX,
+        chunks: 4,
+    },
+    authorized: Held {
+        bytes: u64::MAX,
+        chunks: 16,
+    },
+};
+
+/// Serves [`MockService`] with `held_limits`, or without held caps when unset, and opens a client
+/// stream to it, the client presenting `client_cert` when set as [`serve_and_connect_with_window`]
+/// does.
+async fn serve_with_held_limits(
+    held_limits: Option<HeldLimits>,
+    client_cert: Option<(PathBuf, PathBuf)>,
+) -> Harness {
+    serve_and_connect_with_window(
+        Box::new(SingleServiceFactory::serving(
+            MOCK_PROTOCOL,
+            || MockService,
+            test_limits(),
+            held_limits,
+        )),
+        MOCK_PROTOCOL,
+        None,
+        client_cert,
+    )
+    .await
+}
+
+/// Writes `bytes` to `send` and flushes it.
+async fn send_bytes(send: &mut SendStream, bytes: &[u8]) {
+    send.write_all(bytes).await.expect("Failed to write");
+    send.flush().await.expect("Failed flush");
+}
+
+/// Writes `bytes` to `send` and waits until the client has sent them, so that they travel in a
+/// STREAM frame of their own and the server reads them as a chunk of their own.
+async fn send_chunk(connection: &quinn::Connection, send: &mut SendStream, bytes: &[u8]) {
+    let frames_sent = connection.stats().frame_tx.stream;
+    send_bytes(send, bytes).await;
+    tokio::time::timeout(LOOPBACK_BUDGET, async {
+        while connection.stats().frame_tx.stream == frames_sent {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("The client did not send the chunk in time");
+}
+
+/// Writes the header of a request with a payload of `payload_size` bytes, which the request's
+/// stream then holds as it arrives.
+async fn send_request_header(send: &mut SendStream, payload_size: usize) {
+    send_bytes(
+        send,
+        &CommandHeader::new(MockBehaviour::Echo.opcode(), 1, payload_size).to_bytes(),
+    )
+    .await;
+}
+
+/// Has the server answer a request on the stream, so that the server reads the stream unordered
+/// before the chunks under test arrive. quinn merges the contiguous frames a stream holds when its
+/// first unordered read starts.
+async fn start_reading(send: &mut SendStream, recv: &mut RecvStream) {
+    request(send, MockBehaviour::Echo, 1).await;
+    assert!(!response(recv).await.error);
+}
+
+/// Writes the header of a request with a payload of [`MOCK_MAX_CHUNK`] bytes as [`send_chunk`]
+/// writes a chunk, so that the payload bytes after it travel in frames of their own.
+async fn send_request_header_chunk(connection: &quinn::Connection, send: &mut SendStream) {
+    send_chunk(
+        connection,
+        send,
+        &CommandHeader::new(MockBehaviour::Echo.opcode(), 1, MOCK_MAX_CHUNK).to_bytes(),
+    )
+    .await;
+}
+
+/// Asserts that the connection still answers a request, on a stream of its own.
+async fn assert_connection_answers(harness: &Harness) {
+    let (mut send, mut recv) = harness.open_stream().await;
+    request(&mut send, MockBehaviour::Echo, 2).await;
+    let header = tokio::time::timeout(LOOPBACK_BUDGET, response(&mut recv))
+        .await
+        .expect("The connection did not answer in time");
+    assert!(!header.error, "got: {header:?}");
+}
+
+/// Asserts that the server closes the connection with [`HELD_OVER_CAP_CLOSE_CODE`].
+async fn assert_closed_over_held_cap(connection: &quinn::Connection) {
+    let closed = tokio::time::timeout(LOOPBACK_BUDGET, connection.closed())
+        .await
+        .expect("The connection was not closed in time");
+    let ConnectionError::ApplicationClosed(close) = closed else {
+        panic!("expected an application close, got: {closed:?}");
+    };
+    assert_eq!(close.error_code, VarInt::from_u32(HELD_OVER_CAP_CLOSE_CODE));
+}
+
+/// Authorizes the connection of `harness` through [`MockBehaviour::Authorize`].
+async fn authorize(harness: &mut Harness) {
+    request(&mut harness.send, MockBehaviour::Authorize, 1).await;
+    assert!(!response(&mut harness.recv).await.error);
+}
+
+#[tokio::test]
+async fn a_stream_over_the_lower_cap_before_authorization_closes_the_connection() {
+    let (_immutable_store, _mutable_store, execution) =
+        test_store_create().await.expect("Failed to create store");
+    lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
+        let mut harness = serve_with_held_limits(Some(TEST_HELD_BYTES_LIMITS), None).await;
+        let header_size = CommandHeader::default().to_bytes().len();
+        let over = TEST_HELD_BYTES_LIMITS.unauthorized.bytes as usize + 1 - header_size;
+
+        send_request_header(&mut harness.send, MOCK_MAX_CHUNK).await;
+        send_bytes(&mut harness.send, &vec![0x5a; over]).await;
+        assert_closed_over_held_cap(&harness.connection).await;
+    }))
+    .await
+    .expect("Test task failed");
+}
+
+#[tokio::test]
+async fn a_stream_of_an_authorized_connection_closes_it_only_over_the_higher_cap() {
+    let (_immutable_store, _mutable_store, execution) =
+        test_store_create().await.expect("Failed to create store");
+    lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
+        let mut harness = serve_with_held_limits(Some(TEST_HELD_BYTES_LIMITS), None).await;
+        let header_size = CommandHeader::default().to_bytes().len();
+        let within = TEST_HELD_BYTES_LIMITS.authorized.bytes as usize - header_size;
+
+        authorize(&mut harness).await;
+
+        let (mut send, _recv) = harness.open_stream().await;
+        send_request_header(&mut send, MOCK_MAX_CHUNK).await;
+        send_bytes(&mut send, &vec![0x5a; within]).await;
+        assert_connection_answers(&harness).await;
+
+        send_bytes(&mut send, &[0x5a]).await;
+        assert_closed_over_held_cap(&harness.connection).await;
+    }))
+    .await
+    .expect("Test task failed");
+}
+
+#[tokio::test]
+async fn a_stream_of_a_connection_with_a_verified_client_certificate_takes_the_higher_cap() {
+    let (_immutable_store, _mutable_store, execution) =
+        test_store_create().await.expect("Failed to create store");
+    lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
+        let client_cert = trusted_client_cert_paths().expect("Bad client cert paths");
+        let mut harness =
+            serve_with_held_limits(Some(TEST_HELD_BYTES_LIMITS), Some(client_cert)).await;
+        let header_size = CommandHeader::default().to_bytes().len();
+        let within = TEST_HELD_BYTES_LIMITS.authorized.bytes as usize - header_size;
+
+        send_request_header(&mut harness.send, MOCK_MAX_CHUNK).await;
+        send_bytes(&mut harness.send, &vec![0x5a; within]).await;
+        assert_connection_answers(&harness).await;
+
+        send_bytes(&mut harness.send, &[0x5a]).await;
+        assert_closed_over_held_cap(&harness.connection).await;
+    }))
+    .await
+    .expect("Test task failed");
+}
+
+#[tokio::test]
+async fn a_stream_over_the_lower_chunk_cap_before_authorization_closes_the_connection() {
+    let (_immutable_store, _mutable_store, execution) =
+        test_store_create().await.expect("Failed to create store");
+    lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
+        let mut harness = serve_with_held_limits(Some(TEST_HELD_CHUNKS_LIMITS), None).await;
+
+        start_reading(&mut harness.send, &mut harness.recv).await;
+        send_request_header_chunk(&harness.connection, &mut harness.send).await;
+        for _ in 0..TEST_HELD_CHUNKS_LIMITS.unauthorized.chunks {
+            send_chunk(&harness.connection, &mut harness.send, &[0x5a]).await;
+        }
+        assert_connection_answers(&harness).await;
+
+        send_chunk(&harness.connection, &mut harness.send, &[0x5a]).await;
+        assert_closed_over_held_cap(&harness.connection).await;
+    }))
+    .await
+    .expect("Test task failed");
+}
+
+#[tokio::test]
+async fn a_stream_of_an_authorized_connection_closes_it_only_over_the_higher_chunk_cap() {
+    let (_immutable_store, _mutable_store, execution) =
+        test_store_create().await.expect("Failed to create store");
+    lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
+        let mut harness = serve_with_held_limits(Some(TEST_HELD_CHUNKS_LIMITS), None).await;
+
+        authorize(&mut harness).await;
+
+        let (mut send, mut recv) = harness.open_stream().await;
+        start_reading(&mut send, &mut recv).await;
+        send_request_header_chunk(&harness.connection, &mut send).await;
+        for _ in 0..TEST_HELD_CHUNKS_LIMITS.authorized.chunks {
+            send_chunk(&harness.connection, &mut send, &[0x5a]).await;
+        }
+        assert_connection_answers(&harness).await;
+
+        send_chunk(&harness.connection, &mut send, &[0x5a]).await;
+        assert_closed_over_held_cap(&harness.connection).await;
+    }))
+    .await
+    .expect("Test task failed");
+}
+
+#[tokio::test]
+async fn a_stream_handler_without_held_limits_holds_past_the_default_caps() {
+    let (_immutable_store, _mutable_store, execution) =
+        test_store_create().await.expect("Failed to create store");
+    lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
+        let mut harness = serve_with_held_limits(None, None).await;
+
+        start_reading(&mut harness.send, &mut harness.recv).await;
+        send_request_header_chunk(&harness.connection, &mut harness.send).await;
+        for _ in 0..=DEFAULT_UNAUTHORIZED_STREAM_HELD.chunks {
+            send_chunk(&harness.connection, &mut harness.send, &[0x5a]).await;
+        }
+
+        assert_connection_answers(&harness).await;
+    }))
+    .await
+    .expect("Test task failed");
 }

@@ -2866,6 +2866,21 @@ mod branch_push_max_fragment_lookups_in_flight {
     }
 }
 
+mod quic_settings_stream_held_limits {
+    use super::*;
+
+    #[test]
+    fn the_caps_default_to_their_documented_values() {
+        let quic: QuicSettings = toml::from_str("host = \"0.0.0.0\"\nport = 41337")
+            .expect("[server.quic] should deserialize");
+
+        assert_eq!(quic.unauthorized_stream_held_bytes_limit, 10 << 20);
+        assert_eq!(quic.authorized_stream_held_bytes_limit, 50 << 20);
+        assert_eq!(quic.unauthorized_stream_held_chunks_limit, 1024);
+        assert_eq!(quic.authorized_stream_held_chunks_limit, 16384);
+    }
+}
+
 mod load {
     use super::*;
 

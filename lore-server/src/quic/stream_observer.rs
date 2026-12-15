@@ -11,6 +11,7 @@ use lore_telemetry::InstrumentProvider;
 use lore_telemetry::METRICS_OPERATION_LATENCY_METRIC_NAME;
 use lore_telemetry::create_operation_context_attribute;
 use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 use opentelemetry::metrics::Histogram;
 use tokio::select;
 use tracing::error;
@@ -88,6 +89,9 @@ pub enum StreamMetricEvent {
     /// A stall exceeding [`CHUNK_STALL_REPORT_THRESHOLD`]. Reported as it happens, so that a
     /// stream blocking repeatedly is distinguishable from one that blocked once.
     ChunkStall(Duration),
+    /// The stream held more bytes or chunks not yet framed into messages than its cap, and its
+    /// connection was closed.
+    HeldOverCap,
     /// The stream has ended. Carries the peaks reached over its lifetime, which are accumulated by
     /// the sender rather than reported as they change.
     Finished {
@@ -146,6 +150,11 @@ impl StreamMetricSender {
         }
     }
 
+    /// Records that the stream went over its held bytes or held chunks cap.
+    pub fn held_over_cap(&self) {
+        self.send(StreamMetricEvent::HeldOverCap);
+    }
+
     fn send(&self, event: StreamMetricEvent) {
         let _ = self
             .sender
@@ -178,6 +187,7 @@ struct StreamHandlerInstruments {
     peak_pending_chunks_histogram: Histogram<u64>,
     peak_pending_chunk_stall_histogram: Histogram<u64>,
     pending_chunk_stall_histogram: Histogram<u64>,
+    held_over_cap_counter: Counter<u64>,
 }
 
 impl StreamHandlerInstruments {
@@ -214,6 +224,7 @@ impl StreamHandlerInstruments {
                 "stream.pending_chunk_stall_duration",
                 STALL_DURATION_BUCKETS.to_vec(),
             ),
+            held_over_cap_counter: provider.counter("stream.held_over_cap"),
         }
     }
 }
@@ -322,6 +333,9 @@ where
             StreamMetricEvent::ChunkStall(stall) => instruments
                 .pending_chunk_stall_histogram
                 .record(stall.as_millis() as u64, &labels),
+            StreamMetricEvent::HeldOverCap => {
+                instruments.held_over_cap_counter.add(1, &labels);
+            }
             StreamMetricEvent::Finished {
                 peak_pending,
                 peak_stall_ms,

@@ -39,6 +39,8 @@ use crate::quic::client_monitor::default_quic_client_monitor_interval_secs;
 use crate::quic::initial_cwnd::DEFAULT_PEER_INITIAL_CWND_BYTES;
 use crate::quic::initial_cwnd::InitialCwndBytes;
 use crate::quic::initial_cwnd::default_peer_initial_cwnd_bytes;
+use crate::quic::stream_handler::DEFAULT_AUTHORIZED_STREAM_HELD;
+use crate::quic::stream_handler::DEFAULT_UNAUTHORIZED_STREAM_HELD;
 use crate::store::replica_factory::ReplicaFactorySettings;
 use crate::tls::CertificateSettings;
 use crate::topology::TopologySettings;
@@ -745,6 +747,38 @@ pub struct QuicSettings {
     /// logs it as slow. Unset, no response is logged. The log is rate limited; the response metrics
     /// record every response either way.
     pub slow_send_threshold_ms: Option<u64>,
+    /// Bytes a stream may hold that are not yet framed into messages while its connection is not
+    /// authorized. The server closes the connection of a stream over it. At least one whole
+    /// message. Read for the public endpoint only.
+    #[serde(default = "default_unauthorized_stream_held_bytes_limit")]
+    pub unauthorized_stream_held_bytes_limit: u64,
+    /// As `unauthorized_stream_held_bytes_limit`, once the connection is authorized.
+    #[serde(default = "default_authorized_stream_held_bytes_limit")]
+    pub authorized_stream_held_bytes_limit: u64,
+    /// Chunks a stream may hold that are not yet framed into messages while its connection is not
+    /// authorized. The server closes the connection of a stream over it. At least one whole
+    /// message in chunks of 1024 bytes. Read for the public endpoint only.
+    #[serde(default = "default_unauthorized_stream_held_chunks_limit")]
+    pub unauthorized_stream_held_chunks_limit: u64,
+    /// As `unauthorized_stream_held_chunks_limit`, once the connection is authorized.
+    #[serde(default = "default_authorized_stream_held_chunks_limit")]
+    pub authorized_stream_held_chunks_limit: u64,
+}
+
+fn default_unauthorized_stream_held_bytes_limit() -> u64 {
+    DEFAULT_UNAUTHORIZED_STREAM_HELD.bytes
+}
+
+fn default_authorized_stream_held_bytes_limit() -> u64 {
+    DEFAULT_AUTHORIZED_STREAM_HELD.bytes
+}
+
+fn default_unauthorized_stream_held_chunks_limit() -> u64 {
+    DEFAULT_UNAUTHORIZED_STREAM_HELD.chunks
+}
+
+fn default_authorized_stream_held_chunks_limit() -> u64 {
+    DEFAULT_AUTHORIZED_STREAM_HELD.chunks
 }
 
 /// Only Lore servers connect to the internal endpoint, so its connections start with the window

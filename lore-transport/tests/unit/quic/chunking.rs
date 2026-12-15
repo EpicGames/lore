@@ -1456,3 +1456,261 @@ mod resolve_arrived_into {
         assert_eq!(message.header_at, None);
     }
 }
+
+mod resolve_capped_into {
+    use lore_transport::quic::chunking::ChunkRefusal;
+    use lore_transport::quic::chunking::Held;
+
+    use super::*;
+
+    const UNCAPPED: Held = Held {
+        bytes: u64::MAX,
+        chunks: u64::MAX,
+    };
+
+    fn chunk_at(offset: usize, bytes: &[u8]) -> Chunk {
+        Chunk {
+            offset: offset as u64,
+            bytes: Bytes::copy_from_slice(bytes),
+        }
+    }
+
+    /// Asserts that `chunker`, given every byte of a stream `stream_len` long, holds nothing.
+    fn assert_nothing_held(chunker: &mut ParallelChunking, stream_len: usize) {
+        let held = chunker.resolve_capped_into(
+            chunk_at(stream_len, &[]),
+            Held::default(),
+            &mut Vec::new(),
+        );
+        assert!(held.is_ok(), "got {held:?}");
+    }
+
+    #[test]
+    fn bytes_past_a_missing_header_byte_are_held_up_to_the_cap_and_not_one_more() {
+        const CAP: usize = 4096;
+        let cap = Held {
+            bytes: CAP as u64,
+            ..UNCAPPED
+        };
+        let mut chunker = ParallelChunking::new(COMMAND_HEADER_SIZE, MAX_CHUNK, None);
+        let mut messages = Vec::new();
+
+        chunker
+            .resolve_capped_into(chunk_at(1, &[0x5a; CAP]), cap, &mut messages)
+            .expect("bytes up to the cap are held");
+
+        let refused = chunker.resolve_capped_into(chunk_at(1 + CAP, &[0x5a]), cap, &mut messages);
+        assert!(
+            matches!(
+                refused,
+                Err(ChunkRefusal::HeldOverCap(Held { bytes, chunks: 2 })) if bytes == CAP as u64 + 1
+            ),
+            "one byte past the cap is refused, got {refused:?}"
+        );
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn chunks_past_a_missing_header_byte_are_held_up_to_the_cap_and_not_one_more() {
+        const CAP: usize = 64;
+        let cap = Held {
+            chunks: CAP as u64,
+            ..UNCAPPED
+        };
+        let mut chunker = ParallelChunking::new(COMMAND_HEADER_SIZE, MAX_CHUNK, None);
+        let mut messages = Vec::new();
+
+        for offset in 1..=CAP {
+            chunker
+                .resolve_capped_into(chunk_at(offset, &[0x5a]), cap, &mut messages)
+                .expect("chunks up to the cap are held");
+        }
+
+        let refused = chunker.resolve_capped_into(chunk_at(1 + CAP, &[0x5a]), cap, &mut messages);
+        assert!(
+            matches!(
+                refused,
+                Err(ChunkRefusal::HeldOverCap(Held { bytes, chunks })) if bytes == chunks && chunks == CAP as u64 + 1
+            ),
+            "one chunk past the cap is refused, got {refused:?}"
+        );
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn a_gap_filled_within_the_cap_frames_every_message_and_releases_what_it_held() {
+        for v4 in [false, true] {
+            let expected = mixed_stream(v4);
+            let stream = encode_all(&expected);
+            let split = header_size(v4) / 2;
+            let later = into_chunks(&stream[split..], 7);
+            let cap = Held {
+                bytes: (stream.len() - split) as u64,
+                chunks: later.len() as u64,
+            };
+            let mut chunker = ParallelChunking::new(header_size(v4), MAX_CHUNK, None);
+            let mut messages = Vec::new();
+
+            for chunk in later {
+                chunker
+                    .resolve_capped_into(
+                        chunk_at(split + chunk.offset as usize, &chunk.bytes),
+                        cap,
+                        &mut messages,
+                    )
+                    .expect("what is held behind the gap fits the cap");
+            }
+            assert!(messages.is_empty(), "nothing frames before the gap fills");
+            chunker
+                .resolve_capped_into(chunk_at(0, &stream[..split]), cap, &mut messages)
+                .expect("filling the gap frames what is held");
+
+            let actual: Vec<Flat> = messages.iter().map(flatten_actual).collect();
+            let wanted: Vec<Flat> = expected.iter().map(flatten_expected).collect();
+            assert_same_messages(&actual, &wanted, "gap filled within the cap");
+            assert_nothing_held(&mut chunker, stream.len());
+        }
+    }
+
+    #[test]
+    fn in_order_traffic_far_larger_than_the_cap_is_never_refused() {
+        let whole_message = COMMAND_HEADER_SIZE + MAX_CHUNK;
+        let expected: Vec<WireMessage> = (0..64)
+            .map(|index| WireMessage::success(1, index, 0, false, vec![index as u8; MAX_CHUNK]))
+            .collect();
+        let stream = encode_all(&expected);
+        for chunk_size in [MAX_CHUNK - 3, 97] {
+            let chunks = into_chunks(&stream, chunk_size);
+            let cap = Held {
+                bytes: whole_message as u64,
+                chunks: whole_message.div_ceil(chunk_size) as u64 + 1,
+            };
+            assert!(stream.len() as u64 > 50 * cap.bytes);
+            assert!(chunk_size > 100 || chunks.len() as u64 > 50 * cap.chunks);
+            let mut chunker = ParallelChunking::new(COMMAND_HEADER_SIZE, MAX_CHUNK, None);
+            let mut messages = Vec::new();
+
+            for chunk in chunks {
+                chunker
+                    .resolve_capped_into(chunk, cap, &mut messages)
+                    .expect("what is framed and handed on never counts against the cap");
+            }
+
+            assert_eq!(messages.len(), expected.len());
+            assert_nothing_held(&mut chunker, stream.len());
+        }
+    }
+
+    #[test]
+    fn framed_messages_release_what_they_held() {
+        for v4 in [false, true] {
+            let cap = Held {
+                bytes: (header_size(v4) + MAX_CHUNK) as u64,
+                chunks: 256,
+            };
+            let mut block: Vec<WireMessage> = (0..1024)
+                .flat_map(|index| {
+                    [
+                        WireMessage::success(1, index, 0, v4, vec![]),
+                        WireMessage::failure(2, index, 0, v4, 404),
+                    ]
+                })
+                .collect();
+            block.extend(mixed_stream(v4));
+            let repeats = 50 * cap.bytes as usize / encode_all(&block).len() + 1;
+            let expected: Vec<WireMessage> = block
+                .iter()
+                .cycle()
+                .take(block.len() * repeats)
+                .cloned()
+                .collect();
+            let stream = encode_all(&expected);
+            for arrival in ARRIVALS {
+                let mut in_order = into_chunks(&stream, 7).into_iter();
+                let mut chunks = Vec::new();
+                loop {
+                    let mut window: Vec<Chunk> = in_order.by_ref().take(16).collect();
+                    if window.is_empty() {
+                        break;
+                    }
+                    reorder(&mut window, arrival);
+                    chunks.extend(window);
+                }
+                let mut chunker = ParallelChunking::new(header_size(v4), MAX_CHUNK, None);
+                let mut messages = Vec::new();
+
+                for chunk in chunks {
+                    chunker
+                        .resolve_capped_into(chunk, cap, &mut messages)
+                        .expect("framed messages release what they held");
+                }
+
+                assert_eq!(messages.len(), expected.len(), "{arrival:?}");
+                assert_nothing_held(&mut chunker, stream.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_chunk_is_taken_and_framing_resumes_at_a_higher_cap() {
+        let earlier = WireMessage::success(1, 1, 0, false, vec![0x11; 100]);
+        let later = WireMessage::success(2, 2, 0, false, vec![0x22; 2000]);
+        let stream = encode_all(&[earlier.clone(), later.clone()]);
+        let later_start = stream.len() - encode_all(std::slice::from_ref(&later)).len();
+        let cap = Held {
+            bytes: (stream.len() - later_start - 2) as u64,
+            ..UNCAPPED
+        };
+        let mut chunker = ParallelChunking::new(COMMAND_HEADER_SIZE, MAX_CHUNK, None);
+        let mut messages = Vec::new();
+
+        chunker
+            .resolve_capped_into(
+                chunk_at(later_start + 2, &stream[later_start + 2..]),
+                cap,
+                &mut messages,
+            )
+            .expect("the bytes behind the gap fit the cap");
+        let refused = chunker.resolve_capped_into(
+            chunk_at(0, &stream[..later_start + 1]),
+            cap,
+            &mut messages,
+        );
+        assert!(
+            matches!(refused, Err(ChunkRefusal::HeldOverCap(held)) if held.bytes == cap.bytes + 1),
+            "got {refused:?}"
+        );
+        assert_eq!(
+            messages.iter().map(flatten_actual).collect::<Vec<_>>(),
+            one_message(&earlier),
+            "a message the refused chunk completes is appended"
+        );
+
+        chunker
+            .resolve_capped_into(
+                chunk_at(later_start + 1, &stream[later_start + 1..later_start + 2]),
+                UNCAPPED,
+                &mut messages,
+            )
+            .expect("framing resumes at a higher cap");
+
+        let actual: Vec<Flat> = messages.iter().map(flatten_actual).collect();
+        let wanted: Vec<Flat> = [earlier, later].iter().map(flatten_expected).collect();
+        assert_same_messages(&actual, &wanted, "framing resumed after a refusal");
+        assert_nothing_held(&mut chunker, stream.len());
+    }
+
+    #[test]
+    fn a_bad_header_is_refused_as_a_bad_header() {
+        let oversized = CommandHeader::new(1, 1, MAX_CHUNK + 1).to_bytes();
+        let mut chunker = ParallelChunking::new(COMMAND_HEADER_SIZE, MAX_CHUNK, None);
+
+        let refused =
+            chunker.resolve_capped_into(chunk_at(0, &oversized), UNCAPPED, &mut Vec::new());
+
+        assert!(
+            matches!(refused, Err(ChunkRefusal::BadHeader(header)) if header.command_id == 1),
+            "an oversized payload is a bad header, got {refused:?}"
+        );
+    }
+}

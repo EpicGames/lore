@@ -32,6 +32,8 @@ use crate::protocol::attribute_map::ConnectionId;
 use crate::protocol::client_identify::ClientIdentify;
 use crate::protocol::storage::authorize::AuthorizeAction;
 use crate::protocol::storage::authorize::parse_authorize;
+use crate::protocol::storage::connect::TokenVerified;
+use crate::protocol::storage::connect::connection_authorized;
 use crate::protocol::storage::copy::handle_copy;
 use crate::protocol::storage::get::handle_get;
 use crate::protocol::storage::messages::MessageHandleError;
@@ -241,6 +243,7 @@ impl QuicService for StorageServiceV4 {
                         .await
                         .map_err(MessageHandleError::from_authorization)?;
                     token = Some(Arc::new(verified.owned()));
+                    context.insert(TokenVerified);
 
                     user_id = crate::util::get_user_id_from_token(Some(authorization));
                 } else {
@@ -547,6 +550,10 @@ impl QuicService for StorageServiceV4 {
 
     fn header_size(&self) -> usize {
         COMMAND_HEADER_SIZE_V4
+    }
+
+    fn connection_authorized(&self, context: &AttributeMap) -> bool {
+        connection_authorized(&self.token_verification, context)
     }
 
     fn build_request_span(

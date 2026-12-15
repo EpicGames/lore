@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use std::sync::Weak;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use anyhow::Result;
 use anyhow::anyhow;
 use clap::Parser;
@@ -56,10 +57,12 @@ use lore_storage::local::immutable_store::ImmutableStoreCreateOptions;
 use lore_storage::local::store_lock::StoreHold;
 use lore_telemetry::execution_state::ServerExecutionState;
 use lore_telemetry::user_agent_filter::UserAgentFilter;
+use lore_transport::quic::chunking::Held;
 use lore_transport::quic::client;
 use lore_transport::quic::client::ClientCerts;
 use lore_transport::quic::client::STREAM_COUNT;
 use lore_transport::quic::client::ServiceClient;
+use lore_transport::quic::command_header::COMMAND_HEADER_SIZE_V4;
 use lore_transport::quic::storage_service::client::StorageClient;
 use lore_transport::set_fallback_user_agent_product;
 use lore_transport::user_agent_with_component;
@@ -119,6 +122,8 @@ use crate::quic::replication_store_service::client_container::ClientContainerCon
 use crate::quic::replication_store_service::server::ReplicationStoreService;
 use crate::quic::storage_service::StorageService;
 use crate::quic::stream_handler::AdmissionLimits;
+use crate::quic::stream_handler::HeldLimitTooLow;
+use crate::quic::stream_handler::HeldLimits;
 use crate::quic::stream_handler::StreamHandler;
 use crate::server_config::ServerConfig;
 use crate::settings::CompositeStoreSettings;
@@ -388,6 +393,29 @@ impl From<QuicSettings> for QuinnConfigBuilder {
 
         builder
     }
+}
+
+/// The header and largest payload of one message of the public endpoint's storage protocols,
+/// which share a maximum chunk size.
+#[lore_macro::test_pub]
+const PUBLIC_WHOLE_MESSAGE: usize =
+    COMMAND_HEADER_SIZE_V4 + lore_transport::quic::storage_service::MAX_CHUNK_SIZE;
+
+/// The stream held caps `settings` names for the public endpoint, refused as
+/// [`HeldLimits::checked`] refuses them for [`PUBLIC_WHOLE_MESSAGE`].
+#[lore_macro::test_pub]
+fn stream_held_limits(settings: &QuicSettings) -> Result<HeldLimits, HeldLimitTooLow> {
+    HeldLimits {
+        unauthorized: Held {
+            bytes: settings.unauthorized_stream_held_bytes_limit,
+            chunks: settings.unauthorized_stream_held_chunks_limit,
+        },
+        authorized: Held {
+            bytes: settings.authorized_stream_held_bytes_limit,
+            chunks: settings.authorized_stream_held_chunks_limit,
+        },
+    }
+    .checked(PUBLIC_WHOLE_MESSAGE as u64)
 }
 
 /// Requests a connection may hold in handling, defaulting to the capacity of its streams' pools.
@@ -845,6 +873,7 @@ struct QuicPublicStreamHandler {
 }
 
 impl QuicPublicStreamHandler {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         immutable_store: Arc<dyn ImmutableStore>,
         local_store: Arc<dyn ImmutableStore>,
@@ -852,6 +881,7 @@ impl QuicPublicStreamHandler {
         token_verification: TokenVerification,
         repository_authorizer: Arc<dyn RepositoryAuthorizer>,
         limits: AdmissionLimits,
+        held_limits: HeldLimits,
         user_agent_filter: Arc<UserAgentFilter>,
     ) -> Self {
         let mut service_store = ServiceStore::default();
@@ -870,11 +900,10 @@ impl QuicPublicStreamHandler {
                         local_store.clone(),
                         mutable_store.clone(),
                     );
-                    Box::new(StreamHandler::new(
-                        Arc::new(storage_protocol),
-                        context,
-                        limits,
-                    )) as Box<dyn StreamDataHandler>
+                    Box::new(
+                        StreamHandler::new(Arc::new(storage_protocol), context, limits)
+                            .with_held_limits(held_limits),
+                    ) as Box<dyn StreamDataHandler>
                 }) as StreamDataHandlerBuilder
             };
 
@@ -907,8 +936,10 @@ impl QuicPublicStreamHandler {
                         user_agent_filter.clone(),
                         crate::protocol::storage::session::SessionMap::default(),
                     );
-                    Box::new(StreamHandler::new(Arc::new(v4_service), context, limits))
-                        as Box<dyn StreamDataHandler>
+                    Box::new(
+                        StreamHandler::new(Arc::new(v4_service), context, limits)
+                            .with_held_limits(held_limits),
+                    ) as Box<dyn StreamDataHandler>
                 }) as StreamDataHandlerBuilder,
             );
         }
@@ -2611,6 +2642,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         && let Some(quic_settings) = settings.server.quic.as_ref()
         && quic_settings.enabled
     {
+        let held_limits = stream_held_limits(quic_settings).context("[server.quic]")?;
         lore_spawn!(endpoints, {
             let immutable_store = immutable_store.clone();
             let mutable_store = mutable_store.clone();
@@ -2663,6 +2695,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                     token_verification,
                     repository_authorizer,
                     limits,
+                    held_limits,
                     user_agent_filter,
                 )),
                 frequency,
