@@ -15,23 +15,10 @@ use lore_revision::state::State;
 use lore_revision::util::path::RelativePath;
 use lore_storage::hash::hash_string;
 
+use super::link;
 use super::null_repository;
 use super::record;
 use crate::fs::filesystem_provider::setup_test_execution;
-
-/// A link named `name` pinned at `revision`, exposing node `child` of the linked State.
-fn link(name: &str, revision: u8, child: NodeID) -> Node {
-    Node {
-        flags: NodeFlags::Link.bits(),
-        name_hash: hash_string(name),
-        address: Address {
-            hash: Hash::from([revision; 32]),
-            ..Address::default()
-        },
-        child,
-        ..Default::default()
-    }
-}
 
 /// H17: staging a link over the link already at its path takes the whole pin: the linked
 /// revision and the node it exposes, not the revision alone over a stale `child`; and the

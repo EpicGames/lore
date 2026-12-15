@@ -408,13 +408,13 @@ def test_mapped_link_nested_links_are_named_where_each_mount_holds_them(new_lore
     dumped = parse_jsonl(urc.repository_dump(json=True), "repositoryStateDumpNode")
     assert sorted(node["name"] for node in dumped) == [
         "a.txt",
-        "n1",
+        "n1/",
         "n1/n.txt",
-        "n1/pn",
+        "n1/pn/",
         "n1/pn/pn.txt",
-        "n2",
+        "n2/",
         "n2/n.txt",
-        "n2/pn",
+        "n2/pn/",
         "n2/pn/pn.txt",
     ]
     shallow = parse_jsonl(
@@ -422,12 +422,12 @@ def test_mapped_link_nested_links_are_named_where_each_mount_holds_them(new_lore
     )
     assert sorted(node["name"] for node in shallow) == [
         "a.txt",
-        "n1",
+        "n1/",
         "n1/n.txt",
-        "n1/pn",
-        "n2",
+        "n1/pn/",
+        "n2/",
         "n2/n.txt",
-        "n2/pn",
+        "n2/pn/",
     ]
 
 
@@ -456,9 +456,9 @@ def test_mapped_link_merged_in_reports_branches_where_the_working_tree_holds_the
     dumped = parse_jsonl(urc.repository_dump(json=True), "repositoryStateDumpNode")
     assert sorted(node["name"] for node in dumped) == [
         "a.txt",
-        "hh",
+        "hh/",
         "hh/h.txt",
-        "hh/xb",
+        "hh/xb/",
         "hh/xb/x.txt",
         "release.txt",
     ]

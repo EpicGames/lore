@@ -566,8 +566,7 @@ impl Node {
         !self.is_file() && !self.is_link()
     }
 
-    /// Whether this node is a directory or a link. The filter asks about a link as the directory it
-    /// mounts, so a rule that targets directories matches its mount.
+    /// Whether this node is a directory or a link, which mounts a directory.
     pub fn is_directory_or_link(&self) -> bool {
         !self.is_file()
     }

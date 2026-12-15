@@ -126,7 +126,7 @@ pub async fn dump_node(
         let name = format!(
             "{}{}",
             subpath.as_str(),
-            if node.is_directory() { "/" } else { "" }
+            if node.is_directory_or_link() { "/" } else { "" }
         );
         event::LoreEvent::RepositoryStateDumpNode(LoreRepositoryStateDumpNodeEventData {
             name: name.into(),

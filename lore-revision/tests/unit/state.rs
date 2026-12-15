@@ -321,6 +321,20 @@ pub(crate) fn file(name: &str) -> Node {
     }
 }
 
+/// A link named `name` pinned at `revision`, exposing node `child` of the linked State.
+pub(crate) fn link(name: &str, revision: u8, child: NodeID) -> Node {
+    Node {
+        flags: NodeFlags::Link.bits(),
+        name_hash: hash::hash_string(name),
+        address: Address {
+            hash: Hash::from([revision; 32]),
+            ..Address::default()
+        },
+        child,
+        ..Default::default()
+    }
+}
+
 /// Adds `node` under `parent` as `name`.
 pub(crate) async fn add(
     state: &State,
