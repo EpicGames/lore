@@ -1960,6 +1960,10 @@ pub(crate) async fn repin_repository(
 /// Pins at `signature` the mounts of `link_repository_id` in `state` that `only` selects, and
 /// answers their link nodes. `signature` is staged on the revisions they pin, so it keeps the node
 /// ids of each, and every mount keeps the node it exposes.
+///
+/// With `realize_in`, the working tree takes the move of each mount in the view through that
+/// operation, verified at every mount before any is written, where the caller can read the
+/// repository.
 #[lore_macro::test_pub]
 pub(crate) async fn repin_staged_mounts(
     state: &Arc<State>,
@@ -1968,6 +1972,7 @@ pub(crate) async fn repin_staged_mounts(
     branch: BranchId,
     signature: Hash,
     only: impl Fn(&LinkReference) -> bool,
+    realize_in: Option<&Arc<InstanceOperationImpl>>,
 ) -> Result<Vec<NodeID>, StateError> {
     let rows = state
         .link_repin(
@@ -1978,6 +1983,22 @@ pub(crate) async fn repin_staged_mounts(
             only,
         )
         .await?;
+    if let Some(operation) = realize_in
+        && can_read(repository, link_repository_id)
+    {
+        let link_context = repository.to_link_context(link_repository_id).await;
+        let pins = try_join_links(
+            rows.iter()
+                .map(|row| staged_mount_move(state, repository, &link_context, row, signature))
+                .collect(),
+        )
+        .await
+        .forward::<StateError>("Failed to read the moves of the repinned mounts")?;
+        let pins: Vec<_> = pins.into_iter().flatten().collect();
+        realize_resolved_link_pins_in_operation(operation, repository.clone(), &pins)
+            .await
+            .forward::<StateError>("Failed to realize the repinned mounts")?;
+    }
     let mut mounts = Vec::with_capacity(rows.len());
     for row in rows {
         state
@@ -1986,6 +2007,43 @@ pub(crate) async fn repin_staged_mounts(
         mounts.push(row.local_node());
     }
     Ok(mounts)
+}
+
+/// The move to `signature`, a revision staged on the one it pins, of the mount `row` names in
+/// `state`, with the link context it realizes through. `None` where the view leaves the mount out
+/// or the pin does not move.
+async fn staged_mount_move(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    link_context: &Arc<RepositoryContext>,
+    row: &LinkReference,
+    signature: Hash,
+) -> Result<Option<(Arc<RepositoryContext>, ResolvedLinkPin)>, LinkError> {
+    let (path, node) = tokio::try_join!(
+        state.node_path(repository.clone(), row.local_node()),
+        state.node(repository.clone(), row.local_node()),
+    )
+    .forward::<LinkError>("Failed to read a link")?;
+    let Ok(link_path) = RelativePath::from_str(&path);
+    if node.address.hash == signature
+        || repository
+            .filter
+            .excludes_tree(&link_path, true, FilterMode::View)
+    {
+        return Ok(None);
+    }
+    let pin = ResolvedLinkPin::resolve(
+        link_context,
+        LinkPinRealizeTarget {
+            link_path,
+            old_signature: node.address.hash,
+            new_signature: signature,
+            current_node: node.child,
+            mount_source: LinkMountSource::Node(node.child),
+        },
+    )
+    .await?;
+    Ok(Some((link_context.clone(), pin)))
 }
 
 /// Selects the mounts a change to `linked`, the state its mounts share, moves: those of `holding`,
@@ -2207,6 +2265,7 @@ pub async fn settle_linked_staged_state(
         branch,
         signature,
         only,
+        None,
     )
     .await?;
     for &mount in &mounts {
@@ -2868,6 +2927,7 @@ pub async fn drain_link_tracker(
             staged_ref.branch,
             new_signature,
             only,
+            None,
         )
         .await?;
 
@@ -4598,6 +4658,49 @@ fn changes_at<'a>(changes: &'a [NodeChange], path: &str) -> impl Iterator<Item =
     changes[first..]
         .iter()
         .take_while(move |change| change.path().as_str() == path)
+}
+
+/// A link a state holds: where it mounts, its node, and its row.
+pub(crate) struct LinkMount {
+    pub path: RelativePath,
+    pub node: Node,
+    pub row: LinkReference,
+}
+
+/// The links to `linked` that `state`, a state of `repository`, holds.
+pub(crate) async fn mounts_of(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    linked: RepositoryId,
+) -> Result<Vec<LinkMount>, LinkError> {
+    let mut mounts = link_mounts(repository, state).await?;
+    mounts.retain(|mount| mount.row.repository() == linked);
+    Ok(mounts)
+}
+
+/// The links `state`, a state of `repository`, holds.
+pub(crate) async fn link_mounts(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+) -> Result<Vec<LinkMount>, LinkError> {
+    let rows = state
+        .link_list(repository.clone())
+        .await
+        .forward::<LinkError>("listing the links")?;
+    try_join_links(
+        rows.into_iter()
+            .map(async |row| {
+                let (path, node) = tokio::try_join!(
+                    state.node_path(repository.clone(), row.local_node),
+                    state.node(repository.clone(), row.local_node),
+                )
+                .forward::<LinkError>("reading a link")?;
+                let Ok(path) = RelativePath::from_str(&path);
+                Ok(LinkMount { path, node, row })
+            })
+            .collect(),
+    )
+    .await
 }
 
 /// A state's link rows, read once and sorted by the node and repository each names.

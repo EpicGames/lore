@@ -3111,6 +3111,9 @@ impl MergeCurrent {
 /// ([`VerifiedChanges::kept`]). `subtrees` expands the subtree changes `changes` holds; a subtree
 /// change without `subtrees`, or beside a `state_stage`, is refused.
 ///
+/// `writes_nothing` leaves the working tree as it is: a dry run passes it, and so does a caller
+/// that only stages the changes, which the working tree takes in another way.
+///
 /// `merge_current` is, for a merge, what the working tree stands on, as a merge's changes start
 /// from its base; it is `None` for changes that start from the revision the working tree stands
 /// on.
@@ -3134,7 +3137,7 @@ pub(crate) fn realize_changes<'a>(
     kept: &'a [RelativePath],
     subtrees: Option<Arc<state::Subtrees>>,
     state_stage: Option<Arc<State>>,
-    dry_run: bool,
+    writes_nothing: bool,
     merge_current: Option<MergeCurrent>,
     emptied: Option<&'a EmptiedDirectories>,
     resets: bool,
@@ -3168,7 +3171,7 @@ pub(crate) fn realize_changes<'a>(
             repository: repository.clone(),
             operation: operation.clone(),
             state_stage: state_stage.clone(),
-            dry_run,
+            dry_run: writes_nothing,
             merge_current: merge_current.clone(),
             stats: stats.clone(),
         });
@@ -3207,7 +3210,7 @@ pub(crate) fn realize_changes<'a>(
             rx,
             consumer_operation,
             state_stage,
-            dry_run,
+            writes_nothing,
             RealizeMoves {
                 merge_current,
                 listings: HeldSpellings::default(),
@@ -3242,7 +3245,7 @@ pub(crate) fn realize_changes<'a>(
 
         remove_directories_moved_out_of(&operation, &changes, kept_directories).await;
         if let Some(emptied) = emptied
-            && !dry_run
+            && !writes_nothing
             && !repository.is_layer()
         {
             remove_emptied_directories(
@@ -4488,7 +4491,7 @@ fn sync_execute_modify_add(
     mut rx: mpsc::Receiver<SyncWorkItem>,
     operation: Arc<InstanceOperationImpl>,
     state_stage: Option<Arc<State>>,
-    dry_run: bool,
+    writes_nothing: bool,
     mut moves: RealizeMoves,
     view_filter: Arc<crate::filter::Filter>,
     stats: Arc<SyncRealizeStats>,
@@ -4508,7 +4511,7 @@ fn sync_execute_modify_add(
                 item.change,
                 item.node,
                 state_stage.clone(),
-                dry_run,
+                writes_nothing,
                 view_filter.clone(),
                 stats.clone(),
             )
@@ -5080,7 +5083,7 @@ fn realize_change_modify_add<'a>(
     change: NodeChange,
     node: Node,
     state_stage: Option<Arc<State>>,
-    dry_run: bool,
+    writes_nothing: bool,
     view_filter: Arc<crate::filter::Filter>,
     stats: Arc<SyncRealizeStats>,
 ) -> impl Future<Output = Result<(), SyncError>> + 'a {
@@ -5100,7 +5103,7 @@ fn realize_change_modify_add<'a>(
         // link is written to a provider holding its state, which serves the link from its node:
         // the link is placed there, and taken away from where it moves from.
         let held_link = node.is_link() && operation.holds_state();
-        if held_link && !dry_run {
+        if held_link && !writes_nothing {
             if let Some(from_path) = change.move_source() {
                 operation.place_link(from_path, None, false).await?;
             }
@@ -5141,7 +5144,7 @@ fn realize_change_modify_add<'a>(
             ..node
         };
 
-        let renamed = if !dry_run
+        let renamed = if !writes_nothing
             && !held_link
             && change.action == change::FileAction::Move
             && let Some(from_path) = change.move_source()
@@ -5170,15 +5173,15 @@ fn realize_change_modify_add<'a>(
                     &operation,
                     &node,
                     path,
-                    dry_run,
+                    writes_nothing,
                 ))
                 .await?;
             } else {
-                if !dry_run && !node.is_link() {
+                if !writes_nothing && !node.is_link() {
                     create_directory(&operation, path).await?;
                 }
                 // Boxed: a mount moves rarely, and its realize would grow every change's future.
-                if node.is_link() && !dry_run {
+                if node.is_link() && !writes_nothing {
                     Box::pin(realize_moved_mount(
                         &operation,
                         &view_filter,
@@ -5189,7 +5192,7 @@ fn realize_change_modify_add<'a>(
                     .await?;
                 }
             }
-        } else if node.is_file() && !dry_run && write_to_disk {
+        } else if node.is_file() && !writes_nothing && write_to_disk {
             if content_is_in_place(&change, renamed) {
                 if !change.flags.is_local_mode() {
                     carry_file_mode(&operation, path, change.from.mode, realized.mode).await?;
@@ -5245,14 +5248,20 @@ async fn create_directory(
 /// its pinned revision read, so a link that can't be reached leaves no mount behind. The mount is
 /// created as [`create_link_mount`] says. A linked repository that refuses the caller is left out,
 /// as a clone leaves it.
+///
+/// A realize that `writes_nothing` leaves the link out. On a dry run of the command, it still
+/// reaches the repository, to fail where the command would on a link it can't reach.
 async fn realize_added_link(
     repository: &Arc<RepositoryContext>,
     view_filter: &Filter,
     operation: &Arc<InstanceOperationImpl>,
     node: &Node,
     path: &RelativePath,
-    dry_run: bool,
+    writes_nothing: bool,
 ) -> Result<(), SyncError> {
+    if writes_nothing && !execution_context().globals().dry_run() {
+        return Ok(());
+    }
     let Some(link) = crate::link::skip_denied(
         (node.address.context.into(), path.as_str()),
         open_pinned_link(repository, node, path),
@@ -5261,10 +5270,11 @@ async fn realize_added_link(
     else {
         return Ok(());
     };
-    if !dry_run {
-        let mount_states = view_filter.exclusion_states(path);
-        create_link_mount(view_filter, mount_states, operation, &link, node, path).await?;
+    if writes_nothing {
+        return Ok(());
     }
+    let mount_states = view_filter.exclusion_states(path);
+    create_link_mount(view_filter, mount_states, operation, &link, node, path).await?;
     clone_opened_link(link, operation, node, path).await
 }
 

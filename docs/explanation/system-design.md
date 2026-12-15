@@ -2752,15 +2752,22 @@ the client merges.
 
 One branch may replace a folder with an auto-following link while the other branch only changes,
 adds or deletes files in that folder, or adds folders to it. The merge then carries those changes
-into the link instead of conflicting at the mount, provided that:
+into the link instead of conflicting at the mount. The folders replaced with links to one
+repository are carried together into one staged revision of it, and every mount of that
+repository in the repository holding the folders is pinned at that revision, provided that:
 
-- the link is the merge's only link to its repository, and no other merge of that repository is
-  planned;
-- the revision the link lands at can be read, and holds a file or nothing at each changed file;
+- the links land at one revision, at which every other mount of the repository on either branch
+  stands too, unless the merge brings it in, and no other merge of that repository is planned;
+- no other repository on either branch links the repository, nor the branch the merge takes in of
+  a linked repository it merges, which would keep showing it without the changes;
+- the revision holds a file or nothing at each changed file;
+- no two of the links mount the same folder of the repository, or one inside another;
 - where the merge also merges the linked repository, that merge keeps the merged branch's version
   of each changed file.
 
-Otherwise the conflict stays at the mount.
+Otherwise each of those folders stays a conflict at its mount. A merge by a caller the linked
+repository refuses is refused before anything is staged, since carrying the changes, or settling
+the conflict at the mount, needs the linked repository.
 
 The link stays, and the folder's changes are three-way merged into the linked repository at the
 revision the link lands at, below the subtree the link mounts, against the folder at the merge base.
@@ -2769,8 +2776,17 @@ the link, with this branch's side as `mine` and markers where it is text. It is 
 or edited and resolved. A file the view excludes takes the merged branch's side. A resolve to the
 folder's side takes the file from that side's revision of the repository holding the link, as the
 linked repository holds no revision of the folder. A deleted or moved folder, a file moved into or
-out of it, a deleted folder below it, a link with auto-follow off, a pin this branch holds that
-can't be read, a cherry-pick and a revert keep the conflict at the mount.
+out of it, a deleted folder below it, a link with auto-follow off, a pin a link holds that is
+missing, a cherry-pick and a revert keep the conflict at the mount.
+
+The carry applies at every level up to the link depth limit, past which such a folder refuses the
+merge: the merge of a linked repository carries a folder it finds replaced with a link into that
+link by the same rules, staged in the linked repository's merge before the link holding it pins the
+result. A file it leaves in conflict there is edited and resolved, as a resolve to one side doesn't
+reach into a link nested in another. A folder left in conflict inside a repository the parent links
+is resolved at its mount like one of the parent's, its working tree changed as the link holding it
+is repinned. A merge that would leave one deeper than that, or outside every subtree the working
+tree shows, where no resolve reaches it, is refused before it writes anything.
 
 A merge of the parent merges a following link's repository from the revision the merged branch
 pins, on the linked branch that revision was made on, not from the latest of the linked branch of

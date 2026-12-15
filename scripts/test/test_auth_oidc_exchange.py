@@ -809,13 +809,20 @@ def test_a_reset_in_a_clone_that_lost_access_skips_a_link_staged_at_a_pin_it_can
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("merged_branch", ["main", "feature"])
+@pytest.mark.parametrize("disable_branching", [False, True])
 def test_a_merge_of_a_folder_changed_where_a_link_the_clone_cannot_read_replaced_it_is_refused(
-    exchange_env, make_repo, new_lore_repo, scratch_dir, merged_branch
+    exchange_env,
+    make_repo,
+    new_lore_repo,
+    scratch_dir,
+    merged_branch,
+    disable_branching,
 ):
-    """A merge in a clone without access to a linked repository, of a folder
+    """A merge in an instance without access to a linked repository, of a folder
     changed on one branch that a link to it replaced on the other, into either
     branch, is refused, as carrying the folder's changes into the link reads
-    the repository, leaving the branch as it was."""
+    the repository, leaving the branch as it was. So is one where the link
+    doesn't follow its parent's branches."""
     provider = exchange_env.provider
     linked, linked_id = created_repository(exchange_env, make_repo)
     folder = {"a.txt": "a\n", "b.txt": "b\n"}
@@ -827,7 +834,7 @@ def test_a_merge_of_a_folder_changed_where_a_link_the_clone_cannot_read_replaced
     parent.branch_create("feature")
     parent.rmtree("shared")
     parent.stage("shared", scan=True)
-    parent.link_add("shared", linked_id, "/")
+    parent.link_add("shared", linked_id, "/", disable_branching=disable_branching)
     parent.commit("Link shared/")
     parent.push()
     parent.branch_switch("main")
@@ -843,8 +850,110 @@ def test_a_merge_of_a_folder_changed_where_a_link_the_clone_cannot_read_replaced
     with pytest.raises(LoreException) as refused:
         denied.branch_merge_start(merged_branch, message="Merge")
 
-    assert refused.value.returncode == 17, str(refused.value)
+    output = str(refused.value).partition("\n")[2]
+    assert refused.value.returncode == 17, output
     assert denied.branch_info().local_latest == head
+
+
+@pytest.mark.smoke
+def test_a_merge_of_a_folder_changed_inside_a_linked_repository_where_a_link_the_instance_cannot_read_replaced_it_is_refused(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """A merge in an instance without access to a linked repository, of a folder of
+    another linked repository that one branch changed and the other replaced with
+    a link to it, is refused as the same merge of the main repository's folder is,
+    leaving the branch as it was."""
+    provider = exchange_env.provider
+    linked, linked_id = created_repository(exchange_env, make_repo)
+    folder = {"a.txt": "a\n", "b.txt": "b\n"}
+    linked.write_commit_push("seed", folder)
+    outer, outer_id = created_repository(exchange_env, make_repo)
+    outer.write_commit_push(
+        "seed", {f"shared/{name}": text for name, text in folder.items()}
+    )
+    parent, _ = created_repository(exchange_env, make_repo)
+    parent.write_commit_push("seed", {"root.txt": "root\n"})
+    parent.link_add("outer", outer_id, "/")
+    parent.commit("Link outer/")
+    parent.push()
+    parent.branch_create("feature")
+    parent.rmtree("outer/shared")
+    parent.stage("outer/shared", scan=True)
+    parent.link_add("outer/shared", linked_id, "/")
+    parent.commit("Link outer/shared/")
+    parent.push()
+    parent.branch_switch("main")
+    parent.write_commit_push(
+        "Change outer/shared/", {"outer/shared/a.txt": "a changed\n"}
+    )
+    del provider.grants[linked_id]
+    denied = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store", parent
+    )
+    head = denied.branch_info().local_latest
+
+    with pytest.raises(LoreException) as refused:
+        denied.branch_merge_start("feature", message="Merge")
+
+    output = str(refused.value).partition("\n")[2]
+    assert refused.value.returncode == 17, output
+    assert denied.branch_info().local_latest == head
+
+
+@pytest.mark.smoke
+def test_a_merge_of_folders_changed_where_links_to_a_repository_the_instance_cannot_read_replaced_them_is_refused(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """A merge in an instance without access to a repository two links replaced
+    folders with, beside a folder a link to a readable repository replaced, is
+    refused as a whole, asking the refusing repository once. It leaves the
+    branch as it was, with nothing pending and nothing written below the
+    links."""
+    provider = exchange_env.provider
+    hidden, hidden_id = created_repository(exchange_env, make_repo)
+    hidden.write_commit_push("seed", {"a/a.txt": "a\n", "b/b.txt": "b\n"})
+    readable, readable_id = created_repository(exchange_env, make_repo)
+    readable.write_commit_push("seed", {"c.txt": "c\n"})
+    parent, _ = created_repository(exchange_env, make_repo)
+    folders = {"shared/a.txt": "a\n", "other/b.txt": "b\n", "open/c.txt": "c\n"}
+    parent.write_commit_push("seed", folders)
+    parent.branch_create("feature")
+    for folder, linked, source_path in (
+        ("shared", hidden_id, "/a"),
+        ("other", hidden_id, "/b"),
+        ("open", readable_id, "/"),
+    ):
+        parent.rmtree(folder)
+        parent.stage(folder, scan=True)
+        parent.link_add(folder, linked, source_path)
+    parent.commit("Link the folders")
+    parent.push()
+    parent.branch_switch("main")
+    parent.write_commit_push(
+        "Change the folders",
+        {path: f"{text[0]} changed\n" for path, text in folders.items()},
+    )
+    del provider.grants[hidden_id]
+    denied = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store", parent
+    )
+    denied.branch_switch("feature")
+    head = denied.branch_info().local_latest
+
+    def asked() -> int:
+        return len([r for r in exchanges(provider) if hidden_id in str(r.form)])
+
+    before = asked()
+
+    with pytest.raises(LoreException) as refused:
+        denied.branch_merge_start("main", message="Merge")
+
+    output = str(refused.value).partition("\n")[2]
+    assert refused.value.returncode == 17, output
+    assert asked() - before == 1, "the merge must ask the refusing repository once"
+    assert denied.unresolved_paths() == set()
+    assert denied.branch_info().local_latest == head
+    assert denied.read_files() == {"open/c.txt": "c\n"}
 
 
 @pytest.mark.smoke

@@ -1257,9 +1257,12 @@ fn handle_branch_merge_start(globals: LoreGlobalArgs, args: &BranchMergeStartArg
     let debug = progress_debug();
     let progress_bar = ProgressBar::new(0);
 
-    let display_path = util::cwd_relativizer(&globals);
     let link_conflicts = LinkPinConflicts::default();
     let seen_link_conflicts = link_conflicts.clone();
+    // Printed once the command returns, under one header: a carried linked repository reports its
+    // conflicts before the stats, and the parent after them.
+    let files = ConflictFiles::default();
+    let seen_files = files.clone();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
@@ -1274,13 +1277,6 @@ fn handle_branch_merge_start(globals: LoreGlobalArgs, args: &BranchMergeStartArg
             LoreEvent::BranchMergeStartEnd(data) => {
                 println!("\r{}", merge_result_display(&data.stats));
                 println!("\rStaged merged repository state {}", data.signature);
-                if data.has_conflicts == 1 {
-                    println!(
-                        "{}Files in conflict:{}",
-                        CommonStyles::HEADERS,
-                        anstyle::Reset
-                    );
-                }
             }
             LoreEvent::RevisionCommitRevision(data) => {
                 println!(
@@ -1288,14 +1284,7 @@ fn handle_branch_merge_start(globals: LoreGlobalArgs, args: &BranchMergeStartArg
                     data.revision_number, data.revision
                 );
             }
-            LoreEvent::BranchMergeConflictFile(data) => {
-                println!(
-                    "{}{}{}",
-                    BranchStyles::CONFLICT,
-                    display_path(data.path.as_str()),
-                    anstyle::Reset
-                );
-            }
+            LoreEvent::BranchMergeConflictFile(data) => seen_files.push(&data.path),
             LoreEvent::Complete(_) => {}
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -1306,6 +1295,7 @@ fn handle_branch_merge_start(globals: LoreGlobalArgs, args: &BranchMergeStartArg
     ));
 
     let status = run_command(globals.clone(), merge_start_args.into(), callback) as u8;
+    files.print_any(&globals);
     link_conflicts.print_any(globals);
     status
 }
@@ -1528,7 +1518,7 @@ fn handle_branch_merge_conflicts(globals: LoreGlobalArgs, args: &BranchMergeConf
 }
 
 fn handle_branch_merge_conflicts_list(globals: LoreGlobalArgs) -> u8 {
-    let files: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let files = ConflictFiles::default();
     let links = LinkPinConflicts::default();
     let (seen_files, seen_links) = (files.clone(), links.clone());
 
@@ -1536,9 +1526,7 @@ fn handle_branch_merge_conflicts_list(globals: LoreGlobalArgs) -> u8 {
     let formatted = formatter.is_some();
     let callback = formatter.unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
-            LoreEvent::BranchMergeConflictFile(data) => {
-                seen_files.lock().push(data.path.to_string());
-            }
+            LoreEvent::BranchMergeConflictFile(data) => seen_files.push(&data.path),
             LoreEvent::BranchMergeLinkPinConflict(data) => seen_links.push(data),
             LoreEvent::Maintenance(data) => {
                 util::handle_maintenance_event(data);
@@ -1557,14 +1545,34 @@ fn handle_branch_merge_conflicts_list(globals: LoreGlobalArgs) -> u8 {
         return status;
     }
 
-    let files = files.lock();
-    if !files.is_empty() {
+    let any_files = files.print_any(&globals);
+    if !links.print_any(globals) && !any_files {
+        println!("No conflicts");
+    }
+
+    status
+}
+
+/// The paths of the files in conflict, printed under one header once the command returns.
+#[derive(Clone, Default)]
+struct ConflictFiles(Arc<Mutex<Vec<String>>>);
+
+impl ConflictFiles {
+    fn push(&self, path: &LoreString) {
+        self.0.lock().push(path.to_string());
+    }
+
+    fn print_any(&self, globals: &LoreGlobalArgs) -> bool {
+        let files = self.0.lock();
+        if files.is_empty() {
+            return false;
+        }
         println!(
             "{}Files in conflict:{}",
             CommonStyles::HEADERS,
             anstyle::Reset
         );
-        let display_path = util::cwd_relativizer(&globals);
+        let display_path = util::cwd_relativizer(globals);
         for path in files.iter() {
             println!(
                 "{}{}{}",
@@ -1573,13 +1581,8 @@ fn handle_branch_merge_conflicts_list(globals: LoreGlobalArgs) -> u8 {
                 anstyle::Reset
             );
         }
+        true
     }
-
-    if !links.print_any(globals) && files.is_empty() {
-        println!("No conflicts");
-    }
-
-    status
 }
 
 /// Link pin conflicts render after the command returns: naming a branch runs a

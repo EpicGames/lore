@@ -513,13 +513,101 @@ def folder_beside_a_link_nesting_its_repository(
     return parent, linked
 
 
+#: What `outer/shared/` holds once the nested link carries the changes
+#: `folder_in_a_link_replaced_by_a_nested_link` makes on `main`.
+NESTED_FOLDER = {
+    "outer/shared/a.txt": "a changed on main\n",
+    "outer/shared/b.txt": "b original\n",
+    "outer/shared/c.txt": "c added on main\n",
+}
+
+
+def folder_in_a_link_replaced_by_a_nested_link(
+    new_lore_repo,
+    in_the_link: dict[str, str] | None = None,
+    **link_add_options,
+) -> tuple[Lore, Lore, Lore]:
+    """Returns (parent, outer, linked) with the parent's `main` checked out. The parent links
+    `outer/` to `outer`, a repository holding `shared/`, which `feature` replaced inside `outer/`
+    with a link, given `link_add_options`, to `linked`, a repository holding the folder's files,
+    committing `in_the_link` inside that link where given. `main` then changes `a.txt` and adds
+    `c.txt` inside the folder."""
+    linked = make_repo(new_lore_repo, in_the_shared_mount(SHARED_FOLDER))
+    outer = make_repo(new_lore_repo, {"o.txt": "o\n", **SHARED_FOLDER})
+    parent = make_repo(new_lore_repo, {"root.txt": "root\n"})
+    add_a_link(parent, outer, link_path="outer")
+    parent.branch_create("feature")
+    replace_folder_with_a_link(
+        parent, linked, link_path="outer/shared", **link_add_options
+    )
+    if in_the_link:
+        parent.write_commit_push("Change files inside the nested link", in_the_link)
+    parent.branch_switch("main")
+    parent.write_commit_push(
+        "Change files under outer/shared/",
+        {
+            "outer/shared/a.txt": "a changed on main\n",
+            "outer/shared/c.txt": "c added on main\n",
+        },
+    )
+    return parent, outer, linked
+
+
+def assert_nested_link_carries(repo: Lore, outer: Lore, linked: Lore, folder: dict[str, str]):
+    """`outer/shared/` is the link to `linked` that the branch of `outer` the parent's branch
+    follows holds, serving `folder`."""
+    held = {p: text for p, text in repo.read_files().items() if p.startswith("outer/shared/")}
+    assert held == folder, f"outer/shared/ must serve the folder, got {held}"
+    nested = outer.clone(branch=repo.branch_info().name)
+    assert registered_links(nested) == {"shared": linked.get_id()}
+    assert unstaged_entries(repo) == [], "the file system must match the revision"
+
+
 def replace_folder_with_a_link(
-    repo: Lore, source: Lore, source_path: str = "/", **link_add_options
+    repo: Lore,
+    source: Lore,
+    source_path: str = "/",
+    link_path: str = "shared",
+    **link_add_options,
 ):
-    """Commits `shared/` replaced with a link to `source_path` of `source`, and pushes."""
-    repo.rmtree("shared")
-    repo.stage("shared", scan=True)
-    add_a_link(repo, source, source_path, **link_add_options)
+    """Commits the folder at `link_path` replaced with a link to `source_path` of `source`, and
+    pushes."""
+    repo.rmtree(link_path)
+    repo.stage(link_path, scan=True)
+    add_a_link(repo, source, source_path, link_path=link_path, **link_add_options)
+
+
+OTHER_FOLDER = {"other/c.txt": "c original\n", "other/d.txt": "d original\n"}
+#: The folder of the repository both `shared/` and `other/` moved into that holds each.
+FOLDER_SOURCES = {"shared": "a", "other": "b"}
+
+
+def in_the_linked_repository(files: dict[str, str]) -> dict[str, str]:
+    """`files` below `shared/` and `other/`, by their paths in the repository both moved into."""
+    linked = {}
+    for path, content in files.items():
+        folder, _, rest = path.partition("/")
+        linked[f"{FOLDER_SOURCES[folder]}/{rest}"] = content
+    return linked
+
+
+def folders_replaced_by_links_to_one_repository(
+    new_lore_repo, third: bool = False, **link_add_options
+) -> tuple[Lore, Lore]:
+    """Parent on `main` holding `shared/` and `other/`, plus a `feature` branch where links to
+    `/a` and `/b` of one repository holding both replaced them, at one pin, with `feature` checked
+    out. Where `third`, both branches also link `third/` to `/t` of that repository."""
+    folders = SHARED_FOLDER | OTHER_FOLDER
+    parent = make_repo(new_lore_repo, {"root.txt": "root\n", **folders})
+    source = make_repo(new_lore_repo, {**in_the_linked_repository(folders), "t/t.txt": "t\n"})
+    if third:
+        add_a_link(parent, source, "/t", link_path="third")
+    parent.branch_create("feature")
+    for folder, linked in FOLDER_SOURCES.items():
+        replace_folder_with_a_link(
+            parent, source, f"/{linked}", link_path=folder, **link_add_options
+        )
+    return parent, source
 
 
 def add_a_link(
@@ -534,6 +622,46 @@ def add_a_link(
     repo.link_add(link_path, source.get_id(), source_path, **link_add_options)
     repo.commit(message or f"Link {link_path}/")
     repo.push()
+
+
+FOLDER_CHANGES = {
+    "shared/a.txt": "a changed on main\n",
+    "other/c.txt": "c changed on main\n",
+    "other/e.txt": "e added on main\n",
+}
+
+
+def folders_changed_beside_links_to_one_repository(
+    new_lore_repo, on: str = "feature", **replaced
+) -> tuple[Lore, Lore, dict[str, str]]:
+    """Returns (parent, source, folders) once `folders_replaced_by_links_to_one_repository`, given
+    `replaced`, and `main` commits `FOLDER_CHANGES` inside the folders, after which `shared/` and
+    `other/` hold `folders`. Leaves `on` checked out."""
+    parent, source = folders_replaced_by_links_to_one_repository(
+        new_lore_repo, **replaced
+    )
+    parent.branch_switch("main")
+    parent.write_commit_push("Change files under shared/ and other/", FOLDER_CHANGES)
+    parent.branch_switch(on)
+    return parent, source, SHARED_FOLDER | OTHER_FOLDER | FOLDER_CHANGES
+
+
+def assert_links_carry(
+    repo: Lore, source: Lore, folders: dict[str, str], mounts: tuple[str, ...] = ("shared", "other")
+) -> str:
+    """`mounts` are the links, to `source`, at one pin, which is returned, and `shared/` and
+    `other/` serve `folders`."""
+    assert registered_links(repo) == dict.fromkeys(mounts, source.get_id())
+    pins = {link_pin_at(repo, mount) for mount in mounts}
+    assert len(pins) == 1, f"the mounts must pin one revision, got {pins}"
+    held = {
+        path: text
+        for path, text in repo.read_files().items()
+        if path.split("/")[0] in FOLDER_SOURCES
+    }
+    assert held == folders, f"the mounts must serve the folders, got {held}"
+    assert unstaged_entries(repo) == [], "the file system must match the revision"
+    return pins.pop()
 
 
 def link_replaced_by_its_folder(new_lore_repo) -> tuple[Lore, Lore]:
@@ -1960,7 +2088,7 @@ def change_actions(output: str, path: str) -> set[str]:
 
 def merge_stats(output: str) -> Counter:
     """The file counts the `--json` output of a merge reports, summed over each repository
-    it merges."""
+    it merges or carries folder changes into."""
     return sum(
         (Counter(e["stats"]) for e in parse_jsonl(output, "branchMergeStartEnd")),
         Counter(),

@@ -1989,6 +1989,7 @@ async fn repinning_staged_mounts_moves_the_mounts_sharing_the_change() {
                 BranchId::default(),
                 restaged,
                 sharing_mounts(&opened, &[]),
+                None,
             )
             .await
             .expect("repinning the mounts sharing the state");
@@ -2000,6 +2001,7 @@ async fn repinning_staged_mounts_moves_the_mounts_sharing_the_change() {
                 BranchId::default(),
                 restaged,
                 sharing_mounts(&opened, &[b]),
+                None,
             )
             .await
             .expect("repinning the mount holding the change");

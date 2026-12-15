@@ -2109,6 +2109,7 @@ async fn a_check_clearing_the_last_mark_below_a_link_carrying_a_merge_keeps_its_
                 lore_revision::lore::BranchId::default(),
                 merging,
                 |_| true,
+                None,
             )
             .await
             .expect("the link pinned to the merge");
