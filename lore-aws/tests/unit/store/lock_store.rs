@@ -1414,11 +1414,13 @@ async fn a_shed_lock_status_check_backs_off() {
     LORE_CONTEXT
         .scope(crate::store::setup_execution("test".to_string()), async {
             let mut dynamodb_mock = MockDynamoDb::default();
-            dynamodb_mock.expect_batch_get_item().returning(|_, _, _| {
-                Err(service_failure(
-                    DynamoErrorCode::ProvisionedThroughputExceededException,
-                ))
-            });
+            dynamodb_mock
+                .expect_batch_get_item()
+                .returning(|_, _, _, _| {
+                    Err(service_failure(
+                        DynamoErrorCode::ProvisionedThroughputExceededException,
+                    ))
+                });
 
             let lock_store = DynamoDbLockStore {
                 dynamodb: dynamodb_mock,
@@ -1449,7 +1451,7 @@ async fn a_lock_status_check_left_unprocessed_is_retried_until_it_succeeds() {
             let counted = reads.clone();
             dynamodb_mock
                 .expect_batch_get_item()
-                .returning(move |_, keys, _| {
+                .returning(move |_, keys, _, _| {
                     if counted.fetch_add(1, Ordering::Relaxed) == 0 {
                         Err(AwsError::UnprocessedKeys {
                             remaining: keys.len(),

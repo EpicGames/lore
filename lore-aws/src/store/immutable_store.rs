@@ -73,6 +73,7 @@ use crate::dynamodb::DynamoDbQuery;
 use crate::dynamodb::DynamoError;
 use crate::dynamodb::ExprNames;
 use crate::dynamodb::ExprValues;
+use crate::dynamodb::ItemAttributes;
 use crate::s3::S3;
 use crate::s3::S3Error;
 use crate::store::object_metadata::ObjectMetadataError;
@@ -896,7 +897,7 @@ impl AwsImmutableStore {
 
         let output = self
             .dynamodb
-            .batch_get_item(&self.fragments_table_name, items, true)
+            .batch_get_item(&self.fragments_table_name, items, true, None)
             .await
             .map_err(|e| store_failure(e, "DynamoDB fragment association batch read failed"))?;
 
@@ -1090,7 +1091,12 @@ impl AwsImmutableStore {
                     return Ok(FragmentState::Stored);
                 };
 
-                Ok(from_item::<FragmentStateEntry>(*item)
+                Ok(item
+                    .decode(ItemAttributes::All)
+                    .map_err(|e| e.to_string())
+                    .and_then(|item| {
+                        from_item::<FragmentStateEntry>(item).map_err(|e| e.to_string())
+                    })
                     .inspect_err(|e| {
                         warn!(%hash, "Failed to parse the fragment state a create lost against: {e}");
                     })
@@ -1431,7 +1437,7 @@ impl AwsImmutableStore {
 
         let output = self
             .dynamodb
-            .batch_get_item(&self.fragment_state_table_name, items, true)
+            .batch_get_item(&self.fragment_state_table_name, items, true, None)
             .await
             .map_err(|e| store_failure(e, "DynamoDB fragment state batch read failed"))?;
 
@@ -1483,7 +1489,7 @@ impl AwsImmutableStore {
 
         let output = self
             .dynamodb
-            .batch_get_item(table_name, items, true /* consistent read */)
+            .batch_get_item(table_name, items, true /* consistent read */, None)
             .await
             .map_err(|e| store_failure(e, "DynamoDB legacy fragment metadata batch read failed"))?;
 

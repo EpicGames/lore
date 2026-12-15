@@ -232,3 +232,72 @@ resource "aws_dynamodb_table" "locks" {
 
   tags = local.tags
 }
+
+# =============================================================================
+# DynamoDB — Causal locks
+# One item per (repository, scope, file) carrying both the lock and the chain
+# latest, and one backfill marker per repository. Layout from
+# lore-aws/src/store/causal_lock_store.rs.
+# Both indexes are sparse and KEYS_ONLY: an item is in `held` while it carries a
+# lock and in `scope` while it carries a latest entry or a pending mark. Each index
+# partition key carries one of 64 shards.
+# =============================================================================
+
+resource "aws_dynamodb_table" "causal_locks" {
+  name         = "${local.name}-causal-locks"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "k"
+
+  attribute {
+    name = "k"
+    type = "B"
+  }
+  attribute {
+    name = "hp"
+    type = "B"
+  }
+  attribute {
+    name = "hs"
+    type = "B"
+  }
+  attribute {
+    name = "sp"
+    type = "B"
+  }
+  attribute {
+    name = "ss"
+    type = "B"
+  }
+
+  global_secondary_index {
+    name            = "held"
+    projection_type = "KEYS_ONLY"
+
+    key_schema {
+      attribute_name = "hp"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "hs"
+      key_type       = "RANGE"
+    }
+  }
+
+  global_secondary_index {
+    name            = "scope"
+    projection_type = "KEYS_ONLY"
+
+    key_schema {
+      attribute_name = "sp"
+      key_type       = "HASH"
+    }
+    key_schema {
+      attribute_name = "ss"
+      key_type       = "RANGE"
+    }
+  }
+
+  point_in_time_recovery { enabled = true }
+
+  tags = local.tags
+}

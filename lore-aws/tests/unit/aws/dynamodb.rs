@@ -18,6 +18,7 @@ use lore_aws::aws::item::AttributeValue;
 use lore_aws::aws::item::ByteStr;
 use lore_aws::aws::item::Item;
 use lore_aws::aws::json::BodyWriter;
+use lore_aws::aws::json::ItemAttributes;
 use lore_aws::dynamodb::TRANSACT_WRITE_ITEMS_CHUNKS;
 use serde::de::DeserializeSeed;
 
@@ -120,7 +121,11 @@ fn parses_a_get_item_response() {
     let body = Bytes::from_static(br#"{"Item":{"hash":{"B":"AQI="},"state":{"N":"1"}}}"#);
 
     let output: GetItemOutput = parse(body, |deserializer, arena| {
-        GetItemSeed { arena }.deserialize(deserializer)
+        GetItemSeed {
+            arena,
+            keep: ItemAttributes::All,
+        }
+        .deserialize(deserializer)
     })
     .unwrap();
 
@@ -133,7 +138,11 @@ fn parses_a_get_item_response() {
 #[test]
 fn a_get_item_miss_reads_as_no_item() {
     let output: GetItemOutput = parse(Bytes::from_static(b"{}"), |deserializer, arena| {
-        GetItemSeed { arena }.deserialize(deserializer)
+        GetItemSeed {
+            arena,
+            keep: ItemAttributes::All,
+        }
+        .deserialize(deserializer)
     })
     .unwrap();
 
@@ -156,7 +165,11 @@ fn an_empty_read_body_is_a_protocol_failure() {
     );
 
     let output = parse(Bytes::new(), |deserializer, arena| {
-        GetItemSeed { arena }.deserialize(deserializer)
+        GetItemSeed {
+            arena,
+            keep: ItemAttributes::All,
+        }
+        .deserialize(deserializer)
     });
     assert!(matches!(
         output,
@@ -319,6 +332,46 @@ fn reads_the_item_off_a_conditional_check_failure() {
     let ErrorPayload::Item(item) = parsed.payload else {
         panic!("expected the losing row");
     };
+    let item = item.decode(ItemAttributes::All).unwrap();
+    assert_eq!(item.get("state"), Some(&AttributeValue::number(2u32)));
+}
+
+/// A refused row that can't be decoded leaves the error's code readable, and fails only its own
+/// decode.
+#[test]
+fn an_unreadable_refused_row_keeps_the_error_code_and_fails_its_decode() {
+    let body = Bytes::from_static(
+        br#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+             "Item":{"state":{"N":true}}}"#,
+    );
+
+    let parsed = parse_error_body(body).unwrap();
+
+    assert_eq!(
+        parsed.code().map(error_code_name),
+        Some("ConditionalCheckFailedException")
+    );
+    let ErrorPayload::Item(item) = parsed.payload else {
+        panic!("expected the losing row");
+    };
+    assert!(item.decode(ItemAttributes::All).is_err());
+}
+
+/// A refused row decoded for some of its attributes holds those alone.
+#[test]
+fn a_refused_row_decodes_only_the_attributes_it_is_asked_for() {
+    let body = Bytes::from_static(
+        br#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException",
+             "Item":{"hash":{"B":"AQ=="},"state":{"N":"2"},"owner":{"S":"alice"},
+                     "nested":{"M":{"state":{"N":"3"}}}}}"#,
+    );
+
+    let ErrorPayload::Item(item) = parse_error_body(body).unwrap().payload else {
+        panic!("expected the losing row");
+    };
+    let item = item.decode(ItemAttributes::Only(&["state"])).unwrap();
+
+    assert_eq!(item.len(), 1);
     assert_eq!(item.get("state"), Some(&AttributeValue::number(2u32)));
 }
 
@@ -707,11 +760,34 @@ fn a_batch_get_body_nests_its_keys_under_the_table() {
         text(batch_get_item_body(
             "fragments",
             &[key_item(), other_key_item()],
-            true
+            true,
+            None
         )),
         concat!(
             r##"{"RequestItems":{"fragments":{"Keys":[{"hash":{"B":"AQI="}},{"hash":{"B":"Aw=="}}],"##,
             r##""ConsistentRead":true}}}"##,
+        )
+    );
+}
+
+/// A projection sits beside the keys, with the names its placeholders stand for.
+#[test]
+fn a_batch_get_body_carries_its_projection_beside_the_keys() {
+    let projection = Projection {
+        expression: "hash, #state",
+        names: &[("#state", "state")],
+    };
+    assert_eq!(
+        text(batch_get_item_body(
+            "fragments",
+            &[key_item()],
+            false,
+            Some(&projection)
+        )),
+        concat!(
+            r##"{"RequestItems":{"fragments":{"Keys":[{"hash":{"B":"AQI="}}],"##,
+            r##""ConsistentRead":false,"ProjectionExpression":"hash, #state","##,
+            r##""ExpressionAttributeNames":{"#state":"state"}}}}"##,
         )
     );
 }
@@ -941,4 +1017,146 @@ mod parse_error_body_throttling_reasons {
             Some(ThrottlingReason::TableWriteKeyRangeThroughputExceeded)
         );
     }
+}
+
+/// A conditional update writes its expressions, what it hands back both ways, and its maps.
+#[test]
+fn an_update_item_body_writes_its_condition_and_what_it_hands_back() {
+    let update = Update {
+        expression: "SET #t = :t",
+        condition: Some("attribute_not_exists(#t)"),
+        names: smallvec::smallvec![("#t", "transaction")],
+        values: smallvec::smallvec![(":t", AttributeValue::string("x"))],
+        return_values: ReturnValue::AllOld,
+        return_values_on_failure: true,
+        returned_attributes: ItemAttributes::All,
+    };
+
+    assert_eq!(
+        text(update_item_body("causal", &key_item(), &update)),
+        concat!(
+            r##"{"TableName":"causal","Key":{"hash":{"B":"AQI="}},"UpdateExpression":"SET #t = :t","##,
+            r##""ReturnValues":"ALL_OLD","ConditionExpression":"attribute_not_exists(#t)","##,
+            r##""ReturnValuesOnConditionCheckFailure":"ALL_OLD","##,
+            r##""ExpressionAttributeNames":{"#t":"transaction"},"##,
+            r##""ExpressionAttributeValues":{":t":{"S":"x"}}}"##,
+        )
+    );
+}
+
+/// An unconditional update still sends its values, and asks for nothing on a failure it can't
+/// have.
+#[test]
+fn an_unconditional_update_item_body_sends_its_values_alone() {
+    let update = Update {
+        expression: "SET l = if_not_exists(l, :empty)",
+        condition: None,
+        names: ExprNames::new(),
+        values: smallvec::smallvec![(":empty", AttributeValue::L(Vec::new()))],
+        return_values: ReturnValue::None,
+        return_values_on_failure: false,
+        returned_attributes: ItemAttributes::All,
+    };
+
+    assert_eq!(
+        text(update_item_body("causal", &key_item(), &update)),
+        concat!(
+            r##"{"TableName":"causal","Key":{"hash":{"B":"AQI="}},"##,
+            r##""UpdateExpression":"SET l = if_not_exists(l, :empty)","ReturnValues":"NONE","##,
+            r##""ExpressionAttributeValues":{":empty":{"L":[]}}}"##,
+        )
+    );
+}
+
+/// `DescribeTable`'s item count is read from the table it describes, past the fields around it.
+#[test]
+fn a_describe_table_response_gives_the_item_count() {
+    let body = Bytes::from_static(
+        br#"{"Table":{"TableName":"causal","ItemCount":42,"KeySchema":[{"AttributeName":"k"}]},"Other":{}}"#,
+    );
+
+    let description: TableDescription = parse(body, |deserializer, arena| {
+        DescribeTableSeed { arena }.deserialize(deserializer)
+    })
+    .expect("the response parses");
+
+    assert_eq!(description.item_count, 42);
+}
+
+/// A causal lock item with both halves: twelve attributes, more than an [`Item`] holds inline.
+const LOCK_ITEM: &str = concat!(
+    r#"{"k":{"B":"AQ=="},"holder":{"B":"Ag=="},"owner_id":{"S":"alice"},"#,
+    r#""transaction":{"B":"Aw=="},"confirmed":{"BOOL":true},"expires_at":{"N":"17"},"#,
+    r#""node_id":{"N":"5"},"resolved_revision":{"B":"BA=="},"hp":{"B":"BQ=="},"#,
+    r#""hs":{"B":"Bg=="},"revision":{"B":"Bw=="},"content":{"B":"CA=="}}"#,
+);
+
+/// Serializes the tests that count allocations: counting is enabled for the whole process.
+pub(crate) static ALLOCATION_COUNTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The allocations `run` makes on this thread.
+pub(crate) fn allocations_of(run: impl FnOnce()) -> u64 {
+    let _counting = ALLOCATION_COUNTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    lore_base::allocator::set_allocation_counting(true);
+    let before = lore_base::allocator::thread_allocation_count();
+    run();
+    let allocations = lore_base::allocator::thread_allocation_count() - before;
+    lore_base::allocator::set_allocation_counting(false);
+    allocations
+}
+
+/// A refused row decoded for the few attributes a check reads stays in the item's inline storage,
+/// where the whole row spills to the heap.
+#[test]
+fn a_refused_row_decoded_for_a_few_attributes_allocates_nothing() {
+    let body = Bytes::from(format!(
+        r#"{{"__type":"ConditionalCheckFailedException","Item":{LOCK_ITEM}}}"#
+    ));
+    let ErrorPayload::Item(item) = parse_error_body(body).unwrap().payload else {
+        panic!("expected the losing row");
+    };
+    let keep = ItemAttributes::Only(&["holder", "owner_id"]);
+    drop(item.decode(keep).unwrap());
+
+    let filtered = allocations_of(|| {
+        for _ in 0..16 {
+            assert_eq!(item.decode(keep).unwrap().len(), 2);
+        }
+    });
+    let whole = allocations_of(|| {
+        for _ in 0..16 {
+            assert_eq!(item.decode(ItemAttributes::All).unwrap().len(), 12);
+        }
+    });
+
+    assert_eq!(filtered, 0);
+    assert!(
+        whole >= 16,
+        "a whole row allocated {whole} times for 16 decodes"
+    );
+}
+
+/// An update's returned item decoded for the attributes it keeps allocates nothing.
+#[test]
+fn an_update_item_response_decoded_for_a_few_attributes_allocates_nothing() {
+    let body = Bytes::from(format!(r#"{{"Attributes":{LOCK_ITEM}}}"#));
+    let keep = ItemAttributes::Only(&["holder", "revision", "pending"]);
+    let decode = || {
+        parse(body.clone(), |deserializer, arena| {
+            UpdateItemSeed { arena, keep }.deserialize(deserializer)
+        })
+        .unwrap()
+    };
+    drop(decode());
+
+    let allocations = allocations_of(|| {
+        for _ in 0..16 {
+            let attributes = decode().attributes.expect("the item comes back");
+            assert_eq!(attributes.len(), 2);
+        }
+    });
+
+    assert_eq!(allocations, 0);
 }

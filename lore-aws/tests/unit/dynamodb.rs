@@ -19,6 +19,7 @@ use lore_aws::dynamodb::DynamoDbImpl;
 use lore_aws::dynamodb::default_unprocessed_keys_retry;
 use lore_revision::util::time::RetryPolicy;
 
+use crate::aws::test_server::StubResponse;
 use crate::aws::test_server::StubServer;
 
 /// The facade over a real client pointed at `server`, signing with static credentials.
@@ -56,4 +57,18 @@ fn dynamodb_resending_with(
         Vec::new(),
         unprocessed_keys_retry,
     )
+}
+
+/// `table_exists` reads only whether `DescribeTable` succeeded, so a table whose description
+/// doesn't parse still reads as present.
+#[tokio::test]
+async fn an_existing_table_reads_as_present_whatever_its_description() {
+    let server = StubServer::start(vec![StubResponse::ok(r#"{"Table":"unexpected"}"#)]).await;
+
+    assert!(
+        dynamodb_for(&server)
+            .table_exists(&Arc::from("fragments"))
+            .await
+            .expect("not an error")
+    );
 }

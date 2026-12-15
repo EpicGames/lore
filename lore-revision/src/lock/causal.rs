@@ -266,13 +266,11 @@ pub struct Move {
 
 /// One key [`CausalLockStore::conclude`] concludes, with the session the push validated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Conclusion<'a> {
+pub struct Conclusion {
     /// The entry key.
     pub key: Hash,
     /// The file id the key derives from.
     pub file: Context,
-    /// The user who holds the lock.
-    pub owner: &'a str,
     /// The transaction that holds the lock.
     pub transaction: TransactionId,
     /// The latest entry to write.
@@ -423,12 +421,12 @@ pub trait CausalLockStore: Send + Sync {
     ) -> Result<(), LockError>;
 
     /// Writes each entry's latest entry, clearing a pending mark, and releases its lock in one
-    /// write per key, conditional on the lock being confirmed and held by `holder` for the
-    /// entry's owner under the entry's transaction. An expired lock that nobody has taken and the
-    /// reaper hasn't released still concludes; one taken since carries another transaction and is
-    /// left alone. Returns the keys whose condition failed, leaving out a key that holds no lock
-    /// and whose latest entry is the entry's, as a key listed again finds it once its first write
-    /// has applied.
+    /// write per key, conditional on the lock being confirmed and held by `holder` for `owner`
+    /// under the entry's transaction. An expired lock that nobody has taken and the reaper hasn't
+    /// released still concludes; one taken since carries another transaction and is left alone.
+    /// Returns the keys whose condition failed, leaving out a key that holds no lock and whose
+    /// latest entry is the entry's, as a key listed again finds it once its first write has
+    /// applied.
     ///
     /// The store doesn't check the repository's backfill state: the caller concludes without
     /// writing a latest entry until [`Self::backfill_state`] records completion.
@@ -437,7 +435,8 @@ pub trait CausalLockStore: Send + Sync {
         repository: RepositoryId,
         scope: Context,
         holder: BranchId,
-        entries: &[Conclusion<'_>],
+        owner: &str,
+        entries: &[Conclusion],
     ) -> Result<Vec<Hash>, LockError>;
 
     /// Releases each key's lock without a holder check. Keeps the chain.

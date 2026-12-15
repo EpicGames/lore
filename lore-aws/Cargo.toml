@@ -13,6 +13,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true }
 dashmap = { workspace = true }
+futures = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 opentelemetry = { workspace = true }
@@ -58,6 +59,8 @@ temp-env = { workspace = true, features = ["async_closure"] }
 tokio = { workspace = true, features = ["test-util"] }
 lore-aws = { workspace = true, features = ["test-util"] }
 lore-base = { workspace = true, features = ["test-util"] }
+# `test-util` for the manual clock the causal lock store's tests judge expiry by.
+lore-revision = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []

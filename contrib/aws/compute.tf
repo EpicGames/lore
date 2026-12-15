@@ -215,6 +215,7 @@ resource "aws_ecs_task_definition" "lore" {
         { name = "LORE__PLUGINS__AWS__IMMUTABLE_STORE__DYNAMODB_FRAGMENT_STATE_TABLE", value = aws_dynamodb_table.fragment_state.name },
         { name = "LORE__PLUGINS__AWS__MUTABLE_STORE__DYNAMODB_TABLE", value = aws_dynamodb_table.mutable.name },
         { name = "LORE__PLUGINS__AWS__LOCK_STORE__DYNAMODB_TABLE", value = aws_dynamodb_table.locks.name },
+        { name = "LORE__PLUGINS__AWS__LOCK_STORE__CAUSAL_DYNAMODB_TABLE", value = aws_dynamodb_table.causal_locks.name },
         ],
         # Set only where objects predating fragment metadata on the S3 object may still
         # exist. Unset, an object carrying no metadata is damaged rather than merely old.

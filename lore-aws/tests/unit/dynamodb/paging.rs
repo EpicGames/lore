@@ -49,7 +49,7 @@ async fn a_batch_that_never_drains_gives_up_after_its_resends() {
         .build();
 
     let error = dynamodb_resending_with(&server, resends)
-        .batch_get_item(&Arc::from("t"), vec![key()], true)
+        .batch_get_item(&Arc::from("t"), vec![key()], true, None)
         .await
         .expect_err("a read that never completed is not a result");
 
@@ -77,7 +77,7 @@ async fn a_batch_that_drains_returns_every_item() {
     .await;
 
     let items = store_for(&server)
-        .batch_get_item(&Arc::from("t"), vec![key_of(1), key_of(2)], true)
+        .batch_get_item(&Arc::from("t"), vec![key_of(1), key_of(2)], true, None)
         .await
         .expect("the second ask completes the batch");
 

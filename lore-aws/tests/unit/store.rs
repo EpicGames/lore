@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod causal_lock_store;
 mod fake;
 mod immutable_store;
 mod lock_store;

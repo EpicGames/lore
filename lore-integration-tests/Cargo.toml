@@ -73,6 +73,8 @@ rcgen = { workspace = true }
 # The header and method types of the requests the fixtures send through `ClientCore`.
 http = { workspace = true }
 serde = { workspace = true }
+# The lock store plugin's configuration, as a server reads it, for the causal lock store tests.
+toml = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = { workspace = true }

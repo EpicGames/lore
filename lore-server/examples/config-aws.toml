@@ -75,6 +75,9 @@ timeout_millis = 15000
 # Lock store settings (DynamoDB)
 [plugins.aws.lock_store]
 dynamodb_table = "lore-locks"
+# The causal lock store's table, with its `held` and `scope` indexes. Unset, no causal lock
+# store is built.
+# causal_dynamodb_table = "lore-causal-locks"
 # dynamodb_endpoint_url = "http://localhost:4566"
 # dynamodb_region = "us-east-1"
 dynamodb_slow_operation_threshold_millis = 1000

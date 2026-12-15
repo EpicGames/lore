@@ -282,6 +282,34 @@ async fn test_lock_store_config_error_includes_field_name() {
     );
 }
 
+/// Without a causal table the plugin builds no causal lock store, and reaches no service.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_lock_store_builds_no_causal_store_without_a_causal_table() {
+    let config: toml::Value = toml::from_str(
+        "dynamodb_table = \"locks\"\ndynamodb_endpoint_url = \"http://127.0.0.1:9\"",
+    )
+    .unwrap();
+
+    let causal = AwsLockStorePluginFactory
+        .create_causal(&config)
+        .expect("no causal store is no failure");
+
+    assert!(causal.is_none());
+}
+
+/// A configuration the plugin can't read is refused for the causal store as for the legacy one.
+#[tokio::test]
+async fn test_lock_store_causal_store_refuses_an_unreadable_config() {
+    let config: toml::Value = toml::from_str("causal_dynamodb_table = \"causal-locks\"").unwrap();
+
+    let err = AwsLockStorePluginFactory
+        .create_causal(&config)
+        .err()
+        .expect("the config lacks the lock table");
+
+    assert!(err.as_plugin_config_error().is_some());
+}
+
 /// An immutable store config whose shared `http` table sets `shared` as its limit, and whose S3 and
 /// `DynamoDB` clients set `s3` and `dynamodb`.
 fn immutable_config(

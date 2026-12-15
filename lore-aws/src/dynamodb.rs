@@ -29,18 +29,24 @@ use crate::aws::dynamodb::DynamoResult;
 pub use crate::aws::dynamodb::ExprNames;
 pub use crate::aws::dynamodb::ExprValues;
 use crate::aws::dynamodb::GetItemOutput;
+pub use crate::aws::dynamodb::Projection;
 use crate::aws::dynamodb::QueryOutput;
 use crate::aws::dynamodb::QueryRequest;
 pub use crate::aws::dynamodb::ReturnValue;
 use crate::aws::dynamodb::ScanRequest;
 pub use crate::aws::dynamodb::Select;
+pub use crate::aws::dynamodb::TableDescription;
 pub use crate::aws::dynamodb::TransactDelete;
 pub use crate::aws::dynamodb::TransactPut;
 pub use crate::aws::dynamodb::TransactWriteItem;
+pub use crate::aws::dynamodb::Update;
+pub use crate::aws::dynamodb::UpdateItemOutput;
+pub use crate::aws::dynamodb::UpdateValues;
 use crate::aws::dynamodb::WriteOutput;
 use crate::aws::error::AwsCallError;
 use crate::aws::error::DynamoErrorCode;
 use crate::aws::item::Item;
+pub use crate::aws::json::ItemAttributes;
 use crate::aws::observe::observe_aws_operation_callback;
 use crate::aws_error::AwsError;
 use crate::dynamodb::query_output_accumulation::QueryOutputAccumulation;
@@ -57,6 +63,7 @@ pub type DynamoError = AwsError<AwsCallError<DynamoErrorCode>>;
 pub const METRICS_TABLE_NAME_KEY: &str = "table_name";
 const METRICS_PUT_ITEM_CONTEXT: &str = "put_item";
 const METRICS_DELETE_ITEM_CONTEXT: &str = "delete_item";
+const METRICS_UPDATE_ITEM_CONTEXT: &str = "update_item";
 const METRICS_CONDITIONAL_ATTRIBUTE: &str = "conditional";
 
 const METRICS_BATCH_OPERATION_TOTAL_SIZE: &str = "batch_operation_size";
@@ -137,6 +144,8 @@ pub trait DynamoDbQuery {
     }
 }
 
+/// A condition's expression and the names and values it refers to.
+#[derive(Debug, PartialEq)]
 pub struct ConditionParts {
     pub condition_expression: &'static str,
     pub expression_names: ExprNames,
@@ -269,6 +278,8 @@ impl DynamoDbImpl {
         }
     }
 
+    /// Whether `table_name` exists: any successful `DescribeTable` answer counts, whatever its body
+    /// holds.
     #[tracing::instrument(name = "DynamoDbImpl::table_exists", skip_all)]
     pub async fn table_exists(&self, table_name: &Arc<str>) -> Result<bool, DynamoError> {
         let labels = {
@@ -281,6 +292,32 @@ impl DynamoDbImpl {
 
         self.client
             .table_exists(table_name)
+            .observe(
+                self.instruments.operation_latency_histogram.clone(),
+                labels,
+                observe_aws_operation_callback(self.slow_operation_duration),
+            )
+            .await
+            .output
+            .map_err(AwsError::Aws)
+    }
+
+    /// The table's description, absent where the table doesn't exist.
+    #[tracing::instrument(name = "DynamoDbImpl::describe_table", skip_all)]
+    pub async fn describe_table(
+        &self,
+        table_name: &Arc<str>,
+    ) -> Result<Option<TableDescription>, DynamoError> {
+        let labels = {
+            let mut labels = self
+                .instruments
+                .get_labels_for_operation_context("describe_table");
+            labels.push(KeyValue::new(METRICS_TABLE_NAME_KEY, table_name.clone()));
+            labels
+        };
+
+        self.client
+            .describe_table(table_name)
             .observe(
                 self.instruments.operation_latency_histogram.clone(),
                 labels,
@@ -349,14 +386,16 @@ impl DynamoDbImpl {
             .map_err(AwsError::Aws)
     }
 
-    /// Read `items` from `table_name`, in chunks of at most [`BATCH_GET_ITEM_MAX_COUNT`] keys read
-    /// concurrently, resending the keys a chunk leaves unprocessed as [`batch_get_chunks`]
-    /// describes. Items come back in no particular order.
+    /// Read `items` from `table_name`, each whole or, under `projection`, only the attributes it
+    /// names, in chunks of at most [`BATCH_GET_ITEM_MAX_COUNT`] keys read concurrently, resending
+    /// the keys a chunk leaves unprocessed as [`batch_get_chunks`] describes. Items come back in no
+    /// particular order.
     pub async fn batch_get_item(
         &self,
         table_name: &Arc<str>,
         items: Vec<Item>,
         consistent: bool,
+        projection: Option<&'static Projection>,
     ) -> Result<Vec<Item>, DynamoError> {
         let base_labels = {
             let mut labels = self
@@ -391,6 +430,7 @@ impl DynamoDbImpl {
             client: self.client.clone(),
             table: table_name.clone(),
             consistent,
+            projection,
             latency: self.instruments.operation_latency_histogram.clone(),
             labels: base_labels.clone(),
             slow_operation_duration: self.slow_operation_duration,
@@ -497,33 +537,50 @@ impl DynamoDbImpl {
     /// `ConditionalCheckFailedException` carrying the item as the condition found it, or no item
     /// when there was none.
     #[tracing::instrument(name = "DynamoDbImpl::delete_item_conditional", skip_all)]
-    pub async fn delete_item_conditional<T>(
+    pub async fn delete_item_conditional(
         &self,
         table_name: &Arc<str>,
-        key: Item,
-        condition: T,
-    ) -> Result<WriteOutput, DynamoError>
-    where
-        T: DynamoDbCondition + 'static,
-    {
-        let ConditionParts {
-            condition_expression,
-            expression_names,
-            expression_values,
-        } = condition.into_parts();
-
+        key: &Item,
+        condition: &ConditionParts,
+    ) -> Result<WriteOutput, DynamoError> {
         let condition = Condition {
-            expression: condition_expression,
-            names: &expression_names,
-            values: &expression_values,
+            expression: condition.condition_expression,
+            names: &condition.expression_names,
+            values: &condition.expression_values,
             return_values_on_failure: true,
         };
 
         self.client
-            .delete_item(table_name, &key, Some(&condition))
+            .delete_item(table_name, key, Some(&condition))
             .observe(
                 self.instruments.operation_latency_histogram.clone(),
                 self.write_labels(METRICS_DELETE_ITEM_CONTEXT, table_name, true),
+                observe_aws_operation_callback(self.slow_operation_duration),
+            )
+            .await
+            .output
+            .map_err(AwsError::Aws)
+    }
+
+    /// Updates the item at `key` as `update` says, under its condition where it has one. A refused
+    /// condition fails with `ConditionalCheckFailedException`, carrying the item as the condition
+    /// found it where `update` asks for it.
+    #[tracing::instrument(name = "DynamoDbImpl::update_item", skip_all)]
+    pub async fn update_item(
+        &self,
+        table_name: &Arc<str>,
+        key: &Item,
+        update: &Update,
+    ) -> Result<UpdateItemOutput, DynamoError> {
+        self.client
+            .update_item(table_name, key, update)
+            .observe(
+                self.instruments.operation_latency_histogram.clone(),
+                self.write_labels(
+                    METRICS_UPDATE_ITEM_CONTEXT,
+                    table_name,
+                    update.condition.is_some(),
+                ),
                 observe_aws_operation_callback(self.slow_operation_duration),
             )
             .await
@@ -883,6 +940,7 @@ struct ObservedBatchGet {
     client: DynamoClient,
     table: Arc<str>,
     consistent: bool,
+    projection: Option<&'static Projection>,
     latency: Histogram<f64>,
     labels: LabelArray,
     slow_operation_duration: Duration,
@@ -891,7 +949,7 @@ struct ObservedBatchGet {
 impl BatchGetRequest for ObservedBatchGet {
     async fn send(&self, keys: &[Item]) -> DynamoResult<BatchGetItemOutput> {
         self.client
-            .batch_get_item(&self.table, keys, self.consistent)
+            .batch_get_item(&self.table, keys, self.consistent, self.projection)
             .observe(
                 self.latency.clone(),
                 self.labels.clone(),
@@ -1131,6 +1189,11 @@ mock! {
             table_name: &Arc<str>,
         ) -> Result<bool, DynamoError>;
 
+        pub async fn describe_table(
+            &self,
+            table_name: &Arc<str>,
+        ) -> Result<Option<TableDescription>, DynamoError>;
+
         #[tracing::instrument(name = "DynamoDbImpl::get_item", skip_all)]
         pub async fn get_item(
             &self,
@@ -1147,11 +1210,13 @@ mock! {
             consistent: bool,
         ) -> Result<bool, DynamoError>;
 
+        #[allow(clippy::ref_option_ref)]
         pub async fn batch_get_item(
             &self,
             table_name: &Arc<str>,
             items: Vec<Item>,
             consistent: bool,
+            projection: Option<&'static Projection>,
         ) -> Result<Vec<Item>, DynamoError>;
 
         #[tracing::instrument(name = "DynamoDbImpl::put_item", skip_all)]
@@ -1179,14 +1244,19 @@ mock! {
         ) -> Result<WriteOutput, DynamoError>;
 
         #[tracing::instrument(name = "DynamoDbImpl::delete_item_conditional", skip_all)]
-        pub async fn delete_item_conditional<T>(
+        pub async fn delete_item_conditional(
             &self,
             table_name: &Arc<str>,
-            key: Item,
-            condition: T,
-        ) -> Result<WriteOutput, DynamoError>
-        where
-            T: DynamoDbCondition + 'static;
+            key: &Item,
+            condition: &ConditionParts,
+        ) -> Result<WriteOutput, DynamoError>;
+
+        pub async fn update_item(
+            &self,
+            table_name: &Arc<str>,
+            key: &Item,
+            update: &Update,
+        ) -> Result<UpdateItemOutput, DynamoError>;
 
         #[tracing::instrument(name = "DynamoDbImpl::transact_write_items", skip_all)]
         pub async fn transact_write_items(

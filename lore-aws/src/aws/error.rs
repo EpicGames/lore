@@ -8,6 +8,7 @@
 //! a failed condition, and a cancelled transaction's reasons — travel with it.
 use std::fmt;
 
+use bytes::Bytes;
 use http::StatusCode;
 
 use crate::aws::item::ByteStr;
@@ -72,20 +73,24 @@ impl fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 
 /// Extra detail carried on the error bodies that callers read rather than just report.
-///
-/// The item is boxed: an [`Item`] holds four attributes inline, and an error that carries none —
-/// which is almost all of them — should not pay for the space.
 #[derive(Debug, Default, PartialEq)]
 pub enum ErrorPayload {
     #[default]
     None,
     /// `ReturnValuesOnConditionCheckFailure=ALL_OLD` puts the losing row on the error.
-    Item(Box<Item>),
+    Item(RefusedItem),
     /// A cancelled transaction says why, per item, in request order.
     CancellationReasons(Vec<CancellationReason>),
     /// The first throttling reason reported by the service that this build recognises.
     ThrottlingReason(ThrottlingReason),
 }
+
+/// The row a refused conditional write handed back, still encoded in the error body it came in.
+///
+/// Holding the body shares its buffer, so a refusal costs no allocation until its row is decoded,
+/// and the caller decodes only the attributes it reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefusedItem(pub(crate) Bytes);
 
 /// Declare [`ThrottlingReason`] from one list of variants, each named as the service spells it, so
 /// the parser and the metric label cannot disagree about which reasons exist.
@@ -319,7 +324,7 @@ impl<E: ServiceErrorCode> ServiceError<E> {
     }
 
     /// The item a failed conditional write returned, if it asked for one.
-    pub fn item(&self) -> Option<&Item> {
+    pub fn item(&self) -> Option<&RefusedItem> {
         match &self.payload {
             ErrorPayload::Item(item) => Some(item),
             _ => None,

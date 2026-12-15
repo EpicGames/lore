@@ -170,7 +170,12 @@ async fn a_batch_read_past_the_limit_is_split_and_gathered() {
             .await;
 
             let rows = dynamodb_for(&server)
-                .batch_get_item(&Arc::from("t"), (0..total).map(numbered).collect(), true)
+                .batch_get_item(
+                    &Arc::from("t"),
+                    (0..total).map(numbered).collect(),
+                    true,
+                    None,
+                )
                 .await
                 .expect("every call answers");
 

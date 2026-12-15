@@ -89,25 +89,44 @@ resource "aws_iam_role_policy" "task_dynamodb" {
   role        = aws_iam_role.task.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-      Action = [
-        "dynamodb:GetItem",
-        "dynamodb:PutItem",
-        "dynamodb:DeleteItem",
-        "dynamodb:Query",
-        "dynamodb:BatchGetItem",
-        "dynamodb:DescribeTable",
-        "dynamodb:TransactWriteItems",
-      ]
-      Resource = concat([
-        aws_dynamodb_table.fragments.arn,
-        aws_dynamodb_table.fragment_state.arn,
-        aws_dynamodb_table.mutable.arn,
-        aws_dynamodb_table.locks.arn,
-        "${aws_dynamodb_table.locks.arn}/index/*",
-      ], data.aws_dynamodb_table.fragment_metadata[*].arn)
-    }]
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:PutItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:Query",
+          "dynamodb:BatchGetItem",
+          "dynamodb:DescribeTable",
+          "dynamodb:TransactWriteItems",
+        ]
+        Resource = concat([
+          aws_dynamodb_table.fragments.arn,
+          aws_dynamodb_table.fragment_state.arn,
+          aws_dynamodb_table.mutable.arn,
+          aws_dynamodb_table.locks.arn,
+          "${aws_dynamodb_table.locks.arn}/index/*",
+        ], data.aws_dynamodb_table.fragment_metadata[*].arn)
+      },
+      {
+        # The causal lock store writes each item with its own UpdateItem or DeleteItem, and
+        # never a batch or a transaction.
+        Effect = "Allow"
+        Action = [
+          "dynamodb:GetItem",
+          "dynamodb:UpdateItem",
+          "dynamodb:DeleteItem",
+          "dynamodb:Query",
+          "dynamodb:BatchGetItem",
+          "dynamodb:DescribeTable",
+        ]
+        Resource = [
+          aws_dynamodb_table.causal_locks.arn,
+          "${aws_dynamodb_table.causal_locks.arn}/index/*",
+        ]
+      },
+    ]
   })
 }
 

@@ -5,7 +5,7 @@
 //! This module provides plugin factories for AWS-backed stores:
 //! - [`AwsImmutableStorePluginFactory`] - Creates S3/`DynamoDB`-backed immutable stores
 //! - [`AwsMutableStorePluginFactory`] - Creates `DynamoDB`-backed mutable stores
-//! - [`AwsLockStorePluginFactory`] - Creates `DynamoDB`-backed lock stores
+//! - [`AwsLockStorePluginFactory`] - Creates `DynamoDB`-backed lock stores and causal lock stores
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -15,6 +15,8 @@ use lore_aws::clients::AwsClientBuilder;
 use lore_aws::clients::HttpClientSettings;
 use lore_aws::clients::StoreKind;
 use lore_aws::clients::TimeoutConfig;
+use lore_aws::dynamodb::DynamoDb;
+use lore_aws::store::causal_lock_store::DynamoDbCausalLockStore;
 use lore_aws::store::immutable_store::AwsImmutableStore;
 use lore_aws::store::immutable_store::AwsImmutableStoreSettings;
 use lore_aws::store::immutable_store::DEFAULT_ASSOCIATION_THROTTLE_RETRIES;
@@ -29,6 +31,11 @@ use lore_base::error::PluginConfigError;
 use lore_base::error::PluginInitError;
 use lore_base::runtime::runtime;
 use lore_revision::lock::LockStore;
+use lore_revision::lock::causal::CausalLockStore;
+use lore_revision::lock::causal::Clock;
+use lore_revision::lock::causal::Lease;
+use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
+use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::util::time::RetryPolicy;
 use lore_revision::util::time::RetrySettings;
 use lore_storage::ImmutableStore;
@@ -220,6 +227,11 @@ pub struct AwsLockStorePluginConfig {
 
     /// `DynamoDB` table name for storing locks.
     pub dynamodb_table: String,
+
+    /// `DynamoDB` table name for the causal lock store, with its `held` and `scope` indexes. Unset,
+    /// the plugin builds no causal lock store.
+    #[serde(default)]
+    pub causal_dynamodb_table: Option<String>,
 
     /// Optional `DynamoDB` endpoint URL (for `LocalStack` or other `DynamoDB`-compatible services).
     /// When unset, `AWS_ENDPOINT_URL_DYNAMODB` or `AWS_ENDPOINT_URL` applies.
@@ -507,7 +519,8 @@ impl MutableStorePluginFactory for AwsMutableStorePluginFactory {
 
 /// Plugin factory for creating `DynamoDB` lock stores.
 ///
-/// This factory creates [`DynamoDbLockStore`] instances backed by `DynamoDB`.
+/// This factory creates [`DynamoDbLockStore`] instances backed by `DynamoDB`, and, where its
+/// configuration names a causal table, a [`DynamoDbCausalLockStore`] over it.
 pub struct AwsLockStorePluginFactory;
 
 impl LockStorePluginFactory for AwsLockStorePluginFactory {
@@ -516,29 +529,12 @@ impl LockStorePluginFactory for AwsLockStorePluginFactory {
     }
 
     fn validate_config(&self, config: &toml::Value) -> Result<(), PluginError> {
-        let plugin_name = self.name();
-
-        // Deserialize and validate configuration without creating AWS clients
-        let _plugin_config: AwsLockStorePluginConfig = config.clone().try_into().map_err(|e| {
-            PluginError::from(PluginConfigError {
-                plugin_name: plugin_name.to_string(),
-                message: format!("Failed to deserialize DynamoDB lock store config: {e}"),
-            })
-        })?;
-
-        Ok(())
+        lock_store_config(self.name(), config).map(|_| ())
     }
 
     fn create(&self, config: &toml::Value) -> Result<Arc<dyn LockStore>, PluginError> {
         let plugin_name = self.name();
-
-        // Deserialize configuration
-        let plugin_config: AwsLockStorePluginConfig = config.clone().try_into().map_err(|e| {
-            PluginError::from(PluginConfigError {
-                plugin_name: plugin_name.to_string(),
-                message: format!("Failed to deserialize DynamoDB lock store config: {e}"),
-            })
-        })?;
+        let plugin_config = lock_store_config(plugin_name, config)?;
 
         info!(
             plugin_name = plugin_name,
@@ -546,47 +542,100 @@ impl LockStorePluginFactory for AwsLockStorePluginFactory {
             "Creating DynamoDB lock store: {plugin_config:?}"
         );
 
-        // Plugin construction is a synchronous trait method. It runs once at startup, one plugin
-        // at a time, so at most one core is handed off at a time.
-        #[allow(clippy::disallowed_methods)]
-        let dynamodb_client = tokio::task::block_in_place(|| {
-            runtime().block_on(async {
-                let builder = AwsClientBuilder::builder()
-                    .with_http_settings(&plugin_config.http)
-                    .for_store(StoreKind::Lock)
-                    .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
-                    .maybe_region(plugin_config.dynamodb_region.clone())
-                    .with_timeout_config(
-                        TimeoutConfig::builder()
-                            .operation_timeout(Duration::from_millis(plugin_config.timeout_millis))
-                            .build(),
-                    )
-                    .build_config()
-                    .with_slow_operation_threshold(
-                        plugin_config.dynamodb_slow_operation_threshold_millis,
-                    )
-                    .maybe_unprocessed_keys_retry(
-                        plugin_config
-                            .dynamodb_unprocessed_keys_retry
-                            .as_ref()
-                            .map(RetryPolicy::from),
-                    )
-                    .dynamodb()
-                    .ensure_table(&plugin_config.dynamodb_table);
-
-                Box::pin(builder.build()).await.map_err(|e| {
-                    PluginError::from(PluginInitError {
-                        plugin_name: plugin_name.to_string(),
-                        message: format!("Failed to create DynamoDB client: {e}"),
-                    })
-                })
-            })
-        })?;
-
+        let dynamodb_client =
+            lock_store_client(plugin_name, &plugin_config, &plugin_config.dynamodb_table)?;
         let store = DynamoDbLockStore::new(dynamodb_client, plugin_config.dynamodb_table);
 
         Ok(Arc::new(store))
     }
+
+    /// The causal lock store over `causal_dynamodb_table`, or `None` where the key is unset. It
+    /// builds a `DynamoDB` client of its own, apart from the one [`Self::create`] builds.
+    fn create_causal(
+        &self,
+        config: &toml::Value,
+    ) -> Result<Option<Arc<dyn CausalLockStore>>, PluginError> {
+        let plugin_name = self.name();
+        let plugin_config = lock_store_config(plugin_name, config)?;
+        let Some(table) = plugin_config.causal_dynamodb_table.as_deref() else {
+            return Ok(None);
+        };
+
+        info!(
+            plugin_name = plugin_name,
+            causal_dynamodb_table = table,
+            "Creating DynamoDB causal lock store"
+        );
+
+        let dynamodb_client = lock_store_client(plugin_name, &plugin_config, table)?;
+        let store = DynamoDbCausalLockStore::new(
+            dynamodb_client,
+            table,
+            Lease::default(),
+            Clock::system(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        );
+
+        Ok(Some(Arc::new(store)))
+    }
+}
+
+/// The lock store plugin's configuration, read from `config`.
+fn lock_store_config(
+    plugin_name: &str,
+    config: &toml::Value,
+) -> Result<AwsLockStorePluginConfig, PluginError> {
+    config.clone().try_into().map_err(|e| {
+        PluginError::from(PluginConfigError {
+            plugin_name: plugin_name.to_string(),
+            message: format!("Failed to deserialize DynamoDB lock store config: {e}"),
+        })
+    })
+}
+
+/// A `DynamoDB` client built from the lock store plugin's configuration, refusing a `table` that
+/// doesn't exist.
+fn lock_store_client(
+    plugin_name: &str,
+    plugin_config: &AwsLockStorePluginConfig,
+    table: &str,
+) -> Result<DynamoDb, PluginError> {
+    // Plugin construction is a synchronous trait method. It runs once at startup, one plugin
+    // at a time, so at most one core is handed off at a time.
+    #[allow(clippy::disallowed_methods)]
+    tokio::task::block_in_place(|| {
+        runtime().block_on(async {
+            let builder = AwsClientBuilder::builder()
+                .with_http_settings(&plugin_config.http)
+                .for_store(StoreKind::Lock)
+                .maybe_endpoint(plugin_config.dynamodb_endpoint_url.clone())
+                .maybe_region(plugin_config.dynamodb_region.clone())
+                .with_timeout_config(
+                    TimeoutConfig::builder()
+                        .operation_timeout(Duration::from_millis(plugin_config.timeout_millis))
+                        .build(),
+                )
+                .build_config()
+                .with_slow_operation_threshold(
+                    plugin_config.dynamodb_slow_operation_threshold_millis,
+                )
+                .maybe_unprocessed_keys_retry(
+                    plugin_config
+                        .dynamodb_unprocessed_keys_retry
+                        .as_ref()
+                        .map(RetryPolicy::from),
+                )
+                .dynamodb()
+                .ensure_table(table);
+
+            Box::pin(builder.build()).await.map_err(|e| {
+                PluginError::from(PluginInitError {
+                    plugin_name: plugin_name.to_string(),
+                    message: format!("Failed to create DynamoDB client: {e}"),
+                })
+            })
+        })
+    })
 }
 
 // =============================================================================

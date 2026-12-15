@@ -316,6 +316,32 @@ except (KeyError, TypeError):
     print("absent")' "$1" "$2"
 }
 
+# id16 NAME — NAME padded with "_" to the 16 bytes of an id.
+id16() {
+    printf '%-16.16s' "$1" | tr ' ' _
+}
+
+# b64 BYTES... — the base64 of BYTES, joined in order: an index key's parts.
+b64() {
+    printf '%s' "$@" | base64 | tr -d '\n'
+}
+
+# bid NAME — the base64 of NAME as an id: a branch, a transaction or a file.
+bid() {
+    b64 "$(id16 "$1")"
+}
+
+# partition NAME — an index partition key: NAME as an id, and shard 7.
+partition() {
+    b64 "$(id16 "$1")" $'\x07'
+}
+
+# held_sort BRANCH FILE — a held-index sort key: the holder branch's id and the
+# file's.
+held_sort() {
+    b64 "$(id16 "$1")" "$(id16 "$2")"
+}
+
 # has_attributes — whether a response returned a prior state at all.
 has_attributes() {
     python3 -c 'import sys,json;print("present" if json.load(sys.stdin).get("Attributes") else "absent")'
@@ -532,19 +558,19 @@ create_spec_table() {
       \"TableName\":\"${SPEC_TABLE}\", \"BillingMode\":\"PAY_PER_REQUEST\"${tags_field},
       \"AttributeDefinitions\":[
         {\"AttributeName\":\"k\",\"AttributeType\":\"B\"},
-        {\"AttributeName\":\"held_pk\",\"AttributeType\":\"S\"},
-        {\"AttributeName\":\"held_sk\",\"AttributeType\":\"S\"},
-        {\"AttributeName\":\"scope_pk\",\"AttributeType\":\"S\"},
-        {\"AttributeName\":\"scope_sk\",\"AttributeType\":\"S\"}],
+        {\"AttributeName\":\"hp\",\"AttributeType\":\"B\"},
+        {\"AttributeName\":\"hs\",\"AttributeType\":\"B\"},
+        {\"AttributeName\":\"sp\",\"AttributeType\":\"B\"},
+        {\"AttributeName\":\"ss\",\"AttributeType\":\"B\"}],
       \"KeySchema\":[{\"AttributeName\":\"k\",\"KeyType\":\"HASH\"}],
       \"GlobalSecondaryIndexes\":[
         {\"IndexName\":\"held\",
-         \"KeySchema\":[{\"AttributeName\":\"held_pk\",\"KeyType\":\"HASH\"},
-                        {\"AttributeName\":\"held_sk\",\"KeyType\":\"RANGE\"}],
+         \"KeySchema\":[{\"AttributeName\":\"hp\",\"KeyType\":\"HASH\"},
+                        {\"AttributeName\":\"hs\",\"KeyType\":\"RANGE\"}],
          \"Projection\":{\"ProjectionType\":\"KEYS_ONLY\"}},
         {\"IndexName\":\"scope\",
-         \"KeySchema\":[{\"AttributeName\":\"scope_pk\",\"KeyType\":\"HASH\"},
-                        {\"AttributeName\":\"scope_sk\",\"KeyType\":\"RANGE\"}],
+         \"KeySchema\":[{\"AttributeName\":\"sp\",\"KeyType\":\"HASH\"},
+                        {\"AttributeName\":\"ss\",\"KeyType\":\"RANGE\"}],
          \"Projection\":{\"ProjectionType\":\"KEYS_ONLY\"}}]}"
 }
 
@@ -583,23 +609,9 @@ seed_latest_entry() {
       \"k\":{\"B\":\"AAAAAAAAAAE=\"},
       \"revision\":{\"B\":\"cmV2MDE=\"},
       \"content\":{\"B\":\"Y29udDAx\"},
-      \"scope_pk\":{\"S\":\"scope-main#07\"},
-      \"scope_sk\":{\"S\":\"file-0001\"}}}" >/dev/null
+      \"sp\":{\"B\":\"$(partition scope-main)\"},
+      \"ss\":{\"B\":\"$(bid file-0001)\"}}}" >/dev/null
 }
-
-acquire() {
-    ddb UpdateItem "{\"TableName\":\"${SPEC_TABLE}\",\"Key\":{\"k\":{\"B\":\"$1\"}},
-      \"ConditionExpression\":\"attribute_not_exists(holder) OR expires_at < :now\",
-      \"UpdateExpression\":\"SET holder=:h, owner_id=:o, confirmed=:c, expires_at=:e, held_pk=:hp, held_sk=:hs\",
-      \"ExpressionAttributeValues\":{
-        \":now\":{\"N\":\"$2\"}, \":h\":{\"B\":\"$3\"}, \":o\":{\"S\":\"tester\"},
-        \":c\":{\"BOOL\":false}, \":e\":{\"N\":\"$4\"},
-        \":hp\":{\"S\":\"repo-x#07\"}, \":hs\":{\"S\":\"$5\"}},
-      \"ReturnValues\":\"ALL_OLD\",
-      \"ReturnValuesOnConditionCheckFailure\":\"ALL_OLD\",
-      \"ReturnConsumedCapacity\":\"INDEXES\"}"
-}
-
 
 # Every call below captures its response to a variable before reading it.
 # Nesting a ddb call inside check's own command substitution quotes badly, and
@@ -612,6 +624,46 @@ index_count() {
 query_held() {
     ddb Query "{\"TableName\":\"${SPEC_TABLE}\",\"IndexName\":\"held\",
       \"KeyConditionExpression\":\"$1\",\"ExpressionAttributeValues\":$2}"
+}
+
+# acquire KEY NOW HOLDER EXPIRES PARTITION SORT TRANSACTION — a reservation's
+# condition and index keys as the store writes them, recording its session:
+# refused by an unexpired lock unless it is this session's own unconfirmed
+# reservation.
+acquire() {
+    ddb UpdateItem "{\"TableName\":\"${SPEC_TABLE}\",\"Key\":{\"k\":{\"B\":\"$1\"}},
+      \"ConditionExpression\":\"attribute_not_exists(holder) OR expires_at < :now OR (#transaction = :t AND confirmed = :c)\",
+      \"UpdateExpression\":\"SET holder=:h, owner_id=:o, #transaction=:t, confirmed=:c, expires_at=:e, hp=:hp, hs=:hs\",
+      \"ExpressionAttributeNames\":{\"#transaction\":\"transaction\"},
+      \"ExpressionAttributeValues\":{
+        \":now\":{\"N\":\"$2\"}, \":h\":{\"B\":\"$3\"}, \":o\":{\"S\":\"tester\"},
+        \":t\":{\"B\":\"$7\"}, \":c\":{\"BOOL\":false}, \":e\":{\"N\":\"$4\"},
+        \":hp\":{\"B\":\"$5\"}, \":hs\":{\"B\":\"$6\"}},
+      \"ReturnValues\":\"ALL_OLD\",
+      \"ReturnValuesOnConditionCheckFailure\":\"ALL_OLD\",
+      \"ReturnConsumedCapacity\":\"INDEXES\"}"
+}
+
+# confirm_move KEY NOW FROM FROM_TRANSACTION HOLDER TRANSACTION EXPIRES SORT — a
+# move's confirm: conditional on the source branch, the owner, the session the
+# reservation found, a confirmed lock and an unexpired one; it rewrites the held
+# index's sort key, hs.
+confirm_move() {
+    ddb UpdateItem "{\"TableName\":\"${SPEC_TABLE}\",\"Key\":{\"k\":{\"B\":\"$1\"}},
+      \"ConditionExpression\":\"holder = :from AND owner_id = :o AND #transaction = :ft AND confirmed = :c AND expires_at >= :now\",
+      \"UpdateExpression\":\"SET holder=:h, #transaction=:t, expires_at=:e, hs=:hs REMOVE legacy_path\",
+      \"ExpressionAttributeNames\":{\"#transaction\":\"transaction\"},
+      \"ExpressionAttributeValues\":{
+        \":now\":{\"N\":\"$2\"}, \":from\":{\"B\":\"$3\"}, \":o\":{\"S\":\"tester\"},
+        \":ft\":{\"B\":\"$4\"}, \":c\":{\"BOOL\":true}, \":h\":{\"B\":\"$5\"},
+        \":t\":{\"B\":\"$6\"}, \":e\":{\"N\":\"$7\"}, \":hs\":{\"B\":\"$8\"}},
+      \"ReturnValuesOnConditionCheckFailure\":\"ALL_OLD\",
+      \"ReturnConsumedCapacity\":\"INDEXES\"}"
+}
+
+# report DESCRIPTION VALUE — a measurement the run reports and doesn't check.
+report() {
+    printf '  --    %-46s %s\n' "$1" "$2"
 }
 
 delete_guarded() {
@@ -677,7 +729,7 @@ index_check "chain-only row in scope index" "1" index_count scope
 
 echo
 echo "acquire — one conditional update takes the lock and returns the chain"
-r="$(acquire "AAAAAAAAAAE=" 1000 "YnJhbmNoLUE=" 9999 "branch-A#file-0001")"
+r="$(acquire "AAAAAAAAAAE=" 1000 "$(bid branch-A)" 9999 "$(partition repository-x)" "$(held_sort branch-A file-0001)" "$(bid txn-1)")"
 check "ALL_OLD carries the chain revision" "rev01"  "$(printf '%s' "$r" | binary Attributes revision)"
 check "ALL_OLD carries the chain content"  "cont01" "$(printf '%s' "$r" | binary Attributes content)"
 check "write units to acquire"             "2.0"    "$(printf '%s' "$r" | capacity)"
@@ -685,18 +737,18 @@ index_check "held index now holds the lock" "1" index_count held
 
 echo
 echo "contention — the denial has to name the holder"
-r="$(acquire "AAAAAAAAAAE=" 1000 "YnJhbmNoLUI=" 9999 "branch-B#file-0001")"
+r="$(acquire "AAAAAAAAAAE=" 1000 "$(bid branch-B)" 9999 "$(partition repository-x)" "$(held_sort branch-B file-0001)" "$(bid txn-2)")"
 check "refused"                          "ConditionalCheckFailedException" "$(printf '%s' "$r" | error)"
-check "denial carries the current holder" "branch-A"                       "$(printf '%s' "$r" | binary Item holder)"
+check "denial carries the current holder" "$(id16 branch-A)"                 "$(printf '%s' "$r" | binary Item holder)"
 
 echo
 echo "expiry is enforced on read, so no TTL is required"
-r="$(acquire "AAAAAAAAAAE=" 99999 "YnJhbmNoLUI=" 199999 "branch-B#file-0001")"
+r="$(acquire "AAAAAAAAAAE=" 99999 "$(bid branch-B)" 199999 "$(partition repository-x)" "$(held_sort branch-B file-0001)" "$(bid txn-2)")"
 check "stale holder is displaced" "rev01" "$(printf '%s' "$r" | binary Attributes revision)"
 
 echo
 echo "first edit — a file with no row at all"
-r="$(acquire "AAAAAAAAAAI=" 1000 "YnJhbmNoLUM=" 9999 "branch-C#file-0002")"
+r="$(acquire "AAAAAAAAAAI=" 1000 "$(bid branch-C)" 9999 "$(partition repository-x)" "$(held_sort branch-C file-0002)" "$(bid txn-3)")"
 check "no prior state to compare" "absent" "$(printf '%s' "$r" | has_attributes)"
 
 echo
@@ -710,9 +762,10 @@ echo
 echo "conclude — advance the chain and drop the lock in one write"
 r="$(ddb UpdateItem "{\"TableName\":\"${SPEC_TABLE}\",\"Key\":{\"k\":{\"B\":\"AAAAAAAAAAE=\"}},
   \"ConditionExpression\":\"holder = :h\",
-  \"UpdateExpression\":\"SET revision=:r, content=:c, scope_pk=:sp, scope_sk=:ss REMOVE holder, owner_id, confirmed, expires_at, held_pk, held_sk\",
-  \"ExpressionAttributeValues\":{\":h\":{\"B\":\"YnJhbmNoLUI=\"},\":r\":{\"B\":\"cmV2MDI=\"},
-    \":c\":{\"B\":\"Y29udDAy\"},\":sp\":{\"S\":\"scope-main#07\"},\":ss\":{\"S\":\"file-0001\"}},
+  \"UpdateExpression\":\"SET revision=:r, content=:c, sp=:sp, ss=:ss REMOVE holder, owner_id, #transaction, confirmed, expires_at, hp, hs\",
+  \"ExpressionAttributeNames\":{\"#transaction\":\"transaction\"},
+  \"ExpressionAttributeValues\":{\":h\":{\"B\":\"$(bid branch-B)\"},\":r\":{\"B\":\"cmV2MDI=\"},
+    \":c\":{\"B\":\"Y29udDAy\"},\":sp\":{\"B\":\"$(partition scope-main)\"},\":ss\":{\"B\":\"$(bid file-0001)\"}},
   \"ReturnConsumedCapacity\":\"INDEXES\"}")"
 check "write units to conclude" "2.0" "$(printf '%s' "$r" | capacity)"
 index_check "lock left the held index" "1" index_count held
@@ -720,21 +773,45 @@ index_check "lock left the held index" "1" index_count held
 echo
 echo "release on a mergeable file — the guard cannot reach chain data"
 # file-0002 holds a lock and no chain: what a legacy lock on a mergeable file leaves.
-r="$(delete_guarded "AAAAAAAAAAI=" "YnJhbmNoLUM=")"
+r="$(delete_guarded "AAAAAAAAAAI=" "$(bid branch-C)")"
 check "lock-only row is deleted" "none" "$(printf '%s' "$r" | error)"
 # Aim the same guard at a file that does have a chain: the guard alone must stop it.
-acquire "AAAAAAAAAAE=" 1000 "YnJhbmNoLUQ=" 9999 "branch-D#file-0001" >/dev/null
-r="$(delete_guarded "AAAAAAAAAAE=" "YnJhbmNoLUQ=")"
+acquire "AAAAAAAAAAE=" 1000 "$(bid branch-D)" 9999 "$(partition repository-x)" "$(held_sort branch-D file-0001)" "$(bid txn-4)" >/dev/null
+r="$(delete_guarded "AAAAAAAAAAE=" "$(bid branch-D)")"
 check "delete refused where a chain exists" "ConditionalCheckFailedException" "$(printf '%s' "$r" | error)"
 
 echo
 echo "one index serves both lock queries"
-index_check "Query(repository)" "1" query_held "held_pk = :p" '{":p":{"S":"repo-x#07"}}'
+index_check "Query(repository)" "1" query_held "hp = :p" "{\":p\":{\"B\":\"$(partition repository-x)\"}}"
 index_check "Query(branch) by sort-key prefix" "1" \
-    query_held "held_pk = :p AND begins_with(held_sk, :b)" '{":p":{"S":"repo-x#07"},":b":{"S":"branch-D#"}}'
+    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-x)\"},\":b\":{\"B\":\"$(bid branch-D)\"}}"
 index_check "Query(branch) misses another branch" "0" \
-    query_held "held_pk = :p AND begins_with(held_sk, :b)" '{":p":{"S":"repo-x#07"},":b":{"S":"branch-Z#"}}'
+    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-x)\"},\":b\":{\"B\":\"$(bid branch-Z)\"}}"
 
+echo
+echo "move — a held lock moves to another branch at confirm, never free in between"
+# file-0003 held by branch A, confirmed, in session txn-A.
+acquire "AAAAAAAAAAM=" 1000 "$(bid branch-A)" 9999 "$(partition repository-y)" "$(held_sort branch-A file-0003)" "$(bid txn-A)" >/dev/null
+r="$(ddb UpdateItem "{\"TableName\":\"${SPEC_TABLE}\",\"Key\":{\"k\":{\"B\":\"AAAAAAAAAAM=\"}},
+  \"UpdateExpression\":\"SET confirmed=:c\",\"ExpressionAttributeValues\":{\":c\":{\"BOOL\":true}}}")"
+check "branch A holds the lock, confirmed" "none" "$(printf '%s' "$r" | error)"
+# Branch B's acquisition with --from A reserves first; A's lock refuses it, and
+# the refusal carries the session the move continues.
+r="$(acquire "AAAAAAAAAAM=" 1000 "$(bid branch-B)" 9999 "$(partition repository-y)" "$(held_sort branch-B file-0003)" "$(bid txn-B)")"
+check "move: reservation attempt is refused" "ConditionalCheckFailedException" "$(printf '%s' "$r" | error)"
+check "move: refusal carries the holder" "$(id16 branch-A)" "$(printf '%s' "$r" | binary Item holder)"
+check "move: refusal carries the session" "$(id16 txn-A)" "$(printf '%s' "$r" | binary Item transaction)"
+report "move: write units the refusal reports" "$(printf '%s' "$r" | capacity)"
+r="$(confirm_move "AAAAAAAAAAM=" 1000 "$(bid branch-A)" "$(bid txn-A)" "$(bid branch-B)" "$(bid txn-B)" 99999 "$(held_sort branch-B file-0003)")"
+check "move: confirm moves the lock" "none" "$(printf '%s' "$r" | error)"
+report "move: write units to confirm a move" "$(printf '%s' "$r" | capacity)"
+index_check "move: held index lists it under branch B" "1" \
+    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-y)\"},\":b\":{\"B\":\"$(bid branch-B)\"}}"
+index_check "move: held index doesn't list it under A" "0" \
+    query_held "hp = :p AND begins_with(hs, :b)" "{\":p\":{\"B\":\"$(partition repository-y)\"},\":b\":{\"B\":\"$(bid branch-A)\"}}"
+r="$(confirm_move "AAAAAAAAAAM=" 1000 "$(bid branch-A)" "$(bid txn-A)" "$(bid branch-C)" "$(bid txn-C)" 99999 "$(held_sort branch-C file-0003)")"
+check "move: a second move from A is refused" "ConditionalCheckFailedException" "$(printf '%s' "$r" | error)"
+check "move: the lock stays where the first left it" "$(id16 branch-B)" "$(printf '%s' "$r" | binary Item holder)"
 echo
 echo "BatchWriteItem carries no conditions, and never says so"
 batch_file="$(mktemp)"
@@ -789,8 +866,8 @@ echo "index propagation — ${index_reads} index reads after a write"
 for line in "${index_slow[@]}"; do
     printf '  --    %s\n' "${line}"
 done
-printf '  --    %-46s %s\n' "matched on the first read" "${index_first_reads} of ${index_reads}"
-printf '  --    %-46s %s\n' "longest lag" "${index_longest_ms} ms"
+report "matched on the first read" "${index_first_reads} of ${index_reads}"
+report "longest lag" "${index_longest_ms} ms"
 
 echo
 if (( failures == 0 )); then

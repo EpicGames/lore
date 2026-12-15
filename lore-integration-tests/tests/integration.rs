@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 mod aws_native_client_test;
 mod aws_store_test;
+mod causal_lock_store_test;
 mod common;
 mod dynamodb_test;
 mod fuse_remote_test;

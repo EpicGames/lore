@@ -47,6 +47,7 @@ use crate::dynamodb::DynamoDbQuery;
 use crate::dynamodb::DynamoError;
 use crate::dynamodb::ExprNames;
 use crate::dynamodb::ExprValues;
+use crate::dynamodb::ItemAttributes;
 use crate::dynamodb::ensure_cursor_advanced;
 use crate::store::is_store_overloaded;
 use crate::store::store_failure;
@@ -334,7 +335,11 @@ impl AwsMutableStore {
                 let condition = CompareAndSwapCondition::new(expected)?;
                 let result = self
                     .dynamodb
-                    .delete_item_conditional(&self.mutable_store_table_name, item, condition)
+                    .delete_item_conditional(
+                        &self.mutable_store_table_name,
+                        &item,
+                        &condition.into_parts(),
+                    )
                     .await;
                 return match result {
                     Ok(_) => Ok(expected),
@@ -472,16 +477,19 @@ impl AwsMutableStore {
 }
 
 /// The item `DynamoDB` returned with its refusal of a write on the write's condition, `None` for a
-/// refusal that returned no item, or `err` back for any other failure.
+/// refusal that returned no item, or `err` back for any other failure. An item that can't be
+/// decoded fails as a malformed response.
 fn condition_refusal(err: DynamoError) -> Result<Option<Item>, DynamoError> {
     match err {
         AwsError::Aws(AwsCallError::Service(service))
             if service.code.is_conditional_check_failed_exception() =>
         {
-            Ok(match service.payload {
-                ErrorPayload::Item(item) => Some(*item),
-                _ => None,
-            })
+            let ErrorPayload::Item(item) = &service.payload else {
+                return Ok(None);
+            };
+            item.decode(ItemAttributes::All)
+                .map(Some)
+                .map_err(AwsError::Aws)
         }
         err => Err(err),
     }

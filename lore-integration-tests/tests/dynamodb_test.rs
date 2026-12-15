@@ -73,6 +73,7 @@ mod dynamo_tests {
                 &Arc::from(FRAGMENTS_TABLE_NAME),
                 addresses.clone(),
                 true, /* consistent */
+                None,
             )
             .await?;
 
@@ -346,7 +347,7 @@ mod dynamo_tests {
             .collect();
 
         let result = dynamo
-            .batch_get_item(&Arc::from(LOCKS_TABLE_NAME), keys, false)
+            .batch_get_item(&Arc::from(LOCKS_TABLE_NAME), keys, false, None)
             .await?
             .iter()
             .map(|av| {
@@ -557,7 +558,7 @@ mod dynamo_tests {
             let mut keys = keys();
             let mut resends = 0;
             loop {
-                let output = client.batch_get_item(table, &keys, true).await?;
+                let output = client.batch_get_item(table, &keys, true, None).await?;
                 if output.unprocessed_keys.is_empty() {
                     return Ok(resends);
                 }
@@ -579,7 +580,7 @@ mod dynamo_tests {
             let started = Instant::now();
             let items = client(resends)
                 .await?
-                .batch_get_item(&table, keys(), true)
+                .batch_get_item(&table, keys(), true, None)
                 .await?;
             let elapsed = started.elapsed();
 
@@ -605,7 +606,7 @@ mod dynamo_tests {
 
             let error = client(resends - 1)
                 .await?
-                .batch_get_item(&table, keys(), true)
+                .batch_get_item(&table, keys(), true, None)
                 .await
                 .expect_err("a read one resend short never returns a partial result");
 

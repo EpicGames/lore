@@ -259,7 +259,7 @@ fn payload_accessors_answer_only_for_their_own_payload() {
         code: DynamoErrorCode::ConditionalCheckFailedException,
         message: None,
         request_id: None,
-        payload: ErrorPayload::Item(Box::new(Item::new())),
+        payload: ErrorPayload::Item(RefusedItem::of(&Item::new())),
     };
     let with_reasons: ServiceError<DynamoErrorCode> = ServiceError {
         status: StatusCode::BAD_REQUEST,

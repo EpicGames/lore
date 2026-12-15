@@ -523,7 +523,7 @@ impl DynamoDbLockStore {
 
         let results = self
             .dynamodb
-            .batch_get_item(&self.table_name, items, false /* consistent */)
+            .batch_get_item(&self.table_name, items, false /* consistent */, None)
             .await
             .map_err(shedding_or_internal("failed to batch get lock items"))?;
 
@@ -704,13 +704,13 @@ impl DynamoDbLockStore {
 /// Shedding is ordinary under load and is already counted: every call labels its latency histogram
 /// with the service's own error code, so the rate is a metric rather than something to find by
 /// counting log lines. Warning per shed request would bury the failures worth reading.
-fn shedding_or_internal(context: &'static str) -> impl Fn(DynamoError) -> LockError {
+pub(crate) fn shedding_or_internal(context: &'static str) -> impl Fn(DynamoError) -> LockError {
     move |error| {
         if is_store_overloaded(&error) {
-            debug!(context, error = ?error, "A lock store read was shed, backing off");
+            debug!(context, error = ?error, "A lock store call was shed, backing off");
             SlowDown.into()
         } else {
-            warn!(context, error = ?error, "Lock store read failed");
+            warn!(context, error = ?error, "Lock store call failed");
             LockError::internal_with_context(error, context)
         }
     }

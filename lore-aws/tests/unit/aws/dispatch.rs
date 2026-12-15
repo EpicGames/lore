@@ -37,6 +37,7 @@ use lore_aws::aws::http::HttpRequest;
 use lore_aws::aws::item::AttributeValue;
 use lore_aws::aws::item::ByteStr;
 use lore_aws::aws::item::Item;
+use lore_aws::aws::json::ItemAttributes;
 use lore_aws::aws::sign::SignScratch;
 use lore_aws::aws::sign::SigningContext;
 use lore_aws::aws::sign::SigningKeyCache;
@@ -345,8 +346,13 @@ async fn a_failed_condition_carries_the_losing_row_back() {
 
     let service = error.as_service_error().expect("a service error");
     assert!(service.code.is_conditional_check_failed_exception());
+    let item = service
+        .item()
+        .expect("the refusal carries the losing row")
+        .decode(ItemAttributes::All)
+        .expect("the losing row decodes");
     assert_eq!(
-        service.item().and_then(|item| item.get("state")),
+        item.get("state"),
         Some(&AttributeValue::number(2u32)),
         "the losing row must reach the caller"
     );
@@ -481,7 +487,7 @@ async fn unprocessed_keys_survive_the_round_trip() {
     second.insert(ByteStr::from_static("hash"), AttributeValue::blob([2u8]));
 
     let output = client
-        .batch_get_item("fragments", &[key(), second], true)
+        .batch_get_item("fragments", &[key(), second], true, None)
         .await
         .expect("a 200 with unprocessed keys is not an error");
 

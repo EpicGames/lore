@@ -9,6 +9,7 @@ use lore_aws::aws::dynamodb::QueryOutput;
 use lore_aws::aws::dynamodb::WriteOutput;
 use lore_aws::aws::error::DynamoErrorCode;
 use lore_aws::aws::error::ErrorPayload;
+use lore_aws::aws::error::RefusedItem;
 use lore_aws::aws::error::ServiceError;
 use lore_aws::aws::item::AttributeValue;
 use lore_aws::aws::item::ByteStr;
@@ -70,7 +71,7 @@ fn conditional_check_failed(item: Option<Item>) -> DynamoError {
         message: None,
         request_id: None,
         payload: match item {
-            Some(item) => ErrorPayload::Item(Box::new(item)),
+            Some(item) => ErrorPayload::Item(RefusedItem::of(&item)),
             None => ErrorPayload::None,
         },
     }))
@@ -1206,7 +1207,7 @@ async fn a_swap_to_zero_deletes_the_item_on_its_condition() {
             .with(
                 eq(Arc::<str>::from(MUTABLE_STORE_TABLE_NAME)),
                 eq(swap_item_key(repository, hash)),
-                eq(CompareAndSwapCondition::new(expected).unwrap()),
+                eq(CompareAndSwapCondition::new(expected).unwrap().into_parts()),
             )
             .times(1)
             .return_once(|_, _, _| Ok(WriteOutput::default()));
@@ -1229,7 +1230,7 @@ async fn a_refused_swap_to_zero_answers_the_held_value() {
     let returned = swap_item(repository, hash, held);
     let mut dynamodb_mock = MockDynamoDb::default();
     dynamodb_mock
-        .expect_delete_item_conditional::<CompareAndSwapCondition>()
+        .expect_delete_item_conditional()
         .return_once(move |_, _, _| Err(conditional_check_failed(Some(returned))));
 
     assert_eq!(
@@ -1251,7 +1252,7 @@ async fn a_refused_swap_answers_zero_for_no_item_or_an_item_without_a_value() {
             let mut dynamodb_mock = MockDynamoDb::default();
             if to_zero {
                 dynamodb_mock
-                    .expect_delete_item_conditional::<CompareAndSwapCondition>()
+                    .expect_delete_item_conditional()
                     .return_once(move |_, _, _| Err(conditional_check_failed(returned)));
             } else {
                 dynamodb_mock
@@ -1292,7 +1293,7 @@ async fn a_refusal_that_answers_the_expected_value_fails_the_swap() {
             let mut dynamodb_mock = MockDynamoDb::default();
             let value = if to_zero {
                 dynamodb_mock
-                    .expect_delete_item_conditional::<CompareAndSwapCondition>()
+                    .expect_delete_item_conditional()
                     .return_once(move |_, _, _| Err(conditional_check_failed(returned)));
                 Hash::default()
             } else {
@@ -1320,7 +1321,7 @@ async fn a_swap_to_zero_the_service_refuses_is_internal_after_one_call() {
             for refusal in refusals() {
                 let mut dynamodb_mock = MockDynamoDb::default();
                 dynamodb_mock
-                    .expect_delete_item_conditional::<CompareAndSwapCondition>()
+                    .expect_delete_item_conditional()
                     .times(1)
                     .return_once(move |_, _, _| Err(refusal));
 
@@ -1346,7 +1347,7 @@ async fn a_swap_to_zero_shed_past_the_ladder_backs_off() {
             let seen = calls.clone();
             let mut dynamodb_mock = MockDynamoDb::default();
             dynamodb_mock
-                .expect_delete_item_conditional::<CompareAndSwapCondition>()
+                .expect_delete_item_conditional()
                 .returning(move |_, _, _| {
                     seen.fetch_add(1, Ordering::SeqCst);
                     Err(shedding())

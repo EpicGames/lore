@@ -310,6 +310,11 @@ impl Arena {
         }
     }
 
+    /// The response buffer.
+    pub fn body(&self) -> &Bytes {
+        &self.body
+    }
+
     /// Text that `serde_json` borrowed from the response, as a slice of the response.
     ///
     /// Falls back to a copy if the slice does not sit inside the body. A network parser must not be
@@ -506,6 +511,7 @@ impl<'de> Visitor<'de> for AttributeValueSeed<'_> {
             Tag::M => AttributeValue::M(Box::new(map.next_value_seed(ItemSeed {
                 arena,
                 depth: self.nested::<A::Error>()?,
+                keep: ItemAttributes::All,
             })?)),
             Tag::L => AttributeValue::L(map.next_value_seed(SeqSeed::new(AttributeValueSeed {
                 arena,
@@ -635,18 +641,49 @@ impl<'de, S: DeserializeSeed<'de> + Clone> Visitor<'de> for SeqSeed<S> {
     }
 }
 
+/// Which attributes of an item to decode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ItemAttributes {
+    /// Every attribute.
+    #[default]
+    All,
+    /// Only the attributes named. The others are skipped while parsing, so they cost neither a
+    /// decode nor a slot in the [`Item`].
+    Only(&'static [&'static str]),
+}
+
+impl ItemAttributes {
+    fn includes(self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(names) => names.contains(&name),
+        }
+    }
+}
+
 /// Deserialize an item: attribute names to typed values.
 #[derive(Clone, Copy)]
 pub struct ItemSeed<'a> {
     pub arena: &'a Arena,
     /// How many maps and lists enclose the item's values.
     pub depth: usize,
+    /// The top-level attributes to decode.
+    pub keep: ItemAttributes,
 }
 
 impl<'a> ItemSeed<'a> {
     /// A top-level item: a row, a key, or a cursor.
     pub fn new(arena: &'a Arena) -> Self {
-        Self { arena, depth: 0 }
+        Self::keeping(arena, ItemAttributes::All)
+    }
+
+    /// A top-level item, decoding only the attributes `keep` names.
+    pub fn keeping(arena: &'a Arena, keep: ItemAttributes) -> Self {
+        Self {
+            arena,
+            depth: 0,
+            keep,
+        }
     }
 }
 
@@ -672,6 +709,10 @@ impl<'de> Visitor<'de> for ItemSeed<'_> {
         let mut item = Item::with_capacity(map.size_hint().unwrap_or(0));
 
         while let Some(name) = map.next_key_seed(TextSeed(self.arena))? {
+            if !self.keep.includes(&name) {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            }
             let value = map.next_value_seed(AttributeValueSeed {
                 arena: self.arena,
                 depth: self.depth,

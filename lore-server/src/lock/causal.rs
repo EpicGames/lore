@@ -417,7 +417,8 @@ impl LocalCausalLockStore {
         _repository: RepositoryId,
         scope: Context,
         holder: BranchId,
-        entries: &[Conclusion<'_>],
+        owner: &str,
+        entries: &[Conclusion],
     ) -> impl Future<Output = Result<Vec<Hash>, LockError>> + Send {
         self.metrics.timed(Operation::Conclude, async move {
             let mut refused = Vec::new();
@@ -431,7 +432,7 @@ impl LocalCausalLockStore {
                     };
                     if !lock.holder.confirmed
                         || lock.holder.transaction != conclusion.transaction
-                        || !held_by(&lock.holder, holder, Some(conclusion.owner))
+                        || !held_by(&lock.holder, holder, Some(owner))
                     {
                         return false;
                     }
@@ -775,9 +776,10 @@ impl CausalLockStore for LocalCausalLockStore {
         repository: RepositoryId,
         scope: Context,
         holder: BranchId,
-        entries: &[Conclusion<'_>],
+        owner: &str,
+        entries: &[Conclusion],
     ) -> Result<Vec<Hash>, LockError> {
-        LocalCausalLockStore::conclude(self, repository, scope, holder, entries).await
+        LocalCausalLockStore::conclude(self, repository, scope, holder, owner, entries).await
     }
 
     async fn force_release(&self, keys: &[Hash]) -> Result<(), LockError> {
@@ -945,12 +947,15 @@ impl CausalStore {
         repository: RepositoryId,
         scope: Context,
         holder: BranchId,
-        entries: &'a [Conclusion<'a>],
+        owner: &'a str,
+        entries: &'a [Conclusion],
     ) -> impl Future<Output = Result<Vec<Hash>, LockError>> + Send + 'a {
         match self {
-            Self::Local(store) => Either::Left(store.conclude(repository, scope, holder, entries)),
+            Self::Local(store) => {
+                Either::Left(store.conclude(repository, scope, holder, owner, entries))
+            }
             Self::Plugin(store) => {
-                Either::Right(store.conclude(repository, scope, holder, entries))
+                Either::Right(store.conclude(repository, scope, holder, owner, entries))
             }
         }
     }

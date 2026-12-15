@@ -22,6 +22,7 @@ use super::Latest;
 use super::Lease;
 use super::LockHolder;
 use super::Move;
+use super::OffProtocol;
 use super::Reaped;
 use super::Reservation;
 use super::ReservationConflict;
@@ -82,6 +83,7 @@ macro_rules! causal_lock_store_suite {
             conclude_writes_the_latest_and_releases_the_lock_in_one_write,
             conclude_refuses_a_lock_retaken_by_another_transaction,
             conclude_refuses_no_key_listed_twice,
+            conclude_writes_its_latest_entry_whole,
             scope_entries_lists_only_the_scopes_keys,
             the_same_scope_and_file_in_two_repositories_stay_apart,
             force_release_releases_without_a_holder_check,
@@ -187,16 +189,10 @@ fn move_from(file: &FileKey, from: BranchId, from_transaction: TransactionId) ->
     }
 }
 
-fn conclusion<'a>(
-    file: &FileKey,
-    owner: &'a str,
-    transaction: TransactionId,
-    latest: Latest,
-) -> Conclusion<'a> {
+fn conclusion(file: &FileKey, transaction: TransactionId, latest: Latest) -> Conclusion {
     Conclusion {
         key: file.key,
         file: file.file,
-        owner,
         transaction,
         latest,
     }
@@ -682,7 +678,8 @@ pub async fn confirm_moves_leaves_a_key_concluded_released_or_retaken_in_between
             scene.repository,
             scene.scope,
             scene.a,
-            &[conclusion(&concluded, ALICE, session, latest(2))],
+            ALICE,
+            &[conclusion(&concluded, session, latest(2))],
         )
         .await
         .unwrap();
@@ -1132,7 +1129,8 @@ pub async fn an_abandoned_reservation_is_never_pushable_and_is_reaped(harness: &
             scene.repository,
             scene.scope,
             scene.a,
-            &[conclusion(&with_chain, ALICE, transaction, latest(2))],
+            ALICE,
+            &[conclusion(&with_chain, transaction, latest(2))],
         )
         .await
         .unwrap();
@@ -1318,10 +1316,11 @@ pub async fn conclude_writes_the_latest_and_releases_the_lock_in_one_write(harne
             scene.repository,
             scene.scope,
             scene.a,
+            ALICE,
             &[
-                conclusion(&first, ALICE, session, latest(2)),
-                conclusion(&deleted, ALICE, session, tombstone),
-                conclusion(&pending, ALICE, session, latest(3)),
+                conclusion(&first, session, latest(2)),
+                conclusion(&deleted, session, tombstone),
+                conclusion(&pending, session, latest(3)),
             ],
         )
         .await
@@ -1368,17 +1367,17 @@ pub async fn conclude_refuses_a_lock_retaken_by_another_transaction(harness: &dy
     )
     .await;
     let store = harness.store();
-    let conclude = async |holder: BranchId, entry: Conclusion<'_>| {
+    let conclude = async |holder: BranchId, owner: &str, entry: Conclusion| {
         store
-            .conclude(scene.repository, scene.scope, holder, &[entry])
+            .conclude(scene.repository, scene.scope, holder, owner, &[entry])
             .await
             .expect("concluding succeeds")
     };
 
-    let earlier_session = conclude(scene.a, conclusion(&retaken, ALICE, session, latest(2))).await;
-    let other_branch = conclude(scene.b, conclusion(&retaken, ALICE, retaking, latest(2))).await;
-    let other_user = conclude(scene.a, conclusion(&retaken, BOB, retaking, latest(2))).await;
-    let lapsed_session = conclude(scene.a, conclusion(&lapsed, ALICE, session, latest(2))).await;
+    let earlier_session = conclude(scene.a, ALICE, conclusion(&retaken, session, latest(2))).await;
+    let other_branch = conclude(scene.b, ALICE, conclusion(&retaken, retaking, latest(2))).await;
+    let other_user = conclude(scene.a, BOB, conclusion(&retaken, retaking, latest(2))).await;
+    let lapsed_session = conclude(scene.a, ALICE, conclusion(&lapsed, session, latest(2))).await;
 
     assert_eq!(earlier_session, [retaken.key]);
     assert_eq!(other_branch, [retaken.key]);
@@ -1412,24 +1411,28 @@ pub async fn conclude_refuses_no_key_listed_twice(harness: &dyn Harness) {
         .release(scene.a, Some(ALICE), &[released.key])
         .await
         .unwrap();
-    let entry = conclusion(&twice, ALICE, session, latest(2));
+    let entry = conclusion(&twice, session, latest(2));
 
-    let refused = store
+    let mut refused = store
         .conclude(
             scene.repository,
             scene.scope,
             scene.a,
+            ALICE,
             &[
                 entry,
                 entry,
-                conclusion(&released, ALICE, session, latest(2)),
-                conclusion(&absent, ALICE, session, latest(2)),
+                conclusion(&released, session, latest(2)),
+                conclusion(&absent, session, latest(2)),
             ],
         )
         .await
         .unwrap();
 
-    assert_eq!(refused, [released.key, absent.key]);
+    let mut expected = [released.key, absent.key];
+    expected.sort();
+    refused.sort();
+    assert_eq!(refused, expected);
     assert_eq!(chain(harness, &scene, &absent).await, Chain::None);
     assert!(!harness.has_item(absent.key).await);
     assert_eq!(
@@ -1440,6 +1443,49 @@ pub async fn conclude_refuses_no_key_listed_twice(harness: &dyn Harness) {
         chain(harness, &scene, &released).await,
         Chain::Latest(latest(1))
     );
+}
+
+/// A conclusion writes its latest entry whole: concluding over an off-protocol marker or a
+/// tombstone the entry doesn't carry removes it, whichever of the two the entry carries, and a
+/// seed writes a marker without a tombstone.
+pub async fn conclude_writes_its_latest_entry_whole(harness: &dyn Harness) {
+    let scene = Scene::new();
+    let [file, seeded] = [scene.file(), scene.file()];
+    let marked = Latest {
+        off_protocol: Some(OffProtocol {
+            revision: hash(40),
+            branch: scene.b,
+            at: 1_700_000_000_000,
+        }),
+        ..latest(1)
+    };
+    let tombstone = Latest {
+        deleted: Some(hash(41)),
+        ..latest(2)
+    };
+    let marked_tombstone = Latest {
+        deleted: Some(hash(42)),
+        ..marked
+    };
+    seed(harness, &scene, std::slice::from_ref(&seeded), marked).await;
+    assert_eq!(chain(harness, &scene, &seeded).await, Chain::Latest(marked));
+
+    for entry in [marked, tombstone, marked, marked_tombstone, latest(3)] {
+        let session = acquire(harness, &scene, scene.a, ALICE, std::slice::from_ref(&file)).await;
+        let refused = harness
+            .store()
+            .conclude(
+                scene.repository,
+                scene.scope,
+                scene.a,
+                ALICE,
+                &[conclusion(&file, session, entry)],
+            )
+            .await
+            .unwrap();
+        assert!(refused.is_empty());
+        assert_eq!(chain(harness, &scene, &file).await, Chain::Latest(entry));
+    }
 }
 
 /// A scope's entries are the keys of that scope in that repository, and none of another scope

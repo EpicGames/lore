@@ -13,6 +13,7 @@ use lore_aws::aws::dynamodb::WriteOutput;
 use lore_aws::aws::error::AwsCallError;
 use lore_aws::aws::error::DynamoErrorCode;
 use lore_aws::aws::error::ErrorPayload;
+use lore_aws::aws::error::RefusedItem;
 use lore_aws::aws::error::S3ErrorCode;
 use lore_aws::aws::error::ServiceError;
 use lore_aws::aws::error::ServiceErrorCode;
@@ -620,7 +621,7 @@ pub(crate) fn wire(fake: &Fake) -> (MockS3Impl, MockDynamoDb) {
     let f = fake.clone();
     dynamodb
         .expect_batch_get_item()
-        .returning(move |table, keys, _| {
+        .returning(move |table, keys, _, _| {
             if f.failing(Fault::BatchReadUnprocessed) {
                 return Err(AwsError::UnprocessedKeys {
                     remaining: keys.len(),
@@ -979,7 +980,7 @@ pub(crate) fn conditional_check_failed(item: Item) -> DynamoError {
     service_error(
         DynamoErrorCode::ConditionalCheckFailedException,
         StatusCode::BAD_REQUEST,
-        ErrorPayload::Item(Box::new(item)),
+        ErrorPayload::Item(RefusedItem::of(&item)),
     )
 }
 

@@ -540,6 +540,7 @@ done
 - `*-fragment-state`: items (fragment state, one row per hash)
 - `*-mutable`: items (branch pointers)
 - `*-locks`: 0 (no active locks expected)
+- `*-causal-locks`: 0 (no causal locks expected)
 
 ### 5.3 Cloud Map services registered
 
