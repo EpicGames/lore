@@ -4,9 +4,9 @@
 //! worker on a `current_thread` runtime, so the dispatcher's thread-local count covers the
 //! whole request, with every syscall made from the blocking pool.
 //!
-//! A process of its own: each test reads the most allocations one request made since its session
-//! started, warm-up included, and allocation counting is switched process-wide, so another test
-//! switching it on during a warm-up would count that warm-up.
+//! Each test reads the most allocations one request made, cleared before its measured pass:
+//! counting is on in every thread while any test counts, so another test's counting may count a
+//! warm-up.
 //!
 //! A request that another process sends to a mount is counted too. The mounts therefore carry a
 //! source that desktop services skip ([`SOURCE_DESKTOP_SERVICES_SKIP`]). Other processes are not
@@ -88,10 +88,6 @@ type MountedSession = Session<FuseFilesystem, DeviceTransport>;
 /// until it lets go.
 const FORGET_WAIT: Duration = Duration::from_secs(60);
 
-/// Counting is switched process-wide, so one test's measured pass would count the other's
-/// warm-up.
-static COUNTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// Unmounts on drop, lazily if a plain unmount is refused, so a failing test leaves no mount.
 struct UnmountGuard(PathBuf);
 
@@ -100,14 +96,6 @@ impl Drop for UnmountGuard {
         if unmount_path(&self.0, false).is_err() {
             let _ = unmount_path(&self.0, true);
         }
-    }
-}
-
-struct DisableCountingOnDrop;
-
-impl Drop for DisableCountingOnDrop {
-    fn drop(&mut self) {
-        lore_base::allocator::set_allocation_counting(false);
     }
 }
 
@@ -436,7 +424,8 @@ async fn create_max_allocations(
     );
     let root = m.root.clone();
 
-    // Warm-up, uncounted: the root's listing is built, and a CREATE takes the first fresh block.
+    // Warm-up, before the marks are cleared: the root's listing is built, and a CREATE takes the
+    // first fresh block.
     blocking({
         let root = root.clone();
         move || drop(std::fs::File::create_new(root.join("warm.o")).expect("create"))
@@ -445,8 +434,8 @@ async fn create_max_allocations(
     let metrics = m.session.metrics();
     let before = metrics.snapshot(Opcode::Create).count;
 
-    lore_base::allocator::set_allocation_counting(true);
-    let restore = DisableCountingOnDrop;
+    metrics.clear_max_allocations();
+    let counting = lore_base::allocator::count_allocations();
     blocking({
         let root = root.clone();
         move || {
@@ -456,7 +445,7 @@ async fn create_max_allocations(
         }
     })
     .await;
-    drop(restore);
+    drop(counting);
 
     let create = metrics.snapshot(Opcode::Create);
     assert!(
@@ -473,12 +462,11 @@ mod needs_fuse {
     #[tokio::test(flavor = "current_thread")]
     async fn warm_lookup_getattr_readdirplus_open_release_forget_statfs_allocate_zero() {
         skip_without_fuse!();
-        let _counting = COUNTING.lock().await;
         let m = Box::pin(mount()).await;
         let root = m.root.clone();
 
-        // Warm-up, uncounted: builds listings, creates every inode the measured pass touches, and
-        // answers the one OPEN a zero-message-open connection ever sends.
+        // Warm-up, before the marks are cleared: builds listings, creates every inode the measured
+        // pass touches, and answers the one OPEN a zero-message-open connection ever sends.
         let (held, dir_ino, forget_ino, [warmup_ino, measured_ino]) = blocking({
             let root = root.clone();
             move || {
@@ -518,8 +506,8 @@ mod needs_fuse {
         ];
         let counts_before = MEASURED.map(|op| m.session.metrics().snapshot(op).count);
         let before_forget = m.forgets();
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        m.session.metrics().clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         let held = blocking({
             let root = root.clone();
             move || {
@@ -536,7 +524,7 @@ mod needs_fuse {
             .expect("inval_entry");
         m.await_forgotten(measured_ino).await;
         assert!(m.forgets() > before_forget, "a FORGET ran while counting");
-        drop(restore);
+        drop(counting);
         drop(held);
 
         let metrics = m.session.metrics();
@@ -581,7 +569,6 @@ mod needs_fuse {
     #[tokio::test(flavor = "current_thread")]
     async fn warm_lookup_getattr_readdirplus_and_read_inside_a_link_allocate_zero() {
         skip_without_fuse!();
-        let _counting = COUNTING.lock().await;
         let m = Box::pin(mount_with_a_link()).await;
         let vendor = m.root.join("vendor");
         // Eight pages span at most two leaves, each at least 32 KiB, which the default keeps.
@@ -592,8 +579,8 @@ mod needs_fuse {
             FRAGMENTED_SEED,
         ));
 
-        // Warm-up, uncounted: enters the link, builds its listings, creates every inode the
-        // measured pass touches and reads the leaves the measured READs reach.
+        // Warm-up, before the marks are cleared: enters the link, builds its listings, creates
+        // every inode the measured pass touches and reads the leaves the measured READs reach.
         let (held, vendor_ino, dir_ino) = blocking({
             let (vendor, offsets, expected) = (vendor.clone(), offsets.clone(), expected.clone());
             move || {
@@ -622,8 +609,8 @@ mod needs_fuse {
             Opcode::Read,
         ];
         let counts_before = MEASURED.map(|op| m.session.metrics().snapshot(op).count);
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        m.session.metrics().clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         let held = blocking(move || {
             std::fs::symlink_metadata(vendor.join("dir/held.txt")).expect("lookup");
             forced_getattr(&held);
@@ -632,7 +619,7 @@ mod needs_fuse {
             held
         })
         .await;
-        drop(restore);
+        drop(counting);
         drop(held);
 
         let metrics = m.session.metrics();
@@ -653,7 +640,6 @@ mod needs_fuse {
     #[tokio::test(flavor = "current_thread")]
     async fn read_of_local_fragment_reports_allocations_within_budget() {
         skip_without_fuse!();
-        let _counting = COUNTING.lock().await;
         let m = Box::pin(mount()).await;
         let root = m.root.clone();
 
@@ -667,14 +653,14 @@ mod needs_fuse {
         .await;
         let reads_before = m.session.metrics().snapshot(Opcode::Read).count;
 
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        m.session.metrics().clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         blocking({
             let root = root.clone();
             move || read_file(&root.join("measured.bin"))
         })
         .await;
-        drop(restore);
+        drop(counting);
 
         let read = m.session.metrics().snapshot(Opcode::Read);
         assert!(
@@ -698,7 +684,6 @@ mod needs_fuse {
     #[tokio::test(flavor = "current_thread")]
     async fn hot_read_of_an_uncompressed_fragmented_file_allocates_zero() {
         skip_without_fuse!();
-        let _counting = COUNTING.lock().await;
         let m = Box::pin(mount()).await;
         let path = m.root.join("fragmented.bin");
         // Eight pages span at most two leaves, each at least 32 KiB, which the default keeps.
@@ -715,10 +700,10 @@ mod needs_fuse {
         .await;
         let reads_before = m.session.metrics().snapshot(Opcode::Read).count;
 
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        m.session.metrics().clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         blocking(move || read_direct(&path, PAGE, &offsets, &expected)).await;
-        drop(restore);
+        drop(counting);
 
         let read = m.session.metrics().snapshot(Opcode::Read);
         assert!(
@@ -737,15 +722,14 @@ mod needs_fuse {
     #[tokio::test(flavor = "current_thread")]
     async fn read_and_write_of_an_open_local_file_allocate_zero() {
         skip_without_fuse!();
-        let _counting = COUNTING.lock().await;
         let external = TempDir::new("lore-fuse-allocations-local-file-");
         let m = Box::pin(mount_writable(&external)).await;
         let path = m.root.join("output.o");
         let len = 64 << 10;
         let offsets: Vec<u64> = (0..8u64).map(|i| i * len as u64).collect();
 
-        // Warm-up, uncounted: CREATE caches the host file, and the kernel's first WRITE and READ
-        // of it land.
+        // Warm-up, before the marks are cleared: CREATE caches the host file, and the kernel's
+        // first WRITE and READ of it land.
         let (file, reader) = blocking({
             let path = path.clone();
             let offsets = offsets.clone();
@@ -780,8 +764,8 @@ mod needs_fuse {
         .await;
         let generation = m.fs.write_generation(ino).expect("the output's inode");
 
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        metrics.clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         blocking(move || {
             let data = fuse_test_util::Aligned::new(len);
             write_direct(&file, &data, &offsets);
@@ -793,7 +777,7 @@ mod needs_fuse {
             drop((file, reader));
         })
         .await;
-        drop(restore);
+        drop(counting);
 
         let write = metrics.snapshot(Opcode::Write);
         let read = metrics.snapshot(Opcode::Read);
@@ -821,7 +805,6 @@ mod needs_fuse {
     #[tokio::test(flavor = "current_thread")]
     async fn warm_lookup_getattr_readdirplus_and_read_of_local_entries_allocate_zero() {
         skip_without_fuse!();
-        let _counting = COUNTING.lock().await;
         let external = TempDir::new("lore-fuse-allocations-local-");
         let local = contents(3);
         plant(
@@ -841,8 +824,8 @@ mod needs_fuse {
         let root = m.root.clone();
         let expected = Arc::new(local);
 
-        // Warm-up, uncounted: builds the listings, creates every inode the measured pass touches
-        // and opens their host files.
+        // Warm-up, before the marks are cleared: builds the listings, creates every inode the
+        // measured pass touches and opens their host files.
         let (held, dir_ino) = blocking({
             let root = root.clone();
             let expected = expected.clone();
@@ -871,8 +854,8 @@ mod needs_fuse {
             Opcode::Read,
         ];
         let counts_before = MEASURED.map(|op| m.session.metrics().snapshot(op).count);
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        m.session.metrics().clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         let held = blocking({
             let root = root.clone();
             let expected = expected.clone();
@@ -885,7 +868,7 @@ mod needs_fuse {
             }
         })
         .await;
-        drop(restore);
+        drop(counting);
         drop(held);
 
         let metrics = m.session.metrics();
@@ -909,7 +892,6 @@ mod needs_fuse {
     #[tokio::test(flavor = "current_thread")]
     async fn create_over_a_tree_recording_file_metadata_stays_within_its_budget() {
         skip_without_fuse!();
-        let _counting = COUNTING.lock().await;
         let first: [(&str, &[u8]); 2] = [("tracked.o", b"one"), ("other.o", b"o")];
         let second: [(&str, &[u8]); 1] = [("tracked.o", b"two")];
         let plain = Box::pin(create_max_allocations(&[&first], false)).await;
@@ -938,7 +920,6 @@ mod needs_fuse {
     async fn create_unlink_and_rename_stay_within_their_budget() {
         skip_without_fuse!();
         const ROUNDS: usize = 8;
-        let _counting = COUNTING.lock().await;
         let external = TempDir::new("lore-fuse-allocations-namespace-");
         let tracked: Vec<(String, Vec<u8>)> = (0..3 * ROUNDS + 1)
             .map(|i| (format!("tracked-{i}.o"), contents(i as u8)))
@@ -950,7 +931,8 @@ mod needs_fuse {
         let m = Box::pin(mount_writable_over(&external, &files)).await;
         let root = m.root.clone();
 
-        // Warm-up, uncounted: the root's listing is built, and one of each request lands.
+        // Warm-up, before the marks are cleared: the root's listing is built, and one of each
+        // request lands.
         blocking({
             let root = root.clone();
             move || {
@@ -961,7 +943,7 @@ mod needs_fuse {
             }
         })
         .await;
-        // Copied up uncounted, so only their UNLINKs are measured.
+        // Copied up before the marks are cleared, so only their UNLINKs are measured.
         blocking({
             let root = root.clone();
             let write = external.path().join("write");
@@ -989,8 +971,8 @@ mod needs_fuse {
         ]
         .map(|op| metrics.snapshot(op).count);
 
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        metrics.clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         blocking({
             let root = root.clone();
             move || {
@@ -1039,7 +1021,7 @@ mod needs_fuse {
             }
         })
         .await;
-        drop(restore);
+        drop(counting);
 
         let [creates, unlinks, renames, renames2] = before;
         let create = metrics.snapshot(Opcode::Create);
@@ -1089,7 +1071,6 @@ mod needs_fuse {
     #[allow(clippy::disallowed_methods)]
     async fn warm_lookup_getattr_and_readdirplus_in_a_directory_mkdir_made_allocate_zero() {
         skip_without_fuse!();
-        let _counting = COUNTING.lock().await;
         let external = TempDir::new("lore-fuse-allocations-mkdir-");
         let m = Box::pin(mount_writable(&external)).await;
         let made_path = m.root.join("made");
@@ -1114,7 +1095,8 @@ mod needs_fuse {
             }
         })
         .await;
-        // Warm-up, uncounted: one LOOKUP of the name once the kernel holds no dentry for it.
+        // Warm-up, before the marks are cleared: one LOOKUP of the name once the kernel holds no
+        // dentry for it.
         m.notifier
             .inval_entry(made_ino, b"new.bin", false)
             .expect("inval_entry");
@@ -1131,8 +1113,8 @@ mod needs_fuse {
 
         let metrics = m.session.metrics();
         let before = [Opcode::Lookup, Opcode::Getattr].map(|op| metrics.snapshot(op).count);
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        metrics.clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         let held = blocking({
             let file_path = file_path.clone();
             move || {
@@ -1142,7 +1124,7 @@ mod needs_fuse {
             }
         })
         .await;
-        drop(restore);
+        drop(counting);
         assert_eq!(
             m.fs.listings_built(),
             built,
@@ -1160,7 +1142,8 @@ mod needs_fuse {
             );
         }
 
-        // Warm-up, uncounted: the READDIRPLUS that rebuilds the listing the CREATE left behind.
+        // Warm-up, before the marks are cleared: the READDIRPLUS that rebuilds the listing the
+        // CREATE left behind.
         blocking({
             let made_path = made_path.clone();
             move || list_with_attributes(&made_path)
@@ -1172,14 +1155,14 @@ mod needs_fuse {
             .expect("inval_entry");
         m.notifier.inval_inode(made_ino, 0, 0).expect("inval_inode");
         let before = metrics.snapshot(Opcode::Readdirplus).count;
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        metrics.clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         blocking({
             let made_path = made_path.clone();
             move || list_with_attributes(&made_path)
         })
         .await;
-        drop(restore);
+        drop(counting);
         drop(held);
         let readdirplus = metrics.snapshot(Opcode::Readdirplus);
         assert!(

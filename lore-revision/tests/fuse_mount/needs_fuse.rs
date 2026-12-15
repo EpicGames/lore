@@ -3032,12 +3032,11 @@ async fn the_lookup_of_a_mounted_path_stays_within_its_budget() {
             expected
         );
 
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        let counting = lore_base::allocator::count_allocations();
         let before = lore_base::allocator::thread_allocation_count();
         let found = get_dot_lore_path(&path);
         let allocations = lore_base::allocator::thread_allocation_count() - before;
-        drop(restore);
+        drop(counting);
 
         assert_eq!(found.expect("the lookup"), expected);
         assert!(

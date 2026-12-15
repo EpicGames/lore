@@ -79,7 +79,7 @@ fn a_window_of_buckets_gives_its_count_percentiles_and_tail() {
 
 #[test]
 fn record_never_allocates() {
-    lore_base::allocator::set_allocation_counting(true);
+    let counting = lore_base::allocator::count_allocations();
     let metrics = Metrics::new();
     // Warm up: the first record may initialize static data lazily.
     metrics.record(Opcode::Getattr, Duration::from_nanos(1), 0);
@@ -88,6 +88,6 @@ fn record_never_allocates() {
     metrics.record(Opcode::Getattr, Duration::from_nanos(1), 0);
     let after = lore_base::allocator::thread_allocation_count();
 
-    lore_base::allocator::set_allocation_counting(false);
+    drop(counting);
     assert_eq!(after, before, "Metrics::record must not allocate");
 }

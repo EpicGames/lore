@@ -362,14 +362,7 @@ fn existing_inode_lookup_allocates_nothing() {
     let ino = insert(&table, ROOT_INO, "Rock.mesh", file(1));
     let hash = hash_string("rock.MESH");
 
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
 
     let before = lore_base::allocator::thread_allocation_count();
     let found = std::hint::black_box(table.lookup_child(ROOT_INO, hash, "rock.MESH"));
@@ -439,14 +432,7 @@ fn existing_inode_lookup_and_forget_allocate_nothing_in_a_full_shard() {
     let table = InodeTable::new();
     let names: Vec<String> = (0..4096).map(|i| format!("file-{i}")).collect();
 
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
 
     for name in &names {
         let hash = hash_string(name);

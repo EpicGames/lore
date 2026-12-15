@@ -47,13 +47,13 @@ fn slot_begin_end_never_allocates() {
         let _guard = slots.begin(0, 1);
     }
 
-    lore_base::allocator::set_allocation_counting(true);
+    let counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     {
         let _guard = slots.begin(0, 42);
     }
     let after = lore_base::allocator::thread_allocation_count();
-    lore_base::allocator::set_allocation_counting(false);
+    drop(counting);
 
     assert_eq!(after, before, "InFlightSlots::begin/drop must not allocate");
 }

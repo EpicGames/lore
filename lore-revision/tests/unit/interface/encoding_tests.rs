@@ -261,11 +261,11 @@ fn a_truncated_or_extended_event_fails_to_decode() {
 
 /// The allocations `encode` makes on this thread.
 fn allocations(encode: impl FnOnce() -> Vec<u8>) -> u64 {
-    lore_base::allocator::set_allocation_counting(true);
+    let counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     drop(encode());
     let after = lore_base::allocator::thread_allocation_count();
-    lore_base::allocator::set_allocation_counting(false);
+    drop(counting);
     after - before
 }
 

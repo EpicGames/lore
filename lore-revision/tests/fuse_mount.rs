@@ -572,11 +572,3 @@ async fn a_start_removes_what_interrupted_clones_left_and_keeps_registered_clone
 /// global data directory 3, the variable and the join of `data`; the joins of `external`, the
 /// instance ID and `.lore` 2 each, a copy and the growth of its push; and the ID's text 1.
 const LOOKUP_ALLOCATION_BUDGET: u64 = 6;
-
-struct DisableCountingOnDrop;
-
-impl Drop for DisableCountingOnDrop {
-    fn drop(&mut self) {
-        lore_base::allocator::set_allocation_counting(false);
-    }
-}

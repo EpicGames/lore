@@ -758,14 +758,6 @@ async fn first_leaf(
     "too deep".to_string()
 }
 
-struct DisableCountingOnDrop;
-
-impl Drop for DisableCountingOnDrop {
-    fn drop(&mut self) {
-        lore_base::allocator::set_allocation_counting(false);
-    }
-}
-
 /// The store `LORE_BENCH_DISK_STORE=1` asks for, in a temporary directory, or in memory.
 async fn bench_stores() -> (
     Arc<dyn lore_storage::ImmutableStore>,
@@ -1262,8 +1254,8 @@ mod needs_fuse {
                     }
                 })
                 .await;
-                lore_base::allocator::set_allocation_counting(true);
-                let restore = DisableCountingOnDrop;
+                session.metrics().clear_max_allocations();
+                let counting = lore_base::allocator::count_allocations();
                 let reads_before = session.metrics().snapshot(Opcode::Read).count;
                 blocking(move || {
                     let file = open_direct(&path);
@@ -1282,7 +1274,7 @@ mod needs_fuse {
                     }
                 })
                 .await;
-                drop(restore);
+                drop(counting);
                 let read = session.metrics().snapshot(Opcode::Read);
                 println!(
                     "| {label} | {content:?} | {pass} | {} | {} |",

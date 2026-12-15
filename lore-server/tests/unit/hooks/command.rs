@@ -1065,14 +1065,14 @@ async fn handler_without_an_entry_at_a_point_allocates_nothing() {
     let delete = Inputs::bare(HookPoint::BranchDelete, "BranchDelete").context();
     let push = push_context();
     for handler in ["pre", "post"] {
-        lore_base::allocator::set_allocation_counting(true);
+        let counting = lore_base::allocator::count_allocations();
         let before = lore_base::allocator::thread_allocation_count();
         let result = match handler {
             "pre" => hook.pre_handler(&delete).await,
             _ => hook.post_handler(&push).await,
         };
         let allocations = lore_base::allocator::thread_allocation_count() - before;
-        lore_base::allocator::set_allocation_counting(false);
+        drop(counting);
         result.unwrap_or_else(|error| panic!("{handler}: {error}"));
         assert_eq!(allocations, 0, "the {handler} handler allocated");
     }

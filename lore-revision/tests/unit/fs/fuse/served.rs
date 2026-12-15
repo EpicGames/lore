@@ -128,14 +128,7 @@ async fn load_allocates_nothing_once_its_thread_has_loaded() {
     let cell = ServedCell::new(test_served().await);
     drop(cell.load());
 
-    lore_base::allocator::set_allocation_counting(true);
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
 
     let before = lore_base::allocator::thread_allocation_count();
     let _ = std::hint::black_box(cell.load());

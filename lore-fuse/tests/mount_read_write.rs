@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The read-write mount's allocation assertion, in a process of its own: allocation counting is
-//! a process-wide switch, and a test in a shared process switching it off during this test's
-//! measurement would let a WRITE that allocates pass.
+//! The read-write mount's allocation assertion.
 #![cfg(target_os = "linux")]
 
 use std::fs::File;
@@ -29,15 +27,6 @@ struct PathUnmountGuard(PathBuf);
 impl Drop for PathUnmountGuard {
     fn drop(&mut self) {
         let _ = unmount_path(&self.0, true);
-    }
-}
-
-/// Restores allocation counting to disabled on drop, including on test panic/unwind.
-struct DisableCountingOnDrop;
-
-impl Drop for DisableCountingOnDrop {
-    fn drop(&mut self) {
-        lore_base::allocator::set_allocation_counting(false);
     }
 }
 
@@ -77,8 +66,8 @@ mod needs_fuse {
         .expect("warmup writes");
         let writes_before = session.metrics().snapshot(Opcode::Write).count;
 
-        lore_base::allocator::set_allocation_counting(true);
-        let restore = DisableCountingOnDrop;
+        session.metrics().clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         // Closes the file on the blocking pool as well: a `close(2)` on this thread would wait on a
         // FLUSH only this thread can answer.
         let measured = lore_base::lore_spawn_blocking!(move || -> std::io::Result<()> {
@@ -91,7 +80,7 @@ mod needs_fuse {
         .await
         .expect("blocking task must not panic");
         let write = session.metrics().snapshot(Opcode::Write);
-        drop(restore);
+        drop(counting);
 
         measured.expect("measured writes");
         assert!(

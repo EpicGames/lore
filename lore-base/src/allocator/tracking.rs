@@ -11,10 +11,15 @@ use zerocopy::IntoBytes;
 
 use super::TRACKING_ALLOCATIONS;
 
-/// Count each allocation on the allocating thread, read through [`thread_allocation_count`].
-pub(crate) const COUNT: u8 = 1;
 /// Record each allocation and free with its callstack to `allocations.dmp`.
-pub(crate) const TRACK: u8 = 2;
+pub(crate) const TRACK: u32 = 1;
+/// One [`AllocationCounting`] held, added to [`TRACKING_ALLOCATIONS`] above its options.
+#[lore_macro::test_pub]
+pub(crate) const COUNTER: u32 = 4;
+/// The bits of [`TRACKING_ALLOCATIONS`] that count the [`AllocationCounting`] guards held. While
+/// any is held, each allocation is counted on the allocating thread, read through
+/// [`thread_allocation_count`].
+pub(crate) const COUNT: u32 = !(COUNTER - 1);
 
 thread_local! {
     /// Prevent tracking internal bookkeeping allocations
@@ -22,17 +27,25 @@ thread_local! {
     static ALLOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Enable or disable allocation counting. Disabled by default.
-pub fn set_allocation_counting(enabled: bool) {
-    if enabled {
-        TRACKING_ALLOCATIONS.fetch_or(COUNT, Ordering::Relaxed);
-    } else {
-        TRACKING_ALLOCATIONS.fetch_and(!COUNT, Ordering::Relaxed);
+/// A hold on allocation counting: every thread counts its allocations while any is held, so one
+/// caller's guard ending never stops another's count.
+#[must_use = "counting ends with the last guard dropped"]
+pub struct AllocationCounting(());
+
+impl Drop for AllocationCounting {
+    fn drop(&mut self) {
+        TRACKING_ALLOCATIONS.fetch_sub(COUNTER, Ordering::Relaxed);
     }
 }
 
+/// Keeps allocation counting on, on every thread, while the returned guard is held.
+pub fn count_allocations() -> AllocationCounting {
+    TRACKING_ALLOCATIONS.fetch_add(COUNTER, Ordering::Relaxed);
+    AllocationCounting(())
+}
+
 /// Allocations made on the calling thread, through the global allocator or a private rpmalloc
-/// heap, while counting was enabled. Enabling counting does not reset the count.
+/// heap, while an [`AllocationCounting`] was held. Taking a guard does not reset the count.
 pub fn thread_allocation_count() -> u64 {
     ALLOCATIONS.with(std::cell::Cell::get)
 }
@@ -165,7 +178,8 @@ pub(crate) fn untracked<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Count or record, as the `tracking` options select, the allocation of `size` bytes at `ptr`.
-pub(crate) fn track_alloc(tracking: u8, ptr: *mut u8, size: usize) {
+#[lore_macro::test_pub]
+pub(crate) fn track_alloc(tracking: u32, ptr: *mut u8, size: usize) {
     IN_ALLOCATOR.with(|internal| {
         if !internal.replace(true) {
             if (tracking & COUNT) != 0 {
@@ -193,7 +207,7 @@ pub(crate) fn track_dealloc(ptr: *mut u8) {
 }
 
 /// Count or record, as the `tracking` options select, the reallocation of `old_ptr` to `new_ptr`.
-pub(crate) fn track_realloc(tracking: u8, old_ptr: *mut u8, new_ptr: *mut u8, old_size: usize) {
+pub(crate) fn track_realloc(tracking: u32, old_ptr: *mut u8, new_ptr: *mut u8, old_size: usize) {
     IN_ALLOCATOR.with(|internal| {
         if !internal.replace(true) {
             if (tracking & COUNT) != 0 && !new_ptr.is_null() {

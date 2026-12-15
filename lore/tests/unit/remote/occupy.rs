@@ -120,11 +120,11 @@ fn a_large_payload_is_skipped_without_an_allocation_of_its_size() {
 
     let (skipped, allocations) = {
         let mut skip = std::pin::pin!(skip_request(&mut reader, READ_TIMEOUT));
-        lore_base::allocator::set_allocation_counting(true);
+        let counting = lore_base::allocator::count_allocations();
         let before = lore_base::allocator::thread_allocation_count();
         let skipped = runtime.block_on(skip.as_mut());
         let allocations = lore_base::allocator::thread_allocation_count() - before;
-        lore_base::allocator::set_allocation_counting(false);
+        drop(counting);
         (skipped, allocations)
     };
 

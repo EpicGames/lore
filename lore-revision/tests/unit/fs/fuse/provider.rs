@@ -1488,18 +1488,6 @@ async fn random_reads_through_the_filesystem_start_no_readahead() {
 // Zero allocations on the hot path
 // ---------------------------------------------------------------------------------------------
 
-struct CountingOff;
-impl Drop for CountingOff {
-    fn drop(&mut self) {
-        lore_base::allocator::set_allocation_counting(false);
-    }
-}
-
-fn counting() -> CountingOff {
-    lore_base::allocator::set_allocation_counting(true);
-    CountingOff
-}
-
 fn allocations() -> u64 {
     lore_base::allocator::thread_allocation_count()
 }
@@ -1523,7 +1511,7 @@ async fn hot_requests_allocate_nothing_after_warm_up() {
     let _ = fs.open(&req(), file.ino, 0);
     fs.release(file.ino, 0);
 
-    let _counting = counting();
+    let _counting = lore_base::allocator::count_allocations();
 
     let before = allocations();
     let hit = fs.lookup(&req(), ROOT_INO, b"a.txt").await.expect("lookup");

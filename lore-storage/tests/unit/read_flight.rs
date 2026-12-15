@@ -223,11 +223,11 @@ fn a_leader_without_followers_allocates_nothing() {
     };
     addresses.iter().copied().for_each(lead);
 
-    lore_base::allocator::set_allocation_counting(true);
+    let counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     addresses.iter().copied().for_each(lead);
     let allocations = lore_base::allocator::thread_allocation_count() - before;
-    lore_base::allocator::set_allocation_counting(false);
+    drop(counting);
     assert_eq!(allocations, 0, "leaders allocated");
 }
 
@@ -246,11 +246,11 @@ fn a_second_follower_subscribes_without_allocating() {
     };
     assert!(leader.has_followers());
 
-    lore_base::allocator::set_allocation_counting(true);
+    let counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     let second = join(partition, address, false, ReadOptions::default());
     let allocations = lore_base::allocator::thread_allocation_count() - before;
-    lore_base::allocator::set_allocation_counting(false);
+    drop(counting);
     assert!(matches!(second, ReadFlight::Follower(_)));
     assert_eq!(allocations, 0, "the second follower allocated");
     drop((first, second, leader));
@@ -295,11 +295,11 @@ fn a_follower_in_the_leaders_store_merges_what_it_keeps_until_the_leader_takes_i
         "a follower at another address keeps its own"
     );
     let priority = follow(address, Keep::Priority);
-    lore_base::allocator::set_allocation_counting(true);
+    let counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     let storing = follow(address, Keep::Store);
     let allocations = lore_base::allocator::thread_allocation_count() - before;
-    lore_base::allocator::set_allocation_counting(false);
+    drop(counting);
     assert_eq!(allocations, 0, "a follower merging what it keeps allocated");
     assert!(priority.kept() && storing.kept());
 

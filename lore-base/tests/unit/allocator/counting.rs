@@ -3,66 +3,76 @@
 use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::PoisonError;
+use std::sync::Barrier;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use lore_base::allocator::COUNTER;
 use lore_base::allocator::GrowVec;
+use lore_base::allocator::MEASURE;
 use lore_base::allocator::RpmallocHeapAllocator;
+use lore_base::allocator::count_allocations;
 use lore_base::allocator::on_next_heap_lock_wait;
-use lore_base::allocator::set_allocation_counting;
 use lore_base::allocator::thread_allocation_count;
+use lore_base::allocator::track_alloc;
 
-/// Serializes the tests in this module: they all read/write the same process-wide
-/// counting state and must not observe each other's `set_allocation_counting` calls.
-static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-/// Restores counting to disabled on drop, including on test panic/unwind.
-struct DisableCountingOnDrop;
-impl Drop for DisableCountingOnDrop {
-    fn drop(&mut self) {
-        set_allocation_counting(false);
-    }
-}
-
+/// An allocation is counted only when the tracking word holds a counting guard, here beside
+/// [`MEASURE`], with which a private heap calls `track_alloc` when no guard is held.
 #[test]
-fn disabled_counting_leaves_counts_unchanged() {
-    let _lock = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    set_allocation_counting(false);
+fn track_alloc_counts_only_when_the_word_holds_a_guard() {
+    let mut value = 7u8;
     let before = thread_allocation_count();
-    let boxed = Box::new(7u64);
-    let _ = std::hint::black_box(&boxed);
-    drop(boxed);
-    assert_eq!(
-        thread_allocation_count(),
-        before,
-        "counting must be a no-op while disabled"
-    );
+    track_alloc(MEASURE, &raw mut value, 1);
+    assert_eq!(thread_allocation_count(), before);
+    track_alloc(COUNTER | MEASURE, &raw mut value, 1);
+    assert_eq!(thread_allocation_count() - before, 1);
+}
+
+/// Another caller's guards starting and ending never stop the count of a thread whose own guard
+/// is held.
+#[test]
+fn another_callers_guard_ending_leaves_the_count_on() {
+    const ROUNDS: usize = 100_000;
+    let done = AtomicBool::new(false);
+    let started = Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            started.wait();
+            while !done.load(Ordering::Relaxed) {
+                drop(count_allocations());
+            }
+        });
+        let _counting = count_allocations();
+        started.wait();
+        let mut missed = 0;
+        for _ in 0..ROUNDS {
+            let before = thread_allocation_count();
+            let _ = std::hint::black_box(Box::new(7u64));
+            missed += usize::from(thread_allocation_count() == before);
+        }
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(missed, 0, "allocations left uncounted of {ROUNDS}");
+    });
 }
 
 #[test]
-fn thread_count_increments_for_box_new_when_enabled() {
-    let _lock = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    set_allocation_counting(true);
-    let _restore = DisableCountingOnDrop;
+fn thread_count_increments_for_box_new_while_counting() {
+    let _counting = count_allocations();
     let before = thread_allocation_count();
     let boxed = Box::new(7u64);
     let _ = std::hint::black_box(&boxed);
     assert!(
         thread_allocation_count() > before,
-        "Box::new must be counted while enabled"
+        "Box::new must be counted while counting"
     );
 }
 
 #[test]
 fn realloc_is_counted_once() {
-    let _lock = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    set_allocation_counting(true);
-    let _restore = DisableCountingOnDrop;
+    let _counting = count_allocations();
     let mut values = Vec::<u64>::with_capacity(1);
     let before = thread_allocation_count();
     values.reserve_exact(64);
@@ -72,9 +82,7 @@ fn realloc_is_counted_once() {
 
 #[test]
 fn private_heap_allocation_is_counted_once() {
-    let _lock = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    set_allocation_counting(true);
-    let _restore = DisableCountingOnDrop;
+    let _counting = count_allocations();
     let heap = RpmallocHeapAllocator::default();
     let layout = Layout::new::<u64>();
     let before = thread_allocation_count();
@@ -88,9 +96,7 @@ fn private_heap_allocation_is_counted_once() {
 
 #[test]
 fn dealloc_is_not_counted() {
-    let _lock = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    set_allocation_counting(true);
-    let _restore = DisableCountingOnDrop;
+    let _counting = count_allocations();
     let before = thread_allocation_count();
     {
         let boxed = Box::new(7u64);
@@ -107,13 +113,11 @@ fn dealloc_is_not_counted() {
 /// Removals from a `GrowVec`, shifting, swapping and down to empty, allocate nothing.
 #[test]
 fn growvec_removals_allocate_nothing() {
-    let _lock = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut values: GrowVec<u32, 8> = GrowVec::new();
     for value in 0..40 {
         values.push(value);
     }
-    set_allocation_counting(true);
-    let _restore = DisableCountingOnDrop;
+    let _counting = count_allocations();
     let before = thread_allocation_count();
     values.remove(0);
     values.remove(17);
@@ -130,7 +134,6 @@ fn growvec_removals_allocate_nothing() {
 /// the callback has run, so the allocation always takes the waiting path.
 #[test]
 fn private_heap_allocation_that_waits_for_the_lock_is_counted_once() {
-    let _lock = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let heap = RpmallocHeapAllocator::default();
     let layout = Layout::new::<u64>();
     let (locked_tx, locked_rx) = mpsc::channel();
@@ -154,8 +157,7 @@ fn private_heap_allocation_that_waits_for_the_lock_is_counted_once() {
             in_wait.store(true, Ordering::Relaxed);
             let _ = waiting_tx.send(());
         });
-        set_allocation_counting(true);
-        let _restore = DisableCountingOnDrop;
+        let _counting = count_allocations();
         let before = thread_allocation_count();
         let ptr = unsafe { heap.alloc(layout) };
         let counted = thread_allocation_count() - before;

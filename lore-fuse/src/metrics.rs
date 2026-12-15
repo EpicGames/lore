@@ -120,6 +120,15 @@ impl Metrics {
         self.per_opcode[opcode as u32 as usize].snapshot()
     }
 
+    /// Clears every opcode's allocation high-water mark, so that a later snapshot's
+    /// `max_allocations` covers only the requests recorded since.
+    #[cfg(feature = "test-util")]
+    pub fn clear_max_allocations(&self) {
+        for metrics in &self.per_opcode {
+            metrics.max_allocations.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// `opcode`'s latency histogram as it stands, which a later read less this one gives the
     /// samples of the window between ([`Histogram::since`]).
     pub fn buckets(&self, opcode: Opcode) -> Histogram {

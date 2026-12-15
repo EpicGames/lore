@@ -1091,19 +1091,13 @@ const LOCK_ITEM: &str = concat!(
     r#""hs":{"B":"Bg=="},"revision":{"B":"Bw=="},"content":{"B":"CA=="}}"#,
 );
 
-/// Serializes the tests that count allocations: counting is enabled for the whole process.
-pub(crate) static ALLOCATION_COUNTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// The allocations `run` makes on this thread.
 pub(crate) fn allocations_of(run: impl FnOnce()) -> u64 {
-    let _counting = ALLOCATION_COUNTING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    lore_base::allocator::set_allocation_counting(true);
+    let counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     run();
     let allocations = lore_base::allocator::thread_allocation_count() - before;
-    lore_base::allocator::set_allocation_counting(false);
+    drop(counting);
     allocations
 }
 

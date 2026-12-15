@@ -492,18 +492,6 @@ async fn nothing_recorded_when_recording_is_off() {
 // Zero allocations when recording is off
 // ---------------------------------------------------------------------------------------------
 
-struct CountingOff;
-impl Drop for CountingOff {
-    fn drop(&mut self) {
-        lore_base::allocator::set_allocation_counting(false);
-    }
-}
-
-fn counting() -> CountingOff {
-    lore_base::allocator::set_allocation_counting(true);
-    CountingOff
-}
-
 fn allocations() -> u64 {
     lore_base::allocator::thread_allocation_count()
 }
@@ -522,7 +510,7 @@ async fn access_recording_off_allocates_nothing_on_read_and_lookup() {
     let mut buffer = [0u8; 5];
     read_into(&fs, file.ino, &mut buffer).await;
 
-    let _counting = counting();
+    let _counting = lore_base::allocator::count_allocations();
 
     let before = allocations();
     fs.lookup(&req(), ROOT_INO, b"a.bin").await.expect("lookup");

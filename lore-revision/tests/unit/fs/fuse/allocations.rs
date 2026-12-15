@@ -15,14 +15,6 @@ use crate::fs::fuse::fuse_test_util;
 
 const MAX_READ: u32 = 1 << 17;
 
-struct DisableCountingOnDrop;
-
-impl Drop for DisableCountingOnDrop {
-    fn drop(&mut self) {
-        lore_base::allocator::set_allocation_counting(false);
-    }
-}
-
 /// A provider over `files` under `repository`, not mounted, with `dir`'s listing built and the
 /// name `attached`, longer than a name held inline, attached to `dir` since and looked up once.
 async fn provider_with_an_attached_name(
@@ -81,8 +73,7 @@ async fn provider_with_an_attached_name(
 async fn lookup_allocations(fs: &FuseFilesystem, dir: u64, name: &str) -> u64 {
     use lore_fuse::filesystem::Filesystem as _;
     let request = fuse_test_util::req();
-    lore_base::allocator::set_allocation_counting(true);
-    let _restore = DisableCountingOnDrop;
+    let _counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     let reply = fs
         .lookup(&request, dir, name.as_bytes())

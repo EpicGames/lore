@@ -1,8 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Task 17's per-opcode zero-allocation assertion (spec: "Allocation discipline"), in a process of
-//! its own: allocation counting is a process-wide switch, and a test in a shared process switching
-//! it off during this test's measurement would let an opcode that allocates pass.
+//! The per-opcode zero-allocation assertion.
 #![cfg(target_os = "linux")]
 
 use std::ffi::CString;
@@ -37,15 +35,6 @@ struct PathUnmountGuard(PathBuf);
 impl Drop for PathUnmountGuard {
     fn drop(&mut self) {
         let _ = unmount_path(&self.0, true);
-    }
-}
-
-/// Restores allocation counting to disabled on drop, including on test panic/unwind, so a failed
-/// assertion mid-measurement can never leave counting on for a later test in the same process.
-struct DisableCountingOnDrop;
-impl Drop for DisableCountingOnDrop {
-    fn drop(&mut self) {
-        lore_base::allocator::set_allocation_counting(false);
     }
 }
 
@@ -174,8 +163,8 @@ mod needs_fuse {
         }
 
         let before_forget = forget_family_count(&session);
-        lore_base::allocator::set_allocation_counting(true);
-        let _restore = DisableCountingOnDrop;
+        session.metrics().clear_max_allocations();
+        let counting = lore_base::allocator::count_allocations();
         run_pass(&root, &notifier, "measured").await;
 
         let measured_deadline = Instant::now() + Duration::from_secs(2);
@@ -216,7 +205,7 @@ mod needs_fuse {
             }
         }
 
-        drop(_restore);
+        drop(counting);
         tokio::time::timeout(Duration::from_secs(5), session.shutdown())
             .await
             .expect("shutdown must complete promptly");

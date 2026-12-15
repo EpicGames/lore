@@ -151,14 +151,7 @@ fn hit_allocates_nothing() {
     let addr = node(99);
     cache.insert(addr, listing_with_entries(4));
 
-    lore_base::allocator::set_allocation_counting(true);
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
 
     let before = lore_base::allocator::thread_allocation_count();
     let _ = std::hint::black_box(cache.get(addr));

@@ -587,7 +587,7 @@ async fn reads_served_from_prefetched_leaves_allocate_nothing() {
                 // `Global::collect`, `Local::defer`); an empty bag cannot fill in one READ.
                 crossbeam_epoch::pin().flush();
                 let loads = cache.prefetch_counts().read_loads;
-                lore_base::allocator::set_allocation_counting(true);
+                let _counting = lore_base::allocator::count_allocations();
                 let before = lore_base::allocator::thread_allocation_count();
                 cache
                     .read(
@@ -919,7 +919,7 @@ async fn sequential_read_counts() {
                 for offset in (0..size).step_by(READ) {
                     settle(&cache).await;
                     let loads = cache.prefetch_counts().read_loads;
-                    lore_base::allocator::set_allocation_counting(true);
+                    let counting = lore_base::allocator::count_allocations();
                     let before = lore_base::allocator::thread_allocation_count();
                     cache
                         .read(
@@ -934,7 +934,7 @@ async fn sequential_read_counts() {
                         .await
                         .expect("read");
                     let made = lore_base::allocator::thread_allocation_count() - before;
-                    lore_base::allocator::set_allocation_counting(false);
+                    drop(counting);
                     assert!(
                         out[..] == content[offset..offset + READ],
                         "bytes at {offset}"

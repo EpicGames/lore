@@ -324,15 +324,8 @@ async fn decision_cost(
     record: &Node,
     list: &UnmergeableExtensions,
 ) -> (u64, u64) {
-    struct StopCounting;
-    impl Drop for StopCounting {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    let _stop = StopCounting;
     let _counting = read_counting::count(CountedRead::RuntimeLock);
-    lore_base::allocator::set_allocation_counting(true);
+    let _counting_allocations = lore_base::allocator::count_allocations();
     let reads = read_counting::thread_count(CountedRead::RuntimeLock);
     let allocations = lore_base::allocator::thread_allocation_count();
     decide(state, repository, node, record, list)

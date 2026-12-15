@@ -171,14 +171,7 @@ fn a_settle_dropped_by_a_panic_releases_its_name_and_wakes_its_waiters() {
 fn a_copy_up_gate_allocates_only_itself() {
     let dir = TempDir::new("lore-fuse-copy-up-gates-");
     let local = LocalFiles::open(&dir.path().join("write")).expect("open");
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
     for ino in 2..258 {
         let before = lore_base::allocator::thread_allocation_count();
         let gate = local.copy_up_gate(ino);

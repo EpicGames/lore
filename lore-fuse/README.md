@@ -311,9 +311,9 @@ first, lose the socket and leave dead endpoints.
   - A request answering a change queues the stale spellings it leaves without waiting
     (`invalidate_spellings`).
 - **Metrics.** Per-opcode log2 latency histograms and allocation high-water marks, lock-free and
-  allocation-free (`src/metrics.rs`). Allocations are counted while `set_allocation_counting(true)`
-  is in effect. The count covers the global allocator and the private rpmalloc heaps (node blocks,
-  GrowVec chunks).
+  allocation-free (`src/metrics.rs`). Allocations are counted while any `AllocationCounting` guard
+  from `count_allocations()` is held. The count covers the global allocator and the private
+  rpmalloc heaps (node blocks, GrowVec chunks).
 
 ### Mount lifecycle in the service
 

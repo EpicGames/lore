@@ -135,14 +135,7 @@ fn recording_known_spelling_allocates_nothing() {
     record.record(1, 5, b"Known", true);
     record.record(1, 5, b"missing", false);
 
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
 
     let before = lore_base::allocator::thread_allocation_count();
     let positive = std::hint::black_box(record.record(1, 5, b"Known", true));
@@ -160,14 +153,7 @@ fn recording_known_spelling_allocates_nothing() {
 fn recording_a_known_spelling_allocates_nothing_in_a_full_shard() {
     let record = SpellingRecord::new();
 
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
 
     for name_hash in 0..4096 {
         record.record(1, name_hash, b"Known", true);

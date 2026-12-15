@@ -14,7 +14,7 @@ use std::alloc::GlobalAlloc;
 use std::alloc::Layout;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 pub use growvec::GrowChunk;
@@ -87,20 +87,21 @@ static SELECTED_ALLOCATOR: OnceLock<&'static (dyn GlobalAlloc + Sync)> = OnceLoc
 /// Whether [`SELECTED_ALLOCATOR`] is rpmalloc, set as it is selected.
 static RPMALLOC_SELECTED: AtomicBool = AtomicBool::new(false);
 static STANDARD_ALLOCATOR: std::alloc::System = std::alloc::System;
-/// The allocation tracking options in effect, any combination of [`tracking::COUNT`],
-/// [`tracking::TRACK`] and [`MEASURE`]. `tracking` in `LORE_ALLOCATOR` enables [`tracking::TRACK`]
-/// from the first allocation through the global allocator, unless an external allocator was set
-/// before it.
+/// The allocation tracking options in effect, any combination of [`tracking::TRACK`] and
+/// [`MEASURE`], with the number of [`AllocationCounting`] guards held in [`tracking::COUNT`].
+/// `tracking` in `LORE_ALLOCATOR` enables [`tracking::TRACK`] from the first allocation through
+/// the global allocator, unless an external allocator was set before it.
 ///
 /// The global allocator's paths test the whole word before any one option, so with none enabled an
 /// allocation, a free and a reallocation each spend one branch on tracking, whatever options exist.
-static TRACKING_ALLOCATIONS: AtomicU8 = AtomicU8::new(0);
+static TRACKING_ALLOCATIONS: AtomicU32 = AtomicU32::new(0);
 
 /// Tracking bit for counting the bytes held and their peak, which `LORE_MEMORY_STATS` sets. Counts
 /// what callers request through the global allocator, whichever allocator serves it, so it reports
 /// under rpmalloc as well, whose own statistics are compiled out of release builds. The `GrowVec`
 /// and node block heaps are allocated from directly, and [`memory_summary`] reports them apart.
-const MEASURE: u8 = 4;
+#[lore_macro::test_pub]
+const MEASURE: u32 = 2;
 static LIVE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static PEAK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -379,9 +380,14 @@ unsafe impl GlobalAlloc for LoreAllocator {
     }
 }
 
-pub use tracking::set_allocation_counting;
+pub use tracking::AllocationCounting;
+#[cfg(feature = "test-util")]
+pub use tracking::COUNTER;
+pub use tracking::count_allocations;
 pub use tracking::spawn_allocation_file_dump;
 pub use tracking::thread_allocation_count;
+#[cfg(feature = "test-util")]
+pub use tracking::track_alloc;
 
 #[global_allocator]
 static GLOBAL: LoreAllocator = LoreAllocator;
