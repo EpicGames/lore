@@ -2256,7 +2256,11 @@ pub(crate) async fn status(
         authorized: remote_authorized,
         unauthenticated: remote_unauthenticated,
         ..
-    } = branch::resolve_remote_latest(&repository, branch.id).await;
+    } = if execution_context().globals().local() {
+        branch::RemoteLatest::default()
+    } else {
+        branch::resolve_remote_latest(&repository, branch.id).await
+    };
 
     let remote_state = if let Some(remote_latest) = remote_latest {
         state::State::deserialize(repository.clone(), remote_latest)
