@@ -19,11 +19,15 @@ use lore_revision::file::unstage::UnstageOptions;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreString;
 use lore_revision::lore::RepositoryId;
+use lore_revision::node::NodeExtFlags;
+use lore_revision::node::NodeFlags;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::stage::StageOptions;
 use lore_revision::state;
+use lore_revision::state::Ext;
+use lore_revision::state::Mark;
 
 use crate::helper::*;
 
@@ -557,6 +561,108 @@ async fn unstaging_a_move_leaves_it_out_of_a_commit_with_another_staged_change()
             .await
             .expect("b.txt");
         assert_ne!(base_b.address.hash, committed_b.address.hash);
+    })
+    .await;
+}
+
+/// Leaves in the staged tree what an unstage of the folder `Mnt`, holding the link add `Mnt/A`,
+/// left before it discarded the link: `Mnt` marked dirty as added, holding the link with no change
+/// flag and its row in the link registry, beside a staged edit of `README.txt`.
+async fn link_left_registered(repository: &Arc<RepositoryContext>, root: &Path) {
+    test_file_write(root.join("README.txt").as_path(), b"edited");
+    stage_paths(repository, root, &["README.txt"], false, false).await;
+    std::fs::create_dir_all(root.join("Mnt/A")).expect("Failed to create the mount");
+    let tree = next_tree(repository).await;
+    let folder = tree
+        .node_add(
+            repository.clone(),
+            ROOT_NODE,
+            in_memory::directory("Mnt"),
+            "Mnt",
+        )
+        .await
+        .expect("Failed to add the folder");
+    tree.node_mark(
+        repository,
+        folder,
+        Mark::dirty(NodeFlags::DirtyAdd, Ext::Set(NodeExtFlags::NoFlags), true),
+    )
+    .await
+    .expect("Failed to mark the folder");
+    let signature = tree
+        .serialize(
+            repository.clone(),
+            repository
+                .try_write_token()
+                .expect("The repository was opened for writing"),
+        )
+        .await
+        .expect("Failed to store the staged tree");
+    lore_revision::instance::store_staged_anchor(repository, signature)
+        .await
+        .expect("Failed to store the staged anchor");
+    let linked_id = RepositoryId::from(uuid::Uuid::now_v7());
+    let (pin, _) = linked_tree(repository, linked_id, &[("x", in_memory::directory("x"))]).await;
+    mount_at(repository, "Mnt/A", linked_id, pin, ROOT_NODE, false).await;
+}
+
+/// A commit refuses a link the link registry keeps with nothing staged, and a forced unstage of its
+/// mount drops the link and the folder holding it, so the commit then takes the edit alone.
+#[tokio::test]
+async fn a_forced_unstage_drops_a_registered_link_the_commit_refuses() {
+    in_execution(async {
+        let (repository, tempdir) = committed_repository("", &["README.txt".to_string()]).await;
+        let root = tempdir.to_path_buf();
+        link_left_registered(&repository, &root).await;
+        let token = repository
+            .try_write_token()
+            .expect("The repository was opened for writing");
+
+        let refused = commit::commit_boxed(
+            repository.clone(),
+            token,
+            CommitOptions::new("Edit".to_string()),
+        )
+        .await
+        .expect_err("The registry keeps a link the commit leaves out");
+        assert!(refused.is_invalid_arguments(), "{refused:?}");
+
+        LORE_CONTEXT
+            .scope(
+                forced_execution(),
+                unstage::unstage(
+                    repository.clone(),
+                    token,
+                    path_arguments(&root, &["Mnt/A"]),
+                    UnstageOptions::default(),
+                ),
+            )
+            .await
+            .expect("Forced unstage failed");
+        commit::commit_boxed(
+            repository.clone(),
+            token,
+            CommitOptions::new("Edit".to_string()),
+        )
+        .await
+        .expect("Commit the edit");
+
+        let (revision, _) = lore_revision::instance::load_current_anchor_boxed(&repository)
+            .await
+            .expect("Load current anchor");
+        let committed = state::State::deserialize(repository.clone(), revision)
+            .await
+            .expect("Load committed state");
+        assert!(
+            committed
+                .link_list(repository.clone())
+                .await
+                .expect("List the committed links")
+                .is_empty()
+        );
+        assert!(!holds(&repository, &committed, "Mnt").await);
+        assert!(holds(&repository, &committed, "README.txt").await);
+        assert!(!root.join("Mnt").exists());
     })
     .await;
 }

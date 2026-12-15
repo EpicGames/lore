@@ -62,7 +62,14 @@ from oidc_exchange import (
     repository_maker,
     seed_commit_and_push,
 )
-from test_utils import current_revision, has_pending_merge, link_entries, view_file
+from test_utils import (
+    current_revision,
+    has_pending_merge,
+    link_entries,
+    registered_links,
+    view_file,
+    working_tree_files,
+)
 
 from lore import Lore
 
@@ -131,11 +138,12 @@ class BranchWithoutAccess:
 
 
 def links_by_a_caller_refused(
-    exchange_env, make_repo, readable: bool = True
+    exchange_env, make_repo, readable: bool = True, commit: bool = True
 ) -> tuple[Caller, Lore, Lore]:
     """A caller, from a parent linking `readable` at `READABLE` and `restricted` at `RESTRICTED`,
     refused the repository linked at `RESTRICTED`, and, unless `readable`, the one linked at
-    `READABLE`. Returns the caller and the two linked repositories."""
+    `READABLE`. The links are committed and pushed, or only staged by `link add` where `commit`
+    is false. Returns the caller and the two linked repositories."""
     parent, parent_id = created_repository(exchange_env, make_repo)
     granted, granted_id = created_repository(exchange_env, make_repo)
     restricted, restricted_id = created_repository(exchange_env, make_repo)
@@ -143,8 +151,9 @@ def links_by_a_caller_refused(
         seed_commit_and_push(repo)
     parent.link_add(READABLE, granted_id, "/")
     parent.link_add(RESTRICTED, restricted_id, "/")
-    parent.commit("Link two repositories")
-    parent.push()
+    if commit:
+        parent.commit("Link two repositories")
+        parent.push()
     caller = Caller(
         parent,
         granting_token(
@@ -794,6 +803,22 @@ def test_link_update_to_its_own_pin_by_a_caller_refused_is_refused_as_unauthoriz
     )
     assert files_and_links(caller.instance) == before
     assert_nothing_staged(caller.instance)
+
+
+@pytest.mark.smoke
+def test_unstage_of_link_adds_by_a_caller_refused_one_discards_both(exchange_env, make_repo):
+    """A caller refused one of two linked repositories, unstaging links added in a new folder,
+    discards both: the parent holds only its own file, and a link can be added again."""
+    caller, readable, _restricted = links_by_a_caller_refused(
+        exchange_env, make_repo, commit=False
+    )
+    parent = caller.instance
+
+    caller.run(parent.unstage, ".")
+
+    assert working_tree_files(parent, directories=True) == ["seed.txt"]
+    caller.run(parent.link_add, READABLE, readable.get_id(), "/")
+    assert registered_links(parent) == {READABLE: readable.get_id()}
 
 
 # Merges by a caller the linked repository refuses

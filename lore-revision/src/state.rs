@@ -7103,6 +7103,26 @@ impl State {
         self.serialized_link_list(repository).await
     }
 
+    /// The hash the link registry serializes to, of the runtime copy where present.
+    fn link_list_signature(&self) -> Hash {
+        match self.runtime_read().link_list.as_ref() {
+            Some(link_list) if link_list.is_empty() => Hash::default(),
+            Some(link_list) => hash::hash_slice(link_list.as_bytes()),
+            None => self.data_read().hash_link,
+        }
+    }
+
+    /// Whether the link registry is the one `base`, a revision this tree shares its node IDs with,
+    /// holds.
+    pub(crate) async fn link_list_matches_base(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        base: Hash,
+    ) -> Result<bool, StateError> {
+        let held = Box::pin(self.base(repository, base)).await?;
+        Ok(held.link_list_signature() == self.link_list_signature())
+    }
+
     /// Whether the link registry holds a link, answered from the runtime copy where present and
     /// from the serialized list's hash otherwise, which is zero for an empty list, without a read.
     pub(crate) fn registers_link(&self) -> bool {

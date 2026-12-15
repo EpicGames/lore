@@ -855,8 +855,13 @@ async fn commit_staged_with_layers(
     let merge_parent_other = state_staged.parent_other();
 
     state_staged.hold_base(state_current.clone());
-    let pruned =
-        prune_dirty_for_commit(state_staged.clone(), repository.clone(), current_revision).await?;
+    let pruned = prune_dirty_for_commit(
+        state_staged.clone(),
+        repository.clone(),
+        current_revision,
+        &[],
+    )
+    .await?;
     let left_out: Vec<NodeID> = pruned.left_out().collect();
     let mut left = LeftToMark::default();
 
@@ -2134,8 +2139,13 @@ async fn commit_staged_revision(
     };
 
     state_staged.hold_base(state_current.clone());
-    let pruned =
-        prune_dirty_for_commit(state_staged.clone(), repository.clone(), revision_current).await?;
+    let pruned = prune_dirty_for_commit(
+        state_staged.clone(),
+        repository.clone(),
+        revision_current,
+        &roots,
+    )
+    .await?;
     let gone = (missing == MissingPaths::Settle).then(|| {
         Arc::new(Gone {
             added: left.is_some().then(parking_lot::Mutex::default),
@@ -6155,6 +6165,59 @@ async fn reject_links_kept_registered(
     .into())
 }
 
+/// Refuses a registry row whose link node the commit leaves out (not staged, not in `base`), as
+/// the row would mount nothing.
+async fn reject_links_left_out(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    base: Hash,
+    walk_roots: &[(RelativePath, NodeID)],
+) -> Result<(), CommitError> {
+    if state
+        .link_list_matches_base(repository, base)
+        .await
+        .forward::<CommitError>("Failed reading the revision the staged tree was built on")?
+    {
+        return Ok(());
+    }
+    let link_list = state
+        .link_list(repository.clone())
+        .await
+        .forward::<CommitError>("Failed reading the link registry")?;
+    let mut unstaged = Vec::new();
+    for row in link_list
+        .iter()
+        .filter(|row| row.local_node().is_valid_node_id())
+    {
+        let node = state
+            .node(repository.clone(), row.local_node())
+            .await
+            .forward::<CommitError>("Failed reading a link node of the registry")?;
+        if node.is_link() && !node.is_staged() && !node.is_discarded() {
+            unstaged.push((row.local_node(), NodeFlags::from_bits_retain(node.flags)));
+        }
+    }
+    if unstaged.is_empty() {
+        return Ok(());
+    }
+    unstaged.sort_unstable_by_key(|&(node, _)| node);
+    let left_out = state
+        .base_lacks(repository, base, unstaged)
+        .await
+        .forward::<CommitError>("Failed reading the revision the staged tree was built on")?;
+    let Some(&node) = left_out.first() else {
+        return Ok(());
+    };
+    let path = roots_path_for_message(repository, state, walk_roots, node).await;
+    Err(InvalidArguments {
+        reason: format!(
+            "the link at {path} is recorded but not staged, so the commit would leave it out; run \
+             `lore --force unstage {path}` to drop it, then `lore link add` to add it again"
+        ),
+    }
+    .into())
+}
+
 /// Frees the nodes staged for deletion, `discard`, and the nodes below them a walk collected,
 /// `subnodes_to_discard`, each with its flags, recording each deletion in the delta as `base` says
 /// ([`unrecorded_deletions`]): a root under the flags it is listed with, and a node below one as a
@@ -7421,7 +7484,7 @@ async fn commit_link(
     );
 
     let base = state.committed_revision();
-    let pruned = prune_dirty_for_commit(state.clone(), repository.clone(), base).await?;
+    let pruned = prune_dirty_for_commit(state.clone(), repository.clone(), base, &roots).await?;
     if let Some(replaced) = replaced.as_ref().filter(|_| !pruned.deleted.is_empty()) {
         Box::pin(link_replaced_paths(
             &repository,
@@ -8583,11 +8646,18 @@ async fn apply_merge_carry(
 /// same invariant `collect_dirty_paths` walks by). Clean subtrees are untouched, so the
 /// empty-directory collapse only applies to directories on dirty paths. A staged node is seen
 /// among the children read whether or not it is dirty.
+///
+/// Before the walk, it refuses what [`reject_links_left_out`] refuses, named by its working-tree
+/// path below one of `walk_roots`.
 pub(crate) async fn prune_dirty_for_commit(
     state: Arc<State>,
     repository: Arc<RepositoryContext>,
     base: Hash,
+    walk_roots: &[(RelativePath, NodeID)],
 ) -> Result<Pruned, CommitError> {
+    if state.registers_link() {
+        Box::pin(reject_links_left_out(&repository, &state, base, walk_roots)).await?;
+    }
     let root = state
         .block(repository.clone(), NodeBlock::index(ROOT_NODE))
         .await
@@ -9973,6 +10043,7 @@ async fn freeze_tree(
             state.clone(),
             repository.clone(),
             base,
+            &[],
         ))
         .await?;
     }

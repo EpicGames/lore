@@ -30,7 +30,9 @@ from test_local_reads_skip_connect import (
 )
 from test_utils import (
     commit_unstaged_below_a_staged_deletion,
+    get_unstage_counts,
     has_staged_anchor,
+    link_entries,
     read_text,
     registered_links,
     status_by_path,
@@ -38,6 +40,8 @@ from test_utils import (
     unstaged_entries,
     working_tree_files,
 )
+
+from lore import Lore
 
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
@@ -433,6 +437,119 @@ def test_link_unstage_of_an_added_link_dirtied_through_its_mount_leaves_nothing(
     assert not has_staged_anchor(parent_repo), (
         "Expected the unstage to leave no staged state"
     )
+
+
+def _repository_of_empty_folders(new_lore_repo) -> Lore:
+    """A repository whose revision holds only the empty folders `A/x` and `B`."""
+    repo: Lore = new_lore_repo()
+    repo.make_dirs("A/x")
+    repo.make_dirs("B")
+    repo.stage(["A/x", "B"], scan=True)
+    repo.commit("Folders")
+    repo.push()
+    return repo
+
+
+def _parent_adding_links(
+    new_lore_repo, mounts: dict[str, str], baseline: bool = True
+) -> tuple[Lore, Lore]:
+    """A parent holding `DEFAULT_PARENT_FILE`, or no revision unless `baseline`, with a link added
+    at each of `mounts` to a repository of empty folders, from the source path each names, and the
+    linked repository."""
+    linked = _repository_of_empty_folders(new_lore_repo)
+    if baseline:
+        parent = make_repo(new_lore_repo, {DEFAULT_PARENT_FILE: "baseline\n"}, "Baseline")
+    else:
+        parent = new_lore_repo()
+    for mount, source in mounts.items():
+        parent.link_add(mount, linked.get_id(), source)
+    return parent, linked
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "unstaged, baseline",
+    [(".", True), ("Mnt", True), (".", False)],
+    ids=["all", "folder", "all-at-revision-0"],
+)
+def test_link_unstage_of_a_folder_link_add_created_discards_each_mount(
+    new_lore_repo, unstaged, baseline
+):
+    """Unstaging `.`, or the folder `link add` created for two mounts of one repository, discards
+    both links and the folder, and the links can be added again."""
+    parent, linked = _parent_adding_links(
+        new_lore_repo, {"Mnt/A": "A/x", "Mnt/B": "B"}, baseline
+    )
+
+    counts = get_unstage_counts(parent.unstage(unstaged, json=True))
+
+    assert (counts["fileDiscardedCount"], counts["directoryDiscardedCount"]) == (2, 1), counts
+    assert status_by_path(parent, scan=True) == {}
+    assert working_tree_files(parent, directories=True) == (
+        [DEFAULT_PARENT_FILE] if baseline else []
+    )
+    parent.link_add("Mnt/A", linked.get_id(), "A/x")
+    assert registered_links(parent) == {"Mnt/A": linked.get_id()}
+
+
+@pytest.mark.smoke
+def test_link_unstage_of_a_link_add_beside_a_staged_edit_commits_no_folder(new_lore_repo):
+    """With an edit staged beside it, unstaging a link add leaves the folder `link add` created
+    out of the next commit."""
+    parent, _linked = _parent_adding_links(new_lore_repo, {"Mnt/A": "A/x"})
+    parent.write_files({DEFAULT_PARENT_FILE: "edited\n"})
+    parent.stage(DEFAULT_PARENT_FILE)
+
+    parent.unstage("Mnt/A")
+    parent.commit("Edit")
+    parent.push()
+
+    assert status_by_path(parent, scan=True) == {}
+    clone = parent.clone()
+    assert working_tree_files(clone, directories=True) == [DEFAULT_PARENT_FILE]
+    assert read_text(clone, DEFAULT_PARENT_FILE) == "edited\n"
+    assert registered_links(clone) == {}
+
+
+@pytest.mark.smoke
+def test_link_unstage_of_a_folder_holding_a_link_add_and_an_added_file_keeps_the_file(
+    new_lore_repo,
+):
+    """Unstaging the folder `link add` created, holding a file staged as an add beside the
+    mount, discards the link and keeps the file and its folder as dirty adds."""
+    parent, _linked = _parent_adding_links(new_lore_repo, {"Mnt/A": "A/x"})
+    parent.write_files({"Mnt/notes.txt": "notes\n"})
+    parent.stage("Mnt/notes.txt")
+
+    parent.unstage("Mnt")
+
+    assert registered_links(parent) == {}
+    assert working_tree_files(parent, directories=True) == [
+        "Mnt",
+        "Mnt/notes.txt",
+        DEFAULT_PARENT_FILE,
+    ]
+    entries = status_by_path(parent)
+    assert entries["Mnt/notes.txt"]["flagDirty"] is True, entries
+    assert entries["Mnt/notes.txt"]["flagStaged"] is False, entries
+    assert read_text(parent, "Mnt/notes.txt") == "notes\n"
+
+
+@pytest.mark.smoke
+def test_link_unstage_of_a_nested_link_add_leaves_none_of_its_files(new_lore_repo):
+    """Unstaging `.` over a link added in a new folder inside a committed link removes its
+    files, so a later scan stages nothing into the outer repository."""
+    inner = make_repo(new_lore_repo, {"B/b.txt": "b\n"}, "Inner")
+    parent, _outer = make_parent_with_link(new_lore_repo, "vendor/outer")
+    committed = link_entries(parent)
+    outer_files = working_tree_files(parent, "vendor/outer", directories=True)
+    parent.link_add("vendor/outer/new/inner", inner.get_id(), "B")
+
+    parent.unstage(".")
+
+    assert link_entries(parent) == committed
+    assert working_tree_files(parent, "vendor/outer", directories=True) == outer_files
+    assert status_by_path(parent, scan=True) == {}
 
 
 @pytest.mark.smoke

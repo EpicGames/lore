@@ -435,6 +435,7 @@ pub(crate) async fn restore(
         state_staged.clone(),
         repository.clone(),
         head_state.revision(),
+        &[],
     )
     .await
     .forward::<RestoreError>("pruning dirty nodes before rehash")?;

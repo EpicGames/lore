@@ -736,17 +736,29 @@ async fn staged_type_change(
     Ok((flags, None))
 }
 
-/// Whether the current revision's registry holds the link `link_id` at `node_id`.
-async fn link_committed(
+/// Whether the unstaged link `node` at `node_id` is registered in `state_staged` but not in
+/// `state_current`: a link left registered but not staged, which a commit refuses.
+async fn registered_only_in_staged(
     repository: &Arc<RepositoryContext>,
+    state_staged: &State,
     state_current: &State,
+    node: &Node,
+    node_id: NodeID,
+) -> Result<bool, UnstageError> {
+    let link_id = node.linked_node().repository;
+    Ok(!node.is_staged()
+        && link_registered(repository, state_staged, link_id, node_id).await?
+        && !link_registered(repository, state_current, link_id, node_id).await?)
+}
+
+/// Whether the link registry of `state` holds the link `link_id` at `node_id`.
+async fn link_registered(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
     link_id: RepositoryId,
     node_id: NodeID,
 ) -> Result<bool, UnstageError> {
-    match state_current
-        .link_find(repository.clone(), link_id, node_id)
-        .await
-    {
+    match state.link_find(repository.clone(), link_id, node_id).await {
         Ok(_) => Ok(true),
         Err(err) if err.is_link_not_found() => Ok(false),
         Err(err) => Err(err).forward::<UnstageError>("Failed to find link registry entry"),
@@ -959,15 +971,16 @@ async fn unstage_directory(
 }
 
 /// Clears the staged flags of `starting_parent`, and of each directory above it, while it holds
-/// no staged child. With `stop_at_staged_add`, it stops at a staged add, which it leaves staged;
-/// without it, it clears the dirty flags too, where no dirty child keeps them. Returns whether it
-/// cleared `starting_parent`.
+/// no staged child. Without `discard_emptied`, it stops at a staged add, which it leaves staged;
+/// with it, it clears the dirty flags too, where no dirty child keeps them, and queues on it each
+/// added directory it leaves with no change flag, counted as discarded. Returns whether it cleared
+/// `starting_parent`.
 async fn unstage_parent_chain(
     repository: Arc<RepositoryContext>,
     state_staged: Arc<State>,
     starting_parent: NodeID,
     link_tracker: Arc<LinkTracker>,
-    stop_at_staged_add: bool,
+    discard_emptied: Option<(&Discards, &UnstageStats)>,
 ) -> Result<bool, UnstageError> {
     let mut parent_node_id = starting_parent;
     let mut cleared = false;
@@ -985,33 +998,45 @@ async fn unstage_parent_chain(
             .await
             .forward::<UnstageError>("Failed deserializing state node block")?;
         // Read in a scope, so the record is not held across the listing below.
-        let (staged_add, dirty, grandparent) = {
+        let (staged_add, added, dirty, grandparent) = {
             let parent = parent_block.node(parent_node_index);
-            (parent.is_staged_add(), parent.is_dirty(), parent.parent)
+            let staged_add = parent.is_staged_add();
+            (
+                staged_add,
+                staged_add || parent.is_dirty_add(),
+                parent.is_dirty(),
+                parent.parent,
+            )
         };
 
         // A parent that is itself a staged ADD is a legitimate independent
         // staged node (not merely staged to carry a descendant), so leave
         // it staged — unstaging a child must not unstage the parent.
-        if stop_at_staged_add && staged_add {
+        if staged_add && discard_emptied.is_none() {
             break;
         }
 
         // An added link's unstage takes the directory's dirty flags too, but where a dirty child
         // keeps them (C9): a file dirtied beside the link stays dirty, and so does every
         // directory above it. A directory not dirty holds no dirty child, so it is not listed.
-        let flags = if stop_at_staged_add
+        let keeps_dirty = discard_emptied.is_none()
             || (dirty
                 && state_staged
                     .node_has_dirty_children(repository.clone(), parent_node_id)
                     .await
-                    .forward::<UnstageError>("Failed to check node children")?)
-        {
+                    .forward::<UnstageError>("Failed to check node children")?);
+        let flags = if keeps_dirty {
             OwnFlags::Staged
         } else {
             OwnFlags::Change
         };
         state_staged.node_clear_own(&parent_block, parent_node_id, flags);
+        if let Some((discard, stats)) = discard_emptied.filter(|_| added && !keeps_dirty) {
+            queue_discard(discard, &repository, &state_staged, parent_node_id);
+            stats
+                .directory_discarded_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
         cleared |= parent_node_id == starting_parent;
 
         link_tracker.on_node_changed(&repository);
@@ -1123,30 +1148,40 @@ async fn unstage_node(
     // staged ADD therefore survives as a dirty add (and a directory add
     // demotes its whole subtree likewise), rather than being discarded.
     // The staged anchor is not removed here — the end-of-unstage logic
-    // removes it only when no staged AND no dirty nodes remain. A
-    // staged-add LINK is still discarded so its registry entry is cleaned.
+    // removes it only when no staged AND no dirty nodes remain. A link
+    // add is discarded instead, so its registry entry goes with it.
+    if node.is_link()
+        && (node.is_staged_add()
+            || registered_only_in_staged(
+                &repository,
+                &state_staged,
+                &state_current,
+                &node,
+                node_id,
+            )
+            .await?)
+    {
+        return discard_staged_add(
+            &operation,
+            NodeMapping {
+                repository,
+                state: state_staged,
+                path: node_path,
+                node: node_id,
+            },
+            &node,
+            state_current,
+            &discard,
+            options,
+            &stats,
+            link_tracker,
+        )
+        .await;
+    }
+
     let mut keep_as_dirty_add = false;
     let mut kept_below = false;
     if node.is_staged_add() {
-        if node.is_link() {
-            return discard_staged_add(
-                &operation,
-                NodeMapping {
-                    repository,
-                    state: state_staged,
-                    path: node_path,
-                    node: node_id,
-                },
-                &node,
-                state_current,
-                &discard,
-                options,
-                &stats,
-                link_tracker,
-            )
-            .await;
-        }
-
         lore_debug!("Unstaging staged add {node_id}: keep as dirty add");
 
         kept_below = node.is_directory()
@@ -1157,6 +1192,13 @@ async fn unstage_node(
                 node_id,
                 view_below(&repository, (!force).then_some(child_states), &node_path),
                 stats.clone(),
+                LinkDiscard {
+                    operation: &operation,
+                    state_current: &state_current,
+                    discard: &discard,
+                    options,
+                    link_tracker: &link_tracker,
+                },
             )
             .await?;
 
@@ -1330,7 +1372,7 @@ async fn unstage_node(
         state_staged.clone(),
         node.parent,
         link_tracker.clone(),
-        true,
+        None,
     )
     .await?;
 
@@ -1365,7 +1407,7 @@ async fn unstage_node(
             })?;
 
         if was_staged_delete
-            && !link_committed(
+            && !link_registered(
                 &repository,
                 &state_current,
                 link_metadata.repository,
@@ -1476,11 +1518,11 @@ async fn unstage_node(
                     state_staged.clone(),
                     node_id,
                     link_tracker.clone(),
-                    true,
+                    None,
                 )
                 .await?
         };
-        if unstaged {
+        if unstaged && !discard.holds(&state_staged, node_id) {
             stats
                 .directory_unstaged_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -1607,7 +1649,7 @@ async fn unstage_replacement(
     };
     let replaced_node = read(replaced).await?;
     let takes_path_back = !replaced_node.is_link()
-        || link_committed(
+        || link_registered(
             &at.repository,
             &state_current,
             replaced_node.linked_node().repository,
@@ -1725,12 +1767,23 @@ fn view_below(
     states.filter(|&states| !repository.filter.view_covers_subtree(states, path))
 }
 
+/// What [`discard_staged_add`] takes from an unstage to discard a link.
+#[derive(Clone, Copy)]
+struct LinkDiscard<'a> {
+    operation: &'a Arc<InstanceOperationImpl>,
+    state_current: &'a Arc<State>,
+    discard: &'a Discards,
+    options: UnstageOptions,
+    link_tracker: &'a Arc<LinkTracker>,
+}
+
 /// Demote a staged-add subtree to dirty in place: clear the staged flags on every
 /// descendant (preserving Dirty + action bits), so an unstaged directory add
 /// survives as a tree of dirty adds rather than being discarded. Each demoted node
 /// is counted as unstaged and (for files) emits a Keep unstage event, matching the
-/// normal per-node unstage path. Self-contained — it walks the subtree directly and
-/// never re-enters `unstage_node`.
+/// normal per-node unstage path. It walks the subtree directly and never re-enters
+/// `unstage_node`; a staged-add link below is discarded through `links`
+/// ([`discard_staged_add`]).
 ///
 /// Where `view` carries the states of the walk at `relative_path` ([`view_below`]), a descendant
 /// the view excludes stays staged, as the walk leaves it, and so does every directory above it.
@@ -1742,6 +1795,7 @@ fn demote_subnodes_to_dirty<'a>(
     node_id: NodeID,
     view: Option<FilterStates>,
     stats: Arc<UnstageStats>,
+    links: LinkDiscard<'a>,
 ) -> Pin<Box<dyn Future<Output = Result<bool, UnstageError>> + Send + 'a>> {
     Box::pin(async move {
         let mut kept = false;
@@ -1795,6 +1849,26 @@ fn demote_subnodes_to_dirty<'a>(
                 child_states = Some(states);
             }
 
+            if child_node.is_link() && child_node.is_staged_add() {
+                Box::pin(discard_staged_add(
+                    links.operation,
+                    NodeMapping {
+                        repository: repository.clone(),
+                        state: state.clone(),
+                        path: child_path,
+                        node: child_node_id,
+                    },
+                    &child_node,
+                    links.state_current.clone(),
+                    links.discard,
+                    links.options,
+                    &stats,
+                    links.link_tracker.clone(),
+                ))
+                .await?;
+                continue;
+            }
+
             if child_node.is_directory() {
                 let child_view = view_below(&repository, child_states, &child_path);
                 if demote_subnodes_to_dirty(
@@ -1804,15 +1878,18 @@ fn demote_subnodes_to_dirty<'a>(
                     child_node_id,
                     child_view,
                     stats.clone(),
+                    links,
                 )
                 .await?
                 {
                     kept = true;
                     continue;
                 }
-                stats
-                    .directory_unstaged_count
-                    .fetch_add(1, Ordering::Relaxed);
+                if !links.discard.holds(&state, child_node_id) {
+                    stats
+                        .directory_unstaged_count
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             } else {
                 stats.file_unstaged_count.fetch_add(1, Ordering::Relaxed);
                 event::LoreEvent::FileUnstageFile(LoreFileUnstageFileEventData {
@@ -1880,13 +1957,30 @@ async fn discard_staged_add(
 
     queue_discard(discard, &at.repository, &at.state, at.node);
 
-    unstage_parent_chain(at.repository, at.state, node.parent, link_tracker, false).await?;
+    unstage_parent_chain(
+        at.repository,
+        at.state,
+        node.parent,
+        link_tracker,
+        Some((discard, stats)),
+    )
+    .await?;
     Ok(())
 }
 
 /// The nodes an unstage discards once it ends, by the repository and the state holding them.
 #[derive(Default)]
 struct Discards(parking_lot::Mutex<Vec<(crate::link::LinkedState, Vec<NodeID>)>>);
+
+impl Discards {
+    /// Whether `node_id` of `state` is queued, so it is counted as discarded, not unstaged.
+    fn holds(&self, state: &Arc<State>, node_id: NodeID) -> bool {
+        self.0
+            .lock()
+            .iter()
+            .any(|((_, holding), nodes)| Arc::ptr_eq(holding, state) && nodes.contains(&node_id))
+    }
+}
 
 fn queue_discard(
     discard: &Discards,
