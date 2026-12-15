@@ -265,18 +265,6 @@ enum Contention {
     Skip,
 }
 
-impl Contention {
-    /// How the flock of a store directory this acquisition has just recreated is taken. A cancel
-    /// no longer stops the wait: the acquisition alone knows that it recreated the directory, and
-    /// has to take the flock to make the store stale.
-    fn in_recreated_directory(self) -> Self {
-        match self {
-            Self::WaitUnlessCancelled => Self::Wait,
-            Self::Wait | Self::Skip => self,
-        }
-    }
-}
-
 /// What a step of an acquisition that holds the gate came to.
 enum Taken<T> {
     Acquired(T),
@@ -336,6 +324,11 @@ struct LockState {
     /// The files stores on this directory opened, asked whether they are in use as the flock
     /// would go. `Weak`, so files no longer held count as idle.
     files: Vec<Weak<dyn FilesInUse + Send + Sync>>,
+    /// Whether an acquisition began recreating the store directory and none has completed since.
+    /// The next acquisition that takes the flock makes its store stale and begins a new lifetime in
+    /// the directory, whichever acquisition recreated it. A creation that fails leaves it set, at
+    /// the cost of one reload and one epoch advance that were not needed.
+    recreated: bool,
     /// Whether a task is trying again a release that files in use kept back.
     retrying: bool,
     /// Whether the epoch was already advanced during the current hold.
@@ -670,8 +663,8 @@ impl StoreLock {
 
     /// Takes the lock as [`Self::acquire`] does, unless the call the current task serves is
     /// cancelled while it waits: for the gate, for files in use, for the lock this one is nested
-    /// in, or for the flock, but not for the flock of a directory it has recreated. A cancel leaves
-    /// the lock as an acquisition that was never made would.
+    /// in, or for the flock. A cancel leaves the lock as an acquisition that was never made would,
+    /// and a store directory the acquisition recreated stays, its recreation recorded for the next.
     ///
     /// # Errors
     ///
@@ -813,14 +806,15 @@ impl StoreLock {
         // not made stale by its own write: it is judged against what the epoch was when
         // it last agreed with disk, and advancing is how it announces the write it is
         // about to make.
-        let joined = {
+        let (joined, recreated_earlier) = {
             let mut state = self.shared.state.lock();
-            state.held.is_some().then(|| {
+            let joined = state.held.is_some().then(|| {
                 let stale = !self.is_current(&state);
                 let advance = intent == Intent::Write && !state.advanced;
                 state.count_in();
                 (stale, state.held.clone().filter(|_| advance), state.current)
-            })
+            });
+            (joined, state.recreated)
         };
         if let Some((stale, advance, known)) = joined {
             // Built before the advance below, so the count it owns is released by its
@@ -874,7 +868,7 @@ impl StoreLock {
             }
         };
         let (lock, recreated) = match self.shared.take_flock(contention).await? {
-            Taken::Acquired(taken) => taken,
+            Taken::Acquired((lock, recreated)) => (lock, recreated || recreated_earlier),
             Taken::Skipped => return Ok(Taken::Skipped),
             Taken::Cancelled => return Ok(Taken::Cancelled),
         };
@@ -900,6 +894,7 @@ impl StoreLock {
             let mut state = self.shared.state.lock();
             state.held = Some(held);
             state.advanced = advance;
+            state.recreated = false;
             if !advance {
                 state.set_current(on_disk);
                 if !stale {
@@ -1217,6 +1212,7 @@ impl PathLock {
                 spans: 0,
                 probes: Vec::new(),
                 files: Vec::new(),
+                recreated: false,
                 retrying: false,
                 advanced: false,
                 current: Epoch::Absent,
@@ -1277,15 +1273,17 @@ impl PathLock {
     /// Takes the flock, waiting for another process holding it as `contention` says, with
     /// whether the store directory had to be recreated first. [`Taken::Skipped`] only under
     /// [`Contention::Skip`], when another process holds it, and [`Taken::Cancelled`] only under
-    /// [`Contention::WaitUnlessCancelled`], and then only where the directory was not recreated,
-    /// see [`Contention::in_recreated_directory`].
+    /// [`Contention::WaitUnlessCancelled`].
     ///
     /// **A store directory deleted since this process last held it is recreated**, as
     /// opening a store creates its directory: a store this process kept outlives the
     /// directory, and the next use of the same path is handed that store. The epoch went
     /// with the directory, and an absent epoch compares fresh against a store that observed
     /// none, so the acquisition makes a recreated directory stale and begins a new lifetime
-    /// in it, whatever the store and every other process observed of its predecessor.
+    /// in it, whatever the store and every other process observed of its predecessor. The
+    /// recreation is recorded in [`LockState::recreated`] before the directory is created, so an
+    /// acquisition that ends before it begins the new lifetime, dropped while the I/O driver
+    /// creates the directory included, leaves that to the next one.
     async fn take_flock(&self, contention: Contention) -> std::io::Result<Taken<(FSLock, bool)>> {
         let take = |contention: Contention| async move {
             Ok::<_, std::io::Error>(match contention {
@@ -1309,14 +1307,15 @@ impl PathLock {
                 // Boxed: a deleted directory is rare, and carried inline the recreation would
                 // be part of every acquisition's future.
                 Box::pin(async {
+                    self.state.lock().recreated = true;
                     if let Some(directory) = self.lock_path.parent() {
                         lore_io::IoDriver::global()
                             .create_dir_all(directory)
                             .await?;
                     }
-                    Ok(take(contention.in_recreated_directory())
-                        .await?
-                        .map(|held| (held, true)))
+                    #[cfg(feature = "test-util")]
+                    crate::test_util::pause_point(crate::test_util::PausePoint::Recreated).await;
+                    Ok(take(contention).await?.map(|held| (held, true)))
                 })
                 .await
             }

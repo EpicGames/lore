@@ -81,7 +81,8 @@ tokio::task_local! {
     static TEMPORARY_FILES_MOVED: ();
 }
 
-/// A point where [`pause_at`] holds a store, a read, a list, a flush or a compaction.
+/// A point where [`pause_at`] holds a store, a store lock acquisition, a read, a list, a flush or a
+/// compaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PausePoint {
     /// A packfile write has reserved its range and not yet written it.
@@ -103,6 +104,8 @@ pub enum PausePoint {
     Committing,
     /// A size eviction is about to check for a stop or a fan-out and evict from its next bucket.
     Evicting,
+    /// An acquisition has recreated a deleted store directory and not yet taken its flock.
+    Recreated,
     /// An epoch advance has written the epoch and not yet recorded it as the directory's current
     /// one.
     Advanced,

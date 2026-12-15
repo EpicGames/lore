@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
+use lore_base::cancellation::test_util::on_call;
 use lore_base::fs::lock::FSLock;
 use lore_base::test_util::TempDir;
 use lore_storage::local::store_lock::*;
@@ -323,25 +324,12 @@ async fn a_stale_join_waits_until_no_files_are_in_use() {
 /// lifetime.** The store was only ever read, so it observed no epoch, and the recreated
 /// directory has none either: compared as epochs they match, and the store, and any other
 /// process that observed the directory without an epoch, would reuse the state of the one
-/// deleted.
+/// deleted. The lifetime is begun once: the next hold reuses the state reloaded in it.
 #[tokio::test]
 async fn a_deleted_store_directory_is_recreated_stale_in_a_new_lifetime() {
-    let dir = dir("recreated");
-    let store = dir.join("store");
-    std::fs::create_dir(&store).unwrap();
-    let lock = store_lock(&store);
+    let (_dir, store, [lock]) = deleted_store("recreated").await;
 
-    let mut opening = lock.acquire(Intent::Read).await.expect("acquires");
-    opening.note_refreshed();
-    drop(opening);
-    assert_eq!(
-        epoch(&store).await,
-        Epoch::Absent,
-        "a store only read has no epoch"
-    );
-
-    std::fs::remove_dir_all(&store).unwrap();
-    let recreated = lock
+    let mut recreated = lock
         .acquire(Intent::Read)
         .await
         .expect("recreates the directory");
@@ -349,10 +337,172 @@ async fn a_deleted_store_directory_is_recreated_stale_in_a_new_lifetime() {
         recreated.is_stale(),
         "a recreated directory reloads the store"
     );
+    let began = epoch(&store).await;
     assert!(
-        matches!(epoch(&store).await, Epoch::At(_)),
+        matches!(began, Epoch::At(_)),
         "and begins a lifetime no observation of its predecessor matches"
     );
+    recreated.note_refreshed();
+    drop(recreated);
+
+    let next = lock.acquire(Intent::Read).await.expect("acquires");
+    assert!(!next.is_stale(), "the next hold reuses the reloaded state");
+    assert_eq!(epoch(&store).await, began, "and begins no other lifetime");
+}
+
+/// A scratch directory, a store directory in it and `N` locks on that, each of whose stores has
+/// read the directory, observing no epoch, and the directory deleted since.
+async fn deleted_store<const N: usize>(
+    name: &str,
+) -> (TempDir, std::path::PathBuf, [Arc<StoreLock>; N]) {
+    let dir = dir(name);
+    let store = dir.join("store");
+    std::fs::create_dir(&store).unwrap();
+    let locks = std::array::from_fn(|_| store_lock(&store));
+    for lock in &locks {
+        let mut opening = lock.acquire(Intent::Read).await.expect("acquires");
+        opening.note_refreshed();
+    }
+    assert_eq!(
+        epoch(&store).await,
+        Epoch::Absent,
+        "a store only read has no epoch"
+    );
+    std::fs::remove_dir_all(&store).unwrap();
+    (dir, store, locks)
+}
+
+/// Runs `acquisition`, holding it once it has recreated a store directory while `meanwhile` runs,
+/// and answers what each came to.
+async fn once_recreated<A: Future, M>(
+    acquisition: A,
+    meanwhile: impl AsyncFnOnce() -> M,
+) -> (A::Output, M) {
+    let recreated =
+        lore_storage::test_util::pause_at(lore_storage::test_util::PausePoint::Recreated);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(acquisition, async {
+            recreated.reached.notified().await;
+            let done = meanwhile().await;
+            recreated.resume.notify_one();
+            done
+        }),
+    )
+    .await
+    .expect("the acquisition recreates the directory and ends")
+}
+
+/// Whether the next acquisition of `lock` on `store` makes its store stale, in a new lifetime.
+async fn next_acquisition_begins_a_lifetime(lock: &Arc<StoreLock>, store: &Path) -> bool {
+    let next = lock.acquire(Intent::Read).await.expect("acquires");
+    next.is_stale() && matches!(epoch(store).await, Epoch::At(_))
+}
+
+/// **An acquisition dropped once it has recreated the store directory leaves the recreation to the
+/// next acquisition**, which makes the store stale in a new lifetime. The I/O driver completes a
+/// creation whose acquisition was dropped, so the directory is recreated however early it goes.
+#[tokio::test]
+async fn a_recreation_whose_acquisition_is_dropped_is_left_to_the_next_acquisition() {
+    let (_dir, store, [lock]) = deleted_store("recreated-dropped").await;
+    let recreated =
+        lore_storage::test_util::pause_at(lore_storage::test_util::PausePoint::Recreated);
+    let acquiring = {
+        let lock = Arc::clone(&lock);
+        lore_base::lore_spawn!(async move { lock.acquire(Intent::Read).await.map(drop) })
+    };
+    tokio::time::timeout(Duration::from_secs(5), recreated.reached.notified())
+        .await
+        .expect("the acquisition recreates the directory");
+    acquiring.abort();
+    assert!(acquiring.await.unwrap_err().is_cancelled());
+
+    assert!(next_acquisition_begins_a_lifetime(&lock, &store).await);
+}
+
+/// **An acquisition that recreates the store directory and finds the flock in it held leaves the
+/// recreation to the next acquisition**, which makes the store stale in a new lifetime.
+#[tokio::test]
+async fn a_recreation_whose_flock_is_held_elsewhere_is_left_to_the_next_acquisition() {
+    let (_dir, store, [lock]) = deleted_store("recreated-held").await;
+
+    let (attempt, elsewhere) = once_recreated(lock.try_acquire(Intent::Read), async || {
+        FSLock::acquire_exact_path(&store.join("lock"))
+            .await
+            .expect("another process takes the flock")
+    })
+    .await;
+
+    assert!(
+        attempt.expect("tries").is_none(),
+        "the attempt is left for later"
+    );
+    drop(elsewhere);
+    assert!(next_acquisition_begins_a_lifetime(&lock, &store).await);
+}
+
+/// **A recreation left to the next acquisition is taken up by whichever store on the directory
+/// claims it next**: that store reloads in a new lifetime, and so does the store whose acquisition
+/// recreated the directory.
+#[tokio::test]
+async fn a_recreation_left_to_the_next_acquisition_is_taken_up_by_any_store_on_the_directory() {
+    let (_dir, store, [lock, other]) = deleted_store("recreated-other").await;
+
+    let (attempt, elsewhere) = once_recreated(lock.try_acquire(Intent::Read), async || {
+        FSLock::acquire_exact_path(&store.join("lock"))
+            .await
+            .expect("another process takes the flock")
+    })
+    .await;
+
+    assert!(
+        attempt.expect("tries").is_none(),
+        "the attempt is left for later"
+    );
+    drop(elsewhere);
+    assert!(next_acquisition_begins_a_lifetime(&other, &store).await);
+    assert!(
+        lock.acquire(Intent::Read)
+            .await
+            .expect("acquires")
+            .is_stale(),
+        "the recreating store reloads too"
+    );
+}
+
+/// **An acquisition that recreates the store directory and fails to open the lock file in it
+/// leaves the recreation to the next acquisition**, which makes the store stale in a new lifetime.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_recreation_whose_lock_file_fails_to_open_is_left_to_the_next_acquisition() {
+    let (_dir, store, [lock]) = deleted_store("recreated-unopened").await;
+
+    let (acquired, ()) = once_recreated(lock.acquire(Intent::Read), async || {
+        std::os::unix::fs::symlink("lock", store.join("lock")).unwrap();
+    })
+    .await;
+
+    assert!(acquired.is_err(), "the acquisition fails");
+    std::fs::remove_file(store.join("lock")).unwrap();
+    assert!(next_acquisition_begins_a_lifetime(&lock, &store).await);
+}
+
+/// **An acquisition that recreates the store directory and fails to begin its lifetime leaves the
+/// recreation to the next acquisition**, which makes the store stale in a new lifetime.
+#[tokio::test]
+async fn a_recreation_whose_epoch_advance_fails_is_left_to_the_next_acquisition() {
+    let (_dir, store, [lock]) = deleted_store("recreated-unadvanced").await;
+    let staging = store.join(EPOCH_STAGING_FILE);
+
+    let (acquired, ()) = once_recreated(lock.acquire(Intent::Read), async || {
+        std::fs::create_dir_all(staging.join("kept")).unwrap();
+    })
+    .await;
+
+    assert!(acquired.is_err(), "the acquisition fails");
+    assert_eq!(epoch(&store).await, Epoch::Absent, "and begins no lifetime");
+    std::fs::remove_dir_all(&staging).unwrap();
+    assert!(next_acquisition_begins_a_lifetime(&lock, &store).await);
 }
 
 /// **An epoch advance dropped part way keeps the flock until the epoch it wrote is in place**, so
@@ -2123,14 +2273,7 @@ async fn a_write_under_a_lock_without_state_advances_the_epoch() {
 /// would match.
 #[tokio::test]
 async fn a_lock_without_state_leaves_a_deleted_store_directory_to_the_store_to_recreate() {
-    let dir = dir("hold-deleted");
-    let store = dir.join("store");
-    std::fs::create_dir(&store).unwrap();
-    let lock = store_lock(&store);
-    let mut opening = lock.acquire(Intent::Read).await.expect("acquires");
-    opening.note_refreshed();
-    drop(opening);
-    std::fs::remove_dir_all(&store).unwrap();
+    let (_dir, store, [lock]) = deleted_store("hold-deleted").await;
 
     let attempt = StoreLock::without_state(&store);
 
@@ -2179,6 +2322,30 @@ async fn a_cancel_stops_an_acquisition_waiting_for_the_gate() {
     drop(elsewhere);
     drop(waiting.await.expect("joins").expect("acquires"));
     drop(lock.acquire(Intent::Read).await.expect("acquires"));
+}
+
+/// **A cancel stops an acquisition waiting for the flock in a store directory it recreated**, and
+/// the next acquisition makes the store stale in a new lifetime.
+#[tokio::test]
+async fn a_cancel_stops_an_acquisition_waiting_for_the_flock_in_a_recreated_directory() {
+    let (_dir, store, [lock]) = deleted_store("cancel-recreated").await;
+    let cancellation = lore_base::cancellation::Cancellation::new();
+
+    let (acquired, elsewhere) = once_recreated(
+        on_call(&cancellation, lock.acquire_unless_cancelled(Intent::Read)),
+        async || {
+            let elsewhere = FSLock::acquire_exact_path(&store.join("lock"))
+                .await
+                .expect("another process takes the flock");
+            cancellation.cancel();
+            elsewhere
+        },
+    )
+    .await;
+    assert!(matches!(acquired, Err(StoreLockError::Cancelled(_))));
+
+    drop(elsewhere);
+    assert!(next_acquisition_begins_a_lifetime(&lock, &store).await);
 }
 
 /// **A cancel stops a stale join waiting until no files are in use**, and the lock is then taken
