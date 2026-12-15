@@ -193,6 +193,8 @@ pub async fn stored_in_flight(
     match try_acquire_in_flight(store, partition, address) {
         Ok(guard) => Some(guard),
         Err(token) => {
+            #[cfg(feature = "test-util")]
+            crate::test_util::count_write_follower(address);
             token.cancelled().await;
             None
         }

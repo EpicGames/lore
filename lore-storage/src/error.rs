@@ -24,8 +24,8 @@ pub enum StorageError {
 }
 
 /// Map a `ProtocolError` to a `StorageError`: a miss to `AddressNotFound` at `address`, a refusal
-/// to itself with its trace, which carries the remote's reason where the transport gives one,
-/// `Disconnected` and `SlowDown` to themselves, and anything else to `NotConnected`.
+/// to itself with its trace, which carries the remote's reason where the transport gives one, a
+/// cancel, `Disconnected` and `SlowDown` to themselves, and anything else to `NotConnected`.
 pub fn protocol_error_to_storage(
     err: ProtocolError,
     address: lore_base::types::Address,
@@ -33,6 +33,7 @@ pub fn protocol_error_to_storage(
     match err {
         ProtocolError::NotAuthenticated(refusal) => StorageError::NotAuthenticated(refusal),
         ProtocolError::NotAuthorized(refusal) => StorageError::NotAuthorized(refusal),
+        ProtocolError::Cancelled(cancelled) => StorageError::Cancelled(cancelled),
         ProtocolError::NotFound(_) | ProtocolError::NoRemote(_) => {
             StorageError::from(AddressNotFound::from(address))
         }

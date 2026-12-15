@@ -102,6 +102,43 @@ pub struct Stores {
 /// the mutable store's.
 pub type Claims = [Option<StoreGuard>; 2];
 
+/// Why the stores could not be opened or claimed, and whether a wait for them gave way to a cancel
+/// of the call.
+pub struct StoresError {
+    pub cancelled: bool,
+    message: String,
+}
+
+impl StoresError {
+    /// The failure of `what`, with `err`, which is a cancel where `cancelled`.
+    fn new(what: &str, err: &dyn fmt::Display, cancelled: bool) -> Self {
+        Self {
+            cancelled,
+            message: format!("{what}: {err}"),
+        }
+    }
+
+    /// A failure of `what` that is no cancel.
+    pub fn other(what: impl Into<String>) -> Self {
+        Self {
+            cancelled: false,
+            message: what.into(),
+        }
+    }
+}
+
+impl fmt::Display for StoresError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<StoresError> for String {
+    fn from(err: StoresError) -> String {
+        err.message
+    }
+}
+
 impl Stores {
     /// Open the stores of `dir`, reusing their state across holds when `keeps`, with the claims
     /// they were opened under. With `flush_background`, the immutable store's durable writes
@@ -112,7 +149,7 @@ impl Stores {
         keeps: bool,
         flush_delay: u64,
         flush_background: bool,
-    ) -> Result<(Stores, Claims), String> {
+    ) -> Result<(Stores, Claims), StoresError> {
         let (immutable, immutable_opening) = LocalImmutableStore::new_claimed(
             Some(dir.to_path_buf()),
             ImmutableStoreSettings {
@@ -121,14 +158,14 @@ impl Stores {
             },
         )
         .await
-        .map_err(|err| format!("open the immutable store: {err}"))?;
+        .map_err(|err| StoresError::new("open the immutable store", &err, err.is_cancelled()))?;
         let (mutable, mutable_opening) = LocalMutableStore::new_claimed(
             Some(dir),
             config.mutable_settings(flush_delay, keeps),
             immutable.clone(),
         )
         .await
-        .map_err(|err| format!("open the mutable store: {err}"))?;
+        .map_err(|err| StoresError::new("open the mutable store", &err, err.is_cancelled()))?;
         let stores = Stores {
             immutable,
             mutable: Arc::new(mutable),
@@ -137,13 +174,15 @@ impl Stores {
     }
 
     /// Claim both stores for a call.
-    pub async fn claim(&self) -> Result<Claims, String> {
+    pub async fn claim(&self) -> Result<Claims, StoresError> {
         let immutable = ImmutableStore::hold_for_command(self.immutable.clone())
             .await
-            .map_err(|err| format!("claim the immutable store: {err}"))?;
+            .map_err(|err| {
+                StoresError::new("claim the immutable store", &err, err.is_cancelled())
+            })?;
         let mutable = MutableStore::hold_for_command(self.mutable.clone())
             .await
-            .map_err(|err| format!("claim the mutable store: {err}"))?;
+            .map_err(|err| StoresError::new("claim the mutable store", &err, err.is_cancelled()))?;
         Ok([immutable, mutable])
     }
 

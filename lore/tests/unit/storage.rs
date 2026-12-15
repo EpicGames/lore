@@ -150,31 +150,37 @@ fn a_miss_never_outranks_a_retry_hint() {
     }
 }
 
-/// Folding two reductions together matches reducing every item at once.
+/// A batch a cancel left part unstarted fails with `Cancelled`, whatever the items it started
+/// reported.
 #[test]
-fn folding_two_reductions_matches_one() {
-    let mut local = ItemOutcomes::default();
-    local.push(Err(address_not_found()));
-    local.push(Ok(()));
-    let mut remote = ItemOutcomes::default();
-    remote.push(Err(invalid_item("bad item")));
+fn an_unstarted_item_makes_the_call_cancelled() {
+    let mut outcomes = ItemOutcomes::default();
+    outcomes.push(Err(invalid_item("bad item")));
+    outcomes.push(Ok(()));
+    outcomes.push_unstarted(Err(StorageError::from(lore_base::error::Cancelled)));
 
-    local.absorb(remote);
-    let err = local
-        .into_call_result(3, "get_metadata")
-        .expect_err("failures must fail the call");
+    let err = outcomes
+        .into_call_result(3, "put")
+        .expect_err("a batch stopped early fails");
 
-    assert!(
-        err.is_invalid_arguments(),
-        "the dominant failure must survive the fold, got {err}"
-    );
-    assert!(
-        err.trace()
-            .locations()
-            .iter()
-            .any(|location| location.context() == Some("2/3 get_metadata items failed")),
-        "both paths' failures must be counted"
-    );
+    assert!(err.is_cancelled(), "the call is cancelled, got {err}");
+}
+
+/// An item that failed with `Cancelled`, having stopped at a wait of its own, makes the call
+/// cancelled whatever the others reported.
+#[test]
+fn an_item_stopped_at_a_cancel_makes_the_call_cancelled() {
+    let err = reduce(
+        [
+            Err(invalid_item("bad item")),
+            Err(StorageError::from(lore_base::error::Cancelled)),
+            Ok(()),
+        ],
+        3,
+    )
+    .expect_err("a batch with a stopped item fails");
+
+    assert!(err.is_cancelled(), "the call is cancelled, got {err}");
 }
 
 /// The failure count reaches the caller on the trace, not in the message.

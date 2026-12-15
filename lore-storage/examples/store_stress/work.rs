@@ -663,6 +663,12 @@ pub fn invalid_fragment(
     (name, fragment, Some(payload))
 }
 
+/// Whether the call the current task runs in has been cancelled.
+pub fn call_cancelled() -> bool {
+    lore_base::cancellation::current_cancellation()
+        .is_some_and(|cancellation| cancellation.is_cancelled())
+}
+
 /// Watch `progress` from a thread of its own until the returned flag is set, and end the process as
 /// hung once it stops for `hang_seconds` that a thread waiting on the storage does not explain, or
 /// for any reason past a limit. A second spent waiting on the storage, as on a sync it has not
@@ -854,7 +860,8 @@ impl Work {
 
     /// Claim the store for a span of operations, as a command does, when the workload runs its
     /// operations in spans. A claim that fails where the store may fail one, see
-    /// [`Self::errors_expected`], is noted, and any other is a violation.
+    /// [`Self::errors_expected`], is noted, a claim that gives way to a cancel of the call it runs
+    /// in is left, and any other is a violation.
     async fn claim_span(&self) -> Option<lore_storage::local::store_lock::StoreGuard> {
         if self.options.spans == 0 {
             return None;
@@ -862,6 +869,7 @@ impl Work {
         let _claiming = self.overlaps.start(CLAIM);
         match self.dyn_store().hold_for_command().await {
             Ok(span) => span,
+            Err(err) if err.is_cancelled() && call_cancelled() => None,
             Err(err) => {
                 if !self.errors_expected() {
                     self.violation("claim-failed", 0, 0, &err.to_string());

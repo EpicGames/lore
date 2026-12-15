@@ -14,9 +14,14 @@
 //! # Item fan-out
 //!
 //! The item-taking entry points fan out through `fan_out_items`: one task per item for a batch of
-//! several, the calling task for a batch of one. `lore_storage_copy` and
-//! `lore_storage_get_metadata` fan out by hand — the first carries a per-item outcome wider than
-//! the item's result, the second spawns only the items its local probe missed.
+//! several, the calling task for a batch of one. `lore_storage_copy` settles a per-item outcome
+//! wider than the item's result, and `lore_storage_get_metadata` routes each item, spawning only
+//! the items its local probe missed.
+//!
+//! Every item-taking entry point takes a cancel. Each checks before it starts an item, and at a
+//! cancel starts no more, waits for the items it started, which run to their end, reports each item
+//! it did not start as cancelled, and fails with `Cancelled`. No item stops part way inside a store
+//! read or write, so a write or a read that another call shares always lands.
 //!
 //! # Callback contract
 //!
@@ -81,6 +86,11 @@ pub(crate) mod store;
 pub mod store;
 pub mod upload;
 
+use std::pin::Pin;
+use std::task::Context;
+use std::task::Poll;
+
+use lore_base::cancellation::CancellationCheck;
 use lore_base::types::Address;
 use lore_error_set::prelude::*;
 use lore_revision::event::LoreErrorDetail;
@@ -282,94 +292,274 @@ fn severity(err: &StorageError) -> u8 {
 /// stays in the caller's task, so it needs no propagating; `ObservedTask` is skipped because there
 /// is no task to report the lifecycle of.
 ///
-/// `$items` is the op's item slice. `$item` binds the item `$future` is to run: borrowed straight
-/// out of `$items` for a batch of one, and an owned clone per spawned item, which a `'static` task
-/// has to have. `$future` therefore takes it as `&$item`, and the per-item function takes the item
-/// by reference — a batch of one then copies nothing, which for an item owning a `LoreString` would
-/// otherwise cost an allocation on the path this exists to make cheap.
+/// `$items` names the op's item slice. `$item` binds the item `$future` is to run: borrowed
+/// straight out of `$items` for a batch of one, and an owned clone per spawned item, which a
+/// `'static` task has to have. `$future` therefore takes it as `&$item`, and the per-item function
+/// takes the item by reference — a batch of one then copies nothing, which for an item owning a
+/// `LoreString` would otherwise cost an allocation on the path this exists to make cheap. In the
+/// `@outcomes` and `@routed` forms, `|&$item|` binds an item of a `Copy` type by value for a batch
+/// of one and for a spawned item. For a batch of one, the binding ends once the item's future is
+/// built, so the call holds no copy of the item while it awaits the item.
 ///
-/// `$future` is evaluated once per item and must produce a `Send + 'static` future resolving to
-/// that item's `Result<(), StorageError>`; per-item setup that borrows the op's locals — resolving
-/// a session out of a `SessionReuse`, cloning the store — belongs inside it, as it runs before the
-/// future is spawned. That setup must be infallible: a `?` or `return` part-way through the loop
-/// would drop the `JoinSet` and abort the items already in flight.
+/// `$future` is evaluated once for each item the call runs inline or spawns, and must produce a
+/// `Send + 'static` future resolving to the item's outcome, its `Result<(), StorageError>` or what
+/// `$settle` turns into it; per-item setup that borrows the op's locals — resolving a session out
+/// of a `SessionReuse`, cloning the store — belongs inside it, as it runs before the future is
+/// spawned. That setup must be infallible: a `?` or `return` part-way through the loop would drop
+/// the `JoinSet` and abort the items already in flight.
 ///
 /// Every spawned item is joined before returning, and a task that yields no result counts as an
 /// internal failure, so no item's slot is lost.
 ///
+/// The `@outcomes` form answers the [`ItemOutcomes`] of the items, for an op that reduces them
+/// itself. It takes `settle = |$out| $settle`, which turns what `$future` resolves to, possibly an
+/// outcome wider than the item's result, into that result as each item ends. The `@routed` form
+/// takes `$route` in place of `$future`: evaluated on the calling task, it may await, and answers
+/// `ControlFlow::Continue` with the item's future to run, or `ControlFlow::Break` with the outcome
+/// of an item it settled itself, which costs no task.
+///
 /// With `stats = $stats` true, the call sends `STORAGE_PUT_STATS` once every item has finished
 /// ([`ItemOutcomes::into_put_call_result`]).
+///
+/// The call checks for a cancel before it spawns or routes each item, with one
+/// [`CancellationCheck`] taken before the first, and each spawned item checks again as its task
+/// first runs ([`ItemTask`]), so a cancel reaches the items that were spawned and have not run. At
+/// a cancel the call spawns no more items, an item whose task has not run yet does not start, and
+/// the items that started run to their end and send their own terminal events. The call evaluates
+/// `$cancelled` for each item that did not start, bound by reference to `$unstarted`, as it joins
+/// the items, and after the join for those it never spawned. `$cancelled` sends the item's terminal
+/// event with [`unstarted_item`] as its error, and returns the outcome it sent. The call fails with
+/// `Cancelled` ([`ItemOutcomes::into_call_result`]). No check lies inside an item, so a started
+/// item never stops part way through a store read or write.
 ///
 /// A macro rather than a function because `ObservedTask` records `Location::caller()` and the server
 /// labels its task metrics with it: expanding at the op's own line keeps one label per op, where a
 /// shared function body would report every op at a single location.
+///
+/// [`CancellationCheck`]: lore_base::cancellation::CancellationCheck
 macro_rules! fan_out_items {
-    (@outcomes $items:expr, |$item:ident| $future:expr) => {{
-        let items = $items;
-        if let [single] = items {
-            let $item = single;
-            let mut outcomes = $crate::storage::ItemOutcomes::default();
-            // `&$item` is a re-borrow only here, where the binding is already a reference; the
-            // spawned arm needs that borrow to reach its owned clone.
-            #[allow(clippy::needless_borrow)]
-            let result = $future.await;
-            outcomes.push(result);
-            outcomes
-        } else {
-            let mut tasks: ::tokio::task::JoinSet<
-                ::std::result::Result<(), ::lore_storage::StorageError>,
-            > = ::tokio::task::JoinSet::new();
-            for $item in items.iter().cloned() {
-                ::lore_base::lore_spawn!(tasks, $future);
+    (@$form:ident $items:ident, |&$item:ident| $($rest:tt)*) => {
+        $crate::storage::fan_out_items!(@$form $items, single = &$item, spawned = $item, $($rest)*)
+    };
+    (@$form:ident $items:ident, |$item:ident| $($rest:tt)*) => {
+        $crate::storage::fan_out_items!(@$form $items, single = $item, spawned = $item, $($rest)*)
+    };
+    (@outcomes $items:ident, single = $single:pat, spawned = $spawned:pat, $future:expr,
+        settle = |$out:ident| $settle:expr,
+        unstarted = |$unstarted:ident| $cancelled:expr $(,)?) => {
+        $crate::storage::fan_out_items!(
+            @fan_out $items,
+            single = $single,
+            spawned = $spawned,
+            inline = (direct $future),
+            route = ::core::ops::ControlFlow::Continue($future),
+            settle = |$out| $settle,
+            unstarted = |$unstarted| $cancelled,
+        )
+    };
+    (@routed $items:ident, single = $single:pat, spawned = $spawned:pat, $route:expr,
+        settle = |$out:ident| $settle:expr,
+        unstarted = |$unstarted:ident| $cancelled:expr $(,)?) => {
+        $crate::storage::fan_out_items!(
+            @fan_out $items,
+            single = $single,
+            spawned = $spawned,
+            inline = (routed $route),
+            route = $route,
+            settle = |$out| $settle,
+            unstarted = |$unstarted| $cancelled,
+        )
+    };
+    (@inline (direct $future:expr), $source:ident, $single:pat, |$out:ident| $settle:expr) => {{
+        let $out = {
+            let $single = $source;
+            $future
+        }
+        .await;
+        $settle
+    }};
+    (@inline (routed $route:expr), $source:ident, $single:pat, |$out:ident| $settle:expr) => {
+        'item: {
+            let future = match {
+                let $single = $source;
+                $route
+            } {
+                ::core::ops::ControlFlow::Continue(future) => future,
+                ::core::ops::ControlFlow::Break(settled) => break 'item settled,
+            };
+            let $out = future.await;
+            $settle
+        }
+    };
+    (@fan_out $items:ident, single = $single:pat, spawned = $spawned:pat, inline = $inline:tt,
+        route = $route:expr,
+        settle = |$out:ident| $settle:expr,
+        unstarted = |$unstarted:ident| $cancelled:expr $(,)?) => {{
+        if let [single] = $items {
+            if ::lore_base::cancellation::check_cancelled().is_err() {
+                let $unstarted = single;
+                let mut outcomes = $crate::storage::ItemOutcomes::default();
+                outcomes.push_unstarted($cancelled);
+                outcomes
+            } else {
+                // A borrow of a `|$item|` binding is a re-borrow only here, where the binding is
+                // already a reference; the spawned arm needs that borrow to reach its owned clone.
+                #[allow(clippy::needless_borrow)]
+                let result = $crate::storage::fan_out_items!(
+                    @inline $inline, single, $single, |$out| $settle
+                );
+                let mut outcomes = $crate::storage::ItemOutcomes::default();
+                outcomes.push(result);
+                outcomes
             }
-            $crate::storage::ItemOutcomes::drain(tasks).await
+        } else {
+            let cancellation = ::lore_base::cancellation::CancellationCheck::current();
+            let mut tasks: ::tokio::task::JoinSet<$crate::storage::ItemTaskOutput<_>> =
+                ::tokio::task::JoinSet::new();
+            let mut started = 0;
+            let mut outcomes = {
+                let mut settled_inline = $crate::storage::ItemOutcomes::default();
+                for next in $items {
+                    if cancellation.check().is_err() {
+                        break;
+                    }
+                    let $spawned = next.clone();
+                    match $route {
+                        ::core::ops::ControlFlow::Continue(future) => {
+                            ::lore_base::lore_spawn!(
+                                tasks,
+                                $crate::storage::ItemTask::new(
+                                    started,
+                                    cancellation.clone(),
+                                    future
+                                )
+                            );
+                        }
+                        ::core::ops::ControlFlow::Break(settled) => settled_inline.push(settled),
+                    }
+                    started += 1;
+                }
+                drop(cancellation);
+                settled_inline
+            }
+            .drain(tasks, |$out| $settle, |index| {
+                let $unstarted = &$items[index];
+                $cancelled
+            })
+            .await;
+            for $unstarted in &$items[started..] {
+                outcomes.push_unstarted($cancelled);
+            }
+            outcomes
         }
     }};
-    ($items:expr, $op_name:literal, stats = $stats:expr, |$item:ident| $future:expr) => {{
+    ($items:expr, $op_name:literal, stats = $stats:expr, |$item:ident| $future:expr,
+        unstarted = |$unstarted:ident| $cancelled:expr $(,)?) => {{
         let items = $items;
         let total = items.len();
-        $crate::storage::fan_out_items!(@outcomes items, |$item| $future)
+        $crate::storage::fan_out_items!(
+            @outcomes items,
+            |$item| $future,
+            settle = |result| result,
+            unstarted = |$unstarted| $cancelled,
+        )
             .into_put_call_result($stats, total, $op_name)
     }};
-    ($items:expr, $op_name:literal, |$item:ident| $future:expr) => {{
+    ($items:expr, $op_name:literal, |$item:ident| $future:expr,
+        unstarted = |$unstarted:ident| $cancelled:expr $(,)?) => {{
         let items = $items;
         let total = items.len();
-        $crate::storage::fan_out_items!(@outcomes items, |$item| $future)
+        $crate::storage::fan_out_items!(
+            @outcomes items,
+            |$item| $future,
+            settle = |result| result,
+            unstarted = |$unstarted| $cancelled,
+        )
             .into_call_result(total, $op_name)
     }};
 }
 pub(crate) use fan_out_items;
 
+/// The error an item a cancelled call did not start reports on its terminal event.
+pub(crate) fn unstarted_item() -> StorageError {
+    StorageError::from(lore_base::error::Cancelled)
+}
+
+/// What a spawned item's task answers: the item's index in its call's items, and `T`, what its
+/// future resolves to, or `None` where a cancel reached it before it started.
+pub(crate) type ItemTaskOutput<T> = (usize, Option<T>);
+
+/// The task of one item of a batch: polls `item`, the item's own future, only where its call has
+/// not been cancelled when the task first runs, and otherwise answers `None` and drops it unpolled,
+/// so that the item never starts.
+///
+/// A wrapper polled in place rather than an `async` block awaiting `item`, which would hold the
+/// item's future twice.
+#[pin_project::pin_project]
+pub(crate) struct ItemTask<F> {
+    index: usize,
+    /// The call's cancellation, taken at the task's first poll.
+    cancellation: CancellationCheck,
+    #[pin]
+    item: F,
+}
+
+impl<F> ItemTask<F> {
+    /// The task of the item at `index`, which `cancellation` stops before it starts.
+    pub(crate) fn new(index: usize, cancellation: CancellationCheck, item: F) -> Self {
+        Self {
+            index,
+            cancellation,
+            item,
+        }
+    }
+}
+
+impl<F: Future> Future for ItemTask<F> {
+    type Output = ItemTaskOutput<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        if std::mem::take(this.cancellation).check().is_err() {
+            return Poll::Ready((*this.index, None));
+        }
+        this.item.poll(cx).map(|result| (*this.index, Some(result)))
+    }
+}
+
 /// Reduces the per-item outcomes to the call-level result as they arrive.
 ///
-/// Only the dominant failure and the failure count are kept, not every item's result. A
-/// `StorageError` carries its own trace, so holding one per item would make the call's peak memory
-/// follow the item count.
+/// Only the dominant failure, the failure count and the count of items a cancel stopped are kept,
+/// not every item's result. A `StorageError` carries its own trace, so holding one per item
+/// would make the call's peak memory follow the item count.
 #[lore_macro::test_pub]
 #[derive(Default)]
 pub(crate) struct ItemOutcomes {
     failed: usize,
+    /// The items a cancel kept from starting, or stopped at a wait of their own.
+    stopped: usize,
     dominant: Option<StorageError>,
 }
 
 impl ItemOutcomes {
-    /// Fold one item's outcome in.
+    /// Fold one item's outcome in. An item that failed with `Cancelled` stopped at a cancel, and
+    /// makes the call fail with `Cancelled`.
     #[lore_macro::test_pub]
     pub(crate) fn push(&mut self, result: Result<(), StorageError>) {
         if let Err(err) = result {
             self.failed += 1;
+            self.stopped += usize::from(err.is_cancelled());
             self.consider(err);
         }
     }
 
-    /// Fold another reduction in, for an op whose items resolve down two paths. The result matches
-    /// pushing every item to one accumulator.
+    /// Fold in an item a cancel left unstarted, with `reported`, the outcome its terminal event
+    /// carried, which counts as failed where it is an error, as [`unstarted_item`] is. The item
+    /// makes the call fail with `Cancelled`.
     #[lore_macro::test_pub]
-    pub(crate) fn absorb(&mut self, other: Self) {
-        self.failed += other.failed;
-        if let Some(err) = other.dominant {
-            self.consider(err);
-        }
+    pub(crate) fn push_unstarted(&mut self, reported: Result<(), StorageError>) {
+        self.failed += usize::from(reported.is_err());
+        self.stopped += 1;
     }
 
     /// Keep `err` as the call's failure when it outranks what is held, by [`severity`]. A later
@@ -385,18 +575,31 @@ impl ItemOutcomes {
     }
 
     /// Fold in every per-item task, turning a `JoinError` (task panic or cancellation) into an
-    /// internal failure so no item's slot is lost.
-    pub(crate) async fn drain(mut tasks: tokio::task::JoinSet<Result<(), StorageError>>) -> Self {
-        let mut outcomes = Self::default();
-        while let Some(joined) = tasks.join_next().await {
-            outcomes.push(joined.unwrap_or_else(|err| {
-                Err(StorageError::internal_with_context(
-                    err,
-                    "joining item task",
-                ))
-            }));
+    /// internal failure so no item's slot is lost. A started item's task answers `T`, which
+    /// `settle` turns into the item's outcome. An item a cancel reached before it started is
+    /// reported with `unstarted`, called with its index, as [`Self::push_unstarted`] folds it.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub(crate) fn drain<T: 'static>(
+        mut self,
+        mut tasks: tokio::task::JoinSet<ItemTaskOutput<T>>,
+        mut settle: impl FnMut(T) -> Result<(), StorageError>,
+        mut unstarted: impl FnMut(usize) -> Result<(), StorageError>,
+    ) -> impl Future<Output = Self> {
+        async move {
+            while let Some(joined) = tasks.join_next().await {
+                match joined {
+                    Ok((_, Some(output))) => self.push(settle(output)),
+                    Ok((index, None)) => self.push_unstarted(unstarted(index)),
+                    Err(err) => self.push(Err(StorageError::internal_with_context(
+                        err,
+                        "joining item task",
+                    ))),
+                }
+            }
+            self
         }
-        outcomes
     }
 
     /// [`Self::into_call_result`] of a put or upload call, after sending its `STORAGE_PUT_STATS`
@@ -422,11 +625,17 @@ impl ItemOutcomes {
         self.into_call_result(total, op_name)
     }
 
-    /// The call-level result: the dominant failure, reported with its own code and message. How
-    /// many items failed belongs to no single error, so it lands on the trace as context.
+    /// The call-level result: `Cancelled` where a cancel stopped an item, and otherwise the dominant
+    /// failure, reported with its own code and message. How many items failed, or were stopped,
+    /// belongs to no single error, so it lands on the trace as context.
     #[lore_macro::test_pub]
     pub(crate) fn into_call_result(self, total: usize, op_name: &str) -> Result<(), StorageError> {
-        let failed = self.failed;
+        let (failed, stopped) = (self.failed, self.stopped);
+        if stopped > 0 {
+            return Err(unstarted_item()).forward_with::<StorageError, _>(|| {
+                format!("{stopped}/{total} {op_name} items stopped by a cancel")
+            });
+        }
         match self.dominant {
             None => Ok(()),
             Some(dominant) => Err(dominant).forward_with::<StorageError, _>(|| {

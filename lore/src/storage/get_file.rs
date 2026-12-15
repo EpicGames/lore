@@ -51,6 +51,7 @@ use lore_storage::StorageError;
 use lore_storage::read::read_into_file;
 use lore_storage::read::write_all_to_file;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -59,6 +60,7 @@ use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
 use crate::storage::offset_past_end;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One `get_file` item — read content at `(partition, address)` and
 /// write it to the file at `path`.
@@ -143,7 +145,7 @@ async fn get_file_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -157,13 +159,18 @@ async fn get_file_local(
             let effective = store.effective_flags(per_call)?;
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            crate::storage::fan_out_items!(items, "get_file", |item| {
-                let session = reuse.session_for(&store, item.partition, !effective.no_remote);
-                let store = store.clone();
-                async move { get_file_item(store, &item, effective, session).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "get_file",
+                |item| {
+                    let session = reuse.session_for(&store, item.partition, !effective.no_remote);
+                    let store = store.clone();
+                    async move { get_file_item(store, &item, effective, session).await }
+                },
+                unstarted = |item| emit_item_complete(item, Err(unstarted_item())),
+            )
         },
-    )
+    ))
     .await
 }
 
@@ -173,7 +180,17 @@ async fn get_file_item(
     effective: crate::storage::store::EffectiveFlags,
     session: Option<Arc<lore_transport::StorageSession>>,
 ) -> Result<(), StorageError> {
-    let result = resolve_get_file_item(store, item, effective, session).await;
+    emit_item_complete(
+        item,
+        resolve_get_file_item(store, item, effective, session).await,
+    )
+}
+
+/// Emit the item's terminal event and return the outcome that was sent.
+fn emit_item_complete(
+    item: &LoreStorageGetFileItem,
+    result: Result<(), StorageError>,
+) -> Result<(), StorageError> {
     let address = if result.is_ok() {
         item.address
     } else {

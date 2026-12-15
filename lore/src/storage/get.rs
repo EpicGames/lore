@@ -51,6 +51,7 @@ use lore_storage::StorageError;
 use lore_storage::read::read;
 use lore_storage::read::read_stream;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -59,6 +60,7 @@ use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
 use crate::storage::offset_past_end;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One get item — the `(partition, address)` to read, and the range of it to read.
 #[repr(C)]
@@ -154,7 +156,7 @@ async fn get_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -169,16 +171,21 @@ async fn get_local(
             let mut reuse = crate::storage::store::SessionReuse::default();
             let mut lent = crate::storage::lent::LentBuffers::default();
 
-            let result = crate::storage::fan_out_items!(items, "get", |item| {
-                let session = reuse.session_for(&store, item.partition, !effective.no_remote);
-                let store = store.clone();
-                let lender = lent.lender(&item.data_out);
-                async move { get_item(store, &item, effective, session, lender).await }
-            });
+            let result = crate::storage::fan_out_items!(
+                items,
+                "get",
+                |item| {
+                    let session = reuse.session_for(&store, item.partition, !effective.no_remote);
+                    let store = store.clone();
+                    let lender = lent.lender(&item.data_out);
+                    async move { get_item(store, &item, effective, session, lender).await }
+                },
+                unstarted = |item| emit_item_complete(item, Err(unstarted_item())),
+            );
             lent.returned().await;
             result
         },
-    )
+    ))
     .await
 }
 

@@ -117,7 +117,15 @@ and faults at the operations' own steps that none has hit yet in the campaign.
     share of its calls (`--unflushed`) with the stores unflushed, which keeps their flocks until a
     later call flushes them. With `--keep-alive-ms`, it flushes and drops stores kept longer than
     that between calls, as the client's keep-alive window does. Without `--keeps`, a process opens
-    its stores afresh for each call, its claims joining the claims they were opened under.
+    its stores afresh for each call, its claims joining the claims they were opened under. With
+    `--cancel-calls <share>`, that share of calls is cancelled cooperatively, as a caller of the
+    library cancels a call's token, by another task at a random time within `--cancel-calls-us`
+    microseconds of the call's start. Such a call may give up only a wait for its opening, its
+    claims or a span's claim, with `Cancelled`, and runs every operation it started to its end. A
+    call failing with `Cancelled` that nothing cancelled fails the run, and so, in a run that
+    expects no store errors, does any other failure of a cancelled call or an operation failing
+    with `Cancelled`. The calls after it and `verify` hold the stores to what its operations
+    settled.
     `--cancel` drops operations and the flushes ending calls, and `--audit-files <share>` holds the
     bucket files to the store's memory after that share of the calls that flushed, where no
     simulated I/O errors reach the store's files. A call that fails before it reads the journal

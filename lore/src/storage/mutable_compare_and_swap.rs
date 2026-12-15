@@ -26,6 +26,7 @@ use lore_revision::interface::LoreArray;
 use lore_revision::store::event::LoreStorageMutableCompareAndSwapItemCompleteEventData;
 use lore_storage::StorageError;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -34,6 +35,7 @@ use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
 use crate::storage::store::EffectiveFlags;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One `mutable_compare_and_swap` item — the `(partition, key, expected, value, key_type)` swap.
 #[repr(C)]
@@ -99,7 +101,7 @@ async fn mutable_compare_and_swap_impl(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -120,13 +122,18 @@ async fn mutable_compare_and_swap_impl(
             }
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            crate::storage::fan_out_items!(items, "mutable_compare_and_swap", |item| {
-                let session = reuse.session_for(&store, item.partition, effective.no_local);
-                let store = store.clone();
-                async move { swap_item(store, &item, effective, session).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "mutable_compare_and_swap",
+                |item| {
+                    let session = reuse.session_for(&store, item.partition, effective.no_local);
+                    let store = store.clone();
+                    async move { swap_item(store, &item, effective, session).await }
+                },
+                unstarted = |item| emit_complete(item, Hash::default(), Err(unstarted_item())),
+            )
         },
-    )
+    ))
     .await
 }
 

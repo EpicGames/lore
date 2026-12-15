@@ -14,6 +14,7 @@ bytes = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 libc = { workspace = true }
+pin-project = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 parking_lot = { workspace = true }
@@ -63,10 +64,12 @@ lore-storage = { workspace = true, features = ["test-util"] }
 lore-revision = { workspace = true, features = ["test-util"] }
 # The connections the revision graph's context tests connect over (`Connection::detached`).
 lore-transport = { workspace = true, features = ["test-util"] }
-# The futures of the State node harness the C API's scenarios include.
-pin-project = { workspace = true }
 rand = { workspace = true }
 serial_test = { workspace = true }
+# The admin server the sweep of a remote obliterate answers through.
+lore-proto = { workspace = true }
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true }
 lore = { workspace = true, features = ["test-util"] }
 
 [[example]]

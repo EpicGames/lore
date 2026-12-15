@@ -46,6 +46,8 @@ use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
 
+mod storage;
+
 /// How many times the sweep tries to stop the call at a site it has not stopped it at before it
 /// gives up: a wait counts only where it is pending, so a run can pass a site without waiting
 /// there.

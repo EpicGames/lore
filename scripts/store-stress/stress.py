@@ -1262,6 +1262,8 @@ def calls_options(rng, keeps, collects=False):
         "--hang-seconds", 120,
         # Callers giving up on operations and on the flushes that end calls.
         "--cancel", rng.choice([0.01, 0.05, 0.1, 0.2]), "--cancel-us", rng.choice([50, 500, 5000, 50000]),
+        # Calls their callers cancel at a random time, which give up only a wait for an opening or a claim.
+        "--cancel-calls", rng.choice([0, 0.1, 0.5]), "--cancel-calls-us", rng.choice([50, 500, 5000]),
         "--audit-files", rng.choice([0, 0.25, 1]),
         "--spawn-flushes", rng.choice([0, 0.5]),
         "--spawn-ops", rng.choice([0, 0, 0.2]),

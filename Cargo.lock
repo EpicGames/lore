@@ -1856,6 +1856,7 @@ dependencies = [
  "lore-io",
  "lore-macro",
  "lore-notification",
+ "lore-proto",
  "lore-revision",
  "lore-storage",
  "lore-transport",
@@ -1869,7 +1870,9 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tokio-stream",
  "toml 0.9.12+spec-1.1.0",
+ "tonic",
  "uuid",
  "windows-sys 0.61.2",
 ]

@@ -12,6 +12,7 @@ mod concurrency;
 mod content;
 mod deduplicated_gc;
 mod defragment;
+mod error;
 mod fragment_engine;
 mod hash;
 mod holes;

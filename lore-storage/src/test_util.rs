@@ -588,6 +588,22 @@ pub fn followers() -> usize {
     FOLLOWERS.with(Cell::get)
 }
 
+/// How many writes waited in `stored_in_flight` for a store write of an address in flight, by
+/// address, in the whole process.
+static WRITE_FOLLOWERS: parking_lot::Mutex<std::collections::BTreeMap<Address, usize>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// Records one write of `address` waiting in `stored_in_flight` for a store write of it in flight.
+pub(crate) fn count_write_follower(address: Address) {
+    *WRITE_FOLLOWERS.lock().entry(address).or_default() += 1;
+}
+
+/// The writes of `address` that waited in `stored_in_flight` for a store write of it in flight,
+/// counted as they start waiting, in the whole process.
+pub fn write_followers(address: Address) -> usize {
+    WRITE_FOLLOWERS.lock().get(&address).copied().unwrap_or(0)
+}
+
 /// Runs `hook` inside every store in-flight guard this thread drops, between its landed count and
 /// the removal of its entry, with the guard's address and whether its entry is still in flight,
 /// until [`clear_guard_midpoint`].

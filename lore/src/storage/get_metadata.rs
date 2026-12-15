@@ -22,10 +22,10 @@
 //! Only step 3 costs a task, and only in a batch of several: the probe runs on the calling task for
 //! every item, and a lone item's remote leg runs there too.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use lore_base::error::AddressNotFound;
-use lore_base::lore_spawn;
 use lore_base::types::Address;
 use lore_base::types::Fragment;
 use lore_base::types::Hash;
@@ -39,8 +39,8 @@ use lore_revision::interface::LoreArray;
 use lore_revision::store::event::LoreStorageGetMetadataItemCompleteEventData;
 use lore_storage::StorageError;
 use lore_storage::store_types::StoreMatch;
-use tokio::task::JoinSet;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -50,6 +50,7 @@ use crate::storage::invalid_item;
 use crate::storage::store::EffectiveFlags;
 use crate::storage::store::SessionReuse;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One `get_metadata` item — the `(partition, address)` to look up.
 #[repr(C)]
@@ -111,7 +112,7 @@ async fn get_metadata_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -127,37 +128,25 @@ async fn get_metadata_local(
             let total = items.len();
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            let mut outcomes = crate::storage::ItemOutcomes::default();
-
-            if let [item] = items {
-                outcomes.push(
-                    match item_backend(&store, item, effective, &mut reuse).await {
-                        ItemBackend::Done(result) => result,
-                        ItemBackend::Remote(session) => {
-                            resolve_remote(store, session, effective, *item).await
-                        }
-                    },
-                );
-                return outcomes.into_call_result(total, "get_metadata");
-            }
-
-            let mut remote_tasks: JoinSet<Result<(), StorageError>> = JoinSet::new();
-            for item in items.iter().copied() {
-                match item_backend(&store, &item, effective, &mut reuse).await {
-                    ItemBackend::Done(result) => outcomes.push(result),
-                    ItemBackend::Remote(session) => {
-                        lore_spawn!(
-                            remote_tasks,
-                            resolve_remote(store.clone(), session, effective, item)
-                        );
+            let outcomes = crate::storage::fan_out_items!(
+                @routed items,
+                |&item| {
+                    match item_backend(&store, &item, effective, &mut reuse).await {
+                        ItemBackend::Done(result) => ControlFlow::Break(result),
+                        ItemBackend::Remote(session) => ControlFlow::Continue(resolve_remote(
+                            store.clone(),
+                            session,
+                            effective,
+                            item,
+                        )),
                     }
-                }
-            }
-
-            outcomes.absorb(crate::storage::ItemOutcomes::drain(remote_tasks).await);
+                },
+                settle = |result| result,
+                unstarted = |item| emit_complete(item, Fragment::default(), Err(unstarted_item())),
+            );
             outcomes.into_call_result(total, "get_metadata")
         },
-    )
+    ))
     .await
 }
 

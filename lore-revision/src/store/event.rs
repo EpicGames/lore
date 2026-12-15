@@ -219,8 +219,9 @@ pub struct LoreStorageUploadItemCompleteEventData {
 /// What one `lore_storage_put*` or `lore_storage_upload` call cost, sent once
 /// every item of the call has finished, at statistics level one and above.
 ///
-/// A call that runs no item sends none. The counts cover the whole call, so a
-/// call of one item reports that item's cost.
+/// A call with no items, or one that fails before it reaches its items, sends
+/// none. The counts cover the whole call, so a call of one item reports that
+/// item's cost.
 #[repr(C)]
 #[derive(
     Clone,
@@ -235,9 +236,9 @@ pub struct LoreStorageUploadItemCompleteEventData {
 )]
 #[serde(rename_all = "camelCase")]
 pub struct LoreStoragePutStatsEventData {
-    /// Items the call ran.
+    /// The call's items, those a cancel kept from starting included.
     pub items: u64,
-    /// Of `items`, those that failed.
+    /// Of `items`, those that failed or that a cancel kept from starting.
     pub items_failed: u64,
     /// What the call's fragment writes cost.
     pub fragments: lore_storage::FragmentWriteCounts,

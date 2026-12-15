@@ -32,6 +32,15 @@
 //! the shim fails file operations or the environment refuses them, see
 //! [`crate::work::Work::errors_expected`], and so is a call that fails, unless it gave up on its
 //! opening or its claim.
+//!
+//! With `--cancel-calls <share>`, that share of calls runs as a call a cancel reaches: another task
+//! cancels it at a random time within `--cancel-calls-us` microseconds of its start, as a caller of
+//! the library cancels a call's token. The call gives up only a wait for its opening or its claims,
+//! or for a span's claim, and runs every operation it started to its end: a call that fails with
+//! `Cancelled` while nothing cancelled it is a violation, and so, in a run that expects no store
+//! errors (see [`crate::work::Work::errors_expected`]), is any other failure of a cancelled call or
+//! an operation that fails with `Cancelled`. The calls after it, the final flush and `verify` then
+//! hold the stores to what its operations settled.
 
 use std::collections::BTreeMap;
 use std::ffi::c_long;
@@ -42,6 +51,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use lore_base::cancellation::Cancellation;
+use lore_base::cancellation::test_util::on_call;
 use lore_storage::ImmutableStore;
 use lore_storage::LocalImmutableStore;
 use lore_storage::local::immutable_store::ImmutableStoreCreateOptions;
@@ -50,6 +61,7 @@ use crate::args::Args;
 use crate::client::Claims;
 use crate::client::Loads;
 use crate::client::Stores;
+use crate::client::StoresError;
 use crate::coverage;
 use crate::journal::Added;
 use crate::journal::History;
@@ -134,14 +146,23 @@ async fn run(dir: &Path, args: &Args) -> Result<u8, String> {
         last_call: Instant::now(),
         opened: false,
         loads_unaccounted: false,
+        stopped_by_a_cancel: false,
         loads_at_end: [0; 2],
         coverage: BTreeMap::new(),
     };
     let pause_ms = args.number("pause-ms", 20);
+    let cancel_calls = args.float("cancel-calls", 0.0);
+    let cancel_calls_us = args.number("cancel-calls-us", 2000);
     let deadline = Duration::from_secs_f64(args.float("seconds", 10.0));
     let started = Instant::now();
     while started.elapsed() < deadline {
-        if let Err(err) = calls.call().await {
+        let called = if calls.rng.chance(cancel_calls) {
+            let after = Duration::from_micros(calls.rng.below(cancel_calls_us + 1));
+            calls.cancelled_call(after).await
+        } else {
+            calls.call().await
+        };
+        if let Err(err) = called {
             calls.count("failed");
             eprintln!("call failed: {err}");
             calls.work.unexpected("call", &err);
@@ -256,6 +277,9 @@ struct Calls {
     /// call's claims cannot be held to what the journal added since: a store the failed call
     /// claimed had loaded for writes the next call is the first to read.
     loads_unaccounted: bool,
+    /// Whether the running or last call failed at a wait for its opening or its claims that gave way
+    /// to a cancel, cleared as each call starts.
+    stopped_by_a_cancel: bool,
     /// The loads when the last call ended. A kept store that a collection pass claimed between
     /// calls reloaded then for what another process wrote, not at the next call's claim.
     loads_at_end: [usize; 2],
@@ -269,6 +293,7 @@ impl Calls {
 
     /// Run one call.
     async fn call(&mut self) -> Result<(), String> {
+        self.stopped_by_a_cancel = false;
         if self.last_call.elapsed() > self.keep_alive && self.kept.is_some() {
             self.count("keep-alive-expired");
             self.end().await;
@@ -280,11 +305,12 @@ impl Calls {
         let claims = match claimed {
             Ok(claims) => claims,
             Err(err) => {
+                self.stopped_by_a_cancel = err.cancelled;
                 self.loads_unaccounted = true;
                 drop((go, openings));
                 self.join_claimers().await;
                 self.end_call(stores).await;
-                return Err(err);
+                return Err(err.into());
             }
         };
         let opened = openings.is_some();
@@ -336,6 +362,46 @@ impl Calls {
         Ok(())
     }
 
+    /// Run one call that another task cancels `after` it starts, and hold it to what a cancel may
+    /// do, see the module documentation. A call that a cancel stopped counts as one that ran.
+    async fn cancelled_call(&mut self, after: Duration) -> Result<(), String> {
+        let cancellation = Cancellation::new();
+        let mut cancel = tokio::task::JoinSet::new();
+        {
+            let cancellation = cancellation.clone();
+            lore_base::lore_spawn_nocontext!(cancel, async move {
+                tokio::time::sleep(after).await;
+                cancellation.cancel();
+            });
+        }
+        let called = on_call(&cancellation, self.call()).await;
+        let cancelled_during_the_call = cancellation.is_cancelled();
+        let stopped_by_a_cancel = std::mem::take(&mut self.stopped_by_a_cancel);
+        if cancel
+            .join_next()
+            .await
+            .is_some_and(|joined| joined.is_err())
+        {
+            self.work
+                .violation("panic", 0, 0, "the task cancelling a call panicked");
+        }
+        match called {
+            Ok(()) => {
+                self.count("cancelled-call-ran-to-its-end");
+                Ok(())
+            }
+            Err(err) if stopped_by_a_cancel => {
+                if !cancelled_during_the_call {
+                    self.work
+                        .violation("cancelled-without-a-cancel", 0, 0, &err);
+                }
+                self.count("cancel-stopped-the-call");
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// The stores of a call: the kept ones, or ones opened for it, with the claims they were
     /// opened under. With `may_give_up`, the opening is given up on now and then, as a call's
     /// caller may give up on it.
@@ -372,14 +438,14 @@ impl Calls {
     }
 
     /// Claim `stores` for a call, giving up after `give_up`, if given.
-    async fn claim(&self, stores: &Stores, give_up: Option<Duration>) -> Result<Held, String> {
+    async fn claim(&self, stores: &Stores, give_up: Option<Duration>) -> Result<Held, StoresError> {
         let claiming = self.work.track(crate::work::CLAIM);
         let claimed = match give_up {
             Some(after) => tokio::time::timeout(after, stores.claim())
                 .await
                 .unwrap_or_else(|_| {
                     self.work.cancelled(crate::work::CLAIM);
-                    Err("cancelled claiming the stores".to_string())
+                    Err(StoresError::other("cancelled claiming the stores"))
                 }),
             None => stores.claim().await,
         };
@@ -397,7 +463,7 @@ impl Calls {
     async fn claim_all(
         &mut self,
         stores: &Stores,
-    ) -> (Result<Held, String>, tokio::sync::watch::Sender<bool>) {
+    ) -> (Result<Held, StoresError>, tokio::sync::watch::Sender<bool>) {
         let extra = self.rng.below(self.claimers);
         if extra > 0 {
             self.count("concurrent-claims");
@@ -428,7 +494,8 @@ impl Calls {
                         }
                         drop(held);
                     }
-                    Err(err) => work.unexpected("a concurrent claim", &err),
+                    Err(err) if err.cancelled && crate::work::call_cancelled() => {}
+                    Err(err) => work.unexpected("a concurrent claim", &err.to_string()),
                 }
             });
         }
@@ -463,7 +530,7 @@ impl Calls {
                 drop(claims);
                 Ok(())
             }
-            Err(err) => Err(err),
+            Err(err) => Err(err.into()),
         };
         self.end_call(stores).await;
         result
@@ -479,7 +546,11 @@ impl Calls {
             self.flush_delay,
             self.flush_background,
         )
-        .await?;
+        .await
+        .map_err(|err| {
+            self.stopped_by_a_cancel = err.cancelled;
+            String::from(err)
+        })?;
         if self.opened {
             self.journal.renew().map_err(|err| err.to_string())?;
         }
@@ -676,7 +747,7 @@ impl Calls {
                 self.flush(&stores).await;
                 drop(claims);
             }
-            Err(err) => self.work.unexpected("the last claim", &err),
+            Err(err) => self.work.unexpected("the last claim", &err.to_string()),
         }
         self.end_generation(stores).await;
     }

@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use lore_base::cancellation::no_cancel;
 use lore_base::types::Address;
 use lore_base::types::Partition;
 use lore_error_set::prelude::*;
@@ -27,6 +28,7 @@ use lore_storage::StorageError;
 use lore_storage::store_types::StoreObliterateStats;
 use lore_transport::ProtocolError;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -34,6 +36,7 @@ use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One obliterate item — the `(partition, address)` to delete.
 #[repr(C)]
@@ -93,7 +96,7 @@ async fn obliterate_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -106,12 +109,21 @@ async fn obliterate_local(
             }
             let effective = store.effective_flags(per_call)?;
 
-            crate::storage::fan_out_items!(items, "obliterate", |item| {
-                let store = store.clone();
-                async move { obliterate_item(store, &item, effective).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "obliterate",
+                |item| {
+                    let store = store.clone();
+                    async move { obliterate_item(store, &item, effective).await }
+                },
+                unstarted = |item| emit_complete(
+                    item,
+                    LegOutcome::Failed(unstarted_item()),
+                    LegOutcome::Skipped
+                ),
+            )
         },
-    )
+    ))
     .await
 }
 
@@ -142,6 +154,13 @@ impl LegOutcome {
 /// Bound flags suppress one side: `effective.no_remote` reports the remote leg as skipped;
 /// `effective.no_local` reports the local leg as skipped. Skipped legs do not count as
 /// errors, but they also do not falsely report success.
+///
+/// The remote leg takes no cancel, so a started item runs to its end as every item does: the admin
+/// client's waits to send its request again, after the remote asked it to slow down or after a
+/// reconnect, would otherwise give way to a cancel, the latter where the remote may have applied
+/// the request. The guard is the call's: while any item's remote leg runs, the call's checks pass,
+/// so the items that start meanwhile also run to their end. The remote's answer, after at most the
+/// client's retries and reconnects, bounds it.
 async fn obliterate_item(
     store: Arc<StoreInternal>,
     item: &LoreStorageObliterateItem,
@@ -184,6 +203,7 @@ async fn obliterate_item(
         let Some(remote) = store.remote.clone() else {
             return LegOutcome::Skipped;
         };
+        let _runs_to_its_end = no_cancel();
         // The admin obliterate handler authorizes via JWT-scoped `can_obliterate`, not the
         // per-connection session map, so no `ensure_partition_authorized` round-trip needed.
         let admin = match remote.admin(item.partition).await {

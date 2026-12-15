@@ -27,12 +27,14 @@ use lore_storage::ReadConsistency;
 use lore_storage::StorageError;
 use lore_storage::StoreError;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One `mutable_list` item — the `(partition, key_type)` to list.
 #[repr(C)]
@@ -92,7 +94,7 @@ async fn mutable_list_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -111,12 +113,17 @@ async fn mutable_list_local(
                     reason: "mutable_list is only supported on the local store".into(),
                 }));
             }
-            crate::storage::fan_out_items!(items, "mutable_list", |item| {
-                let store = store.clone();
-                async move { list_item(store, &item).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "mutable_list",
+                |item| {
+                    let store = store.clone();
+                    async move { list_item(store, &item).await }
+                },
+                unstarted = |item| emit_complete(item, Err(unstarted_item())),
+            )
         },
-    )
+    ))
     .await
 }
 

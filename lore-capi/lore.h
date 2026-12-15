@@ -3986,12 +3986,13 @@ typedef struct lore_branch_merge_link_pin_resolved_event_data_t {
 // What one `lore_storage_put*` or `lore_storage_upload` call cost, sent once
 // every item of the call has finished, at statistics level one and above.
 //
-// A call that runs no item sends none. The counts cover the whole call, so a
-// call of one item reports that item's cost.
+// A call with no items, or one that fails before it reaches its items, sends
+// none. The counts cover the whole call, so a call of one item reports that
+// item's cost.
 typedef struct lore_storage_put_stats_event_data_t {
-  // Items the call ran.
+  // The call's items, those a cancel kept from starting included.
   uint64_t items;
-  // Of `items`, those that failed.
+  // Of `items`, those that failed or that a cancel kept from starting.
   uint64_t items_failed;
   // What the call's fragment writes cost.
   struct lore_fragment_stats_data_t fragments;
@@ -13894,7 +13895,13 @@ void lore_storage_open_async(const struct lore_global_args_t *globals,
 
 // Store one or more content-addressed buffers.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight bound the time from the
+// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+// it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 //
 // # Events
 //
@@ -13909,14 +13916,26 @@ int32_t lore_storage_put(const struct lore_global_args_t *globals,
 
 // Store one or more content-addressed buffers (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight bound the time from the
+// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+// it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 void lore_storage_put_async(const struct lore_global_args_t *globals,
                             const struct lore_storage_put_args_t *args,
                             struct lore_event_callback_config_t callback);
 
 // Read one or more content-addressed buffers.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight bound the time from the
+// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+// it started.
 //
 // # Events
 //
@@ -13932,14 +13951,26 @@ int32_t lore_storage_get(const struct lore_global_args_t *globals,
 
 // Read one or more content-addressed buffers (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight bound the time from the
+// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+// it started.
 void lore_storage_get_async(const struct lore_global_args_t *globals,
                             const struct lore_storage_get_args_t *args,
                             struct lore_event_callback_config_t callback);
 
 // Resolve one or more mutable keys and read the content they name, in one round trip.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight bound the time from the
+// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+// it started.
 //
 // `lore_storage_mutable_load` followed by `lore_storage_get`, performed by the server. The keys
 // are read under the `LORE_KEY_TYPE_RESOLVE` key type, which is what `lore_storage_put_resolved`
@@ -13975,14 +14006,26 @@ int32_t lore_storage_get_resolved(const struct lore_global_args_t *globals,
 
 // Resolve one or more mutable keys and read the content they name (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight bound the time from the
+// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+// it started.
 void lore_storage_get_resolved_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_get_resolved_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Store one or more buffers and publish a mutable key naming each, in one round trip.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight bound the time from the
+// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+// it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 //
 // `lore_storage_put` followed by `lore_storage_mutable_store`, with the mapping riding on
 // whichever request carries the content's top-level fragment rather than costing one of its own.
@@ -14029,7 +14072,13 @@ int32_t lore_storage_put_resolved(const struct lore_global_args_t *globals,
 
 // Store one or more buffers and publish a mutable key naming each (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight bound the time from the
+// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+// it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 void lore_storage_put_resolved_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_put_resolved_args_t *args,
                                      struct lore_event_callback_config_t callback);
@@ -14091,7 +14140,13 @@ void lore_storage_flush_async(const struct lore_global_args_t *globals,
 // answers is written to the handle's local store as an entry without its payload, marked stored
 // durable, so a put of the same content uploads nothing.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_GET_METADATA_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+// A call that had started every item reports its own status. The items in flight bound the time
+// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+// the items it started.
 //
 // # Events
 //
@@ -14105,14 +14160,27 @@ int32_t lore_storage_get_metadata(const struct lore_global_args_t *globals,
 
 // Fetch fragment metadata for one or more addresses (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_GET_METADATA_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+// A call that had started every item reports its own status. The items in flight bound the time
+// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+// the items it started.
 void lore_storage_get_metadata_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_get_metadata_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Delete one or more `(partition, address)` entries from the store.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_OBLITERATE_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A
+// call that had started every item reports its own status. The items in flight bound the time from
+// the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the
+// items it started. While any item waits for the remote, the call takes no cancel, so the items
+// that start meanwhile also run to their end.
 //
 // Idempotent on absent items; emits one `OBLITERATE_ITEM_COMPLETE` event
 // per item carrying `local_success` / `remote_success` / `error_code`.
@@ -14122,14 +14190,27 @@ int32_t lore_storage_obliterate(const struct lore_global_args_t *globals,
 
 // Delete content (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_OBLITERATE_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A
+// call that had started every item reports its own status. The items in flight bound the time from
+// the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the
+// items it started. While any item waits for the remote, the call takes no cancel, so the items
+// that start meanwhile also run to their end.
 void lore_storage_obliterate_async(const struct lore_global_args_t *globals,
                                    const struct lore_storage_obliterate_args_t *args,
                                    struct lore_event_callback_config_t callback);
 
 // Read one or more mutable key values.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_MUTABLE_LOAD_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+// A call that had started every item reports its own status. The items in flight bound the time
+// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+// the items it started.
 //
 // Each item acts on the local mutable store by default, or the remote mutable store when
 // `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -14147,14 +14228,26 @@ int32_t lore_storage_mutable_load(const struct lore_global_args_t *globals,
 
 // Read one or more mutable key values (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_MUTABLE_LOAD_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+// A call that had started every item reports its own status. The items in flight bound the time
+// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+// the items it started.
 void lore_storage_mutable_load_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_mutable_load_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Write one or more mutable key-value pairs. Storing the null value removes the key.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_MUTABLE_STORE_ITEM_COMPLETE`, and completes with
+// `LORE_ERROR_CODE_CANCELLED`. A call that had started every item reports its own status. The
+// items in flight bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+// the same call made with only the items it started.
 //
 // Each item acts on the local mutable store by default, or the remote mutable store when
 // `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -14172,7 +14265,13 @@ int32_t lore_storage_mutable_store(const struct lore_global_args_t *globals,
 
 // Write one or more mutable key-value pairs (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_MUTABLE_STORE_ITEM_COMPLETE`, and completes with
+// `LORE_ERROR_CODE_CANCELLED`. A call that had started every item reports its own status. The
+// items in flight bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+// the same call made with only the items it started.
 void lore_storage_mutable_store_async(const struct lore_global_args_t *globals,
                                       const struct lore_storage_mutable_store_args_t *args,
                                       struct lore_event_callback_config_t callback);
@@ -14180,7 +14279,13 @@ void lore_storage_mutable_store_async(const struct lore_global_args_t *globals,
 // Conditionally swap one or more mutable key values. Each item updates the key to `value` when
 // its current value matches `expected`, and reports the value the key held before the swap.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_MUTABLE_COMPARE_AND_SWAP_ITEM_COMPLETE`, and completes with
+// `LORE_ERROR_CODE_CANCELLED`. A call that had started every item reports its own status. The
+// items in flight bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+// the same call made with only the items it started.
 //
 // Each item acts on the local mutable store by default, or the remote mutable store when
 // `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -14198,14 +14303,26 @@ int32_t lore_storage_mutable_compare_and_swap(const struct lore_global_args_t *g
 
 // Conditionally swap one or more mutable key values (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_MUTABLE_COMPARE_AND_SWAP_ITEM_COMPLETE`, and completes with
+// `LORE_ERROR_CODE_CANCELLED`. A call that had started every item reports its own status. The
+// items in flight bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+// the same call made with only the items it started.
 void lore_storage_mutable_compare_and_swap_async(const struct lore_global_args_t *globals,
                                                  const struct lore_storage_mutable_compare_and_swap_args_t *args,
                                                  struct lore_event_callback_config_t callback);
 
 // List the mutable key-value pairs of a given type for one or more partitions.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_MUTABLE_LIST_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+// A call that had started every item reports its own status. The items in flight bound the time
+// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+// the items it started.
 //
 // Acts on the local mutable store only; a remote-targeted call (`globals.remote`, or a
 // remote-bound handle) is rejected with `INVALID_ARGUMENTS`. A zero/default partition lists
@@ -14224,14 +14341,27 @@ int32_t lore_storage_mutable_list(const struct lore_global_args_t *globals,
 
 // List mutable key-value pairs (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_MUTABLE_LIST_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+// A call that had started every item reports its own status. The items in flight bound the time
+// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+// the items it started.
 void lore_storage_mutable_list_async(const struct lore_global_args_t *globals,
                                      const struct lore_storage_mutable_list_args_t *args,
                                      struct lore_event_callback_config_t callback);
 
 // Copy content from one partition to another within the same store.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_COPY_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight bound the time from the
+// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+// it started. It also stops before it has the remote authorize the next source partition, and then
+// starts no item.
 //
 // Same-partition source/target rejects with `INVALID_ARGUMENTS`. The
 // item's content hash is preserved; only the source address is carried
@@ -14242,14 +14372,28 @@ int32_t lore_storage_copy(const struct lore_global_args_t *globals,
 
 // Copy content (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_COPY_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight bound the time from the
+// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+// it started. It also stops before it has the remote authorize the next source partition, and then
+// starts no item.
 void lore_storage_copy_async(const struct lore_global_args_t *globals,
                              const struct lore_storage_copy_args_t *args,
                              struct lore_event_callback_config_t callback);
 
 // Read one or more files into the content-addressed store.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight, each of which reads its
+// whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the
+// same call made with only the items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item
+// it did not start as failed.
 //
 // Empty files short-circuit to the zero-hash address without opening for read.
 //
@@ -14266,14 +14410,28 @@ int32_t lore_storage_put_file(const struct lore_global_args_t *globals,
 
 // Read files into the store (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight, each of which reads its
+// whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the
+// same call made with only the items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item
+// it did not start as failed.
 void lore_storage_put_file_async(const struct lore_global_args_t *globals,
                                  const struct lore_storage_put_file_args_t *args,
                                  struct lore_event_callback_config_t callback);
 
 // Write content-addressed payloads to filesystem paths.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight, each of which writes
+// its whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+// the same call made with only the items it started. The file of an item it did not start is left
+// as it was.
 //
 // Each item emits `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`. No HEADER or DATA events are produced —
 // the payload is written straight to disk. A multi-fragment write goes through `<path>.loretmp`,
@@ -14331,14 +14489,28 @@ int32_t lore_storage_get_file(const struct lore_global_args_t *globals,
 
 // Write content to file (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight, each of which writes
+// its whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+// the same call made with only the items it started. The file of an item it did not start is left
+// as it was.
 void lore_storage_get_file_async(const struct lore_global_args_t *globals,
                                  const struct lore_storage_get_file_args_t *args,
                                  struct lore_event_callback_config_t callback);
 
 // Store one or more files and publish a mutable key naming each, in one round trip.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight, each of which reads its
+// whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the
+// same call made with only the items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item
+// it did not start as failed.
 //
 // `lore_storage_put_resolved` reading its content from a path instead of a buffer, and identical
 // to it in everything but the source: the key is published under `LORE_KEY_TYPE_RESOLVE`, the
@@ -14371,7 +14543,14 @@ int32_t lore_storage_put_file_resolved(const struct lore_global_args_t *globals,
 
 // Store one or more files and publish a mutable key naming each (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight, each of which reads its
+// whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the
+// same call made with only the items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item
+// it did not start as failed.
 void lore_storage_put_file_resolved_async(const struct lore_global_args_t *globals,
                                           const struct lore_storage_put_file_resolved_args_t *args,
                                           struct lore_event_callback_config_t callback);
@@ -14379,7 +14558,14 @@ void lore_storage_put_file_resolved_async(const struct lore_global_args_t *globa
 // Resolve one or more mutable keys and write the content they name to filesystem paths, in one
 // round trip.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight, each of which writes
+// its whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+// the same call made with only the items it started. The file of an item it did not start is left
+// as it was.
 //
 // `lore_storage_get_resolved` writing to a path instead of to the callback. Nothing is held whole
 // on either side of the boundary: the resolve and the read of the root fragment share one request,
@@ -14419,14 +14605,27 @@ int32_t lore_storage_get_file_resolved(const struct lore_global_args_t *globals,
 
 // Resolve mutable keys and write the content they name to files (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+// that had started every item reports its own status. The items in flight, each of which writes
+// its whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+// the same call made with only the items it started. The file of an item it did not start is left
+// as it was.
 void lore_storage_get_file_resolved_async(const struct lore_global_args_t *globals,
                                           const struct lore_storage_get_file_resolved_args_t *args,
                                           struct lore_event_callback_config_t callback);
 
 // Push locally-stored, not-yet-durable content to the remote store.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_UPLOAD_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A
+// call that had started every item reports its own status. The items in flight bound the time from
+// the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the
+// items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 //
 // Whole-call pre-dispatch fails when the handle has no remote, when `globals.offline=1`,
 // or when `globals.local=1`. Per-item: `partition == 0` → `INVALID_ARGUMENTS`; zero hash and
@@ -14447,7 +14646,13 @@ int32_t lore_storage_upload(const struct lore_global_args_t *globals,
 
 // Upload deferred content (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call before the next item it would start. The call then starts no more items,
+// waits for the items it started, which run to their end and report their own results, reports
+// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_STORAGE_UPLOAD_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A
+// call that had started every item reports its own status. The items in flight bound the time from
+// the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the
+// items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 void lore_storage_upload_async(const struct lore_global_args_t *globals,
                                const struct lore_storage_upload_args_t *args,
                                struct lore_event_callback_config_t callback);

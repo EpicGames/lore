@@ -34,6 +34,7 @@ use lore_storage::StorageError;
 use lore_storage::options::WriteOptions;
 use lore_storage::write::write_resolved_from_file;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -42,6 +43,7 @@ use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One `put_file_resolved` item — the file to store and the mutable key to publish it under.
 #[repr(C)]
@@ -157,7 +159,7 @@ async fn put_file_resolved_local(
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
     let stats = globals.stats();
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -171,17 +173,23 @@ async fn put_file_resolved_local(
             let effective = store.effective_flags(per_call)?;
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            crate::storage::fan_out_items!(items, "put_file_resolved", stats = stats, |item| {
-                let session = reuse.session_for(
-                    &store,
-                    item.partition,
-                    item.remote_write != 0 && !effective.no_remote,
-                );
-                let store = store.clone();
-                async move { put_file_resolved_item(store, &item, session).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "put_file_resolved",
+                stats = stats,
+                |item| {
+                    let session = reuse.session_for(
+                        &store,
+                        item.partition,
+                        item.remote_write != 0 && !effective.no_remote,
+                    );
+                    let store = store.clone();
+                    async move { put_file_resolved_item(store, &item, session).await }
+                },
+                unstarted = |item| PutItemOutcome::emit(item.id, Err(unstarted_item())),
+            )
         },
-    )
+    ))
     .await
 }
 

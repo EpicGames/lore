@@ -65,6 +65,7 @@ use lore_storage::read::read_resolved;
 use lore_storage::read::read_resolved_stream;
 use lore_transport::quic::storage_service::get_resolved_flags;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -72,6 +73,7 @@ use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One get-resolved item — the mutable key to resolve and the context to read it in.
 #[repr(C)]
@@ -172,7 +174,7 @@ async fn get_resolved_local(
 ) -> i32 {
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -187,16 +189,22 @@ async fn get_resolved_local(
             let mut reuse = crate::storage::store::SessionReuse::default();
             let mut lent = crate::storage::lent::LentBuffers::default();
 
-            let result = crate::storage::fan_out_items!(items, "get_resolved", |item| {
-                let session = reuse.session_for(&store, item.partition, !effective.no_remote);
-                let store = store.clone();
-                let lender = lent.lender(&item.data_out);
-                async move { get_resolved_item(store, &item, effective, session, lender).await }
-            });
+            let result = crate::storage::fan_out_items!(
+                items,
+                "get_resolved",
+                |item| {
+                    let session = reuse.session_for(&store, item.partition, !effective.no_remote);
+                    let store = store.clone();
+                    let lender = lent.lender(&item.data_out);
+                    async move { get_resolved_item(store, &item, effective, session, lender).await }
+                },
+                unstarted =
+                    |item| emit_item_complete(item, Address::default(), Err(unstarted_item())),
+            );
             lent.returned().await;
             result
         },
-    )
+    ))
     .await
 }
 

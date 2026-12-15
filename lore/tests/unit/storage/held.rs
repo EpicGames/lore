@@ -98,13 +98,14 @@ pub(super) fn item_completions() -> (LoreEventCallback, UnboundedReceiver<(u64, 
 /// Run `call`, whose `items` items are numbered from 1, whose item 1 has an operation held by the
 /// store, which `holds` gives, and whose other items fail, and check that every item is reported
 /// as it ended and that the call completes only once `let_go` has let the held operation go.
+/// Returns the call's status and each item's id and code, by id.
 pub(super) async fn assert_completes_once_let_go<H>(
     call: impl Future<Output = i32> + Send + 'static,
     mut holds: UnboundedReceiver<H>,
     mut completions: UnboundedReceiver<(u64, i32)>,
     items: u64,
     let_go: impl FnOnce(H),
-) {
+) -> (i32, Vec<(u64, i32)>) {
     let mut call = lore_base::lore_spawn!(call);
     let held = tokio::time::timeout(PATIENCE, holds.recv())
         .await
@@ -133,10 +134,11 @@ pub(super) async fn assert_completes_once_let_go<H>(
         "the call completed while the store held an operation of it"
     );
     let_go(held);
-    tokio::time::timeout(PATIENCE, call)
+    let status = tokio::time::timeout(PATIENCE, call)
         .await
         .expect("the call completes once the store lets go")
         .expect("the call's task finishes");
+    (status, ended)
 }
 
 /// Writes [`HELD_FILL`] into the buffer the store holds, and lets it go.
