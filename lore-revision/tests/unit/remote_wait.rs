@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 //! A cancel of a call waiting for a connection to the remote: at the wait for a connection's
 //! revision service, at the wait for a connect the connection cache holds no connection for, and
-//! at each lookup that lets the cancel through in place of the remote's answer.
+//! at each lookup that lets the cancel through in place of the remote's answer, a request to the
+//! remote that a cancel of the call ends included.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,17 +32,22 @@ use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::revision;
 use lore_revision::state::StateError;
 use lore_revision::test_util::context_with_state;
+use lore_transport::Connection;
 use lore_transport::ProtocolError;
 use lore_transport::Revision;
 use lore_transport::auth::AuthMode;
 use lore_transport::connection::cached_connection;
 use lore_transport::test_util::held_protocol::HeldProtocol;
 use lore_transport::test_util::held_protocol::register_scheme;
+use tokio::sync::Semaphore;
 
 use crate::helper::setup_test_execution;
+use crate::refusal::BranchQueryAnswer;
 use crate::refusal::CachedConnection;
+use crate::refusal::ListingAnswer;
 use crate::refusal::RefusingRevision;
 use crate::refusal::connected;
+use crate::refusal::context_with_remote;
 use crate::repository::repository_lock_tests::cancelled_at_its_first_wait;
 use crate::repository::repository_lock_tests::cancelled_at_its_first_wait_with;
 
@@ -237,7 +243,7 @@ async fn a_cancel_stops_a_walk_from_the_latest_waiting_for_the_connect() {
 /// failure to connect as a branch the remote doesn't hold.
 #[test]
 fn a_lookup_of_a_branch_on_the_remote_passes_a_cancel_on() {
-    let failure = |error| branch::remote_lookup_failure(error, "main");
+    let failure = |error| branch::remote_lookup_failure(error, "main", "looking up");
     assert!(matches!(
         failure(ProtocolError::from(Cancelled)),
         BranchError::Cancelled(_)
@@ -401,4 +407,193 @@ async fn a_cancel_stops_a_walk_from_the_latest_waiting_for_the_revision_service(
     assert!(matches!(answer, Err(FindError::Cancelled(_))), "{answer:?}");
     assert!(one_wait_in(&sites, "connection.rs"), "{sites:?}");
     protocol.release();
+}
+
+/// A context on in-memory stores that hold nothing but what a test writes, for a repository of its
+/// own, whose remote answers with `revision`.
+async fn answered_by(revision: impl Into<Arc<RefusingRevision>>) -> Arc<RepositoryContext> {
+    let repository = RepositoryId::from(uuid::Uuid::now_v7());
+    context_with_remote(
+        repository,
+        RemoteState::Connected(Connection::detached_revision(
+            Vec::new(),
+            Ok(()),
+            repository,
+            revision.into(),
+        )),
+    )
+    .await
+}
+
+/// **A query of a branch's remote latest that a cancel of the call ends fails as cancelled**, not
+/// as a branch the remote doesn't hold.
+#[tokio::test]
+async fn a_remote_latest_query_a_cancel_ends_fails_as_cancelled() {
+    let repository = RepositoryId::from(uuid::Uuid::now_v7());
+    let remote = Connection::detached_revision(
+        Vec::new(),
+        Ok(()),
+        repository,
+        Arc::new(RefusingRevision::answering(BranchQueryAnswer::Cancelled)),
+    );
+    let answer = LORE_CONTEXT
+        .scope(
+            setup_test_execution(),
+            branch::load_remote_latest(remote, repository, unknown_branch()),
+        )
+        .await;
+    assert!(
+        matches!(answer, Err(BranchError::Cancelled(_))),
+        "{answer:?}"
+    );
+}
+
+/// **A branch query that a cancel of the call ends fails as cancelled**, not as an internal error.
+#[test]
+fn a_branch_query_a_cancel_ends_fails_as_cancelled() {
+    let answer = branch::queried_status(Err(ProtocolError::from(Cancelled)), "main");
+    assert!(
+        matches!(answer, Err(BranchError::Cancelled(_))),
+        "{answer:?}"
+    );
+}
+
+/// **A load of history that a cancel of the call ends while the remote lists it fails as
+/// cancelled**, not as the history the local store holds.
+#[tokio::test]
+async fn a_load_of_history_a_cancel_ends_fails_as_cancelled() {
+    let repository = answered_by(RefusingRevision::listing(ListingAnswer::Cancelled)).await;
+    let answer = LORE_CONTEXT
+        .scope(
+            setup_test_execution(),
+            find::batch_load_history(repository, Hash::from([5; 32])),
+        )
+        .await;
+    assert!(matches!(answer, Err(FindError::Cancelled(_))), "{answer:?}");
+}
+
+/// **A walk past a revision the local store lacks fails as cancelled where a cancel of the call
+/// ends the remote's listing of it**, before it reads the revision.
+#[tokio::test]
+async fn a_walk_whose_listing_a_cancel_ends_fails_as_cancelled() {
+    let repository = answered_by(RefusingRevision::listing(ListingAnswer::Cancelled)).await;
+    let answer = LORE_CONTEXT
+        .scope(
+            setup_test_execution(),
+            find::find_revision(
+                repository,
+                unknown_branch(),
+                Hash::from([5; 32]),
+                false,
+                None,
+                |_, _| find::FindMatchResult::Match,
+            ),
+        )
+        .await;
+    assert!(matches!(answer, Err(FindError::Cancelled(_))), "{answer:?}");
+}
+
+/// **A walk for a branch point whose listing a cancel of the call ends fails as cancelled in that
+/// round**, at its one check, and walks no further.
+#[tokio::test]
+async fn a_branch_point_walk_whose_listing_a_cancel_ends_fails_in_that_round() {
+    use lore_base::cancellation::test_util;
+
+    let repository = answered_by(RefusingRevision::listing(ListingAnswer::Cancelled)).await;
+    let call = lore_revision::runtime::Cancellation::new();
+    let counting = test_util::start_sweep(&call, 0);
+    let answer = LORE_CONTEXT
+        .scope(
+            Arc::new(
+                lore_revision::interface::ExecutionContext::new_client_with_user_id(
+                    LoreGlobalArgs::default(),
+                    lore_revision::relay::EventDispatcher::no_dispatch(),
+                    "test-user".to_string(),
+                )
+                .with_cancellation(call.clone()),
+            ),
+            async {
+                let line = crate::branch::write_line(&repository, Hash::default(), 1, 3).await;
+                lore_revision::history::find_branch_point(
+                    repository.clone(),
+                    line[2],
+                    Hash::from([5; 32]),
+                )
+                .await
+            },
+        )
+        .await;
+    test_util::end_sweep(&counting);
+    assert!(
+        matches!(
+            answer,
+            Err(lore_revision::history::HistoryError::Cancelled(_))
+        ),
+        "{answer:?}"
+    );
+    let walks = counting
+        .sites()
+        .iter()
+        .filter(|site| site.file().ends_with("history.rs"))
+        .count();
+    assert_eq!(walks, 1, "{:?}", counting.sites());
+}
+
+/// **A resolution of a branch the remote holds fails as cancelled where a cancel of the call ends
+/// the read of its latest**, rather than resolving it with no latest.
+#[tokio::test]
+async fn a_branch_resolution_whose_latest_read_a_cancel_ends_fails_as_cancelled() {
+    let repository = answered_by(RefusingRevision::answering(
+        BranchQueryAnswer::KnownThenCancelled(Hash::from([3; 32])),
+    ))
+    .await;
+    let answer = LORE_CONTEXT
+        .scope(
+            setup_test_execution(),
+            branch::resolve(repository, &unknown_branch().to_string()),
+        )
+        .await;
+    assert!(
+        matches!(answer, Err(BranchError::Cancelled(_))),
+        "{answer:?}"
+    );
+}
+
+/// **A walk for a branch point that fails on the page a cancel of the call ends waits for the other
+/// line's request**, which it asked beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_point_walk_failing_on_a_cancelled_page_waits_for_the_other_request() {
+    let release = Arc::new(Semaphore::new(0));
+    let (left, right) = (Hash::from([5; 32]), Hash::from([6; 32]));
+    let revision = Arc::new(RefusingRevision::listing(
+        ListingAnswer::CancelledFromElseHeld {
+            cancelled: left,
+            release: release.clone(),
+        },
+    ));
+    let repository = answered_by(revision.clone()).await;
+    let walk = lore_base::lore_spawn!(LORE_CONTEXT.scope(
+        setup_test_execution(),
+        lore_revision::history::find_branch_point(repository, left, right),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while revision.listings() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both lines' listings reach the remote");
+    release.add_permits(1);
+    let answer = tokio::time::timeout(Duration::from_secs(10), walk)
+        .await
+        .expect("the walk ends")
+        .expect("joins");
+    assert!(
+        matches!(
+            answer,
+            Err(lore_revision::history::HistoryError::Cancelled(_))
+        ),
+        "{answer:?}"
+    );
+    assert_eq!(revision.held_answered(), 1);
 }

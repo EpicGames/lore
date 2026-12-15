@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthenticated;
 use lore_base::error::NotAuthorized;
@@ -247,6 +248,58 @@ async fn a_throttled_scope_request_is_sent_again() {
 
     assert_eq!(scope.name, "release");
     assert_eq!(server.looked_up.load(Ordering::SeqCst), 2);
+}
+
+/// A cancel stops a scope lookup in the wait between two connect attempts of the reconnect after
+/// its connection dropped, to port 1 of the loopback address, which nothing listens on, with
+/// `Cancelled`, and leaves the connection as it was: the permit free and the epoch unchanged. The
+/// next lookup is answered on the connection.
+#[tokio::test]
+async fn a_cancel_stops_a_scope_lookup_between_the_connect_attempts_of_its_reconnect() {
+    let server = Arc::new(ScriptedScopes {
+        lookups: Mutex::new(
+            [
+                Err(Status::unavailable("going away")),
+                Ok(proto::ScopeGetResponse {
+                    scope: Some(scope_message("release")),
+                }),
+            ]
+            .into(),
+        ),
+        ..ScriptedScopes::default()
+    });
+    let (_, channel) = super::serve_logged(Routes::new(RepositoryServiceServer::from_arc(
+        server.clone(),
+    )))
+    .await;
+    let connection = Arc::new(GRPCConnection::for_test(
+        "http://127.0.0.1:1".parse().expect("the remote's URL"),
+        channel,
+    ));
+    let repository = repository_client(
+        connection.clone(),
+        &AuthEndpoint::none(),
+        "",
+        &Arc::new(SuppliedCredentials::default()),
+    )
+    .await
+    .expect("the repository client");
+    let epoch = connection.reconnect_epoch();
+
+    let (looked_up, sites) = cancelled_at_its_first_wait(
+        repository.scope_get(RepositoryId::from([1u8; 16]), ScopeQuery::Name("release")),
+    )
+    .await;
+
+    assert!(looked_up.is_err_and(|err| err.is_cancelled()));
+    assert!(super::one_wait_in_the_grpc_client(&sites), "{sites:?}");
+    assert_eq!(connection.reconnector.available_permits(), 1);
+    assert_eq!(connection.reconnect_epoch(), epoch);
+    let scope = repository
+        .scope_get(RepositoryId::from([1u8; 16]), ScopeQuery::Name("release"))
+        .await
+        .expect("the next lookup");
+    assert_eq!(scope.name, "release");
 }
 
 /// A scope response without a scope fails as internal, rather than answering a scope with a zero

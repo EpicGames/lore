@@ -5,13 +5,22 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
+use lore_base::cancellation::test_util::on_call;
 use lore_base::types::RepositoryId;
 use lore_base::types::ScopeId;
 use lore_proto::lore::model::v1 as model;
 use lore_proto::lore::revision::v1 as proto;
 use lore_proto::lore::revision::v1::revision_service_server::RevisionService as RevisionServiceV1;
 use lore_proto::lore::revision::v1::revision_service_server::RevisionServiceServer;
+use lore_transport::Revision;
+use lore_transport::auth::AuthEndpoint;
+use lore_transport::connection::SuppliedCredentials;
+use lore_transport::error::ProtocolError;
+use lore_transport::grpc::CONNECT_ATTEMPT_TIMEOUT;
 use lore_transport::grpc::GRPCAuth;
+use lore_transport::grpc::GRPCConnection;
+use lore_transport::grpc::revision_client;
 use lore_transport::grpc::revision_client::RevisionService;
 use lore_transport::grpc::revision_client::collect_branch_list;
 use lore_transport::grpc::revision_client::first_throttle_reason;
@@ -21,6 +30,7 @@ use tonic::Response;
 use tonic::Status;
 use tonic::service::Routes;
 
+use crate::quic::storage_service::test_server::wait_until;
 use crate::types::full_branch;
 
 /// The first throttled answer of a call gives the remote's reason. A later answer of the same
@@ -135,6 +145,25 @@ struct BranchServer {
     listed: Arc<Mutex<Vec<proto::BranchListRequest>>>,
     /// The number of branch listing requests still to answer with `RESOURCE_EXHAUSTED`.
     throttles: AtomicUsize,
+    /// The number of branch get requests still to answer with `UNAVAILABLE`.
+    disconnects: AtomicUsize,
+    /// The branch get requests received.
+    gets: Arc<AtomicUsize>,
+}
+
+impl BranchServer {
+    /// A server that answers with `branch`, throttles its first `throttles` listings and answers
+    /// its first `disconnects` branch gets with `UNAVAILABLE`.
+    fn new(branch: model::Branch, throttles: usize, disconnects: usize) -> Self {
+        Self {
+            branch,
+            created: Arc::default(),
+            listed: Arc::default(),
+            throttles: AtomicUsize::new(throttles),
+            disconnects: AtomicUsize::new(disconnects),
+            gets: Arc::default(),
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -163,6 +192,16 @@ impl RevisionServiceV1 for BranchServer {
         &self,
         _: Request<proto::BranchGetRequest>,
     ) -> Result<Response<proto::BranchGetResponse>, Status> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        if self
+            .disconnects
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(Status::unavailable("going away"));
+        }
         Ok(Response::new(proto::BranchGetResponse {
             branch: Some(self.branch.clone()),
         }))
@@ -252,12 +291,7 @@ async fn start_branch_server(
     branch: model::Branch,
     throttles: usize,
 ) -> (RevisionService, BranchServerRecords) {
-    let server = BranchServer {
-        branch,
-        created: Arc::default(),
-        listed: Arc::default(),
-        throttles: AtomicUsize::new(throttles),
-    };
+    let server = BranchServer::new(branch, throttles, 0);
     let records = BranchServerRecords {
         created: server.created.clone(),
         listed: server.listed.clone(),
@@ -361,6 +395,164 @@ async fn branch_list_sends_a_throttled_listing_again() {
 
     assert!(list.list.is_empty());
     assert_eq!(listed.lock().expect("the listed requests' lock").len(), 2);
+}
+
+/// A cancel stops a request in its wait after a throttled answer, with `Cancelled`, and the next
+/// request on the same client is answered.
+#[tokio::test]
+async fn a_cancel_stops_the_wait_after_a_throttled_answer() {
+    let (service, listed) = start_throttled_branch_service(model::Branch::default(), 1).await;
+
+    let (listing, sites) = cancelled_at_its_first_wait(service.branch_list(None, false)).await;
+
+    assert!(matches!(listing, Err(ProtocolError::Cancelled(_))));
+    assert!(super::one_wait_in_the_grpc_client(&sites), "{sites:?}");
+    assert_eq!(listed.lock().expect("the listed requests' lock").len(), 1);
+    service
+        .branch_list(None, false)
+        .await
+        .expect("the next listing");
+}
+
+/// A revision client over a connection to a [`BranchServer`] that answers its first `disconnects`
+/// branch gets with `UNAVAILABLE`, whose reconnects connect to the URL `reconnect_to`, the
+/// server's own where `None`, with the connection and the branch gets the server received.
+async fn disconnecting_revision(
+    disconnects: usize,
+    reconnect_to: Option<String>,
+) -> (Arc<dyn Revision>, Arc<GRPCConnection>, Arc<AtomicUsize>) {
+    let server = BranchServer::new(model::Branch::default(), 0, disconnects);
+    let gets = server.gets.clone();
+    let (address, channel) =
+        super::serve_logged(Routes::new(RevisionServiceServer::new(server))).await;
+    let url = reconnect_to.unwrap_or_else(|| format!("http://{address}"));
+    let connection = Arc::new(GRPCConnection::for_test(
+        url.parse().expect("the remote's URL"),
+        channel,
+    ));
+    let revision = revision_client(
+        connection.clone(),
+        &AuthEndpoint::none(),
+        "",
+        RepositoryId::default(),
+        &Arc::new(SuppliedCredentials::default()),
+    )
+    .await
+    .expect("the revision client");
+    (revision, connection, gets)
+}
+
+/// A cancel stops a request waiting for the reconnect another request makes, with `Cancelled`, and
+/// leaves that request, which takes no cancel, to reconnect and be answered, as is the next request.
+#[tokio::test]
+async fn a_cancel_stops_a_request_waiting_for_another_reconnect() {
+    let (revision, connection, gets) = disconnecting_revision(2, None).await;
+    let epoch = connection.reconnect_epoch();
+    let reconnecting = connection
+        .reconnector
+        .acquire()
+        .await
+        .expect("the reconnect permit");
+    let uncancelled = lore_base::lore_spawn!({
+        let revision = revision.clone();
+        async move { revision.branch_query(None, Some("feature")).await }
+    });
+    wait_until(
+        || gets.load(Ordering::SeqCst) == 1,
+        "the request reaches the server",
+    )
+    .await;
+
+    let (queried, sites) =
+        cancelled_at_its_first_wait(revision.branch_query(None, Some("feature"))).await;
+
+    assert!(matches!(queried, Err(ProtocolError::Cancelled(_))));
+    assert!(super::one_wait_in_the_grpc_client(&sites), "{sites:?}");
+    drop(reconnecting);
+    uncancelled
+        .await
+        .expect("joins")
+        .expect("the request that takes no cancel");
+    assert_eq!(connection.reconnect_epoch(), epoch + 1);
+    revision
+        .branch_query(None, Some("feature"))
+        .await
+        .expect("the next request");
+}
+
+/// A cancel of a request whose reconnect has a connect attempt in flight, to a remote that accepts
+/// the connection and never answers its TLS handshake, waits for the attempt to end at its limit
+/// and stops the request in the wait before the next attempt, with `Cancelled`. It leaves the
+/// connection as it was: the permit free and the epoch unchanged, so the next request is answered
+/// on it.
+#[tokio::test]
+async fn a_cancel_during_a_connect_attempt_stops_the_request_once_the_attempt_ends() {
+    use lore_base::cancellation::test_util;
+
+    let (unanswering, accepted) = super::unanswering_listener().await;
+    let reconnect_to = format!("https://{unanswering}");
+    let (revision, connection, _) = disconnecting_revision(1, Some(reconnect_to)).await;
+    let epoch = connection.reconnect_epoch();
+    let call = lore_base::cancellation::Cancellation::new();
+    let sweep = test_util::start_sweep_with(&call, 1, |_| {});
+    let queried = lore_base::lore_spawn!({
+        let (call, revision) = (call.clone(), revision.clone());
+        async move {
+            on_call(&call, revision.branch_query(None, Some("feature")))
+                .await
+                .map(|_| ())
+        }
+    });
+    wait_until(
+        || accepted.load(Ordering::SeqCst) == 1,
+        "the connect attempt reaches the remote",
+    )
+    .await;
+    assert!(sweep.sites().is_empty(), "{:?}", sweep.sites());
+
+    call.cancel();
+
+    let queried = tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT * 2, queried)
+        .await
+        .expect("the cancel ends the request once the attempt ends")
+        .expect("joins");
+    test_util::end_sweep(&sweep);
+    assert!(matches!(queried, Err(ProtocolError::Cancelled(_))));
+    assert!(
+        super::one_wait_in_the_grpc_client(&sweep.sites()),
+        "{:?}",
+        sweep.sites()
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(connection.reconnector.available_permits(), 1);
+    assert_eq!(connection.reconnect_epoch(), epoch);
+    revision
+        .branch_query(None, Some("feature"))
+        .await
+        .expect("the next request");
+}
+
+/// A cancel stops a request in the wait between two connect attempts of its reconnect, to port 1
+/// of the loopback address, which nothing listens on, with `Cancelled`, and leaves the connection
+/// as it was: the permit free and the epoch unchanged. The next request is answered on the
+/// connection.
+#[tokio::test]
+async fn a_cancel_stops_a_request_between_the_connect_attempts_of_its_reconnect() {
+    let refusing = "http://127.0.0.1:1".to_string();
+    let (revision, connection, _) = disconnecting_revision(1, Some(refusing)).await;
+    let epoch = connection.reconnect_epoch();
+
+    let (queried, sites) =
+        cancelled_at_its_first_wait(revision.branch_query(None, Some("feature"))).await;
+
+    assert!(matches!(queried, Err(ProtocolError::Cancelled(_))));
+    assert!(super::one_wait_in_the_grpc_client(&sites), "{sites:?}");
+    assert_eq!(connection.reconnector.available_permits(), 1);
+    assert_eq!(connection.reconnect_epoch(), epoch);
+    revision
+        .branch_query(None, Some("feature"))
+        .await
+        .expect("the next request");
 }
 
 #[tokio::test]

@@ -199,17 +199,21 @@ pub struct InfoOptions {
 /// message that blob carries, and warned about, rather than leaving those fields silently
 /// empty.
 ///
-/// It changes nothing a later call can observe: it writes to the local store only whole blobs
-/// read from the remote, as a process that dies part way also leaves them. A cancelled call
-/// returns `Cancelled` from its next check: before each revision a `~<count>` suffix walks back,
-/// each revision a search by number reads, each round of the walk that compares a branch's local
-/// and remote latest, each change of the delta, each directory the walk of the moved links
-/// compares, and each change inside a moved link. It also returns `Cancelled` from a wait for the
-/// connection to the remote, or for its revision service, where it looks up a revision or a branch
-/// there ([`RepositoryContext::remote_unless_cancelled`],
-/// [`Connection::revision_unless_cancelled`](lore_transport::Connection::revision_unless_cancelled)).
-/// The store reads, which wait for the connection where they need the remote, and the requests to
-/// the remote up to that point finish first.
+/// It changes nothing a later call can observe: it writes to the local store only whole blobs read
+/// from the remote, as a process that dies part way also leaves them. A cancelled call returns
+/// `Cancelled` from its next check: before each revision a `~<count>` suffix walks back, each
+/// revision a search by number reads, each round of the walk that compares a branch's local and
+/// remote latest, each change of the delta, each directory the walk of the moved links compares,
+/// and each change inside a moved link. It also returns `Cancelled` from a wait for the connection
+/// to the remote, or for its revision service, where it looks up a revision or a branch there
+/// ([`RepositoryContext::remote_unless_cancelled`],
+/// [`Connection::revision_unless_cancelled`](lore_transport::Connection::revision_unless_cancelled)),
+/// and from a lookup there that a cancel ends while it waits to be sent again, after the remote
+/// asked it to slow down, or while the connection to the remote reconnects, waiting for another
+/// call's reconnect or between its connect attempts. The store reads, which wait for the connection
+/// where they need the remote, the requests to the remote up to that point and a connect attempt in
+/// flight, which ends within 10 seconds, and the request sent again on the connection it makes
+/// finish first.
 pub(crate) async fn info(
     repository: Arc<RepositoryContext>,
     options: InfoOptions,

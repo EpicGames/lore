@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use lore_base::error::Cancelled;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthenticated;
 use lore_base::error::NotAuthorized;
@@ -125,7 +126,7 @@ fn refusal() -> ProtocolError {
 
 /// What a [`RefusingRevision`] answers a branch query with.
 #[derive(Default, Clone, Copy)]
-enum BranchQueryAnswer {
+pub(crate) enum BranchQueryAnswer {
     /// The refusal.
     #[default]
     Refusal,
@@ -137,14 +138,39 @@ enum BranchQueryAnswer {
     Unauthenticated,
     /// A lost connection.
     Disconnected,
+    /// A cancel of the call.
+    Cancelled,
+    /// The branch with this metadata and no latest at the first query, and a cancel of the call
+    /// at every later one.
+    KnownThenCancelled(Hash),
+}
+
+/// What a [`RefusingRevision`] answers a revision listing with.
+#[derive(Default, Clone)]
+pub(crate) enum ListingAnswer {
+    /// The refusal.
+    #[default]
+    Refusal,
+    /// A cancel of the call.
+    Cancelled,
+    /// A cancel of the call for a listing from `cancelled`, and for any other, the refusal once
+    /// `release` has a permit.
+    CancelledFromElseHeld {
+        cancelled: Hash,
+        release: Arc<tokio::sync::Semaphore>,
+    },
 }
 
 /// A remote revision service that refuses the caller on every request but a branch query, which it
-/// answers with `answer`, and counts its branch queries.
+/// answers with `answer`, and a revision listing, which it answers with `listing`. It counts its
+/// branch queries, the listings it received and the held listings it answered.
 #[derive(Default)]
 pub(crate) struct RefusingRevision {
     queries: AtomicUsize,
     answer: BranchQueryAnswer,
+    listing: ListingAnswer,
+    listings: AtomicUsize,
+    held_answered: AtomicUsize,
 }
 
 impl RefusingRevision {
@@ -154,6 +180,32 @@ impl RefusingRevision {
             answer: BranchQueryAnswer::NotFound,
             ..Self::default()
         }
+    }
+
+    /// A service that answers every branch query with `answer`.
+    pub(crate) fn answering(answer: BranchQueryAnswer) -> Self {
+        Self {
+            answer,
+            ..Self::default()
+        }
+    }
+
+    /// A service that answers every revision listing with `listing`.
+    pub(crate) fn listing(listing: ListingAnswer) -> Self {
+        Self {
+            listing,
+            ..Self::default()
+        }
+    }
+
+    /// The revision listings received.
+    pub(crate) fn listings(&self) -> usize {
+        self.listings.load(Ordering::SeqCst)
+    }
+
+    /// The listings held by [`ListingAnswer::CancelledFromElseHeld`] that were answered.
+    pub(crate) fn held_answered(&self) -> usize {
+        self.held_answered.load(Ordering::SeqCst)
     }
 }
 
@@ -180,7 +232,7 @@ impl Revision for RefusingRevision {
         branch: Option<BranchId>,
         _: Option<&str>,
     ) -> Result<BranchQueryResponse, ProtocolError> {
-        self.queries.fetch_add(1, Ordering::SeqCst);
+        let asked = self.queries.fetch_add(1, Ordering::SeqCst);
         let latest = match self.answer {
             BranchQueryAnswer::Refusal => return Err(refusal()),
             BranchQueryAnswer::Latest(latest) => latest,
@@ -189,6 +241,17 @@ impl Revision for RefusingRevision {
                 return Err(ProtocolError::from(NotAuthenticated));
             }
             BranchQueryAnswer::Disconnected => return Err(ProtocolError::from(Disconnected)),
+            BranchQueryAnswer::Cancelled => return Err(ProtocolError::from(Cancelled)),
+            BranchQueryAnswer::KnownThenCancelled(metadata) if asked == 0 => {
+                return Ok(BranchQueryResponse {
+                    id: branch.unwrap_or_default(),
+                    metadata,
+                    ..Default::default()
+                });
+            }
+            BranchQueryAnswer::KnownThenCancelled(_) => {
+                return Err(ProtocolError::from(Cancelled));
+            }
         };
         Ok(BranchQueryResponse {
             id: branch.unwrap_or_default(),
@@ -217,9 +280,21 @@ impl Revision for RefusingRevision {
 
     async fn revision_list(
         &self,
-        _: RevisionListStart,
+        start: RevisionListStart,
     ) -> Result<RevisionListResponse, ProtocolError> {
-        Err(refusal())
+        self.listings.fetch_add(1, Ordering::SeqCst);
+        match &self.listing {
+            ListingAnswer::Refusal => Err(refusal()),
+            ListingAnswer::Cancelled => Err(ProtocolError::from(Cancelled)),
+            ListingAnswer::CancelledFromElseHeld { cancelled, .. } if matches!(start, RevisionListStart::Signature(from) if from == *cancelled) => {
+                Err(ProtocolError::from(Cancelled))
+            }
+            ListingAnswer::CancelledFromElseHeld { release, .. } => {
+                let _released = release.acquire().await.expect("the release stays open");
+                self.held_answered.fetch_add(1, Ordering::SeqCst);
+                Err(refusal())
+            }
+        }
     }
 
     async fn branch_metadata_get(&self, _: BranchId) -> Result<Hash, ProtocolError> {
@@ -421,7 +496,7 @@ fn failing_admin(error: ProtocolError) -> Arc<Connection> {
 ///
 /// Each test gives its contexts a repository of their own: a read joins a read of the same address
 /// in the same repository already in flight, in any test, and takes its failure.
-async fn context_with_remote(
+pub(crate) async fn context_with_remote(
     repository: RepositoryId,
     remote: RemoteState,
 ) -> Arc<RepositoryContext> {

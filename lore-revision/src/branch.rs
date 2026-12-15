@@ -1333,8 +1333,8 @@ pub async fn load_last_sync(
     }
 }
 
-/// The latest revision of `branch` on the remote. A failed branch query, other than a refusal, is
-/// reported as [`BranchNotFound`].
+/// The latest revision of `branch` on the remote. A failed branch query, other than a refusal or a
+/// cancel of the call, is reported as [`BranchNotFound`].
 pub async fn load_remote_latest(
     remote: Arc<Connection>,
     repository: RepositoryId,
@@ -1348,11 +1348,7 @@ pub async fn load_remote_latest(
         .await
         .map(|response| response.latest)
         .map_err(|err| {
-            forward_refusal_or(err, "querying the remote branch", |_err| {
-                BranchError::from(BranchNotFound {
-                    branch: branch.to_string(),
-                })
-            })
+            remote_lookup_failure(err, &branch.to_string(), "querying the remote branch")
         })
 }
 
@@ -1795,10 +1791,9 @@ async fn resolve_remote(
     repository: Arc<RepositoryContext>,
     branch: &str,
 ) -> Result<BranchStatus, BranchError> {
-    let remote = repository
-        .remote_unless_cancelled()
-        .await
-        .map_err(|err| remote_lookup_failure(err, branch))?;
+    let remote = repository.remote_unless_cancelled().await.map_err(|err| {
+        remote_lookup_failure(err, branch, "connecting to remote for branch lookup")
+    })?;
     let service = remote
         .revision_unless_cancelled(repository.id)
         .await
@@ -1811,25 +1806,26 @@ async fn resolve_remote(
     queried_status(response, branch)
 }
 
-/// `err`, the failed connect of a lookup of `branch` on the remote, as the lookup's failure. A
-/// refusal of the credentials and a cancel of the call pass on; any other failure is
+/// `err`, the failure of a lookup of `branch` on the remote while `context`, as the lookup's
+/// failure. A refusal of the credentials and a cancel of the call pass on; any other failure is
 /// `BranchNotFound`, as the branch is unknown without the remote.
 #[lore_macro::test_pub]
-fn remote_lookup_failure(err: ProtocolError, branch: &str) -> BranchError {
+fn remote_lookup_failure(err: ProtocolError, branch: &str, context: &str) -> BranchError {
     if refused_or_cancelled(&err) {
-        return err.forward("connecting to remote for branch lookup");
+        return err.forward(context);
     }
     BranchError::BranchNotFound(
         BranchNotFound {
             branch: branch.to_string(),
         }
-        .chain_err_from(err, "remote unavailable for branch lookup"),
+        .chain_err_from(err, context),
     )
 }
 
 /// The status of `branch` from the remote's `response` to a query for it. A branch the remote does
-/// not hold is `BranchNotFound`, a refusal of the credentials passes on, and any other failure is
-/// internal.
+/// not hold is `BranchNotFound`, a refusal of the credentials and a cancel of the call pass on, and
+/// any other failure is internal.
+#[lore_macro::test_pub]
 fn queried_status(
     response: Result<lore_transport::BranchQueryResponse, ProtocolError>,
     branch: &str,
@@ -1845,7 +1841,7 @@ fn queried_status(
         Err(ProtocolError::NotFound(_)) => Err(BranchError::from(BranchNotFound {
             branch: branch.to_string(),
         })),
-        Err(err) if is_refusal(&err) => Err(err.forward("querying branch on remote")),
+        Err(err) if refused_or_cancelled(&err) => Err(err.forward("querying branch on remote")),
         Err(err) => Err(BranchError::internal_with_context(
             err,
             "Failed to get information from remote",
@@ -1855,7 +1851,8 @@ fn queried_status(
 
 /// Default branch resolution: prefer local, fall back to remote. A name lookup that fails other
 /// than as not found fails the resolution, as a refusal or a failed read of the derived id's latest
-/// or metadata does ([`load_name_to_id`]).
+/// or metadata does ([`load_name_to_id`]). A cancel of the call fails it too, the read of a branch's
+/// latest included.
 ///
 /// `load_name_to_id` opportunistically writes the discovered name->id and
 /// metadata mappings to the local mutable store via `try_write_mutable_store`;
@@ -1876,10 +1873,9 @@ async fn resolve_default(
     )? {
         id
     } else {
-        let remote = repository
-            .remote_unless_cancelled()
-            .await
-            .map_err(|err| remote_lookup_failure(err, branch))?;
+        let remote = repository.remote_unless_cancelled().await.map_err(|err| {
+            remote_lookup_failure(err, branch, "connecting to remote for branch lookup")
+        })?;
         let response = remote
             .revision_unless_cancelled(repository.id)
             .await
@@ -1893,9 +1889,12 @@ async fn resolve_default(
         metadata_hash(repository.clone(), id).await,
         "loading the branch metadata hash",
     )? {
-        let latest = load_latest(repository.clone(), id)
-            .await
-            .unwrap_or_default();
+        let latest = absent_unless::<_, _, BranchError>(
+            load_latest(repository.clone(), id).await,
+            BranchError::is_cancelled,
+            "loading the branch latest",
+        )?
+        .unwrap_or_default();
         let deleted = check_local_deleted(repository.clone(), id, metadata, None).await;
         return Ok(BranchStatus {
             id,

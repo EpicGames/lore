@@ -196,9 +196,10 @@ impl Line {
 
     /// Take `listing`, the remote's answer for the page holding the line's cursor. A page extends
     /// the line and is returned so its states can be cached, with the number of items it lists
-    /// above the line's cursor, whose states the line did not verify. `NotFound` ends the line, and
-    /// any other failure stops it. A page moves the line, which is walked in the local store
-    /// again. Fails where the page does not continue the line, as [`Self::extend`] describes.
+    /// above the line's cursor, whose states the line did not verify. `NotFound` ends the line, a
+    /// cancel of the call fails the walk, and any other failure stops the line. A page moves the
+    /// line, which is walked in the local store again. Fails where the page does not continue the
+    /// line, as [`Self::extend`] describes.
     fn take(
         &mut self,
         listing: Result<RevisionListResponse, ProtocolError>,
@@ -216,6 +217,7 @@ impl Line {
                 self.step = Step::Store;
                 Ok(None)
             }
+            Err(err) if err.is_cancelled() => Err(err).forward_any("listing the remote revisions"),
             Err(err) => {
                 self.stop(err);
                 Ok(None)
@@ -367,10 +369,11 @@ fn defers(left: &Line, right: &Line, passed: (usize, usize)) -> bool {
 
 /// Ask the remote for the page holding the cursor of each line the round asks for, take the
 /// answers, and cache the states the pages carry as [`find::cache_page_states`] describes. When
-/// both lines are asked, the right line's request runs as a task beside the left line's, and is
-/// aborted if the walk is dropped. A round that asks for one line spawns nothing. A remote that
-/// cannot be reached stops every line asked for, and a page that does not continue its line fails
-/// the walk, as [`Line::extend`] describes.
+/// both lines are asked, the right line's request runs as a task beside the left line's, which a
+/// walk that fails on the left line's page waits for, and is aborted if the walk is dropped. A
+/// round that asks for one line spawns nothing. A remote that cannot be reached stops every line
+/// asked for, and a page that does not continue its line fails the walk, as [`Line::extend`]
+/// describes.
 async fn ask_remote(
     repository: &Arc<RepositoryContext>,
     left: &mut Line,
@@ -414,10 +417,14 @@ async fn ask_remote(
     };
     // Scoped so the future does not hold the first page across the second request.
     {
-        let page = if ask_left {
-            left.take(first)?
+        let taken = if ask_left {
+            left.take(first)
         } else {
-            right.take(first)?
+            right.take(first)
+        };
+        let page = match taken {
+            Ok(page) => page,
+            Err(err) => return Err(drained(second, err).await),
         };
         if let Some((page, unverified)) = &page {
             find::cache_page_states(repository.clone(), &page.items, *unverified).await;
@@ -432,6 +439,18 @@ async fn ask_remote(
         }
     }
     Ok(())
+}
+
+/// `err`, once `second`, the right line's request where both lines were asked, has ended, so a
+/// walk that fails on the first page leaves no request to the remote in flight.
+async fn drained(
+    second: Option<AbortOnDropHandle<Result<RevisionListResponse, ProtocolError>>>,
+    err: HistoryError,
+) -> HistoryError {
+    if let Some(second) = second {
+        let _ = second.await;
+    }
+    err
 }
 
 /// The revision the lines meet at, whose index on each line `shared` holds, with the revisions
@@ -481,15 +500,15 @@ fn stall<T>(left: Line, right: Line) -> Result<T, HistoryError> {
 /// [`advancing`] names. Where a line reaches a revision the store lacks, the round asks the remote
 /// for the page holding that revision only where the lines have not met among the numbered
 /// revisions they hold, and the other line cannot meet it in the store, as [`defers`] describes. A
-/// round that defers ends there, before the lines are met against the revision the store lacks,
-/// and the next round walks the other line. Lines that have not met among the numbered revisions,
-/// but both reach the same revision the store lacks, meet at that revision without asking: it is
-/// the newest they share, since [`meet`] found none above it. A line the page moves is walked in
-/// the store again from its new cursor, and a line ends where the remote does not hold the
-/// revision asked for. A request that fails stops the line where it is, and the remote is not
-/// asked for it again. A page that does not continue the line fails the walk, as [`Line::extend`]
-/// describes, and so does a blob in the local store that is not a revision state, as
-/// [`Line::walk_store`] describes.
+/// round that defers ends there, before the lines are met against the revision the store lacks, and
+/// the next round walks the other line. Lines that have not met among the numbered revisions, but
+/// both reach the same revision the store lacks, meet at that revision without asking: it is the
+/// newest they share, since [`meet`] found none above it. A line the page moves is walked in the
+/// store again from its new cursor, and a line ends where the remote does not hold the revision
+/// asked for. A request that fails stops the line where it is, and the remote is not asked for it
+/// again; one a cancel of the call ends fails the walk. A page that does not continue the line
+/// fails the walk, as [`Line::extend`] describes, and so does a blob in the local store that is not
+/// a revision state, as [`Line::walk_store`] describes.
 ///
 /// Each round takes the lines on to where they meet as [`meet`] describes, from where the round
 /// before left them: before the remote is asked, short of the revisions the page will number, as

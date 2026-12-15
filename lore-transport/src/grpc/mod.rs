@@ -37,7 +37,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
 use http::header::AUTHORIZATION;
+use lore_base::cancellation::unless_cancelled;
 use lore_base::error::AddressNotFound;
+use lore_base::error::Cancelled;
 use lore_base::lore_debug;
 use lore_base::lore_info;
 use lore_base::lore_trace;
@@ -88,8 +90,14 @@ pub const REVISION_LIST_STRATEGY_HEADER: &str = "x-lore-revision-list-strategy";
 const RETRY_START_BACKOFF_MS: u64 = 50;
 const RETRY_MAX_BACKOFF_MS: u64 = 10_000;
 const RETRY_MAX_ATTEMPTS: usize = 60;
-/// How long opening a gRPC connection may take.
+/// How long the transport connect of a gRPC connection may take: the TCP connect, or the connect
+/// to the socket `LORE_UDS_SOCKET` names.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a whole gRPC connect attempt may take: the name lookup, the transport connect, the TLS
+/// handshake and the HTTP/2 handshake together. It exceeds [`CONNECT_TIMEOUT`] by the system
+/// resolver's default 5 second wait before it asks a second name server.
+#[lore_macro::test_pub]
+pub(crate) const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn grpc_retry() -> crate::util::Retry {
     crate::util::retry(
@@ -675,8 +683,31 @@ impl GRPCConnection {
         auth
     }
 
+    /// Replaces the channel of `reconnect_id` with a new one, or answers the one another caller
+    /// replaced it with, waiting for the reconnect permit and between attempts to their end.
     pub async fn reconnect(&self, reconnect_id: u32) -> Result<Channel, ProtocolError> {
-        let _permit = self.reconnector.acquire().await;
+        self.reconnect_waiting::<ToItsEnd>(reconnect_id).await
+    }
+
+    /// [`Self::reconnect`], giving up the wait for the reconnect permit and the wait between two
+    /// attempts at a cancel of the current call, with `Cancelled`, whether the request that lost
+    /// the channel changes the remote or not. A connect attempt in flight runs to its end first,
+    /// up to [`CONNECT_ATTEMPT_TIMEOUT`], and where it connects, answers its channel, on which the
+    /// caller sends its request again.
+    pub async fn reconnect_unless_cancelled(
+        &self,
+        reconnect_id: u32,
+    ) -> Result<Channel, ProtocolError> {
+        self.reconnect_waiting::<GivingWay>(reconnect_id).await
+    }
+
+    /// [`Self::reconnect`], with its wait for the reconnect permit and its waits between attempts
+    /// made as `W` makes them.
+    async fn reconnect_waiting<W: ReconnectWait>(
+        &self,
+        reconnect_id: u32,
+    ) -> Result<Channel, ProtocolError> {
+        let _permit = W::wait(self.reconnector.acquire()).await?;
 
         let current_reconnect_id = self.reconnect.load(Ordering::Relaxed);
         if current_reconnect_id == 0 {
@@ -726,7 +757,7 @@ impl GRPCConnection {
                 }
                 Err(err) => {
                     lore_debug!("Reconnect attempt failed: {err}");
-                    if !retry.wait().await {
+                    if !W::wait(retry.wait()).await? {
                         lore_debug!("Reconnect attempts exhausted, giving up");
                         // Indicate that any pending commands entering this flow should give up
                         self.reconnect.store(0, Ordering::Relaxed);
@@ -740,6 +771,37 @@ impl GRPCConnection {
 
             retry_count += 1;
         }
+    }
+}
+
+/// How [`GRPCConnection::reconnect`] waits for its permit and between its attempts, the waits of a
+/// reconnect that hold nothing part way.
+trait ReconnectWait {
+    /// `wait`, run as the reconnect waits.
+    #[cfg_attr(feature = "test-util", track_caller)]
+    fn wait<F: Future + Send>(wait: F)
+    -> impl Future<Output = Result<F::Output, Cancelled>> + Send;
+}
+
+/// A reconnect wait that runs to its end.
+struct ToItsEnd;
+
+impl ReconnectWait for ToItsEnd {
+    fn wait<F: Future + Send>(
+        wait: F,
+    ) -> impl Future<Output = Result<F::Output, Cancelled>> + Send {
+        futures::FutureExt::map(wait, Ok)
+    }
+}
+
+/// A reconnect wait that gives way to a cancel of the current call, as [`unless_cancelled`] does.
+struct GivingWay;
+
+impl ReconnectWait for GivingWay {
+    fn wait<F: Future + Send>(
+        wait: F,
+    ) -> impl Future<Output = Result<F::Output, Cancelled>> + Send {
+        unless_cancelled(wait)
     }
 }
 
@@ -783,6 +845,10 @@ pub(crate) fn with_keep_alive(endpoint: Endpoint) -> Endpoint {
         .keep_alive_timeout(Duration::from_secs(keep_alive_timeout))
 }
 
+/// Opens a channel to `remote`. The name lookup, the transport connect, the TLS handshake and the
+/// HTTP/2 handshake together take at most [`CONNECT_ATTEMPT_TIMEOUT`], and the transport connect
+/// alone at most [`CONNECT_TIMEOUT`], in a net-runtime task that ends itself at the whole limit and
+/// is joined; a remote not reached within it fails as `Disconnected`.
 async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
     let mut endpoint = with_keep_alive(
         tonic::transport::Channel::from_shared(crate::uds::channel_uri(remote.to_string()))
@@ -806,19 +872,16 @@ async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
     // Connect from a net-runtime task so the hyper/h2 driver tasks the
     // connection spawns are bound to the net runtime, isolated from compute and
     // file-I/O continuations on the core runtime.
-    let channel = match lore_base::lore_spawn_net!(crate::uds::connect_channel(endpoint))
-        .await
-        .internal_with(|| format!("gRPC connection task to {remote}"))?
+    let channel = match lore_base::lore_spawn_net!(tokio::time::timeout(
+        CONNECT_ATTEMPT_TIMEOUT,
+        crate::uds::connect_channel(endpoint)
+    ))
+    .await
+    .internal_with(|| format!("gRPC connection task to {remote}"))?
     {
-        Ok(channel) => channel,
-        Err(err) => {
-            // An unreachable server is `Disconnected` so the reconnect paths
-            // engage, but the transport error's detail is kept on the trace
-            // rather than collapsed into a bare variant.
-            let mut disconnected = ProtocolError::from(lore_base::error::Disconnected);
-            disconnected.push_context(format!("gRPC connection to {remote} failed: {err}"));
-            return Err(disconnected);
-        }
+        Ok(Ok(channel)) => channel,
+        Ok(Err(err)) => return Err(unreached(remote, &err)),
+        Err(elapsed) => return Err(unreached(remote, &elapsed)),
     };
 
     let channel = ServiceBuilder::new()
@@ -826,6 +889,14 @@ async fn connect_to_endpoint(remote: &str) -> Result<Channel, ProtocolError> {
         .service(channel);
 
     Ok(channel)
+}
+
+/// `Disconnected`, so the reconnect paths engage, for `remote` not reached for `reason`, which the
+/// trace keeps.
+fn unreached(remote: &str, reason: &dyn std::fmt::Display) -> ProtocolError {
+    let mut disconnected = ProtocolError::from(lore_base::error::Disconnected);
+    disconnected.push_context(format!("gRPC connection to {remote} failed: {reason}"));
+    disconnected
 }
 
 pub async fn connect(
@@ -942,10 +1013,13 @@ pub(crate) fn carries_branch_advanced(status: &Status) -> bool {
     status.details().len() == size_of::<Hash>()
 }
 
+/// Waits out the throttled answer `status`, `RESOURCE_EXHAUSTED`, while `retry` allows another
+/// attempt, and otherwise fails with the error `status` maps to. The wait gives way to a cancel of
+/// the current call, with `Cancelled`.
 async fn handle_error(retry: &mut crate::util::Retry, status: Status) -> Result<(), ProtocolError> {
     match status.code() {
         tonic::Code::ResourceExhausted => {
-            if !retry.wait().await {
+            if !unless_cancelled(retry.wait()).await? {
                 return Err(ProtocolError::from(status));
             }
         }
@@ -1237,8 +1311,13 @@ struct GRPCAdmin {
 }
 
 impl GRPCAdmin {
+    /// Rebuilds the client, to its end, once [`GRPCConnection::reconnect_unless_cancelled`] has
+    /// replaced the channel of `reconnect_id`.
     async fn reconnect(&self, reconnect_id: u32) -> Result<(), ProtocolError> {
-        let channel = self.connection.reconnect(reconnect_id).await?;
+        let channel = self
+            .connection
+            .reconnect_unless_cancelled(reconnect_id)
+            .await?;
 
         let mut lock = self.client.write().await;
         *lock = admin_client::AdminService::new(
@@ -1587,8 +1666,13 @@ struct GRPCRevision {
 }
 
 impl GRPCRevision {
+    /// Rebuilds the client, to its end, once [`GRPCConnection::reconnect_unless_cancelled`] has
+    /// replaced the channel of `reconnect_id`.
     async fn reconnect(&self, reconnect_id: u32) -> Result<(), ProtocolError> {
-        let channel = self.connection.reconnect(reconnect_id).await?;
+        let channel = self
+            .connection
+            .reconnect_unless_cancelled(reconnect_id)
+            .await?;
 
         let mut lock = self.client.write().await;
         *lock = revision_client::RevisionService::new(
@@ -1765,8 +1849,13 @@ struct GRPCRepository {
 }
 
 impl GRPCRepository {
+    /// Rebuilds the client, to its end, once [`GRPCConnection::reconnect_unless_cancelled`] has
+    /// replaced the channel of `reconnect_id`.
     async fn reconnect(&self, reconnect_id: u32) -> Result<(), ProtocolError> {
-        let channel = self.connection.reconnect(reconnect_id).await?;
+        let channel = self
+            .connection
+            .reconnect_unless_cancelled(reconnect_id)
+            .await?;
 
         let mut lock = self.client.write().await;
         *lock = repository_client::RepositoryService::new(
@@ -2046,8 +2135,13 @@ struct GRPCLock {
 }
 
 impl GRPCLock {
+    /// Rebuilds the client, to its end, once [`GRPCConnection::reconnect_unless_cancelled`] has
+    /// replaced the channel of `reconnect_id`.
     async fn reconnect(&self, reconnect_id: u32) -> Result<(), ProtocolError> {
-        let channel = self.connection.reconnect(reconnect_id).await?;
+        let channel = self
+            .connection
+            .reconnect_unless_cancelled(reconnect_id)
+            .await?;
 
         let mut lock = self.client.write().await;
         *lock = lock_client::LockService::new(

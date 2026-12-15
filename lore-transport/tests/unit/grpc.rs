@@ -114,6 +114,59 @@ pub(crate) async fn serve_logged(routes: Routes) -> (SocketAddr, Channel) {
     )
 }
 
+/// A loopback listener that accepts each connection and keeps it without answering, with its
+/// address and the connections it accepted.
+pub(crate) async fn unanswering_listener() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback listener");
+    let address = listener.local_addr().expect("the listener's address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = accepted.clone();
+    lore_base::lore_spawn!(async move {
+        let mut kept = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            kept.push(socket);
+        }
+    });
+    (address, accepted)
+}
+
+/// A connect to a remote that accepts the connection and never answers its TLS handshake ends
+/// as `Disconnected` once [`CONNECT_ATTEMPT_TIMEOUT`] has passed.
+#[tokio::test]
+async fn a_connect_to_a_remote_that_never_answers_ends_as_disconnected() {
+    let (address, accepted) = unanswering_listener().await;
+
+    let started = std::time::Instant::now();
+    let connected = tokio::time::timeout(
+        CONNECT_ATTEMPT_TIMEOUT * 2,
+        connect(std::sync::Weak::new(), &format!("https://{address}"), false),
+    )
+    .await
+    .expect("the connect ends within its limit");
+
+    assert!(
+        matches!(connected, Err(ProtocolError::Disconnected(_))),
+        "{:?}",
+        connected.err()
+    );
+    assert!(
+        started.elapsed() >= CONNECT_ATTEMPT_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+/// Whether `sites` holds one wait, made in this crate's gRPC client.
+pub(crate) fn one_wait_in_the_grpc_client(
+    sites: &[&'static std::panic::Location<'static>],
+) -> bool {
+    matches!(sites, [site] if site.file().replace('\\', "/").ends_with("src/grpc/mod.rs"))
+}
+
 /// An operation the remote answers is returned as-is, without reconnecting.
 ///
 /// Matching the QUIC client, where `NotFound` and friends bubble rather than provoking a
