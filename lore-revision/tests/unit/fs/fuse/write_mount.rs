@@ -17920,56 +17920,49 @@ async fn reconciliation_of(count: usize, spread: bool) -> (Duration, (u64, u64))
         .await
 }
 
-/// The reconciliation of a commit grows linearly with the files of one directory: 4,000 cost at
-/// most a bounded multiple of eight times 500, where walking each file's path from the root
-/// costs some sixty-four times.
+/// The attempts [`linear_reconciliations`] makes before it fails.
+const LINEARITY_ATTEMPTS: usize = 3;
+
+/// Runs [`reconciliation_of`] once per count in each attempt, checking that every run flips each
+/// file and leaves none dirty, until the last count takes under `bound` times the first. Panics
+/// after [`LINEARITY_ATTEMPTS`] attempts at or over the bound.
+async fn linear_reconciliations(counts: &[usize], spread: bool, bound: u32) {
+    let mut ratios = Vec::with_capacity(LINEARITY_ATTEMPTS);
+    for _ in 0..LINEARITY_ATTEMPTS {
+        let mut took = Vec::with_capacity(counts.len());
+        for &count in counts {
+            let (run, outcomes) = Box::pin(reconciliation_of(count, spread)).await;
+            println!(
+                "reconciliation of {count} files, spread {spread}: {run:?}, flipped and left {outcomes:?}"
+            );
+            assert_eq!(outcomes, (count as u64, 0), "{count} files");
+            took.push(run);
+        }
+        let (base, largest) = (took[0], took[took.len() - 1]);
+        if largest < base * bound {
+            return;
+        }
+        ratios.push(largest.as_secs_f64() / base.as_secs_f64());
+    }
+    panic!(
+        "the last of {counts:?} files took at least {bound} times the first in every attempt: {ratios:?}"
+    );
+}
+
+/// The reconciliation of a commit grows linearly with the files of one directory: 10,000 files
+/// are fifty times the work of 200, and 2,500 times where each file walks the directory. An
+/// attempt of [`linear_reconciliations`] passes under a hundred times.
 #[tokio::test(flavor = "multi_thread")]
 async fn reconciliation_is_linear_in_the_files_of_one_directory() {
-    let mut runs = Vec::new();
-    for count in [500, 400, 2000, 4000] {
-        let (took, outcomes) = Box::pin(reconciliation_of(count, false)).await;
-        println!("reconciliation of {count} files: {took:?}, flipped and left {outcomes:?}");
-        runs.push((count, took, outcomes));
-    }
-    let (base, largest) = (runs[0].1, runs[3].1);
-    assert!(
-        largest < base * 20,
-        "4,000 files took {largest:?} against {base:?} for 500"
-    );
-    for (count, _, outcomes) in runs {
-        assert_eq!(outcomes, (count as u64, 0), "{count} files");
-    }
+    linear_reconciliations(&[200, 10_000], false, 100).await;
 }
 
 /// The reconciliation of a commit grows linearly with new directories of one file each: 4,000
-/// cost at most a bounded multiple of eight times 500, where resolving each directory from the
-/// root costs some sixty-four times. Each size takes the fastest of three runs, so load on the
-/// machine skews the ratio less.
+/// are eight times the work of 500, and sixty-four times where each directory is resolved from
+/// the root. An attempt of [`linear_reconciliations`] passes under twelve times.
 #[tokio::test(flavor = "multi_thread")]
 async fn reconciliation_is_linear_in_new_directories() {
-    let mut runs = Vec::new();
-    for count in [500, 2000, 4000] {
-        let mut fastest = None;
-        for _ in 0..3 {
-            let run = Box::pin(reconciliation_of(count, true)).await;
-            if fastest.as_ref().is_none_or(|(took, _)| run.0 < *took) {
-                fastest = Some(run);
-            }
-        }
-        let (took, outcomes) = fastest.expect("three runs");
-        println!(
-            "reconciliation of {count} files, one per new directory: {took:?}, flipped and left {outcomes:?}"
-        );
-        runs.push((count, took, outcomes));
-    }
-    let (base, largest) = (runs[0].1, runs[2].1);
-    assert!(
-        largest < base * 12,
-        "4,000 directories took {largest:?} against {base:?} for 500"
-    );
-    for (count, _, outcomes) in runs {
-        assert_eq!(outcomes, (count as u64, 0), "{count} files");
-    }
+    linear_reconciliations(&[500, 2000, 4000], true, 12).await;
 }
 
 /// UNLINKs of names that do not exist, sent while a commit settles 2,000 files no inode held in
