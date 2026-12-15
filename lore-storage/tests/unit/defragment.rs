@@ -3240,3 +3240,650 @@ mod list_checks {
         assert!(sublist_coverage(&zero, &sub_list, 100, &(100..200)).is_err());
     }
 }
+
+mod check_held {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use lore_base::cancellation::Cancellation;
+    use lore_base::cancellation::test_util::on_call;
+    use lore_base::test_util::TempDir;
+    use lore_storage::AddressNotFound;
+    use lore_storage::StoreError;
+    use lore_storage::local::immutable_store::ImmutableStoreSettings;
+    use lore_storage::local::immutable_store::LocalImmutableStore;
+    use lore_storage::options::ReadOptions;
+    use lore_storage::test_util::HookedImmutableStore;
+    use lore_storage::test_util::ImmutableCall;
+    use lore_storage::test_util::LEAF_SIZE;
+    use lore_storage::test_util::put_leaf;
+    use lore_storage::test_util::put_list;
+
+    use super::*;
+
+    fn partition() -> Partition {
+        Partition::from([0x5e; 16])
+    }
+
+    /// A local store, wrapped to keep each content call it sees, to fail each call of the kind
+    /// `failing` names, and to cancel the cancellation `cancelling` holds at a load of the hash it
+    /// holds, reporting `max_query_batch`.
+    struct Fixture {
+        _dir: TempDir,
+        store: Arc<dyn ImmutableStore>,
+        calls: Arc<Mutex<Vec<(ImmutableCall, Address)>>>,
+        failing: Arc<Mutex<Option<ImmutableCall>>>,
+        cancelling: Arc<Mutex<Option<(Hash, Cancellation)>>>,
+    }
+
+    impl Fixture {
+        async fn new(max_query_batch: Option<usize>) -> Self {
+            let dir = TempDir::new("lore-storage-check-held-");
+            let inner = LocalImmutableStore::new(
+                Some(PathBuf::from(dir.as_ref())),
+                ImmutableStoreSettings::default(),
+            )
+            .await
+            .expect("create test store");
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let failing = Arc::new(Mutex::new(None));
+            let cancelling = Arc::new(Mutex::new(None::<(Hash, Cancellation)>));
+            let (kept, fails, cancels) = (calls.clone(), failing.clone(), cancelling.clone());
+            let store = HookedImmutableStore::wrap_with_query_batch(
+                inner,
+                max_query_batch,
+                move |call, _, address| {
+                    kept.lock().unwrap().push((call, address));
+                    if let Some((hash, cancellation)) = &*cancels.lock().unwrap()
+                        && call == ImmutableCall::Get
+                        && address.hash == *hash
+                    {
+                        cancellation.cancel();
+                    }
+                    match *fails.lock().unwrap() {
+                        Some(failing) if failing == call => {
+                            Err(StoreError::internal("the store is unavailable"))
+                        }
+                        _ => Ok(()),
+                    }
+                },
+            );
+            Self {
+                _dir: dir,
+                store,
+                calls,
+                failing,
+                cancelling,
+            }
+        }
+
+        async fn leaf(&self, seed: u64, store: bool) -> Hash {
+            put_leaf(&self.store, partition(), seed, store).await
+        }
+
+        async fn list(&self, entries: &[(Hash, u64)], size_content: u64) -> Address {
+            put_list(&self.store, partition(), entries, size_content).await
+        }
+
+        /// A list of two stored leaves from `offset`, which `seed` makes distinct.
+        async fn leaf_list(&self, seed: u64, offset: u64) -> Address {
+            let first = self.leaf(seed, true).await;
+            let second = self.leaf(seed + 1, true).await;
+            self.list(
+                &[(first, offset), (second, offset + LEAF_SIZE)],
+                2 * LEAF_SIZE,
+            )
+            .await
+        }
+
+        /// Describes `address` as a fragment with `flags`, `size_payload` and `size_content`, stored
+        /// without its payload.
+        async fn put_described(
+            &self,
+            address: Address,
+            flags: u32,
+            size_payload: u32,
+            size_content: u64,
+        ) {
+            self.store
+                .clone()
+                .put(
+                    partition(),
+                    address,
+                    Fragment {
+                        flags,
+                        size_payload,
+                        size_content,
+                    },
+                    None,
+                    false,
+                )
+                .await
+                .expect("describe a fragment");
+        }
+
+        async fn check(&self, address: Address, check: &mut HeldCheck) -> Result<(), StorageError> {
+            self.calls.lock().unwrap().clear();
+            check_held(
+                &self.store,
+                partition(),
+                address,
+                ReadOptions::default().with_strict_local(),
+                check,
+            )
+            .await
+        }
+
+        /// How many calls of `kind` naming `hash` the store saw since the last check began.
+        fn seen(&self, kind: ImmutableCall, hash: Hash) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(call, address)| *call == kind && address.hash == hash)
+                .count()
+        }
+
+        fn seen_any(&self, kind: ImmutableCall) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(call, _)| *call == kind)
+                .count()
+        }
+    }
+
+    /// The address `err` reports as not held, which must be `AddressNotFound`.
+    fn not_held(err: StorageError) -> [u8; 48] {
+        match err {
+            StorageError::AddressNotFound(found) => found.address,
+            err => panic!("expected AddressNotFound, got {err:?}"),
+        }
+    }
+
+    fn missing(hash: Hash) -> [u8; 48] {
+        AddressNotFound::from(Address::zero_context_hash(hash)).address
+    }
+
+    /// A list naming a leaf the store lacks is not held, and the leaf it lacks is the one named.
+    #[tokio::test]
+    async fn a_list_naming_a_leaf_the_store_lacks_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let held = fixture.leaf(1, true).await;
+        let lacking = fixture.leaf(2, false).await;
+        let root = fixture
+            .list(&[(held, 0), (lacking, LEAF_SIZE)], 2 * LEAF_SIZE)
+            .await;
+
+        let err = fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect_err("a leaf is missing");
+        assert_eq!(not_held(err), missing(lacking));
+    }
+
+    /// A content whose address names nothing stored is not held.
+    #[tokio::test]
+    async fn a_root_the_store_lacks_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let lacking = fixture.leaf(1, false).await;
+
+        let err = fixture
+            .check(
+                Address::zero_context_hash(lacking),
+                &mut HeldCheck::default(),
+            )
+            .await
+            .expect_err("the root is missing");
+        assert_eq!(not_held(err), missing(lacking));
+    }
+
+    /// A tree of lists is held where every list and leaf is, and a check of it loads each list
+    /// once, reads no leaf, describes each list below the root once, and describes or asks for each
+    /// leaf once.
+    #[tokio::test]
+    async fn a_nested_tree_is_held_and_no_leaf_is_read() {
+        let fixture = Fixture::new(None).await;
+        let first = fixture.leaf_list(10, 0).await;
+        let second = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+        let root = fixture
+            .list(
+                &[(first.hash, 0), (second.hash, 2 * LEAF_SIZE)],
+                4 * LEAF_SIZE,
+            )
+            .await;
+
+        fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect("every fragment is held");
+        for list in [root, first, second] {
+            assert_eq!(fixture.seen(ImmutableCall::Get, list.hash), 1);
+        }
+        assert_eq!(fixture.seen_any(ImmutableCall::Get), 3);
+        for list in [first, second] {
+            assert_eq!(fixture.seen(ImmutableCall::GetMetadata, list.hash), 1);
+        }
+        for seed in [10, 11, 20, 21] {
+            let leaf = fixture.leaf(seed, false).await;
+            let described = fixture.seen(ImmutableCall::GetMetadata, leaf);
+            assert_eq!(described + fixture.seen(ImmutableCall::Query, leaf), 1);
+        }
+    }
+
+    /// A list of lists whose first sublist the store lacks is not held, and names that sublist.
+    #[tokio::test]
+    async fn a_list_of_lists_lacking_its_first_sublist_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let lacking = fixture.leaf(30, false).await;
+        let second = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+        let root = fixture
+            .list(&[(lacking, 0), (second.hash, 2 * LEAF_SIZE)], 4 * LEAF_SIZE)
+            .await;
+
+        let err = fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect_err("the first sublist is missing");
+        assert_eq!(not_held(err), missing(lacking));
+    }
+
+    /// A sublist the store lacks, or one lacking a leaf, makes the tree not held.
+    #[tokio::test]
+    async fn a_nested_tree_lacking_a_list_or_a_leaf_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let first = fixture.leaf_list(10, 0).await;
+        let lacking = fixture.leaf(30, false).await;
+        let without_list = fixture
+            .list(&[(first.hash, 0), (lacking, 2 * LEAF_SIZE)], 4 * LEAF_SIZE)
+            .await;
+        let err = fixture
+            .check(without_list, &mut HeldCheck::default())
+            .await
+            .expect_err("a sublist is missing");
+        assert_eq!(not_held(err), missing(lacking));
+
+        let held = fixture.leaf(40, true).await;
+        let short = fixture
+            .list(
+                &[(held, 2 * LEAF_SIZE), (lacking, 3 * LEAF_SIZE)],
+                2 * LEAF_SIZE,
+            )
+            .await;
+        let without_leaf = fixture
+            .list(
+                &[(first.hash, 0), (short.hash, 2 * LEAF_SIZE)],
+                4 * LEAF_SIZE,
+            )
+            .await;
+        let err = fixture
+            .check(without_leaf, &mut HeldCheck::default())
+            .await
+            .expect_err("a leaf of a sublist is missing");
+        assert_eq!(not_held(err), missing(lacking));
+    }
+
+    /// A list declaring far more content than any process holds, its range a hole or holes beside
+    /// a leaf, is held without asking for its holes.
+    #[tokio::test]
+    async fn a_list_of_holes_declaring_a_huge_size_is_held() {
+        let fixture = Fixture::new(None).await;
+        let only_hole = fixture.list(&[(Hash::default(), 0)], 1 << 62).await;
+        fixture
+            .check(only_hole, &mut HeldCheck::default())
+            .await
+            .expect("a hole names no fragment");
+        assert_eq!(fixture.seen_any(ImmutableCall::Query), 0);
+
+        let leaf = fixture.leaf(1, true).await;
+        let beside = fixture
+            .list(
+                &[
+                    (Hash::default(), 0),
+                    (leaf, 1 << 61),
+                    (Hash::default(), (1 << 61) + LEAF_SIZE),
+                ],
+                1 << 62,
+            )
+            .await;
+        fixture
+            .check(beside, &mut HeldCheck::default())
+            .await
+            .expect("the leaf beside the holes is held");
+        assert_eq!(fixture.seen_any(ImmutableCall::Query), 1);
+    }
+
+    /// The leaves of a list are asked for in batches no larger than the store takes.
+    #[tokio::test]
+    async fn leaves_are_asked_for_in_batches_the_store_takes() {
+        let fixture = Fixture::new(Some(3)).await;
+        let mut entries = Vec::new();
+        for seed in 0..10 {
+            entries.push((fixture.leaf(seed, true).await, seed * LEAF_SIZE));
+        }
+        let root = fixture.list(&entries, 10 * LEAF_SIZE).await;
+        fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect("every leaf is held");
+        assert_eq!(fixture.seen_any(ImmutableCall::Query), 9);
+
+        let lacking = fixture.leaf(100, false).await;
+        entries[8].0 = lacking;
+        let root = fixture.list(&entries, 10 * LEAF_SIZE).await;
+        let err = fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect_err("a leaf in the last batch is missing");
+        assert_eq!(not_held(err), missing(lacking));
+    }
+
+    /// A list verified for one content is not walked again for another naming it, and is still
+    /// checked against the window each entry naming it gives it.
+    #[tokio::test]
+    async fn a_list_shared_between_contents_is_walked_once() {
+        let fixture = Fixture::new(None).await;
+        let shared = fixture.leaf_list(10, 0).await;
+        let first_tail = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+        let second_tail = fixture.leaf_list(30, 4 * LEAF_SIZE).await;
+        let first = fixture
+            .list(
+                &[(shared.hash, 0), (first_tail.hash, 2 * LEAF_SIZE)],
+                4 * LEAF_SIZE,
+            )
+            .await;
+        let second = fixture
+            .list(
+                &[
+                    (shared.hash, 0),
+                    (first_tail.hash, 2 * LEAF_SIZE),
+                    (second_tail.hash, 4 * LEAF_SIZE),
+                ],
+                6 * LEAF_SIZE,
+            )
+            .await;
+        let mut check = HeldCheck::default();
+        fixture.check(first, &mut check).await.expect("held");
+        fixture.check(second, &mut check).await.expect("held");
+        assert_eq!(fixture.seen(ImmutableCall::Get, shared.hash), 0);
+        assert_eq!(fixture.seen(ImmutableCall::Get, first_tail.hash), 0);
+        assert_eq!(fixture.seen(ImmutableCall::Get, second_tail.hash), 1);
+        fixture.check(first, &mut check).await.expect("held");
+        assert_eq!(fixture.seen_any(ImmutableCall::Get), 0);
+
+        let narrower = fixture
+            .list(
+                &[(shared.hash, 0), (first_tail.hash, LEAF_SIZE)],
+                3 * LEAF_SIZE,
+            )
+            .await;
+        let err = fixture
+            .check(narrower, &mut check)
+            .await
+            .expect_err("the shared list is wider than its entry");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+    }
+
+    /// A tree as deep as a read walks is held, and one a level deeper is refused.
+    #[tokio::test]
+    async fn a_tree_deeper_than_a_read_walks_is_refused() {
+        let fixture = Fixture::new(None).await;
+        let mut top = fixture.leaf_list(0, 0).await;
+        let mut size = 2 * LEAF_SIZE;
+        for level in 1..=MAX_FRAGMENT_TREE_DEPTH as u64 {
+            let beside = fixture.leaf_list(level * 10, size).await;
+            top = fixture
+                .list(&[(top.hash, 0), (beside.hash, size)], size + 2 * LEAF_SIZE)
+                .await;
+            size += 2 * LEAF_SIZE;
+        }
+        fixture
+            .check(top, &mut HeldCheck::default())
+            .await
+            .expect("a tree a read walks is held");
+
+        let beside = fixture.leaf_list(1000, size).await;
+        let deeper = fixture
+            .list(&[(top.hash, 0), (beside.hash, size)], size + 2 * LEAF_SIZE)
+            .await;
+        let err = fixture
+            .check(deeper, &mut HeldCheck::default())
+            .await
+            .expect_err("one level deeper than a read walks");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+    }
+
+    /// A leaf among the fragment lists of a list is refused without being read.
+    #[tokio::test]
+    async fn a_leaf_among_lists_is_refused_unread() {
+        let fixture = Fixture::new(None).await;
+        let list = fixture.leaf_list(10, 0).await;
+        let leaf = fixture.leaf(20, true).await;
+        let root = fixture
+            .list(&[(list.hash, 0), (leaf, 2 * LEAF_SIZE)], 3 * LEAF_SIZE)
+            .await;
+
+        let err = fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect_err("a leaf among lists");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+        assert_eq!(fixture.seen(ImmutableCall::Get, leaf), 0);
+    }
+
+    /// A sublist whose content differs from the window its entry gives it is refused.
+    #[tokio::test]
+    async fn a_sublist_wider_or_narrower_than_its_entry_is_refused() {
+        for size_content in [3 * LEAF_SIZE, 5 * LEAF_SIZE] {
+            let fixture = Fixture::new(None).await;
+            let first = fixture.leaf_list(10, 0).await;
+            let second = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+            let root = fixture
+                .list(
+                    &[(first.hash, 0), (second.hash, 2 * LEAF_SIZE)],
+                    size_content,
+                )
+                .await;
+            let err = fixture
+                .check(root, &mut HeldCheck::default())
+                .await
+                .expect_err("the last sublist does not fill its window");
+            assert!(err.is_invalid_arguments(), "{size_content}: {err:?}");
+        }
+    }
+
+    /// A list of leaves holding an entry wider than a fragment is refused, as a read refuses it.
+    #[tokio::test]
+    async fn a_leaf_entry_wider_than_a_fragment_is_refused() {
+        let fixture = Fixture::new(None).await;
+        let first = fixture.leaf(1, true).await;
+        let second = fixture.leaf(2, true).await;
+        let wide = lore_storage::FRAGMENT_SIZE_THRESHOLD as u64 + 1;
+        let root = fixture
+            .list(&[(first, 0), (second, wide)], wide + LEAF_SIZE)
+            .await;
+
+        let err = fixture
+            .check(root, &mut HeldCheck::default())
+            .await
+            .expect_err("an entry wider than a leaf");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+    }
+
+    /// A list of one entry, which a read accepts and an older writer stored, is held, and a list
+    /// whose offsets are out of order, which a read refuses, is refused.
+    #[tokio::test]
+    async fn a_list_is_checked_as_a_read_checks_it() {
+        let fixture = Fixture::new(None).await;
+        let leaf = fixture.leaf(1, true).await;
+        let single = fixture.list(&[(leaf, 0)], LEAF_SIZE).await;
+        fixture
+            .check(single, &mut HeldCheck::default())
+            .await
+            .expect("a list of one entry");
+
+        let other = fixture.leaf(2, true).await;
+        let unordered = fixture
+            .list(&[(leaf, LEAF_SIZE), (other, 0)], 2 * LEAF_SIZE)
+            .await;
+        let err = fixture
+            .check(unordered, &mut HeldCheck::default())
+            .await
+            .expect_err("offsets out of order");
+        assert!(err.is_invalid_arguments(), "{err:?}");
+    }
+
+    /// A store failing to describe, load or ask for a fragment fails the check with its error, which
+    /// is neither absence nor a refused list.
+    #[tokio::test]
+    async fn a_store_failure_is_reported_as_it_fails() {
+        let fixture = Fixture::new(None).await;
+        let first = fixture.leaf_list(10, 0).await;
+        let second = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+        let root = fixture
+            .list(
+                &[(first.hash, 0), (second.hash, 2 * LEAF_SIZE)],
+                4 * LEAF_SIZE,
+            )
+            .await;
+        for call in [
+            ImmutableCall::GetMetadata,
+            ImmutableCall::Get,
+            ImmutableCall::Query,
+        ] {
+            *fixture.failing.lock().unwrap() = Some(call);
+            let err = fixture
+                .check(root, &mut HeldCheck::default())
+                .await
+                .expect_err("the store fails");
+            assert!(err.is_internal(), "{call:?}: {err:?}");
+        }
+    }
+
+    /// A fragment list the store describes but holds no payload for is not held, and is named.
+    #[tokio::test]
+    async fn a_list_whose_payload_is_gone_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let root = fixture.leaf_list(10, 0).await;
+        let gone = Address::zero_context_hash(Hash::from([0x6a; 32]));
+        let size_payload = 2 * size_of::<FragmentReference>() as u32;
+        fixture
+            .put_described(
+                gone,
+                FragmentFlags::PayloadFragmented.bits(),
+                size_payload,
+                2 * LEAF_SIZE,
+            )
+            .await;
+        let parent = fixture
+            .list(&[(root.hash, 0), (gone.hash, 2 * LEAF_SIZE)], 4 * LEAF_SIZE)
+            .await;
+
+        for (address, lacking) in [(gone, gone), (parent, gone)] {
+            let err = fixture
+                .check(address, &mut HeldCheck::default())
+                .await
+                .expect_err("the payload of a list is gone");
+            assert_eq!(not_held(err), missing(lacking.hash));
+        }
+    }
+
+    /// A leaf content the store describes but holds no payload for is not held.
+    #[tokio::test]
+    async fn a_leaf_root_whose_payload_is_gone_is_not_held() {
+        let fixture = Fixture::new(None).await;
+        let gone = Address::zero_context_hash(fixture.leaf(1, false).await);
+        fixture
+            .put_described(gone, 0, LEAF_SIZE as u32, LEAF_SIZE)
+            .await;
+
+        let err = fixture
+            .check(gone, &mut HeldCheck::default())
+            .await
+            .expect_err("the payload of the leaf is gone");
+        assert_eq!(not_held(err), missing(gone.hash));
+    }
+
+    /// A leaf content a store describes as durably stored, as a remote store describes what it
+    /// holds, is held without its payload stored locally.
+    #[tokio::test]
+    async fn a_leaf_root_stored_durably_is_held() {
+        let dir = TempDir::new("lore-storage-check-held-durable-");
+        let store: Arc<dyn ImmutableStore> = LocalImmutableStore::new(
+            Some(PathBuf::from(dir.as_ref())),
+            ImmutableStoreSettings {
+                implicit_durable_stored: true,
+                ..ImmutableStoreSettings::default()
+            },
+        )
+        .await
+        .expect("create test store");
+        let leaf = Address::zero_context_hash(put_leaf(&store, partition(), 1, false).await);
+        store
+            .clone()
+            .put(
+                partition(),
+                leaf,
+                Fragment {
+                    flags: 0,
+                    size_payload: LEAF_SIZE as u32,
+                    size_content: LEAF_SIZE,
+                },
+                None,
+                false,
+            )
+            .await
+            .expect("describe a leaf");
+
+        check_held(
+            &store,
+            partition(),
+            leaf,
+            ReadOptions::default().with_strict_local(),
+            &mut HeldCheck::default(),
+        )
+        .await
+        .expect("a leaf stored durably");
+    }
+
+    /// A check cancelled after it has loaded the root list stops with `Cancelled` before it loads
+    /// another list.
+    #[tokio::test]
+    async fn a_cancelled_check_stops_part_way() {
+        let fixture = Fixture::new(None).await;
+        let first = fixture.leaf_list(10, 0).await;
+        let second = fixture.leaf_list(20, 2 * LEAF_SIZE).await;
+        let root = fixture
+            .list(
+                &[(first.hash, 0), (second.hash, 2 * LEAF_SIZE)],
+                4 * LEAF_SIZE,
+            )
+            .await;
+        let cancellation = Cancellation::new();
+        *fixture.cancelling.lock().unwrap() = Some((root.hash, cancellation.clone()));
+
+        let err = on_call(
+            &cancellation,
+            fixture.check(root, &mut HeldCheck::default()),
+        )
+        .await
+        .expect_err("the check is cancelled");
+        assert!(err.is_cancelled(), "{err:?}");
+        assert_eq!(fixture.seen(ImmutableCall::Get, root.hash), 1);
+        assert_eq!(fixture.seen_any(ImmutableCall::Get), 1);
+    }
+
+    /// A leaf content is held where the store describes it, and is not read.
+    #[tokio::test]
+    async fn a_leaf_root_is_held_unread() {
+        let fixture = Fixture::new(None).await;
+        let leaf = fixture.leaf(1, true).await;
+        fixture
+            .check(Address::zero_context_hash(leaf), &mut HeldCheck::default())
+            .await
+            .expect("a stored leaf");
+        assert_eq!(fixture.seen_any(ImmutableCall::Get), 0);
+    }
+}

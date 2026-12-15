@@ -131,6 +131,36 @@ fn cancelled_execution() -> Arc<lore_revision::interface::ExecutionContext> {
 mod load_cached_list {
     use super::*;
 
+    /// An entry holding a segment's worth of items is read, and one holding more is a miss.
+    #[tokio::test]
+    async fn entry_over_a_segment_is_a_miss() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = test_repository(immutable_store, mutable_store);
+            let branch = BranchId::from(uuid::Uuid::now_v7());
+            let segment: Vec<CachedRevisionItem> = (101..=200).rev().map(item).collect();
+            let over: Vec<CachedRevisionItem> = (100..=200).rev().map(item).collect();
+
+            store_cached_list(&repository, branch, 150, STEP_ONE_HUNDRED, &segment).await;
+            let cached = load_cached_list(&repository, branch, 150, STEP_ONE_HUNDRED)
+                .await
+                .expect("load a segment's worth")
+                .expect("a segment's worth is cached");
+            assert_eq!(cached.items().len(), segment.len());
+
+            store_cached_list(&repository, branch, 150, STEP_ONE_HUNDRED, &over).await;
+            assert!(
+                load_cached_list(&repository, branch, 150, STEP_ONE_HUNDRED)
+                    .await
+                    .expect("an entry over a segment is not an error")
+                    .is_none()
+            );
+        }))
+        .await;
+    }
+
     #[tokio::test]
     async fn absent_entry_is_a_miss() {
         let (immutable_store, mutable_store, execution) =

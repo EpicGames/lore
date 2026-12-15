@@ -20,6 +20,8 @@ mod auth_guard {
     use tonic::Code;
 
     use super::*;
+    use crate::store::test_support::put_leaf;
+    use crate::store::test_support::put_list;
     use crate::store::test_support::test_store_create;
 
     /// Denies every request.
@@ -136,6 +138,47 @@ mod auth_guard {
                     .await
                     .unwrap();
                 assert_eq!(authorizer.asked.lock().unwrap().as_deref(), Some("write"));
+            })
+            .await;
+    }
+
+    /// A binary value whose fragment list names a leaf the store lacks is refused as `NOT_FOUND`,
+    /// and accepted once the leaf is stored.
+    #[tokio::test]
+    async fn checks_each_leaf_of_a_binary_value() {
+        let (immutable, mutable, execution) = test_store_create().await.unwrap();
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let repository = Arc::new(RepositoryContext::new_server_context(
+                    immutable.clone(),
+                    mutable.clone(),
+                    Context::from(REPOSITORY_ID).into(),
+                    allow_all_repositories(),
+                ));
+                let held = put_leaf(&repository, 1, true).await;
+                let lacking = put_leaf(&repository, 2, false).await;
+                let value = put_list(&repository, &[(held, 0), (lacking, 100)], 200).await;
+                let mut metadata = Metadata::new();
+                metadata.set_address("payload", value).unwrap();
+                let hash = metadata.serialize(repository.clone()).await.unwrap();
+                let set = || {
+                    handler(
+                        Request::new(RepositoryMetadataSetRequest {
+                            id: REPOSITORY_ID.to_vec().into(),
+                            expected: vec![0u8; 32].into(),
+                            updated: hash.into(),
+                        }),
+                        Arc::new(AllowAllRepositoryAuthorizer),
+                        immutable.clone(),
+                        mutable.clone(),
+                    )
+                };
+                assert_eq!(
+                    set().await.expect_err("a leaf is missing").code(),
+                    Code::NotFound
+                );
+                put_leaf(&repository, 2, true).await;
+                set().await.expect("every fragment is stored");
             })
             .await;
     }

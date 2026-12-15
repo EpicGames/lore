@@ -3339,14 +3339,18 @@ impl State {
         Ok(())
     }
 
+    /// The delta of this revision, refused as [`Oversized`] past [`DELTA_MAX_SIZE`] or where it
+    /// holds more entries than the tree's `delta_count`.
     pub async fn delta_block(
         &self,
         repository: Arc<RepositoryContext>,
     ) -> Result<Bytes, StateError> {
         let tree = self.tree(repository.clone()).await?;
+        let counted = u64::from(tree.delta_count) * size_of::<NodeDelta>() as u64;
         let options = immutable::read_options_from_repository(&repository)
             .with_cache()
-            .with_priority();
+            .with_priority()
+            .with_max_content_size(counted.min(DELTA_MAX_SIZE));
         immutable::read(
             repository,
             Address::zero_context_hash(tree.hash_delta),
@@ -3961,16 +3965,9 @@ impl State {
         #[cfg(feature = "state-hooks")]
         let waiting =
             crate::state::node::hooks::waiting(crate::state::node::hooks::Wait::FileMetadata);
-        let mut addresses = Box::pin(immutable::read(
-            repository.clone(),
-            Address::zero_context_hash(hash_file_metadata),
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(repository)
-                .with_cache()
-                .with_priority(),
-        ))
-        .await
-        .forward::<StateError>("Failed to deserialize file metadata block list")?;
+        let mut addresses = Box::pin(read_block_address_list(repository, hash_file_metadata))
+            .await
+            .forward::<StateError>("Failed to deserialize file metadata block list")?;
         #[cfg(feature = "state-hooks")]
         drop(waiting);
         if addresses.count::<Hash>() < block_count {
@@ -4071,16 +4068,9 @@ impl State {
         #[cfg(feature = "state-hooks")]
         let waiting =
             crate::state::node::hooks::waiting(crate::state::node::hooks::Wait::BlockLoad);
-        let mut addresses = immutable::read(
-            repository.clone(),
-            Address::zero_context_hash(hash_node),
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(repository)
-                .with_cache()
-                .with_priority(),
-        )
-        .await
-        .forward::<StateError>("Failed to deserialize node block list")?;
+        let mut addresses = read_block_address_list(repository, hash_node)
+            .await
+            .forward::<StateError>("Failed to deserialize node block list")?;
         #[cfg(feature = "state-hooks")]
         drop(waiting);
         if addresses.count::<Hash>() < block_count {
@@ -7058,7 +7048,8 @@ impl State {
         parse_link_merge_state(data.as_ref())
     }
 
-    /// The link registry as the state was last serialized with, ignoring the runtime copy.
+    /// The link registry as the state was last serialized with, ignoring the runtime copy, refused
+    /// as [`Oversized`] past [`MAX_LINK_COUNT`] links.
     async fn serialized_link_list(
         &self,
         repository: Arc<RepositoryContext>,
@@ -7074,7 +7065,8 @@ impl State {
             None,
             immutable::read_options_from_repository(&repository)
                 .with_cache()
-                .with_priority(),
+                .with_priority()
+                .with_max_content_size(LINK_LIST_MAX_SIZE),
         )
         .await
         .forward::<StateError>("Failed to read state data")?
@@ -7221,26 +7213,9 @@ impl State {
             runtime.link_list.clone()
         };
 
-        let link_list = if let Some(link_list) = link_list {
-            link_list
-        } else {
-            let list_hash = { self.data_read().hash_link };
-            if !list_hash.is_zero() {
-                let data = immutable::read(
-                    repository.clone(),
-                    Address::zero_context_hash(list_hash),
-                    None,
-                    immutable::read_options_from_repository(&repository)
-                        .with_cache()
-                        .with_priority(),
-                )
-                .await
-                .forward::<StateError>("Failed to read state data")?
-                .to_aligned::<LinkReference>();
-                data.as_type_slice::<LinkReference>().to_vec()
-            } else {
-                vec![]
-            }
+        let link_list = match link_list {
+            Some(link_list) => link_list,
+            None => self.serialized_link_list(repository).await?,
         };
 
         for link in link_list.iter() {
@@ -7252,6 +7227,8 @@ impl State {
         Err(LinkNotFound.into())
     }
 
+    /// Registers the link of `link_id` at `local_node`, or moves an existing one to `signature`.
+    /// A new link is refused as [`Oversized`] where the registry holds [`MAX_LINK_COUNT`] links.
     #[allow(clippy::too_many_arguments)]
     pub async fn link_add(
         &self,
@@ -7270,6 +7247,11 @@ impl State {
                 }
             }
 
+            if link_list.len() >= MAX_LINK_COUNT {
+                return Err(StateError::from(Oversized {
+                    context: format!("link count limit reached: {MAX_LINK_COUNT}"),
+                }));
+            }
             link_list.push(LinkReference {
                 repository: link_id,
                 branch,
@@ -8896,6 +8878,39 @@ const TREE_MAGIC: u32 = 0x3C71BF05u32;
 /// Maximum number of blocks in a tree. Guards against malicious or corrupt
 /// tree headers triggering unbounded allocations when blocks are accessed.
 pub const MAX_TREE_BLOCK_COUNT: u32 = 1_000_000;
+
+/// Largest delta [`State::delta_block`] reads. A larger one fails as [`Oversized`].
+pub const DELTA_MAX_SIZE: u64 = 1 << 30;
+
+/// Maximum number of links a revision registers. [`State::link_add`] refuses a link past it as
+/// [`Oversized`], and a larger link list fails to read as [`Oversized`].
+pub const MAX_LINK_COUNT: usize = 1_048_576;
+
+/// Largest link list a revision holds: a [`LinkReference`] for each of [`MAX_LINK_COUNT`] links.
+const LINK_LIST_MAX_SIZE: u64 = MAX_LINK_COUNT as u64 * size_of::<LinkReference>() as u64;
+
+/// Largest block address list a tree holds: a hash for each of [`MAX_TREE_BLOCK_COUNT`] blocks.
+const BLOCK_ADDRESS_LIST_MAX_SIZE: u64 = MAX_TREE_BLOCK_COUNT as u64 * size_of::<Hash>() as u64;
+
+/// Reads the block address list `list` names whole, refused as [`Oversized`] past
+/// [`BLOCK_ADDRESS_LIST_MAX_SIZE`].
+///
+/// Returns the read's future, without a future of its own.
+#[inline]
+fn read_block_address_list(
+    repository: &Arc<RepositoryContext>,
+    list: Hash,
+) -> impl Future<Output = Result<Bytes, ImmutableError>> + use<> {
+    immutable::read(
+        repository.clone(),
+        Address::zero_context_hash(list),
+        None,
+        immutable::read_options_from_repository(repository)
+            .with_cache()
+            .with_priority()
+            .with_max_content_size(BLOCK_ADDRESS_LIST_MAX_SIZE),
+    )
+}
 
 /// Tree format version identifiers
 #[repr(u32)]
@@ -12694,17 +12709,9 @@ async fn collect_node_blocks(
 
     let hash_node = state.tree(repository.clone()).await?.hash_node;
     if !hash_node.is_zero() {
-        let block_address = Address::zero_context_hash(hash_node);
-        let buffer = immutable::read(
-            repository.clone(),
-            block_address,
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(&repository)
-                .with_cache()
-                .with_priority(),
-        )
-        .await
-        .forward::<StateError>("Failed to deserialize node block list")?;
+        let buffer = read_block_address_list(&repository, hash_node)
+            .await
+            .forward::<StateError>("Failed to deserialize node block list")?;
 
         let hash_slice = buffer.as_type_slice::<Hash>();
         addresses.reserve(hash_slice.len());
@@ -12724,17 +12731,9 @@ async fn collect_file_metadata_blocks(
 
     let hash_file_metadata = state.tree(repository.clone()).await?.hash_file_metadata;
     if !hash_file_metadata.is_zero() {
-        let block_address = Address::zero_context_hash(hash_file_metadata);
-        let buffer = immutable::read(
-            repository.clone(),
-            block_address,
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(&repository)
-                .with_cache()
-                .with_priority(),
-        )
-        .await
-        .forward::<StateError>("Failed to deserialize node block list")?;
+        let buffer = read_block_address_list(&repository, hash_file_metadata)
+            .await
+            .forward::<StateError>("Failed to deserialize file metadata block list")?;
 
         let hash_slice = buffer.as_type_slice::<Hash>();
         addresses.reserve(hash_slice.len());
@@ -13651,6 +13650,22 @@ async fn collect_new_revision_metadata_fragments(
     addresses.dedup();
 
     Ok(addresses)
+}
+
+/// The addresses of every fragment of the content `addresses` name, the fragments their lists name
+/// included, that the local store holds no durable full match for ([`Collection::New`]).
+///
+/// Not an `async fn`, which would hold the collection's future in a state of its own.
+pub(crate) fn collect_new_content_fragments(
+    repository: Arc<RepositoryContext>,
+    addresses: &[Address],
+) -> impl Future<Output = Result<Vec<Address>, StateError>> + '_ {
+    collect_new_addresses(
+        repository,
+        addresses,
+        Collection::New,
+        Arc::new(StoreRequestTracker::default()),
+    )
 }
 
 /// The addresses among `addresses`, and among the fragments the lists of them name, that

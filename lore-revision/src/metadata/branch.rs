@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use lore_error_set::prelude::*;
-use lore_transport::StorageSession;
 
 use crate::branch;
 use crate::errors::AddressNotFound;
@@ -29,7 +28,6 @@ use crate::event;
 use crate::immutable;
 use crate::lore::Address;
 use crate::lore::BranchId;
-use crate::lore::Context;
 use crate::lore::Hash;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataType;
@@ -175,54 +173,12 @@ pub fn first_missing_remote<'a>(
     }
 }
 
-/// Collect all addresses referenced by a metadata blob: any binary (Address-typed) values it
-/// contains, then the blob itself, so [`ensure_remote_blobs`] uploads each payload before the
-/// blob that names it.
-fn collect_metadata_addresses(metadata: &Metadata, metadata_hash: Hash) -> Vec<Address> {
-    let mut addresses = metadata.address_values();
-    addresses.push(Address {
-        hash: metadata_hash,
-        context: Context::default(),
-    });
-    addresses
-}
-
-/// Query the remote server for which addresses exist, then upload any missing ones from
-/// the local immutable store.
-async fn ensure_remote_blobs(
-    repo: Arc<RepositoryContext>,
-    storage: Arc<StorageSession>,
-    addresses: &[Address],
-) -> Result<(), BranchMetadataError> {
-    if addresses.is_empty() {
-        return Ok(());
-    }
-
-    let missing = immutable::missing_remote(&storage, addresses)
-        .await
-        .forward::<BranchMetadataError>("querying the remote for metadata blob existence")?;
-    for address in missing {
-        let (fragment, payload) =
-            immutable::load_raw_store_retry(repo.immutable_store(), repo.id, address)
-                .await
-                .forward::<BranchMetadataError>(
-                    "loading metadata blob from local store for upload",
-                )?;
-
-        immutable::store_raw_remote_retry(storage.clone(), address, fragment, Some(payload))
-            .await
-            .forward::<BranchMetadataError>("uploading metadata blob to server")?;
-    }
-
-    Ok(())
-}
-
 /// Commit an updated metadata hash pointer to the remote via compare-and-swap.
 ///
-/// Before calling the CAS RPC, queries the server to verify all referenced blobs (the
-/// metadata blob itself plus any binary Address values) exist on the server, uploading
-/// any that are missing from the local store. Then calls `BranchMetadataSet` which
-/// validates read-only field protection and binary blob existence before performing the CAS.
+/// Before calling the CAS RPC, uploads the metadata blob and the fragments of its binary values
+/// that the remote lacks ([`crate::metadata::upload_metadata_fragments`]). Then calls
+/// `BranchMetadataSet`, which validates read-only field protection and binary blob existence before
+/// performing the CAS.
 /// On success, updates the local cache (`branch::cache_remote_metadata`).
 async fn commit_metadata_hash(
     repo: Arc<RepositoryContext>,
@@ -250,8 +206,14 @@ async fn commit_metadata_hash(
         .await
         .forward::<BranchMetadataError>("connecting to storage service")?;
 
-    let addresses = collect_metadata_addresses(metadata, new);
-    ensure_remote_blobs(repo.clone(), storage, &addresses).await?;
+    crate::metadata::upload_metadata_fragments::<BranchMetadataError>(
+        &repo,
+        storage,
+        remote.environment.max_query_batch(),
+        metadata,
+        new,
+    )
+    .await?;
 
     let revision_service = remote
         .revision(repo.id)

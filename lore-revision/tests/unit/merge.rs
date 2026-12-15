@@ -34,6 +34,122 @@ async fn os_operation(root: &std::path::Path) -> std::sync::Arc<InstanceOperatio
         .expect("beginning an operation over the OS filesystem")
 }
 
+/// A stored merge reads each side up to its node's size, and refuses a side holding more.
+#[tokio::test]
+async fn a_stored_merge_refuses_a_side_larger_than_its_node() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) = crate::helper::test_store_create()
+                .await
+                .expect("Failed to create stores");
+            let repository = std::sync::Arc::new(
+                lore_revision::repository::RepositoryContext::new_null_context(
+                    immutable_store,
+                    mutable_store,
+                    lore_revision::state::allow_all_repositories(),
+                ),
+            );
+            let content = bytes::Bytes::from("line\n".repeat(100));
+            let address = lore_revision::immutable::write(
+                repository.clone(),
+                lore_base::types::Context::default(),
+                content.clone(),
+                lore_revision::immutable::write_options_from_repository(repository.clone()),
+            )
+            .await
+            .expect("Failed to store a side");
+            let node = |size: u64| lore_revision::node::Node {
+                address,
+                size,
+                ..Default::default()
+            };
+            let (whole, short) = (node(content.len() as u64), node(content.len() as u64 - 1));
+
+            let merged = merge3_stored(
+                None,
+                (&repository, &whole),
+                (&repository, &whole),
+                TextRules::Exact,
+            )
+            .await
+            .expect("a merge of sides within their size reads");
+            assert!(merged.is_some());
+
+            let err = merge3_stored(
+                None,
+                (&repository, &whole),
+                (&repository, &short),
+                TextRules::Exact,
+            )
+            .await
+            .expect_err("a side larger than its node fails");
+            assert!(err.is_oversized(), "{err}");
+        })
+        .await;
+}
+
+/// A stored merge merges sides at the side limit, and leaves a file with a side whose node is over
+/// it unmerged.
+#[tokio::test]
+async fn a_stored_merge_leaves_a_side_over_the_side_limit_unmerged() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) = crate::helper::test_store_create()
+                .await
+                .expect("Failed to create stores");
+            let repository = std::sync::Arc::new(
+                lore_revision::repository::RepositoryContext::new_null_context(
+                    immutable_store,
+                    mutable_store,
+                    lore_revision::state::allow_all_repositories(),
+                ),
+            );
+            let address = lore_revision::immutable::write(
+                repository.clone(),
+                lore_base::types::Context::default(),
+                bytes::Bytes::from(format!(
+                    "{}\n",
+                    "a".repeat(TEXT_MERGE_MAX_SIDE_SIZE as usize - 1)
+                )),
+                lore_revision::immutable::write_options_from_repository(repository.clone()),
+            )
+            .await
+            .expect("Failed to store a side");
+            let node = |size: u64| lore_revision::node::Node {
+                address,
+                size,
+                ..Default::default()
+            };
+            let (at, over) = (
+                node(TEXT_MERGE_MAX_SIDE_SIZE),
+                node(TEXT_MERGE_MAX_SIDE_SIZE + 1),
+            );
+
+            let merged = merge3_stored(
+                Some((&repository, &at)),
+                (&repository, &at),
+                (&repository, &at),
+                TextRules::Exact,
+            )
+            .await
+            .expect("a merge of sides at the limit reads");
+            assert!(merged.is_some());
+
+            for (base, mine, theirs) in [(&over, &at, &at), (&at, &over, &at), (&at, &at, &over)] {
+                let merged = merge3_stored(
+                    Some((&repository, base)),
+                    (&repository, mine),
+                    (&repository, theirs),
+                    TextRules::Exact,
+                )
+                .await
+                .expect("a merge with a side over the limit is not an error");
+                assert!(merged.is_none());
+            }
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn a_merge_writes_its_result_at_the_path_the_operation_names() {
     let dir = lore_base::test_util::TempDir::new("lore-merge-test-");

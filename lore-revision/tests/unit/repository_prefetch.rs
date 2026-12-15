@@ -242,6 +242,39 @@ mod prefetch_changed_node_blocks {
             .await;
     }
 
+    /// A name table larger than a node block's name table can be is not fetched, and counts as a
+    /// failure.
+    #[tokio::test]
+    async fn refuses_a_name_table_over_the_name_table_limit() {
+        LORE_CONTEXT
+            .scope(setup_test_execution(), async {
+                let tiers = tiers().await;
+                let revision = revision_with_files(&tiers.holding, 8).await;
+                let blocks = node_blocks(&tiers.holding, revision).await;
+                let name_tables = name_tables(&tiers.holding, &blocks).await;
+                assert_eq!(name_tables.len(), 1);
+                store_list_of_one_hole(
+                    &tiers.holding.immutable_store(),
+                    tiers.holding.id,
+                    name_tables[0],
+                    2 * lore_revision::node::NODE_NAME_MAX_SIZE as u64,
+                )
+                .await;
+
+                let counts = prefetch(&tiers, revision, Hash::default()).await;
+
+                assert_eq!(
+                    (
+                        counts.blocks_fetched,
+                        counts.name_tables_fetched,
+                        counts.failed
+                    ),
+                    (1, 0, 1)
+                );
+            })
+            .await;
+    }
+
     /// Compared with the local tier one block at a time, a prefetch goes on past the chunks whose
     /// blocks the local tier holds and fetches the rest.
     #[tokio::test]

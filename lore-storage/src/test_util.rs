@@ -1192,6 +1192,7 @@ type ImmutableHook =
 pub struct HookedImmutableStore {
     inner: Arc<dyn ImmutableStore>,
     hook: ImmutableHook,
+    max_query_batch: Option<usize>,
 }
 
 impl HookedImmutableStore {
@@ -1203,9 +1204,23 @@ impl HookedImmutableStore {
         + Sync
         + 'static,
     ) -> Arc<Self> {
+        Self::wrap_with_query_batch(inner, None, hook)
+    }
+
+    /// [`Self::wrap`], reporting `max_query_batch` as its largest query and refusing a larger one
+    /// with `Oversized`, where it is set.
+    pub fn wrap_with_query_batch(
+        inner: Arc<dyn ImmutableStore>,
+        max_query_batch: Option<usize>,
+        hook: impl Fn(ImmutableCall, Partition, Address) -> Result<(), StoreError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             hook: Box::new(hook),
+            max_query_batch,
         })
     }
 }
@@ -1277,6 +1292,13 @@ impl ImmutableStore for HookedImmutableStore {
         addresses: &[Address],
         results: &mut [StoreMatchResult],
     ) -> Result<(), StoreError> {
+        if let Some(max) = self.max_query_batch
+            && addresses.len() > max
+        {
+            return Err(StoreError::from(crate::errors::Oversized {
+                context: format!("a query of {} addresses, over {max}", addresses.len()),
+            }));
+        }
         for address in addresses {
             (self.hook)(ImmutableCall::Query, partition, *address)?;
         }
@@ -1361,7 +1383,8 @@ impl ImmutableStore for HookedImmutableStore {
     }
 
     fn max_query_batch(&self) -> Option<usize> {
-        self.inner.max_query_batch()
+        self.max_query_batch
+            .or_else(|| self.inner.max_query_batch())
     }
 
     async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
@@ -1409,4 +1432,80 @@ impl ImmutableStore for HookedImmutableStore {
             )
             .await
     }
+}
+
+/// The size of a leaf [`put_leaf`] stores.
+pub const LEAF_SIZE: u64 = 100;
+
+/// Stores `payload` in `partition` of `store` as a fragment with `flags` declaring `size_content`
+/// bytes, at the address of its hash, and returns the address.
+pub async fn put_fragment(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    payload: Vec<u8>,
+    flags: u32,
+    size_content: u64,
+) -> Address {
+    let address = Address::zero_context_hash(crate::hash::hash_slice(&payload));
+    store
+        .clone()
+        .put(
+            partition,
+            address,
+            Fragment {
+                flags,
+                size_payload: payload.len() as u32,
+                size_content,
+            },
+            Some(Bytes::from(payload)),
+            false,
+        )
+        .await
+        .expect("store a fragment");
+    address
+}
+
+/// The hash of a leaf of [`LEAF_SIZE`] bytes that `seed` makes distinct, stored in `partition` of
+/// `store` where `stored` is set.
+pub async fn put_leaf(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    seed: u64,
+    stored: bool,
+) -> Hash {
+    let mut payload = vec![0u8; LEAF_SIZE as usize];
+    payload[..8].copy_from_slice(&seed.to_le_bytes());
+    if !stored {
+        return crate::hash::hash_slice(&payload);
+    }
+    put_fragment(store, partition, payload, 0, LEAF_SIZE)
+        .await
+        .hash
+}
+
+/// Stores in `partition` of `store` a fragment list of `entries`, each a hash and its offset,
+/// declaring `size_content` bytes, and returns its address.
+pub async fn put_list(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    entries: &[(Hash, u64)],
+    size_content: u64,
+) -> Address {
+    use zerocopy::IntoBytes;
+
+    let references: Vec<crate::types::FragmentReference> = entries
+        .iter()
+        .map(|&(hash, offset_content)| crate::types::FragmentReference {
+            hash,
+            offset_content,
+        })
+        .collect();
+    put_fragment(
+        store,
+        partition,
+        references.as_bytes().to_vec(),
+        crate::fragment_flags::FragmentFlags::PayloadFragmented.bits(),
+        size_content,
+    )
+    .await
 }

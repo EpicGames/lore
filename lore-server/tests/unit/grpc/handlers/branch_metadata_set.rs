@@ -419,3 +419,50 @@ async fn rejects_adding_changing_or_removing_the_scope() {
         .await;
     }
 }
+
+/// A binary value whose fragment list names a leaf the store lacks is refused as `NOT_FOUND`, and
+/// accepted once the leaf is stored.
+#[tokio::test]
+async fn checks_each_leaf_of_a_binary_value() {
+    use crate::store::test_support::put_leaf;
+    use crate::store::test_support::put_list;
+
+    let repository_id = random::<RepositoryId>();
+    let branch_id = BranchId::from(uuid::Uuid::now_v7());
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let repository = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository_id,
+            allow_all_repositories(),
+        ));
+        let current_hash = create_branch(repository.clone(), branch_id).await;
+        let held = put_leaf(&repository, 1, true).await;
+        let lacking = put_leaf(&repository, 2, false).await;
+        let value = put_list(&repository, &[(held, 0), (lacking, 100)], 200).await;
+        let mut proposed = Metadata::deserialize(repository.clone(), current_hash)
+            .await
+            .expect("deserialize");
+        proposed.set_address("payload", value).expect("set address");
+        let new_hash = serialize_metadata(repository.clone(), &proposed).await;
+        let authorizer = crate::util::test_support::allow_all_authorizer();
+        let set = || {
+            handler(
+                make_request(repository_id, branch_id, current_hash, new_hash),
+                &authorizer,
+                immutable_store.clone(),
+                mutable_store.clone(),
+            )
+        };
+
+        let err = set().await.expect_err("a leaf is missing");
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        put_leaf(&repository, 2, true).await;
+        let response = set().await.expect("every fragment is stored");
+        assert_eq!(Hash::from(response.into_inner().current_hash), new_hash);
+    }))
+    .await;
+}

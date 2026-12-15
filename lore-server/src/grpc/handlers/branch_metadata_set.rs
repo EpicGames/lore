@@ -3,14 +3,12 @@
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::types::Address;
 use lore_base::types::Hash;
 use lore_proto::BranchMetadataSetRequest;
 use lore_proto::BranchMetadataSetResponse;
 use lore_revision::branch;
 use lore_revision::lore::BranchId;
 use lore_revision::metadata::Metadata;
-use lore_revision::metadata::MetadataType;
 use lore_revision::metadata::branch::NEVER_ADDED_KEYS;
 use lore_revision::metadata::branch::READ_ONLY_KEYS;
 use lore_revision::repository;
@@ -30,6 +28,7 @@ use crate::grpc::get_write_token;
 use crate::grpc::read_proposed_metadata;
 use crate::grpc::require_action;
 use crate::grpc::require_branch_protection_administration;
+use crate::grpc::validate_binary_blobs;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
@@ -73,39 +72,6 @@ pub(crate) fn validate_read_only_fields(
 /// ordinary write.
 pub(crate) fn changes_protection(current: &Metadata, proposed: &Metadata) -> bool {
     branch::protected(current) != branch::protected(proposed)
-}
-
-/// Validate that all Address-typed values in the proposed metadata blob reference existing
-/// blobs in the immutable store.
-pub(crate) async fn validate_binary_blobs(
-    repo: Arc<RepositoryContext>,
-    proposed: &Metadata,
-) -> Result<(), Status> {
-    let mut addresses = vec![];
-    proposed.walk(
-        |_key_slice: &[u8], value_slice: &[u8], value_type: MetadataType| {
-            if value_type == MetadataType::Address
-                && value_slice.len() == std::mem::size_of::<Address>()
-            {
-                let address: Address = value_slice.into();
-                addresses.push(address);
-            }
-        },
-    );
-
-    for address in addresses {
-        let options = lore_revision::immutable::read_options_from_repository(&repo).with_cache();
-        if lore_revision::immutable::read(repo.clone(), address, None, options)
-            .await
-            .filter_slow_down()?
-            .is_err()
-        {
-            return Err(Status::not_found(format!(
-                "binary blob not found: {address}"
-            )));
-        }
-    }
-    Ok(())
 }
 
 #[tracing::instrument(name = "BranchMetadataSet::handle", skip_all)]
@@ -171,7 +137,7 @@ pub async fn handler(
             }
 
             // Validate binary blob references exist
-            validate_binary_blobs(repository.clone(), &proposed_metadata).await?;
+            validate_binary_blobs(&repository, &current_metadata, &proposed_metadata).await?;
 
             // Perform compare-and-swap
             let (metadata_key, key_type) = branch::mutable_key(

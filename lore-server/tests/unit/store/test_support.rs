@@ -964,6 +964,33 @@ pub async fn store_branch_metadata(
     hash
 }
 
+/// A leaf of [`lore_storage::test_util::LEAF_SIZE`] bytes that `seed` makes distinct, stored in
+/// `repository` where `store` is set ([`lore_storage::test_util::put_leaf`]).
+pub async fn put_leaf(
+    repository: &lore_revision::repository::RepositoryContext,
+    seed: u64,
+    store: bool,
+) -> lore_storage::Hash {
+    lore_storage::test_util::put_leaf(&repository.immutable_store(), repository.id, seed, store)
+        .await
+}
+
+/// A fragment list of `entries`, each a hash and its offset, declaring `size_content` bytes,
+/// stored in `repository` ([`lore_storage::test_util::put_list`]).
+pub async fn put_list(
+    repository: &lore_revision::repository::RepositoryContext,
+    entries: &[(lore_storage::Hash, u64)],
+    size_content: u64,
+) -> Address {
+    lore_storage::test_util::put_list(
+        &repository.immutable_store(),
+        repository.id,
+        entries,
+        size_content,
+    )
+    .await
+}
+
 /// A [`lore_storage::MutableStore`] in which another writer stores a value of `racing` under the
 /// key of a repository name mapping, or of a repository metadata pointer, just before a caller
 /// writes it, as a write that races the caller's would: the first value before the caller's first

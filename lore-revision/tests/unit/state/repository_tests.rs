@@ -1110,6 +1110,186 @@ mod collect_new_fragments {
                 .unwrap_or_else(|| panic!("the failed list read finished in {steps}"));
         }
     }
+
+    mod oversized_block_list {
+        use super::*;
+        use crate::state::repository_tests::block_single_flight::Seed;
+        use crate::state::repository_tests::block_single_flight::seeded_repository;
+
+        /// Replaces the content at `list` with a list of one hole, larger than a tree's block
+        /// address list can be and small enough to allocate.
+        async fn declare_oversized(seed: &Seed, list: Address) {
+            store_list_of_one_hole(
+                &seed.repository.immutable_store(),
+                seed.repository.id,
+                list,
+                64 * 1024 * 1024,
+            )
+            .await;
+        }
+
+        /// A collection, and a block lookup, refuse a block address list larger than a tree's.
+        #[tokio::test]
+        async fn a_block_list_over_the_tree_limit_is_oversized() {
+            for list in [
+                |seed: &Seed| seed.node_list,
+                |seed: &Seed| seed.metadata_list,
+            ] {
+                let (_, mutable_store, execution) =
+                    test_store_create().await.expect("Failed to create stores");
+
+                #[allow(clippy::disallowed_methods)]
+                runtime()
+                    .spawn(LORE_CONTEXT.scope(execution, async move {
+                        let seed = Box::pin(seeded_repository(mutable_store)).await;
+                        declare_oversized(&seed, list(&seed)).await;
+
+                        let state_to = State::deserialize(seed.repository.clone(), seed.signature)
+                            .await
+                            .expect("Failed to deserialize state");
+                        let err = collect_new_fragments(
+                            seed.repository.clone(),
+                            State::new(),
+                            state_to,
+                            true,
+                            Arc::new(StoreRequestTracker::default()),
+                        )
+                        .await
+                        .expect_err("a collection over an oversized list fails");
+                        assert!(err.is_oversized(), "{err}");
+
+                        let state = State::deserialize(seed.repository.clone(), seed.signature)
+                            .await
+                            .expect("Failed to deserialize state");
+                        let looked_up = if list(&seed) == seed.node_list {
+                            state.block(seed.repository.clone(), 0).await.map(drop)
+                        } else {
+                            state
+                                .block_file_metadata(seed.repository.clone(), 0)
+                                .await
+                                .map(drop)
+                        };
+                        let err = looked_up.expect_err("a lookup over an oversized list fails");
+                        assert!(err.is_oversized(), "{err}");
+                    }))
+                    .await
+                    .expect("Test task failed");
+            }
+        }
+    }
+}
+
+/// A delta is read up to the entries the tree counts for it, and one holding more is `Oversized`,
+/// as is any delta where the tree counts none.
+#[tokio::test]
+async fn a_delta_holding_more_entries_than_its_count_is_oversized() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("Failed to create stores");
+            let repository = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                lore_revision::state::allow_all_repositories(),
+            ));
+            let entries = [
+                NodeDelta::from_node_and_flags(1, 0),
+                NodeDelta::from_node_and_flags(2, 0),
+            ];
+            let delta = lore_revision::immutable::write(
+                repository.clone(),
+                Context::default(),
+                Bytes::copy_from_slice(entries.as_bytes()),
+                lore_revision::immutable::write_options_from_repository(repository.clone()),
+            )
+            .await
+            .expect("Failed to store the delta");
+            let state = State::new();
+            state
+                .tree(repository.clone())
+                .await
+                .expect("Failed to load the tree");
+
+            state
+                .set_delta_block(delta.hash, entries.len())
+                .expect("Failed to set the delta");
+            let read = state
+                .delta_block(repository.clone())
+                .await
+                .expect("a delta within its count reads");
+            assert_eq!(read.len(), entries.as_bytes().len());
+
+            state
+                .set_delta_block(Hash::default(), 0)
+                .expect("Failed to clear the delta");
+            state
+                .set_delta_block(delta.hash, entries.len() - 1)
+                .expect("Failed to set the delta");
+            let err = state
+                .delta_block(repository.clone())
+                .await
+                .expect_err("a delta over its count fails");
+            assert!(err.is_oversized(), "{err}");
+
+            state
+                .set_delta_block(Hash::default(), 0)
+                .expect("Failed to clear the delta");
+            state
+                .set_delta_block(delta.hash, 0)
+                .expect("Failed to set the delta");
+            let err = state
+                .delta_block(repository)
+                .await
+                .expect_err("a delta under a count of zero fails");
+            assert!(err.is_oversized(), "{err}");
+        })
+        .await;
+}
+
+/// A delta of one entry more than `DELTA_MAX_SIZE` holds is `Oversized` from its root, within the
+/// tree's `delta_count`, and a small delta within its count loads; each is a list of one hole.
+#[tokio::test]
+async fn a_delta_over_the_delta_limit_is_oversized() {
+    use lore_revision::state::DELTA_MAX_SIZE;
+
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("Failed to create stores");
+            let repository = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                lore_revision::state::allow_all_repositories(),
+            ));
+            let entry = size_of::<NodeDelta>() as u64;
+            let state = State::new();
+            state
+                .tree(repository.clone())
+                .await
+                .expect("Failed to load the tree");
+
+            let over = (DELTA_MAX_SIZE / entry + 1) * entry;
+            for (seed, size) in [(1u8, 4 * entry), (2, over)] {
+                let delta = Hash::from([seed; 32]);
+                store_list_of_one_hole(
+                    &repository.immutable_store(),
+                    repository.id,
+                    Address::zero_context_hash(delta),
+                    size,
+                )
+                .await;
+                state
+                    .set_delta_block(delta, (size / entry) as usize)
+                    .expect("Failed to set the delta");
+                let read = state.delta_block(repository.clone()).await;
+                if size == over {
+                    assert!(matches!(read, Err(ref err) if err.is_oversized()));
+                } else {
+                    assert_eq!(read.map(|read| read.len() as u64).ok(), Some(size));
+                }
+            }
+        })
+        .await;
 }
 
 /// Helper to create a Node with specific flags for testing

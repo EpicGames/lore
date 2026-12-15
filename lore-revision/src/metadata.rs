@@ -145,6 +145,48 @@ pub const RESERVED_ERASE: [&str; 4] = [
     FAST_FORWARD_MERGE,
 ];
 
+/// Uploads to the remote through `storage` the root of the metadata blob `metadata_hash`, which
+/// holds `metadata`, where the remote lacks it, and every fragment of that blob and of the binary
+/// values `metadata` holds, the fragments their lists name included, that the local store holds no
+/// durable copy of and the remote lacks. The remote is asked in batches of at most
+/// `max_query_batch` addresses, and the fragments are uploaded as a push uploads them
+/// ([`crate::branch::push::push_fragments`]).
+#[lore_macro::test_pub]
+pub(crate) async fn upload_metadata_fragments<E: ErrorSet>(
+    repository: &Arc<RepositoryContext>,
+    storage: Arc<lore_transport::StorageSession>,
+    max_query_batch: Option<usize>,
+    metadata: &Metadata,
+    metadata_hash: Hash,
+) -> Result<(), E> {
+    let root = Address {
+        hash: metadata_hash,
+        context: Context::default(),
+    };
+    let mut contents = metadata.address_values();
+    contents.push(root);
+    let mut fragments = crate::state::collect_new_content_fragments(repository.clone(), &contents)
+        .await
+        .forward_any::<E>("collecting the fragments of metadata")?;
+    fragments.push(root);
+    fragments.sort_unstable();
+    fragments.dedup();
+
+    let stats = crate::lore::execution_context().push_stats().clone();
+    let missing =
+        crate::branch::push::push_query(storage.clone(), fragments, max_query_batch, &stats)
+            .await
+            .forward_any::<E>("asking the remote for the fragments of metadata")?;
+    crate::branch::push::push_fragments(
+        repository.clone(),
+        storage,
+        missing,
+        Arc::new(crate::branch::push::PushProgress::new(stats)),
+    )
+    .await
+    .forward_any::<E>("uploading the fragments of metadata")
+}
+
 /// The address the file a user named as a binary metadata value was stored at.
 ///
 /// A path inside the repository is read through an operation on it, so a virtual filesystem

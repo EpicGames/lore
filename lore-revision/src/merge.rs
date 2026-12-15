@@ -208,7 +208,7 @@ pub(crate) async fn text_conflict<'a>(
 }
 
 /// The text merge of `conflict` by its rules, `None` where it is left a conflict: a side of it is
-/// not text the rules merge, or the text conflicts.
+/// over [`TEXT_MERGE_MAX_SIDE_SIZE`] or not text the rules merge, or the text conflicts.
 ///
 /// Not an `async fn`, which would hold [`merge3_stored`]'s future beside its own state.
 pub(crate) fn merge_conflict_as_text<'a>(
@@ -245,20 +245,35 @@ pub(crate) fn store_text(
     })
 }
 
+/// Largest side of a three-way merge that [`merge3_stored`] merges. A file with a larger side is
+/// left unmerged.
+pub const TEXT_MERGE_MAX_SIDE_SIZE: u64 = 64 * 1024 * 1024;
+
 /// A side of a three-way merge, a file with the repository whose store holds it.
+#[lore_macro::test_pub]
 pub(crate) type StoredSide<'a> = (&'a Arc<RepositoryContext>, &'a Node);
 
 /// The text merge of three files by `rules`, with markers where the text conflicts, `None` where a
 /// side is not text the rules merge.
 ///
-/// Read from the stores and merged in memory. A binary side is refused from its first bytes,
-/// before any side is read whole.
+/// Read from the stores and merged in memory. A side whose node has a `size` over
+/// [`TEXT_MERGE_MAX_SIDE_SIZE`] is not merged, nor is a binary side, refused from its first bytes;
+/// both before any side is read whole. A side whose node has a `size` of 0 is read as empty, and
+/// one holding more than its node's `size` fails as [`Oversized`](lore_base::error::Oversized).
+#[lore_macro::test_pub]
 pub(crate) async fn merge3_stored(
     base: Option<StoredSide<'_>>,
     mine: StoredSide<'_>,
     theirs: StoredSide<'_>,
     rules: TextRules,
 ) -> Result<Option<Result<String, String>>, ImmutableError> {
+    if [base, Some(mine), Some(theirs)]
+        .into_iter()
+        .flatten()
+        .any(|(_, node)| node.size > TEXT_MERGE_MAX_SIDE_SIZE)
+    {
+        return Ok(None);
+    }
     let exact = rules == TextRules::Exact;
     let content = |(repository, node): StoredSide<'_>| immutable::stored_content(repository, node);
     let base_content = base.filter(|(_, base)| exact && base.size > 0).map(content);
@@ -307,11 +322,13 @@ fn merge_sides(
     Some(merge3_text(base?, mine?, theirs?, None, None, None))
 }
 
-/// The content of `side`, empty where there is none.
+/// The content of `side`, empty where there is none, refused as
+/// [`Oversized`](lore_base::error::Oversized) past its node's `size`.
 async fn read_side(side: Option<StoredSide<'_>>) -> Result<bytes::Bytes, ImmutableError> {
     let Some((repository, node)) = side.filter(|(_, node)| node.size > 0) else {
         return Ok(bytes::Bytes::new());
     };
-    let options = immutable::read_options_from_repository(repository);
+    let options =
+        immutable::read_options_from_repository(repository).with_max_content_size(node.size);
     immutable::read(repository.clone(), node.address, None, options).await
 }

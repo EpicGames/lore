@@ -44,6 +44,7 @@ use crate::node::NodeBlockFormat;
 use crate::repository::RepositoryContext;
 use crate::state::State;
 use crate::state::StateError;
+use crate::state::block::NODE_NAME_MAX_SIZE;
 use crate::state::block::read_stored_node_block;
 use crate::state::stored_name_table;
 use crate::util::path::RelativePath;
@@ -1190,7 +1191,9 @@ fn fetch_block(
                     && !shared.stopped.is_cancelled()
                     && shared.name_tables.lock().insert(name_table)
                 {
-                    let options = immutable::read_options_from_repository(&repository).with_cache();
+                    let options = immutable::read_options_from_repository(&repository)
+                        .with_cache()
+                        .with_max_content_size(NODE_NAME_MAX_SIZE as u64);
                     let address = Address::zero_context_hash(name_table);
                     match immutable::read(repository, address, None, options).await {
                         Ok(_) => PrefetchTracker::add(&tracker.name_tables_fetched, 1),

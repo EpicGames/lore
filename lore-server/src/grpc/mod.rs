@@ -58,6 +58,7 @@ use lore_revision::runtime::Cancellation;
 use lore_revision::scope::ScopeError;
 use lore_revision::state::StateError;
 use lore_storage::StoreError;
+use lore_storage::error::StorageError;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::CORRELATION_ID_HEADER;
 use lore_transport::grpc::PARTITION_ID_KEY;
@@ -683,6 +684,57 @@ pub fn read_proposed_metadata(
     })
 }
 
+/// Refuses `proposed`, metadata a client offers to be stored in place of `current`, with
+/// `not_found` where an address value it adds names content the immutable store of `repository`
+/// does not hold whole or whose fragment lists are malformed, as
+/// [`lore_storage::defragment::check_held`] checks it without reading the content, and with
+/// `internal` where the store fails. An address value `current` holds is not checked again.
+pub async fn validate_binary_blobs(
+    repository: &lore_revision::repository::RepositoryContext,
+    current: &lore_revision::metadata::Metadata,
+    proposed: &lore_revision::metadata::Metadata,
+) -> Result<(), Status> {
+    let mut held = current.address_values();
+    held.sort_unstable();
+    let mut added = proposed.address_values();
+    added.sort_unstable();
+    added.dedup();
+    added.retain(|address| held.binary_search(address).is_err());
+
+    let store = repository.immutable_store();
+    let options = lore_revision::immutable::read_options_from_repository(repository)
+        .with_cache()
+        .with_strict_local();
+    let mut check = lore_storage::defragment::HeldCheck::default();
+    for address in added {
+        check_request_cancelled()?;
+        match lore_storage::defragment::check_held(
+            &store,
+            repository.id,
+            address,
+            options,
+            &mut check,
+        )
+        .await
+        .filter_cancelled()?
+        .filter_slow_down()?
+        {
+            Ok(()) => {}
+            Err(err) if err.is_address_not_found() || err.is_invalid_arguments() => {
+                return Err(Status::not_found(format!(
+                    "binary blob not found: {address}"
+                )));
+            }
+            Err(err) => {
+                return Err(warn_error_to_status(&err, |err| {
+                    Status::internal(format!("failed to check binary blob {address}: {err}"))
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuses `metadata`, which a client offers to be stored, with `invalid_argument` where it holds
 /// a key more than once.
 pub fn refuse_doubled_keys(metadata: &lore_revision::metadata::Metadata) -> Result<(), Status> {
@@ -976,6 +1028,7 @@ impl_filter_slow_down!(
     RepositoryMetadataError,
     ScopeError,
     StateError,
+    StorageError,
     StoreError,
 );
 
@@ -1079,7 +1132,8 @@ impl_filter_cancelled!(
     DiffError,
     LinkError,
     RepositoryError,
-    StateError
+    StateError,
+    StorageError
 );
 
 /// Converts a failed result into `Ok(None)` when `discard` accepts the error,

@@ -3,14 +3,12 @@
 use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::KeyType;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetRequest;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetResponse;
 use lore_revision::metadata::Metadata;
-use lore_revision::metadata::MetadataType;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;
@@ -30,6 +28,7 @@ use crate::grpc::get_write_token;
 use crate::grpc::read_proposed_metadata;
 use crate::grpc::repository_metadata::authorize_unmergeable;
 use crate::grpc::repository_metadata::validate_read_only_fields;
+use crate::grpc::validate_binary_blobs;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
@@ -112,7 +111,7 @@ pub async fn handler(
                 &proposed_metadata,
             )
             .await?;
-            validate_binary_blobs(repository.clone(), &proposed_metadata).await?;
+            validate_binary_blobs(&repository, &current_metadata, &proposed_metadata).await?;
 
             let metadata_key = hash::hash_function_arg(
                 repository::SALT_LORE,
@@ -147,37 +146,4 @@ pub async fn handler(
             }))
         })
         .await
-}
-
-/// Reject a proposed metadata blob that references an Address that is not
-/// currently addressable in CAS.
-async fn validate_binary_blobs(
-    repo: Arc<RepositoryContext>,
-    proposed: &Metadata,
-) -> Result<(), Status> {
-    let mut addresses = vec![];
-    proposed.walk(
-        |_key_slice: &[u8], value_slice: &[u8], value_type: MetadataType| {
-            if value_type == MetadataType::Address
-                && value_slice.len() == std::mem::size_of::<Address>()
-            {
-                let address: Address = value_slice.into();
-                addresses.push(address);
-            }
-        },
-    );
-
-    for address in addresses {
-        let options = lore_revision::immutable::read_options_from_repository(&repo).with_cache();
-        if lore_revision::immutable::read(repo.clone(), address, None, options)
-            .await
-            .filter_slow_down()?
-            .is_err()
-        {
-            return Err(Status::not_found(format!(
-                "binary blob not found: {address}"
-            )));
-        }
-    }
-    Ok(())
 }

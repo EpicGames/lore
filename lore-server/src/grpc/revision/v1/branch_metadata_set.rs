@@ -29,11 +29,11 @@ use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
 use crate::grpc::handlers::branch_metadata_set::changes_protection;
-use crate::grpc::handlers::branch_metadata_set::validate_binary_blobs;
 use crate::grpc::handlers::branch_metadata_set::validate_read_only_fields;
 use crate::grpc::read_proposed_metadata;
 use crate::grpc::require_action;
 use crate::grpc::require_branch_protection_administration;
+use crate::grpc::validate_binary_blobs;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
@@ -133,7 +133,7 @@ pub async fn handler(
                 )
                 .await?;
             }
-            validate_binary_blobs(repository.clone(), &proposed_metadata).await?;
+            validate_binary_blobs(&repository, &current_metadata, &proposed_metadata).await?;
 
             let (metadata_key, key_type) = branch::mutable_key(
                 repository::SALT_LORE,

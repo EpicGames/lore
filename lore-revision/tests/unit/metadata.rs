@@ -923,3 +923,108 @@ async fn first_missing_remote_without_a_remote_fails_no_remote() {
         "got {first:?}"
     );
 }
+
+/// Content of `size` bytes that the chunker splits into many fragments.
+fn varied_content(size: u32) -> Vec<u8> {
+    (0..size)
+        .map(|index| (index.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect()
+}
+
+/// Uploads `metadata`, stored at `metadata_hash` in `repository`, to a remote, stores what the
+/// remote received in a second store, and checks with `check_held` that it holds `content` whole.
+async fn upload_and_check_held(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    metadata: &Metadata,
+    metadata_hash: Hash,
+    content: Address,
+) -> Result<(), lore_storage::StorageError> {
+    let peer = MemoryPeer::new();
+    let server = context_with_state(RemoteState::Offline).await;
+    upload_metadata_fragments::<branch::BranchMetadataError>(
+        repository,
+        std::sync::Arc::new(peer.session(repository.id)),
+        None,
+        metadata,
+        metadata_hash,
+    )
+    .await
+    .expect("the metadata is uploaded");
+
+    assert!(peer.addresses().len() > 2, "the content is a fragment list");
+    for address in peer.addresses() {
+        let (fragment, payload) = peer.held(&address).expect("the peer holds the fragment");
+        server
+            .immutable_store()
+            .put(server.id, address, fragment, payload, false)
+            .await
+            .expect("the server store takes the fragment");
+    }
+    lore_storage::defragment::check_held(
+        server.immutable_store_ref(),
+        server.id,
+        content,
+        lore_revision::immutable::read_options_from_repository(&server),
+        &mut lore_storage::defragment::HeldCheck::default(),
+    )
+    .await
+}
+
+/// Every fragment of a binary value larger than one fragment is uploaded with the metadata naming
+/// it, so a store holding what the remote received holds the value whole, as the server checks it
+/// before it takes the metadata.
+#[tokio::test]
+async fn a_binary_value_larger_than_a_fragment_is_uploaded_whole() {
+    let repository = context_with_state(RemoteState::Offline).await;
+    under_globals(globals(), || async {
+        let value = lore_revision::immutable::write(
+            repository.clone(),
+            Context::default(),
+            bytes::Bytes::from(varied_content(4 << 20)),
+            lore_revision::immutable::write_options_from_repository(repository.clone()),
+        )
+        .await
+        .expect("the value is stored");
+        let mut metadata = Metadata::new();
+        metadata
+            .set_address("payload", value)
+            .expect("sets the value");
+        let metadata_hash = metadata
+            .serialize(repository.clone())
+            .await
+            .expect("the metadata is stored");
+
+        upload_and_check_held(&repository, &metadata, metadata_hash, value)
+            .await
+            .expect("the server holds the value whole");
+    })
+    .await;
+}
+
+/// Metadata serialized to more than one fragment is uploaded whole.
+#[tokio::test]
+async fn metadata_larger_than_a_fragment_is_uploaded_whole() {
+    let repository = context_with_state(RemoteState::Offline).await;
+    under_globals(globals(), || async {
+        let text: String = varied_content(512 << 10)
+            .into_iter()
+            .map(|byte| char::from(b'a' + byte % 26))
+            .collect();
+        let mut metadata = Metadata::new();
+        metadata.set_string("text", &text).expect("sets the value");
+        let metadata_hash = metadata
+            .serialize(repository.clone())
+            .await
+            .expect("the metadata is stored");
+
+        upload_and_check_held(
+            &repository,
+            &metadata,
+            metadata_hash,
+            Address::zero_context_hash(metadata_hash),
+        )
+        .await
+        .expect("the server holds the metadata whole");
+    })
+    .await;
+}

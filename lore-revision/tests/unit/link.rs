@@ -21,6 +21,7 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::diff3_collect;
 use lore_revision::state::LinkPin;
 use lore_revision::state::LinkReference;
+use lore_revision::state::MAX_LINK_COUNT;
 use lore_revision::state::Mark;
 use lore_revision::state::NodeMapping;
 use lore_revision::state::State;
@@ -38,6 +39,7 @@ use crate::helper::in_memory::directory;
 use crate::helper::in_memory::link_node;
 use crate::helper::in_memory::linked_revision;
 use crate::helper::in_memory::linked_revision_storing;
+use crate::helper::store_list_of_one_hole;
 
 fn link(link_repository_id: RepositoryId, link_node_id: NodeID) -> LinkContext {
     LinkContext {
@@ -2761,4 +2763,92 @@ async fn the_remotes_refusal_is_returned() {
     .await;
 
     assert!(answer.expect_err("the remote refuses").is_not_authorized());
+}
+
+/// Stores at `hash` a list of one hole declaring `links` links of zeros.
+async fn store_link_list_of_holes(repository: &RepositoryContext, hash: Hash, links: usize) {
+    store_list_of_one_hole(
+        &repository.immutable_store(),
+        repository.id,
+        Address::zero_context_hash(hash),
+        (links * size_of::<LinkReference>()) as u64,
+    )
+    .await;
+}
+
+/// A link list of `MAX_LINK_COUNT` links loads, adding one more link to it is `Oversized`, and
+/// moving a link it holds is not.
+#[tokio::test]
+async fn a_link_list_at_the_link_limit_loads_and_refuses_another_link() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let list = Hash::from([1; 32]);
+            store_link_list_of_holes(&repository, list, MAX_LINK_COUNT).await;
+            let state = State::new();
+            state.set_link_list_hash(list);
+
+            let links = state
+                .link_list(repository.clone())
+                .await
+                .expect("a list at the limit loads");
+            assert_eq!(links.len(), MAX_LINK_COUNT);
+            let err = state
+                .link_add(
+                    repository.clone(),
+                    RepositoryId::from([3; 16]),
+                    BranchId::default(),
+                    Hash::default(),
+                    7,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect_err("a link past the limit is refused");
+            assert!(err.is_oversized(), "{err}");
+            state
+                .link_add(
+                    repository.clone(),
+                    RepositoryId::from([0; 16]),
+                    BranchId::default(),
+                    Hash::from([5; 32]),
+                    0,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("moving a link the full registry holds");
+        })
+        .await;
+}
+
+/// A link list holding more than `MAX_LINK_COUNT` links is `Oversized`, listed or searched.
+#[tokio::test]
+async fn a_link_list_over_the_link_limit_is_oversized() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let list = Hash::from([2; 32]);
+            store_link_list_of_holes(&repository, list, MAX_LINK_COUNT + 1).await;
+            let state = State::new();
+            state.set_link_list_hash(list);
+
+            let listed = state.link_list(repository.clone()).await;
+            assert!(matches!(listed, Err(ref err) if err.is_oversized()));
+            let found = state
+                .link_find(repository.clone(), RepositoryId::from([3; 16]), 7)
+                .await;
+            assert!(matches!(found, Err(ref err) if err.is_oversized()));
+        })
+        .await;
 }
