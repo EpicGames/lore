@@ -27,14 +27,14 @@ use crate::fs::filesystem_provider::test_store_create;
 use crate::helper::in_memory;
 
 /// The files every fixture starts from, each holding its own path.
-const TREE: [&str; 2] = ["Dir/c.txt", "Top.txt"];
+pub(super) const TREE: [&str; 2] = ["Dir/c.txt", "Top.txt"];
 
 /// The file the base's line deletes and adds again.
-const ADDED_AGAIN: &str = "Dir/c.txt";
+pub(super) const ADDED_AGAIN: &str = "Dir/c.txt";
 
 /// The change at [`ADDED_AGAIN`] of a diff of `base` and `side`, which replaces the file's ID
 /// alone.
-async fn churn(instance: &Instance, base: Hash, side: Hash) -> NodeChange {
+pub(super) async fn churn(instance: &Instance, base: Hash, side: Hash) -> NodeChange {
     let (from, to) = (
         State::deserialize(instance.repository.clone(), base)
             .await
@@ -71,7 +71,11 @@ async fn held(change: &NodeChange, revision: Hash) -> bool {
 /// Deletes [`ADDED_AGAIN`] and adds it again holding `content`, in two revisions, and answers
 /// the second, or a revision above it editing `Top.txt` where `moved`, so that the base's delta
 /// holds no change of the file and its file history names the add.
-async fn delete_and_add_again(instance: &Instance, content: &'static str, moved: bool) -> Hash {
+pub(super) async fn delete_and_add_again(
+    instance: &Instance,
+    content: &'static str,
+    moved: bool,
+) -> Hash {
     commit_edits(instance, &[Edit::Delete(ADDED_AGAIN)], "Delete").await;
     let added = commit_edits(instance, &[Edit::Write(ADDED_AGAIN, content)], "Add again").await;
     if moved {

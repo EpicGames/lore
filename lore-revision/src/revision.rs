@@ -2988,6 +2988,7 @@ async fn drop_kept_file_ids(changes: &mut Vec<NodeChange>) -> Result<(), StateEr
 
 /// For each of the `count` changes `change_at` gives, whether it changes a file's ID alone and the
 /// revision that last changed the side's file is in the history of the revision it starts from.
+#[lore_macro::test_pub]
 async fn kept_file_ids<'a>(
     count: usize,
     change_at: impl Fn(usize) -> &'a NodeChange,
@@ -3002,7 +3003,9 @@ async fn kept_file_ids<'a>(
     let mut changed = ChangedNodes::default();
     let mut resident = ResidentBlock::default();
     let mut unreadable = 0usize;
+    let cancellation = CancellationCheck::current();
     for index in churn {
+        cancellation.check()?;
         let change = change_at(index);
         let side = &change.to.mapping;
         let changed_here = changed.of(side).await?.is_some();
@@ -3028,7 +3031,11 @@ async fn kept_file_ids<'a>(
         {
             found
         } else {
-            bases.push(BaseHistory::new(base.repository.clone(), &base.state));
+            bases.push(BaseHistory::new(
+                base.repository.clone(),
+                &base.state,
+                cancellation.clone(),
+            ));
             bases.len() - 1
         };
         let key = (base.state.revision(), revision);
@@ -3234,8 +3241,11 @@ async fn held_names(
 
 /// The history of a 3-way diff's base, walked through both parents as far as [`Self::holds`] asks
 /// and kept across the diff's questions, unlike [`branch::search_common_ancestor_from_merges`].
+#[lore_macro::test_pub]
 struct BaseHistory {
     repository: Arc<RepositoryContext>,
+    /// The cancellation of the call the diff serves.
+    cancellation: CancellationCheck,
     revision: Hash,
     number: u64,
     reached: HashSet<Hash>,
@@ -3243,11 +3253,17 @@ struct BaseHistory {
 }
 
 impl BaseHistory {
-    fn new(repository: Arc<RepositoryContext>, state_base: &State) -> Self {
+    #[lore_macro::test_pub]
+    fn new(
+        repository: Arc<RepositoryContext>,
+        state_base: &State,
+        cancellation: CancellationCheck,
+    ) -> Self {
         let revision = state_base.revision();
         let number = state_base.revision_number();
         BaseHistory {
             repository,
+            cancellation,
             revision,
             number,
             reached: HashSet::from([revision]),
@@ -3261,6 +3277,7 @@ impl BaseHistory {
 
     /// Whether `revision` is the base or reached from it through either parent. A revision numbers
     /// one above its higher parent: the walk stops once none left to read numbers above `revision`.
+    #[lore_macro::test_pub]
     async fn holds(&mut self, revision: Hash) -> Result<bool, StateError> {
         if self.reached.contains(&revision) {
             return Ok(true);
@@ -3270,6 +3287,7 @@ impl BaseHistory {
             return Ok(false);
         }
         loop {
+            self.cancellation.check()?;
             let Some(&(above, _, _)) = self.unread_parents.peek() else {
                 return Ok(false);
             };

@@ -243,14 +243,17 @@ impl lore_storage::MutableStore for FailingLoadStore {
     }
 }
 
-/// Holds each load of a gated key, after the first loads it lets through, until the test calls
-/// [`LoadGate::open`]. A held load counts as in flight until it returns or is cancelled, so a test
-/// can see how many loads run at once and whether cancelled loads are released.
+/// Allows the initial loads of a gated key through, then holds subsequent loads until the test
+/// calls [`LoadGate::open`]. A held load counts as in flight until it returns or is cancelled, so a
+/// test can check how many loads run at once and whether cancellation removes them from the
+/// in-flight count. A held load counts as released only if it resumes after the gate opens; a
+/// cancelled load never counts as released.
 pub struct LoadGate {
     gated: std::collections::HashSet<lore_base::types::Hash>,
     passing: std::sync::atomic::AtomicUsize,
     open: tokio::sync::watch::Sender<bool>,
     in_flight: tokio::sync::watch::Sender<usize>,
+    released: tokio::sync::watch::Sender<usize>,
     max_in_flight: std::sync::atomic::AtomicUsize,
 }
 
@@ -263,6 +266,7 @@ impl LoadGate {
             passing: std::sync::atomic::AtomicUsize::new(passing),
             open: tokio::sync::watch::Sender::new(false),
             in_flight: tokio::sync::watch::Sender::new(0),
+            released: tokio::sync::watch::Sender::new(0),
             max_in_flight: Default::default(),
         }
     }
@@ -283,6 +287,16 @@ impl LoadGate {
     /// Waits until the number of gated loads in flight satisfies `predicate`.
     pub async fn wait_for_in_flight(&self, predicate: impl FnMut(&usize) -> bool) {
         self.in_flight
+            .subscribe()
+            .wait_for(predicate)
+            .await
+            .expect("the gate owns the sender");
+    }
+
+    /// Waits until the number of held loads that resumed after the gate opened satisfies
+    /// `predicate`.
+    pub async fn wait_for_released(&self, predicate: impl FnMut(&usize) -> bool) {
+        self.released
             .subscribe()
             .wait_for(predicate)
             .await
@@ -310,6 +324,7 @@ impl LoadGate {
             .wait_for(|open| *open)
             .await
             .expect("the gate owns the sender");
+        self.released.send_modify(|count| *count += 1);
     }
 }
 
@@ -441,11 +456,13 @@ impl lore_storage::MutableStore for GatedLoadStore {
     }
 }
 
-/// An [`ImmutableStore`] that holds each payload read of a gated hash at its [`LoadGate`], while
-/// every other operation delegates to the wrapped store.
+/// An [`ImmutableStore`] that holds each payload read of a gated hash at its [`LoadGate`] and fails
+/// each payload read of a `failing` hash. It delegates every other operation to the wrapped store.
 pub struct GatedGetStore {
     inner: Arc<dyn ImmutableStore>,
     gate: LoadGate,
+    /// Hashes whose payload reads fail after a gated read is held.
+    failing: std::collections::HashSet<lore_base::types::Hash>,
 }
 
 impl GatedGetStore {
@@ -453,9 +470,34 @@ impl GatedGetStore {
         inner: Arc<dyn ImmutableStore>,
         gated: impl IntoIterator<Item = lore_base::types::Hash>,
     ) -> Arc<Self> {
+        Self::failing_after_held(inner, gated, [])
+    }
+
+    /// A store that lets the first `passing` reads of its gated hashes through, and holds the reads
+    /// after them.
+    pub fn passing_first(
+        inner: Arc<dyn ImmutableStore>,
+        gated: impl IntoIterator<Item = lore_base::types::Hash>,
+        passing: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            gate: LoadGate::new(gated, passing),
+            failing: Default::default(),
+        })
+    }
+
+    /// Also fails each payload read of a `failing` hash after a gated read is held, so a test can
+    /// fail one lookup while another is known to be waiting.
+    pub fn failing_after_held(
+        inner: Arc<dyn ImmutableStore>,
+        gated: impl IntoIterator<Item = lore_base::types::Hash>,
+        failing: impl IntoIterator<Item = lore_base::types::Hash>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             gate: LoadGate::new(gated, 0),
+            failing: failing.into_iter().collect(),
         })
     }
 }
@@ -503,6 +545,10 @@ impl ImmutableStore for GatedGetStore {
         partition: Partition,
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
+        if self.failing.contains(&address.hash) {
+            self.gate.wait_for_in_flight(|held| *held > 0).await;
+            return Err(StoreError::internal("failed read"));
+        }
         self.gate.pass(address.hash).await;
         self.inner.clone().get(partition, address).await
     }

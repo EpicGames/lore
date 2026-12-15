@@ -1626,6 +1626,138 @@ async fn touched_link_is_announced_to_every_caller() {
     .await;
 }
 
+const MERGED_LINES: &str = "one\ntwo\nthree\nfour\nfive\n";
+
+/// An edit a branch makes to a file's base content.
+type Edit = fn(&str) -> String;
+
+/// Converts `contents` to a file list for a push.
+fn as_files(contents: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
+    contents
+        .iter()
+        .map(|(name, content)| (name.as_str(), content.as_slice()))
+        .collect()
+}
+
+/// Pushes each of `files` on main, then pushes non-conflicting edits to each on two branches from
+/// main. Returns main's revision, the two branch tips, and the hash of each file's base content.
+/// Only the 3-way merge of a file reads its base content.
+async fn auto_merging_branches(
+    repository: &Arc<RepositoryContext>,
+    files: &[&str],
+) -> (Hash, [Hash; 2], Vec<Hash>) {
+    let bases: Vec<String> = files
+        .iter()
+        .map(|name| format!("{name}\n{MERGED_LINES}"))
+        .collect();
+    let contents = |edit: Edit| -> Vec<(String, Vec<u8>)> {
+        files
+            .iter()
+            .zip(&bases)
+            .map(|(name, base)| (name.to_string(), edit(base).into_bytes()))
+            .collect()
+    };
+
+    let main = create_branch(repository, "main", vec![]).await;
+    let base_files = contents(str::to_string);
+    let main_rev =
+        push_revision(repository, main, Hash::default(), 1, &as_files(&base_files)).await;
+    let mut tips = [Hash::default(); 2];
+    let edits: [(&str, Edit); 2] = [
+        ("branch_a", |base| base.replace("one", "ONE")),
+        ("branch_b", |base| base.replace("five", "FIVE")),
+    ];
+    for (tip, (name, edit)) in tips.iter_mut().zip(edits) {
+        let branch = create_branch(
+            repository,
+            name,
+            vec![BranchPoint {
+                branch: main,
+                revision: main_rev,
+            }],
+        )
+        .await;
+        let edited = contents(edit);
+        *tip = push_revision(repository, branch, main_rev, 1, &as_files(&edited)).await;
+    }
+    let mut base_contents = Vec::with_capacity(bases.len());
+    for base in bases {
+        let address = lore_revision::immutable::write(
+            repository.clone(),
+            lore_storage::Context::default(),
+            bytes::Bytes::from(base),
+            lore_storage::WriteOptions::default(),
+        )
+        .await
+        .expect("immutable::write");
+        base_contents.push(address.hash);
+    }
+    (main_rev, tips, base_contents)
+}
+
+/// Waits until `gated` holds a read, failing rather than hanging if none arrives.
+async fn wait_for_held_read(gated: &crate::store::test_support::GatedGetStore) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        gated.wait_for_in_flight(|held| *held > 0),
+    )
+    .await
+    .expect("the producer reaches the gated read");
+}
+
+/// Opens `gated` and asserts that the producer's held read resumes. An aborted producer is never
+/// polled again, so its held read never resumes.
+async fn assert_held_read_resumes(gated: &crate::store::test_support::GatedGetStore) {
+    gated.open();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        gated.wait_for_released(|released| *released > 0),
+    )
+    .await
+    .expect("the producer's held read resumes once the gate opens");
+}
+
+/// Reads `stream` up to its final status, the item a transport ends the response with, and asserts
+/// that the stream stays open after it while `gated` holds the producer's read.
+async fn until_status(
+    stream: &mut RevisionDiffStream,
+    gated: &crate::store::test_support::GatedGetStore,
+) -> Vec<Result<RevisionDiffResponse, Status>> {
+    let mut items = Vec::new();
+    loop {
+        let item = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .expect("the final status arrives while the producer's read is held")
+            .expect("the stream carries a final status");
+        let ended = item.is_err();
+        items.push(item);
+        if ended {
+            break;
+        }
+    }
+    assert!(gated.in_flight() > 0, "the producer's read is still held");
+    assert!(
+        futures::FutureExt::now_or_never(stream.next()).is_none(),
+        "the stream stays open while the producer's read is held",
+    );
+    items
+}
+
+/// Opens `gated` and asserts that the stream then ends, once the handler has joined its producer.
+async fn assert_ends_once_opened(
+    stream: &mut RevisionDiffStream,
+    gated: &crate::store::test_support::GatedGetStore,
+) {
+    gated.open();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
+        .await
+        .expect("the stream ends once the producer's read resumes");
+    assert!(
+        next.is_none(),
+        "nothing follows the final status, got {next:?}"
+    );
+}
+
 mod cancelled_request {
     use lore_revision::runtime::Cancellation;
     use lore_server::util::core_hop::with_request_cancellation;
@@ -1767,6 +1899,203 @@ mod cancelled_request {
             let items =
                 cancelled_diff(repository, immutable_store, mutable_store, tips[0], tips[1]).await;
             assert_cancelled_without_changes(&items);
+        }))
+        .await;
+    }
+
+    /// If a 3-way diff is cancelled while its producer waits at a point that doesn't accept
+    /// cancellation, CANCELLED is sent without waiting for the producer. The producer's wait is
+    /// left to finish rather than cut off, and the stream ends once the producer has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_three_way_diff_cancelled_while_producing_answers_cancelled_without_the_diff() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("test stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let (_, tips, base_contents) =
+                auto_merging_branches(&repository_context, &["merged.txt"]).await;
+            let gated =
+                crate::store::test_support::GatedGetStore::new(immutable_store, base_contents);
+
+            let cancellation = Cancellation::new();
+            let response = with_request_cancellation(
+                cancellation.clone(),
+                handler(
+                    make_request(
+                        repository,
+                        QueryFrom::SignatureFrom(tips[0].into()),
+                        QueryTo::SignatureTo(tips[1].into()),
+                        true,
+                    ),
+                    gated.clone(),
+                    mutable_store,
+                    allow_all(),
+                    RevisionDiffConfig::default(),
+                    DEFAULT_HISTORY_STEP_SIZE,
+                    RevisionListAcceleration::default(),
+                ),
+            )
+            .await
+            .expect("the revisions resolve before the diff starts");
+
+            wait_for_held_read(&gated).await;
+            cancellation.cancel();
+            let mut stream = response.into_inner();
+            let items = until_status(&mut stream, &gated).await;
+            assert_cancelled_without_changes(&items);
+            assert_ends_once_opened(&mut stream, &gated).await;
+        }))
+        .await;
+    }
+}
+
+mod header_lookup_failure {
+    use lore_revision::runtime::Cancellation;
+    use lore_server::util::core_hop::with_request_cancellation;
+
+    use super::*;
+
+    /// If a 3-way diff's header can't be built while its producer waits at a point that doesn't
+    /// accept cancellation, the error is sent without waiting for the producer and the request is
+    /// cancelled. The producer's wait is left to finish rather than cut off, and the stream ends
+    /// once the producer has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_three_way_diff_whose_header_fails_answers_the_error_without_waiting_for_the_diff() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("test stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let (main_rev, tips, base_contents) =
+                auto_merging_branches(&repository_context, &["merged.txt"]).await;
+            // The header names the base revision through its metadata, which the producer doesn't
+            // read.
+            let base_metadata =
+                lore_revision::state::State::deserialize(repository_context.clone(), main_rev)
+                    .await
+                    .expect("the base state loads")
+                    .metadata_hash();
+            let gated = crate::store::test_support::GatedGetStore::failing_after_held(
+                immutable_store,
+                base_contents,
+                [base_metadata],
+            );
+
+            let cancellation = Cancellation::new();
+            let response = with_request_cancellation(
+                cancellation.clone(),
+                handler(
+                    make_request(
+                        repository,
+                        QueryFrom::SignatureFrom(tips[0].into()),
+                        QueryTo::SignatureTo(tips[1].into()),
+                        true,
+                    ),
+                    gated.clone(),
+                    mutable_store,
+                    allow_all(),
+                    RevisionDiffConfig::default(),
+                    DEFAULT_HISTORY_STEP_SIZE,
+                    RevisionListAcceleration::default(),
+                ),
+            )
+            .await
+            .expect("the revisions resolve before the diff starts");
+
+            wait_for_held_read(&gated).await;
+            let mut stream = response.into_inner();
+            let items = until_status(&mut stream, &gated).await;
+            let [only] = items.as_slice() else {
+                panic!("the stream carries only the error, got {items:?}");
+            };
+            let status = only.as_ref().expect_err("the stream ends in an error");
+            assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+            assert!(
+                cancellation.is_cancelled(),
+                "the request is cancelled so the producer stops",
+            );
+            assert_ends_once_opened(&mut stream, &gated).await;
+        }))
+        .await;
+    }
+}
+
+mod client_stopped_reading {
+    use super::*;
+
+    /// If a 3-way diff's client stops reading while the producer still has work to do, the
+    /// producer finishes its wait without interruption.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_three_way_diff_whose_client_stops_reading_leaves_the_producer_to_finish() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("test stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let (_, tips, base_contents) =
+                auto_merging_branches(&repository_context, &["a.txt", "b.txt"]).await;
+            // Whichever file the producer merges first is held until the client has gone, which
+            // makes its item undeliverable. The merge after it is held so the producer still has a
+            // read in flight once that item can't be sent.
+            let second = crate::store::test_support::GatedGetStore::passing_first(
+                immutable_store,
+                base_contents.clone(),
+                1,
+            );
+            let first =
+                crate::store::test_support::GatedGetStore::new(second.clone(), base_contents);
+
+            let response = handler(
+                make_request(
+                    repository,
+                    QueryFrom::SignatureFrom(tips[0].into()),
+                    QueryTo::SignatureTo(tips[1].into()),
+                    true,
+                ),
+                first.clone(),
+                mutable_store,
+                allow_all(),
+                RevisionDiffConfig::default(),
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+            )
+            .await
+            .expect("the revisions resolve before the diff starts");
+
+            let mut stream = response.into_inner();
+            let header = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
+                .await
+                .expect("the header arrives")
+                .expect("the stream carries the header")
+                .expect("the header is not an error");
+            assert!(
+                matches!(header.payload, Some(Payload::Header(_))),
+                "the stream opens with the header, got {header:?}",
+            );
+            wait_for_held_read(&first).await;
+            drop(stream);
+            first.open();
+            wait_for_held_read(&second).await;
+            assert_held_read_resumes(&second).await;
         }))
         .await;
     }
