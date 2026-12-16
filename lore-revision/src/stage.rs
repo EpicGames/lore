@@ -1058,9 +1058,15 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
         };
 
         // Without its children a missing directory is only located: deleting it would delete
-        // everything below it, where the caller stages only some of that.
+        // everything below it, where the caller stages only some of that. A missing mount locates
+        // nothing, so walks below it cross the link rather than start at the link's node.
         if options.no_children {
-            return Ok(if own { node_link } else { NodeLink::default() });
+            let located = own && !held.contains(NodeFlags::Link);
+            return Ok(if located {
+                node_link
+            } else {
+                NodeLink::default()
+            });
         }
 
         lore_debug!(

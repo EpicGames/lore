@@ -930,6 +930,40 @@ def test_link_scan_scoped_to_a_missing_directory_keeps_the_mount(new_lore_repo):
 
 
 @pytest.mark.smoke
+@pytest.mark.parametrize(
+    "bare,force", [(True, True), (False, False)], ids=["bare_forced", "mount_removed"]
+)
+def test_link_stage_of_files_below_a_missing_mount_stages_each_deletion(
+    new_lore_repo, bare, force
+):
+    """Several files named below a mount the working tree lacks are each deleted from the
+    linked repository, which keeps the rest."""
+    link_path = "libs/shared"
+    parent_repo, _link_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"a.txt": "a\n", "sub/b.txt": "b\n", "kept.txt": "kept\n"},
+    )
+    clone = parent_repo.clone(bare=bare)
+    if not bare:
+        clone.rmtree(link_path)
+    deleted = [f"{link_path}/a.txt", f"{link_path}/sub/b.txt"]
+
+    clone.stage(deleted, scan=True, force=force)
+    assert status_paths(clone, "flagStaged") == deleted, (
+        f"Each named file is staged for deletion, got {status_paths(clone, 'flagStaged')}"
+    )
+
+    clone.commit("Delete two linked files")
+    clone.push()
+
+    verify = parent_repo.clone()
+    assert working_tree_files(verify) == [DEFAULT_PARENT_FILE, f"{link_path}/kept.txt"], (
+        f"The mount keeps the file left alone, got {working_tree_files(verify)}"
+    )
+
+
+@pytest.mark.smoke
 def test_link_scan_removes_the_directory_a_removed_link_emptied(new_lore_repo):
     """A link on its way out keeps nothing: the scan finishes what `link remove` started."""
     link_path = "libs/shared"
