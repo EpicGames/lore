@@ -1158,6 +1158,11 @@ async fn walk_intermediate_level(
 ///
 /// Holds `claim` for as long as it fetches, for the reason [`walk_fragment_tree`] gives. Its
 /// fetches end before it does: a pipeline that is dropped detaches it, and it drains them.
+///
+/// Before each leaf or hole it takes, and again once a leaf has its budget, the pool checks for a
+/// cancel of the work it serves. At a cancel it starts no more fetches, drains those in flight,
+/// whose payloads the sink writes, and fails with `Cancelled`. The walk that feeds it stops once
+/// the pool drops its receiver, and the sink once the pool and its fetches drop their senders.
 #[lore_macro::test_pub]
 async fn fetch_unordered(
     store: Arc<dyn ImmutableStore>,
@@ -1177,15 +1182,23 @@ async fn fetch_unordered(
     // decompressed data.
     let options = options.with_decompress();
     let semaphore = fragment_limiter();
+    let cancellation = CancellationCheck::current();
     let mut tasks = JoinSet::new();
     let mut result = Ok(());
 
     while let Some(leaf) = next_leaf(&mut leaf_rx, &data_tx).await {
+        if let Err(cancelled) = cancellation.check() {
+            result = Err(StorageError::from(cancelled));
+            break;
+        }
         if leaf.is_hole() {
             send_hole_to_sink(&data_tx, &leaf).await;
             continue;
         }
-        let permit = match reserve_leaf_budget(semaphore, &data_tx, leaf.expected_size).await {
+        let permit = match reserve_leaf_budget(semaphore, &data_tx, leaf.expected_size)
+            .await
+            .and_then(|budget| unless_cancelled_since(&cancellation, budget))
+        {
             Ok(Some(permit)) => permit,
             Ok(None) => break,
             Err(e) => {
@@ -1262,6 +1275,11 @@ async fn fetch_unordered(
 /// detached, and each finishes the request it is in the middle of, for the reason
 /// [`join_launcher`] gives, still holding `claim`.
 ///
+/// Before each leaf or hole it takes, and again once a leaf or a hole's read-back has its budget,
+/// the pool checks for a cancel of the work it serves, and stops there as [`fetch_unordered`] does,
+/// except that an [`Unresumable`] failure of a task it drains outranks `Cancelled`
+/// ([`and_joined`]).
+///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn fetch_resuming(
@@ -1277,6 +1295,7 @@ fn fetch_resuming(
     let options = options.with_decompress();
     async move {
         let semaphore = fragment_limiter();
+        let cancellation = CancellationCheck::current();
         let mut tasks = DetachingJoinSet::default();
         let mut result = Ok(());
         let mut map = match &resumed {
@@ -1293,6 +1312,10 @@ fn fetch_resuming(
         };
 
         while let Some(leaf) = next_leaf(&mut leaf_rx, &data_tx).await {
+            if let Err(cancelled) = cancellation.check() {
+                result = Err(StorageError::from(cancelled));
+                break;
+            }
             let end = leaf.target_offset + (leaf.clip.end - leaf.clip.start);
             if leaf.is_hole() {
                 if let (Some(map), Some(file)) = (map.as_mut(), resumed.as_ref()) {
@@ -1302,7 +1325,9 @@ fn fetch_resuming(
                     };
                     let read_back: u64 = parts.iter().map(|part| part.end - part.start).sum();
                     if read_back > 0 {
-                        let permit = match reserve_leaf_budget(semaphore, &data_tx, read_back).await
+                        let permit = match reserve_leaf_budget(semaphore, &data_tx, read_back)
+                            .await
+                            .and_then(|budget| unless_cancelled_since(&cancellation, budget))
                         {
                             Ok(Some(permit)) => permit,
                             Ok(None) => break,
@@ -1323,7 +1348,10 @@ fn fetch_resuming(
             let held_there = map
                 .as_mut()
                 .is_some_and(|map| map.is_data(leaf.target_offset..end));
-            let permit = match reserve_leaf_budget(semaphore, &data_tx, leaf.expected_size).await {
+            let permit = match reserve_leaf_budget(semaphore, &data_tx, leaf.expected_size)
+                .await
+                .and_then(|budget| unless_cancelled_since(&cancellation, budget))
+            {
                 Ok(Some(permit)) => permit,
                 Ok(None) => break,
                 Err(e) => {
@@ -1695,6 +1723,21 @@ async fn reserve_leaf_budget<T>(
         .await
         .map_err(|e| StorageError::internal_with_context(e, "permit"))?;
     Ok((!queue_tx.is_closed()).then_some(permit))
+}
+
+/// `budget`, just reserved by a fetch pool, unless the work the pool serves was cancelled
+/// meanwhile. At a cancel it drops the budget and fails with `Cancelled`, so a cancel that arrives
+/// during the wait for budget starts no more fetches.
+#[cfg_attr(feature = "test-util", track_caller)]
+fn unless_cancelled_since(
+    cancellation: &CancellationCheck,
+    budget: Option<SemaphorePermit<'static>>,
+) -> Result<Option<SemaphorePermit<'static>>, StorageError> {
+    let Some(permit) = budget else {
+        return Ok(None);
+    };
+    cancellation.check()?;
+    Ok(Some(permit))
 }
 
 /// Hands a payload to the caller, reporting whether the caller has gone.

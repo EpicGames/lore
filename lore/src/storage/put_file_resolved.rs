@@ -19,6 +19,8 @@
 //!   `lore_storage_put_resolved`.
 //! - otherwise: `write_resolved_from_file`, and the stored address is reported in
 //!   `PUT_ITEM_COMPLETE`.
+//! - a cancel before the next fragment of a file larger than one → `CANCELLED`; the fragments
+//!   stored stay, no list naming them is stored, and `key` keeps the mapping it had.
 
 use std::path::Path;
 use std::sync::Arc;

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use bytes::BytesMut;
+use lore_base::cancellation::CancellationCheck;
 use lore_transport::StorageSession;
 use tokio::sync::Semaphore;
 use tokio::task::JoinError;
@@ -223,6 +224,12 @@ pub async fn write_fragmented(
 /// `publish` fuses a `KeyType::Resolve` mapping into the upload of the tree's top-level fragment,
 /// as it does in [`write_fragmented`]: publishing a file costs no round trip beyond the ones its
 /// content already costs.
+///
+/// Before each chunk or hole it takes, and again once a chunk has its budget, the write checks for
+/// a cancel of the work it serves. At a cancel it stores no more chunks, waits for the chunks in
+/// flight, and fails with `Cancelled`. The chunks stored stay in the store, whole, and the list
+/// naming them and its root are not written. Outside work that carries a cancellation, the check
+/// always passes.
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_fragmented_from_file(
@@ -255,11 +262,16 @@ pub(crate) async fn write_fragmented_from_file(
     // The chunk the chunker pre-paid, as a slot so its use is tracked rather than inferred.
     let reserved_chunk = Arc::new(Semaphore::new(1));
 
+    let cancellation = CancellationCheck::current();
     let mut results = ChunkResults::default();
     let mut chunk_index = 0usize;
     while let Some(chunk) = chunker.next_chunk().await? {
         results.reap(&mut tasks);
         if results.failure.is_some() {
+            break;
+        }
+        if let Err(cancelled) = cancellation.check() {
+            results.failure = Some(StorageError::from(cancelled));
             break;
         }
 
@@ -283,6 +295,10 @@ pub(crate) async fn write_fragmented_from_file(
 
         let chunk_budget =
             crate::concurrency::acquire_chunk_budget(chunk_size, &reserved_chunk).await;
+        if let Err(cancelled) = cancellation.check() {
+            results.failure = Some(StorageError::from(cancelled));
+            break;
+        }
 
         let store = store.clone();
         let session = remote_session.clone();

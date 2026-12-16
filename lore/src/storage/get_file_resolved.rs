@@ -16,6 +16,8 @@
 //!   finds nothing is a miss, not an address for empty content.
 //! - `offset` past the end of the content → `INVALID_ARGUMENTS`, with `path` left untouched.
 //! - a file write failure reports its own error, `INTERNAL` where the filesystem gave no code.
+//! - a cancel before the next fragment of a multi-fragment write → `CANCELLED`, as in
+//!   `lore_storage_get_file`.
 //!
 //! Ranges, temporary files and the resume from one behave as in `lore_storage_get_file`, matched
 //! on the resolved address, and a path takes one get at a time, as there. Only the terminal

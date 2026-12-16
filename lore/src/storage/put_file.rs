@@ -9,6 +9,8 @@
 //! - a zero-length file → zero-hash short-circuit; the file is opened but never read.
 //! - otherwise: `write_from_file` produces a single top-level address which lands in
 //!   `PUT_ITEM_COMPLETE`.
+//! - a cancel before the next fragment of a file larger than one → `CANCELLED`; the fragments
+//!   stored stay, and neither a list naming them nor an address is stored.
 //!
 //! When `item.remote_write != 0` and the handle has a remote configured, the per-item
 //! storage session is passed through to `write_from_file` so the local write and the remote

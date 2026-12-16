@@ -155,12 +155,12 @@ impl LegOutcome {
 /// `effective.no_local` reports the local leg as skipped. Skipped legs do not count as
 /// errors, but they also do not falsely report success.
 ///
-/// The remote leg takes no cancel, so a started item runs to its end as every item does: the admin
-/// client's waits to send its request again, after the remote asked it to slow down or after a
-/// reconnect, would otherwise give way to a cancel, the latter where the remote may have applied
-/// the request. The guard is the call's: while any item's remote leg runs, the call's checks pass,
-/// so the items that start meanwhile also run to their end. The remote's answer, after at most the
-/// client's retries and reconnects, bounds it.
+/// The remote leg takes no cancel, so a started item runs to its end: the admin client's waits to
+/// send its request again, after the remote asked it to slow down or after a reconnect, would
+/// otherwise give way to a cancel, the latter where the remote may have applied the request. The
+/// guard is the call's: while any item's remote leg runs, the call's checks pass, so the items that
+/// start meanwhile also run to their end. The remote's answer, after at most the client's retries
+/// and reconnects, bounds it.
 async fn obliterate_item(
     store: Arc<StoreInternal>,
     item: &LoreStorageObliterateItem,

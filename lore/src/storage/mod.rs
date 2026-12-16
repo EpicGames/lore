@@ -19,9 +19,11 @@
 //! the items its local probe missed.
 //!
 //! Every item-taking entry point takes a cancel. Each checks before it starts an item, and at a
-//! cancel starts no more, waits for the items it started, which run to their end, reports each item
-//! it did not start as cancelled, and fails with `Cancelled`. No item stops part way inside a store
-//! read or write, so a write or a read that another call shares always lands.
+//! cancel starts no more, waits for the items it started, reports each item it did not start as
+//! cancelled, and fails with `Cancelled`. A started item runs to its end, except that a file item
+//! larger than one fragment stops before its next fragment and reports `Cancelled`. No item
+//! stops part way inside a store read or write, so a write or a read that another call shares
+//! always lands.
 //!
 //! # Callback contract
 //!
@@ -325,12 +327,14 @@ fn severity(err: &StorageError) -> u8 {
 /// [`CancellationCheck`] taken before the first, and each spawned item checks again as its task
 /// first runs ([`ItemTask`]), so a cancel reaches the items that were spawned and have not run. At
 /// a cancel the call spawns no more items, an item whose task has not run yet does not start, and
-/// the items that started run to their end and send their own terminal events. The call evaluates
-/// `$cancelled` for each item that did not start, bound by reference to `$unstarted`, as it joins
-/// the items, and after the join for those it never spawned. `$cancelled` sends the item's terminal
-/// event with [`unstarted_item`] as its error, and returns the outcome it sent. The call fails with
-/// `Cancelled` ([`ItemOutcomes::into_call_result`]). No check lies inside an item, so a started
-/// item never stops part way through a store read or write.
+/// the items that started send their own terminal events. The call evaluates `$cancelled` for each
+/// item that did not start, bound by reference to `$unstarted`, as it joins the items, and after
+/// the join for those it never spawned. `$cancelled` sends the item's terminal event with
+/// [`unstarted_item`] as its error, and returns the outcome it sent. The call fails with
+/// `Cancelled` ([`ItemOutcomes::into_call_result`]). An item may also stop at a check of its own,
+/// between two store reads or writes, as the write or read of a file larger than one fragment does
+/// between its fragments: it then reports `Cancelled`, which makes the call fail with `Cancelled`
+/// too.
 ///
 /// A macro rather than a function because `ObservedTask` records `Location::caller()` and the server
 /// labels its task metrics with it: expanding at the op's own line keeps one label per op, where a
@@ -536,7 +540,7 @@ impl<F: Future> Future for ItemTask<F> {
 #[derive(Default)]
 pub(crate) struct ItemOutcomes {
     failed: usize,
-    /// The items a cancel kept from starting, or stopped at a wait of their own.
+    /// The items a cancel kept from starting, or stopped at a check or wait of their own.
     stopped: usize,
     dominant: Option<StorageError>,
 }

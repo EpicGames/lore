@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use lore::interface::LoreEventCallback;
 use lore::interface::LoreGlobalArgs;
 use lore::storage::get_file::LoreStorageGetFileArgs;
 use lore::storage::get_file::LoreStorageGetFileItem;
@@ -40,13 +41,13 @@ use lore_storage::test_util::ImmutableCall;
 
 /// The leaves of each content here, each [`LEAF`] bytes: one leaf more than a get must write to
 /// resume.
-const LEAVES: usize = lore_storage::options::RESUME_WRITE_MIN_LEN / LEAF + 1;
+pub(crate) const LEAVES: usize = lore_storage::options::RESUME_WRITE_MIN_LEN / LEAF + 1;
 
 /// The size each content here is chunked to, the most a fragment holds. The content is larger than
 /// one fragment holds, so a put stores a fragment list.
-const LEAF: usize = lore_base::types::FRAGMENT_SIZE_THRESHOLD;
+pub(crate) const LEAF: usize = lore_base::types::FRAGMENT_SIZE_THRESHOLD;
 
-fn partition() -> Partition {
+pub(crate) fn partition() -> Partition {
     Partition::from([0xD4; 16])
 }
 
@@ -56,7 +57,7 @@ fn context() -> Context {
 
 /// Content of [`LEAVES`] leaves, leaf `index` made with `seeds[index]`: the index and the seed,
 /// then a fill. Returns the content and the addresses of its leaves in content order.
-fn seeded_content(seeds: &[u8; LEAVES]) -> (Vec<u8>, Vec<Address>) {
+pub(crate) fn seeded_content(seeds: &[u8; LEAVES]) -> (Vec<u8>, Vec<Address>) {
     let mut content = Vec::with_capacity(LEAVES * LEAF);
     for (index, seed) in seeds.iter().enumerate() {
         let start = content.len();
@@ -75,7 +76,7 @@ fn seeded_content(seeds: &[u8; LEAVES]) -> (Vec<u8>, Vec<Address>) {
 }
 
 /// Puts `content` through a handle over `bare`, chunked to [`LEAF`] bytes, returning its address.
-async fn put_content(bare: &Arc<StoreInternal>, content: &[u8]) -> Address {
+pub(crate) async fn put_content(bare: &Arc<StoreInternal>, content: &[u8]) -> Address {
     let handle = handle::register(bare.clone());
     let stored = Arc::new(Mutex::new(Vec::new()));
     let sink = stored.clone();
@@ -112,7 +113,7 @@ async fn put_content(bare: &Arc<StoreInternal>, content: &[u8]) -> Address {
 
 /// A handle over `bare` whose store fails every load of `failing`, with the address of every load
 /// it forwards kept in the returned list.
-fn hooked_handle(
+pub(crate) fn hooked_handle(
     bare: &StoreInternal,
     failing: Option<Address>,
 ) -> (LoreStore, Arc<Mutex<Vec<Address>>>) {
@@ -144,7 +145,7 @@ fn hooked_handle(
 /// The indices of the `leaves` loaded to be written, in order and once each. The walk of the list
 /// loads its first leaf once to learn that the list holds leaves, so that leaf counts only from
 /// its second load.
-fn leaves_loaded(loads: &Mutex<Vec<Address>>, leaves: &[Address]) -> Vec<usize> {
+pub(crate) fn leaves_loaded(loads: &Mutex<Vec<Address>>, leaves: &[Address]) -> Vec<usize> {
     let loads = loads.lock().unwrap();
     (0..leaves.len())
         .filter(|index| {
@@ -155,9 +156,27 @@ fn leaves_loaded(loads: &Mutex<Vec<Address>>, leaves: &[Address]) -> Vec<usize> 
 }
 
 /// Gets `address` into `target` through `handle`, returning the call's status.
-async fn get_into(handle: LoreStore, address: Address, target: &Path) -> i32 {
-    let status = get_file(
-        LoreGlobalArgs::default(),
+pub(crate) async fn get_into(handle: LoreStore, address: Address, target: &Path) -> i32 {
+    let status = get_range_into(handle, address, 0, target, 0, None).await;
+    handle::unregister(handle);
+    status
+}
+
+/// The get of the first `length` bytes of `address` into `target` through `handle`, `0` meaning
+/// the whole content, carrying `token` and reporting to `callback`.
+pub(crate) fn get_range_into(
+    handle: LoreStore,
+    address: Address,
+    length: usize,
+    target: &Path,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    get_file(
+        LoreGlobalArgs {
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
         LoreStorageGetFileArgs {
             handle,
             items: LoreArray::from_vec(vec![LoreStorageGetFileItem {
@@ -165,14 +184,12 @@ async fn get_into(handle: LoreStore, address: Address, target: &Path) -> i32 {
                 partition: partition(),
                 address,
                 path: LoreString::from(target.to_string_lossy().as_ref()),
+                length: length as u64,
                 ..Default::default()
             }]),
         },
-        None,
+        callback,
     )
-    .await;
-    handle::unregister(handle);
-    status
 }
 
 /// Gets the content `key` resolves to into `target` through `handle`, returning the call's status.

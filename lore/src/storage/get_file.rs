@@ -10,6 +10,10 @@
 //! - a file write failure reports its own error, `INTERNAL` where the filesystem gave no code.
 //! - `offset` past the end of the content → `INVALID_ARGUMENTS`, with `path` left untouched.
 //! - otherwise: `read_into_file` writes the reassembled payload.
+//! - a cancel before the next fragment of a multi-fragment write → `CANCELLED`, with `path`
+//!   left untouched and the temporary file removed or, for a range of at least 32 MiB, kept,
+//!   holding what earlier writes and this one wrote, or only what this one wrote after emptying
+//!   a temporary file it cannot resume.
 //!
 //! Ranges: `offset` and `length` select part of the content, `length = 0` meaning "to the
 //! end"; a zeroed pair writes the whole content, as it always did. The file holds exactly the
