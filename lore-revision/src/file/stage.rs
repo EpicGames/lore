@@ -1706,7 +1706,7 @@ pub async fn stage_promoted_moves_of_call(
 /// [`stage_promoted_moves_of_call`] where a staged climb in `state` promoted a move: boxed behind
 /// [`State::holds_promoted_moves`], as only a climb through a directory marked dirty as moved
 /// queues one.
-pub(crate) async fn stage_queued_promoted_moves(
+pub async fn stage_queued_promoted_moves(
     repository: &Arc<RepositoryContext>,
     state: &State,
 ) -> Result<(), StageError> {

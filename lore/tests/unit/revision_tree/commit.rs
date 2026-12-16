@@ -37,7 +37,6 @@ use lore_revision::interface::LoreMetadata;
 use lore_revision::interface::LoreNodeStagedAction;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
-use lore_revision::metadata::BRANCH;
 use lore_revision::metadata::MESSAGE;
 use lore_revision::node::Node;
 use lore_revision::node::NodeBlock;
@@ -61,6 +60,7 @@ use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::load_tree;
 use crate::revision_tree::support::load_tree_at;
 use crate::revision_tree::support::release;
+use crate::revision_tree::support::set_branch;
 
 /// The revision, parents, branch and number of every `RevisionCommitRevision` event in `events`.
 fn commit_revisions(events: &[LoreEvent]) -> Vec<(Hash, [Hash; 2], BranchId, u64)> {
@@ -189,26 +189,6 @@ async fn set_message(handle: LoreRevisionTree, message: &str) {
         status, 0,
         "setting the message must succeed, got {events:?}"
     );
-}
-
-async fn set_branch(handle: LoreRevisionTree, branch: BranchId) {
-    let (sink, callback) = recording_callback();
-    let status = metadata_set(
-        LoreGlobalArgs::default(),
-        LoreRevisionTreeMetadataSetArgs {
-            batch_id: 800,
-            handle,
-            entries: LoreArray::from_vec(vec![LoreRevisionTreeMetadataSetEntry {
-                entry_id: 1,
-                key: LoreString::from_str(BRANCH),
-                value: LoreMetadata::Context(branch),
-            }]),
-        },
-        callback,
-    )
-    .await;
-    let events = take_recorded(&sink);
-    assert_eq!(status, 0, "setting the branch must succeed, got {events:?}");
 }
 
 async fn run_commit(handle: LoreRevisionTree, id: u64) -> (i32, Recorded) {

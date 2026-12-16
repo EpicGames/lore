@@ -7,18 +7,12 @@ use lore::revision_tree::add::LoreRevisionTreeAddArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddEntry;
 use lore::revision_tree::add::add;
 use lore::revision_tree::call::revision_tree_call;
-use lore::revision_tree::commit::LoreRevisionTreeCommitArgs;
-use lore::revision_tree::commit::LoreRevisionTreeCommitOptions;
-use lore::revision_tree::commit::commit;
 use lore::revision_tree::delete::LoreRevisionTreeDeleteArgs;
 use lore::revision_tree::delete::LoreRevisionTreeDeleteEntry;
 use lore::revision_tree::delete::delete;
 use lore::revision_tree::handle as rt_handle;
 use lore::revision_tree::handle::LoreRevisionTree;
 use lore::revision_tree::handle::RevisionTreeInternal;
-use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetArgs;
-use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetEntry;
-use lore::revision_tree::metadata_set::metadata_set;
 use lore::revision_tree::move_node::*;
 use lore_base::error::InvalidArguments;
 use lore_base::error::Oversized;
@@ -30,11 +24,9 @@ use lore_revision::change::FileAction;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
-use lore_revision::interface::LoreMetadata;
 use lore_revision::interface::LoreNodeStagedAction;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
-use lore_revision::metadata::BRANCH;
 use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::node::INVALID_NODE;
 use lore_revision::node::MAX_NODE_NAME_LEN;
@@ -52,9 +44,12 @@ use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::added_nodes;
 use crate::revision_tree::support::batch_outcomes;
 use crate::revision_tree::support::children_of;
+use crate::revision_tree::support::dirty_move;
 use crate::revision_tree::support::fetch_node_info;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::release;
+use crate::revision_tree::support::run_commit;
+use crate::revision_tree::support::set_branch;
 use crate::revision_tree::support::set_mode_bits;
 use crate::revision_tree::support::settle;
 use crate::revision_tree::support::stored_mode;
@@ -205,42 +200,6 @@ async fn run_delete(handle: LoreRevisionTree, node_id: NodeID) {
     )
     .await;
     assert_eq!(status, 0, "deleting the fixture node must succeed");
-}
-
-/// Name the branch a commit publishes on. A handle loaded from the zero revision has
-/// no parent revision to read one from and must be told.
-async fn set_branch(handle: LoreRevisionTree, branch: Context) {
-    let status = metadata_set(
-        LoreGlobalArgs::default(),
-        LoreRevisionTreeMetadataSetArgs {
-            batch_id: 3,
-            handle,
-            entries: LoreArray::from_vec(vec![LoreRevisionTreeMetadataSetEntry {
-                entry_id: 1,
-                key: LoreString::from_str(BRANCH),
-                value: LoreMetadata::Context(branch),
-            }]),
-        },
-        None,
-    )
-    .await;
-    assert_eq!(status, 0, "naming the branch must succeed");
-}
-
-async fn run_commit(handle: LoreRevisionTree, id: u64) {
-    let (sink, callback) = recording_callback();
-    let status = commit(
-        LoreGlobalArgs::default(),
-        LoreRevisionTreeCommitArgs {
-            id,
-            handle,
-            options: LoreRevisionTreeCommitOptions::default(),
-        },
-        callback,
-    )
-    .await;
-    let events = take_recorded(&sink);
-    assert_eq!(status, 0, "committing must succeed, got {events:?}");
 }
 
 /// The common move: a node the loaded revision holds leaves one directory for
@@ -707,12 +666,6 @@ enum StagedInside {
 /// staged move.
 #[tokio::test]
 async fn a_staged_change_inside_a_dirty_moved_directory_stages_its_whole_move() {
-    use lore_revision::node::NodeExtFlags;
-    use lore_revision::node::NodeFlags;
-    use lore_revision::state::Ext;
-    use lore_revision::state::Mark;
-    use lore_revision::state::NameChange;
-
     for (index, inside) in [
         StagedInside::Moved,
         StagedInside::Added,
@@ -732,32 +685,7 @@ async fn a_staged_change_inside_a_dirty_moved_directory_stages_its_whole_move() 
         run_commit(handle, 1).await;
 
         let internal = rt_handle::lookup(handle).expect("the handle must resolve");
-        let execution = lore::call::setup_execution(LoreGlobalArgs::default(), None);
-        let marked = internal.clone();
-        lore_base::runtime::LORE_CONTEXT
-            .scope(execution, async move {
-                let state = marked.state_for_tests();
-                let repository = marked.repository_context.clone();
-                let moved =
-                    Mark::dirty(NodeFlags::DirtyMove, Ext::Set(NodeExtFlags::NoFlags), true);
-                state
-                    .node_move(
-                        repository.clone(),
-                        p,
-                        ROOT_NODE,
-                        NameChange::Rename("r"),
-                        moved,
-                    )
-                    .await
-                    .expect("the dirty move of p");
-                for child in [f1, f2] {
-                    state
-                        .node_mark(&repository, child, moved)
-                        .await
-                        .expect("the dirty move of a child");
-                }
-            })
-            .await;
+        dirty_move(handle, p, "r", &[f1, f2]).await;
 
         match inside {
             StagedInside::Moved => {

@@ -47,6 +47,7 @@ use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
 
 mod flush_and_gc;
+mod revision_tree;
 mod storage;
 mod storage_open;
 

@@ -8,6 +8,10 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lore_base::cancellation::CancellationCheck;
+use lore_base::cancellation::no_cancel;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::Oversized;
 use lore_base::error::SlowDown;
@@ -21,6 +25,7 @@ use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
 use lore_revision::event::revision_tree::LoreRevisionTreeAddCompleteEventData;
 use lore_revision::event::revision_tree::LoreRevisionTreeBatchCompleteEventData;
+use lore_revision::file::stage::stage_queued_promoted_moves;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
@@ -41,6 +46,7 @@ use lore_revision::subtask;
 use lore_storage::hash::hash_string;
 use tokio::task::JoinSet;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -114,6 +120,7 @@ enum AddError {
     InvalidArguments,
     Oversized,
     SlowDown,
+    Cancelled,
 }
 
 impl AddError {
@@ -138,6 +145,20 @@ fn emit_add_complete(entry_id: u64, node_id: NodeID, error_code: LoreErrorCode) 
 /// Emit the `entry_id`-carrying terminal for a failed entry.
 fn emit_add_error(entry_id: u64, error_code: LoreErrorCode) {
     emit_add_complete(entry_id, INVALID_NODE, error_code);
+}
+
+/// Report every entry of the batch cancelled, for a cancel that came before the checks ended, and
+/// fail the call with `Cancelled`, the count on its trace.
+fn cancel_entries(entries: &[LoreRevisionTreeAddEntry]) -> AddError {
+    for entry in entries {
+        emit_add_error(entry.entry_id, EntryFailure::CANCELLED.code());
+    }
+    AddError::from(Cancelled).forward_with(|| {
+        format!(
+            "{} node adds stopped by a cancel before any started",
+            entries.len()
+        )
+    })
 }
 
 /// Emit the terminal for the call as a whole, carrying its `batch_id`.
@@ -326,17 +347,23 @@ impl ChildNames {
     }
 }
 
-/// Every existing child of `parent`, collected in one walk of the sibling chain.
+/// Every existing child of `parent`, collected in one walk of the sibling chain, which stops with
+/// `Cancelled` before the next child once `cancellation` is cancelled.
 async fn child_names(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     parent: NodeID,
+    cancellation: &CancellationCheck,
 ) -> Result<ChildNames, StateError> {
     let mut children =
         StateNodeChildrenIterator::new(state.clone(), context.clone(), parent).await?;
     let mut live = Vec::new();
     let mut deleted = Vec::new();
-    while let Some((node_id, node)) = children.next().await? {
+    loop {
+        cancellation.check()?;
+        let Some((node_id, node)) = children.next().await? else {
+            break;
+        };
         if node.is_staged_delete() {
             deleted.push(DeletedChild {
                 name_hash: node.name_hash,
@@ -365,18 +392,24 @@ fn node_kind_flags(node: &Node) -> NodeFlags {
 
 /// Walk one parent's chain looking for a single name, for the first entry to land
 /// under that parent — the case where snapshotting every child to check one name
-/// would be a loss.
+/// would be a loss. The walk stops with `Cancelled` before the next child once
+/// `cancellation` is cancelled.
 async fn find_name_in_parent(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     parent: NodeID,
     name_hash: u64,
     kind: NodeFlags,
+    cancellation: &CancellationCheck,
 ) -> Result<NameLookup, StateError> {
     let mut children =
         StateNodeChildrenIterator::new(state.clone(), context.clone(), parent).await?;
     let mut restorable = None;
-    while let Some((node_id, node)) = children.next().await? {
+    loop {
+        cancellation.check()?;
+        let Some((node_id, node)) = children.next().await? else {
+            break;
+        };
         if node.name_hash != name_hash {
             continue;
         }
@@ -477,10 +510,14 @@ async fn check_existing_parent(
 /// on, against a snapshot collected in a single chain walk — so a batch filling
 /// one directory walks it once instead of once per entry, while a batch touching
 /// many parents once each never walks at all.
+///
+/// Checks `cancellation` before each entry and before each child of a walk, and at
+/// a cancel reports every entry cancelled and fails with `Cancelled`.
 async fn plan_entries(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     entries: &[LoreRevisionTreeAddEntry],
+    cancellation: &CancellationCheck,
 ) -> Result<Vec<Planned>, AddError> {
     let mut existing: HashMap<NodeID, Option<ChildNames>> = HashMap::new();
     let mut planned: Vec<Planned> = Vec::with_capacity(entries.len());
@@ -488,6 +525,9 @@ async fn plan_entries(
     let mut ids: HashSet<u64> = HashSet::with_capacity(entries.len());
 
     for (index, entry) in entries.iter().enumerate() {
+        if cancellation.check().is_err() {
+            return Err(cancel_entries(entries));
+        }
         let entry_id = entry.entry_id;
         if entry_id != 0 && !ids.insert(entry_id) {
             return Err(reject(entry_id, index, "two entries share one caller id"));
@@ -534,9 +574,12 @@ async fn plan_entries(
                     existing.insert(parent_node_id, None);
                 }
                 ParentProgress::Checked => {
-                    match child_names(state, context, parent_node_id).await {
+                    match child_names(state, context, parent_node_id, cancellation).await {
                         Ok(names) => {
                             existing.insert(parent_node_id, Some(names));
+                        }
+                        Err(error) if error.is_cancelled() => {
+                            return Err(cancel_entries(entries));
                         }
                         Err(error) => {
                             return Err(reject_internal(
@@ -570,8 +613,20 @@ async fn plan_entries(
             let held = if let Some(held) = snapshot_hit {
                 held
             } else {
-                match find_name_in_parent(state, context, parent_node_id, name_hash, flags).await {
+                match find_name_in_parent(
+                    state,
+                    context,
+                    parent_node_id,
+                    name_hash,
+                    flags,
+                    cancellation,
+                )
+                .await
+                {
                     Ok(held) => held,
+                    Err(error) if error.is_cancelled() => {
+                        return Err(cancel_entries(entries));
+                    }
                     Err(error) => {
                         return Err(reject_internal(
                             entry_id,
@@ -719,6 +774,14 @@ fn take_wave(
     wave
 }
 
+/// Report each entry of `wave`, which a cancel kept from starting, cancelled.
+fn cancel_wave(planned: &[Planned], failures: &mut Failures, wave: &[(usize, NodeID)]) {
+    for &(index, _) in wave {
+        emit_add_error(planned[index].entry_id, EntryFailure::CANCELLED.code());
+        failures.note(index, EntryFailure::CANCELLED);
+    }
+}
+
 /// Apply one wave of entries, whose parents all exist by now.
 ///
 /// Entries are grouped by resolved parent and the groups spread round-robin over
@@ -731,12 +794,16 @@ fn take_wave(
 ///
 /// Records each new node in `created` and each failure in `failures`, and returns
 /// how many landed; every entry reports its own outcome either way. Each task holds
-/// a share of the call's claim ([`SharedClaim`]), so none outlives it.
+/// a share of the call's claim ([`SharedClaim`]), so none outlives it. Each task
+/// checks `cancellation` before each entry it starts, and once it is cancelled
+/// starts no more and reports the rest of its entries cancelled; an entry it
+/// started runs to its end.
 async fn apply_wave(
     args: &Arc<LoreRevisionTreeAddArgs>,
     planned: &Arc<Vec<Planned>>,
     claim: &SharedClaim,
     context: &Arc<RepositoryContext>,
+    cancellation: &CancellationCheck,
     wave: Vec<(usize, NodeID)>,
     (created, failures): (&mut [NodeID], &mut Failures),
 ) -> usize {
@@ -761,6 +828,7 @@ async fn apply_wave(
         let planned = planned.clone();
         let claim = claim.clone();
         let context = context.clone();
+        let cancellation = cancellation.clone();
         lore_spawn!(
             tasks,
             subtask!(async move {
@@ -770,9 +838,16 @@ async fn apply_wave(
                 // Read from the claim's cell once, not at each entry.
                 let state: &State = claim.state();
                 let mut outcomes = Vec::with_capacity(capacity);
+                let mut stopped = false;
                 for (parent, group) in bucket {
                     for index in group {
                         let item = planned[index];
+                        stopped = stopped || cancellation.check().is_err();
+                        if stopped {
+                            emit_add_error(item.entry_id, EntryFailure::CANCELLED.code());
+                            outcomes.push((index, Err(EntryFailure::CANCELLED)));
+                            continue;
+                        }
                         let name = entry_name(&args, item.entry_index);
                         let outcome = match item.restore {
                             Some(node_id) => {
@@ -837,17 +912,27 @@ async fn apply_wave(
 /// child from running before the parent it names exists. A batch that parents
 /// entirely onto existing nodes is one wave. An entry whose parent failed is
 /// reported with its parent's code and skipped rather than attempted against a
-/// parent that was never created. A call with an entry that failed reports
-/// `SLOW_DOWN` where every failure was a `SlowDown` of the State, `INTERNAL`
-/// otherwise.
+/// parent that was never created. A call with an entry that failed other than by
+/// a cancel reports `SLOW_DOWN` where every such failure was a `SlowDown` of the
+/// State, `INTERNAL` otherwise.
 ///
 /// The plan is shared with the wave tasks rather than handed out piecewise, so
 /// nothing an entry carries is moved or copied per wave: a wave is a list of
 /// indices.
+///
+/// Checks `cancellation` before each level, and the wave tasks before each entry.
+/// At a cancel no further entry starts: each entry that did not start is reported
+/// cancelled, as is each entry below one. The call then stages the moves queued on
+/// the tree, by its entries' climbs or another call's. This takes no cancel and is
+/// bounded by the wait for the moves permit, the directories queued and the nodes
+/// below them. The call fails with `Cancelled`, with `Internal` where the staging
+/// failed and no entry failed otherwise, or with the call's error for an entry that
+/// failed otherwise, `SlowDown` or `Internal`.
 async fn apply_plan(
     args: Arc<LoreRevisionTreeAddArgs>,
     claim: SharedClaim,
     context: Arc<RepositoryContext>,
+    cancellation: &CancellationCheck,
     planned: Vec<Planned>,
 ) -> Result<(), AddError> {
     let total = planned.len();
@@ -857,7 +942,14 @@ async fn apply_plan(
     let mut failures = Failures::new(total);
     let mut applied = 0usize;
 
-    for level in &levels {
+    for (depth, level) in levels.iter().enumerate() {
+        if cancellation.check().is_err() {
+            for level in &levels[depth..] {
+                let wave = take_wave(&planned, &created, &mut failures, level);
+                cancel_wave(&planned, &mut failures, &wave);
+            }
+            break;
+        }
         let wave = take_wave(&planned, &created, &mut failures, level);
         if !wave.is_empty() {
             applied += apply_wave(
@@ -865,31 +957,32 @@ async fn apply_plan(
                 &planned,
                 &claim,
                 &context,
+                cancellation,
                 wave,
                 (&mut created, &mut failures),
             )
             .await;
         }
     }
-    let state: &State = claim.state();
-    let drained = if state.holds_promoted_moves() {
-        Box::pin(lore_revision::file::stage::stage_promoted_moves_of_call(
-            &context, state, None,
-        ))
-        .await
-        .map(drop)
-    } else {
-        Ok(())
-    };
+    let drained = {
+        let _no_cancel = no_cancel();
+        stage_queued_promoted_moves(&context, claim.state()).await
+    }
+    .map_err(|error| {
+        AddError::internal_with_context(error, "stage the moves of directories the adds were in")
+    });
     if applied < total {
         let failed = total - applied;
+        if failures.strongest == EntryFailure::CANCELLED {
+            drained?;
+            return Err(AddError::from(Cancelled))
+                .forward_with(|| format!("{failed}/{total} node adds stopped by a cancel"));
+        }
         return Err(failures
             .strongest
             .call_error(&format!("{failed}/{total} node adds failed")));
     }
-    drained.map_err(|error| {
-        AddError::internal_with_context(error, "stage the moves of directories the adds were in")
-    })
+    drained
 }
 
 /// Add a batch of nodes to the tree.
@@ -937,10 +1030,10 @@ async fn apply_plan(
 /// the State's own code and the call with `INTERNAL`. An entry the tree gave up on
 /// under load, heavy concurrent change or a store asking it to slow down, reports
 /// `SLOW_DOWN`, in its checks or after, which a caller can retry, and so does the
-/// batch where nothing failed otherwise. An entry parented onto a failed entry
-/// reports that entry's code. Either may leave part of the batch created: nothing
-/// is rolled back, the handle stays usable, and no revision is published until
-/// `commit`.
+/// batch where nothing failed otherwise, cancelled entries aside. An entry
+/// parented onto a failed entry reports that entry's code. Either may leave part
+/// of the batch created: nothing is rolled back, the handle stays usable, and no
+/// revision is published until `commit`.
 ///
 /// Entries are created a depth level at a time — everything parented onto a node
 /// that already exists, then everything parented onto those, and so on — and
@@ -955,6 +1048,16 @@ async fn apply_plan(
 /// Concurrency across parents covers initializing and publishing a node, not
 /// allocating its slot: slot allocation is serialized per loaded tree, so a
 /// large batch allocates one node at a time however its parents are spread.
+///
+/// A cancel stops the call while it waits for a commit on the handle, before it checks the next
+/// entry or the next child of a parent it reads, and before the next level or entry it would start.
+/// Stopped while it waits for the commit or checks the entries, it reports every entry cancelled
+/// and leaves the tree untouched. Stopped after the checks, it waits for the entries it started,
+/// which run to their end and report their own outcome, reports each other entry cancelled, or
+/// failed as its parent entry where that failed, and stages the moves queued on the tree, which
+/// takes no cancel. It fails with `Cancelled`, with `Internal` where that staging failed and no
+/// entry failed otherwise, or with the call's error for an entry that failed otherwise, `SlowDown`
+/// or `Internal`.
 pub fn add(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeAddArgs,
@@ -974,9 +1077,18 @@ async fn add_batch(
         return Ok(());
     }
     let context = internal.repository_context.clone();
-    let claim = internal.claim_shared().await;
-    let planned = plan_entries(claim.state(), &context, args.entries.as_slice()).await?;
-    apply_plan(args.clone(), claim, context, planned).await
+    let Ok(claim) = unless_cancelled(internal.claim_shared()).await else {
+        return Err(cancel_entries(args.entries.as_slice()));
+    };
+    let cancellation = CancellationCheck::current();
+    let planned = plan_entries(
+        claim.state(),
+        &context,
+        args.entries.as_slice(),
+        &cancellation,
+    )
+    .await?;
+    apply_plan(args.clone(), claim, context, &cancellation, planned).await
 }
 
 async fn add_impl(
@@ -985,7 +1097,7 @@ async fn add_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -1000,6 +1112,6 @@ async fn add_impl(
             emit_batch_complete(call_id, LoreErrorCode::of(&result));
             result
         },
-    )
+    ))
     .await
 }

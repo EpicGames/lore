@@ -185,12 +185,13 @@ fn a_state_failure_fails_an_entry_with_its_own_code() {
 }
 
 /// Two failures of one entry, from two tasks or two nodes of its subtree, merge to the stronger in
-/// either order: any failure other than a `SlowDown` outranks one, which outranks none, and of two
-/// of one rank the first is kept. The failure takes a byte.
+/// either order: any failure other than a `SlowDown` outranks one, which outranks a cancel, which
+/// outranks none, and of two of one rank the first is kept. The failure takes a byte.
 #[test]
 fn an_entry_failing_twice_keeps_the_stronger_failure() {
     let ranked = [
         EntryFailure::NONE,
+        EntryFailure::CANCELLED,
         EntryFailure::SLOWED_DOWN,
         EntryFailure::INTERNAL,
     ];
@@ -219,6 +220,8 @@ fn an_entry_failing_twice_keeps_the_stronger_failure() {
         "the first of a rank"
     );
     assert!(not_found.outranks(EntryFailure::SLOWED_DOWN));
+    assert!(not_found.outranks(EntryFailure::CANCELLED));
+    assert_eq!(EntryFailure::CANCELLED.code(), LoreErrorCode::Cancelled);
     assert!(!not_found.outranks(refused));
 
     assert_eq!(std::mem::size_of::<EntryFailure>(), 1);

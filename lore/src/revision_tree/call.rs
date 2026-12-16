@@ -14,6 +14,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
 
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::SlowDown;
 use lore_base::runtime::LORE_CONTEXT;
@@ -130,9 +131,10 @@ where
 }
 
 /// How an entry of a revision-tree verb failed: the code of its strongest failure, kept as the
-/// `u8` exit status the CLI reports it as, `Internal` as 255. Failures rank weakest first: none,
-/// the State answering `SlowDown`, which a caller can retry, then any other; of two of one rank the
-/// first is kept. One byte, so a verb keeping one per entry keeps a byte per entry.
+/// `u8` exit status the CLI reports it as, `Internal` as 255. Failures rank weakest first: none, a
+/// cancel that kept the entry from starting, the State answering `SlowDown`, which a caller can
+/// retry, then any other; of two of one rank the first is kept. One byte, so a verb keeping one per
+/// entry keeps a byte per entry.
 #[lore_macro::test_pub]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EntryFailure(u8);
@@ -145,6 +147,9 @@ impl EntryFailure {
     /// to slow down.
     #[lore_macro::test_pub]
     pub(crate) const SLOWED_DOWN: Self = Self::from_code(SlowDown::FFI_CODE);
+    /// A cancel of the call kept the entry from starting.
+    #[lore_macro::test_pub]
+    pub(crate) const CANCELLED: Self = Self::from_code(Cancelled::FFI_CODE);
     /// A failure whose error is not known, such as that of a task that died.
     #[lore_macro::test_pub]
     pub(crate) const INTERNAL: Self = Self::from_code(lore_error_set::Internal::FFI_CODE);
@@ -160,12 +165,13 @@ impl EntryFailure {
         Self::from_code(error.ffi_code())
     }
 
-    /// The failure's rank: 0 for none, 1 for a `SlowDown` and 2 for any other.
+    /// The failure's rank: 0 for none, 1 for a cancel, 2 for a `SlowDown` and 3 for any other.
     const fn rank(self) -> u8 {
         match self {
             Self::NONE => 0,
-            Self::SLOWED_DOWN => 1,
-            _ => 2,
+            Self::CANCELLED => 1,
+            Self::SLOWED_DOWN => 2,
+            _ => 3,
         }
     }
 
@@ -197,7 +203,8 @@ impl EntryFailure {
     }
 
     /// The error of a call whose entries failed, the strongest of their failures `self`, with
-    /// `context`: `SlowDown` where each one slowed, `Internal` otherwise.
+    /// `context`: `SlowDown` where `self` is [`Self::SLOWED_DOWN`], which it is where every failure
+    /// other than a cancel slowed; `Internal` otherwise.
     #[lore_macro::test_pub]
     #[track_caller]
     pub(crate) fn call_error<E: ErrorSet + SupportsInternalError>(self, context: &str) -> E {

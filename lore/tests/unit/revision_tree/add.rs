@@ -784,8 +784,9 @@ async fn add_reports_the_batch_terminal_on_success_and_rejection() {
 
 /// A batch's failures hold nothing per entry until one fails, so a batch that fails nothing
 /// allocates nothing for them. An entry whose parent entry created no node fails as the parent
-/// did: as noted, or `Internal` where the parent reported nothing, as the entries of an apply task
-/// that died. The call reports the strongest failure noted, and a task lost counts as `Internal`.
+/// did: as noted, a cancel included, or `Internal` where the parent reported nothing, as the
+/// entries of an apply task that died. The call reports the strongest failure noted, any failure
+/// winning over a cancel, and a task lost counts as `Internal`.
 #[test]
 fn an_entry_below_a_failed_entry_fails_as_its_parent_did() {
     let mut failures = Failures::new(4);
@@ -815,6 +816,22 @@ fn an_entry_below_a_failed_entry_fails_as_its_parent_did() {
 
     failures.note(3, EntryFailure::INTERNAL);
     assert_eq!(failures.strongest, EntryFailure::INTERNAL);
+
+    let mut cancelled = Failures::new(3);
+    cancelled.note(0, EntryFailure::CANCELLED);
+    cancelled.note(1, cancelled.of(0));
+    assert_eq!(
+        cancelled.of(1),
+        EntryFailure::CANCELLED,
+        "a child of a cancelled entry"
+    );
+    assert_eq!(cancelled.strongest, EntryFailure::CANCELLED);
+    cancelled.note(2, EntryFailure::SLOWED_DOWN);
+    assert_eq!(
+        cancelled.strongest,
+        EntryFailure::SLOWED_DOWN,
+        "a failure wins over a cancel"
+    );
 
     let mut lost = Failures::new(2);
     lost.note(0, EntryFailure::SLOWED_DOWN);

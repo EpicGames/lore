@@ -7,26 +7,44 @@
 use std::sync::Arc;
 
 use lore::interface::LoreGlobalArgs;
+use lore::revision_tree::commit::LoreRevisionTreeCommitArgs;
+use lore::revision_tree::commit::LoreRevisionTreeCommitOptions;
+use lore::revision_tree::commit::commit;
 use lore::revision_tree::handle as rt_handle;
 use lore::revision_tree::handle::LoreRevisionTree;
 use lore::revision_tree::list_children::LoreRevisionTreeListChildrenArgs;
 use lore::revision_tree::list_children::list_children;
 use lore::revision_tree::load::LoreRevisionTreeLoadArgs;
 use lore::revision_tree::load::load;
+use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetArgs;
+use lore::revision_tree::metadata_set::LoreRevisionTreeMetadataSetEntry;
+use lore::revision_tree::metadata_set::metadata_set;
 use lore::revision_tree::node_info::LoreRevisionTreeNodeInfoArgs;
 use lore::revision_tree::node_info::node_info;
 use lore::storage::handle as storage_handle;
 use lore::storage::handle::LoreStore;
 use lore::storage::store::in_memory_for_tests;
+use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
+use lore_revision::event::revision_tree::LoreRevisionTreeChildEventData;
 use lore_revision::event::revision_tree::LoreRevisionTreeNodeInfoEventData;
+use lore_revision::interface::LoreArray;
+use lore_revision::interface::LoreMetadata;
+use lore_revision::interface::LoreString;
+use lore_revision::metadata::BRANCH;
 use lore_revision::node::Node;
 use lore_revision::node::NodeBlock;
+use lore_revision::node::NodeExtFlags;
+use lore_revision::node::NodeFlags;
 use lore_revision::node::NodeID;
+use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::state::Ext;
+use lore_revision::state::Mark;
+use lore_revision::state::NameChange;
 use lore_revision::state::State;
 
 use crate::call::test_support::Recorded;
@@ -178,6 +196,18 @@ pub(crate) async fn stored_mode(handle: LoreRevisionTree, node_id: NodeID) -> u1
 
 /// Every child the listing reports for `parent`, as `(node_id, staged_action)`.
 pub(crate) async fn children_of(handle: LoreRevisionTree, parent: NodeID) -> Vec<(NodeID, u32)> {
+    listed_children(handle, parent)
+        .await
+        .into_iter()
+        .map(|child| (child.node_id, child.staged_action))
+        .collect()
+}
+
+/// Every record the listing reports for the children of `parent`.
+pub(crate) async fn listed_children(
+    handle: LoreRevisionTree,
+    parent: NodeID,
+) -> Vec<LoreRevisionTreeChildEventData> {
     let (events, callback) = recording_callback();
     let status = list_children(
         LoreGlobalArgs::default(),
@@ -193,10 +223,85 @@ pub(crate) async fn children_of(handle: LoreRevisionTree, parent: NodeID) -> Vec
     take_recorded(&events)
         .iter()
         .filter_map(|event| match event {
-            LoreEvent::RevisionTreeChild(data) => Some((data.node_id, data.staged_action)),
+            LoreEvent::RevisionTreeChild(data) => Some(data.clone()),
             _ => None,
         })
         .collect()
+}
+
+/// Names `branch` as the branch `handle` commits to, asserting that it is named. A handle loaded
+/// from the zero revision has no parent revision to read one from and must be told.
+pub(crate) async fn set_branch(handle: LoreRevisionTree, branch: Context) {
+    let (sink, callback) = recording_callback();
+    let status = metadata_set(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeMetadataSetArgs {
+            batch_id: 800,
+            handle,
+            entries: LoreArray::from_vec(vec![LoreRevisionTreeMetadataSetEntry {
+                entry_id: 1,
+                key: LoreString::from_str(BRANCH),
+                value: LoreMetadata::Context(branch),
+            }]),
+        },
+        callback,
+    )
+    .await;
+    let events = take_recorded(&sink);
+    assert_eq!(status, 0, "setting the branch must succeed, got {events:?}");
+}
+
+/// Commits `handle` as the call `id`, asserting that the commit succeeds.
+pub(crate) async fn run_commit(handle: LoreRevisionTree, id: u64) {
+    let (sink, callback) = recording_callback();
+    let status = commit(
+        LoreGlobalArgs::default(),
+        LoreRevisionTreeCommitArgs {
+            id,
+            handle,
+            options: LoreRevisionTreeCommitOptions::default(),
+        },
+        callback,
+    )
+    .await;
+    let events = take_recorded(&sink);
+    assert_eq!(status, 0, "committing must succeed, got {events:?}");
+}
+
+/// Moves `directory` under the root, renamed `name`, with `children`, the nodes below it, as a
+/// scan marks a move it finds in a working tree: each is marked dirty-moved, none staged.
+pub(crate) async fn dirty_move(
+    handle: LoreRevisionTree,
+    directory: NodeID,
+    name: &str,
+    children: &[NodeID],
+) {
+    let (state, repository) = handle_state(handle);
+    lore_base::runtime::LORE_CONTEXT
+        .scope(
+            lore::call::setup_execution(LoreGlobalArgs::default(), None),
+            async move {
+                let moved =
+                    Mark::dirty(NodeFlags::DirtyMove, Ext::Set(NodeExtFlags::NoFlags), true);
+                state
+                    .node_move(
+                        repository.clone(),
+                        directory,
+                        ROOT_NODE,
+                        NameChange::Rename(name),
+                        moved,
+                    )
+                    .await
+                    .expect("the dirty move of the directory");
+                for &child in children {
+                    state
+                        .node_mark(&repository, child, moved)
+                        .await
+                        .expect("the dirty move of a child");
+                }
+            },
+        )
+        .await;
 }
 
 /// The record `node_info` reports for `node_id`.
