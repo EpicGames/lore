@@ -913,6 +913,13 @@ pub struct RepositoryContextCreationArgs {
     pub filesystem_provider: Option<Arc<dyn FilesystemProvider>>,
 }
 
+/// Stops the flush [`RepositoryContext::try_spawn_post_command_flush`] spawns, once armed, before
+/// it flushes anything, whichever task or thread spawned it. Process-wide, so a test that arms it
+/// runs in a binary of its own.
+#[cfg(feature = "test-util")]
+pub static POST_COMMAND_FLUSH: std::sync::LazyLock<crate::test_util::ArmedPause> =
+    std::sync::LazyLock::new(crate::test_util::ArmedPause::default);
+
 impl RepositoryContext {
     pub fn new(create_args: RepositoryContextCreationArgs) -> Self {
         Self::new_with_state(
@@ -1414,6 +1421,8 @@ impl RepositoryContext {
                 as Arc<dyn std::any::Any + Send + Sync>,
             || {
                 lore_spawn_guarded!(async move {
+                    #[cfg(feature = "test-util")]
+                    POST_COMMAND_FLUSH.pass().await;
                     let durable = options.sync_data;
                     // A flag, so that the flush's result is not held across the write-back.
                     let flushed = lore_storage::flush_stores(
@@ -6022,7 +6031,8 @@ pub fn repository_remote(repository_path: impl AsRef<str>) -> Result<String, Rep
 }
 
 /// Run a full eviction and compaction pass over the repository's store with the caps it
-/// collects to, with the whole index loaded for eviction.
+/// collects to, with the whole index loaded for eviction. Fails with `Cancelled` where the cancel
+/// of the call stopped the pass before its end.
 pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryError> {
     let dot_path = repository.dot_dir_path()?;
     let config_path = dot_path.join(CONFIG);
@@ -6056,9 +6066,8 @@ pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryErro
         sync_data,
         gc_event_sink(),
     )
-    .await;
-
-    Ok(())
+    .await
+    .forward_any::<RepositoryError>("collecting garbage in the repository's store")
 }
 
 // TODO(vri): Upgrade and return connection

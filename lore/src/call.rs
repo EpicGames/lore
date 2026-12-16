@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use futures::FutureExt;
 use futures::future::Either;
+use lore_base::cancellation::unless_cancelled;
 use lore_base::env::CallEnvironment;
+use lore_base::error::Cancelled;
 use lore_base::error::RepositoryNotFound;
 use lore_base::error::ServiceUnavailable;
 use lore_base::error::WouldBlock;
@@ -84,6 +86,11 @@ pub(crate) enum NoBlockError {
 /// The detail a call made with `no_block` completes with where opening the instance would wait.
 fn would_block() -> LoreErrorDetail {
     LoreErrorDetail::from_error(&NoBlockError::from(WouldBlock))
+}
+
+/// The detail a call completes with where it is cancelled before it opens the instance.
+fn cancelled_before_open(cancelled: Cancelled) -> LoreErrorDetail {
+    LoreErrorDetail::from_error(&RepositoryError::from(cancelled))
 }
 
 /// An open prepared up to the step where it takes the lock of the immutable store it opens.
@@ -289,7 +296,8 @@ where
 ///
 /// With `no_block` the token is taken without waiting, and with stores on disk the instance is then
 /// opened through [`open_without_waiting`]. The call completes with `WouldBlock` where the token or
-/// the immutable store is busy, releasing the token before it completes.
+/// the immutable store is busy, releasing the token before it completes. Without `no_block`, a call
+/// cancelled while it waits for the token completes with `Cancelled`.
 pub async fn repository_call_write<Arg, T, F, Fut, ResT, ErrT>(
     globals: LoreGlobalArgs,
     callback: LoreEventCallback,
@@ -317,7 +325,15 @@ where
                     None => return execution_context().dispatcher.complete(would_block()).await,
                 }
             } else {
-                RepositoryWriteToken::acquire(&repository_path).await
+                match unless_cancelled(RepositoryWriteToken::acquire(&repository_path)).await {
+                    Ok(token) => token,
+                    Err(cancelled) => {
+                        return execution_context()
+                            .dispatcher
+                            .complete(cancelled_before_open(cancelled))
+                            .await;
+                    }
+                }
             };
             let context_token = token.share();
 

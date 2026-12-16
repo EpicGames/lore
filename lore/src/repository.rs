@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime_flush_guarded;
+use lore_base::runtime::runtime_flush_guarded_unless_cancelled;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
@@ -38,6 +38,7 @@ use lore_revision::util;
 use lore_revision::util::config::SaveableConfig;
 use lore_revision::util::path::RelativePath;
 
+use crate::call::armed;
 use crate::call::missing_repository;
 use crate::call::no_repository_call;
 use crate::call::open_without_waiting;
@@ -904,20 +905,26 @@ pub fn flush(
     dispatch_call(globals, args, callback, flush_local)
 }
 
-async fn flush_local(
+fn flush_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryFlushArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     // For now we just ensure there are no outstanding tasks globally
-    no_repository_call(globals, callback, args, flush, move |_args| {
-        // TODO(mjansson): Make this more granular and only flush tasks for given repository
-        async move {
-            runtime_flush_guarded().await;
-            Ok::<(), RepositoryError>(())
-        }
-    })
-    .await
+    armed(no_repository_call(
+        globals,
+        callback,
+        args,
+        flush,
+        move |_args| {
+            // TODO(mjansson): Make this more granular and only flush tasks for given repository
+            async move {
+                runtime_flush_guarded_unless_cancelled()
+                    .await
+                    .map_err(RepositoryError::from)
+            }
+        },
+    ))
 }
 
 /// Arguments for running garbage collection on the local repository store.
@@ -952,22 +959,21 @@ pub fn gc(
 /// Runs a single full GC pass. `repository gc` always runs a full pass, so it
 /// forces `globals.no_gc = 1` to suppress the automatic incremental tasks (which
 /// would otherwise race the full pass), then runs the pass explicitly.
-async fn gc_local(
+fn gc_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryGcArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     let mut globals = globals;
     globals.no_gc = 1;
 
-    repository_call_write(
+    armed(repository_call_write(
         globals,
         callback,
         args,
         gc,
         move |repository, _token, _args| lore_revision::repository::gc(repository),
-    )
-    .await
+    ))
 }
 
 /// Arguments for listing all repositories available at a remote URL.

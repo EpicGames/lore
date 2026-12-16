@@ -2,19 +2,21 @@
 // SPDX-License-Identifier: MIT
 //! `lore_storage_flush` — flush pending writes through the open handle.
 //!
-//! The stores flush through [`flush_stores`]. In-memory stores satisfy the trait with a no-op
-//! implementation, so the same path serves both backends — the in-memory case completes
-//! successfully without touching disk.
+//! The immutable store flushes first, then the mutable store, whose values name content the
+//! immutable store indexes. In-memory stores satisfy the trait with a no-op implementation, so the
+//! same path serves both backends — the in-memory case completes successfully without touching
+//! disk.
 //!
 //! The flush options come from `globals.sync_data` and `globals.fast_flush`, as the close-time
 //! flush's do.
 
+use lore_base::cancellation::check_cancelled;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_revision::lore::execution_context;
 use lore_storage::StorageError;
-use lore_storage::flush_stores;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -50,13 +52,13 @@ pub fn flush(
     dispatch_call(globals, args, callback, flush_local)
 }
 
-async fn flush_local(
+fn flush_local(
     globals: LoreGlobalArgs,
     args: LoreStorageFlushArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     let handle = args.handle;
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -64,14 +66,20 @@ async fn flush_local(
         flush,
         async move |store, _args| {
             let options = execution_context().globals().flush_options();
-            flush_stores(
-                store.immutable.clone(),
-                Some(store.mutable.clone()),
-                options,
-            )
-            .await
-            .forward::<StorageError>("flushing the storage handle's stores")
+            check_cancelled()?;
+            store
+                .immutable
+                .clone()
+                .flush(options)
+                .await
+                .forward::<StorageError>("flushing the storage handle's immutable store")?;
+            check_cancelled()?;
+            store
+                .mutable
+                .clone()
+                .flush(options)
+                .await
+                .forward::<StorageError>("flushing the storage handle's mutable store")
         },
-    )
-    .await
+    ))
 }

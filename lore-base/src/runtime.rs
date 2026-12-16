@@ -1608,6 +1608,28 @@ pub async fn runtime_flush_guarded() {
     }
 }
 
+/// Awaits all guarded tasks to completion, as [`runtime_flush_guarded`] does, unless the call the
+/// current task serves is cancelled first. At a cancel the tasks it has not joined go back to the
+/// guarded set in one guarded task that joins them, so they run to their end, and shutdown and a
+/// later flush wait for them.
+///
+/// # Errors
+///
+/// `Cancelled` at a cancel.
+pub async fn runtime_flush_guarded_unless_cancelled() -> Result<(), crate::error::Cancelled> {
+    let Some(guarded) = RUNTIME_GUARD.get() else {
+        return Ok(());
+    };
+    let mut tasks = std::mem::take(&mut *guarded.lock());
+    let joined =
+        crate::cancellation::unless_cancelled(async { while tasks.join_next().await.is_some() {} })
+            .await;
+    if joined.is_err() && !tasks.is_empty() {
+        runtime_spawn_guarded(async move { while tasks.join_next().await.is_some() {} });
+    }
+    joined
+}
+
 /// Drives `future` to completion from a synchronous caller, wherever that caller
 /// runs, and gives up after `wait_timeout` instead of hanging. Returns whether it
 /// completed.

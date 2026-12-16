@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::gc_event::GcEventSinkRef;
 use crate::immutable_store::ImmutableStore;
+use crate::immutable_store::StoreError;
 use crate::local::immutable_store::ImmutableStoreCreateOptions;
 
 /// Apply the limits of `options` to `store` and run its background incremental evictor and
@@ -166,21 +167,31 @@ pub async fn compactor(
 }
 
 /// Run eviction, then compaction, in a single pass, so that compaction reclaims the payloads of the
-/// entries eviction removes.
+/// entries eviction removes. Compaction runs after a failed eviction. A failed compaction step is
+/// logged and ends the compaction; a later pass takes up the work left.
+///
+/// # Errors
+///
+/// `Cancelled` alone, where the cancel of the call the pass runs for stopped it before its end. A
+/// compaction step that fails as the cancel stops it ends the compaction as a failed step does.
 pub async fn gc(
     store: Arc<dyn ImmutableStore>,
     max_size: usize,
     max_capacity: usize,
     sync_data: bool,
     sink: Option<GcEventSinkRef>,
-) {
+) -> Result<(), StoreError> {
     #[cfg(feature = "test-util")]
     let _task = crate::test_util::store_task(crate::test_util::StoreTask::GcPass);
     if max_capacity > 0 {
-        let _ = store
+        if let Err(err) = store
             .clone()
             .evict(max_capacity, sync_data, sink.clone())
-            .await;
+            .await
+            && err.is_cancelled()
+        {
+            return Err(err);
+        }
         lore_base::lore_debug!("Store evictor done");
     }
 
@@ -203,6 +214,7 @@ pub async fn gc(
                     lore_base::lore_debug!("Store compactor finished");
                     break;
                 }
+                Err(err) if err.is_cancelled() => return Err(err),
                 Err(err) => {
                     lore_base::lore_warn!("Store compactor failed: {err}");
                     break;
@@ -211,6 +223,7 @@ pub async fn gc(
         }
         lore_base::lore_debug!("Store compactor done");
     }
+    Ok(())
 }
 
 /// Per-store running totals, collected purely as a byproduct of LOADING data from
@@ -391,7 +404,7 @@ impl GcCounters {
         // long-running process.
         let sink = crate::gc_event::current_gc_event_sink();
         drop(lore_base::lore_spawn_nocontext!(async move {
-            gc(store, max_size, max_capacity, sync_data, sink).await;
+            let _ = gc(store, max_size, max_capacity, sync_data, sink).await;
         }));
     }
 }

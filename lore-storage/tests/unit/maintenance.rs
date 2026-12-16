@@ -80,7 +80,9 @@ async fn gc_compaction_reduces_fragment_count() {
 
     // Run gc with a very small max_size to trigger compaction, and small capacity
     // for eviction (1 byte to force eviction).
-    gc(store.clone(), 1, 1, false, None).await;
+    gc(store.clone(), 1, 1, false, None)
+        .await
+        .expect("the pass");
 
     let count_after = store.clone().fragment_count().await;
 
@@ -93,7 +95,7 @@ async fn gc_compaction_reduces_fragment_count() {
 #[tokio::test]
 async fn gc_skips_compaction_when_max_size_zero() {
     let store = create_test_store(None).await;
-    gc(store, 0, 0, false, None).await;
+    gc(store, 0, 0, false, None).await.expect("the pass");
 }
 
 /// With local-fragment protection on, an aggressive size/capacity GC pass must
@@ -138,7 +140,9 @@ async fn gc_protects_non_durable_fragment() {
         .unwrap();
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
-    gc(store.clone(), 1, 1, false, None).await;
+    gc(store.clone(), 1, 1, false, None)
+        .await
+        .expect("the pass");
 
     let (_frag, payload) = store
         .clone()
@@ -194,7 +198,9 @@ async fn fragments_survive_a_stopped_gc_pass() {
     };
     tokio::task::yield_now().await;
     store.clone().stop_gc(true).await;
-    pass.await.unwrap();
+    pass.await
+        .unwrap()
+        .expect("a stopped pass reports no failure");
 
     for (address, size) in stored {
         let (_fragment, payload) = store
@@ -241,7 +247,9 @@ async fn gc_runs_eviction_only() {
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     // max_size=0 skips compaction, max_capacity=1 triggers eviction
-    gc(store.clone(), 0, 1, false, None).await;
+    gc(store.clone(), 0, 1, false, None)
+        .await
+        .expect("the pass");
 
     let count = store.clone().fragment_count().await.unwrap_or(0);
     assert!(
@@ -1010,7 +1018,9 @@ async fn gc_evicts_before_it_compacts() {
     }
     let sink = Arc::new(OrderSink::default());
 
-    gc(store.clone(), 1, 1, false, Some(sink.clone())).await;
+    gc(store.clone(), 1, 1, false, Some(sink.clone()))
+        .await
+        .expect("the pass");
 
     let events = sink.events.lock().unwrap();
     assert_eq!(events.first(), Some(&"eviction"));

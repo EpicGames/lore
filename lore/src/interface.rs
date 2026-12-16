@@ -5272,7 +5272,10 @@ pub type LoreRepositoryFlushArgs = crate::repository::LoreRepositoryFlushArgs;
 
 /// Flush pending repository state to persistent storage.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for the library's outstanding tasks.
+/// Those tasks run to their end without it, and a later `lore_repository_flush` and
+/// `lore_shutdown` wait for them. A cancel changes nothing a later call can observe.
 ///
 /// # Events
 ///
@@ -5298,7 +5301,10 @@ pub extern "C" fn lore_repository_flush(
 
 /// Asynchronous version of `lore_repository_flush`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for the library's outstanding tasks.
+/// Those tasks run to their end without it, and a later `lore_repository_flush` and
+/// `lore_shutdown` wait for them. A cancel changes nothing a later call can observe.
 ///
 /// # Events
 ///
@@ -5326,7 +5332,25 @@ pub type LoreRepositoryGcArgs = crate::repository::LoreRepositoryGcArgs;
 
 /// Run garbage collection to reclaim unreferenced storage in the repository.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, for the connection to the remote to be established as it opens the instance, and for a
+/// collection in flight, the library's own or another call's, to end its eviction or its step of
+/// compaction. It also stops before eviction, before each group of the store it evicts, before each
+/// step of compaction, and in each group it compacts before it sizes each bucket and before it
+/// evicts each bucket, after the group's eviction, and before each packfile it rewrites. The
+/// eviction done so far is written, or left to the library's delayed writes, and a packfile being
+/// rewritten is rewritten to its end first. These, an upgrade the open makes of a local store an
+/// earlier release created, the load of the store's index before eviction, and the measuring of
+/// the store at the start of compaction bound the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// A later `lore_repository_gc` resumes compaction at the step the call stopped in. Each
+/// `LORE_EVENT_EVICTION_BEGIN` and `LORE_EVENT_COMPACTION_BEGIN` the call sent is followed by its
+/// `LORE_EVENT_EVICTION_END` or `LORE_EVENT_COMPACTION_END`. A call whose collection ends as the
+/// cancel arrives, or whose step of compaction fails as the cancel stops it, completes with the
+/// status it has without the cancel. Collection the library runs by itself, periodically or after a
+/// call loads the store, is not stopped. The stores stay consistent and usable, as a process that
+/// dies at that point leaves them.
 ///
 /// # Events
 ///
@@ -5352,7 +5376,25 @@ pub extern "C" fn lore_repository_gc(
 
 /// Asynchronous version of `lore_repository_gc`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, for the connection to the remote to be established as it opens the instance, and for a
+/// collection in flight, the library's own or another call's, to end its eviction or its step of
+/// compaction. It also stops before eviction, before each group of the store it evicts, before each
+/// step of compaction, and in each group it compacts before it sizes each bucket and before it
+/// evicts each bucket, after the group's eviction, and before each packfile it rewrites. The
+/// eviction done so far is written, or left to the library's delayed writes, and a packfile being
+/// rewritten is rewritten to its end first. These, an upgrade the open makes of a local store an
+/// earlier release created, the load of the store's index before eviction, and the measuring of
+/// the store at the start of compaction bound the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// A later `lore_repository_gc` resumes compaction at the step the call stopped in. Each
+/// `LORE_EVENT_EVICTION_BEGIN` and `LORE_EVENT_COMPACTION_BEGIN` the call sent is followed by its
+/// `LORE_EVENT_EVICTION_END` or `LORE_EVENT_COMPACTION_END`. A call whose collection ends as the
+/// cancel arrives, or whose step of compaction fails as the cancel stops it, completes with the
+/// status it has without the cancel. Collection the library runs by itself, periodically or after a
+/// call loads the store, is not stopped. The stores stay consistent and usable, as a process that
+/// dies at that point leaves them.
 ///
 /// # Events
 ///
@@ -8054,7 +8096,12 @@ pub type LoreStorageFlushArgs = crate::storage::flush::LoreStorageFlushArgs;
 
 /// Flush pending writes through the handle's stores.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops before it flushes the immutable store, and between
+/// that flush and the flush of the mutable store. A flush it started runs to its end first, which
+/// bounds the time from the cancel to `LORE_EVENT_COMPLETE`. The writes it did not flush stay
+/// pending, as before the call, for a later flush or the handle's close to write, and the stores
+/// stay consistent and usable.
 ///
 /// On disk-backed stores this writes as `globals.sync_data` and `globals.fast_flush` ask.
 /// On in-memory stores the underlying flush is a no-op and the call still
@@ -8070,7 +8117,12 @@ pub extern "C" fn lore_storage_flush(
 
 /// Flush pending writes through the handle's stores (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops before it flushes the immutable store, and between
+/// that flush and the flush of the mutable store. A flush it started runs to its end first, which
+/// bounds the time from the cancel to `LORE_EVENT_COMPLETE`. The writes it did not flush stay
+/// pending, as before the call, for a later flush or the handle's close to write, and the stores
+/// stay consistent and usable.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_flush_async(
     globals: &LoreGlobalArgs,
