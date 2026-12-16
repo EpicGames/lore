@@ -622,6 +622,107 @@ async fn three_way_diff_populates_base_and_emits_conflict() {
     .await;
 }
 
+/// Two branches whose recorded branch points share no revision have no base that both histories
+/// hold, so the diff is refused. The stream carries the status, since the base is resolved once
+/// the response has started.
+#[tokio::test]
+async fn three_way_diff_of_histories_that_share_no_revision_is_refused() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_branch(&repository_context, "main", vec![]).await;
+        let main_rev = push_revision(
+            &repository_context,
+            main,
+            Hash::default(),
+            1,
+            &[("file.txt", b"main".as_slice())],
+        )
+        .await;
+        // A second root on a branch of its own, so main's history holds none of its revisions.
+        let other = create_branch(&repository_context, "other", vec![]).await;
+        let other_rev = push_revision(
+            &repository_context,
+            other,
+            Hash::default(),
+            1,
+            &[("file.txt", b"other".as_slice())],
+        )
+        .await;
+        let branch_a = create_branch(
+            &repository_context,
+            "branch_a",
+            vec![BranchPoint {
+                branch: main,
+                revision: main_rev,
+            }],
+        )
+        .await;
+        let a_rev = push_revision(
+            &repository_context,
+            branch_a,
+            main_rev,
+            2,
+            &[("file.txt", b"changed-by-a".as_slice())],
+        )
+        .await;
+        let branch_b = create_branch(
+            &repository_context,
+            "branch_b",
+            vec![BranchPoint {
+                branch: main,
+                revision: other_rev,
+            }],
+        )
+        .await;
+        let b_rev = push_revision(
+            &repository_context,
+            branch_b,
+            other_rev,
+            2,
+            &[("file.txt", b"changed-by-b".as_slice())],
+        )
+        .await;
+
+        let response = handler(
+            make_request(
+                repository,
+                QueryFrom::SignatureFrom(a_rev.into()),
+                QueryTo::SignatureTo(b_rev.into()),
+                false,
+            ),
+            immutable_store,
+            mutable_store,
+            allow_all(),
+            RevisionDiffConfig::default(),
+            DEFAULT_HISTORY_STEP_SIZE,
+            RevisionListAcceleration::default(),
+        )
+        .await
+        .expect("handler ok");
+
+        let status = collect(response)
+            .await
+            .into_iter()
+            .find_map(Result::err)
+            .expect("the stream must end in a status");
+        assert_eq!(
+            status.code(),
+            tonic::Code::FailedPrecondition,
+            "got {status:?}"
+        );
+    }))
+    .await;
+}
+
 #[tokio::test]
 async fn three_way_autoresolve_streams_a_cleanly_merging_conflict_as_an_automerged_change() {
     let repository = random::<RepositoryId>();

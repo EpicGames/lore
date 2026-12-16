@@ -37,6 +37,7 @@ pub(crate) mod instance;
 mod interrupted_commit;
 mod interrupted_push;
 mod last_merged;
+mod merge_base;
 mod merge_deletions;
 mod merge_file_ids;
 mod merge_local_work;

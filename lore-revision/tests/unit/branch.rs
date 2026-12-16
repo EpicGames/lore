@@ -848,8 +848,7 @@ async fn common_ancestor_of_equal_numbered_points_is_where_lines_meet() {
 }
 
 /// Nothing found either way still answers, with the older of the two branch
-/// points. It is a guess, and it beats refusing a diff the caller cannot
-/// repair.
+/// points. That point is a guess. The caller's merge search checks it.
 #[tokio::test]
 async fn common_ancestor_falls_back_to_the_older_branch_point() {
     Box::pin(with_execution(async {
@@ -891,7 +890,7 @@ async fn find_common_ancestor_from_merges(
     source_revision: Hash,
     target_branch: BranchId,
     target_revision: Hash,
-    base_revision: Hash,
+    floor_revision: Hash,
 ) -> Result<Option<Hash>, BranchError> {
     Box::pin(search_common_ancestor_from_merges(
         repository,
@@ -899,7 +898,7 @@ async fn find_common_ancestor_from_merges(
         source_revision,
         target_branch,
         target_revision,
-        base_revision,
+        floor_revision,
     ))
     .await
     .map(|search| search.found)
@@ -1063,6 +1062,7 @@ async fn merges_search_proves_nothing_joins_branches_that_never_merged() {
             MergeSearch {
                 found: Some(branch_point),
                 none_above_floor: true,
+                floor_unrefuted: false,
             },
             "Only the branch point is reached from both sides"
         );
@@ -1099,6 +1099,7 @@ async fn merges_search_proves_nothing_once_a_merge_joins_the_branches() {
             MergeSearch {
                 found: Some(merged_in),
                 none_above_floor: false,
+                floor_unrefuted: false,
             },
             "The merged revision is the base, above the floor"
         );
@@ -1137,6 +1138,7 @@ async fn merges_search_proves_nothing_where_the_walks_meet_below_the_floor() {
             MergeSearch {
                 found: Some(branch_point),
                 none_above_floor: false,
+                floor_unrefuted: false,
             },
             "The target merged a revision of the source's history above the base"
         );
@@ -1173,6 +1175,7 @@ async fn merges_search_proves_nothing_where_a_revision_cannot_be_read() {
             MergeSearch {
                 found: Some(branch_point),
                 none_above_floor: false,
+                floor_unrefuted: false,
             },
             "The merged revision may join the branches above the branch point"
         );
@@ -1205,6 +1208,7 @@ async fn merges_search_proves_nothing_where_the_base_cannot_be_read() {
             MergeSearch {
                 found: None,
                 none_above_floor: false,
+                floor_unrefuted: false,
             },
             "Without the base the search has no floor to prove anything above"
         );
@@ -1269,6 +1273,7 @@ async fn merges_search_reads_a_remote_line_a_page_at_a_time() {
                 MergeSearch {
                     found: None,
                     none_above_floor: true,
+                    floor_unrefuted: false,
                 }
             );
             assert_eq!(
@@ -1322,6 +1327,7 @@ async fn merges_search_reads_a_long_remote_line_ahead_by_number() {
                 MergeSearch {
                     found: None,
                     none_above_floor: true,
+                    floor_unrefuted: false,
                 }
             );
             let (signatures, numbers) = anchors(&remote);
@@ -1503,6 +1509,585 @@ async fn a_stack_naming_its_parent_alone_completes_from_its_parents_stack() {
             .expect("completing the stack");
 
         assert_eq!(stack, stack_of(&[feature, main]));
+    }))
+    .await;
+}
+
+/// A trunk of eight revisions on branch 9, and a revision of branch 1 made on trunk revision 3.
+/// The stack of branch 1 records the trunk revision numbered `recorded` as its branch point.
+/// Answers the repository, the trunk oldest first, and the revision of branch 1.
+async fn branched_at_three_recording(recorded: usize) -> (Arc<RepositoryContext>, Vec<Hash>, Hash) {
+    let repository = null_repository().await;
+    let trunk = write_line(&repository, Hash::default(), 1, 8).await;
+    let branched = write_branch_revision(&repository, trunk[2], 4, 210).await;
+    store_local_metadata(
+        &repository,
+        branch_id(1),
+        vec![BranchPoint {
+            branch: branch_id(9),
+            revision: trunk[recorded - 1],
+        }],
+        None,
+    )
+    .await;
+    (repository, trunk, branched)
+}
+
+/// Resolves the base of the branch [`branched_at_three_recording`] makes and the trunk's latest
+/// revision, first with the branch as the source and then as the target. Answers the trunk and
+/// the two results.
+async fn bases_of_branch_and_trunk(
+    recorded: usize,
+) -> (Vec<Hash>, [(&'static str, Result<Hash, BranchError>); 2]) {
+    let (repository, trunk, branched) = branched_at_three_recording(recorded).await;
+    let into_trunk = resolve_diff3_base(
+        repository.clone(),
+        branch_id(1),
+        branched,
+        branch_id(9),
+        trunk[7],
+    )
+    .await;
+    let into_branch =
+        resolve_diff3_base(repository, branch_id(9), trunk[7], branch_id(1), branched).await;
+    let bases = [
+        ("the branch into the trunk", into_trunk),
+        ("the trunk into the branch", into_branch),
+    ];
+    (trunk, bases)
+}
+
+/// A recorded branch point that both histories hold is the base. The result is the same with
+/// the branch as the source and as the target.
+#[tokio::test]
+async fn diff_base_is_the_branch_point_both_histories_hold() {
+    Box::pin(with_execution(async {
+        let (trunk, bases) = bases_of_branch_and_trunk(3).await;
+
+        for (direction, base) in bases {
+            assert_eq!(base.expect(direction), trunk[2], "{direction}");
+        }
+    }))
+    .await;
+}
+
+/// The branch was made on trunk revision 3, and its stack records trunk revision 6 as its branch
+/// point. The branch's history does not hold revision 6. With revision 6 as the base, the branch
+/// appears to have undone the trunk's changes in revisions 4 to 6, and a merge would revert
+/// them. The resolve refuses that base, with the branch as the source and as the target.
+#[tokio::test]
+async fn diff_base_outside_the_history_of_a_branch_is_refused() {
+    Box::pin(with_execution(async {
+        let (_, bases) = bases_of_branch_and_trunk(6).await;
+
+        for (direction, base) in bases {
+            let error = base.expect_err(direction);
+            assert!(error.is_divergent(), "{direction}: {error:?}");
+        }
+    }))
+    .await;
+}
+
+/// Two revisions of one branch that share no history have no base. A branch with no branch
+/// point has no candidate, and the resolve is refused. A branch point that only the source's
+/// history holds is no base either, and the resolve is refused.
+#[tokio::test]
+async fn diff_base_of_one_branch_is_refused_where_its_revisions_share_no_history() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let trunk = write_line(&repository, Hash::default(), 1, 6).await;
+        let on_trunk = write_branch_revision(&repository, trunk[5], 7, 220).await;
+        let elsewhere = write_line(&repository, Hash::default(), 101, 3).await;
+
+        let error = resolve_diff3_base(
+            repository.clone(),
+            branch_id(1),
+            on_trunk,
+            branch_id(1),
+            elsewhere[2],
+        )
+        .await
+        .expect_err("a branch with no branch point");
+        assert!(error.is_divergent(), "no branch point: {error:?}");
+
+        store_local_metadata(
+            &repository,
+            branch_id(1),
+            vec![BranchPoint {
+                branch: branch_id(9),
+                revision: trunk[5],
+            }],
+            None,
+        )
+        .await;
+        let error = resolve_diff3_base(
+            repository,
+            branch_id(1),
+            on_trunk,
+            branch_id(1),
+            elsewhere[2],
+        )
+        .await
+        .expect_err("a branch point only the source's history holds");
+        assert!(error.is_divergent(), "a branch point: {error:?}");
+    }))
+    .await;
+}
+
+/// One side is a staged state, numbered 0. The walk from the staged state stops on that state
+/// and reads none of its history, so the walks neither confirm nor refute the branch point that
+/// the state's branch records. That branch point stays the base, and the resolve answers
+/// `NoneAboveBase`. The result is the same with the staged state as the source and as the
+/// target. A staged merge state resolves the same way: its walk reads neither parent, so the
+/// revision it merged does not become the base.
+#[tokio::test]
+async fn diff_base_of_a_staged_state_is_its_recorded_branch_point() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, branched) = branched_at_three_recording(3).await;
+        let staged = write_branch_revision(&repository, branched, 0, 212).await;
+        let staged_merge = write_merge_revision(&repository, branched, trunk[5], 0).await;
+
+        for (kind, staged) in [("a staged state", staged), ("a staged merge", staged_merge)] {
+            let into_trunk = resolve_diff3_base_and_merges(
+                repository.clone(),
+                branch_id(1),
+                staged,
+                branch_id(9),
+                trunk[7],
+            )
+            .await;
+            let into_branch = resolve_diff3_base_and_merges(
+                repository.clone(),
+                branch_id(9),
+                trunk[7],
+                branch_id(1),
+                staged,
+            )
+            .await;
+
+            for (direction, resolved) in [("into the trunk", into_trunk), ("from it", into_branch)]
+            {
+                assert_eq!(
+                    resolved.unwrap_or_else(|error| panic!("{kind} {direction}: {error:?}")),
+                    (trunk[2], revision::MergesAcross::NoneAboveBase),
+                    "{kind} {direction}"
+                );
+            }
+        }
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(1),
+            staged,
+            branch_id(9),
+            trunk[7],
+            trunk[2],
+        )
+        .await;
+        assert_eq!(
+            search.expect("the walks read both lines"),
+            MergeSearch {
+                found: None,
+                none_above_floor: true,
+                floor_unrefuted: true,
+            },
+            "The staged side's walk reads none of its history"
+        );
+    }))
+    .await;
+}
+
+/// One side is a staged state, numbered 0, and the other side's history does not hold the
+/// candidate. The walk from the other side reads its whole history and never reaches the
+/// candidate, so the candidate is not in both histories and the resolve is refused. The result
+/// is the same with the staged state as the source and as the target.
+#[tokio::test]
+async fn diff_base_of_a_staged_state_is_refused_where_the_other_history_lacks_the_candidate() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, branched) = branched_at_three_recording(3).await;
+        let staged = write_branch_revision(&repository, branched, 0, 216).await;
+        let elsewhere = write_line(&repository, Hash::default(), 101, 3).await;
+
+        let from_staged = resolve_diff3_base(
+            repository.clone(),
+            branch_id(1),
+            staged,
+            branch_id(9),
+            elsewhere[2],
+        )
+        .await;
+        let into_staged = resolve_diff3_base(
+            repository.clone(),
+            branch_id(9),
+            elsewhere[2],
+            branch_id(1),
+            staged,
+        )
+        .await;
+
+        for (direction, base) in [
+            ("the staged state as the source", from_staged),
+            ("the staged state as the target", into_staged),
+        ] {
+            let error = base.expect_err(direction);
+            assert!(error.is_divergent(), "{direction}: {error:?}");
+        }
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(1),
+            staged,
+            branch_id(9),
+            elsewhere[2],
+            trunk[2],
+        )
+        .await;
+        assert_eq!(
+            search.expect("the walks read both lines"),
+            MergeSearch {
+                found: None,
+                none_above_floor: true,
+                floor_unrefuted: false,
+            },
+            "The other side's walk reads its whole history and never reaches the floor"
+        );
+    }))
+    .await;
+}
+
+/// A staged state on the branch that the other branch was created from is one of the two branch
+/// points, and the branch points can give it as the candidate. The other side's walk reads its
+/// history and never reaches that state, so the resolve is refused. A staged side with no
+/// candidate is refused too. The staged state here has no parent. With one, its line would run
+/// from number 0 up to the parent's number, and `find_common_revision_in_history_lines` fails
+/// on a line whose numbers do not decrease.
+#[tokio::test]
+async fn diff_base_of_a_staged_state_is_refused_without_a_candidate_the_other_side_reaches() {
+    Box::pin(with_execution(async {
+        let (repository, _, branched) = branched_at_three_recording(3).await;
+        let staged_root = write_branch_revision(&repository, Hash::default(), 0, 213).await;
+        let elsewhere = write_line(&repository, Hash::default(), 101, 3).await;
+
+        let candidate_is_staged = resolve_diff3_base(
+            repository.clone(),
+            branch_id(1),
+            branched,
+            branch_id(9),
+            staged_root,
+        )
+        .await;
+        let no_candidate = resolve_diff3_base(
+            repository,
+            branch_id(5),
+            staged_root,
+            branch_id(5),
+            elsewhere[2],
+        )
+        .await;
+
+        for (case, base) in [
+            ("the staged state is the candidate", candidate_is_staged),
+            ("a branch with no branch point", no_candidate),
+        ] {
+            let error = base.expect_err(case);
+            assert!(error.is_divergent(), "{case}: {error:?}");
+        }
+    }))
+    .await;
+}
+
+/// A link merge committed over a change staged inside the link leaves the staged state,
+/// numbered 0, as the first parent of the link's merge revision. The parent of that staged
+/// state is the revision the link pinned before the change was staged.
+/// `test_link_merge_after_one_committed_over_a_staged_change` in
+/// `scripts/test/link/test_link_merge_scoped.py` builds that history with commands. Here that
+/// revision is the candidate. A walk stops on the state numbered 0, so the merge revision's
+/// side never reaches the candidate. That side starts on the merge revision, not on the state
+/// numbered 0, so the resolve is refused although the merge revision's history holds the
+/// candidate, with the merge revision as the source and as the target. A merge revision whose
+/// second parent is the state numbered 0 is refused the same way.
+#[tokio::test]
+async fn diff_base_search_that_stops_on_a_state_numbered_0_below_its_start_is_refused() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, _) = branched_at_three_recording(3).await;
+        let merged_in = write_branch_revision(&repository, trunk[1], 3, 214).await;
+        let staged = write_branch_revision(&repository, trunk[2], 0, 215).await;
+        let merge = write_merge_revision(&repository, staged, merged_in, 4).await;
+        let second_parent_merge = write_merge_revision(&repository, merged_in, staged, 4).await;
+
+        for (kind, merge) in [
+            ("first parent", merge),
+            ("second parent", second_parent_merge),
+        ] {
+            let into_trunk = resolve_diff3_base(
+                repository.clone(),
+                branch_id(1),
+                merge,
+                branch_id(9),
+                trunk[7],
+            )
+            .await;
+            let into_branch = resolve_diff3_base(
+                repository.clone(),
+                branch_id(9),
+                trunk[7],
+                branch_id(1),
+                merge,
+            )
+            .await;
+
+            for (direction, base) in [
+                ("the merge revision as the source", into_trunk),
+                ("the merge revision as the target", into_branch),
+            ] {
+                let error = base.expect_err(&format!("{kind}, {direction}"));
+                assert!(error.is_divergent(), "{kind}, {direction}: {error:?}");
+            }
+        }
+    }))
+    .await;
+}
+
+/// A commit numbers a revision one above its highest-numbered parent, and a staged parent
+/// counts as 0.
+/// So a merge revision committed on a staged state can be numbered at or below the revision
+/// that state was staged on. Here that revision is the candidate. A walk stops at a revision
+/// numbered at or below the candidate without reading its parents, so the walk from the merge
+/// revision never reaches the state numbered 0. The resolve is refused although the merge
+/// revision's history holds the candidate.
+#[tokio::test]
+async fn diff_base_below_a_merge_revision_numbered_no_higher_is_refused() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, _) = branched_at_three_recording(3).await;
+        let merged_in = write_branch_revision(&repository, trunk[0], 2, 218).await;
+        let staged = write_branch_revision(&repository, trunk[2], 0, 219).await;
+        let merge = write_merge_revision(&repository, staged, merged_in, 3).await;
+
+        let into_trunk = resolve_diff3_base(
+            repository.clone(),
+            branch_id(1),
+            merge,
+            branch_id(9),
+            trunk[7],
+        )
+        .await;
+        let into_branch =
+            resolve_diff3_base(repository, branch_id(9), trunk[7], branch_id(1), merge).await;
+
+        for (direction, base) in [
+            ("the merge revision as the source", into_trunk),
+            ("the merge revision as the target", into_branch),
+        ] {
+            let error = base.expect_err(direction);
+            assert!(error.is_divergent(), "{direction}: {error:?}");
+        }
+    }))
+    .await;
+}
+
+/// Both sides are staged states, each on a revision of its own branch, and both branches record
+/// the same branch point. Neither walk reads its side's history, so neither refutes the branch
+/// point, and it stays the base.
+#[tokio::test]
+async fn diff_base_of_two_staged_states_is_their_recorded_branch_point() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, branched) = branched_at_three_recording(3).await;
+        store_local_metadata(
+            &repository,
+            branch_id(2),
+            vec![BranchPoint {
+                branch: branch_id(9),
+                revision: trunk[2],
+            }],
+            None,
+        )
+        .await;
+        let other_branched = write_branch_revision(&repository, trunk[2], 4, 220).await;
+        let staged = write_branch_revision(&repository, branched, 0, 221).await;
+        let other_staged = write_branch_revision(&repository, other_branched, 0, 222).await;
+
+        let base = resolve_diff3_base(repository, branch_id(1), staged, branch_id(2), other_staged)
+            .await
+            .expect("no walk refutes the branch point");
+
+        assert_eq!(base, trunk[2]);
+    }))
+    .await;
+}
+
+/// Two branches whose stacks record the zero revision as their branch point on the branch they
+/// share have no candidate. Each side is a staged state on a line of its own branch, so the walk
+/// of each side starts and stops on a state numbered 0 that has a parent, and the search answers
+/// `floor_unrefuted`. With no candidate to keep, the resolve is refused. It does not answer the
+/// zero revision.
+#[tokio::test]
+async fn diff_base_is_refused_where_both_walks_stop_on_staged_states_and_there_is_no_candidate() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        for branch in [branch_id(1), branch_id(2)] {
+            store_local_metadata(
+                &repository,
+                branch,
+                vec![BranchPoint {
+                    branch: branch_id(9),
+                    revision: Hash::default(),
+                }],
+                None,
+            )
+            .await;
+        }
+        let line = write_line(&repository, Hash::default(), 101, 3).await;
+        let other_line = write_line(&repository, Hash::default(), 201, 3).await;
+        let staged = write_branch_revision(&repository, line[2], 0, 223).await;
+        let other_staged = write_branch_revision(&repository, other_line[2], 0, 224).await;
+
+        let search = search_common_ancestor_from_merges(
+            repository.clone(),
+            branch_id(1),
+            staged,
+            branch_id(2),
+            other_staged,
+            Hash::default(),
+        )
+        .await
+        .expect("the walks read both lines");
+        let error =
+            resolve_diff3_base(repository, branch_id(1), staged, branch_id(2), other_staged)
+                .await
+                .expect_err("branch points that give no candidate");
+
+        assert!(
+            search.found.is_none() && search.floor_unrefuted,
+            "{search:?}"
+        );
+        assert!(error.is_divergent(), "{error:?}");
+    }))
+    .await;
+}
+
+/// A staged state with no parent has no history below it, so its walk leaves nothing unread.
+/// The other side reaches the candidate and the staged side does not, so the resolve is
+/// refused, with the staged state as the source and as the target.
+#[tokio::test]
+async fn diff_base_of_a_staged_state_with_no_parent_is_refused() {
+    Box::pin(with_execution(async {
+        let (repository, trunk, _) = branched_at_three_recording(3).await;
+        let staged_root = write_branch_revision(&repository, Hash::default(), 0, 225).await;
+
+        let from_staged = resolve_diff3_base(
+            repository.clone(),
+            branch_id(1),
+            staged_root,
+            branch_id(9),
+            trunk[7],
+        )
+        .await;
+        let into_staged = resolve_diff3_base(
+            repository.clone(),
+            branch_id(9),
+            trunk[7],
+            branch_id(1),
+            staged_root,
+        )
+        .await;
+
+        for (direction, base) in [
+            ("the staged state as the source", from_staged),
+            ("the staged state as the target", into_staged),
+        ] {
+            let error = base.expect_err(direction);
+            assert!(error.is_divergent(), "{direction}: {error:?}");
+        }
+
+        let search = search_common_ancestor_from_merges(
+            repository,
+            branch_id(1),
+            staged_root,
+            branch_id(9),
+            trunk[7],
+            trunk[2],
+        )
+        .await;
+        assert_eq!(
+            search.expect("the walks read both lines"),
+            MergeSearch {
+                found: None,
+                none_above_floor: true,
+                floor_unrefuted: false,
+            },
+            "The staged state's walk leaves no history unread"
+        );
+    }))
+    .await;
+}
+
+/// A walk stops at a revision it cannot read, and the history below that revision stays unread.
+/// Where the walks then find no common revision, the resolve fails with the read's error. It
+/// does not report the histories as divergent.
+#[tokio::test]
+async fn diff_base_search_that_cannot_read_a_revision_fails_with_the_read() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let trunk = write_line(&repository, Hash::default(), 1, 8).await;
+        let on_missing_parent = write_branch_revision(&repository, revision(0x5C), 4, 211).await;
+        store_local_metadata(
+            &repository,
+            branch_id(1),
+            vec![BranchPoint {
+                branch: branch_id(9),
+                revision: trunk[2],
+            }],
+            None,
+        )
+        .await;
+
+        let error = resolve_diff3_base(
+            repository,
+            branch_id(1),
+            on_missing_parent,
+            branch_id(9),
+            trunk[7],
+        )
+        .await
+        .expect_err("the source's walk reads a revision the store lacks");
+
+        assert!(error.is_not_found(), "{error:?}");
+    }))
+    .await;
+}
+
+/// The remote serves a page from a cached segment, and the page also holds revisions newer than
+/// the one asked for. A branch created from revision 3 of the remote's line does not have those
+/// revisions on its line. The base of that branch and the remote's latest revision is revision 3.
+#[tokio::test]
+async fn diff_base_is_the_branch_point_when_a_remote_page_starts_above_its_anchor() {
+    Box::pin(with_execution(async {
+        let branched = crate::paged_remote::branched_from_cached_segment().await;
+        store_local_metadata(
+            &branched.writer,
+            branch_id(1),
+            vec![BranchPoint {
+                branch: branch_id(7),
+                revision: branched.remote_line[2],
+            }],
+            None,
+        )
+        .await;
+
+        let base = resolve_diff3_base(
+            branched.client,
+            branch_id(1),
+            branched.local,
+            branch_id(7),
+            branched.remote_line[5],
+        )
+        .await
+        .expect("the remote lists both lines");
+
+        assert_eq!(
+            base, branched.remote_line[2],
+            "The local branch was created from revision 3"
+        );
     }))
     .await;
 }
@@ -6855,6 +7440,17 @@ async fn store_scoped_metadata(
     id: BranchId,
     scope: Option<lore_revision::scope::ScopeId>,
 ) {
+    store_local_metadata(writer, id, Vec::new(), scope).await;
+}
+
+/// Stores local metadata of branch `id` of `writer` with `stack` as its stack, recording `scope`
+/// where it is set.
+pub(crate) async fn store_local_metadata(
+    writer: &Arc<RepositoryContext>,
+    id: BranchId,
+    stack: Vec<BranchPoint>,
+    scope: Option<lore_revision::scope::ScopeId>,
+) {
     let mut metadata = lore_revision::metadata::Metadata::new();
     metadata_populate(
         &mut metadata,
@@ -6863,7 +7459,7 @@ async fn store_scoped_metadata(
         default_category(),
         "creator",
         1,
-        Vec::new(),
+        stack,
     )
     .expect("populating the branch's metadata");
     if let Some(scope) = scope {

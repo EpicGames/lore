@@ -109,11 +109,13 @@ impl Default for RevisionDiffConfig {
 /// Mode selection is server-side from revision metadata:
 /// * **2-way** when both revisions live on the same branch, or when
 ///   one is the branch point of the other's branch.
-/// * **3-way** otherwise. The common ancestor is found via the
-///   branches' stacks (then `find_branch_point` as a fallback). When
-///   no common ancestor exists, the call fails with
-///   `FAILED_PRECONDITION`. When the common ancestor is one of the two
-///   revisions, the diff falls back to **2-way**.
+/// * **3-way** otherwise. The branches' stacks give a candidate for
+///   the common ancestor, and walks of both histories search for the
+///   newest revision both reach. The call fails with
+///   `FAILED_PRECONDITION` where [`branch::resolve_diff3_base`] fails
+///   with `Divergent`.
+///   When the base is one of the two revisions, the diff falls back to
+///   **2-way**.
 ///
 /// Identical revisions short-circuit to an OK header-only stream with
 /// `_base` unset.

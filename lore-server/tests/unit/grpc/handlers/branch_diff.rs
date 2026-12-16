@@ -687,17 +687,15 @@ async fn no_shared_branch_in_stacks_is_rejected() {
                    .     .
 */
 /// Two branch points on the same branch that share no revision leave both
-/// searches with nothing to find, so the older branch point is used. It is a
-/// guess rather than an ancestor, and it is still the answer: the branches
-/// were created from it, and the alternative - the zero revision - is the
-/// empty tree, which reports every path in both branches as an add.
+/// searches with nothing to find. The older branch point is then a guess, and
+/// only one branch's history holds it. It is no base, so the diff is refused.
 #[tokio::test]
-async fn disjoint_histories_fall_back_to_the_older_branch_point() {
+async fn disjoint_histories_are_rejected() {
     let repository = random::<Context>();
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("Failed to create stores");
 
-    let (base, branch_point) = Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+    let status = Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
         let repository_context = Arc::new(RepositoryContext::new_server_context(
             immutable_store.clone(),
             mutable_store.clone(),
@@ -774,22 +772,17 @@ async fn disjoint_histories_fall_back_to_the_older_branch_point() {
             tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
         );
 
-        let response = handler(request, immutable_store, mutable_store, allow_all())
+        handler(request, immutable_store, mutable_store, allow_all())
             .await
-            .expect("Branch diff must resolve a base for histories that share no revision")
-            .into_inner();
-
-        (Hash::from(response.revision_base), main_latest_revision)
+            .err()
     }))
     .await;
 
+    let status = status.expect("Branch diff must refuse histories that share no revision");
     assert_eq!(
-        base, branch_point,
-        "The older of the two branch points is the best answer left once both searches come up empty"
-    );
-    assert!(
-        !base.is_zero(),
-        "A zero base is the empty tree, which conflicts on every path in both branches"
+        status.code(),
+        tonic::Code::InvalidArgument,
+        "Branches whose histories share nothing are the caller's argument, not a server fault, got {status:?}"
     );
 }
 

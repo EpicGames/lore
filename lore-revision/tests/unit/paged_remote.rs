@@ -995,6 +995,8 @@ pub(crate) struct BranchedFromRemoteLine {
     pub remote_line: Vec<Hash>,
     pub local: Hash,
     pub client: Arc<RepositoryContext>,
+    /// A context over the client's stores that can write to them.
+    pub writer: Arc<RepositoryContext>,
     pub remote: Arc<PagedRemote>,
 }
 
@@ -1071,6 +1073,7 @@ pub(crate) async fn branched_from_remote_line(
         remote_line,
         local,
         client,
+        writer,
         remote,
     }
 }

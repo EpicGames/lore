@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 
 use bytes::Bytes;
@@ -6174,20 +6175,56 @@ async fn diff3_stack(
 /// Two branches resolve in two steps.
 /// `find_common_ancestor_from_branch_points` reads the stacks for the branch
 /// both sides descend from and the revision on it each side branched at, and
-/// answers from those. `search_common_ancestor_from_merges` then improves on that
-/// answer where a merge has already carried one branch into the other, which the
-/// branch points cannot show.
+/// answers a candidate from those. `search_common_ancestor_from_merges` then walks
+/// both histories down to the candidate, and answers the newest revision both
+/// walks reach:
 ///
-/// Exhausting the searches is not fatal. Both branch points sit on the branch the
-/// stacks share, so the older of the two is always available as an answer, and it
-/// is used - with a warning - rather than refusing a diff the caller has no way
-/// to repair. Stacks that share no branch at all are fatal, with
-/// `BranchError::InvalidArguments`: every branch descends from the default
-/// branch, so that is an invalid branch configuration rather than a history the
-/// search failed on.
+/// * the candidate, where both walks reach it;
+/// * a newer revision, where a merge has already carried one branch into the
+///   other, which the branch points cannot show;
+/// * a revision numbered at or below the candidate, where both walks stop on it.
 ///
-/// A branch resolved against itself has no branch points to fall back on, and
-/// fails with `BranchError::Divergent` when its two revisions share no history.
+/// With one exception, described below, the base is a revision both walks
+/// reached, so both histories hold it. A committed revision is numbered above
+/// each of its parents. So where the walks read both histories and reach no
+/// revision in common, at most one side's history holds the candidate. If one
+/// side's history holds it, that side made changes on its way to the
+/// candidate that the other side does not have. With the candidate as the base,
+/// the other side appears to have undone those changes, and a merge could revert
+/// them. The resolve therefore fails with `BranchError::Divergent`. The refused
+/// candidates include the older of two branch points, which
+/// `find_common_ancestor_from_branch_points` answers where it finds no revision
+/// the two share.
+///
+/// Stacks that share no branch are first extended by `complete_stack`. Stacks that
+/// still share none fail with `BranchError::InvalidArguments`. Every branch
+/// descends from the default branch, so such stacks are an invalid branch
+/// configuration, not a history the search failed on.
+///
+/// Two revisions of one branch take as their candidate the revision where their
+/// history lines meet, where `find_common_revision_in_history_lines` finds one.
+/// Otherwise the candidate is the branch's branch point. Where the branch has no
+/// branch point either, there is no candidate, and the walks search the whole of
+/// both histories.
+///
+/// The exception is a side whose revision is a state numbered 0 that has a
+/// parent. A walk stops on a state numbered 0 and does not read its parents, so
+/// the walk from such a side leaves that side's history unread.
+/// [`State::reparent_onto`] and a merge give a staged state the number 0, and a
+/// link's pin can be a staged state. Where the walks reach no revision in common,
+/// the resolve keeps the candidate as the base if each side either reached the
+/// candidate or its revision is such a state. It fails as above if neither holds
+/// for a side, or if there is no candidate.
+///
+/// A revision committed on a staged state has a state numbered 0 in its history.
+/// A link merge committed over a change staged inside the link leaves one. A walk
+/// from that revision stops on the state numbered 0, or, where the revision is
+/// numbered at or below the candidate, on the revision itself: a commit numbers a
+/// revision one above its highest-numbered parent, and a staged parent counts as
+/// 0. Either way the walk does not read the history below the state numbered 0,
+/// and does not excuse that side. Where the walks reach no revision in common and
+/// no other walk of that side reaches the candidate, the resolve fails, although
+/// that history can hold the candidate.
 ///
 /// Never returns the zero revision.
 pub fn resolve_diff3_base(
@@ -6211,7 +6248,12 @@ pub fn resolve_diff3_base(
 
 /// [`resolve_diff3_base`], also answering what the search for the base proved about merges
 /// between the two branches: [`revision::MergesAcross::NoneAboveBase`] where the branches differ
-/// and no merge in the repository joins them above the base.
+/// and no merge in the repository joins them above the base. Where either history holds a state
+/// numbered 0 that has a parent, `NoneAboveBase` can be answered without proof. Where one of the
+/// two revisions is such a state, that answer is on purpose: with it, a 3-way diff skips, for each
+/// conflict in the repository, the check of whether either side's change was already merged into
+/// the other. That check compares revision numbers, and would read a side's change last made in a
+/// state numbered 0 as merged wherever it finds a merge from that side.
 pub async fn resolve_diff3_base_and_merges(
     repository: Arc<RepositoryContext>,
     source_branch: BranchId,
@@ -6223,11 +6265,11 @@ pub async fn resolve_diff3_base_and_merges(
         "Resolve diff base between source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}"
     );
 
-    let common_ancestor = if source_branch != target_branch {
+    let candidate = if source_branch != target_branch {
         let mut source_stack = diff3_stack(&repository, source_branch, "source").await?;
         let mut target_stack = diff3_stack(&repository, target_branch, "target").await?;
         let mut completed = false;
-        let common_ancestor = loop {
+        let candidate = loop {
             let found = find_common_ancestor_from_branch_points(
                 repository.clone(),
                 source_branch,
@@ -6248,7 +6290,7 @@ pub async fn resolve_diff3_base_and_merges(
             .await?;
             completed = true;
         };
-        let Some(common_ancestor) = common_ancestor else {
+        let Some(candidate) = candidate else {
             return Err(InvalidArguments {
                 reason: format!(
                     "source branch {source_branch} and target branch {target_branch} have no common branch in their branch stacks"
@@ -6257,15 +6299,15 @@ pub async fn resolve_diff3_base_and_merges(
             .into());
         };
 
-        lore_debug!("Branch points give common ancestor {common_ancestor}");
+        lore_debug!("Branch points give base candidate {candidate}");
 
-        common_ancestor
+        candidate
     } else {
         let branch_point = diff3_stack(&repository, source_branch, "source")
             .await?
             .first()
             .map(|parent| parent.revision);
-        let common_ancestor = Box::pin(find_common_revision_in_history_lines(
+        let candidate = Box::pin(find_common_revision_in_history_lines(
             repository.clone(),
             source_revision,
             target_revision,
@@ -6274,9 +6316,9 @@ pub async fn resolve_diff3_base_and_merges(
         .or(branch_point)
         .unwrap_or_default();
 
-        lore_debug!("History lines give common ancestor {common_ancestor}");
+        lore_debug!("History lines give base candidate {candidate}");
 
-        common_ancestor
+        candidate
     };
 
     // Boxed: a cold path, run once a diff, whose walks would otherwise make every caller's future
@@ -6287,10 +6329,25 @@ pub async fn resolve_diff3_base_and_merges(
         source_revision,
         target_branch,
         target_revision,
-        common_ancestor,
+        candidate,
     ))
     .await?;
-    let base_revision = search.found.unwrap_or(common_ancestor);
+    let base_revision = match search.found {
+        Some(found) => found,
+        None if search.floor_unrefuted && !candidate.is_zero() => candidate,
+        None => {
+            return Err(BranchError::from(Divergent)).forward_with::<BranchError, _>(|| {
+                let above_candidate = if candidate.is_zero() {
+                    String::new()
+                } else {
+                    format!(" at or above candidate {candidate}")
+                };
+                format!(
+                    "resolving the diff base of branch {source_branch} revision {source_revision} and branch {target_branch} revision {target_revision}, which share no revision{above_candidate}"
+                )
+            });
+        }
+    };
     // A branch's own history merges into itself, so the search proves nothing between a branch
     // and itself.
     let merges = if search.none_above_floor && source_branch != target_branch {
@@ -6302,13 +6359,6 @@ pub async fn resolve_diff3_base_and_merges(
     lore_debug!(
         "Resolved diff base {base_revision} for source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}"
     );
-
-    if base_revision.is_zero() {
-        lore_warn!(
-            "Found no common ancestor between branch {source_branch} revision {source_revision} and branch {target_branch} revision {target_revision}"
-        );
-        return Err(BranchError::from(Divergent));
-    }
 
     Ok((base_revision, merges))
 }
@@ -6428,8 +6478,7 @@ struct SharedBranchPoint {
     target_point: Hash,
 }
 
-/// Best common ancestor of two branches, for use as the base of a 3-way diff and
-/// as the floor of the search for a better one.
+/// Candidate for the common ancestor of two branches, from their branch points.
 ///
 /// The branch stacks name the branch both sides descend from and the revision on
 /// it each side branched at, matched on branch id alone. From those two points:
@@ -6441,10 +6490,11 @@ struct SharedBranchPoint {
 ///   only meet further down, so both lines are followed past the lower point;
 /// * failing that, within the search depth, the lower branch point is returned.
 ///
-/// The last case is a best guess rather than a proven ancestor, which is the
-/// right trade: the two points are tens of thousands of revisions apart on a busy
-/// default branch, and the branches were created from that point whatever a
-/// rewrite has since done to the line it sits on.
+/// The last case is a guess, not a proven ancestor. The two points can be further
+/// apart on one line than the search depth, which happens on a busy default
+/// branch. The lower point is then the ancestor. The line under one of the points
+/// can also have been rewritten. The lower point can then be in only one of the
+/// two histories.
 ///
 /// `None` only when the stacks name no branch in common. Every branch is created
 /// from another, so that is an invalid branch configuration rather than a history
@@ -6552,7 +6602,7 @@ async fn find_common_ancestor_from_branch_points(
     }
 
     lore_warn!(
-        "Found no revision shared by branch point {newer_point} -> {newer_number} and branch point {older_point} -> {older_number} on common branch {}, using {older_point} -> {older_number} as the common ancestor",
+        "Found no revision shared by branch point {newer_point} -> {newer_number} and branch point {older_point} -> {older_number} on common branch {}, using {older_point} -> {older_number} as the base candidate",
         shared.branch
     );
 
@@ -6888,8 +6938,8 @@ struct AncestorWalk {
     /// caller's floor, so a search that finds nothing stays distinguishable from
     /// one that finds the floor.
     common: RwLock<Option<(u64, Hash)>>,
-    /// Revision the walks stop at, from the caller's base revision. Zero
-    /// searches the whole history.
+    /// Revision the walks stop at, the caller's candidate. Zero searches the
+    /// whole history.
     floor_revision: Hash,
     /// Revision number of [`Self::floor_revision`], which the walks may not go
     /// below.
@@ -6897,19 +6947,33 @@ struct AncestorWalk {
     /// First read failure that cut a walk short, kept so the search can report
     /// an incomplete history rather than an absent common ancestor.
     failure: RwLock<Option<StateError>>,
+    /// The source's and the target's revisions, in that order: where the walk
+    /// [`search_common_ancestor_from_merges`] spawns for each side starts, as
+    /// opposed to the walks spawned for a merge's other parent.
+    starts: [Hash; 2],
+    /// One flag for each side, source first. A side's flag is set where its
+    /// revision in [`Self::starts`] is a state numbered 0 that has a parent and
+    /// the side's walk stops there, unless another walk reached that revision
+    /// first. The walks then met there, and the search does not read the flag.
+    /// The walk does not read that state's parents, so the history below the
+    /// state is unread. [`State::reparent_onto`] and a merge give a staged state
+    /// the number 0.
+    started_on_staged: [AtomicBool; 2],
     /// The permits of the walks' pagers to request pages ahead, as [`find::lines_ahead`] gives
     /// them.
     lines_ahead: Arc<Semaphore>,
 }
 
 impl AncestorWalk {
-    fn new(floor_revision: Hash, floor_revision_number: u64) -> Self {
+    fn new(floor_revision: Hash, floor_revision_number: u64, starts: [Hash; 2]) -> Self {
         Self {
             visited: DashMap::new(),
             common: RwLock::new(None),
             floor_revision,
             floor_revision_number,
             failure: RwLock::new(None),
+            starts,
+            started_on_staged: [AtomicBool::new(false), AtomicBool::new(false)],
             lines_ahead: find::lines_ahead(),
         }
     }
@@ -6928,6 +6992,21 @@ impl AncestorWalk {
                 std::cmp::max(found_revision_number, self.floor_revision_number)
             }
             None => self.floor_revision_number,
+        }
+    }
+
+    /// If `revision` is the side's revision in [`Self::starts`], and its `state` is numbered 0 and
+    /// has a parent, sets the side's flag in [`Self::started_on_staged`]: the target's when
+    /// `is_target` is true, and the source's otherwise. Called where a walk stops on `state`
+    /// without reading its parents. A state with no parent has no history below it to leave
+    /// unread.
+    fn record_start_on_staged(&self, revision: Hash, state: &State, is_target: bool) {
+        let side = usize::from(is_target);
+        if revision == self.starts[side]
+            && state.revision_number() == 0
+            && !(state.parent_self().is_zero() && state.parent_other().is_zero())
+        {
+            self.started_on_staged[side].store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -7029,6 +7108,7 @@ async fn find_ancestor_walker(
         }
 
         if state_revision_number <= walk.prune_at_or_below().await {
+            walk.record_start_on_staged(revision, &state, is_target);
             break;
         }
 
@@ -7075,13 +7155,20 @@ fn find_ancestor_walker_recurse(
 struct MergeSearch {
     /// The newest revision both walks reached, where they reached one.
     found: Option<Hash>,
-    /// Whether the walks read both histories down to the floor, and found no revision both reach
-    /// numbered other than the floor is. A revision is numbered above each of its parents, so
-    /// each revision either side made since the floor is numbered above it, and a merge that took
-    /// one into the other would leave it on both histories. Neither side holds one, so no merge in
-    /// this repository joins them above the floor, which the base is then numbered as. It proves
-    /// nothing of the repositories links mount.
+    /// Whether no read failed, the floor's state was read, and the newest revision both walks
+    /// reached, if any, has the floor's number. A committed revision is numbered above each of its
+    /// parents, so each revision either side made since the floor is numbered above it, and a
+    /// merge that took one into the other would leave it on both histories. Neither side holds
+    /// one, so no merge in this repository joins them above the floor, whose number the base then
+    /// has. That proof does not hold where either history holds a state numbered 0 that has a
+    /// parent: a walk does not read below such a state, and a revision committed on one can be
+    /// numbered at or below the floor. It proves nothing of the repositories links mount.
     none_above_floor: bool,
+    /// Whether the walks found no revision in common, and each side either reached the floor or
+    /// started on a state numbered 0 that has a parent. A walk does not read the parents of
+    /// such a state, so the floor can be in the unread history below it. Where this is set,
+    /// `none_above_floor` is no proof that no merge joins the histories.
+    floor_unrefuted: bool,
 }
 
 /// Walk both branches' histories backwards for the newest revision reachable
@@ -7091,16 +7178,18 @@ struct MergeSearch {
 /// is what lets this improve on a branch point: a merge that already carried one
 /// branch into the other leaves a revision newer than where they parted.
 ///
-/// `base_revision` is a floor, not an answer: the walks stop there and prune any
-/// revision at or below its revision number. Pass `Hash::default()` to search
-/// with no floor.
+/// `floor_revision` is a floor, not an answer: the walks stop there and prune any
+/// revision at or below its revision number. A walk therefore stops on a state
+/// numbered 0 and does not read its parents. The answer's `floor_unrefuted` says
+/// whether, with no revision in common, each side either reached the floor or
+/// started on such a state. Pass `Hash::default()` to search with no floor.
 ///
-/// Answers the newest revision both walks reached, which is at or below the floor
-/// where they reach nothing newer, or none where they never met, so the caller keeps
-/// its own base, and whether they proved that no merge joins the two histories above
-/// the floor. Returns `Err` when a revision state could not be read and no common
-/// ancestor was found, so a transient read failure is never reported as an absent
-/// common ancestor.
+/// Answers the newest revision both walks reached. Where none is numbered above
+/// the floor, that revision is the floor or another revision numbered at or below
+/// it. Answers none where the walks never met. Also answers whether the walks
+/// proved that no merge joins the two histories above the floor. Returns `Err`
+/// when a revision state could not be read and no common ancestor was found, so a
+/// transient read failure is never reported as an absent common ancestor.
 #[lore_macro::test_pub]
 async fn search_common_ancestor_from_merges(
     repository: Arc<RepositoryContext>,
@@ -7108,17 +7197,17 @@ async fn search_common_ancestor_from_merges(
     source_revision: Hash,
     target_branch: BranchId,
     target_revision: Hash,
-    base_revision: Hash,
+    floor_revision: Hash,
 ) -> Result<MergeSearch, BranchError> {
     let mut tasks = JoinSet::new();
 
-    let floor = match State::deserialize(repository.clone(), base_revision).await {
+    let floor = match State::deserialize(repository.clone(), floor_revision).await {
         Ok(state) => Some(state.revision_number()),
         Err(err) => {
             // Leaves the search unbounded, which still answers correctly but walks
             // both histories to their root revisions.
             lore_warn!(
-                "Could not read base revision {base_revision} to bound the common ancestor search: {err}"
+                "Could not read floor revision {floor_revision} to bound the common ancestor search: {err}"
             );
             None
         }
@@ -7126,10 +7215,14 @@ async fn search_common_ancestor_from_merges(
     let floor_revision_number = floor.unwrap_or(0);
 
     lore_debug!(
-        "Find common ancestor from merges of source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}, above base revision {base_revision} -> {floor_revision_number}"
+        "Find common ancestor from merges of source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}, above floor revision {floor_revision} -> {floor_revision_number}"
     );
 
-    let walk = Arc::new(AncestorWalk::new(base_revision, floor_revision_number));
+    let walk = Arc::new(AncestorWalk::new(
+        floor_revision,
+        floor_revision_number,
+        [source_revision, target_revision],
+    ));
 
     lore_spawn!(tasks, {
         let repository = repository.clone();
@@ -7167,6 +7260,16 @@ async fn search_common_ancestor_from_merges(
     // anything.
     let none_above_floor = failure.is_none()
         && floor.is_some_and(|floor| found.is_none_or(|(number, _)| number == floor));
+    let floor_unrefuted = found.is_none() && {
+        let reached = walk
+            .visited
+            .get(&floor_revision)
+            .map_or([false; 2], |visit| [visit.source, visit.target]);
+        walk.started_on_staged
+            .iter()
+            .zip(reached)
+            .all(|(started, reached)| reached || started.load(std::sync::atomic::Ordering::Relaxed))
+    };
 
     let found = match (found, failure) {
         (Some((revision_number, revision)), failure) => {
@@ -7187,7 +7290,7 @@ async fn search_common_ancestor_from_merges(
         }
         (None, None) => {
             lore_debug!(
-                "Walk found no common ancestor newer than revision {base_revision} -> {floor_revision_number}, keeping it as base"
+                "Walks found no common ancestor down to revision {floor_revision} -> {floor_revision_number}"
             );
 
             None
@@ -7196,6 +7299,7 @@ async fn search_common_ancestor_from_merges(
     Ok(MergeSearch {
         found,
         none_above_floor,
+        floor_unrefuted,
     })
 }
 

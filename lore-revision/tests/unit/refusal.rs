@@ -1148,9 +1148,10 @@ async fn a_batch_over_a_refusing_remote_holds_the_local_revisions() {
     .await;
 }
 
-/// The diff base of two revisions on one branch whose histories don't meet is the branch point,
-/// from the branch's metadata. Metadata the instance does not hold is read from the remote, whose
-/// refusal is the failure rather than no branch point.
+/// Two revisions of one branch whose history lines don't meet take the branch point as the
+/// candidate for their diff base. The branch point is in the branch's metadata, and the instance
+/// reads metadata it does not hold from the remote. Where the remote refuses that read, the
+/// resolve fails with the refusal. It does not treat the branch as one with no branch point.
 #[tokio::test]
 async fn a_diff_base_on_one_branch_reports_the_refusal_of_its_metadata() {
     Box::pin(with_execution(async {

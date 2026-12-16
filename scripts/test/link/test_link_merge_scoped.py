@@ -5,12 +5,13 @@ import stat
 import sys
 
 import pytest
-from error_types import UnresolvedConflictError
+from error_types import DIVERGENT, LoreException, UnresolvedConflictError
 from link_helpers import (
     assert_link_on_branch,
     assert_mount_exposes,
     diverge,
     link_pin,
+    link_pin_at,
     make_parent_with_link,
     make_parent_with_remount,
     setup_link_merge_conflict,
@@ -125,6 +126,146 @@ def test_link_merge_sequential(new_lore_repo):
     )
 
     assert_in_sync(repo)
+
+
+@pytest.mark.smoke
+def test_link_merge_over_a_change_staged_in_the_link(new_lore_repo):
+    """A link merge succeeds where a change staged inside the link pins the link at a revision
+    that is not committed yet."""
+    link_path = "linked/repo"
+    repo, _ = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {
+            "link-file.txt": "link content\n",
+        },
+        {
+            "main-file.txt": "main content\n",
+        },
+    )
+
+    repo.branch_create("feature-branch")
+    repo.branch_switch("main")
+    repo.write_commit_push(
+        "Main commit", {f"{link_path}/main-link-file.txt": "main content\n"}
+    )
+
+    repo.branch_switch("feature-branch")
+    repo.write_files({f"{link_path}/staged-file.txt": "staged on feature\n"})
+    repo.stage(f"{link_path}/staged-file.txt")
+
+    repo.branch_merge_start("main", link=link_path, no_commit=True)
+
+    assert repo.file_exists(f"{link_path}/main-link-file.txt"), (
+        "The merge brings in the main branch's file"
+    )
+    assert read_text(repo, f"{link_path}/staged-file.txt") == "staged on feature\n", (
+        "The staged file stays as it was staged"
+    )
+
+
+@pytest.mark.smoke
+def test_second_link_merge_over_a_pending_one_keeps_its_conflict(new_lore_repo):
+    """A pending link merge pins the link at a revision that is not committed yet. A link merge
+    started over it still reports the conflict between the two branches' changes to one file."""
+    link_path = "linked/repo"
+    file_path = f"{link_path}/link-file.txt"
+    repo, _ = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {
+            "link-file.txt": "base\n",
+        },
+        {
+            "main-file.txt": "main content\n",
+        },
+    )
+
+    repo.branch_create("feature-branch")
+    repo.write_commit_push("First feature change", {file_path: "feature one\n"})
+
+    repo.branch_switch("main")
+    repo.branch_create("release-branch")
+    repo.branch_merge_start(
+        "feature-branch", link=link_path, message="Release takes the first change"
+    )
+    repo.push()
+    repo.write_commit_push("Release change", {file_path: "release\n"})
+
+    repo.branch_switch("feature-branch")
+    repo.write_commit_push("Second feature change", {file_path: "feature two\n"})
+    repo.branch_switch("main")
+    repo.write_commit_push("Main change", {f"{link_path}/other.txt": "main other\n"})
+
+    repo.branch_switch("feature-branch")
+    repo.branch_merge_start("main", link=link_path, no_commit=True)
+    repo.branch_merge_start("release-branch", link=link_path, no_commit=True)
+
+    merged = read_text(repo, file_path)
+    assert "feature two" in merged and "release" in merged, (
+        f"The file holds both sides of the conflict, got {merged!r}"
+    )
+    status = parse_status_json(repo.status(json=True))
+    entry = find_status_entry(status, file_path)
+    assert entry and entry["flagConflictUnresolved"], status
+
+
+@pytest.mark.smoke
+def test_link_merge_after_one_committed_over_a_staged_change(new_lore_repo):
+    """A link merge committed over a change staged inside the link leaves that staged state,
+    numbered 0, as the first parent of the link's merge revision. A later link merge whose base
+    is below that state is refused as divergent, although the link's history holds the base
+    through that state."""
+    link_path = "linked/repo"
+    repo, _ = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {
+            "link-file.txt": "link content\n",
+        },
+        {
+            "main-file.txt": "main content\n",
+        },
+    )
+
+    repo.branch_create("release-branch")
+    repo.write_commit_push(
+        "Release link commit", {f"{link_path}/release.txt": "release\n"}
+    )
+    repo.branch_switch("main")
+    repo.write_commit_push(
+        "Main link commit", {f"{link_path}/main-one.txt": "main one\n"}
+    )
+    pin = link_pin_at(repo, link_path)
+
+    # `feature-branch` is created here, so the link's branch of that name has no revision of its
+    # own yet. The commit of the link merge then finds no newer latest on it, and commits
+    # the merge over the staged state.
+    repo.branch_create("feature-branch")
+    repo.write_files({f"{link_path}/staged-file.txt": "staged on feature\n"})
+    repo.stage(f"{link_path}/staged-file.txt")
+    repo.branch_merge_start(
+        "release-branch", link=link_path, message="Release into feature"
+    )
+
+    merged = repo.revision_info(link_pin_at(repo, link_path))
+    staged = repo.revision_info(merged.merge.split()[0])
+    assert (staged.revision, staged.parent) == ("0", pin), (
+        f"The merge revision's first parent is the state staged on the pin, got {staged}"
+    )
+
+    repo.branch_switch("main")
+    repo.write_commit_push(
+        "Second main link commit", {f"{link_path}/main-two.txt": "main two\n"}
+    )
+    repo.branch_switch("feature-branch")
+    with pytest.raises(LoreException) as refused:
+        repo.branch_merge_start("main", link=link_path, no_commit=True)
+
+    assert refused.value.returncode == DIVERGENT, str(refused.value)
+    assert not repo.file_exists(f"{link_path}/main-two.txt"), (
+        "The refused merge brings in nothing"
+    )
 
 
 @pytest.mark.smoke
