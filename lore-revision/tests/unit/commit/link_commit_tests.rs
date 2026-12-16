@@ -20,6 +20,7 @@ use lore_revision::commit::refuse_scoped_link_commit;
 use lore_revision::commit::reject_unmovable_link_mounts;
 use lore_revision::commit::reject_unsettled_discard;
 use lore_revision::commit::repins;
+use lore_revision::commit::roots_path_for_message;
 use lore_revision::link::LinkFlags;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
@@ -293,7 +294,8 @@ async fn a_commit_refuses_a_staged_repository_whose_mounts_follow_different_bran
 
 /// A commit refuses to drop a link node whose row the link registry keeps, staged for deletion
 /// itself or below a deleted directory, and a conflict nobody resolved below a deleted directory,
-/// and drops a link whose row is taken out of the registry, as `lore link remove` stages it.
+/// and lets a link whose row is taken out of the registry, as `lore link remove` stages it, be
+/// dropped.
 #[tokio::test]
 async fn a_commit_refuses_to_drop_a_link_the_registry_keeps_or_an_unresolved_conflict() {
     LORE_CONTEXT
@@ -334,6 +336,55 @@ async fn a_commit_refuses_to_drop_a_link_the_registry_keeps_or_an_unresolved_con
             reject_unsettled_discard(&repository, &state, &roots, &[(a, link)], &[])
                 .await
                 .expect("the registry no longer holds the dropped link");
+        })
+        .await;
+}
+
+/// A node below the root of a commit walk is named by its working-tree path below the walk's
+/// working-tree path, and a link outside that root by its path in the tree, which is no
+/// working-tree path. A commit still refuses to drop that link while the registry keeps it.
+#[tokio::test]
+async fn a_link_outside_the_walk_root_is_named_outside_the_working_tree() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (state, linked, outside, _) =
+                in_memory::linking_twice(&repository, Hash::from_u64(1)).await;
+            let lib = in_memory::add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                in_memory::directory("lib"),
+                "lib",
+            )
+            .await;
+            let inside = in_memory::add(
+                &state,
+                repository.clone(),
+                lib,
+                in_memory::link_node("c", linked, Hash::from_u64(1)),
+                "c",
+            )
+            .await;
+            let roots = [(
+                RelativePath::new_from_initial_path("m").expect("a path"),
+                lib,
+            )];
+            let named = async |node| {
+                let path = roots_path_for_message(&repository, &state, &roots, node).await;
+                (path.text, path.in_working_tree)
+            };
+
+            assert_eq!(named(inside).await, ("m/c".to_string(), true));
+            assert!(!named(outside).await.1);
+            let link = NodeFlags::Link.bits();
+            let refused =
+                reject_unsettled_discard(&repository, &state, &roots, &[(outside, link)], &[])
+                    .await
+                    .expect_err("the registry keeps the dropped link");
+            assert!(refused.is_invalid_arguments(), "{refused:?}");
         })
         .await;
 }

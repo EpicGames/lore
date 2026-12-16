@@ -14,6 +14,7 @@ use lore_revision::branch;
 use lore_revision::branch::DEFAULT_HISTORY_STEP_SIZE;
 use lore_revision::change::FileAction;
 use lore_revision::commit::commit_in_memory_revision;
+use lore_revision::link::LinkFlags;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
@@ -1154,8 +1155,7 @@ mod push {
             )
             .await
             .expect("push onto the head");
-            assert!(result.success);
-            assert!(!result.fast_forward_merged);
+            assert_eq!(result.outcome, HeadOutcome::Stored);
 
             let summary = report.summary();
             assert_eq!(summary.store_latest_attempts, 1);
@@ -1283,7 +1283,7 @@ mod push {
             )
             .await
             .expect("push with changed file metadata");
-            assert!(result.success);
+            assert_eq!(result.outcome, HeadOutcome::Stored);
 
             let summary = report.summary();
             assert_eq!(summary.num_metadata_reads, CHANGED);
@@ -1338,7 +1338,7 @@ mod push {
             )
             .await
             .expect("fast-forward merge");
-            assert!(result.fast_forward_merged);
+            assert_eq!(result.outcome, HeadOutcome::FastForwardMerged);
 
             let summary = report.summary();
             assert_eq!(summary.store_latest_attempts, 1);
@@ -1351,6 +1351,238 @@ mod push {
             assert_eq!(phase_total(&summary), summary.elapsed);
         }))
         .await;
+    }
+
+    /// A name, and for a link its pin, flags and branch, which [`serialize_revision_linking`]
+    /// places.
+    type LinkingEntry<'a> = (&'a str, Option<(Hash, LinkFlags, BranchId)>);
+
+    /// A revision on `parent`, numbered `number`, holding each of `entries` in that order: a name
+    /// and, for a link mounting the root of `linked`, its pin, flags and branch, or none for a
+    /// file.
+    async fn serialize_revision_linking(
+        repository: &Arc<RepositoryContext>,
+        branch: BranchId,
+        parent: Hash,
+        number: u64,
+        linked: RepositoryId,
+        entries: &[LinkingEntry<'_>],
+    ) -> Hash {
+        let state = new_revision(repository, branch, parent, Hash::default(), number).await;
+        for &(name, link) in entries {
+            let Some((pin, flags, link_branch)) = link else {
+                state
+                    .node_add(
+                        repository.clone(),
+                        ROOT_NODE,
+                        Node {
+                            flags: NodeFlags::File.bits(),
+                            name_hash: lore_storage::hash::hash_string(name),
+                            ..Default::default()
+                        },
+                        name,
+                    )
+                    .await
+                    .expect("add the file");
+                continue;
+            };
+            let link = state
+                .node_add(
+                    repository.clone(),
+                    ROOT_NODE,
+                    Node {
+                        flags: NodeFlags::Link.bits(),
+                        child: ROOT_NODE,
+                        address: Address {
+                            hash: pin,
+                            context: linked.into(),
+                        },
+                        name_hash: lore_storage::hash::hash_string(name),
+                        ..Default::default()
+                    },
+                    name,
+                )
+                .await
+                .expect("add the link node");
+            state
+                .link_add(repository.clone(), linked, link_branch, pin, link, flags)
+                .await
+                .expect("register the link");
+        }
+        state
+            .serialize(repository.clone(), &get_write_token())
+            .await
+            .expect("serialize state")
+    }
+
+    /// A fast-forward merge onto a latest revision that added a file is declined as changing a
+    /// linked repository where the incoming revision moves a link of its parent to a linked
+    /// revision whose mounted tree is the same, or changes the link's flags or branch. It lands
+    /// with the incoming revision's links where it adds or removes a link, or keeps every link,
+    /// registered alike or at other nodes.
+    #[tokio::test]
+    async fn a_fast_forward_merge_is_declined_where_it_moves_a_pin_and_lands_the_incoming_links_otherwise()
+     {
+        type Entries = &'static [(&'static str, Option<(usize, LinkFlags, u8)>)];
+        const M: Option<(usize, LinkFlags, u8)> = Some((0, LinkFlags::NoFlags, 0));
+        let cases: [(&str, Entries, Entries, HeadOutcome); 7] = [
+            (
+                "a pin move",
+                &[("v-m", M)],
+                &[("v-m", Some((1, LinkFlags::NoFlags, 0)))],
+                HeadOutcome::Declined(DeclineReason::ChangesLinkedRepository),
+            ),
+            (
+                "a link added",
+                &[("v-m", M)],
+                &[("v-m", M), ("v-n", M)],
+                HeadOutcome::FastForwardMerged,
+            ),
+            (
+                "a link removed",
+                &[("v-m", M), ("v-n", M)],
+                &[("v-m", M)],
+                HeadOutcome::FastForwardMerged,
+            ),
+            (
+                "a flags change",
+                &[("v-m", M)],
+                &[("v-m", Some((0, LinkFlags::DisableAutoFollow, 0)))],
+                HeadOutcome::Declined(DeclineReason::ChangesLinkedRepository),
+            ),
+            (
+                "a branch change",
+                &[("v-m", M)],
+                &[("v-m", Some((0, LinkFlags::NoFlags, 7)))],
+                HeadOutcome::Declined(DeclineReason::ChangesLinkedRepository),
+            ),
+            (
+                "links registered alike",
+                &[("v-m", M)],
+                &[("v-m", M), ("merged.txt", None)],
+                HeadOutcome::FastForwardMerged,
+            ),
+            (
+                "links registered at other nodes",
+                &[("v-m", M)],
+                &[("merged.txt", None), ("v-m", M)],
+                HeadOutcome::FastForwardMerged,
+            ),
+        ];
+        for (case, base_entries, incoming_entries, outcome) in cases {
+            let (immutable_store, mutable_store, execution) =
+                test_store_create().await.expect("Failed to create stores");
+
+            Box::pin(LORE_CONTEXT.scope(execution, async move {
+                let repository = Arc::new(RepositoryContext::new_server_context(
+                    immutable_store,
+                    mutable_store,
+                    random::<RepositoryId>(),
+                    allow_all_repositories(),
+                ));
+                let branch = create_test_branch(&repository).await;
+                let linked = random::<RepositoryId>();
+                let linked_repository = repository.to_link_context(linked).await;
+                let mut pins = Vec::new();
+                for number in 1..=2 {
+                    pins.push(
+                        serialize_revision_adding_a_file(
+                            &linked_repository,
+                            BranchId::default(),
+                            pins.last().copied().unwrap_or_default(),
+                            Hash::default(),
+                            number,
+                            "x.txt",
+                        )
+                        .await
+                        .revision(),
+                    );
+                }
+                let pinned = |entries: Entries| {
+                    entries
+                        .iter()
+                        .map(|&(name, link)| {
+                            (
+                                name,
+                                link.map(|(pin, flags, branch)| {
+                                    (pins[pin], flags, BranchId::from([branch; 16]))
+                                }),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let base = serialize_revision_linking(
+                    &repository,
+                    branch,
+                    Hash::default(),
+                    1,
+                    linked,
+                    &pinned(base_entries),
+                )
+                .await;
+                try_store_latest(repository.clone(), branch, Hash::default(), base)
+                    .await
+                    .expect("store the base");
+                let latest =
+                    commit_files(&repository, branch, base, &[Change::Add("other.txt")]).await;
+                let incoming = serialize_revision_linking(
+                    &repository,
+                    branch,
+                    base,
+                    2,
+                    linked,
+                    &pinned(incoming_entries),
+                )
+                .await;
+
+                let result = push(
+                    repository.clone(),
+                    None,
+                    branch,
+                    incoming,
+                    crate::util::test_support::PUSH_ANY,
+                    false,
+                    true,
+                    DEFAULT_HISTORY_STEP_SIZE,
+                    RevisionListAcceleration::default(),
+                    &mut PushReport::new(
+                        PushHandler::Legacy,
+                        Default::default(),
+                        lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                    ),
+                )
+                .await
+                .expect("push");
+
+                assert_eq!(result.outcome, outcome, "{case}");
+                let stored = branch::load_latest(repository.clone(), branch)
+                    .await
+                    .expect("load the latest revision");
+                if outcome == HeadOutcome::FastForwardMerged {
+                    let pins = |revision| {
+                        let repository = repository.clone();
+                        async move {
+                            let mut pins: Vec<Hash> = State::deserialize(repository.clone(), revision)
+                                .await
+                                .expect("load the revision")
+                                .link_list(repository)
+                                .await
+                                .expect("list the links")
+                                .into_iter()
+                                .map(|row| row.signature)
+                                .collect();
+                            pins.sort();
+                            pins
+                        }
+                    };
+                    assert_eq!(pins(stored).await, pins(incoming).await, "{case}");
+                    assert_ne!(stored, latest, "{case}");
+                } else {
+                    assert_eq!((result.revision, stored), (latest, latest), "{case}");
+                }
+            }))
+            .await;
+        }
     }
 
     /// Stores a revision on `parent`, numbered `number`, whose metadata is the blob `metadata`
@@ -1564,7 +1796,7 @@ mod push {
             let expected = commit_unpushed(&repository, branch, latest, &pushed).await;
 
             let result = push_merging(&repository, branch, incoming).await;
-            assert!(result.fast_forward_merged);
+            assert_eq!(result.outcome, HeadOutcome::FastForwardMerged);
 
             assert_eq!(
                 stored_paths(&repository, result.revision).await,
@@ -1691,7 +1923,7 @@ mod push {
             .await;
 
             let result = push_merging(&repository, branch, incoming).await;
-            assert!(result.fast_forward_merged);
+            assert_eq!(result.outcome, HeadOutcome::FastForwardMerged);
             let merged = result.revision;
 
             let latest_state = State::deserialize(repository.clone(), latest)
@@ -1761,10 +1993,9 @@ mod push {
             let deleting =
                 commit_unpushed(&repository, branch, base, &[Change::Delete("dir/a.txt")]).await;
             commit_files(&repository, branch, base, &[Change::Add("more.txt")]).await;
-            assert!(
-                push_merging(&repository, branch, deleting)
-                    .await
-                    .fast_forward_merged
+            assert_eq!(
+                push_merging(&repository, branch, deleting).await.outcome,
+                HeadOutcome::FastForwardMerged
             );
             let moving = commit_unpushed(
                 &repository,
@@ -1774,7 +2005,10 @@ mod push {
             )
             .await;
 
-            assert!(!push_merging(&repository, branch, moving).await.success);
+            assert_eq!(
+                push_merging(&repository, branch, moving).await.outcome,
+                HeadOutcome::Declined(DeclineReason::Conflicts)
+            );
         }))
         .await;
     }
@@ -1822,7 +2056,10 @@ mod push {
             )
             .await
             .expect("a declined push is answered, not failed");
-            assert!(!result.success);
+            assert_eq!(
+                result.outcome,
+                HeadOutcome::Declined(DeclineReason::NotFastForward)
+            );
             assert_eq!(result.revision, chain[1]);
 
             report.finish();
@@ -1913,7 +2150,7 @@ mod push {
             )
             .await
             .expect("push onto the head");
-            assert!(result.success);
+            assert_eq!(result.outcome, HeadOutcome::Stored);
 
             let summary = report.summary();
             assert_eq!(
@@ -1973,7 +2210,7 @@ mod push {
             )
             .await
             .expect("fast-forward merge");
-            assert!(result.fast_forward_merged);
+            assert_eq!(result.outcome, HeadOutcome::FastForwardMerged);
 
             let summary = report.summary();
             assert_eq!(
@@ -2033,7 +2270,7 @@ mod push {
             )
             .await
             .expect("fast-forward merge");
-            assert!(result.fast_forward_merged);
+            assert_eq!(result.outcome, HeadOutcome::FastForwardMerged);
 
             let summary = report.summary();
             assert_eq!(summary.merge_prefetch.runs, 1, "{}", summary.merge_prefetch);

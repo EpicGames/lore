@@ -145,7 +145,7 @@ fn interpret_cache_read<T, E: ErrorSet>(
 fn acceleration_miss<T>(result: Result<Option<T>, StateError>) -> Result<Option<T>, StateError> {
     match result {
         Ok(value) => Ok(value),
-        Err(err) if err.is_slow_down() || err.is_cancelled() => Err(err),
+        Err(err) if err.is_slow_down_or_cancelled() => Err(err),
         Err(_) => Ok(None),
     }
 }
@@ -378,7 +378,7 @@ pub(crate) async fn walk_segment_revisions(
         }
         let state = match State::deserialize(repository.clone(), hash).await {
             Ok(state) => state,
-            Err(err) if err.is_slow_down() || err.is_cancelled() => return Err(err),
+            Err(err) if err.is_slow_down_or_cancelled() => return Err(err),
             Err(_) => break,
         };
         let number = state.revision_number();

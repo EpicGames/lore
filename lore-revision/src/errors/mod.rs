@@ -111,6 +111,14 @@ pub enum StateErrors {
     MissingIdentity,
 }
 
+impl StateErrors {
+    /// Whether the store asked for less work or the request was cancelled: a failure no fallback
+    /// may answer.
+    pub fn is_slow_down_or_cancelled(&self) -> bool {
+        self.is_slow_down() || self.is_cancelled()
+    }
+}
+
 /// Reduces a fallible result to an optional value, holding back the failures
 /// the caller must still see.
 ///

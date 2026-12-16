@@ -50,7 +50,7 @@ pub(crate) async fn info(
     let owner_branch = chain.owner_branch(parent_branch);
 
     let found = chain.innermost_link(&link_path).await;
-    if !link::is_live_link(&found) && chain.stale_row().await?.is_some() {
+    if chain.stale_row_unless_live(&found).await?.is_some() {
         link::warn_stale_row(link_path.as_str());
         return Err(LinkPathNotFound {
             path: link_path.to_string(),

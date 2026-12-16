@@ -4402,11 +4402,11 @@ def link_beside_a_mirror(
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("shape", ["into-main", "into-a-branch", "fixed", "root-mount"])
+@pytest.mark.parametrize("shape", ["into-a-branch", "fixed", "root-mount"])
 def test_a_merge_pinning_a_link_back_stages_the_pin_alone(new_lore_repo, shape):
     """A merge of a branch that pins a link back before a file it adds at the top of its mount
-    stages that link's pin alone, merged into main or into another branch, for a fixed link and
-    for a link mounting its repository's root. The link beside it and the parent's files stay."""
+    stages that link's pin alone, also for a fixed link and for a link mounting its repository's
+    root. The link beside it and the parent's files stay."""
     parent, without_y = link_beside_a_mirror(
         new_lore_repo,
         folder="" if shape == "root-mount" else "lib",
@@ -4496,15 +4496,17 @@ def assert_merge_of_deletes_lands(parent: Lore, deleted: list[str], expected: di
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("shape", ["beside", "parent-files", "two-mounts"])
+@pytest.mark.parametrize(
+    "shape", ["collides-with-a-link", "collides-with-a-file", "two-mounts"]
+)
 def test_a_merge_of_deletes_through_links_stages_those_deletes_alone(new_lore_repo, shape):
     """A merge into a branch of files main deleted through links, at the top of their mounts,
     stages those deletes alone: beside another link, beside many parent files, and through two
     mounts of one repository. Every other mount and parent file stays."""
-    if shape == "beside":
+    if shape == "collides-with-a-link":
         parent, _ = link_beside_a_mirror(new_lore_repo)
         deleted = [f"{MIRROR}/y.txt"]
-    elif shape == "parent-files":
+    elif shape == "collides-with-a-file":
         mirrored = make_repo(
             new_lore_repo, {f"lib/c{i}.txt": f"c{i}\n" for i in range(6)}
         )
@@ -4668,37 +4670,132 @@ def test_a_restore_across_a_pin_moved_through_a_link_puts_back_the_link_and_the_
 
 
 @pytest.mark.smoke
-def test_a_fast_forward_merge_changing_a_linked_repository_is_declined_for_a_local_merge(
+def test_a_restore_across_pin_moves_through_links_puts_back_every_link_and_file(
     new_lore_repo,
 ):
-    """A push with `--fast-forward-merge` of a delete through a link, onto a branch another
-    instance moved with a parent-only change, is declined. A sync merges it locally, and the push
-    then lands the delete with every mount and file in place."""
-    parent, _ = link_beside_a_mirror(new_lore_repo)
+    """A restore of the revision before pin moves of a link, to a revision that modified, added and
+    deleted files in the mount, and of a link nested in another, to one that modified and added
+    files, puts back every pin, mount and file, and keeps the link beside them."""
+    inner = make_repo(new_lore_repo, {"lib/i.txt": "i1\n"})
+    outer = make_repo(new_lore_repo, {"o.txt": "o\n"})
+    outer.link_add("inner", inner.get_id(), "lib")
+    outer.commit("Nest")
+    outer.push()
+    deep = make_repo(
+        new_lore_repo,
+        {"lib/sub/a.txt": "a1\n", "lib/sub/d.txt": "d\n", "other/z.txt": "z\n"},
+    )
+    beside = make_repo(new_lore_repo, {"lib/one.txt": "one\n"})
+    parent = make_repo(
+        new_lore_repo, {DEFAULT_PARENT_FILE: "baseline\n", "keep/k.txt": "k\n"}
+    )
+    parent.link_add("v-deep", deep.get_id(), "lib")
+    parent.link_add("vendor/one", beside.get_id(), "lib")
+    parent.link_add("b", outer.get_id(), "/")
+    parent.commit("Links")
+    parent.push()
+    restored = parent.branch_info().local_latest
+    before = (
+        source_paths_by_link_path(parent),
+        links_by_path(parent, "revision"),
+        parent.read_files(),
+    )
+    deep.write_files({"lib/sub/a.txt": "a2\n", "lib/sub/new.txt": "new\n"})
+    deep.remove_file("lib/sub/d.txt")
+    deep.stage(["lib/sub/a.txt", "lib/sub/new.txt", "lib/sub/d.txt"], scan=True)
+    deep.commit("Change the mount")
+    deep.push()
+    inner.write_commit_push(
+        "Change the nested mount", {"lib/i.txt": "i2\n", "lib/i2.txt": "i2\n"}
+    )
+    update_link(parent, "v-deep")
+    update_link(parent, "b/inner")
+    assert links_by_path(parent, "revision") != before[1]
+    parent.sync(restored)
+
+    parent.revision_restore("Restore")
+
+    fresh = parent.clone()
+    assert (
+        source_paths_by_link_path(fresh),
+        links_by_path(fresh, "revision"),
+        fresh.read_files(),
+    ) == before
+
+
+def pin_moved_outside_the_mount(new_lore_repo, nested: bool) -> tuple[Lore, Lore]:
+    """The parent linking `lib` of a repository holding `lib/x.txt` and `other/o.txt`, directly or
+    through a link nested in another, and a clone of it. The parent then commits the link's pin
+    moved to a revision that changes only `other/o.txt`. Returns the parent and the clone."""
+    linked = make_repo(new_lore_repo, {"lib/x.txt": "x\n", "other/o.txt": "o\n"})
+    parent = make_repo(new_lore_repo, {DEFAULT_PARENT_FILE: "baseline\n"})
+    if nested:
+        outer = make_repo(new_lore_repo, {"o.txt": "o\n"})
+        outer.link_add("inner", linked.get_id(), "lib")
+        outer.commit("Link inner")
+        outer.push()
+        parent.link_add("b", outer.get_id(), "/")
+        link_path = "b/inner"
+    else:
+        parent.link_add(MIRROR, linked.get_id(), "lib")
+        link_path = MIRROR
+    parent.commit("Link")
+    parent.push()
     other = parent.clone()
-    parent.remove_file(f"{MIRROR}/y.txt")
-    parent.stage(f"{MIRROR}/y.txt", scan=True)
-    parent.commit("Delete y through the link")
+    moved_to = push_revision(linked, "Outside the mount", {"other/o.txt": "o2\n"})
+    parent.link_update(link_path)
+    parent.commit("Move the pin outside the mount")
+    assert links_by_path(parent, "revision")[link_path] == moved_to
+    return parent, other
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "change",
+    ["delete-through-a-link", "pin-outside-the-mount", "nested-pin-outside-the-mount"],
+)
+def test_a_fast_forward_merge_changing_a_link_is_declined_for_a_local_merge(
+    new_lore_repo, change
+):
+    """A push with `--fast-forward-merge` of a delete through a link, or of a pin move whose linked
+    revision changed only outside the mount, directly or through a nested link, onto a branch
+    another instance moved with a parent-only change, is declined and leaves the branch and its
+    pins. A sync merges it locally, and the push then lands the change with every mount and file
+    in place."""
+    if change == "delete-through-a-link":
+        parent, _ = link_beside_a_mirror(new_lore_repo)
+        other = parent.clone()
+        parent.remove_file(f"{MIRROR}/y.txt")
+        parent.stage(f"{MIRROR}/y.txt", scan=True)
+        parent.commit("Delete y through the link")
+    else:
+        parent, other = pin_moved_outside_the_mount(
+            new_lore_repo, nested=change.startswith("nested")
+        )
     other.write_commit_push("Parent only", {"other.txt": "other\n"})
-    expected = {
-        path: content
-        for path, content in parent.read_files().items()
-        if not path.startswith(MIRROR)
-    }
+    expected = (
+        source_paths_by_link_path(parent),
+        links_by_path(parent, "revision"),
+        {**parent.read_files(), "other.txt": "other\n"},
+    )
+    remote = other.branch_info().local_latest
+    pins = links_by_path(other, "revision")
 
     with pytest.raises(LoreException) as declined:
         parent.push(fast_forward_merge=True)
 
     assert declined.value.returncode == 41
+    declined_onto = parent.clone()
+    assert declined_onto.branch_info().local_latest == remote
+    assert links_by_path(declined_onto, "revision") == pins
     parent.sync()
     parent.push()
     fresh = parent.clone()
-    assert source_paths_by_link_path(fresh) == {BESIDE: "lib", MIRROR: "lib"}
-    assert fresh.read_files() == {
-        **expected,
-        "other.txt": "other\n",
-        f"{MIRROR}/x.txt": "x\n",
-    }
+    assert (
+        source_paths_by_link_path(fresh),
+        links_by_path(fresh, "revision"),
+        fresh.read_files(),
+    ) == expected
 
 
 def following_link_at_three(

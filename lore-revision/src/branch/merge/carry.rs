@@ -1756,7 +1756,8 @@ async fn take_folder(
                 None,
             )
             .await
-            .forward::<MergeError>("staging a delete in the link")
+            .forward::<MergeError>("staging a delete in the link")?;
+            Ok(())
         }
         (None, None) => Ok(()),
     }

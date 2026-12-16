@@ -61,9 +61,7 @@ pub(crate) async fn remove(
     let inner_state = chain.innermost.state.clone();
 
     let found = chain.innermost_link(&link_path).await;
-    if !crate::link::is_live_link(&found)
-        && let Some(row) = chain.stale_row().await?
-    {
+    if let Some(row) = chain.stale_row_unless_live(&found).await? {
         lore_debug!("Removing the stale link row at {link_path}");
         with_operation::<_, LinkError, _>(repository.file_system(), async |operation| {
             unregister_link(
@@ -189,7 +187,6 @@ async fn unregister_link(
 
     state_staged.reparent_onto(state_current.revision());
 
-    // Serialize the staged state
     let signature = state_staged
         .serialize(repository.clone(), token)
         .await

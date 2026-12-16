@@ -1042,6 +1042,71 @@ pub async fn committed_repository(
     (repository, tempdir)
 }
 
+/// The staged state of `repository`'s current revision with each of `mounts`, a name, a repository
+/// and a pin, mounted at the root of the working tree.
+#[allow(dead_code)]
+pub async fn stage_mounts(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    mounts: &[(
+        &str,
+        lore_revision::lore::RepositoryId,
+        lore_base::types::Hash,
+    )],
+) {
+    let token = repository
+        .try_write_token()
+        .expect("The repository was opened for writing");
+    let (revision, _branch) = lore_revision::instance::load_current_anchor_boxed(repository)
+        .await
+        .expect("loading the current anchor");
+    let state = lore_revision::state::State::deserialize(repository.clone(), revision)
+        .await
+        .expect("reading the committed state");
+    for (name, linked, pin) in mounts {
+        let node = in_memory::add(
+            &state,
+            repository.clone(),
+            lore_revision::node::ROOT_NODE,
+            in_memory::link_node(name, *linked, *pin),
+            name,
+        )
+        .await;
+        state
+            .link_add(
+                repository.clone(),
+                *linked,
+                lore_base::types::BranchId::default(),
+                *pin,
+                node,
+                lore_revision::link::LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a mount");
+    }
+    state.reparent_onto(revision);
+    let staged = state
+        .serialize(repository.clone(), token)
+        .await
+        .expect("storing the staged state");
+    lore_revision::instance::store_staged_anchor(repository, staged)
+        .await
+        .expect("staging the mounts");
+}
+
+/// The link path of each link `events` report.
+#[allow(dead_code)]
+pub fn listed_paths(events: &[lore_revision::interface::LoreEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            lore_revision::interface::LoreEvent::LinkEntry(entry) => {
+                Some(entry.link_path.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Creates the branch `name` in `category` off the current branch of `repository`'s instance, as
 /// `lore_branch_create` does: under `id` where one is given, and forced where `force` is set.
 #[allow(dead_code)]

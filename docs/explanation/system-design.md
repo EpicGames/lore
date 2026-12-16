@@ -2747,8 +2747,8 @@ A merge, cherry-pick, revert or restore of the parent stages nothing below a mou
 inside a linked repository reaches a merge only as that link's own merge or its pin. A cherry-pick
 or revert applies neither: it warns once per link whose changes it leaves, and refuses a revision
 that changes nothing outside links. A restore puts each link back at the pin of the revision it
-restores. A server-side fast-forward merge that would change a linked repository is declined, and
-the client merges.
+restores. A server-side fast-forward merge that would change a linked repository, or move a link's pin,
+branch or flags, is declined, and the user merges locally: `lore sync`, then `lore push`.
 
 One branch may replace a folder with an auto-following link while the other branch only changes,
 adds or deletes files in that folder, or adds folders to it. The merge then carries those changes

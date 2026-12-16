@@ -2651,6 +2651,21 @@ impl ResolvedLinkChain {
         Ok(None)
     }
 
+    /// The stale row ([`Self::stale_row`]) at `remainder_path`, unless `found`, the lookup of
+    /// [`Self::innermost_link`] there, found a link node not staged for deletion.
+    pub async fn stale_row_unless_live(
+        &self,
+        found: &Result<(NodeID, Node), LinkError>,
+    ) -> Result<Option<LinkReference>, LinkError> {
+        if found
+            .as_ref()
+            .is_ok_and(|(_, node)| !node.is_staged_delete())
+        {
+            return Ok(None);
+        }
+        self.stale_row().await
+    }
+
     /// The child (state, repository) mounted by level `index`: the next level's
     /// parent for an intermediate level, or `innermost`'s for the last level.
     /// Used by the inner -> outer folding passes.
@@ -2678,19 +2693,20 @@ pub(crate) fn is_stale_row(row: &LinkReference, node: &Node) -> bool {
         || RepositoryId::from(node.address.context) != row.repository
 }
 
-/// Whether `found`, a lookup of [`ResolvedLinkChain::innermost_link`], found a link node not staged
-/// for deletion, which a stale row at its path does not stand for.
-pub(crate) fn is_live_link(found: &Result<(NodeID, Node), LinkError>) -> bool {
-    found
-        .as_ref()
-        .is_ok_and(|(_, node)| !node.is_staged_delete())
-}
-
 /// Warns that the link registry holds a stale row ([`is_stale_row`]) at `path`, and how to repair it.
 pub(crate) fn warn_stale_row(path: &str) {
     crate::lore_warn!(
-        "{path}: the link is still recorded but its link node is missing; run `lore link remove \
-         {path}`, then `lore link add` with `--pin` to mount it again"
+        "{path}: the link registry still records a link the tree no longer holds at this path; \
+         run `lore link remove {path}`, then `lore link add` with `--pin` to mount it again"
+    );
+}
+
+/// Warns that the link registry holds a stale row ([`is_stale_row`]) of `repository` at
+/// `local_node`, a node whose path can't be read.
+pub(crate) fn warn_stale_row_without_path(repository: RepositoryId, local_node: NodeID) {
+    crate::lore_warn!(
+        "The link registry still records a link to repository {repository} at node {local_node}, \
+         which the tree no longer holds at any path"
     );
 }
 
@@ -3121,8 +3137,8 @@ impl LinkAtPath {
     }
 }
 
-/// Each link in `state`'s registry. Drops stale registry entries whose node is
-/// gone from the tree.
+/// Each link in `state`'s registry whose local node has a readable path, stale rows
+/// ([`is_stale_row`]) included. A path read the store slows down, or a cancellation, fails it.
 pub async fn link_pins_by_path(
     state: &Arc<State>,
     repository: Arc<RepositoryContext>,
@@ -3148,6 +3164,9 @@ async fn links_at_paths(
             .await
         {
             Ok(path) => path,
+            Err(err) if err.is_slow_down_or_cancelled() => {
+                return Err(err).forward::<LinkError>("Failed to read the path of a link");
+            }
             Err(err) => {
                 lore_debug!(
                     "Skipping link registry entry for node {} with no resolvable path: {err}",
@@ -3181,8 +3200,7 @@ pub async fn diff_link_pins(
     state_from: &Arc<State>,
     state_to: &Arc<State>,
 ) -> Result<Vec<LinkPinChange>, LinkError> {
-    let from_pins = link_pins_by_path(state_from, repository.clone()).await?;
-    let to_pins = link_pins_by_path(state_to, repository).await?;
+    let (from_pins, to_pins) = pins_of_both(repository, state_from, state_to).await?;
     Ok(link_pin_changes(&from_pins, &to_pins))
 }
 
@@ -3193,13 +3211,53 @@ pub async fn link_registries_differ(
     state_from: &Arc<State>,
     state_to: &Arc<State>,
 ) -> Result<bool, LinkError> {
-    let (from_pins, to_pins) = tokio::try_join!(
-        link_pins_by_path(state_from, repository.clone()),
-        link_pins_by_path(state_to, repository),
-    )?;
+    let (from_pins, to_pins) = pins_of_both(repository, state_from, state_to).await?;
     Ok(touched_link_repositories(&from_pins, &to_pins)
         .next()
         .is_some())
+}
+
+/// Whether a link of `state_from`'s registry moves its pin, branch or flags in `state_to`, per
+/// [`link_repinned`].
+pub async fn links_repinned(
+    repository: Arc<RepositoryContext>,
+    state_from: &Arc<State>,
+    state_to: &Arc<State>,
+) -> Result<bool, LinkError> {
+    let (from_pins, to_pins) = pins_of_both(repository, state_from, state_to).await?;
+    let from_by_path: HashMap<&str, &LinkAtPath> = from_pins
+        .iter()
+        .map(|from| (from.path.as_str(), from))
+        .collect();
+    Ok(to_pins.iter().any(|to| {
+        from_by_path
+            .get(to.path.as_str())
+            .is_some_and(|from| link_repinned(from, to))
+    }))
+}
+
+/// Whether `to` holds the link `from` holds, at its path and of its repository, at another pin,
+/// branch or flags. The mount is not compared: its node ids differ between pins.
+pub fn link_repinned(from: &LinkAtPath, to: &LinkAtPath) -> bool {
+    let (from_row, to_row) = (&from.reference, &to.reference);
+    from.path == to.path
+        && from_row.repository() == to_row.repository()
+        && (from_row.signature() != to_row.signature()
+            || from_row.branch() != to_row.branch()
+            || from_row.flags() != to_row.flags())
+}
+
+/// The links of `state_from` and of `state_to` at their paths ([`link_pins_by_path`]), read
+/// side by side.
+async fn pins_of_both(
+    repository: Arc<RepositoryContext>,
+    state_from: &Arc<State>,
+    state_to: &Arc<State>,
+) -> Result<(Vec<LinkAtPath>, Vec<LinkAtPath>), LinkError> {
+    tokio::try_join!(
+        link_pins_by_path(state_from, repository.clone()),
+        link_pins_by_path(state_to, repository),
+    )
 }
 
 /// [`diff_link_pins`] over the pins [`link_pins_by_path`] returned.

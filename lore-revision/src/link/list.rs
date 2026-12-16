@@ -158,10 +158,26 @@ async fn level_rows(
         rows.reserve(link_list.len());
         let mut link_contexts = HashMap::new();
         for reference in link_list {
-            let local_path = state
+            let local_path = match state
                 .node_path(repository.clone(), reference.local_node)
                 .await
-                .forward::<LinkError>("Failed resolving link node")?;
+            {
+                Ok(local_path) => local_path,
+                Err(err) if err.is_slow_down_or_cancelled() => {
+                    return Err(err).forward::<LinkError>("Failed resolving link node");
+                }
+                Err(err) => {
+                    let node = state
+                        .node(repository.clone(), reference.local_node)
+                        .await
+                        .forward::<LinkError>("Specified node is not a link node")?;
+                    if !super::is_stale_row(&reference, &node) {
+                        return Err(err).forward::<LinkError>("Failed resolving link node");
+                    }
+                    super::warn_stale_row_without_path(reference.repository, reference.local_node);
+                    continue;
+                }
+            };
             let Some(path) = mount.spell_str(&local_path) else {
                 continue;
             };

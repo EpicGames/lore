@@ -6932,9 +6932,7 @@ fn prepare_diff(repository: &RepositoryContext, mut diff: DiffResult) -> Prepare
     change::sort_by_path(&mut diff.changes);
     change::sort_conflict_by_path(&mut diff.conflicts);
 
-    // `state::diff` reports the files inside a link whose pin differs, which are left to the
-    // linked repository's own merge. Staged here, they would attach under the link node and
-    // replace its mount.
+    // Changes inside a link whose pin differs are left to the linked repository's own merge.
     let (changes, conflicts) = (diff.changes.len(), diff.conflicts.len());
     diff.changes.retain(|c| c.belongs_to(repository.id));
     diff.conflicts
@@ -11363,9 +11361,7 @@ pub async fn merge_into(
     .await
     .forward::<MergeError>("running diff")?;
 
-    // Realizing a linked repository's changes against the parent state attaches
-    // its file nodes under the parent's link node and overwrites
-    // `link_node.child`. Link contents go through `merge into --link`.
+    // Link contents go through `merge into --link`.
     changes.retain(|c| c.belongs_to(repository.id));
 
     change::sort_by_path(&mut changes);

@@ -7095,6 +7095,15 @@ impl State {
         self.serialized_link_list(repository).await
     }
 
+    /// The hash of the link registry the state was serialized with, `None` once the runtime copy
+    /// is loaded, which may carry edits.
+    pub fn serialized_link_list_hash(&self) -> Option<Hash> {
+        self.runtime_read()
+            .link_list
+            .is_none()
+            .then(|| self.data_read().hash_link)
+    }
+
     /// The hash the link registry serializes to, of the runtime copy where present.
     fn link_list_signature(&self) -> Hash {
         match self.runtime_read().link_list.as_ref() {
@@ -8625,7 +8634,7 @@ fn skip_linked_subtree(
     failures: Option<&mut AttributionFailures>,
 ) -> Result<(), StateError> {
     match err {
-        StateErrors::SlowDown(_) | StateErrors::Cancelled(_) => return Err(err),
+        _ if err.is_slow_down_or_cancelled() => return Err(err),
         _ if is_absent(&err) => {
             lore_debug!("{prefix} at {repository} @ {revision}: {err}");
         }
@@ -13830,8 +13839,7 @@ fn collect_new_addresses_recurse(
 
 /// Applies the changes of a 3-way diff to `target_state`, the tree of the revision they merge onto,
 /// staging them as `lore branch merge` stages them in a working tree, without touching any
-/// filesystem: the changes that belong to `repository` ([`NodeChange::belongs_to`]) sorted by
-/// path, the deletes staged first, deepest first
+/// filesystem: the changes sorted by path, the deletes staged first, deepest first
 /// ([`stage_realized_delete`]), the directories above each destination staged
 /// ([`stage_destination_ancestors`]), every other change staged in path order
 /// ([`stage_realized_change`]), and each changed path given the file metadata of the node of
@@ -13841,14 +13849,24 @@ fn collect_new_addresses_recurse(
 /// Preconditions:
 /// - The changes must be conflict-free (no entries with `Flags::Conflict`)
 /// - All fragment data referenced by the changes must already exist in the immutable store
+/// - Every change must belong to `repository` ([`NodeChange::belongs_to`]), or the apply fails as
+///   an internal error
 #[lore_macro::test_pub]
 pub(crate) async fn apply_tree_changes(
     repository: Arc<RepositoryContext>,
     target_state: Arc<State>,
     source: &Arc<State>,
-    changes: &mut Vec<NodeChange>,
+    changes: &mut [NodeChange],
 ) -> Result<(), StateError> {
-    changes.retain(|change| change.belongs_to(repository.id));
+    if let Some(change) = changes
+        .iter()
+        .find(|change| !change.belongs_to(repository.id))
+    {
+        return Err(StateError::internal(format!(
+            "the merged change at {} lies below a link",
+            change.path()
+        )));
+    }
     crate::change::sort_by_path(changes);
 
     for change in changes

@@ -4209,3 +4209,38 @@ async fn a_decision_merges_with_another_change_and_gives_way_to_a_delete() {
     })
     .await;
 }
+
+/// A change below the link at `Mount`, in the tree of the repository it links, fails the apply
+/// as an internal error.
+#[tokio::test]
+async fn a_change_below_a_link_fails_the_apply() {
+    run(|repository| async move {
+        let mut diff = diff(
+            &repository,
+            &[Edit::Write("Other.txt", 2)],
+            &[Edit::Write("File.txt", 3)],
+        )
+        .await;
+        let linked = repository
+            .to_link_context(RepositoryId::from(MOUNT_REPOSITORY))
+            .await;
+        let change = diff
+            .changes
+            .iter_mut()
+            .find(|change| change.path().as_str() == "Other.txt")
+            .expect("the change to Other.txt");
+        change.from.mapping.repository = linked.clone();
+        change.to.mapping.repository = linked;
+
+        let applied = apply_tree_changes(
+            repository.clone(),
+            revision_state(&repository, diff.target).await,
+            &revision_state(&repository, diff.source).await,
+            &mut diff.changes,
+        )
+        .await;
+
+        assert!(applied.is_err_and(|err| err.is_internal()));
+    })
+    .await;
+}

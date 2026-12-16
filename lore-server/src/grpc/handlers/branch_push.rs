@@ -22,6 +22,7 @@ use lore_revision::branch::BranchError;
 use lore_revision::branch::LATEST;
 use lore_revision::branch::push;
 use lore_revision::interface::ExecutionContext;
+use lore_revision::link;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::Metadata;
@@ -311,8 +312,8 @@ impl PushFailure {
 pub enum PushOutcome {
     /// The handler returned a response.
     Completed,
-    /// The push left the head where it was for the client to resolve: not a fast-forward and
-    /// not forced, or a fast-forward merge with conflicts.
+    /// The push left the latest revision where it was for the user to merge locally, for the
+    /// reason [`DeclineReason`] gives.
     Declined,
     /// The handler returned an error status for anything else, including a request rejected by
     /// authorization or for a zero revision, or it panicked. A request without a valid repository
@@ -854,13 +855,12 @@ pub async fn handler(
             load_response_repository_metadata(hook_dispatcher, repository.clone()),
         );
         let PushResult {
-            success,
-            fast_forward_merged,
+            outcome,
             revision,
             revision_number,
             branch_name,
-            ..
         } = pushed?;
+        let success = !matches!(outcome, HeadOutcome::Declined(_));
 
         if success {
             lore_spawn!({
@@ -899,7 +899,7 @@ pub async fn handler(
 
         Ok(Response::new(BranchPushResponse {
             success,
-            fast_forward_merged,
+            fast_forward_merged: outcome == HeadOutcome::FastForwardMerged,
             revision: revision.into(),
             revision_number,
             message,
@@ -973,44 +973,52 @@ pub(crate) fn dispatch_response_message(
         .message
 }
 
+/// How a push moved the latest revision of its branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadOutcome {
+    /// The incoming revision is the latest revision.
+    Stored,
+    /// A merge of the incoming revision onto the latest revision is the latest revision.
+    FastForwardMerged,
+    /// The latest revision stays where it was, for the user to merge locally (`lore sync`, then
+    /// `lore push`).
+    Declined(DeclineReason),
+}
+
+/// Why a push left the latest revision of its branch where it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclineReason {
+    /// The incoming revision does not descend from the latest revision, and the push asked for
+    /// no fast-forward merge.
+    NotFastForward,
+    /// The fast-forward merge has conflicts.
+    Conflicts,
+    /// The fast-forward merge changes a linked repository, or moves a link's pin, branch or flags.
+    ChangesLinkedRepository,
+}
+
 pub struct PushResult {
-    pub success: bool,
-    pub fast_forward_merged: bool,
+    pub outcome: HeadOutcome,
     pub revision: Hash,
     pub revision_number: u64,
     /// The name the branch metadata held when the push checked it, empty when it holds none.
     pub branch_name: String,
-    /// Whether the push was declined because its fast-forward merge changes a linked repository.
-    pub changes_linked_repository: bool,
 }
 
 struct HeadUpdate {
-    success: bool,
-    fast_forward_merged: bool,
+    outcome: HeadOutcome,
     /// The latest revision of the branch when the push is answered.
     revision: Hash,
     revision_number: u64,
-    changes_linked_repository: bool,
 }
 
 impl HeadUpdate {
-    /// A push that leaves the head at `current` for the client to resolve.
-    fn declined(current: Hash) -> Self {
+    /// A push that leaves the latest revision at `current`, declined for `reason`.
+    fn declined(current: Hash, reason: DeclineReason) -> Self {
         Self {
-            success: false,
-            fast_forward_merged: false,
+            outcome: HeadOutcome::Declined(reason),
             revision: current,
             revision_number: 0,
-            changes_linked_repository: false,
-        }
-    }
-
-    /// [`Self::declined`] for a fast-forward merge that changes a linked repository, which the
-    /// client merges.
-    fn declined_changing_linked_repository(current: Hash) -> Self {
-        Self {
-            changes_linked_repository: true,
-            ..Self::declined(current)
         }
     }
 }
@@ -1196,12 +1204,13 @@ pub(crate) async fn push_loaded(
         PreparedPush::Move {
             loaded,
             head_move: HeadMove::Merge,
-            ..
+            parents,
         } => {
             try_fast_forward_merge(
                 repository,
                 local_tier,
                 branch,
+                &parents.parent,
                 loaded.incoming,
                 loaded.head,
                 history_step_size,
@@ -1211,15 +1220,13 @@ pub(crate) async fn push_loaded(
             .await?
         }
     };
-    report.declined = !update.success;
+    report.declined = matches!(update.outcome, HeadOutcome::Declined(_));
 
     Ok(PushResult {
-        success: update.success,
-        fast_forward_merged: update.fast_forward_merged,
+        outcome: update.outcome,
         revision: update.revision,
         revision_number: update.revision_number,
         branch_name,
-        changes_linked_repository: update.changes_linked_repository,
     })
 }
 
@@ -1391,18 +1398,19 @@ async fn prepare_push(
     // If the incoming revision is already the latest revision the push is a no-op
     if loaded.head == latest {
         return Ok(PreparedPush::Done(HeadUpdate {
-            success: true,
-            fast_forward_merged: false,
+            outcome: HeadOutcome::Stored,
             revision: loaded.head,
             revision_number: loaded.incoming.revision_number(),
-            changes_linked_repository: false,
         }));
     }
 
     let Some(head_move) =
         decide_head_move(loaded.head, &loaded.incoming, force, fast_forward_merge)?
     else {
-        return Ok(PreparedPush::Done(HeadUpdate::declined(loaded.head)));
+        return Ok(PreparedPush::Done(HeadUpdate::declined(
+            loaded.head,
+            DeclineReason::NotFastForward,
+        )));
     };
 
     check_request_cancelled()?;
@@ -1547,11 +1555,9 @@ async fn store_new_head(
             .await;
 
             return Ok(HeadUpdate {
-                success: true,
-                fast_forward_merged: false,
+                outcome: HeadOutcome::Stored,
                 revision: new_head,
                 revision_number: incoming.revision_number(),
-                changes_linked_repository: false,
             });
         }
 
@@ -1562,12 +1568,15 @@ async fn store_new_head(
         // not depend on the head, so a retry does not verify them again.
         match decide_head_move(current, &incoming, force, fast_forward_merge)? {
             Some(HeadMove::Store) => {}
-            None => return Ok(HeadUpdate::declined(current)),
+            None => {
+                return Ok(HeadUpdate::declined(current, DeclineReason::NotFastForward));
+            }
             Some(HeadMove::Merge) => {
                 return try_fast_forward_merge(
                     repository,
                     local_tier,
                     branch,
+                    &parents.parent,
                     incoming,
                     current,
                     history_step_size,
@@ -1582,7 +1591,7 @@ async fn store_new_head(
 
 /// Attempts a server-side fast-forward merge when the target branch head has moved
 /// since the client created the merge revision. The fragments of the incoming revision
-/// must already be verified.
+/// must already be verified against `base_state`, the state of its first parent.
 ///
 /// Creates a new merge revision with:
 /// - `parent_self` = current branch head (target branch)
@@ -1590,7 +1599,7 @@ async fn store_new_head(
 ///
 /// Uses a three-way diff between the original merge base, the incoming revision,
 /// and the current head. If conflicts are detected, or the merge changes a linked
-/// repository, returns failure so the client can resolve locally.
+/// repository or moves a link's pin, returns failure for the user to merge locally.
 ///
 /// Retries via CAS loop if the branch head moves again during processing.
 #[allow(clippy::too_many_arguments)]
@@ -1599,6 +1608,7 @@ async fn try_fast_forward_merge(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
     branch: BranchId,
+    base_state: &Arc<State>,
     incoming_state: Arc<State>,
     mut current_head: Hash,
     history_step_size: u64,
@@ -1613,8 +1623,17 @@ async fn try_fast_forward_merge(
         "Attempting fast-forward merge"
     );
 
+    report.enter(PushPhase::FastForwardMerge);
+    check_request_cancelled()?;
+    if repins_a_link(&repository, base_state, &incoming_state).await? {
+        debug!("Fast-forward merge moves the pin of a link, rejecting");
+        return Ok(HeadUpdate::declined(
+            current_head,
+            DeclineReason::ChangesLinkedRepository,
+        ));
+    }
+
     loop {
-        report.enter(PushPhase::FastForwardMerge);
         // As in the plain push, a pass reaches here only while the latest revision is unmoved by
         // this push.
         check_request_cancelled()?;
@@ -1666,8 +1685,9 @@ async fn try_fast_forward_merge(
         {
             debug!("Fast-forward merge changes a linked repository, rejecting");
             report.fast_forward_merge_changes = None;
-            return Ok(HeadUpdate::declined_changing_linked_repository(
+            return Ok(HeadUpdate::declined(
                 current_head,
+                DeclineReason::ChangesLinkedRepository,
             ));
         }
         if !diff_result.conflicts.is_empty() {
@@ -1676,7 +1696,7 @@ async fn try_fast_forward_merge(
                 "Fast-forward merge has conflicts, rejecting"
             );
             report.fast_forward_merge_changes = None;
-            return Ok(HeadUpdate::declined(current_head));
+            return Ok(HeadUpdate::declined(current_head, DeclineReason::Conflicts));
         }
         // Recorded before the merge is applied, so a push that stops or fails short of storing it
         // still reports the size of the merge it was working on.
@@ -1802,11 +1822,9 @@ async fn try_fast_forward_merge(
             .await;
 
             return Ok(HeadUpdate {
-                success: true,
-                fast_forward_merged: true,
+                outcome: HeadOutcome::FastForwardMerged,
                 revision: new_revision,
                 revision_number,
-                changes_linked_repository: false,
             });
         }
 
@@ -1816,7 +1834,32 @@ async fn try_fast_forward_merge(
             "Fast-forward merge CAS failed, retrying"
         );
         current_head = previous_head;
+        report.enter(PushPhase::FastForwardMerge);
     }
+}
+
+/// Whether `incoming` moves the pin, branch or flags of a link `base` holds at the same path
+/// ([`link::links_repinned`]). A diff descends such a link and reports nothing where the mounted
+/// tree is the same, so only the registries show the move.
+async fn repins_a_link(
+    repository: &Arc<RepositoryContext>,
+    base: &Arc<State>,
+    incoming: &Arc<State>,
+) -> Result<bool, Status> {
+    if let (Some(base_links), Some(incoming_links)) = (
+        base.serialized_link_list_hash(),
+        incoming.serialized_link_list_hash(),
+    ) && base_links == incoming_links
+    {
+        return Ok(false);
+    }
+    link::links_repinned(repository.clone(), base, incoming)
+        .await
+        .filter_slow_down()?
+        .filter_cancelled()?
+        .warn_map_err(|err| {
+            Status::internal(format!("Failed to compare the link registries: {err}"))
+        })
 }
 
 /// Compute the next revision number from the parent revision numbers.

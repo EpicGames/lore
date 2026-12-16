@@ -3649,7 +3649,9 @@ async fn link_conflict(
     conflict: NodeID,
 ) -> CommitError {
     Conflict {
-        path: walk_path_for_message(repository, state, mount, conflict).await,
+        path: walk_path_for_message(repository, state, mount, conflict)
+            .await
+            .text,
     }
     .into()
 }
@@ -6113,21 +6115,25 @@ async fn reject_unsettled_discard(
     roots: &[(NodeID, u16)],
     below: &[(NodeID, u16)],
 ) -> Result<(), CommitError> {
-    if let Some(&(node, _)) = below
+    let is_link = |flags: u16| NodeFlags::from_bits_retain(flags).contains(NodeFlags::Link);
+    let mut links: Vec<NodeID> = roots
         .iter()
-        .find(|&&(_, flags)| NodeFlags::from_bits_retain(flags).is_staged_merge_unresolved())
-    {
-        return Err(Conflict {
-            path: roots_path_for_message(repository, state, walk_roots, node).await,
-        }
-        .into());
-    }
-    let links: Vec<NodeID> = roots
-        .iter()
-        .chain(below)
-        .filter(|&&(_, flags)| NodeFlags::from_bits_retain(flags).contains(NodeFlags::Link))
+        .filter(|&&(_, flags)| is_link(flags))
         .map(|&(node, _)| node)
         .collect();
+    for &(node, flags) in below {
+        if NodeFlags::from_bits_retain(flags).is_staged_merge_unresolved() {
+            return Err(Conflict {
+                path: roots_path_for_message(repository, state, walk_roots, node)
+                    .await
+                    .text,
+            }
+            .into());
+        }
+        if is_link(flags) {
+            links.push(node);
+        }
+    }
     if links.is_empty() {
         return Ok(());
     }
@@ -6156,13 +6162,16 @@ async fn reject_links_kept_registered(
         return Ok(());
     };
     let path = roots_path_for_message(repository, state, walk_roots, node).await;
-    Err(InvalidArguments {
-        reason: format!(
-            "the link at {path} is staged for deletion but still recorded; run `lore link remove \
-             {path}`"
-        ),
-    }
-    .into())
+    let text = &path.text;
+    let reason = if path.in_working_tree {
+        format!(
+            "the link at {text} is staged for deletion but still recorded; run `lore link remove \
+             {text}`"
+        )
+    } else {
+        format!("the link at {text} is staged for deletion but still recorded")
+    };
+    Err(InvalidArguments { reason }.into())
 }
 
 /// Refuses a registry row whose link node the commit leaves out (not staged, not in `base`), as
@@ -6209,13 +6218,16 @@ async fn reject_links_left_out(
         return Ok(());
     };
     let path = roots_path_for_message(repository, state, walk_roots, node).await;
-    Err(InvalidArguments {
-        reason: format!(
-            "the link at {path} is recorded but not staged, so the commit would leave it out; run \
-             `lore --force unstage {path}` to drop it, then `lore link add` to add it again"
-        ),
-    }
-    .into())
+    let text = &path.text;
+    let reason = if path.in_working_tree {
+        format!(
+            "the link at {text} is recorded but not staged, so the commit would leave it out; run \
+             `lore --force unstage {text}` to drop it, then `lore link add` to add it again"
+        )
+    } else {
+        format!("the link at {text} is recorded but not staged, so the commit would leave it out")
+    };
+    Err(InvalidArguments { reason }.into())
 }
 
 /// Frees the nodes staged for deletion, `discard`, and the nodes below them a walk collected,
@@ -7915,12 +7927,13 @@ async fn path_for_message(
 /// [`walk_path_for_message`] from the first of `walk_roots`, each a node a commit walk starts at and
 /// its working-tree path, that holds `node_id`, else from the first of them, or from the root
 /// where there are none.
+#[lore_macro::test_pub]
 async fn roots_path_for_message(
     repository: &Arc<RepositoryContext>,
     state: &State,
     walk_roots: &[(RelativePath, NodeID)],
     node_id: NodeID,
-) -> String {
+) -> MessagePath {
     let root = RelativePath::new();
     let mut walk_root = walk_roots
         .first()
@@ -7937,6 +7950,14 @@ async fn roots_path_for_message(
     walk_path_for_message(repository, state, walk_root, node_id).await
 }
 
+/// A path naming a node in a message.
+#[lore_macro::test_pub]
+struct MessagePath {
+    text: String,
+    /// Whether `text` is the node's path in the working tree.
+    in_working_tree: bool,
+}
+
 /// The working-tree path of `node_id` for a message, below `walk_root`, the node a commit walk
 /// starts at and its working-tree path: the tree of a link or a layer holds its paths from its own
 /// root. A node outside the walk's root, which a link mounting a subtree has, has no working-tree
@@ -7946,7 +7967,7 @@ async fn walk_path_for_message(
     state: &State,
     walk_root: (&RelativePath, NodeID),
     node_id: NodeID,
-) -> String {
+) -> MessagePath {
     let (root_path, root) = walk_root;
     let path = path_for_message(repository, state, node_id).await;
     let root_in_tree = if root == ROOT_NODE {
@@ -7954,17 +7975,25 @@ async fn walk_path_for_message(
     } else {
         path_for_message(repository, state, root).await
     };
+    let outside = |text| MessagePath {
+        text,
+        in_working_tree: false,
+    };
     let below = match path.strip_prefix(root_in_tree.as_str()) {
         Some(below) if root_in_tree.is_empty() || below.is_empty() || below.starts_with('/') => {
             below.trim_start_matches('/')
         }
-        _ if root_path.is_empty() => return format!("{path} (outside /{root_in_tree})"),
-        _ => return format!("{root_path}: {path} (outside /{root_in_tree})"),
+        _ if root_path.is_empty() => return outside(format!("{path} (outside /{root_in_tree})")),
+        _ => return outside(format!("{root_path}: {path} (outside /{root_in_tree})")),
     };
-    match (root_path.is_empty(), below.is_empty()) {
+    let text = match (root_path.is_empty(), below.is_empty()) {
         (true, _) => below.to_string(),
         (false, true) => root_path.as_str().to_string(),
         (false, false) => format!("{root_path}/{below}"),
+    };
+    MessagePath {
+        text,
+        in_working_tree: true,
     }
 }
 
@@ -9947,7 +9976,7 @@ pub async fn merge_tree_changes(
     repository: Arc<RepositoryContext>,
     state: Arc<State>,
     source: &Arc<State>,
-    changes: &mut Vec<change::NodeChange>,
+    changes: &mut [change::NodeChange],
 ) -> Result<(), CommitError> {
     state.set_parent_self(state.revision());
     state.set_parent_other(source.revision());
@@ -10214,7 +10243,9 @@ async fn freeze_path_for_message(
     mounts: &[(RelativePath, NodeID)],
     node_id: NodeID,
 ) -> String {
-    Box::pin(roots_path_for_message(repository, state, mounts, node_id)).await
+    Box::pin(roots_path_for_message(repository, state, mounts, node_id))
+        .await
+        .text
 }
 
 /// Whether the staged file or link `node` holds content stored already: a file with an address,

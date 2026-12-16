@@ -55,7 +55,6 @@ use lore_revision::file::stage;
 use lore_revision::file::write;
 use lore_revision::file::write::WriteFileOptions;
 use lore_revision::instance::InstanceId;
-use lore_revision::interface::LoreEvent;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::layer;
@@ -110,10 +109,12 @@ use crate::helper::create_branch_on_instance;
 use crate::helper::default_repository_creation_args;
 use crate::helper::drop_fragment;
 use crate::helper::in_memory;
+use crate::helper::listed_paths;
 use crate::helper::path_arguments;
 use crate::helper::recorded;
 use crate::helper::relative_path;
 use crate::helper::setup_test_execution;
+use crate::helper::stage_mounts;
 use crate::helper::stage_paths;
 use crate::helper::test_execution_with;
 use crate::helper::test_file_write;
@@ -1247,59 +1248,6 @@ async fn creating_a_branch_skips_a_linked_repository_that_refuses_it() {
         assert_eq!(pins, [(linked_repository(), revision, true)]);
     }))
     .await;
-}
-
-/// The staged state of `repository`'s current revision with each of `mounts`, a name, a repository
-/// and a pin, mounted at the root of the working tree.
-async fn stage_mounts(repository: &Arc<RepositoryContext>, mounts: &[(&str, RepositoryId, Hash)]) {
-    let token = repository
-        .try_write_token()
-        .expect("The repository was opened for writing");
-    let (revision, _branch) = lore_revision::instance::load_current_anchor_boxed(repository)
-        .await
-        .expect("loading the current anchor");
-    let state = State::deserialize(repository.clone(), revision)
-        .await
-        .expect("reading the committed state");
-    for (name, linked, pin) in mounts {
-        let node = in_memory::add(
-            &state,
-            repository.clone(),
-            lore_revision::node::ROOT_NODE,
-            in_memory::link_node(name, *linked, *pin),
-            name,
-        )
-        .await;
-        state
-            .link_add(
-                repository.clone(),
-                *linked,
-                BranchId::default(),
-                *pin,
-                node,
-                LinkFlags::NoFlags,
-            )
-            .await
-            .expect("adding a mount");
-    }
-    let staged = state
-        .serialize(repository.clone(), token)
-        .await
-        .expect("storing the staged state");
-    lore_revision::instance::store_staged_anchor(repository, staged)
-        .await
-        .expect("staging the mounts");
-}
-
-/// The link path of each link `events` report.
-fn listed_paths(events: &[LoreEvent]) -> Vec<String> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            LoreEvent::LinkEntry(entry) => Some(entry.link_path.to_string()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// A listing reports the mount of a linked repository whose pin the local store holds, and skips

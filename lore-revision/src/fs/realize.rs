@@ -5509,8 +5509,7 @@ pub(crate) async fn stage_realized_delete(
         Err(e) if e.is_node_not_found() => return Ok(()),
         Err(err) => return Err(err).forward::<SyncError>("Failed to stage change"),
     };
-
-    stage::stage_delete(
+    let marked = stage::stage_delete(
         repository.clone(),
         state_stage.clone(),
         change.path().clone(),
@@ -5525,10 +5524,17 @@ pub(crate) async fn stage_realized_delete(
     )
     .await
     .forward::<SyncError>("Failed to stage change")?;
+    let deleted = match marked {
+        Some(deleted) => deleted,
+        None => state_stage
+            .node(repository.clone(), node)
+            .await
+            .forward::<SyncError>("Failed to read the deleted node")?,
+    };
 
-    if change.from.is_link() {
+    if deleted.is_link() {
         state_stage
-            .link_remove_if_present(repository.clone(), change.from.address.context.into(), node)
+            .link_remove_if_present(repository.clone(), deleted.address.context.into(), node)
             .await
             .forward::<SyncError>("Failed to remove link from the link registry")?;
     }

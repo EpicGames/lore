@@ -2974,12 +2974,14 @@ async fn stage_delete_replaced(
         stats,
         link_tracker,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Stages the deletion of the node `node_id` at `relative_path`, and of everything below a
 /// directory this call marks, with the stage's own `node_flags`. A link below that directory leaves
-/// the link registry; the caller drops the row of `node_id` itself where it is a link.
+/// the link registry; the caller drops the row of `node_id` itself where it is a link. Answers the
+/// node this call marked, `None` where its deletion was staged already.
 #[lore_macro::test_pub]
 pub(crate) async fn stage_delete(
     repository: Arc<RepositoryContext>,
@@ -2989,7 +2991,7 @@ pub(crate) async fn stage_delete(
     node_flags: NodeFlags,
     stats: Arc<StageStats>,
     link_tracker: Option<Arc<crate::link::LinkTracker>>,
-) -> Result<(), StageError> {
+) -> Result<Option<Node>, StageError> {
     let Some(node) = stage_delete_node(
         &repository,
         &state,
@@ -3001,7 +3003,7 @@ pub(crate) async fn stage_delete(
     )
     .await?
     else {
-        return Ok(());
+        return Ok(None);
     };
 
     // Note that links do not need to recurse into directory, as the subtree exist in
@@ -3043,7 +3045,7 @@ pub(crate) async fn stage_delete(
         }
     }
 
-    Ok(())
+    Ok(Some(node))
 }
 
 fn stage_delete_recurse(
@@ -3054,7 +3056,7 @@ fn stage_delete_recurse(
     node_flags: NodeFlags,
     stats: Arc<StageStats>,
     link_tracker: Option<Arc<crate::link::LinkTracker>>,
-) -> Pin<Box<dyn Future<Output = Result<(), StageError>> + Send>> {
+) -> Pin<Box<dyn Future<Output = Result<Option<Node>, StageError>> + Send>> {
     Box::pin(stage_delete(
         repository,
         state,
@@ -8542,7 +8544,8 @@ async fn stage_realized_delete(
         stats,
         None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Finds the changes between the working tree and `state_target` below `relative_path`, restores

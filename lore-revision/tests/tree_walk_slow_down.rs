@@ -288,3 +288,54 @@ async fn a_refused_node_block_read_fails_a_root_file_lookup() {
     })
     .await;
 }
+
+/// A node-block read refused as `SlowDown` fails reading the links of a revision at their paths
+/// with it, rather than leaving out the link whose path it reads.
+#[tokio::test]
+async fn a_refused_node_block_read_fails_reading_the_links_at_their_paths() {
+    with_repository(async |source| {
+        let target: RepositoryId = Context::from(uuid::Uuid::now_v7()).into();
+        let pinned = Hash::from_u64(0x33);
+        let state = State::new();
+        let node = in_memory::add(
+            &state,
+            source.clone(),
+            ROOT_NODE,
+            in_memory::link_node("vendor", target, pinned),
+            "vendor",
+        )
+        .await;
+        state
+            .link_add(
+                source.clone(),
+                target,
+                in_memory::branch_id(),
+                pinned,
+                node,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("registering the link");
+        let revision =
+            in_memory::commit(&source, &state, Hash::default(), in_memory::branch_id()).await;
+        let refused = in_memory::revision_state(&source, revision)
+            .await
+            .tree(source.clone())
+            .await
+            .expect("the tree of the revision")
+            .hash_node;
+        let reader = refusing_reader(&source, refused).await;
+        let state = State::deserialize(reader.clone(), revision)
+            .await
+            .expect("the revision state");
+
+        let links = lore_revision::link::link_pins_by_path(&state, reader).await;
+
+        assert!(
+            links.as_ref().is_err_and(|err| err.is_slow_down()),
+            "{:?}",
+            links.as_ref().map(Vec::len)
+        );
+    })
+    .await;
+}

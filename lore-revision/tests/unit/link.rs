@@ -12,6 +12,7 @@ use lore_base::types::Hash;
 use lore_revision::change::FileAction;
 use lore_revision::change::NodeChange;
 use lore_revision::change::NodeChangeState;
+use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::link::*;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::NodeFlags;
@@ -31,6 +32,8 @@ use lore_storage::hash::hash_string;
 
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
+use crate::helper::TempDir;
+use crate::helper::committed_repository;
 use crate::helper::in_memory;
 use crate::helper::in_memory::Linked;
 use crate::helper::in_memory::add;
@@ -39,7 +42,12 @@ use crate::helper::in_memory::directory;
 use crate::helper::in_memory::link_node;
 use crate::helper::in_memory::linked_revision;
 use crate::helper::in_memory::linked_revision_storing;
+use crate::helper::listed_paths;
+use crate::helper::recorded;
+use crate::helper::relative_path;
+use crate::helper::stage_mounts;
 use crate::helper::store_list_of_one_hole;
+use crate::helper::warning_messages;
 
 fn link(link_repository_id: RepositoryId, link_node_id: NodeID) -> LinkContext {
     LinkContext {
@@ -2168,9 +2176,9 @@ async fn a_commit_refuses_a_staged_revision_lacking_a_folder_another_mount_expos
         .await;
 }
 
-/// A row of the link registry is stale where its link node is staged for deletion, or where its
-/// local node holds something other than a link node to the row's repository. A live link node's
-/// row is not.
+/// A row of the link registry is stale where its link node is staged for deletion or discarded, or
+/// where its local node holds something other than a link node to the row's repository. A live
+/// link node's row is not.
 #[tokio::test]
 async fn a_row_is_stale_where_its_local_node_is_no_live_link_node() {
     LORE_CONTEXT
@@ -2222,6 +2230,28 @@ async fn a_row_is_stale_where_its_local_node_is_no_live_link_node() {
                 )
                 .await
                 .expect("registering a row at a link to another repository");
+            let discarded = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                link_node("d", linked, Hash::from_u64(1)),
+                "d",
+            )
+            .await;
+            state
+                .link_add(
+                    repository.clone(),
+                    linked,
+                    BranchId::default(),
+                    Hash::from_u64(1),
+                    discarded,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("registering the link at d");
+            lore_revision::state::node_discard_fused(state.clone(), repository.clone(), discarded)
+                .await
+                .expect("discarding the link node at d");
             let stale_row_at = async |path: &str| {
                 resolve_link_chain(
                     NodeMapping::root(repository.clone(), state.clone()),
@@ -2242,9 +2272,10 @@ async fn a_row_is_stale_where_its_local_node_is_no_live_link_node() {
                     stale_row_at("a").await,
                     stale_row_at("f").await,
                     stale_row_at("other").await,
+                    stale_row_at("d").await,
                     stale_row_at("b").await
                 ],
-                [Some(a), Some(file), Some(other), None]
+                [Some(a), Some(file), Some(other), Some(discarded), None]
             );
         })
         .await;
@@ -2763,6 +2794,260 @@ async fn the_remotes_refusal_is_returned() {
     .await;
 
     assert!(answer.expect_err("the remote refuses").is_not_authorized());
+}
+
+/// The name of the link whose node [`instance_with_a_discarded_link`] discards, long enough that a
+/// repack of the names after it leaves its name past the end of the table.
+const DISCARDED: &str = "a-link-whose-node-is-discarded";
+
+/// A committed instance whose staged state links a repository at `a`, `b` and [`DISCARDED`], whose
+/// link node is discarded and its row kept, and the repository it links. Where `unreadable` asks,
+/// the block's names are repacked after a name appended to it, which leaves no readable path for
+/// the discarded node.
+async fn instance_with_a_discarded_link(
+    unreadable: bool,
+) -> (Arc<RepositoryContext>, TempDir, RepositoryId) {
+    let (instance, tempdir) = committed_repository("", &[]).await;
+    let linked = RepositoryId::from(uuid::Uuid::now_v7());
+    let pin = linked_revision(&instance, linked).await;
+    stage_mounts(
+        &instance,
+        &[
+            ("a", linked, pin),
+            ("b", linked, pin),
+            (DISCARDED, linked, pin),
+        ],
+    )
+    .await;
+    let staged = staged_state(&instance).await;
+    if unreadable {
+        add(
+            &staged,
+            instance.clone(),
+            ROOT_NODE,
+            in_memory::file("f"),
+            "f",
+        )
+        .await;
+    }
+    let discarded = staged
+        .find_node_link(instance.clone(), DISCARDED)
+        .await
+        .expect("finding the link node")
+        .node;
+    lore_revision::state::node_discard_fused(staged.clone(), instance.clone(), discarded)
+        .await
+        .expect("discarding the link node");
+    if unreadable {
+        staged
+            .block(instance.clone(), 0)
+            .await
+            .expect("reading the node block")
+            .node_name_repack();
+        assert!(staged.node_path(instance.clone(), discarded).await.is_err());
+    }
+    store_staged(&instance, &staged).await;
+    (instance, tempdir, linked)
+}
+
+/// The staged state of `instance`.
+async fn staged_state(instance: &Arc<RepositoryContext>) -> Arc<State> {
+    let revision = lore_revision::instance::load_staged_revision(instance)
+        .await
+        .expect("loading the staged anchor")
+        .expect("a staged state");
+    State::deserialize(instance.clone(), revision)
+        .await
+        .expect("reading the staged state")
+}
+
+/// Stores `state` as the staged state of `instance`.
+async fn store_staged(instance: &Arc<RepositoryContext>, state: &Arc<State>) {
+    let token = instance
+        .try_write_token()
+        .expect("The repository was opened for writing");
+    let staged = state
+        .serialize(instance.clone(), token)
+        .await
+        .expect("storing the staged state");
+    lore_revision::instance::store_staged_anchor(instance, staged)
+        .await
+        .expect("staging the state");
+}
+
+/// Commits the staged state of `instance`.
+async fn commit_staged(
+    instance: &Arc<RepositoryContext>,
+) -> Result<Hash, lore_revision::commit::CommitError> {
+    lore_revision::commit::commit_boxed(
+        instance.clone(),
+        instance
+            .try_write_token()
+            .expect("The repository was opened for writing"),
+        lore_revision::commit::CommitOptions::new("Commit".to_string()),
+    )
+    .await
+}
+
+/// The local node of each row of the link registry of `revision`.
+async fn registered_nodes(instance: &Arc<RepositoryContext>, revision: Hash) -> Vec<NodeID> {
+    State::deserialize(instance.clone(), revision)
+        .await
+        .expect("reading the revision")
+        .link_list(instance.clone())
+        .await
+        .expect("listing the links")
+        .into_iter()
+        .map(|row| row.local_node)
+        .collect()
+}
+
+/// `lore link info` of the path of a committed row whose link node is discarded finds no link
+/// there, and `lore link remove` of it takes the row out of the registry, so the commit of that
+/// removal lands a registry without it.
+#[tokio::test]
+async fn the_row_of_a_discarded_link_node_is_no_link_and_its_removal_commits_the_registry_without_it()
+ {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (instance, _tempdir, _) = instance_with_a_discarded_link(false).await;
+            let committed = commit_staged(&instance)
+                .await
+                .expect("committing the stale row");
+            let rows = registered_nodes(&instance, committed).await;
+            assert_eq!(rows.len(), 3);
+
+            let described =
+                lore_revision::link::info::info_boxed(instance.clone(), relative_path(DISCARDED))
+                    .await;
+            assert!(
+                described
+                    .as_ref()
+                    .is_err_and(|err| err.is_link_path_not_found()),
+                "{described:?}"
+            );
+
+            lore_revision::link::remove::remove_boxed(
+                instance.clone(),
+                instance
+                    .try_write_token()
+                    .expect("The repository was opened for writing"),
+                relative_path(DISCARDED),
+            )
+            .await
+            .expect("removing the stale row");
+            let removed = commit_staged(&instance)
+                .await
+                .expect("committing the removal");
+
+            assert_eq!(registered_nodes(&instance, removed).await, rows[..2]);
+        })
+        .await;
+}
+
+/// `lore link list` of a registry holding a row whose link node is discarded warns once of that
+/// row and lists every other link, where the row's path can be read and where it can't.
+#[tokio::test]
+async fn listing_links_warns_of_the_row_of_a_discarded_link_node_and_lists_the_others() {
+    for unreadable in [false, true] {
+        let (listed, events) = recorded(
+            LoreGlobalArgs::default(),
+            Box::pin(async move {
+                let (instance, _tempdir, _) = instance_with_a_discarded_link(unreadable).await;
+                lore_revision::link::list::list(instance).await.is_ok()
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            (
+                listed,
+                listed_paths(&events),
+                warning_messages(&events).len()
+            ),
+            (true, vec!["a".to_string(), "b".to_string()], 1),
+            "unreadable: {unreadable}"
+        );
+    }
+}
+
+/// A row whose link node is discarded in the registry of a linked repository is found through the
+/// link holding it, and removing it moves that link's pin.
+#[tokio::test]
+async fn removing_a_nested_row_of_a_discarded_link_node_moves_the_outer_pin() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (instance, _tempdir) = committed_repository("", &[]).await;
+            let outer = RepositoryId::from(uuid::Uuid::now_v7());
+            let nested = RepositoryId::from(uuid::Uuid::now_v7());
+            let linked = instance.to_link_context(outer).await;
+            let holding = linked_revision_storing(
+                &instance,
+                outer,
+                &[
+                    ("o.txt", Linked::File(b"o")),
+                    ("d", Linked::Link(nested, Hash::from_u64(1))),
+                ],
+            )
+            .await;
+            let state = in_memory::revision_state(&linked, holding).await;
+            let discarded = state
+                .find_node_link(linked.clone(), "d")
+                .await
+                .expect("finding the nested link node")
+                .node;
+            lore_revision::state::node_discard_fused(state.clone(), linked.clone(), discarded)
+                .await
+                .expect("discarding the nested link node");
+            let pin = in_memory::commit(&linked, &state, holding, branch_id()).await;
+            stage_mounts(&instance, &[("outer", outer, pin)]).await;
+            let path = relative_path("outer/d");
+            let staged = staged_state(&instance).await;
+            let chain = resolve_link_chain(
+                NodeMapping::root(instance.clone(), staged.clone()),
+                staged,
+                path.clone(),
+                BranchId::default(),
+            )
+            .await
+            .expect("resolving the path");
+            assert_eq!(
+                (
+                    chain.innermost.repository.id,
+                    chain
+                        .stale_row()
+                        .await
+                        .expect("reading the registry")
+                        .map(|row| row.local_node)
+                ),
+                (outer, Some(discarded))
+            );
+
+            lore_revision::link::remove::remove_boxed(
+                instance.clone(),
+                instance
+                    .try_write_token()
+                    .expect("The repository was opened for writing"),
+                path,
+            )
+            .await
+            .expect("removing the nested stale row");
+
+            let outer_row = staged_state(&instance)
+                .await
+                .link_list(instance.clone())
+                .await
+                .expect("listing the links")
+                .into_iter()
+                .find(|row| row.repository == outer)
+                .expect("the outer link stays registered");
+            assert_ne!(outer_row.signature, pin);
+            assert_eq!(
+                registered_nodes(&linked, outer_row.signature).await,
+                Vec::<NodeID>::new()
+            );
+        })
+        .await;
 }
 
 /// Stores at `hash` a list of one hole declaring `links` links of zeros.

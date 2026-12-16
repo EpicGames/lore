@@ -211,7 +211,9 @@ pub struct NodeChangeState {
 impl NodeChangeState {
     /// The side a change does not have, standing at `path` and holding nothing there: an add has
     /// no `from` and a delete no `to`. `path` is the change's own, which is not this side's own
-    /// path where it is derived from an ancestor.
+    /// path where it is derived from an ancestor. It keeps `self`'s repository and state, so the
+    /// absent side carries the repository of the present side's tree, which
+    /// [`NodeChange::belongs_to`] relies on.
     pub fn invalid(&self, path: RelativePath) -> Self {
         Self::absent(
             self.mapping.repository.clone(),

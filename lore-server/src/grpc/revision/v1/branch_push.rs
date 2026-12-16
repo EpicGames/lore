@@ -31,6 +31,8 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_is_service_account;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
+use crate::grpc::handlers::branch_push::DeclineReason;
+use crate::grpc::handlers::branch_push::HeadOutcome;
 use crate::grpc::handlers::branch_push::PushAccess;
 use crate::grpc::handlers::branch_push::PushHandler;
 use crate::grpc::handlers::branch_push::PushPhase;
@@ -181,28 +183,28 @@ pub async fn handler(
             load_response_repository_metadata(hook_dispatcher, repository.clone()),
         );
         let PushResult {
-            success,
-            fast_forward_merged,
+            outcome,
             revision: resulting_revision,
             revision_number,
             branch_name,
-            changes_linked_repository,
         } = pushed?;
 
         instrument_provider
             .counter("num_branches_pushed")
             .add(1, &[]);
 
-        if !success {
-            let detail = if changes_linked_repository {
-                format!(
+        if let HeadOutcome::Declined(reason) = outcome {
+            let detail = match reason {
+                DeclineReason::ChangesLinkedRepository => format!(
                     "Fast-forward merge changes a linked repository, merge locally; branch \
                      latest: {resulting_revision}"
-                )
-            } else if fast_forward_merge {
-                format!("Fast-forward merge has conflicts; branch latest: {resulting_revision}")
-            } else {
-                format!("Branch push is not a fast-forward; branch latest: {resulting_revision}")
+                ),
+                DeclineReason::Conflicts => {
+                    format!("Fast-forward merge has conflicts; branch latest: {resulting_revision}")
+                }
+                DeclineReason::NotFastForward => format!(
+                    "Branch push is not a fast-forward; branch latest: {resulting_revision}"
+                ),
             };
             debug!(
                 {BRANCH_ID} = %branch_id,
@@ -233,6 +235,7 @@ pub async fn handler(
         hook_ctx.set_revision_number(revision_number);
         hook_dispatcher.spawn_post(HookPoint::BranchPush, hook_ctx);
 
+        let fast_forward_merged = outcome == HeadOutcome::FastForwardMerged;
         let message = dispatch_response_message(
             hook_dispatcher,
             &correlation_id,
