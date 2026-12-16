@@ -270,7 +270,7 @@ the same fields.
 | `request_handler_timeout_seconds` | `50` | Per-request handler timeout in seconds. Keep below any upstream load-balancer timeout. |
 | `http2_keepalive_interval_seconds` | none | HTTP/2 keep-alive PING interval in seconds. Unset by default. |
 | `http2_keepalive_timeout_seconds` | none | HTTP/2 keep-alive PING timeout in seconds. Unset by default. |
-| `certificate` | none | Optional `[server.grpc.certificate]` / `[server.grpc_internal.certificate]` block — same fields as the [Certificate block](#certificate-block). When present, the endpoint serves TLS. |
+| `certificate` | none | Optional `[server.grpc.certificate]` / `[server.grpc_internal.certificate]` block — same fields as the [Certificate block](#certificate-block). When present, the endpoint serves TLS. A `lore://` client speaks gRPC without TLS, so it can't connect to an endpoint that has a certificate. Clients then connect over `lores://`. |
 
 `[server.grpc_internal]` additionally honors two fields that `[server.grpc]` ignores:
 
@@ -475,25 +475,45 @@ When `[server.auth]` is present, `jwt_issuer` and `jwt_audience` are both mandat
 
 The caller's identity, recorded as the creator of what the caller makes and compared wherever an identity is checked, is read from the token: its `identity` claim, or the namespaced alias `https://lore.org/claims/identity`, where the issuer mints one, and `sub` otherwise. No setting names it.
 
+#### Actions by operation
+
+With `[server.auth]`, each operation needs an action on the repository. Under `GlobalGrantsAuthorizer` (Tier 1) the actions come from `implicit_actions` and `permission_claim` and hold for every repository. Under `ResourceGrantsAuthorizer` (Tier 2) they come from the resource entry that names the repository, or from the `resource_wildcard` entry.
+
+| Operation | Action needed |
+| --- | --- |
+| Clone a repository | `read` |
+| Create a repository | `write` |
+| Push | `write` |
+| Obliterate (`lore file obliterate`) | `obliterate`. Neither `write` nor `owner` includes it. |
+| Delete a repository | `owner` or `admin`, or `write` for the repository's creator |
+| Protect or unprotect a branch | `write`, plus `owner`, `admin` or `set-protected`, or being the repository's creator |
+| Change the repository metadata key `unmergeable` | `owner` or `admin`, beside `write` |
+| Vend a presigned URL | `presign` |
+
 `[server.auth.jwk]`:
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `endpoint` | none | URL of the JWKS (JSON Web Key Set) endpoint, as an override for providers with non-standard discovery. When unset and `jwt_issuer` is an issuer URL, the server resolves the endpoint through OIDC discovery: it fetches `<jwt_issuer>/.well-known/openid-configuration` (the first jwt_issuer entry, when several issuers are configured) and takes `jwks_uri` from it. The server fetches and caches signing keys at startup, and fetches them again on an unknown key ID, on a failed signature check, and once they are older than `max_age_seconds`. If this is unset, and `jwt_issuer` has no issuer URL, this is a startup error. |
+| `endpoint` | none | URL of the JWKS (JSON Web Key Set) endpoint, as an override for providers with non-standard discovery. It replaces only the `jwks_uri` lookup, not the discovery document fetch that `[server.auth.oidc]` makes at startup (see `[server.auth.oidc]` below). When unset and `jwt_issuer` is an issuer URL, the server resolves the endpoint through OIDC discovery: it fetches `<jwt_issuer>/.well-known/openid-configuration` (the first jwt_issuer entry, when several issuers are configured) and takes `jwks_uri` from it. The server fetches and caches signing keys at startup, and fetches them again on an unknown key ID, on a failed signature check, and once they are older than `max_age_seconds`. If this is unset, and `jwt_issuer` has no issuer URL, this is a startup error. |
 | `max_age_seconds` | `600` | The age, in seconds, past which the server fetches the keys of `jwt_issuer`, and of a separate `token_exchange_issuer`, again. The fetch drops the keys the issuer no longer lists, so tokens signed by a withdrawn key are refused within this time. A value below `10` is read as `10`, the shortest interval between two fetches. If the fetch fails, the server logs a warning, keeps accepting the cached keys, and tries again this long after the failed fetch started. Verifying a token whose key is cached never waits for this fetch. |
 
 ```toml
 # Presence of `[server.auth]` enables JWT verification. By default the
 # JWKS endpoint is resolved through OIDC discovery against jwt_issuer.
-# Add [server.auth.jwk] endpoint = "..." to override discovery.
+# Add [server.auth.jwk] endpoint = "..." to override the jwks_uri lookup.
+# Without [environment.endpoint] auth_url, [server.auth.oidc] is required:
+# it tells clients where to log in.
 [server.auth]
 jwt_issuer = "https://accounts.example.com"
 jwt_audience = ["lore-service"]
+
+[server.auth.oidc]
+client_id = "lore-cli"
 ```
 
 `[server.auth.oidc]`:
 
-When this table is present, the environment service advertises an OIDC provider to clients. `GlobalGrantsAuthorizer` (Tier 1) and `ResourceGrantsAuthorizer` (Tier 2) require it, since without `[environment.endpoint] auth_url` clients have no other way to log in. If `auth_url` is set, it is optional, and advertises the OIDC path next to the auth service during a migration. The advertised OIDC issuer is the first `jwt_issuer` entry, which must be an issuer URL.
+When this table is present, the environment service advertises an OIDC provider to clients. `GlobalGrantsAuthorizer` (Tier 1) and `ResourceGrantsAuthorizer` (Tier 2) require it, since without `[environment.endpoint] auth_url` clients have no other way to log in. If `auth_url` is set, it is optional, and advertises the OIDC path next to the auth service during a migration. The advertised OIDC issuer is the first `jwt_issuer` entry, which must be an issuer URL. To advertise it, the server fetches `<issuer>/.well-known/openid-configuration` for that entry at startup, also when `[server.auth.jwk].endpoint` is set. The document must carry `jwks_uri` and an `issuer` equal to that entry. If the fetch fails, the server doesn't start.
 
 | Field | Default | Description |
 | --- | --- | --- |
@@ -637,7 +657,7 @@ Each mode reads its settings from a matching sub-table. The `local` mode uses `[
 | Field | Default | Applies to | Description |
 | --- | --- | --- | --- |
 | `path` | derived `<temp>/lore-server` | both | Filesystem location for the store. When empty, the server derives a path under the system temporary directory at startup (ephemeral — see [Zero-config defaults](#zero-config-defaults)). |
-| `flush_delay_seconds` | `10` | both | Seconds between background flushes to disk. In the immutable store, index writes pending after a capacity eviction pass are also spread across this interval, group by group, except in maintenance mode, where they are written as the pass ends. If the server stops before a group's writes reach disk, the entries evicted from that group are back when it restarts. |
+| `flush_delay_seconds` | `10` | both | Seconds between background flushes to disk. In the immutable store, index writes pending after a capacity eviction pass are also spread across this interval, group by group, except in maintenance mode, where they are written as the pass ends. If the server stops before a group's writes reach disk, the entries evicted from that group are back when it restarts. A graceful shutdown waits for pending writes. A hard stop (a crash, a power cut, a killed process) loses the writes not yet on disk: at least those of the last interval, such as a repository created just before it, and those of groups still waiting their turn (see `max_parallel_background_flushes`). |
 | `max_parallel_background_flushes` | `16` | both | Most background flushes of the store's index groups written at once. A group past the limit waits its turn once its flush delay is up, in the order the groups became due, so that a push or read touching every group does not queue all their index writes at once. `0` sets no limit. No value turns background flushes off. Flushes the server waits for, such as at shutdown, are not limited. A group waiting its turn keeps its changes unwritten past `flush_delay_seconds`, and a server that stops meanwhile loses them as it would within the delay. |
 | `max_capacity` | none | immutable | Maximum number of entries before eviction. |
 | `max_size` | none | immutable | Maximum total store size in bytes before background compaction reclaims space. Compaction rewrites a group's packfiles only once at least 10% of their bytes are no longer referenced. |

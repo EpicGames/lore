@@ -8,7 +8,8 @@ In this guide, you'll deploy local Lore Servers — with durable storage and a c
 
 - The `lore` CLI on your PATH. See [Install the Lore CLI](install-lore-cli.md).
 - Ports `41337` (both TCP and UDP) and `41339` (TCP) free on the host.
-- OpenSSL, to generate the self-signed certificate.
+- For clients on other machines: the host firewall allows inbound connections on those ports. This guide doesn't change firewall rules.
+- OpenSSL, to generate the self-signed certificate. Windows doesn't ship it. Install it and add its `bin` folder to `PATH`, or call `openssl.exe` by its full path.
 
 ## Choose a path
 
@@ -47,6 +48,8 @@ The binary and Docker paths are mutually exclusive, and each is complete on its 
 
     <!-- tabs:end -->
 
+    The install script installs the latest release. To install the release that matches your clients, pass a release tag: add `--version <tag>` after `--server` in the macOS / Linux command, or set `$env:LORE_VERSION='<tag>'` before the Windows command. The server prints its version in the first line of its log, `Server version: ...`.
+
 2. **Run it with default settings.**
 
     Start the server:
@@ -74,7 +77,7 @@ The binary and Docker paths are mutually exclusive, and each is complete on its 
 
     Executed like this and with no config: The server runs in the foreground. It listens on port `41337` for QUIC and gRPC (QUIC on UDP, gRPC on TCP) and on port `41339` for HTTP. It runs using a self-signed certificate regenerated on each restart, and stores the mutable and immutable stores in a temporary directory that the OS will clear on reboot. Great for a proof of concept or a demo, but not somewhere you want to store anything important.
 
-    When done, stop the server (`Ctrl + C`) and proceed to Step 3.
+    When done, stop the server (`Ctrl + C`) and proceed to Step 3. `Ctrl + C` shuts the server down gracefully. See [Stop the server](#stop-the-server) for why that matters once your data is persistent.
 
 3. **Make it persistent.**
 
@@ -100,7 +103,7 @@ The binary and Docker paths are mutually exclusive, and each is complete on its 
 
     <!-- tabs:end -->
 
-    Generate a self-signed certificate valid for `localhost`:
+    Generate a self-signed certificate. List in `subjectAltName` every name and address clients use to reach the server. The example below covers `localhost`, `127.0.0.1`, and a host reached on the LAN as `lore-host.example.com` at `192.0.2.10`. Replace those two with your host's name and LAN IP, or leave them out if only this machine connects. Keep the last line: without it, `openssl req -x509` marks the certificate as a CA, and a `lores://` client refuses a CA certificate as the server's own:
 
     <!-- tabs:start -->
 
@@ -111,7 +114,9 @@ The binary and Docker paths are mutually exclusive, and each is complete on its 
     openssl req -x509 -newkey rsa:2048 -nodes \
       -keyout /opt/loreserver/certs/key.pem \
       -out /opt/loreserver/certs/cert.pem \
-      -days 365 -subj "/CN=localhost" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+      -days 365 -subj "/CN=lore-host.example.com" \
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:lore-host.example.com,IP:192.0.2.10" \
+      -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth"
     ```
 
     <!-- tab -->
@@ -121,7 +126,9 @@ The binary and Docker paths are mutually exclusive, and each is complete on its 
     openssl req -x509 -newkey rsa:2048 -nodes `
       -keyout C:\loreserver\certs\key.pem `
       -out C:\loreserver\certs\cert.pem `
-      -days 365 -subj "/CN=localhost" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+      -days 365 -subj "/CN=lore-host.example.com" `
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:lore-host.example.com,IP:192.0.2.10" `
+      -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth"
     ```
 
     <!-- tabs:end -->
@@ -174,6 +181,8 @@ The binary and Docker paths are mutually exclusive, and each is complete on its 
 
     Make the store directory writable only by the user the server runs as. Keeping it that way is your responsibility as the operator: the server doesn't check who can write to it. Don't use a directory someone else created or could have written to. Such a directory can hold symbolic links placed there to redirect the server's writes. Use one you created, or one you checked holds nothing but the server's own store.
 
+    This config leaves the gRPC endpoint without a certificate, so gRPC is served without TLS. Clients then connect over `lore://`, as in the [Quickstart](../tutorials/quickstart.md). To have clients connect over `lores://`, continue with Step 4.
+
     With the config now defined, start the server and pass in the location of the config directory:
 
     <!-- tabs:start -->
@@ -196,6 +205,44 @@ The binary and Docker paths are mutually exclusive, and each is complete on its 
 
     > [!NOTE]
     > For the full set of loreserver configurables and the `local.toml` field reference, see the [Lore Server config reference](../reference/lore-server-config.md).
+
+    > [!WARNING]
+    > A hard stop (a crash, a power cut, or a killed process) can lose the stores' last writes, including a repository the client was already told was created. See [Stop the server](#stop-the-server).
+
+4. **Serve TLS to clients (optional).**
+
+    A `lores://` client checks the server's certificate and connects to gRPC over TLS. A `lore://` client does neither (see [Connect clients](#connect-clients)). For `lores://`, you need two things.
+
+    First, a certificate on the gRPC endpoint as well. Add a `[server.grpc.certificate]` block to `local.toml`, with the same files as the QUIC block:
+
+    <!-- tabs:start -->
+
+    <!-- tab -->
+    **macOS / Linux**
+
+    ```toml
+    [server.grpc.certificate]
+    cert_file = "/opt/loreserver/certs/cert.pem"
+    pkey_file = "/opt/loreserver/certs/key.pem"
+    ```
+
+    <!-- tab -->
+    **Windows**
+
+    ```toml
+    [server.grpc.certificate]
+    cert_file = "C:\\loreserver\\certs\\cert.pem"
+    pkey_file = "C:\\loreserver\\certs\\key.pem"
+    ```
+
+    <!-- tabs:end -->
+
+    Second, clients that trust the certificate. A client trusts the certificates in its OS trust store and a bundled set of public CA roots. A self-signed certificate is in neither. Either use a certificate from a CA your client machines already trust, or add your certificate to the OS trust store of each client machine. To trust it without changing the OS trust store, copy `cert.pem` to the client machine and point `SSL_CERT_FILE` at it before you run `lore`. The client then reads that file instead of the OS trust store, so add to it any other CA certificate the client needs.
+
+    Restart the server after you change `local.toml`.
+
+    > [!IMPORTANT]
+    > With a certificate on the gRPC endpoint, `lore://` clients can no longer connect, because they speak gRPC without TLS. Move every client to `lores://` at the same time.
 
 ## Run with Docker
 
@@ -325,6 +372,120 @@ curl -i http://127.0.0.1:41339/health_check
 ```
 
 A healthy server returns `HTTP/1.1 200 OK` with an empty body.
+
+Run the same probe from a client machine, with the host's LAN IP in place of `127.0.0.1`. If it fails there but works on the host, check the host firewall (see [Prerequisites](#prerequisites)).
+
+## Connect clients
+
+Clients name the server in a remote URL. The scheme decides how the client connects:
+
+| Scheme | Server certificate | gRPC | Server setup |
+| --- | --- | --- | --- |
+| `lore://` | Not checked | Without TLS | Steps 2 and 3 as written |
+| `lores://` | Checked against the client's trust store | Over TLS | Step 4 (binary path only) |
+
+For example, from another machine on the LAN:
+
+```bash
+lore repository create lore://192.0.2.10:41337/my-project
+```
+
+> [!WARNING]
+> A `lore://` client doesn't check which server it reaches, and its gRPC traffic isn't encrypted. With authentication on, its token crosses the network in clear text. Use `lore://` only on a network you trust.
+
+A `lores://` client that can't set up TLS with the server stops with `[Error] Disconnected from server` and a trace line that ends in `failed: transport error`. The message doesn't name the cause. Check that the server has a gRPC certificate and that the client trusts it (Step 4).
+
+## Stop the server
+
+Stop the server with `Ctrl + C` in its terminal. That starts a graceful shutdown, which waits for the stores' pending writes. On macOS and Linux, `SIGTERM` is graceful too, so `kill <pid>` without `-9` works. On Windows, `Ctrl + C` is the only graceful stop. Ending the process from Task Manager, with `Stop-Process` or with `taskkill /F` is a hard stop.
+
+A hard stop loses the store writes that haven't reached disk yet: at least those of the last `flush_delay_seconds`, and more while flushes wait their turn (see `max_parallel_background_flushes` in [Local store mode](../reference/lore-server-config.md#local-store-mode)). A repository created a few seconds before a hard stop is gone after the restart, although the client printed `Created repository`.
+
+## Turn on authentication
+
+So far the server runs with authentication disabled: every caller holds `read`, `write`, `obliterate` and `presign` in every repository (see [Authentication](../reference/lore-server-config.md#authentication)). To make users log in, and to grant each user only some actions, add `[server.auth]` to `local.toml`. This section covers a server that authorizes from token claims, without an auth service (`[environment.endpoint] auth_url`).
+
+### What the identity provider must provide
+
+- An issuer URL. The server takes it from `jwt_issuer`, and tokens carry it in `iss`.
+- An OIDC discovery document at `<issuer>/.well-known/openid-configuration`, with at least `issuer` (the same issuer URL) and `jwks_uri`. The server fetches it at startup and doesn't start without it, also when `[server.auth.jwk] endpoint` is set.
+- The keys the tokens are signed with, as a JWKS at `jwks_uri`.
+- A public client registered for the Lore CLI. Its ID goes in `[server.auth.oidc] client_id`.
+- Tokens with these claims:
+
+| Claim | What the server does with it |
+| --- | --- |
+| `iss` | Refuses the token unless it matches an entry of `jwt_issuer`. |
+| `aud` | Refuses the token unless it matches an entry of `jwt_audience`. |
+| `exp` | Refuses the token after this time. |
+| `identity`, or `sub` when there is no `identity` | Records it as the user, for example as the creator and committer of a commit. |
+| The grants claim | Reads the user's actions from the claim that `permission_claim` (Tier 1) or `resource_claim` (Tier 2) names. See below. |
+
+### Configure the server
+
+**Tier 1: one set of actions for every repository.** Add to `local.toml`:
+
+```toml
+[server.auth]
+jwt_issuer = "https://idp.example.com"
+jwt_audience = ["lore"]
+permission_claim = "roles"
+
+[server.auth.oidc]
+client_id = "lore-cli"
+```
+
+Every token holder gets `read`, and `write` by default (`implicit_actions`). The `roles` claim adds more, for example `"roles": ["obliterate"]`.
+
+**Tier 2: actions per repository.** Add to `local.toml`:
+
+```toml
+[server.auth]
+jwt_issuer = "https://idp.example.com"
+jwt_audience = ["lore"]
+resource_claim = "resources"
+
+[server.auth.oidc]
+client_id = "lore-cli"
+resource_template = "https://lore.example.com/partitions/{id}"
+```
+
+Tier 2 needs `resource_template` or `scope_template`. Without one, the server doesn't start and says so. Each entry of the `resources` claim names a repository and the actions on it:
+
+```json
+"resources": [
+  { "resource_id": "urc-01a25b64718073b2aebadff7cd9542b5", "permission": ["read", "obliterate"] }
+]
+```
+
+`urc-` followed by a repository ID names that repository, and `urc-*` names every repository. `lore repository create` prints the ID of the repository it creates.
+
+Restart the server after you change `local.toml`.
+
+### Grant actions
+
+Each operation needs an action. The [actions by operation](../reference/lore-server-config.md#actions-by-operation) table lists them. Grant `obliterate` on its own: neither `write` nor `owner` includes it.
+
+### Log in
+
+Users log in with [`lore auth login`](../reference/lore-cli-commands.md#lore-auth-login), which uses the identity provider the server advertises. A command run without a token stops with `[Error] Not authenticated`.
+
+To check your grants without an interactive login, pass a token your provider issued in `LORE_ACCESS_TOKEN` (see the global `--access-token` option in the [Lore CLI commands reference](../reference/lore-cli-commands.md)).
+
+### List repositories
+
+With authentication on, `lore repository list` prints nothing by default, also for the user who created a repository, because `baseline_access` defaults to `denied`. To let users list every repository ID the server holds, set `baseline_access = "reachable"` under `[server.auth]`. It lists IDs only and grants no access to their contents.
+
+## Not covered here
+
+This guide stops at one server on one host. It doesn't cover:
+
+- Setting up an identity provider.
+- Serving TLS to clients (`lores://`) on the Docker path. Step 4 covers the binary path only.
+- Running the server as a Windows service or a systemd unit. A service manager's stop must reach the server as one of the graceful signals in [Stop the server](#stop-the-server), or it is a hard stop.
+- Upgrading the server.
+- Backing up and restoring the stores.
+- Rotating the server log.
 
 ## See also
 
