@@ -1,5 +1,6 @@
 import os
 import re
+import subprocess
 import sys
 import time
 import typing
@@ -413,6 +414,51 @@ def test_swfs_clone_prefetches_the_files_a_recording_names(
         warmed = _get_stores_size(shared_store_path)
     assert warmed >= len(warm) * size, f"the store holds {warmed} bytes"
     assert warmed < (len(warm) + len(cold)) * size, f"the store holds {warmed} bytes"
+    _repositories_match_files(original_repo, swfs_repo, [*warm, *cold])
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_instance_prefetch_command_fetches_the_files_a_recording_names(
+    new_lore_repo, background_lore_service, scratch_dir
+):
+    """`lore repository prefetch` run inside an SWFS instance fetches into the
+    instance's store the content of the files its recording names, and of no
+    other file, and has fetched it all when the command returns."""
+    original_repo: Lore = new_lore_repo(
+        environment_vars=LORE_SERVICE_ENVIRONMENT.copy()
+    )
+    size = 64 * 1024
+    warm = {f"warm/f{i}.bin": os.urandom(size) for i in range(8)}
+    cold = {f"cold/f{i}.bin": os.urandom(size) for i in range(8)}
+    original_repo.write_commit_push("test message", {**warm, **cold})
+
+    shared_store_path = str(scratch_dir("prefetch_command_scratch"))
+    original_repo.shared_store_create(original_repo.remote, shared_store_path)
+    shared_store_path = per_url_store_path(shared_store_path, original_repo.remote)
+    recording = scratch_dir("prefetch_recording", create=True) / "recording.txt"
+    recording.write_text("warm/\n" + "".join(f"{name}\n" for name in warm))
+    swfs_repo = original_repo.clone(vfs="swfs", use_shared_store=True)
+    cloned = _get_stores_size(shared_store_path)
+
+    done = subprocess.run(
+        [swfs_repo.lore_executable_path, "repository", "prefetch", str(recording)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=swfs_repo.sandboxed_env(),
+        cwd=swfs_repo.path,
+        timeout=180,
+    )
+
+    output = done.stdout + done.stderr
+    assert done.returncode == 0, output
+    assert "8 files" in output, output
+    assert "0 failed" in output, output
+    warmed = _get_stores_size(shared_store_path) - cloned
+    assert warmed >= len(warm) * size, f"the prefetch stored {warmed} bytes"
+    assert warmed < (len(warm) + len(cold)) * size, f"the prefetch stored {warmed} bytes"
     _repositories_match_files(original_repo, swfs_repo, [*warm, *cold])
 
 

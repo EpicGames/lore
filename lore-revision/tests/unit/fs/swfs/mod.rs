@@ -16,7 +16,7 @@ mod hold;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod init_values;
 mod keep_unwritten;
-mod listing_fixture;
+pub(crate) mod listing_fixture;
 mod modified_tree;
 mod mount_io;
 mod mount_resources;

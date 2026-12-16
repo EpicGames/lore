@@ -154,7 +154,7 @@ async fn without_a_remote_the_content_is_read() {
     let lacking = context_with_state(RemoteState::Offline).await;
     let missing = under_execution_context(|| cache_contents(&lacking, address)).await;
     let missing = missing.expect_err("the store lacks the content");
-    assert!(missing.is_internal(), "got {missing:?}");
+    assert!(missing.is_address_not_found(), "got {missing:?}");
 }
 
 /// Of fragmented content the store holds part of, only the fragments it lacks are fetched.

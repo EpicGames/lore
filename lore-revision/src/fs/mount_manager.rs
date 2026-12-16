@@ -430,6 +430,15 @@ impl MountManager {
         Ok(self.swfs.record_at(&mount_path))
     }
 
+    /// The interface of the SWFS mount at `repository_path`, if one is mounted there.
+    pub fn swfs_interface_at(
+        &self,
+        repository_path: &Path,
+    ) -> Option<Arc<crate::fs::swfs::api_interface::SwfsInterface>> {
+        let mount_path = MountPath::new(repository_path).ok()?;
+        self.swfs.interface_at(&mount_path)
+    }
+
     pub fn filesystem_provider(
         &self,
         repository_path: &Path,

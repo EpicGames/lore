@@ -2058,3 +2058,48 @@ fn a_scoped_future_holds_its_work_once() {
         size_of_val(&work())
     );
 }
+
+/// **A recorded path whose lookup the provider fails resolves to a failure**, a file and a
+/// directory alike, so that a warm-up reports the path as failed and not as skipped.
+#[tokio::test]
+async fn a_recorded_path_whose_lookup_fails_resolves_to_a_failure() {
+    use lore_revision::fs::prefetch::PrefetchHost;
+    use lore_revision::fs::prefetch::Resolved;
+    use lore_revision::repository::prefetch::RecordedPath;
+
+    let paths = crate::fs::prefetch::more_than_a_block();
+    let files: Vec<(&str, &[u8])> = paths
+        .iter()
+        .map(|path| (path.as_str(), b"x".as_slice()))
+        .collect();
+    let fixture = fuse_fixture::committed(&files).await;
+    let (_, store) = crate::paged_remote::counted_stores_over(
+        fixture.repository.immutable_store(),
+        fixture
+            .repository
+            .try_mutable_store_arc()
+            .expect("fixture repository must hold a write token"),
+    );
+    let repository = derived_repository(&fixture, store.clone(), None);
+    // The chain of the entries of `big` starts in the block the store fails.
+    let state = crate::fs::prefetch::with_second_block_unreadable(
+        &repository,
+        &store,
+        fixture.state.revision(),
+    )
+    .await;
+    let fs = provider(repository, state).await;
+    let served = fs.prefetch_served();
+
+    for (path, directory) in [("big/000.txt", false), ("big", true)] {
+        let recorded = RecordedPath {
+            path: lore_revision::util::path::RelativePath::new_from_initial_path(path)
+                .expect("a relative path"),
+            directory,
+        };
+        let Resolved::Failed(error) = fs.resolve_recorded(&served, &recorded).await else {
+            panic!("the lookup of '{path}' fails");
+        };
+        assert!(error.is_internal(), "{error:?}");
+    }
+}

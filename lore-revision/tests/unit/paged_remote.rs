@@ -541,6 +541,10 @@ pub(crate) fn counted_stores_over(
         failing_hashes: Mutex::new(Vec::new()),
         failing_query: Mutex::new(None),
         durable_only: AtomicBool::new(false),
+        held_hashes: Mutex::new(Vec::new()),
+        held: AtomicUsize::new(0),
+        most_held: AtomicUsize::new(0),
+        release: tokio::sync::Semaphore::new(0),
     });
     (stores_over(counting.clone(), mutable), counting)
 }
@@ -605,7 +609,8 @@ pub(crate) struct Reads {
 /// An immutable store that counts the reads reaching the store it wraps, and fails each payload
 /// read after [`Self::fail_reads`] is called, and each of the hashes [`Self::fail_reads_of`]
 /// names. After [`Self::report_durable_only`] it answers each query as a server's store does. The
-/// query [`Self::fail_query_of`] names fails once its gate opens.
+/// query [`Self::fail_query_of`] names fails once its gate opens. It holds each payload read of
+/// the hashes [`Self::hold_reads_of`] names until [`Self::release_reads`].
 pub(crate) struct CountingStore {
     inner: Arc<dyn ImmutableStore>,
     payloads: AtomicUsize,
@@ -614,6 +619,13 @@ pub(crate) struct CountingStore {
     failing_hashes: Mutex<Vec<Hash>>,
     failing_query: Mutex<Option<(Address, BoxFuture<'static, ()>)>>,
     durable_only: AtomicBool,
+    held_hashes: Mutex<Vec<Hash>>,
+    /// Payload reads held now.
+    held: AtomicUsize,
+    /// The most payload reads held at once.
+    most_held: AtomicUsize,
+    /// Closed once the held reads are released.
+    release: tokio::sync::Semaphore,
 }
 
 impl CountingStore {
@@ -636,6 +648,41 @@ impl CountingStore {
             .lock()
             .expect("the failing hashes are never poisoned")
             .extend(hashes);
+    }
+
+    /// Hold each payload read of one of `hashes` from now on, until [`Self::release_reads`].
+    pub(crate) fn hold_reads_of(&self, hashes: impl IntoIterator<Item = Hash>) {
+        self.held_hashes
+            .lock()
+            .expect("the held hashes are never poisoned")
+            .extend(hashes);
+    }
+
+    /// The most payload reads held at once so far.
+    pub(crate) fn most_held(&self) -> usize {
+        self.most_held.load(Ordering::Relaxed)
+    }
+
+    /// Let every held payload read go on, and hold none from now on.
+    pub(crate) fn release_reads(&self) {
+        self.release.close();
+    }
+
+    /// Waits for [`Self::release_reads`] where `hash` is one whose reads are held.
+    async fn hold(&self, hash: &Hash) {
+        let held = self
+            .held_hashes
+            .lock()
+            .expect("the held hashes are never poisoned")
+            .contains(hash);
+        if !held || self.release.is_closed() {
+            return;
+        }
+        let now = self.held.fetch_add(1, Ordering::Relaxed) + 1;
+        self.most_held.fetch_max(now, Ordering::Relaxed);
+        // The semaphore has no permit: the wait ends when it closes.
+        self.release.acquire().await.ok();
+        self.held.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Answer the next query naming `address` with `Disconnected` once `gate` completes.
@@ -710,6 +757,7 @@ impl ImmutableStore for CountingStore {
             return Err(StoreError::from(Disconnected));
         }
         self.payloads.fetch_add(1, Ordering::Relaxed);
+        self.hold(&address.hash).await;
         self.inner.clone().get(partition, address).await
     }
 

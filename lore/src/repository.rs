@@ -32,6 +32,8 @@ use lore_revision::repository::clone::CloneOptions;
 use lore_revision::repository::create::CreateError;
 use lore_revision::repository::create::CreateMetadata;
 use lore_revision::repository::create::CreateOptions;
+use lore_revision::repository::prefetch::command::PrefetchError;
+use lore_revision::repository::prefetch::command::PrefetchOptions;
 use lore_revision::repository::status::StatusOptions;
 use lore_revision::revision;
 use lore_revision::util;
@@ -825,6 +827,124 @@ fn rename_local(
             execution_context().globals().identity().unwrap_or_default(),
         )
         .await
+    })
+}
+
+/// Arguments for fetching a revision's tree and file content into a local store.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(prefetch_local)]
+pub struct LoreRepositoryPrefetchArgs {
+    /// URL of the repository to fetch, as `lore clone` takes it. The prefetch then fetches into
+    /// the shared store that cloning that URL uses. Empty fetches into the store of the instance
+    /// at `repository_path`.
+    pub repository_url: LoreString,
+    /// (Optional) Revision to fetch. Empty fetches the latest revision on the remote: of the
+    /// instance's current branch, or of the repository's default branch with `repository_url`.
+    pub revision: LoreString,
+    /// Access recording whose paths and node blocks are fetched: one repository-relative path
+    /// per line, a directory ending with `/`, `/` for the root. A relative file path resolves
+    /// against the caller's working directory. Empty with `all` set.
+    pub prefetch: LoreString,
+    /// Fetch the content of every file of the revision, in place of `prefetch`.
+    pub all: u8,
+    /// (Optional) Directory holding the shared store to fetch into with `repository_url`. Empty
+    /// uses the default one for the remote.
+    pub shared_store_path: LoreString,
+}
+
+/// Fetches a revision's tree and file content into a local store and returns when the fetch
+/// ends: into the store of the instance at the repository path, or with a repository URL, into
+/// the shared store for that URL, which is created where it does not exist. Each item that fails
+/// to fetch is reported as it fails, and the call then fails with the highest-severity failure.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## Function-Specific Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::RepositoryPrefetchBegin`](crate::interface::LoreEvent::RepositoryPrefetchBegin) | Emitted once the revision is resolved, before anything is fetched |
+/// | [`LoreEvent::RepositoryPrefetchProgress`](crate::interface::LoreEvent::RepositoryPrefetchProgress) | Emitted periodically while the prefetch runs |
+/// | [`LoreEvent::RepositoryPrefetchItemFailed`](crate::interface::LoreEvent::RepositoryPrefetchItemFailed) | Emitted for each of the first items that fail to fetch |
+/// | [`LoreEvent::RepositoryPrefetchManyFailed`](crate::interface::LoreEvent::RepositoryPrefetchManyFailed) | Emitted once, when more items have failed than are reported one by one |
+/// | [`LoreEvent::RepositoryPrefetchEnd`](crate::interface::LoreEvent::RepositoryPrefetchEnd) | Emitted after every begin event, when the prefetch ends, fails or is cancelled, with its counts and whether every item was fetched |
+pub fn prefetch(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryPrefetchArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, prefetch_local)
+}
+
+fn prefetch_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryPrefetchArgs,
+    callback: LoreEventCallback,
+) -> futures::future::Either<impl Future<Output = i32>, impl Future<Output = i32>> {
+    if args.repository_url.is_empty() {
+        futures::future::Either::Left(repository_call_read(
+            globals,
+            callback,
+            args,
+            prefetch,
+            |repository, args| async move {
+                let options = prefetch_options(&args)?;
+                repository::prefetch::command::prefetch_in_instance(repository, options).await
+            },
+        ))
+    } else {
+        futures::future::Either::Right(no_repository_call(
+            globals,
+            callback,
+            args,
+            prefetch,
+            |args| async move {
+                let options = prefetch_options(&args)?;
+                let shared_store_path: Option<&str> = (&args.shared_store_path).into();
+                repository::prefetch::command::prefetch_by_url(
+                    args.repository_url.as_str(),
+                    execution_context().globals().identity().unwrap_or_default(),
+                    shared_store_path.map(str::to_string),
+                    options,
+                )
+                .await
+            },
+        ))
+    }
+}
+
+/// What `args` asks a prefetch to fetch, with its prefetch file's path made absolute.
+fn prefetch_options(args: &LoreRepositoryPrefetchArgs) -> Result<PrefetchOptions, PrefetchError> {
+    let recording = if args.prefetch.is_empty() {
+        None
+    } else {
+        Some(
+            util::path::make_absolute(args.prefetch.as_str())
+                .forward_any_with::<PrefetchError, _>(|| {
+                    format!("Invalid path: {}", args.prefetch)
+                })?
+                .display()
+                .to_string(),
+        )
+    };
+    let revision: Option<&str> = (&args.revision).into();
+    Ok(PrefetchOptions {
+        revision: revision.map(str::to_string),
+        recording,
+        all: args.all != 0,
     })
 }
 

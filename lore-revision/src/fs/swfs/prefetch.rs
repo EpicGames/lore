@@ -26,6 +26,20 @@ pub struct ServedRevision {
     mount: Arc<SwfsInterface>,
     tree: Arc<ServedTree>,
     state: Arc<State>,
+    /// Answers whether something has superseded the warm-up
+    /// ([`PrefetchServed::superseded`]).
+    superseded: fn(&ServedRevision) -> bool,
+}
+
+impl ServedRevision {
+    /// Whether the mount has since come to serve another revision. A thaw that loads the same
+    /// revision again, as a status ends with, supersedes nothing.
+    fn swapped_out(&self) -> bool {
+        self.mount
+            .resources()
+            .current_read_state()
+            .is_none_or(|current| current.revision() != self.state.revision())
+    }
 }
 
 impl PrefetchServed for ServedRevision {
@@ -37,13 +51,8 @@ impl PrefetchServed for ServedRevision {
         &self.state
     }
 
-    /// Whether the mount has since come to serve another revision. A thaw that loads the same
-    /// revision again, as a status ends with, supersedes nothing.
     fn superseded(&self) -> bool {
-        self.mount
-            .resources()
-            .current_read_state()
-            .is_none_or(|current| current.revision() != self.state.revision())
+        (self.superseded)(self)
     }
 }
 
@@ -77,7 +86,7 @@ impl PrefetchHost for SwfsPrefetch {
         let at_path = match served.tree.resolve(path).await {
             Ok(Some(at_path)) => at_path,
             Ok(None) => return Resolved::Skipped,
-            Err(_) => return Resolved::Failed,
+            Err(error) => return Resolved::Failed(Box::new(error)),
         };
         if at_path.is_directory() != recorded.directory || resources.hides(path, recorded.directory)
         {
@@ -87,7 +96,7 @@ impl PrefetchHost for SwfsPrefetch {
             return match served.tree.children(path).await {
                 Ok(Some(_)) => Resolved::Directory,
                 Ok(None) => Resolved::Skipped,
-                Err(_) => Resolved::Failed,
+                Err(error) => Resolved::Failed(Box::new(error)),
             };
         }
         match at_path {
@@ -98,7 +107,7 @@ impl PrefetchHost for SwfsPrefetch {
                 repository, node, ..
             } => match cache_contents(&repository, node.address).await {
                 Ok(bytes) => Resolved::Fetched(bytes),
-                Err(_) => Resolved::Failed,
+                Err(error) => Resolved::FetchFailed(Box::new(error)),
             },
             Served::Leading => Resolved::Skipped,
         }
@@ -107,11 +116,11 @@ impl PrefetchHost for SwfsPrefetch {
 
 impl SwfsInterface {
     /// Warms what `plan` names of what the mount serves, in one background task, and returns at
-    /// once ([`prefetch::start`]). Closing the mount cancels the task. A mount that serves no
-    /// revision starts none.
+    /// once ([`prefetch::start_in_background`]). Closing the mount cancels the task. A mount that
+    /// serves no revision starts none.
     pub fn start_prefetch(self: &Arc<Self>, plan: PrefetchPlan) {
         match self.prefetch_host() {
-            Some(host) => prefetch::start(&host, plan),
+            Some(host) => prefetch::start_in_background(&host, plan),
             None => lore_debug!("SWFS mount serves no revision to prefetch"),
         }
     }
@@ -119,12 +128,33 @@ impl SwfsInterface {
     /// A warm-up of what the mount serves at the call, or `None` where it serves no revision.
     #[lore_macro::test_pub]
     fn prefetch_host(self: &Arc<Self>) -> Option<Arc<SwfsPrefetch>> {
+        self.prefetch_host_of(ServedRevision::swapped_out)
+    }
+
+    /// A warm-up of the revision `revision` that goes on once the mount serves another, or
+    /// `None` where the mount does not serve `revision` at the call. Closing the mount cancels
+    /// it.
+    pub fn prefetch_host_serving(
+        self: &Arc<Self>,
+        revision: lore_base::types::Hash,
+    ) -> Option<Arc<SwfsPrefetch>> {
+        self.prefetch_host_of(|_| false)
+            .filter(|host| host.served.state.revision() == revision)
+    }
+
+    /// A warm-up of what the mount serves at the call, which `superseded` answers for whether
+    /// something has superseded.
+    fn prefetch_host_of(
+        self: &Arc<Self>,
+        superseded: fn(&ServedRevision) -> bool,
+    ) -> Option<Arc<SwfsPrefetch>> {
         let tree = self.resources().served_tree();
         let state = tree.current().cloned()?;
         let served = Arc::new(ServedRevision {
             mount: self.clone(),
             tree,
             state,
+            superseded,
         });
         Some(Arc::new(SwfsPrefetch { served }))
     }

@@ -8,9 +8,11 @@
 use std::sync::Arc;
 
 use lore_base::test_util::TempDir;
+use lore_revision::fs::prefetch;
 use lore_revision::fs::prefetch::PrefetchHost;
 use lore_revision::fs::prefetch::PrefetchServed;
 use lore_revision::fs::prefetch::Resolved;
+use lore_revision::fs::prefetch::Watch;
 use lore_revision::fs::swfs::api_interface::SwfsInterface;
 use lore_revision::fs::swfs::mount_resources::MountResources;
 use lore_revision::fs::swfs::paths::MountPath;
@@ -19,7 +21,10 @@ use lore_revision::fs::swfs::served_tree::ServedMount;
 use lore_revision::fs::swfs::served_tree::ServedTree;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::prefetch::PrefetchPlan;
 use lore_revision::repository::prefetch::RecordedPath;
+use lore_revision::repository::prefetch::Recording;
+use lore_revision::repository::prefetch::TreePrefetch;
 use lore_revision::state::State;
 use lore_storage::StoreMatch;
 
@@ -133,6 +138,93 @@ async fn a_warm_up_is_superseded_by_another_revision_alone() {
     .await;
 }
 
+/// **A warm-up asked for by name outlasts the revision it names.** It starts only where the mount
+/// serves that revision, and the mount serving another afterwards does not supersede it.
+#[tokio::test]
+async fn a_warm_up_of_a_named_revision_outlasts_a_hand_over() {
+    in_context(async {
+        let (mount, repository, state, _directory) = mount().await;
+        let other = revision_state(&repository, &[("c.txt", Held::File(b"c"))]).await;
+        stored(&repository, &other).await;
+        assert!(mount.prefetch_host_serving(other.revision()).is_none());
+        let host = mount
+            .prefetch_host_serving(state.revision())
+            .expect("the mount serves the revision");
+        let served = host.prefetch_served();
+
+        mount.resources().serve_for_test(ServedTree::new(
+            repository.clone(),
+            Some(other),
+            Vec::new(),
+        ));
+
+        assert!(!served.superseded());
+        assert!(
+            matches!(resolve(&host, "b.txt", false).await, Resolved::File(address) if address == address_of(b"b"))
+        );
+    })
+    .await;
+}
+
+/// **A path a warm-up fails to fetch reaches the caller that waits for it**, which reports it
+/// under its own execution context and not the mount's, whose events reach no caller. A file a
+/// mount serves whose content cannot be fetched arrives with the fetch's own error, as the
+/// parent's does.
+#[tokio::test]
+async fn a_failed_path_reaches_the_caller_with_the_fetchs_own_error() {
+    in_context(async {
+        let (mount, repository, state, _directory) = mount().await;
+        // A file below a mount whose repository holds none of its content and has no remote.
+        let holder = writable_test_repository().await;
+        let mounted_state =
+            revision_state(&holder, &[("lib.txt", Held::File(b"held elsewhere"))]).await;
+        mount.resources().serve_for_test(ServedTree::new(
+            repository.clone(),
+            Some(state),
+            vec![ServedMount {
+                path: node("libs/shared"),
+                repository: writable_test_repository().await,
+                state: mounted_state,
+                source: ROOT_NODE,
+            }],
+        ));
+        let host = mount.prefetch_host().expect("the mount serves a revision");
+        let (failures, mut failed) = tokio::sync::mpsc::channel(8);
+        let plan = PrefetchPlan {
+            tree: TreePrefetch::Off,
+            recording: Some(Recording {
+                source: "recording".into(),
+                paths: vec![RecordedPath {
+                    path: node("libs/shared/lib.txt"),
+                    directory: false,
+                }],
+                blocks: Vec::new(),
+            }),
+        };
+
+        let watch = Watch {
+            failures,
+            files: Arc::default(),
+        };
+        let warmed = prefetch::run(&host, plan, watch)
+            .await
+            .expect("the warm-up ran to its end");
+        let mut reported = Vec::new();
+        while let Some(failed) = failed.recv().await {
+            reported.push((
+                failed.path.to_string(),
+                failed
+                    .error
+                    .is_some_and(|error| error.is_address_not_found()),
+            ));
+        }
+
+        assert_eq!(warmed.recording.failed, 1);
+        assert_eq!(reported, vec![("libs/shared/lib.txt".to_string(), true)]);
+    })
+    .await;
+}
+
 /// **A recorded file below a link or layer is fetched through the repository that serves it**,
 /// and resolves to the bytes fetched: the parent's repository, which the shared task fetches
 /// through, holds none of a mounted repository's content.
@@ -185,6 +277,74 @@ async fn a_recorded_file_below_a_mount_is_fetched_through_the_repository_serving
             resolve(&host, "libs/shared/missing.txt", false).await,
             Resolved::Skipped
         ));
+    })
+    .await;
+}
+
+/// **A warm-up its caller waits for logs under the caller's execution context**, not the
+/// mount's, whose log lines reach no caller.
+#[tokio::test]
+async fn a_warm_up_its_caller_waits_for_logs_to_the_caller() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    /// The caller's context, and how the summary line was logged: 1 under it, 2 under another.
+    static CALLER: AtomicUsize = AtomicUsize::new(0);
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+
+    fn capture(_level: lore_base::log::LoreLogLevel, _location: &str, message: &str) {
+        if message.starts_with("Prefetch of 1 recorded paths from logs-to-the-caller") {
+            let under = lore_base::runtime::try_lore_context()
+                .map_or(0, |context| Arc::as_ptr(&context).cast::<()>() as usize);
+            let logged = if under == CALLER.load(Ordering::Acquire) {
+                1
+            } else {
+                2
+            };
+            LOGGED.store(logged, Ordering::Release);
+        }
+    }
+
+    // The logger is the process's: no other test swaps it meanwhile.
+    let _capture = crate::helper::LOG_CAPTURE.lock().await;
+    in_context(async {
+        let (mount, _repository, _state, _directory) = mount().await;
+        let host = mount.prefetch_host().expect("the mount serves a revision");
+        let plan = PrefetchPlan {
+            tree: TreePrefetch::Off,
+            recording: Some(Recording {
+                source: "logs-to-the-caller".into(),
+                paths: vec![RecordedPath {
+                    path: node("b.txt"),
+                    directory: false,
+                }],
+                blocks: Vec::new(),
+            }),
+        };
+        let caller = lore_base::runtime::lore_context();
+        CALLER.store(
+            Arc::as_ptr(&caller).cast::<()>() as usize,
+            Ordering::Release,
+        );
+        let level = lore_base::log::log_level();
+        lore_base::log::set_log_level(lore_base::log::LoreLogLevel::Info);
+        lore_base::log::set_log_callback(Some(capture));
+
+        let warmed = prefetch::run(
+            &host,
+            plan,
+            Watch {
+                failures: tokio::sync::mpsc::channel(8).0,
+                files: Arc::default(),
+            },
+        )
+        .await;
+
+        // The logger as it was, whatever the outcome.
+        lore_base::log::set_log_callback(None);
+        lore_base::log::set_log_level(level);
+        warmed.expect("the warm-up ran to its end");
+        assert_eq!(LOGGED.load(Ordering::Acquire), 1);
     })
     .await;
 }

@@ -14,6 +14,12 @@ Compare to: resolve.
 
 Also see: conflict.
 
+### Access recording
+
+A file that lists paths of a repository, one for each line, in the order something first accessed them. A virtual instance can record one, and a prefetch fetches the paths it names.
+
+Also see: prefetch.
+
 ### Access token
 
 A token that grants access to a repository, normally obtained by exchanging an identity token with the authentication service. It's a JWT that carries the user's permissions and an expiry time.
@@ -646,9 +652,11 @@ Also see: link.
 
 ### Prefetch
 
-Fetching a listed set of files while cloning, before they're needed (`lore clone --prefetch <file>`).
+Fetching a revision's tree and file content into a local store before they're needed. Cloning a virtual instance starts one in the background (`lore clone --prefetch <file>`), and `lore repository prefetch` runs one on its own, inside an instance or by remote URL into a shared store.
 
 Compare to: lazy fetch.
+
+Also see: access recording.
 
 ### Protected branch
 

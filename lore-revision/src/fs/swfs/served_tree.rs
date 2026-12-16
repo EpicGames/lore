@@ -708,7 +708,7 @@ async fn link_mount(
 
 /// `layer`, served from its current revision, unless `current` holds its target path: the
 /// parent's tree is served there, as a status of the working tree reports it.
-async fn layer_mount(
+pub(crate) async fn layer_mount(
     repository: &Arc<RepositoryContext>,
     current: Option<&Arc<State>>,
     layer: &Layer,

@@ -38,7 +38,8 @@ use super::session_tests::under_execution_context;
 /// until as many as the gate takes are in; the content whose first get it holds for a
 /// notification; the refusal of the credentials it answers every get, verify and mutable load
 /// with; the switch that, while on, has it answer every get with an error, as a remote that
-/// stopped or fails; and the delay it answers each get after, counted as in flight.
+/// stopped or fails; the delay it answers each get after, counted as in flight; and the permits
+/// each get takes one of before it is answered, counted as in flight while it waits.
 #[derive(Default)]
 pub(crate) struct Serving {
     pub(super) tampered: Option<Address>,
@@ -53,6 +54,7 @@ pub(crate) struct Serving {
     pub(super) refusal: Option<ProtocolError>,
     pub(super) stopped: Option<(Arc<AtomicBool>, ProtocolError)>,
     pub(super) delay: Option<std::time::Duration>,
+    pub(super) permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Serving {
@@ -60,6 +62,14 @@ impl Serving {
     pub(crate) fn delaying(delay: std::time::Duration) -> Self {
         Self {
             delay: Some(delay),
+            ..Self::default()
+        }
+    }
+
+    /// Serving everything, holding each get until it takes one of `permits`, which it keeps.
+    pub(crate) fn permitting(permits: Arc<tokio::sync::Semaphore>) -> Self {
+        Self {
+            permits: Some(permits),
             ..Self::default()
         }
     }
@@ -168,6 +178,13 @@ impl lore_transport::Storage for ServingStorage {
         }
         if let Some(delay) = self.serving.delay {
             tokio::time::sleep(delay).await;
+        }
+        if let Some(permits) = &self.serving.permits {
+            permits
+                .acquire()
+                .await
+                .expect("the test keeps the permits open")
+                .forget();
         }
         let served = self.serve(*address).await;
         self.in_flight.fetch_sub(1, Ordering::SeqCst);

@@ -29,6 +29,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore repository list`↴](#lore-repository-list)
 * [`lore repository create`↴](#lore-repository-create)
 * [`lore repository clone`↴](#lore-repository-clone)
+* [`lore repository prefetch`↴](#lore-repository-prefetch)
 * [`lore repository delete`↴](#lore-repository-delete)
 * [`lore repository rename`↴](#lore-repository-rename)
 * [`lore repository verify`↴](#lore-repository-verify)
@@ -297,6 +298,7 @@ Repository commands
 * `list` — List repositories
 * `create` — Create a repository in the given directory
 * `clone` — Clone a remote repository into the given path
+* `prefetch` — Fetch a revision's tree and file content into a local store ahead of demand
 * `delete` — Delete a repository
 * `rename` — Rename a repository
 * `verify` — Verify repository state consistency
@@ -456,6 +458,39 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 
 * `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
 * `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
+
+## `lore repository prefetch`
+
+Fetch a revision's tree and file content into a local store ahead of demand
+
+Fetches into the store of the repository instance the command runs in, or with `--url`, into the shared store for that
+remote URL, which is created if it does not exist. The command returns when the prefetch ends. It fetches the paths a
+prefetch file names, or with `--all`, the content of every file of the revision. Either way it fetches what the
+revision's links mount. Inside an instance it keeps to the instance's view filter, and `--all` also fetches what the
+instance's layers mount. A prefetch file's path below a layer is fetched only in an SWFS instance that serves the
+revision, and is skipped elsewhere. A path the revision does not hold is skipped.
+
+An item that fails to fetch does not stop the prefetch. The first items that fail are each printed, and past a limit the
+rest are counted. An item that fails for a cause already printed, as a path below a link that failed to load, is counted
+and not printed. The command then exits with the error code of its highest-severity failure.
+
+**Usage:** `lore repository prefetch [OPTIONS] [file]`
+
+###### **Arguments:**
+
+* `<file>` — Path to a prefetch file, as `lore clone --prefetch` takes one: one repository-relative path per line, a
+  directory ending with `/`, `/` for the root
+
+###### **Options:**
+
+* `--all` — Fetch the content of every file of the revision instead of the paths a prefetch file names
+* `--url <url>` — URL of the repository to fetch, as `lore clone` takes it. Fetches into the shared store for that URL
+  instead of the store of the instance the command runs in
+* `--revision <revision>` — Revision to fetch. Defaults to the latest revision on the remote of the instance's current
+  branch, or of the repository's default branch with `--url`
+* `--branch <branch>` — Branch whose latest revision on the remote to fetch
+* `--shared-store-path <path>` — Directory holding the shared store to fetch into, instead of the default one for the
+  remote
 
 ## `lore repository delete`
 

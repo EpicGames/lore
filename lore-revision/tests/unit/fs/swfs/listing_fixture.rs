@@ -215,7 +215,8 @@ pub async fn stored(repository: &Arc<RepositoryContext>, state: &Arc<State>) -> 
         .expect("storing the state")
 }
 
-async fn store_content(repository: &RepositoryContext, content: &[u8]) {
+/// Stores `content` in `repository`'s immutable store, at [`address_of`] it.
+pub async fn store_content(repository: &RepositoryContext, content: &[u8]) {
     repository
         .immutable_store()
         .put(

@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The background warm-up a virtual clone starts once it has published: the paths of an access
-//! recording, then the tree, fetched into the local store the mount reads.
+//! The warm-up of a revision into a local store: the paths of an access recording, then the
+//! tree. Cloning a virtual instance starts one in the background once the instance has published
+//! ([`start_in_background`]), and a prefetch command runs one to its end ([`run`]).
 //!
-//! The task is the same for every provider that holds its state. A provider supplies what it
-//! serves and how a recorded path resolves on its mount ([`PrefetchHost`]).
+//! The task is the same for every host. A provider that holds its state supplies what it serves
+//! and how a recorded path resolves on its mount ([`PrefetchHost`]), and [`Unmounted`] resolves a
+//! recorded path in a revision's own tree, with no mount.
 
+use std::any::Any;
+use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
@@ -17,18 +22,31 @@ use dashmap::DashMap;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use lore_base::lore_spawn;
+use lore_base::runtime::LORE_CONTEXT;
+use lore_base::runtime::lore_context;
 use lore_base::types::Address;
 use lore_base::types::Hash;
 use lore_transport::StorageSession;
+use parking_lot::Mutex;
 use tokio::sync::Notify;
+use tokio::sync::OnceCell;
+use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
+use tokio::task::JoinError;
 use tokio::task::JoinSet;
+use tokio_util::task::AbortOnDropHandle;
 
+use crate::filter::FilterMode;
 use crate::immutable;
 use crate::immutable::CacheGets;
+use crate::immutable::ImmutableError;
+use crate::link::LinkedState;
+use crate::lore::RepositoryId;
 use crate::lore_info;
 use crate::lore_warn;
 use crate::repository::RepositoryContext;
+use crate::repository::clone::CloneError;
+use crate::repository::clone::WarmedTree;
 use crate::repository::clone::warm_tree;
 use crate::repository::prefetch::PrefetchPlan;
 use crate::repository::prefetch::RecordedPath;
@@ -36,14 +54,26 @@ use crate::repository::prefetch::Recording;
 use crate::repository::prefetch::StopWhen;
 use crate::repository::prefetch::TreePrefetch;
 use crate::repository::prefetch::WarmedBlocks;
+use crate::repository::prefetch::command::Failed;
 use crate::repository::prefetch::warm_blocks;
+use crate::state::FoundNode;
+use crate::state::HeldNode;
 use crate::state::State;
+use crate::state::StateError;
+use crate::state::Stop;
+use crate::state::block::Node;
+use crate::state::block::NodeBlock;
+use crate::state::block::NodeLink;
+use crate::state::block::ROOT_NODE;
+use crate::state::block::SiblingCycleGuard;
+use crate::util::path::RelativePath;
 
 /// Recorded paths resolving at once, started in recorded order.
 const RECORDING_RESOLVING: usize = 2048;
 
 /// Resolved files whose contents are fetching at once.
-const RECORDING_CONTENT_FETCHES: usize = 512;
+#[lore_macro::test_pub]
+pub(crate) const RECORDING_CONTENT_FETCHES: usize = 512;
 
 const MIB: f64 = (1u64 << 20) as f64;
 
@@ -66,7 +96,7 @@ impl PrefetchTasks {
         });
     }
 
-    /// Whether a warm-up started by [`start`] is still running.
+    /// Whether a warm-up started by [`start_in_background`] is still running.
     pub fn running(&self) -> bool {
         self.running.load(Ordering::Acquire) > 0
     }
@@ -106,13 +136,36 @@ pub enum Resolved {
     Directory,
     /// A file, with its content address, for the task to fetch through the served repository.
     File(Address),
+    /// A file another repository serves, as one a link mounts, with its content address, for the
+    /// task to fetch through that repository.
+    Linked(Arc<RepositoryContext>, Address),
     /// A file whose content the provider fetched itself, as one another repository serves, with
     /// the payload bytes it fetched.
     Fetched(u64),
     /// Absent from the revision, excluded by the view, or of the other kind.
     Skipped,
     /// A read failed.
-    Failed,
+    Failed(Box<StateError>),
+    /// The path enters the link mounted at `link`, whose tree failed to load. The first path to
+    /// enter the link resolves so, and the failure is the link's.
+    FailedLink {
+        link: RelativePath,
+        error: Box<StateError>,
+    },
+    /// Below a link whose tree failed to load for an earlier path, which resolved as
+    /// [`Self::FailedLink`] with the cause.
+    FailedBelowLink,
+    /// The provider's own fetch of the file's content failed.
+    FetchFailed(Box<ImmutableError>),
+}
+
+/// What a caller that waits for a warm-up hears of it while it runs.
+#[derive(Clone)]
+pub struct Watch {
+    /// Receives each recorded path the warm-up fails to fetch, as it fails.
+    pub failures: mpsc::Sender<Failed>,
+    /// Counts each recorded file once its content is in the store.
+    pub files: Arc<AtomicU64>,
 }
 
 /// The provider a warm-up runs on.
@@ -161,160 +214,411 @@ impl<H: PrefetchHost> Drop for Running<H> {
     }
 }
 
-#[derive(Default)]
-struct RecordingWarmed {
-    directories: u64,
-    files: u64,
+/// What a warm-up fetched for a recording's paths.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecordingWarmed {
+    pub directories: u64,
+    pub files: u64,
     /// Payload bytes fetched for the files' contents.
-    content_bytes: u64,
-    skipped: u64,
+    pub content_bytes: u64,
+    pub skipped: u64,
     /// Paths whose read failed, and files whose content failed to fetch.
-    failed: u64,
-    /// A swap published another revision before every path was resolved.
-    superseded: bool,
+    pub failed: u64,
+    /// The warm-up stopped before every path was resolved: a swap published another revision.
+    pub stopped: bool,
+}
+
+/// A part of a warm-up that ended before its work did.
+pub enum PartFailure {
+    /// The fetch of node blocks.
+    Blocks(StateError),
+    /// The walk of the tree.
+    Tree(CloneError),
+}
+
+/// What a warm-up fetched.
+#[derive(Default)]
+pub struct Warmed {
+    pub recording: RecordingWarmed,
+    /// The node blocks a recording names and those of the tree part, with what each brought.
+    pub blocks: WarmedBlocks,
+    pub tree: WarmedTree,
+    /// Each part that ended before its work did.
+    pub failures: Vec<PartFailure>,
+}
+
+/// Where a warm-up writes its log lines: to the execution context of a caller that waits for
+/// it, or, with none, to the one its host reads under, as a warm-up in the background does.
+#[derive(Clone, Default)]
+struct Logs(Option<Arc<dyn Any + Send + Sync>>);
+
+impl Logs {
+    fn write(&self, line: impl FnOnce()) {
+        match &self.0 {
+            Some(caller) => LORE_CONTEXT.sync_scope(caller.clone(), line),
+            None => line(),
+        }
+    }
 }
 
 /// Warms what `plan` names in one background task of `host` and returns at once: the recording's
-/// paths first, in recorded order, then the tree. Each part logs one summary line.
-/// [`PrefetchTasks::stop`] cancels the task.
-pub fn start<H: PrefetchHost>(host: &Arc<H>, plan: PrefetchPlan) {
+/// paths first, in recorded order, then the tree. Each part logs one summary line, under the
+/// execution context the host reads under. [`PrefetchTasks::stop`] cancels the task.
+pub fn start_in_background<H: PrefetchHost>(host: &Arc<H>, plan: PrefetchPlan) {
+    // Outside the call that starts it: the warm-up belongs to the mount, so it takes neither the
+    // call's cancellation nor holds its completion back.
+    lore_base::runtime::outside_call(|| {
+        let (running, work) = task(host, plan, None, Logs::default());
+        track(host, running, &lore_spawn!(work));
+    });
+}
+
+/// Warms what `plan` names in one task of `host`, as [`start_in_background`] does, and returns
+/// what it warmed once the task ends. `watch` counts each recorded file as its content lands in
+/// the store, and receives each recorded path the task fails to fetch as it fails. Each part's
+/// summary line is logged under the caller's execution context and not the one the host reads
+/// under, so that it reaches the caller.
+///
+/// The task is aborted where the caller stops waiting and where [`PrefetchTasks::stop`] stops
+/// it, with the content fetches it has in flight. The store then holds what those fetches had
+/// written, as after a crash, and a later warm-up fetches the rest.
+///
+/// # Errors
+///
+/// The task's [`JoinError`]: cancelled where [`PrefetchTasks::stop`] cancelled it.
+pub async fn run<H: PrefetchHost>(
+    host: &Arc<H>,
+    plan: PrefetchPlan,
+    watch: Watch,
+) -> Result<Warmed, JoinError> {
+    let logs = Logs(Some(lore_context()));
+    let (running, work) = task(host, plan, Some(watch), logs);
+    let warming = lore_spawn!(work);
+    track(host, running, &warming);
+    AbortOnDropHandle::new(warming).await
+}
+
+/// The work of one warm-up of `host`, for its caller to spawn, and the id the warm-up runs
+/// under. The caller spawns it, so that the task takes the context its caller means it to have:
+/// outside the call for [`start_in_background`], and the call's for [`run`].
+fn task<H: PrefetchHost>(
+    host: &Arc<H>,
+    plan: PrefetchPlan,
+    watch: Option<Watch>,
+    logs: Logs,
+) -> (u64, impl Future<Output = Warmed> + Send + 'static) {
     let running = Running::start(host.clone());
     let id = running.id;
-    let task = lore_base::runtime::outside_call(|| {
-        lore_spawn!(async move {
-            Box::pin(prefetch(&*running.host, plan)).await;
-            drop(running);
-        })
-    });
+    let work = async move {
+        let warmed = Box::pin(prefetch(&*running.host, plan, watch.as_ref(), &logs)).await;
+        drop(running);
+        warmed
+    };
+    (id, work)
+}
+
+/// Records the task `warming` of the warm-up `running` with `host`, for
+/// [`PrefetchTasks::stop`] to cancel.
+fn track<H: PrefetchHost>(host: &Arc<H>, running: u64, warming: &tokio::task::JoinHandle<Warmed>) {
     let tasks = host.prefetch_tasks();
-    tasks.tasks.insert(id, task.abort_handle());
-    if task.is_finished() {
-        tasks.tasks.remove(&id);
+    tasks.tasks.insert(running, warming.abort_handle());
+    if warming.is_finished() {
+        tasks.tasks.remove(&running);
     }
 }
 
-async fn prefetch<H: PrefetchHost>(host: &H, plan: PrefetchPlan) {
+async fn prefetch<H: PrefetchHost>(
+    host: &H,
+    plan: PrefetchPlan,
+    watch: Option<&Watch>,
+    logs: &Logs,
+) -> Warmed {
     let served = host.prefetch_served();
+    let mut warmed = Warmed::default();
     if let Some(recording) = &plan.recording {
-        host.prefetch_scoped(async {
-            tokio::join!(
-                Box::pin(prefetch_recorded_blocks(&served, recording)),
-                Box::pin(prefetch_recording(host, &served, recording))
-            )
-        })
-        .await;
+        let (blocks, paths) = host
+            .prefetch_scoped(async {
+                tokio::join!(
+                    Box::pin(prefetch_recorded_blocks(&served, recording, logs)),
+                    Box::pin(prefetch_recording(host, &served, recording, watch, logs))
+                )
+            })
+            .await;
+        warmed.recording = paths;
+        match blocks {
+            Ok(blocks) => warmed.blocks += blocks,
+            Err(error) => warmed.failures.push(PartFailure::Blocks(error)),
+        }
     }
     if plan.tree != TreePrefetch::Off {
-        Box::pin(host.prefetch_scoped(prefetch_tree(&served, plan.tree))).await;
+        match Box::pin(host.prefetch_scoped(prefetch_tree(&served, plan.tree, logs))).await {
+            Ok((blocks, tree)) => {
+                warmed.blocks += blocks;
+                warmed.tree = tree;
+            }
+            Err(failure) => warmed.failures.push(failure),
+        }
     }
+    warmed
 }
 
-async fn prefetch_recording<H: PrefetchHost>(host: &H, served: &H::Served, recording: &Recording) {
+async fn prefetch_recording<H: PrefetchHost>(
+    host: &H,
+    served: &H::Served,
+    recording: &Recording,
+    watch: Option<&Watch>,
+    logs: &Logs,
+) -> RecordingWarmed {
     let started = Instant::now();
     let fetched = lore_storage::remote_fetch_bytes();
-    let warmed = warm_recording(host, served, &recording.paths).await;
-    lore_info!(
-        "Prefetch of {} recorded paths from {} for revision {}{}: {} directories and {} files \
+    let warmed = warm_recording(host, served, &recording.paths, watch, logs).await;
+    logs.write(|| {
+        lore_info!(
+            "Prefetch of {} recorded paths from {} for revision {}{}: {} directories and {} files \
          warmed ({:.1} MiB of content), {} skipped, {} failed, {:.1} MiB fetched in {:.2} s",
-        recording.paths.len(),
-        recording.source.display(),
-        served.revision(),
-        if warmed.superseded {
-            ", stopped by a swap"
-        } else {
-            ""
-        },
-        warmed.directories,
-        warmed.files,
-        mib(warmed.content_bytes),
-        warmed.skipped,
-        warmed.failed,
-        fetched_since(fetched),
-        started.elapsed().as_secs_f64()
-    );
+            recording.paths.len(),
+            recording.source.display(),
+            served.revision(),
+            if warmed.stopped {
+                ", stopped by a swap"
+            } else {
+                ""
+            },
+            warmed.directories,
+            warmed.files,
+            mib(warmed.content_bytes),
+            warmed.skipped,
+            warmed.failed,
+            fetched_since(fetched),
+            started.elapsed().as_secs_f64()
+        );
+    });
+    warmed
 }
 
 /// Resolves every recorded path as a lookup on the mount would, and fetches every recorded
 /// file's content. Paths start resolving in recorded order, [`RECORDING_RESOLVING`] at a time,
 /// so that one slow listing holds up no other; each resolved file's content is cached through
-/// one session, taken once, in the order the files resolve, [`RECORDING_CONTENT_FETCHES`] files
-/// at a time. With no session, every file's content counts as failed.
+/// the session of the repository that serves it, in the order the files resolve
+/// ([`ContentFetches`]). Where a repository has no session, the content of each of its files
+/// counts as failed. It starts no path once the provider publishes over `served`. `watch` counts
+/// each file whose content lands and receives each path that fails to fetch.
 async fn warm_recording<H: PrefetchHost>(
     host: &H,
     served: &H::Served,
     paths: &[RecordedPath],
+    watch: Option<&Watch>,
+    logs: &Logs,
 ) -> RecordingWarmed {
     let mut warmed = RecordingWarmed::default();
-    let session = immutable::cache_session(served.repository())
-        .await
-        .inspect_err(|error| lore_warn!("Prefetch of recorded file contents: {error}"))
-        .ok();
-    let mut contents: JoinSet<(u64, bool)> = JoinSet::new();
-    let mut resolved: VecDeque<Address> = VecDeque::new();
+    let mut contents: ContentFetches<usize> = ContentFetches::default();
+    // Each resolved file, with the repository that serves it.
+    let mut resolved: VecDeque<(usize, Arc<RepositoryContext>, Address)> = VecDeque::new();
     let mut resolving = FuturesUnordered::new();
-    let mut pending = paths.iter();
+    let mut pending = paths.iter().enumerate();
+    let landed = || {
+        if let Some(watch) = watch {
+            watch.files.fetch_add(1, Ordering::Relaxed);
+        }
+    };
     loop {
         while resolving.len() < RECORDING_RESOLVING && !served.superseded() {
-            let Some(recorded) = pending.next() else {
+            let Some((index, recorded)) = pending.next() else {
                 break;
             };
-            resolving.push(host.resolve_recorded(served, recorded));
+            resolving.push(futures::FutureExt::map(
+                host.resolve_recorded(served, recorded),
+                move |outcome| (index, outcome),
+            ));
         }
-        while contents.len() < RECORDING_CONTENT_FETCHES
-            && let Some(address) = resolved.pop_front()
+        while !contents.full()
+            && let Some((index, repository, address)) = resolved.pop_front()
         {
-            match &session {
-                Some(session) => {
-                    fetch_content(&mut contents, served.repository(), session, address);
+            let Err((index, cause)) = contents.start(&repository, address, index).await else {
+                continue;
+            };
+            warmed.failed += 1;
+            match cause {
+                Some(error) => {
+                    logs.write(|| lore_warn!("Prefetch of recorded file contents: {error}"));
+                    report(watch, paths.get(index), |path| Failed::content(path, error)).await;
                 }
-                None => warmed.failed += 1,
+                None => report(watch, paths.get(index), Failed::repeated).await,
             }
         }
         tokio::select! {
-            Some(outcome) = resolving.next() => match outcome {
+            Some((index, outcome)) = resolving.next() => match outcome {
                 Resolved::Directory => warmed.directories += 1,
                 Resolved::File(address) => {
                     warmed.files += 1;
-                    resolved.push_back(address);
+                    resolved.push_back((index, served.repository().clone(), address));
+                }
+                Resolved::Linked(repository, address) => {
+                    warmed.files += 1;
+                    resolved.push_back((index, repository, address));
                 }
                 Resolved::Fetched(bytes) => {
                     warmed.files += 1;
                     warmed.content_bytes += bytes;
+                    landed();
                 }
                 Resolved::Skipped => warmed.skipped += 1,
-                Resolved::Failed => warmed.failed += 1,
+                Resolved::Failed(error) => {
+                    warmed.failed += 1;
+                    report(watch, paths.get(index), |path| Failed::lookup(path, *error)).await;
+                }
+                Resolved::FailedLink { link, error } => {
+                    warmed.failed += 1;
+                    // The link is what failed: the report names it, not the path below it.
+                    report(watch, None, |_| Failed::lookup(link, *error)).await;
+                }
+                Resolved::FailedBelowLink => {
+                    warmed.failed += 1;
+                    report(watch, paths.get(index), Failed::repeated).await;
+                }
+                Resolved::FetchFailed(error) => {
+                    warmed.failed += 1;
+                    report(watch, paths.get(index), |path| Failed::content(path, *error)).await;
+                }
             },
-            Some(fetched) = contents.join_next() => {
-                let (bytes, failed) = fetched.unwrap_or((0, true));
-                warmed.content_bytes += bytes;
-                warmed.failed += u64::from(failed);
-            }
+            Some(fetched) = contents.next() => match fetched {
+                Ok(fetched) => {
+                    warmed.content_bytes += fetched.bytes;
+                    match fetched.failure {
+                        Some(failure) => {
+                            warmed.failed += 1;
+                            report(watch, paths.get(fetched.item), |path| {
+                                Failed::content(path, *failure)
+                            })
+                            .await;
+                        }
+                        None => landed(),
+                    }
+                }
+                Err(error) => {
+                    warmed.failed += 1;
+                    report(watch, None, |_| Failed::task("a content fetch", &error)).await;
+                }
+            },
             else => break,
         }
     }
-    warmed.superseded = pending.len() > 0;
+    warmed.stopped = pending.len() > 0;
     warmed
 }
 
-/// Caches the content at `address` through `session` in a task of `contents`, which answers the
-/// payload bytes fetched and whether the fetch failed.
-fn fetch_content(
-    contents: &mut JoinSet<(u64, bool)>,
-    repository: &Arc<RepositoryContext>,
-    (session, permits): &(Arc<StorageSession>, CacheGets),
-    address: Address,
+/// Sends `watch` the failure `failed` makes of the path `recorded` names, or of no path where
+/// the failure has none. A warm-up nobody watches makes none.
+async fn report(
+    watch: Option<&Watch>,
+    recorded: Option<&RecordedPath>,
+    failed: impl FnOnce(RelativePath) -> Failed,
 ) {
-    let cached = immutable::cache_through(
-        repository.clone(),
-        session.clone(),
-        permits.clone(),
-        vec![address],
-        true,
-    );
-    lore_spawn!(
-        contents,
-        futures::FutureExt::map(cached, |cached| (cached.bytes, cached.failure.is_some()))
-    );
+    let Some(watch) = watch else {
+        return;
+    };
+    let path = recorded.map(|recorded| recorded.path.clone());
+    // A receiver that has gone belongs to a caller that has stopped waiting for failures.
+    watch
+        .failures
+        .send(failed(path.unwrap_or_default()))
+        .await
+        .ok();
+}
+
+/// What a warm-up caches a repository's file contents through.
+type ContentSession = (Arc<StorageSession>, CacheGets);
+
+/// What one content fetch of a warm-up came to, for the `item` it was started for.
+pub(crate) struct ContentFetched<Item> {
+    pub item: Item,
+    /// Payload bytes fetched.
+    pub bytes: u64,
+    pub failure: Option<Box<ImmutableError>>,
+}
+
+/// The content fetches of a warm-up in flight, [`RECORDING_CONTENT_FETCHES`] at a time across
+/// every repository, each through the session of the repository that serves its file. A
+/// repository's session is taken once, with the first file it serves.
+pub(crate) struct ContentFetches<Item> {
+    /// The session of each repository asked for one; `None` where it has none.
+    sessions: HashMap<RepositoryId, Option<ContentSession>>,
+    fetching: JoinSet<ContentFetched<Item>>,
+}
+
+impl<Item> Default for ContentFetches<Item> {
+    fn default() -> Self {
+        Self {
+            sessions: HashMap::new(),
+            fetching: JoinSet::new(),
+        }
+    }
+}
+
+impl<Item: Send + 'static> ContentFetches<Item> {
+    /// Whether as many fetches are in flight as may be. The caller waits for [`Self::next`]
+    /// before it starts another.
+    pub fn full(&self) -> bool {
+        self.fetching.len() >= RECORDING_CONTENT_FETCHES
+    }
+
+    /// The session of `repository`, taken here where no file of it came before.
+    ///
+    /// # Errors
+    ///
+    /// Why `repository` has no session, the first time it is asked for, and `None` each time
+    /// after.
+    async fn session(
+        &mut self,
+        repository: &Arc<RepositoryContext>,
+    ) -> Result<&ContentSession, Option<ImmutableError>> {
+        match self.sessions.entry(repository.id) {
+            Entry::Occupied(session) => session.into_mut().as_ref().ok_or(None),
+            Entry::Vacant(session) => match Box::pin(immutable::cache_session(repository)).await {
+                Ok(taken) => session.insert(Some(taken)).as_ref().ok_or(None),
+                Err(error) => {
+                    session.insert(None);
+                    Err(Some(error))
+                }
+            },
+        }
+    }
+
+    /// Caches the content at `address` through the session of `repository`, which serves it,
+    /// in a task that answers what the fetch came to for `item` ([`Self::next`]).
+    ///
+    /// # Errors
+    ///
+    /// `item` back where `repository` has no session: with why, for the first of its files,
+    /// and with `None` for each one after, whose cause the first carried.
+    pub async fn start(
+        &mut self,
+        repository: &Arc<RepositoryContext>,
+        address: Address,
+        item: Item,
+    ) -> Result<(), (Item, Option<ImmutableError>)> {
+        let (session, permits) = match self.session(repository).await {
+            Ok((session, permits)) => (session.clone(), permits.clone()),
+            Err(cause) => return Err((item, cause)),
+        };
+        let cached =
+            immutable::cache_through(repository.clone(), session, permits, vec![address], true);
+        let fetching = &mut self.fetching;
+        lore_spawn!(
+            fetching,
+            futures::FutureExt::map(cached, move |cached| ContentFetched {
+                item,
+                bytes: cached.bytes,
+                failure: cached.failure,
+            })
+        );
+        Ok(())
+    }
+
+    /// What the next fetch to end came to. `None` once none is in flight.
+    pub async fn next(&mut self) -> Option<Result<ContentFetched<Item>, JoinError>> {
+        self.fetching.join_next().await
+    }
 }
 
 /// Stops a warm-up of `served` once the provider publishes over it.
@@ -325,9 +629,13 @@ fn stop_when_superseded<S: PrefetchServed>(served: &Arc<S>) -> StopWhen {
 
 /// Fetches the node blocks `recording` names, in its order, as [`warm_blocks`] does, and logs
 /// one summary line.
-async fn prefetch_recorded_blocks<S: PrefetchServed>(served: &Arc<S>, recording: &Recording) {
+async fn prefetch_recorded_blocks<S: PrefetchServed>(
+    served: &Arc<S>,
+    recording: &Recording,
+    logs: &Logs,
+) -> Result<WarmedBlocks, StateError> {
     if recording.blocks.is_empty() {
-        return;
+        return Ok(WarmedBlocks::default());
     }
     let started = Instant::now();
     let warmed = warm_blocks(
@@ -337,13 +645,13 @@ async fn prefetch_recorded_blocks<S: PrefetchServed>(served: &Arc<S>, recording:
         stop_when_superseded(served),
     )
     .await;
-    match warmed {
+    logs.write(|| match &warmed {
         Ok(warmed) => lore_info!(
             "Prefetch of {} recorded blocks from {} for revision {}: {} in {:.2} s",
             recording.blocks.len(),
             recording.source.display(),
             served.revision(),
-            warmed_blocks(&warmed),
+            warmed_blocks(warmed),
             started.elapsed().as_secs_f64()
         ),
         Err(error) => lore_warn!(
@@ -351,26 +659,32 @@ async fn prefetch_recorded_blocks<S: PrefetchServed>(served: &Arc<S>, recording:
             served.revision(),
             started.elapsed().as_secs_f64()
         ),
-    }
+    });
+    warmed
 }
 
-async fn prefetch_tree<S: PrefetchServed>(served: &Arc<S>, tree: TreePrefetch) {
+async fn prefetch_tree<S: PrefetchServed>(
+    served: &Arc<S>,
+    tree: TreePrefetch,
+    logs: &Logs,
+) -> Result<(WarmedBlocks, WarmedTree), PartFailure> {
     let started = Instant::now();
     let fetched = lore_storage::remote_fetch_bytes();
     let repository = served.repository().clone();
     let state = served.state().clone();
     let stop = stop_when_superseded(served);
     let levels = match tree {
-        TreePrefetch::Off => return,
+        TreePrefetch::Off => return Ok(Default::default()),
         TreePrefetch::Levels(levels) => levels.get(),
         TreePrefetch::View => u32::MAX,
         TreePrefetch::Blocks => {
-            match warm_blocks(repository, state, None, stop).await {
+            let warmed = warm_blocks(repository, state, None, stop).await;
+            logs.write(|| match &warmed {
                 Ok(warmed) => lore_info!(
                     "Tree prefetch of every block for revision {}: {}, {:.1} MiB fetched in \
                      {:.2} s",
                     served.revision(),
-                    warmed_blocks(&warmed),
+                    warmed_blocks(warmed),
                     fetched_since(fetched),
                     started.elapsed().as_secs_f64()
                 ),
@@ -379,8 +693,10 @@ async fn prefetch_tree<S: PrefetchServed>(served: &Arc<S>, tree: TreePrefetch) {
                     served.revision(),
                     started.elapsed().as_secs_f64()
                 ),
-            }
-            return;
+            });
+            return warmed
+                .map(|blocks| (blocks, WarmedTree::default()))
+                .map_err(PartFailure::Blocks);
         }
     };
     let depth = if levels == u32::MAX {
@@ -388,7 +704,8 @@ async fn prefetch_tree<S: PrefetchServed>(served: &Arc<S>, tree: TreePrefetch) {
     } else {
         format!("depth {levels}")
     };
-    match warm_tree(repository, state, levels, stop).await {
+    let warmed = warm_tree(repository, state, levels, stop).await;
+    logs.write(|| match &warmed {
         Ok(warmed) => lore_info!(
             "Tree prefetch to {depth} for revision {}: {} directories, {} blocks, {:.1} MiB \
              fetched in {:.2} s",
@@ -403,6 +720,237 @@ async fn prefetch_tree<S: PrefetchServed>(served: &Arc<S>, tree: TreePrefetch) {
             served.revision(),
             started.elapsed().as_secs_f64()
         ),
+    });
+    warmed
+        .map(|tree| (WarmedBlocks::default(), tree))
+        .map_err(PartFailure::Tree)
+}
+
+/// One revision's tree as its repository holds it, served by no mount, and the warm-ups running
+/// on it.
+pub struct Unmounted {
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    /// The tree each link a recorded path entered mounts, by the repository and revision the
+    /// link names, loaded once, so that every path below a link reads one copy of its tree.
+    /// `None` for a link whose tree failed to load.
+    links: Mutex<HashMap<(RepositoryId, Hash), LinkedTree>>,
+    tasks: PrefetchTasks,
+}
+
+/// The tree a link mounts, loaded once by the first path to enter the link. `None` where it failed
+/// to load.
+type LinkedTree = Arc<OnceCell<Option<LinkedState>>>;
+
+impl From<StateError> for Resolved {
+    fn from(error: StateError) -> Self {
+        Self::Failed(Box::new(error))
+    }
+}
+
+/// The node a recorded path names, in the tree that numbers it.
+pub struct RecordedNode {
+    /// The node with the repository and state that number it.
+    pub held: HeldNode,
+    pub node: Node,
+    /// Whether the path entered a link to reach the node.
+    pub linked: bool,
+}
+
+impl Unmounted {
+    /// The tree of `state`, read under `repository`, whose filter is the view a warm-up keeps
+    /// to.
+    pub fn new(repository: Arc<RepositoryContext>, state: Arc<State>) -> Arc<Self> {
+        Arc::new(Self {
+            repository,
+            state,
+            links: Mutex::default(),
+            tasks: PrefetchTasks::default(),
+        })
+    }
+
+    /// The node `recorded` names, across the links the path enters: `None` where the view
+    /// excludes the path, which reads nothing, where the revision holds nothing at the path or
+    /// holds the other kind there, and where the path enters a link the repository may not read.
+    ///
+    /// # Errors
+    ///
+    /// What the path resolves as where it fails: [`Resolved::Failed`] where a read fails,
+    /// [`Resolved::FailedLink`] where the tree of a link the path enters fails to load, and
+    /// [`Resolved::FailedBelowLink`] where that tree failed to load for an earlier path.
+    pub async fn recorded_node(
+        &self,
+        recorded: &RecordedPath,
+    ) -> Result<Option<RecordedNode>, Resolved> {
+        if !recorded.path.is_empty()
+            && self.repository.filter.excludes_tree(
+                &recorded.path,
+                recorded.directory,
+                FilterMode::View,
+            )
+        {
+            return Ok(None);
+        }
+        let mut tree = (self.repository.clone(), self.state.clone());
+        let mut root = ROOT_NODE;
+        let mut rest = recorded.path.as_str();
+        let mut linked = false;
+        // The walk stops at each link on the path, one the path ends at too, which names the
+        // directory the link mounts, and goes on in the tree the link mounts.
+        let found = loop {
+            let stop = tree
+                .1
+                .find_to_link::<true>(&tree.0, root, rest, true)
+                .await?;
+            let link = match stop.at {
+                Stop::End => break stop.node,
+                Stop::Missing => return Ok(None),
+                Stop::Link(link) => link,
+            };
+            if !tree.0.can_read_link(link.repository) {
+                return Ok(None);
+            }
+            tree = match self.linked_tree(&tree.0, link).await {
+                Ok(tree) => tree,
+                Err(Some(error)) => {
+                    // `rest` is the end of the recorded path, and the link is `stop.length` into it.
+                    let entered = recorded.path.as_str().len() - rest.len() + stop.length;
+                    let link = recorded.path.as_str().get(..entered).unwrap_or_default();
+                    let link = RelativePath::new_from_initial_path(link).unwrap_or_default();
+                    let error = Box::new(error);
+                    return Err(Resolved::FailedLink { link, error });
+                }
+                Err(None) => return Err(Resolved::FailedBelowLink),
+            };
+            root = link.node;
+            rest = rest.get(stop.length + 1..).unwrap_or_default();
+            linked = true;
+        };
+        let held = FoundNode::own(found, &tree.0, &tree.1).held(tree);
+        let node = held.read().await?;
+        let kept = if recorded.directory {
+            node.is_directory()
+        } else {
+            node.is_file()
+        };
+        Ok(kept.then_some(RecordedNode { held, node, linked }))
+    }
+
+    /// The repository and state `link` mounts, reached from `holder`, the repository whose tree
+    /// holds the link. Loaded once: paths resolving at once that enter a link none has loaded
+    /// wait for the first to load it, and all read the one tree. A tree that fails to load is
+    /// not loaded again.
+    ///
+    /// # Errors
+    ///
+    /// The cause for the path that loaded the tree, and `None` for every other path that enters
+    /// the link.
+    async fn linked_tree(
+        &self,
+        holder: &RepositoryContext,
+        link: NodeLink,
+    ) -> Result<LinkedState, Option<StateError>> {
+        let tree = self
+            .links
+            .lock()
+            .entry((link.repository, link.revision))
+            .or_default()
+            .clone();
+        let mut failure = None;
+        let loaded = tree
+            .get_or_init(|| async {
+                let repository = holder.to_link_context(link.repository).await;
+                match State::deserialize(repository.clone(), link.revision).await {
+                    Ok(state) => Some((repository, state)),
+                    Err(error) => {
+                        failure = Some(error);
+                        None
+                    }
+                }
+            })
+            .await;
+        match (loaded, failure) {
+            (Some(tree), _) => Ok(tree.clone()),
+            (None, failure) => Err(failure),
+        }
+    }
+
+    /// Loads every node block that holds an entry of the directory `recorded`, each with its
+    /// name table, as a listing of the directory reads them.
+    async fn list(recorded: &RecordedNode) -> Result<(), StateError> {
+        let Some(mut child) = recorded.node.child() else {
+            return Ok(());
+        };
+        let id_of_directory = recorded.held.id();
+        let mut cycle = SiblingCycleGuard::new(child);
+        loop {
+            let block = recorded
+                .held
+                .state()
+                .block_with_nametable(recorded.held.repository().clone(), NodeBlock::index(child))
+                .await?;
+            let node = *block.read().node(Node::index(child));
+            node.walk_step(child, id_of_directory, &mut cycle)?;
+            match node.sibling() {
+                Some(sibling) => child = sibling,
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
+impl PrefetchServed for Unmounted {
+    fn repository(&self) -> &Arc<RepositoryContext> {
+        &self.repository
+    }
+
+    fn state(&self) -> &Arc<State> {
+        &self.state
+    }
+
+    /// No mount publishes over a tree that none serves.
+    fn superseded(&self) -> bool {
+        false
+    }
+}
+
+/// A warm-up of a revision's tree that no mount serves.
+pub struct UnmountedPrefetch(pub Arc<Unmounted>);
+
+impl PrefetchHost for UnmountedPrefetch {
+    type Served = Unmounted;
+
+    fn prefetch_tasks(&self) -> &PrefetchTasks {
+        &self.0.tasks
+    }
+
+    fn prefetch_served(&self) -> Arc<Unmounted> {
+        self.0.clone()
+    }
+
+    fn prefetch_scoped<F: Future + Send>(&self, work: F) -> impl Future<Output = F::Output> + Send {
+        work
+    }
+
+    /// Resolves the path in the revision's tree, across the links it enters, and loads what a
+    /// listing of a recorded directory reads. A file a link serves resolves with the repository
+    /// that serves it, for the task to fetch its content through.
+    async fn resolve_recorded(&self, served: &Unmounted, recorded: &RecordedPath) -> Resolved {
+        let found = match served.recorded_node(recorded).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return Resolved::Skipped,
+            Err(failed) => return failed,
+        };
+        if !recorded.directory {
+            if !found.linked {
+                return Resolved::File(found.node.address);
+            }
+            return Resolved::Linked(found.held.repository().clone(), found.node.address);
+        }
+        match Unmounted::list(&found).await {
+            Ok(()) => Resolved::Directory,
+            Err(error) => Resolved::Failed(Box::new(error)),
+        }
     }
 }
 

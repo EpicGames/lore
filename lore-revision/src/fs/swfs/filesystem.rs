@@ -16,6 +16,7 @@ use dashmap::DashSet;
 use lore_base::types::Address;
 use lore_base::types::Fragment;
 use lore_error_set::ForwardAny;
+use lore_error_set::ForwardStrict;
 use lore_error_set::WrapInternal;
 use lore_error_set::error_set;
 use lore_storage::StoreMatch;
@@ -77,6 +78,7 @@ use crate::fs::swfs::view::SwfsView;
 use crate::fs::swfs::view::compare_content;
 use crate::fs::swfs::view::file_not_found;
 use crate::immutable;
+use crate::immutable::ImmutableError;
 use crate::immutable::stored_content;
 use crate::lore_debug;
 use crate::lore_error;
@@ -264,13 +266,18 @@ const COPY_WINDOW: usize = 2 * lore_storage::FRAGMENT_SIZE_THRESHOLD;
 /// read. Without a cache session the content is read instead, which fails where a fragment can
 /// be had from neither the store nor a remote.
 ///
+/// # Errors
+///
+/// The [`ImmutableError`] of the fetch or the read that failed, so that a caller reports its
+/// cause.
+///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 #[lore_macro::test_pub]
 pub(crate) fn cache_contents<'a>(
     repository: &'a Arc<RepositoryContext>,
     address: Address,
-) -> impl Future<Output = Result<u64, FsError>> + 'a {
+) -> impl Future<Output = Result<u64, ImmutableError>> + 'a {
     async move {
         if address.is_zero() {
             return Ok(0);
@@ -279,20 +286,20 @@ pub(crate) fn cache_contents<'a>(
             let options = immutable::read_options_from_repository(repository);
             let content = immutable::read(repository.clone(), address, None, options)
                 .await
-                .forward_any::<FsError>("reading file contents into the store")?;
+                .forward::<ImmutableError>("reading file contents into the store")?;
             return Ok(content.len() as u64);
         };
         immutable::cache_through(repository.clone(), session, permits, vec![address], true)
             .await
             .into_result()
-            .forward_any::<FsError>("caching file contents")?;
+            .forward::<ImmutableError>("caching file contents")?;
         let held = repository
             .immutable_store()
             .get_metadata(repository.id, address)
             .await
-            .forward_any::<FsError>("reading the size of cached file contents")?;
+            .forward_any::<ImmutableError>("reading the size of cached file contents")?;
         if held.match_made == StoreMatch::MatchNone {
-            return Err(FsError::internal(
+            return Err(ImmutableError::internal(
                 "the store holds no entry for file contents it cached",
             ));
         }
@@ -3160,7 +3167,9 @@ impl InstanceOperation for SwfsOperation {
         } else {
             self.refuse_a_directory_over_a_file(&path.parent_path())?;
         }
-        cache_contents(&repository, node.address).await?;
+        cache_contents(&repository, node.address)
+            .await
+            .forward_any::<FsError>("caching a node's contents")?;
 
         if node.is_directory() {
             self.record_written(path);
@@ -3187,7 +3196,9 @@ impl InstanceOperation for SwfsOperation {
                 address,
             },
         );
-        let size_content = cache_contents(&repository, address).await?;
+        let size_content = cache_contents(&repository, address)
+            .await
+            .forward_any::<FsError>("caching file contents")?;
 
         self.record_written(path);
         // The content is whole in the store, which is what a clone reports transferring

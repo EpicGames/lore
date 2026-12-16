@@ -190,6 +190,11 @@ use crate::repository::clone::LoreRepositoryCloneProgressEventData;
 use crate::repository::create::LoreRepositoryCreateEventData;
 use crate::repository::info::LoreRepositoryDataEventData;
 use crate::repository::list::LoreRepositoryListEntryEventData;
+use crate::repository::prefetch::command::LoreRepositoryPrefetchBeginEventData;
+use crate::repository::prefetch::command::LoreRepositoryPrefetchEndEventData;
+use crate::repository::prefetch::command::LoreRepositoryPrefetchItemFailedEventData;
+use crate::repository::prefetch::command::LoreRepositoryPrefetchManyFailedEventData;
+use crate::repository::prefetch::command::LoreRepositoryPrefetchProgressEventData;
 use crate::repository::status::LoreRepositoryStatusCountEventData;
 use crate::repository::status::LoreRepositoryStatusFileEventData;
 use crate::repository::status::LoreRepositoryStatusRevisionEventData;
@@ -1414,6 +1419,17 @@ pub enum LoreEvent {
     ScopePurge(LoreScopeEventData),
     /// The live latest count of a scope, which a scope info reports after the scope.
     ScopeLiveLatest(LoreScopeLiveLatestEventData),
+    /// A prefetch resolved its revision and starts fetching.
+    RepositoryPrefetchBegin(LoreRepositoryPrefetchBeginEventData),
+    /// The progress of a running prefetch.
+    RepositoryPrefetchProgress(LoreRepositoryPrefetchProgressEventData),
+    /// A prefetch failed to fetch one item.
+    RepositoryPrefetchItemFailed(LoreRepositoryPrefetchItemFailedEventData),
+    /// A prefetch ended, whether or not every item was fetched.
+    RepositoryPrefetchEnd(LoreRepositoryPrefetchEndEventData),
+    /// A prefetch has failed to fetch more items than it reports one by one, and counts the
+    /// rest.
+    RepositoryPrefetchManyFailed(LoreRepositoryPrefetchManyFailedEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

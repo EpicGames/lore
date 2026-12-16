@@ -57,6 +57,7 @@ pub(crate) use lore_base::error::RevisionNotFound;
 pub(crate) use lore_base::error::SharedStoreNotFound;
 pub(crate) use lore_base::error::SlowDown;
 pub(crate) use lore_base::error::TokenNotFound;
+pub(crate) use lore_base::error::WouldBlock;
 pub(crate) use lore_base::error::WriteRequired;
 pub(crate) use lore_base::error::forward_refusal_or;
 pub(crate) use lore_base::error::is_refusal;

@@ -47,11 +47,13 @@ use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::match_node_executable;
 use crate::fs::filesystem_provider::set_file_to_node;
 use crate::fs::hold;
+use crate::fs::swfs::served_tree::layer_mount;
 use crate::hash::hash_string_bytes;
 use crate::instance::InstanceId;
 use crate::interface::LoreArray;
 use crate::interface::LoreString;
 use crate::layer;
+use crate::layer::Layer;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
@@ -468,6 +470,9 @@ struct BlockDiscoverInner {
     stopped: AtomicBool,
     /// The error that stopped the walk, the first one.
     error: parking_lot::Mutex<Option<CloneError>>,
+    /// The walks of the trees links and layers mount below this one, which stop when it does
+    /// ([`BlockDiscoverDispatcher::below`]).
+    below: parking_lot::Mutex<Vec<std::sync::Weak<BlockDiscoverInner>>>,
 }
 
 impl BlockDiscoverInner {
@@ -492,6 +497,11 @@ impl BlockDiscoverInner {
             }
             *stopped_with = error;
         }
+        for below in std::mem::take(&mut *self.below.lock()) {
+            if let Some(below) = below.upgrade() {
+                below.stop(None);
+            }
+        }
         self.close();
     }
 }
@@ -500,9 +510,9 @@ impl BlockDiscoverInner {
 enum Walk {
     /// A dependency clone's: the walk discovers the files its root files depend on.
     Dependency(DependencySink),
-    /// A tree warm-up's: the walk loads the blocks it reaches and discovers nothing. It follows
-    /// every node's sibling link, and reads and filters the names of directories alone, as they
-    /// decide what it enters.
+    /// A tree warm-up's: the walk loads the blocks it reaches. It follows every node's sibling
+    /// link, and reads and filters the names of directories, as they decide what it enters, and
+    /// of files where it hands them on ([`WarmUp::files`]).
     Warm(Arc<WarmUp>),
 }
 
@@ -537,7 +547,7 @@ impl MountStates {
     }
 }
 
-/// Block loads a warm-up walk keeps in flight.
+/// Loads a warm-up walk keeps in flight: of node blocks, and of the trees links and layers mount.
 const WARM_BLOCK_LOADS: usize = 64;
 
 /// A tree warm-up's walk: how deep it enters, its loads in flight, when it stops, and what it
@@ -545,7 +555,7 @@ const WARM_BLOCK_LOADS: usize = 64;
 struct WarmUp {
     /// Levels below the walk's root it enters directories at.
     levels: u32,
-    /// Holds the block loads in flight to [`WARM_BLOCK_LOADS`].
+    /// Holds the loads in flight to [`WARM_BLOCK_LOADS`].
     loads: Semaphore,
     /// Answers whether the warm-up is to stop ([`BlockDiscoverDispatcher::stopped`]).
     stop: prefetch::StopWhen,
@@ -553,6 +563,33 @@ struct WarmUp {
     blocks: AtomicU64,
     /// Directories the view keeps.
     directories: AtomicU64,
+    /// Where the walk hands each file the view keeps and each part of the tree it fails to walk,
+    /// if anywhere. The walk waits while the receiver is full and shuts down once it is gone. A
+    /// walk that hands files on enters the links it reaches and the layers it is given, and goes
+    /// on past a failure; one that does not enters none, and its first failure stops it.
+    files: Option<mpsc::Sender<Walked>>,
+}
+
+/// What a tree warm-up hands on as it walks.
+pub enum Walked {
+    File(WalkedFile),
+    /// A part of the tree the walk could not read: the link or layer at `path`, whose tree it
+    /// could not load, or the directory at `path`, the root's being empty, some of whose entries
+    /// it could not read, in the walked tree or in one a link or layer mounts. The walk goes on
+    /// with the rest.
+    Failed {
+        path: RelativePath,
+        error: CloneError,
+    },
+}
+
+/// A file a tree warm-up walked.
+pub struct WalkedFile {
+    /// The repository that holds the file: the walked one, or the one a link mounts.
+    pub repository: Arc<RepositoryContext>,
+    pub path: RelativePath,
+    /// The address of the file's content.
+    pub address: lore_base::types::Address,
 }
 
 /// Shuts a warm-up walk down when its caller stops waiting for it
@@ -584,6 +621,7 @@ impl BlockDiscoverDispatcher {
             done: Notify::new(),
             stopped: AtomicBool::new(false),
             error: parking_lot::Mutex::new(None),
+            below: parking_lot::Mutex::new(Vec::new()),
         });
         Self {
             inner,
@@ -591,6 +629,23 @@ impl BlockDiscoverDispatcher {
             state,
             walk,
         }
+    }
+
+    /// A walk of `state`, a tree a link or layer mounts in the tree `parent` walks, which stops
+    /// when `parent` does.
+    fn below(
+        parent: &Self,
+        repository: Arc<RepositoryContext>,
+        state: Arc<State>,
+        walk: Walk,
+    ) -> Self {
+        let walk = Self::new(repository, state, walk);
+        parent.inner.below.lock().push(Arc::downgrade(&walk.inner));
+        // Read after the walk is listed: a parent that stopped before then did not stop it.
+        if parent.is_shutdown() {
+            walk.inner.stop(None);
+        }
+        walk
     }
 
     fn dispatch(self: &Arc<Self>, item: BlockDiscoverItem) {
@@ -663,6 +718,48 @@ impl BlockDiscoverDispatcher {
         }
     }
 
+    /// Where the walk hands on what it fails to walk, if it goes on past a failure.
+    fn failures(&self) -> Option<&mpsc::Sender<Walked>> {
+        match &self.walk {
+            Walk::Warm(warm) => warm.files.as_ref(),
+            Walk::Dependency(_) => None,
+        }
+    }
+
+    /// Hands `error` on to `failures` as the failure of the part of the tree at `path`, and
+    /// shuts the walk down where the receiver is gone.
+    async fn hand_on_failure(
+        &self,
+        failures: &mpsc::Sender<Walked>,
+        path: RelativePath,
+        error: CloneError,
+    ) {
+        // The slot first, so the wait for one holds no item.
+        match failures.reserve().await {
+            Ok(slot) => slot.send(Walked::Failed { path, error }),
+            Err(_) => self.shut_down(),
+        }
+    }
+
+    /// Hands the file at `path`, with its content at `address`, on to `files`, and shuts the
+    /// walk down where the receiver is gone.
+    async fn hand_on_file(
+        &self,
+        files: &mpsc::Sender<Walked>,
+        path: RelativePath,
+        address: lore_base::types::Address,
+    ) {
+        // The slot first, so the wait for one holds no item.
+        match files.reserve().await {
+            Ok(slot) => slot.send(Walked::File(WalkedFile {
+                repository: self.repository.clone(),
+                path,
+                address,
+            })),
+            Err(_) => self.shut_down(),
+        }
+    }
+
     /// Whether a warm-up's `stop` answers true, shutting the walk down where it does.
     fn stopped(&self) -> bool {
         let stopped = matches!(&self.walk, Walk::Warm(warm) if (warm.stop)());
@@ -722,7 +819,12 @@ async fn block_discover_task(
         match loaded.forward::<CloneError>("Failed to deserialize revision state node block") {
             Ok(block) => block,
             Err(error) => {
-                dispatcher.set_error(error);
+                let Some(failures) = dispatcher.failures() else {
+                    dispatcher.set_error(error);
+                    return;
+                };
+                // Boxed: a failure is rare, and its future would widen every task's.
+                Box::pin(fail_block_items(&dispatcher, &queue, failures, error)).await;
                 return;
             }
         };
@@ -734,10 +836,40 @@ async fn block_discover_task(
         let Some(item) = next_block_item(&dispatcher, &queue).await else {
             return;
         };
-        if let Err(err) = process_block_item(&dispatcher, &block, block_index, item).await {
-            dispatcher.set_error(err);
-            return;
+        if let Err(failed) = process_block_item(&dispatcher, &block, block_index, item).await {
+            let ItemFailed { error, path } = *failed;
+            let (Some(failures), Some(path)) = (dispatcher.failures(), path) else {
+                dispatcher.set_error(error);
+                return;
+            };
+            // Boxed: a failure is rare, and its future would widen every task's.
+            Box::pin(dispatcher.hand_on_failure(failures, path, error)).await;
+            dispatcher.item_complete();
         }
+    }
+}
+
+/// Why the walk of one item failed, with the item's path to name the failure by: the directory
+/// a warm-up's item walks the entries of. A dependency walk hands no failure on, and gives none.
+/// Boxed where it is returned: a failure is rare, and it would widen every answer.
+struct ItemFailed {
+    error: CloneError,
+    path: Option<RelativePath>,
+}
+
+/// Hands on, as failed with `error`, each directory with entries in a block the walk could not
+/// load, so that the walk goes on past it.
+async fn fail_block_items(
+    dispatcher: &BlockDiscoverDispatcher,
+    queue: &BlockQueue,
+    failures: &mpsc::Sender<Walked>,
+    error: CloneError,
+) {
+    while let Some(item) = next_block_item(dispatcher, queue).await {
+        dispatcher
+            .hand_on_failure(failures, item.repository_path, error.clone())
+            .await;
+        dispatcher.item_complete();
     }
 }
 
@@ -762,17 +894,30 @@ async fn next_block_item(
 /// walk as [`process_block_item_dependency`] does, and an item of a warm-up by dispatching each
 /// directory the view keeps fewer than its levels below the root. A chain that leaves the block is
 /// dispatched to the task of the block it continues in.
+///
+/// # Errors
+///
+/// [`ItemFailed`]: the item's own path comes back with the error, so that no item's path is
+/// copied to name a failure that rarely comes.
 async fn process_block_item(
     dispatcher: &Arc<BlockDiscoverDispatcher>,
     block: &Arc<NodeBlock>,
     block_index: usize,
     item: BlockDiscoverItem,
-) -> Result<(), CloneError> {
+) -> Result<(), Box<ItemFailed>> {
     let warm = match &dispatcher.walk {
         Walk::Dependency(sink) => {
-            return process_block_item_dependency(dispatcher, sink, block, item).await;
+            return process_block_item_dependency(dispatcher, sink, block, item)
+                .await
+                .map_err(|error| Box::new(ItemFailed { error, path: None }));
         }
         Walk::Warm(warm) => warm,
+    };
+    let failed = |error: CloneError, path: RelativePath| {
+        Box::new(ItemFailed {
+            error,
+            path: Some(path),
+        })
     };
 
     let mut current_node_id = item.node_id;
@@ -783,39 +928,63 @@ async fn process_block_item(
         let node_index = Node::index(current_node_id);
         let node = block.node(node_index);
 
-        node.walk_step(current_node_id, expected_parent, &mut cycle)
-            .forward::<CloneError>("invalid node hierarchy in revision state")?;
-
-        if node.is_directory()
-            && let Some(node_name) = block
-                .node_name_ref_or_skip(current_node_id)
-                .forward::<CloneError>("Failed to deserialize node name")?
+        if let Err(error) = node
+            .walk_step(current_node_id, expected_parent, &mut cycle)
+            .forward::<CloneError>("invalid node hierarchy in revision state")
         {
-            let node_name = node_name.freeze();
-            if node_name.is_empty() {
-                return Err(CloneError::internal("Failed to deserialize node name"));
+            return Err(failed(error, item.repository_path));
+        }
+        let node_name = if node.is_directory() || warm.files.is_some() {
+            match block
+                .node_name_ref_or_skip(current_node_id)
+                .forward::<CloneError>("Failed to deserialize node name")
+            {
+                Ok(node_name) => node_name,
+                Err(error) => return Err(failed(error, item.repository_path)),
             }
+        } else {
+            None
+        };
 
-            let node_path = item.repository_path.join(&node_name);
+        if let Some(node_name) = node_name {
+            // The name lives no longer than the path takes to build, so no wait below holds it.
+            let node_path = {
+                if node_name.is_empty() {
+                    let error = CloneError::internal("Failed to deserialize node name");
+                    return Err(failed(error, item.repository_path));
+                }
+                item.repository_path.join(&*node_name)
+            };
 
-            let (node_states, excluded) = dispatcher.repository.filter.child_emit_excludes(
-                item.states,
-                &node_path,
-                true,
-                FilterMode::View,
-            );
+            let filter = &dispatcher.repository.filter;
+            let is_directory = node.is_directory_or_link();
+            // A walk that hands files on runs under its caller's call, which takes no event for
+            // each path the view leaves out.
+            let (node_states, excluded) = if warm.files.is_some() {
+                filter.child_excludes_tree(item.states, &node_path, is_directory, FilterMode::View)
+            } else {
+                filter.child_emit_excludes(item.states, &node_path, is_directory, FilterMode::View)
+            };
             if !excluded {
-                warm.directories.fetch_add(1, Ordering::Relaxed);
-                if item.depth < warm.levels
-                    && let Some(first_child) = node.child()
-                {
-                    dispatcher.dispatch(BlockDiscoverItem::children(
-                        first_child,
-                        current_node_id,
-                        node_path,
-                        node_states,
-                        item.depth,
-                    ));
+                if node.is_link() {
+                    warm_enter_link(dispatcher, warm, node, node_path);
+                } else if node.is_directory() {
+                    warm.directories.fetch_add(1, Ordering::Relaxed);
+                    if item.depth < warm.levels
+                        && let Some(first_child) = node.child()
+                    {
+                        dispatcher.dispatch(BlockDiscoverItem::children(
+                            first_child,
+                            current_node_id,
+                            node_path,
+                            node_states,
+                            item.depth,
+                        ));
+                    }
+                } else if let Some(files) = &warm.files {
+                    dispatcher
+                        .hand_on_file(files, node_path, node.address)
+                        .await;
                 }
             }
         }
@@ -1975,12 +2144,45 @@ pub async fn warm_tree(
     levels: u32,
     stop: prefetch::StopWhen,
 ) -> Result<WarmedTree, CloneError> {
+    warm_walk(repository, state, levels, stop, None, Vec::new()).await
+}
+
+/// Walks the whole view of `state`'s tree as [`warm_tree`] does, the tree of each link it
+/// reaches, and the tree each of `layers` mounts at its current revision where `state` holds
+/// nothing at the layer's path, as a mount serves it. It hands each file the view keeps to
+/// `files`, in no order. A link or layer whose tree it cannot load, and a directory some of
+/// whose entries it cannot read, in any of these trees, is handed on as failed, and the walk
+/// goes on. The walk waits while `files` is full, and shuts down once its receiver is gone or
+/// `stop` answers true.
+///
+/// # Errors
+///
+/// [`CloneError`] where the root of `state`'s tree cannot be read.
+pub async fn walk_files(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    layers: Vec<Layer>,
+    stop: prefetch::StopWhen,
+    files: mpsc::Sender<Walked>,
+) -> Result<WarmedTree, CloneError> {
+    warm_walk(repository, state, u32::MAX, stop, Some(files), layers).await
+}
+
+async fn warm_walk(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    levels: u32,
+    stop: prefetch::StopWhen,
+    files: Option<mpsc::Sender<Walked>>,
+    layers: Vec<Layer>,
+) -> Result<WarmedTree, CloneError> {
     let warm = Arc::new(WarmUp {
         levels,
         loads: Semaphore::new(WARM_BLOCK_LOADS),
         stop,
         blocks: AtomicU64::new(0),
         directories: AtomicU64::new(0),
+        files,
     });
     let dispatcher = Arc::new(BlockDiscoverDispatcher::new(
         repository.clone(),
@@ -1993,6 +2195,13 @@ pub async fn warm_tree(
             .node(repository, ROOT_NODE)
             .await
             .forward::<CloneError>("Failed to deserialize revision state node block")?;
+        // Each layer and the root are counted before any task of the walk starts, so the count
+        // of pending items does not reach zero, which closes the walk's queues, while one is
+        // still to be entered.
+        dispatcher
+            .inner
+            .pending
+            .fetch_add(layers.len(), Ordering::AcqRel);
         if let Some(first_child) = root.child() {
             dispatcher.dispatch(BlockDiscoverItem::children(
                 first_child,
@@ -2002,12 +2211,188 @@ pub async fn warm_tree(
                 0,
             ));
         }
+        for layer in layers {
+            let path = RelativePath::new_from_initial_path(&layer.target_path).unwrap_or_default();
+            warm_enter_mounted(&dispatcher, &warm, path, move |walk, warm| async move {
+                warm_discover_layer(&walk, warm, &layer).await
+            });
+        }
     }
     dispatcher.join().await?;
     Ok(WarmedTree {
         directories: warm.directories.load(Ordering::Relaxed),
         blocks: warm.blocks.load(Ordering::Relaxed),
     })
+}
+
+/// Starts the walk of the tree the link `node` at `link_path` mounts ([`warm_discover_link`]), in
+/// a task the walk of `dispatcher` waits for, and hands a linked tree that cannot be loaded on as
+/// failed at `link_path`. It starts none for a warm-up that hands no files on, for a walk that
+/// has stopped, or for a link the repository may not read.
+fn warm_enter_link(
+    dispatcher: &Arc<BlockDiscoverDispatcher>,
+    warm: &Arc<WarmUp>,
+    node: Node,
+    link_path: RelativePath,
+) {
+    if warm.files.is_none()
+        || dispatcher.is_shutdown()
+        || !dispatcher
+            .repository
+            .can_read_link(node.linked_node().repository)
+    {
+        return;
+    }
+    dispatcher.inner.pending.fetch_add(1, Ordering::AcqRel);
+    let mounted_at = link_path.clone();
+    warm_enter_mounted(dispatcher, warm, mounted_at, move |walk, warm| async move {
+        warm_discover_link(&walk, warm, node, link_path).await
+    });
+}
+
+/// Runs `enter`, the walk of a tree mounted at `path`, in a task the walk of `dispatcher` waits
+/// for, and hands a tree that cannot be loaded on as failed at `path`. The caller has counted
+/// the task among the walk's pending items.
+fn warm_enter_mounted<Enter, Entering>(
+    dispatcher: &Arc<BlockDiscoverDispatcher>,
+    warm: &Arc<WarmUp>,
+    path: RelativePath,
+    enter: Enter,
+) where
+    Enter: FnOnce(Arc<BlockDiscoverDispatcher>, Arc<WarmUp>) -> Entering + Send + 'static,
+    Entering: Future<Output = Result<(), CloneError>> + Send,
+{
+    let dispatcher = Arc::clone(dispatcher);
+    let warm = warm.clone();
+    lore_spawn!(async move {
+        let walked = enter(dispatcher.clone(), warm.clone()).await;
+        if let Err(error) = walked
+            && let Some(failures) = &warm.files
+        {
+            dispatcher.hand_on_failure(failures, path, error).await;
+        }
+        dispatcher.item_complete();
+    });
+}
+
+/// Walks the tree the link `node` at `link_path` mounts for the warm-up `warm`, as part of the
+/// walk `parent` belongs to: stopped with it, and counted with it. The load of the linked
+/// revision takes one of the warm-up's load permits, as a block's does, so that a tree of many
+/// links loads no more of them at once than node blocks. A walk that shut down while the load
+/// waited for its permit walks nothing.
+///
+/// # Errors
+///
+/// [`CloneError`] where the linked tree cannot be loaded, as where the link's remote cannot be
+/// reached and the store does not hold it. A failure further into the linked tree is handed on
+/// as one in the parent's tree is. A link the repository may not read is not walked at all.
+async fn warm_discover_link(
+    parent: &Arc<BlockDiscoverDispatcher>,
+    warm: Arc<WarmUp>,
+    node: Node,
+    link_path: RelativePath,
+) -> Result<(), CloneError> {
+    let link = node.linked_node();
+    let (linked_repository, link_state) = {
+        let Ok(_load) = warm.loads.acquire().await else {
+            return Ok(());
+        };
+        let linked_repository = parent.repository.to_link_context(link.repository).await;
+        let link_state = State::deserialize(linked_repository.clone(), link.revision)
+            .await
+            .forward::<CloneError>("Failed to load the revision state a link mounts")?;
+        (linked_repository, link_state)
+    };
+    warm_discover_mounted(
+        parent,
+        warm,
+        linked_repository,
+        link_state,
+        link.node,
+        link_path,
+    )
+    .await
+}
+
+/// Walks the tree `layer` mounts for the warm-up `warm`, as [`warm_discover_link`] walks a
+/// link's. A layer whose path the walked revision holds, or the view excludes, is not walked.
+///
+/// # Errors
+///
+/// [`CloneError`] where the layer's tree cannot be loaded.
+async fn warm_discover_layer(
+    parent: &Arc<BlockDiscoverDispatcher>,
+    warm: Arc<WarmUp>,
+    layer: &Layer,
+) -> Result<(), CloneError> {
+    let mount = {
+        let Ok(_load) = warm.loads.acquire().await else {
+            return Ok(());
+        };
+        layer_mount(&parent.repository, Some(&parent.state), layer)
+            .await
+            .forward::<CloneError>("Failed to load the revision state a layer mounts")?
+    };
+    let Some(mount) = mount else {
+        return Ok(());
+    };
+    if parent
+        .repository
+        .filter
+        .excludes_tree(&mount.path, true, FilterMode::View)
+    {
+        return Ok(());
+    }
+    warm_discover_mounted(
+        parent,
+        warm,
+        mount.repository,
+        mount.state,
+        mount.source,
+        mount.path,
+    )
+    .await
+}
+
+/// Walks the tree below node `source` of `state`, of `repository`, mounted at `path`, for the
+/// warm-up `warm`, as part of the walk `parent` belongs to, and returns once that tree is
+/// walked. The load of `source` takes one of the warm-up's load permits.
+async fn warm_discover_mounted(
+    parent: &Arc<BlockDiscoverDispatcher>,
+    warm: Arc<WarmUp>,
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    source: NodeID,
+    path: RelativePath,
+) -> Result<(), CloneError> {
+    let root_node = {
+        let Ok(_load) = warm.loads.acquire().await else {
+            return Ok(());
+        };
+        state
+            .node(repository.clone(), source)
+            .await
+            .forward::<CloneError>("Failed to deserialize revision state node block")?
+    };
+    warm.directories.fetch_add(1, Ordering::Relaxed);
+    let Some(first_child) = root_node.child() else {
+        return Ok(());
+    };
+    let states = repository.filter.exclusion_states(&path);
+    let dispatcher = Arc::new(BlockDiscoverDispatcher::below(
+        parent,
+        repository,
+        state,
+        Walk::Warm(warm),
+    ));
+    dispatcher.dispatch(BlockDiscoverItem::children(
+        first_child,
+        source,
+        path,
+        states,
+        0,
+    ));
+    dispatcher.join().await
 }
 
 pub async fn clone_execute(

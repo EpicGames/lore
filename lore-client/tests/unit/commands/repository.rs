@@ -21,6 +21,30 @@ fn clone_args_of(args: &[&str]) -> RepositoryCloneArgs {
     }
 }
 
+/// A prefetch takes a prefetch file or `--all`, and neither both nor none. `--shared-store-path`
+/// names a store for `--url` alone, and `--branch` and `--revision` exclude each other.
+#[test]
+fn prefetch_takes_a_file_or_everything() {
+    let prefetch = |args: &[&str]| {
+        LoreCli::try_parse_from(["lore", "repository", "prefetch"].iter().chain(args))
+    };
+    assert!(prefetch(&["recording.txt"]).is_ok());
+    assert!(prefetch(&["--all"]).is_ok());
+    assert!(prefetch(&["--all", "--url", "lores://host/repo"]).is_ok());
+    assert!(prefetch(&["recording.txt", "--branch", "main"]).is_ok());
+
+    assert!(prefetch(&[]).is_err(), "neither a file nor --all");
+    assert!(prefetch(&["recording.txt", "--all"]).is_err(), "both");
+    assert!(
+        prefetch(&["--all", "--shared-store-path", "stores"]).is_err(),
+        "a store path without a URL"
+    );
+    assert!(
+        prefetch(&["--all", "--branch", "main", "--revision", "main@1"]).is_err(),
+        "a branch and a revision"
+    );
+}
+
 /// `--max-capacity` and `--max-size` reach the clone's arguments, each is absent without its flag,
 /// and 0 is refused, as `shared-store create` refuses it.
 #[test]

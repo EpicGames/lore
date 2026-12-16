@@ -29,6 +29,7 @@ use lore::interface::LoreRepositoryListArgs;
 use lore::interface::LoreRepositoryMetadataClearArgs;
 use lore::interface::LoreRepositoryMetadataGetArgs;
 use lore::interface::LoreRepositoryMetadataSetArgs;
+use lore::interface::LoreRepositoryPrefetchArgs;
 use lore::interface::LoreRepositoryStatusArgs;
 use lore::interface::LoreRepositoryStoreImmutableQueryArgs;
 use lore::interface::LoreRepositoryVerifyFragmentArgs;
@@ -407,6 +408,23 @@ pub enum RepositoryCommands {
     /// bare or virtual instance writes no files and reads them from the remote when a command needs
     /// them.
     Clone(Box<RepositoryCloneArgs>),
+
+    /// Fetch a revision's tree and file content into a local store ahead of demand
+    ///
+    /// Fetches into the store of the repository instance the command runs in, or with `--url`,
+    /// into the shared store for that remote URL, which is created if it does not exist. The
+    /// command returns when the prefetch ends. It fetches the paths a prefetch file names, or
+    /// with `--all`, the content of every file of the revision. Either way it fetches what the
+    /// revision's links mount. Inside an instance it keeps to the instance's view filter, and
+    /// `--all` also fetches what the instance's layers mount. A prefetch file's path below a
+    /// layer is fetched only in an SWFS instance that serves the revision, and is skipped
+    /// elsewhere. A path the revision does not hold is skipped.
+    ///
+    /// An item that fails to fetch does not stop the prefetch. The first items that fail are
+    /// each printed, and past a limit the rest are counted. An item that fails for a cause
+    /// already printed, as a path below a link that failed to load, is counted and not printed.
+    /// The command then exits with the error code of its highest-severity failure.
+    Prefetch(RepositoryPrefetchArgs),
 
     /// Delete a repository
     Delete(RepositoryDeleteArgs),
@@ -1165,6 +1183,105 @@ fn format_clone_retain_replace(retain: u64, replace: u64) -> String {
     }
 }
 
+/// Arguments of `lore repository prefetch`.
+#[derive(Args)]
+#[lore_macro::test_pub]
+pub struct RepositoryPrefetchArgs {
+    /// Path to a prefetch file, as `lore clone --prefetch` takes one: one repository-relative
+    /// path per line, a directory ending with `/`, `/` for the root
+    #[clap(
+        value_name = "file",
+        required_unless_present = "all",
+        conflicts_with = "all"
+    )]
+    file: Option<String>,
+
+    /// Fetch the content of every file of the revision instead of the paths a prefetch file
+    /// names
+    #[clap(long)]
+    all: bool,
+
+    /// URL of the repository to fetch, as `lore clone` takes it. Fetches into the shared store
+    /// for that URL instead of the store of the instance the command runs in
+    #[clap(long, value_name = "url")]
+    url: Option<String>,
+
+    /// Revision to fetch. Defaults to the latest revision on the remote of the instance's
+    /// current branch, or of the repository's default branch with `--url`
+    #[clap(long, value_name = "revision")]
+    revision: Option<String>,
+
+    /// Branch whose latest revision on the remote to fetch
+    #[clap(long, value_name = "branch", conflicts_with = "revision")]
+    branch: Option<String>,
+
+    /// Directory holding the shared store to fetch into, instead of the default one for the
+    /// remote
+    #[clap(long, value_name = "path", requires = "url")]
+    shared_store_path: Option<String>,
+}
+
+fn handle_repository_prefetch(globals: LoreGlobalArgs, args: &RepositoryPrefetchArgs) -> u8 {
+    let revision = match args.branch.as_ref() {
+        Some(branch) => LoreString::from(&format!("{branch}@latest")),
+        None => args.revision.as_ref().into(),
+    };
+    let prefetch_args = LoreRepositoryPrefetchArgs {
+        repository_url: args.url.as_ref().into(),
+        revision,
+        prefetch: args.file.as_ref().into(),
+        all: args.all as u8,
+        shared_store_path: args.shared_store_path.as_ref().into(),
+    };
+
+    let bar = ProgressBar::new_spinner("Prefetching...");
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::RepositoryPrefetchBegin(data) => {
+                println!("Prefetching revision {}", data.revision);
+            }
+            LoreEvent::RepositoryPrefetchProgress(data) => {
+                bar.set_message(format!(
+                    "Prefetching... {} fetched, {} failed",
+                    format_bytes_to_string(data.count.bytes_fetched),
+                    data.count.failed
+                ));
+            }
+            LoreEvent::RepositoryPrefetchItemFailed(data) => {
+                if data.path.is_empty() {
+                    println!("Failed: {}", data.error.message);
+                } else {
+                    println!("Failed {}: {}", data.path, data.error.message);
+                }
+            }
+            LoreEvent::RepositoryPrefetchManyFailed(data) => {
+                println!(
+                    "More than {} items failed to fetch. The rest are counted, not listed.",
+                    data.reported
+                );
+            }
+            LoreEvent::RepositoryPrefetchEnd(data) => {
+                println!(
+                    "Prefetched revision {}: {} files, {} directories, {} node blocks, {} \
+                     skipped, {} failed, {} fetched",
+                    data.revision,
+                    data.count.files,
+                    data.count.directories,
+                    data.count.blocks,
+                    data.count.skipped,
+                    data.count.failed,
+                    format_bytes_to_string(data.count.bytes_fetched)
+                );
+            }
+            LoreEvent::Complete(_) => {}
+            LoreEvent::Maintenance(data) => util::handle_maintenance_event(data),
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+    run_command(globals, prefetch_args.into(), callback) as u8
+}
+
 #[allow(clippy::unnecessary_unwrap)]
 pub fn handle_repository_clone(globals: LoreGlobalArgs, args: &RepositoryCloneArgs) -> u8 {
     // Cloning fetches from a server, so the URL has to carry the host.
@@ -1872,6 +1989,7 @@ pub fn handle_repository_commands(cmd: &RepositoryCommands, globals: LoreGlobalA
         RepositoryCommands::Delete(args) => handle_repository_delete(globals, args),
         RepositoryCommands::Rename(args) => handle_repository_rename(globals, args),
         RepositoryCommands::Clone(args) => handle_repository_clone(globals, args),
+        RepositoryCommands::Prefetch(args) => handle_repository_prefetch(globals, args),
         RepositoryCommands::Verify(args) => handle_repository_verify(globals, args),
         RepositoryCommands::Dump(args) => handle_repository_dump(
             globals,

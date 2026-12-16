@@ -17,6 +17,15 @@ use crate::repository::RepositoryContext;
 use crate::repository::prefetch::PrefetchPlan;
 use crate::repository::prefetch::RecordedPath;
 use crate::state::State;
+use crate::state::StateError;
+use crate::util::path::RelativePath;
+
+/// The lookup of `path` that the mount answered with `errno`, as a warm-up reports it.
+fn lookup_failed(path: &RelativePath, errno: impl std::fmt::Debug) -> Resolved {
+    Resolved::Failed(Box::new(StateError::internal(format!(
+        "looking up '{path}': {errno:?}"
+    ))))
+}
 
 impl PrefetchServed for Served {
     fn repository(&self) -> &Arc<RepositoryContext> {
@@ -54,7 +63,7 @@ impl PrefetchHost for FuseFilesystem {
             return match self.listing_at_path(served, &recorded.path).await {
                 Ok(Some(_)) => Resolved::Directory,
                 Ok(None) => Resolved::Skipped,
-                Err(_) => Resolved::Failed,
+                Err(errno) => lookup_failed(&recorded.path, errno),
             };
         }
         match self.entry_at_path(served, &recorded.path).await {
@@ -66,16 +75,16 @@ impl PrefetchHost for FuseFilesystem {
                 }
             }
             Ok(None) => Resolved::Skipped,
-            Err(_) => Resolved::Failed,
+            Err(errno) => lookup_failed(&recorded.path, errno),
         }
     }
 }
 
 impl FuseFilesystem {
     /// Warms what `plan` names in one background task and returns at once
-    /// ([`prefetch::start`]). [`Self::stop_prefetch`] cancels the task.
+    /// ([`prefetch::start_in_background`]). [`Self::stop_prefetch`] cancels the task.
     pub fn start_prefetch(self: &Arc<Self>, plan: PrefetchPlan) {
-        prefetch::start(self, plan);
+        prefetch::start_in_background(self, plan);
     }
 
     /// Cancels every warm-up running on this provider, as an unmount does.

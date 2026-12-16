@@ -5344,6 +5344,101 @@ pub extern "C" fn lore_repository_rename_async(
     run_asynchronously(globals, args, callback, dispatch_command);
 }
 
+pub type LoreRepositoryPrefetchArgs = crate::repository::LoreRepositoryPrefetchArgs;
+
+/// Fetch a revision's tree and file content into a local store, and return when the fetch ends.
+///
+/// With an empty `repository_url` in `lore_repository_prefetch_args_t`, the call fetches into
+/// the store of the instance at `repository_path` in `lore_global_args_t`, and keeps to that
+/// instance's view filter. With a `repository_url`, it fetches into the shared store for that
+/// URL and creates the store where it does not exist.
+///
+/// The call fetches the paths and node blocks the access recording `prefetch` names, or the
+/// content of every file with `all`, across the links of the revision. A path the revision does
+/// not hold is skipped and is not a failure.
+///
+/// An item that fails to fetch does not stop the call. The first items that fail with a cause
+/// of their own are each reported with `LORE_EVENT_REPOSITORY_PREFETCH_ITEM_FAILED`. Once
+/// more of those have failed than are reported one by one,
+/// `LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED` says so once. An item that fails for a cause
+/// already reported, as a path below a link that failed to load, has no event of its own.
+/// `LORE_EVENT_REPOSITORY_PREFETCH_END` counts every failed item. A call with a failed item
+/// fails with the error code of its highest-severity failure. With `no_block` in
+/// `lore_global_args_t`, a call with a `repository_url` fails with
+/// `LORE_ERROR_CODE_WOULD_BLOCK` where another process holds the shared store. A call that
+/// resolves its paths through an SWFS instance fails with `LORE_ERROR_CODE_CANCELLED` where
+/// that instance unmounts.
+///
+/// This call does not take a cancel yet.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## Function-Specific Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_REPOSITORY_PREFETCH_BEGIN` | `lore_repository_prefetch_begin_event_data_t` | Emitted once the revision is resolved, before anything is fetched |
+/// | `LORE_EVENT_REPOSITORY_PREFETCH_PROGRESS` | `lore_repository_prefetch_progress_event_data_t` | Emitted periodically while the prefetch runs |
+/// | `LORE_EVENT_REPOSITORY_PREFETCH_ITEM_FAILED` | `lore_repository_prefetch_item_failed_event_data_t` | Emitted for each of the first items that fail to fetch |
+/// | `LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED` | `lore_repository_prefetch_many_failed_event_data_t` | Emitted once, when more items have failed than are reported one by one |
+/// | `LORE_EVENT_REPOSITORY_PREFETCH_END` | `lore_repository_prefetch_end_event_data_t` | Emitted after every begin event, when the prefetch ends, fails or is cancelled, with its counts and whether every item was fetched |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_repository_prefetch(
+    globals: &LoreGlobalArgs,
+    args: &LoreRepositoryPrefetchArgs,
+    callback: LoreEventCallbackConfig,
+) -> i32 {
+    run_synchronously(globals, args, callback, run_command)
+}
+
+/// Asynchronous version of `lore_repository_prefetch`.
+///
+/// This call does not take a cancel yet.
+///
+/// # Events
+///
+/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+///
+/// ## Function-Specific Events
+///
+/// | Tag | Data Type | Description |
+/// |-----|-----------|-------------|
+/// | `LORE_EVENT_REPOSITORY_PREFETCH_BEGIN` | `lore_repository_prefetch_begin_event_data_t` | Emitted once the revision is resolved, before anything is fetched |
+/// | `LORE_EVENT_REPOSITORY_PREFETCH_PROGRESS` | `lore_repository_prefetch_progress_event_data_t` | Emitted periodically while the prefetch runs |
+/// | `LORE_EVENT_REPOSITORY_PREFETCH_ITEM_FAILED` | `lore_repository_prefetch_item_failed_event_data_t` | Emitted for each of the first items that fail to fetch |
+/// | `LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED` | `lore_repository_prefetch_many_failed_event_data_t` | Emitted once, when more items have failed than are reported one by one |
+/// | `LORE_EVENT_REPOSITORY_PREFETCH_END` | `lore_repository_prefetch_end_event_data_t` | Emitted after every begin event, when the prefetch ends, fails or is cancelled, with its counts and whether every item was fetched |
+#[unsafe(no_mangle)]
+pub extern "C" fn lore_repository_prefetch_async(
+    globals: &LoreGlobalArgs,
+    args: &LoreRepositoryPrefetchArgs,
+    callback: LoreEventCallbackConfig,
+) {
+    run_asynchronously(globals, args, callback, dispatch_command);
+}
+
 pub type LoreRepositoryFlushArgs = crate::repository::LoreRepositoryFlushArgs;
 
 /// Flush pending repository state to persistent storage.

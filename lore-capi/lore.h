@@ -4108,6 +4108,83 @@ typedef struct lore_scope_live_latest_event_data_t {
   uint64_t count;
 } lore_scope_live_latest_event_data_t;
 
+// Data for the event emitted when a prefetch has resolved its revision and starts fetching.
+typedef struct lore_repository_prefetch_begin_event_data_t {
+  // Identifier of the repository being fetched.
+  lore_repository_id_t repository;
+  // Revision being fetched.
+  struct lore_hash_t revision;
+  // The access recording whose paths are fetched. Empty where every file is fetched.
+  struct lore_string_t recording;
+} lore_repository_prefetch_begin_event_data_t;
+
+// Counts of a prefetch.
+typedef struct lore_repository_prefetch_count_data_t {
+  // Directories read: those a recording names, and those of the tree the prefetch walked.
+  uint64_t directories;
+  // Files whose content the prefetch found in the store or fetched into it. A file that
+  // failed to fetch is counted in `failed` alone.
+  uint64_t files;
+  // Node blocks of the tree loaded.
+  uint64_t blocks;
+  // Recorded paths skipped: absent from the revision, of another kind than recorded,
+  // excluded by the view filter, or below a link the repository may not read. Through an
+  // SWFS instance, also those its working tree leaves absent.
+  uint64_t skipped;
+  // Items that failed to fetch.
+  uint64_t failed;
+  // Bytes this process fetched from remotes since the prefetch began.
+  uint64_t bytes_fetched;
+} lore_repository_prefetch_count_data_t;
+
+// Data for the event emitted to report the progress of a prefetch. The counts of directories,
+// blocks and skipped paths are complete on the end event alone.
+typedef struct lore_repository_prefetch_progress_event_data_t {
+  // Current counts.
+  struct lore_repository_prefetch_count_data_t count;
+} lore_repository_prefetch_progress_event_data_t;
+
+// Data for the event emitted for an item a prefetch fails to fetch with a cause of its own, for
+// the first such items: once more have failed than a prefetch reports one by one, it says so
+// with one event in place of the next and counts the rest. An item that fails for a cause an
+// earlier event carried, as a path below a link that failed to load, is counted and has no
+// event.
+typedef struct lore_repository_prefetch_item_failed_event_data_t {
+  // The path that failed, relative to the repository root: a file, a link or layer whose
+  // tree was not loaded, or a directory some of whose entries were not read. Empty for a
+  // failure that names no path, which `error` describes: of the tree's node blocks, of the
+  // root directory's entries, of the instance's list of layers, of the store's flush, and
+  // of a task of the prefetch.
+  struct lore_string_t path;
+  // Why the item failed.
+  struct lore_error_detail_t error;
+} lore_repository_prefetch_item_failed_event_data_t;
+
+// Data for the event emitted when a prefetch ends, whether or not every item was fetched. It
+// follows every begin event, where the prefetch failed or stopped part-way too.
+typedef struct lore_repository_prefetch_end_event_data_t {
+  // Revision that was fetched.
+  struct lore_hash_t revision;
+  // Final counts. Where the prefetch did not run to its end, the files, the failed items and
+  // the bytes fetched are counted up to where it stopped, and the other counts are zero.
+  struct lore_repository_prefetch_count_data_t count;
+  // Non-zero where the prefetch fetched every item it named, apart from the paths it skipped,
+  // and flushed the store. A skipped path, which `count` counts, leaves a prefetch complete.
+  // The store may have evicted some of that content since.
+  uint8_t complete;
+} lore_repository_prefetch_end_event_data_t;
+
+// Data for the event emitted once, when more items have failed with a cause of their own than
+// a prefetch reports one by one. No event names an item that fails after it: the progress
+// events and the end event count them.
+typedef struct lore_repository_prefetch_many_failed_event_data_t {
+  // Items that have failed to fetch so far, those with no event of their own included. The
+  // end event carries the final count.
+  uint64_t failed;
+  // Failed items that were reported each with its own event.
+  uint64_t reported;
+} lore_repository_prefetch_many_failed_event_data_t;
+
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
 //
@@ -4645,6 +4722,17 @@ enum lore_event_id_t {
   LORE_EVENT_SCOPE_PURGE,
   // The live latest count of a scope, which a scope info reports after the scope.
   LORE_EVENT_SCOPE_LIVE_LATEST,
+  // A prefetch resolved its revision and starts fetching.
+  LORE_EVENT_REPOSITORY_PREFETCH_BEGIN,
+  // The progress of a running prefetch.
+  LORE_EVENT_REPOSITORY_PREFETCH_PROGRESS,
+  // A prefetch failed to fetch one item.
+  LORE_EVENT_REPOSITORY_PREFETCH_ITEM_FAILED,
+  // A prefetch ended, whether or not every item was fetched.
+  LORE_EVENT_REPOSITORY_PREFETCH_END,
+  // A prefetch has failed to fetch more items than it reports one by one, and counts the
+  // rest.
+  LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -4915,6 +5003,11 @@ typedef struct lore_event_t {
     struct lore_file_unmergeable_event_data_t file_unmergeable;
     struct lore_scope_event_data_t scope_purge;
     struct lore_scope_live_latest_event_data_t scope_live_latest;
+    struct lore_repository_prefetch_begin_event_data_t repository_prefetch_begin;
+    struct lore_repository_prefetch_progress_event_data_t repository_prefetch_progress;
+    struct lore_repository_prefetch_item_failed_event_data_t repository_prefetch_item_failed;
+    struct lore_repository_prefetch_end_event_data_t repository_prefetch_end;
+    struct lore_repository_prefetch_many_failed_event_data_t repository_prefetch_many_failed;
   };
 } lore_event_t;
 
@@ -5902,6 +5995,26 @@ typedef struct lore_repository_rename_args_t {
   // The new name of the repository.
   struct lore_string_t name;
 } lore_repository_rename_args_t;
+
+// Arguments for fetching a revision's tree and file content into a local store.
+typedef struct lore_repository_prefetch_args_t {
+  // URL of the repository to fetch, as `lore clone` takes it. The prefetch then fetches into
+  // the shared store that cloning that URL uses. Empty fetches into the store of the instance
+  // at `repository_path`.
+  struct lore_string_t repository_url;
+  // (Optional) Revision to fetch. Empty fetches the latest revision on the remote: of the
+  // instance's current branch, or of the repository's default branch with `repository_url`.
+  struct lore_string_t revision;
+  // Access recording whose paths and node blocks are fetched: one repository-relative path
+  // per line, a directory ending with `/`, `/` for the root. A relative file path resolves
+  // against the caller's working directory. Empty with `all` set.
+  struct lore_string_t prefetch;
+  // Fetch the content of every file of the revision, in place of `prefetch`.
+  uint8_t all;
+  // (Optional) Directory holding the shared store to fetch into with `repository_url`. Empty
+  // uses the default one for the remote.
+  struct lore_string_t shared_store_path;
+} lore_repository_prefetch_args_t;
 
 // Arguments for waiting on outstanding asynchronous repository tasks.
 typedef struct lore_repository_flush_args_t {
@@ -11941,6 +12054,89 @@ int32_t lore_repository_rename(const struct lore_global_args_t *globals,
 void lore_repository_rename_async(const struct lore_global_args_t *globals,
                                   const struct lore_repository_rename_args_t *args,
                                   struct lore_event_callback_config_t callback);
+
+// Fetch a revision's tree and file content into a local store, and return when the fetch ends.
+//
+// With an empty `repository_url` in `lore_repository_prefetch_args_t`, the call fetches into
+// the store of the instance at `repository_path` in `lore_global_args_t`, and keeps to that
+// instance's view filter. With a `repository_url`, it fetches into the shared store for that
+// URL and creates the store where it does not exist.
+//
+// The call fetches the paths and node blocks the access recording `prefetch` names, or the
+// content of every file with `all`, across the links of the revision. A path the revision does
+// not hold is skipped and is not a failure.
+//
+// An item that fails to fetch does not stop the call. The first items that fail with a cause
+// of their own are each reported with `LORE_EVENT_REPOSITORY_PREFETCH_ITEM_FAILED`. Once
+// more of those have failed than are reported one by one,
+// `LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED` says so once. An item that fails for a cause
+// already reported, as a path below a link that failed to load, has no event of its own.
+// `LORE_EVENT_REPOSITORY_PREFETCH_END` counts every failed item. A call with a failed item
+// fails with the error code of its highest-severity failure. With `no_block` in
+// `lore_global_args_t`, a call with a `repository_url` fails with
+// `LORE_ERROR_CODE_WOULD_BLOCK` where another process holds the shared store. A call that
+// resolves its paths through an SWFS instance fails with `LORE_ERROR_CODE_CANCELLED` where
+// that instance unmounts.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Function-Specific Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REPOSITORY_PREFETCH_BEGIN` | `lore_repository_prefetch_begin_event_data_t` | Emitted once the revision is resolved, before anything is fetched |
+// | `LORE_EVENT_REPOSITORY_PREFETCH_PROGRESS` | `lore_repository_prefetch_progress_event_data_t` | Emitted periodically while the prefetch runs |
+// | `LORE_EVENT_REPOSITORY_PREFETCH_ITEM_FAILED` | `lore_repository_prefetch_item_failed_event_data_t` | Emitted for each of the first items that fail to fetch |
+// | `LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED` | `lore_repository_prefetch_many_failed_event_data_t` | Emitted once, when more items have failed than are reported one by one |
+// | `LORE_EVENT_REPOSITORY_PREFETCH_END` | `lore_repository_prefetch_end_event_data_t` | Emitted after every begin event, when the prefetch ends, fails or is cancelled, with its counts and whether every item was fetched |
+int32_t lore_repository_prefetch(const struct lore_global_args_t *globals,
+                                 const struct lore_repository_prefetch_args_t *args,
+                                 struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_repository_prefetch`.
+//
+// This call does not take a cancel yet.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## Function-Specific Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_REPOSITORY_PREFETCH_BEGIN` | `lore_repository_prefetch_begin_event_data_t` | Emitted once the revision is resolved, before anything is fetched |
+// | `LORE_EVENT_REPOSITORY_PREFETCH_PROGRESS` | `lore_repository_prefetch_progress_event_data_t` | Emitted periodically while the prefetch runs |
+// | `LORE_EVENT_REPOSITORY_PREFETCH_ITEM_FAILED` | `lore_repository_prefetch_item_failed_event_data_t` | Emitted for each of the first items that fail to fetch |
+// | `LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED` | `lore_repository_prefetch_many_failed_event_data_t` | Emitted once, when more items have failed than are reported one by one |
+// | `LORE_EVENT_REPOSITORY_PREFETCH_END` | `lore_repository_prefetch_end_event_data_t` | Emitted after every begin event, when the prefetch ends, fails or is cancelled, with its counts and whether every item was fetched |
+void lore_repository_prefetch_async(const struct lore_global_args_t *globals,
+                                    const struct lore_repository_prefetch_args_t *args,
+                                    struct lore_event_callback_config_t callback);
 
 // Flush pending repository state to persistent storage.
 //

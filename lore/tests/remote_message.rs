@@ -26,6 +26,7 @@ use lore::remote::message::write_stop;
 use lore::remote::message::write_stop_result;
 use lore::repository::LoreRepositoryDeleteArgs;
 use lore::repository::LoreRepositoryInstanceCloneArgs;
+use lore::repository::LoreRepositoryPrefetchArgs;
 use lore::repository::LoreRepositoryRenameArgs;
 use lore::repository::LoreRepositoryStatusArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddArgs;
@@ -692,6 +693,26 @@ async fn repository_rename_survives_the_wire() {
     match relayed(LoreCommand::RepositoryRename(args.clone())) {
         LoreCommand::RepositoryRename(read_back) => {
             assert_eq!(read_back, args, "must carry the URL and the name unchanged");
+        }
+        other => panic!("Unexpected command: {other:?}"),
+    }
+}
+
+/// A prefetch names its repository, revision and prefetch file by text alone, so the service
+/// fetches what the caller named only if each crosses the wire unchanged.
+#[tokio::test]
+async fn repository_prefetch_survives_the_wire() {
+    let args = LoreRepositoryPrefetchArgs {
+        repository_url: LoreString::from_str("lore://127.0.0.1:41337/org/project"),
+        revision: LoreString::from_str("main@latest"),
+        prefetch: LoreString::from_str("recording.txt"),
+        all: 0,
+        shared_store_path: LoreString::from_str("stores"),
+    };
+
+    match relayed(LoreCommand::RepositoryPrefetch(args.clone())) {
+        LoreCommand::RepositoryPrefetch(read_back) => {
+            assert_eq!(read_back, args, "must carry every argument unchanged");
         }
         other => panic!("Unexpected command: {other:?}"),
     }
