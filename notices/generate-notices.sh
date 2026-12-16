@@ -41,13 +41,16 @@ fi
 # accepted by about.toml. Missing per-crate attribution is caught by the
 # placeholder gate below, since cargo-about itself falls back to canonical SPDX
 # text rather than failing on a missing license file.
+# Write through `-o` rather than a stdout redirect: on Windows, cargo-about
+# refuses redirected stdout when it detects a PowerShell host (to avoid
+# PowerShell re-encoding the output), which some CI runners trigger.
 cargo about generate \
     --fail \
     -c "${CONFIG}" \
     --target "${TARGET}" \
     -m "${MANIFEST}" \
-    "${TEMPLATE}" \
-    > "${OUTPUT}"
+    -o "${OUTPUT}" \
+    "${TEMPLATE}"
 
 # Fill the binary and target header tokens from the invocation arguments.
 # cargo-about renders the template's literal `__LORE_BINARY__` / `__LORE_TARGET__`
