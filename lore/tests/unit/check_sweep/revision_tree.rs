@@ -4,6 +4,9 @@
 //! modify and a metadata set and clear cancelled while they wait for an exclusive hold on their
 //! handle, as a commit takes, and the add and the modify cancelled after an entry failed.
 //!
+//! The move is swept, and cancelled while it waits for its handle and for the moves permit, each
+//! time moving nothing; cancelled once its first entry applies, it moves the whole batch.
+//!
 //! Stopped at a check, the add or the modify reports each entry once, with its own result where it
 //! started and as cancelled where it did not, then the batch terminal, `COMPLETE` with the
 //! cancelled status and `END`. The tree then holds exactly the entries reported applied, an add
@@ -16,6 +19,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
+use futures::FutureExt;
 use lore::interface::LoreEventCallback;
 use lore::interface::LoreGlobalArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddArgs;
@@ -35,6 +39,9 @@ use lore::revision_tree::metadata_set::metadata_set;
 use lore::revision_tree::modify::LoreRevisionTreeModifyArgs;
 use lore::revision_tree::modify::LoreRevisionTreeModifyEntry;
 use lore::revision_tree::modify::modify;
+use lore::revision_tree::move_node::LoreRevisionTreeMoveArgs;
+use lore::revision_tree::move_node::LoreRevisionTreeMoveEntry;
+use lore::revision_tree::move_node::move_node;
 use lore_base::cancellation::test_util::Sweep;
 use lore_base::cancellation::test_util::end_sweep;
 use lore_base::cancellation::test_util::start_sweep;
@@ -1107,5 +1114,382 @@ async fn an_empty_metadata_set_or_clear_does_not_wait_for_its_handle() {
     assert_eq!(within_ten_seconds(set).await, 0, "the empty set");
     assert_eq!(within_ten_seconds(clear).await, 0, "the empty clear");
     drop(exclusive);
+    release(handle, store_handle_id);
+}
+
+/// The file the move checks and waits in.
+const MOVE_FILE: &str = "lore/src/revision_tree/move_node.rs";
+
+/// The source of [`MOVE_FILE`].
+const MOVE_SOURCE: &str = include_str!("../../../src/revision_tree/move_node.rs");
+
+/// The site in [`MOVE_FILE`] of the one line of [`MOVE_SOURCE`] that holds `wait`.
+fn move_wait(wait: &str) -> (String, u32) {
+    let mut lines = (1..)
+        .zip(MOVE_SOURCE.lines())
+        .filter(|(_, line)| line.contains(wait));
+    let (line, _) = lines.next().expect("the move waits there");
+    assert!(lines.next().is_none(), "the move waits there once");
+    (MOVE_FILE.to_string(), line)
+}
+
+/// How many entries the swept move has: `x` out of `base` to the root, `y` renamed in `base`, and
+/// the added file `f` into the added directory `c`.
+const MOVE_ENTRIES: usize = 3;
+
+/// The checks of the swept move run to its end: before each entry of each of the two passes of
+/// its plan.
+const MOVE_CHECKS: usize = 2 * MOVE_ENTRIES;
+
+/// A move entry, by its id, of `node_id` to `name` under `destination`.
+fn move_entry(
+    entry_id: u64,
+    node_id: NodeID,
+    destination: NodeID,
+    name: &str,
+) -> LoreRevisionTreeMoveEntry {
+    LoreRevisionTreeMoveEntry {
+        entry_id,
+        node_id,
+        destination_parent_id: destination,
+        dst_name: LoreString::from_str(name),
+    }
+}
+
+/// A tree as [`seeded_tree`] makes it, with an added directory `c` and an added file `f` under the
+/// root. Answers the handle, the store's handle id, and the entries of the swept move: `x` out of
+/// `base`, which is moved on the handle, to the root as `x2`, `y` renamed in `base` to `y2`, and
+/// `f` into `c`.
+async fn move_tree(label: &str) -> (LoreRevisionTree, u64, Vec<LoreRevisionTreeMoveEntry>) {
+    let (handle, store_handle_id, base) = seeded_tree(label).await;
+    let added_nodes = added(
+        handle,
+        vec![
+            entry(1, (ROOT_NODE, 0), "c", LoreNodeType::Directory),
+            entry(2, (ROOT_NODE, 0), "f", LoreNodeType::File),
+        ],
+    )
+    .await;
+    let children = listed_children(handle, base).await;
+    let child = |name: &str| {
+        children
+            .iter()
+            .find(|child| child.name.as_str() == name)
+            .expect("base holds the child")
+            .node_id
+    };
+    let entries = vec![
+        move_entry(1, child("x"), ROOT_NODE, "x2"),
+        move_entry(2, child("y"), base, "y2"),
+        move_entry(3, added_nodes[1], added_nodes[0], "f"),
+    ];
+    (handle, store_handle_id, entries)
+}
+
+/// The move of `entries` on `handle`, carrying `token`.
+fn move_with(
+    handle: LoreRevisionTree,
+    entries: Vec<LoreRevisionTreeMoveEntry>,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    move_node(
+        LoreGlobalArgs {
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
+        LoreRevisionTreeMoveArgs {
+            batch_id: BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(entries),
+        },
+        callback,
+    )
+}
+
+/// The code each of `count` entries of a move reported, as [`codes_of`] reads them.
+fn move_codes(events: &Recorded, count: usize, batch: LoreErrorCode) -> Vec<LoreErrorCode> {
+    codes_of(events, count, batch, |event| match event {
+        LoreEvent::RevisionTreeMoveComplete(data) => Some((data.entry_id, data.error_code)),
+        _ => None,
+    })
+}
+
+/// Moves `entries` on `handle` with no token, asserting that every entry moves.
+async fn moved(handle: LoreRevisionTree, entries: Vec<LoreRevisionTreeMoveEntry>) {
+    let count = entries.len();
+    let (events, callback) = recording_callback();
+    let status = move_with(handle, entries, 0, callback).await;
+    assert_eq!(status, 0, "the move");
+    assert_eq!(
+        move_codes(&events, count, LoreErrorCode::None),
+        vec![LoreErrorCode::None; count],
+        "every entry moves"
+    );
+}
+
+/// Whether the root of the tree of `handle` lists a child named `name`.
+async fn root_lists(handle: LoreRevisionTree, name: &str) -> bool {
+    listed_children(handle, ROOT_NODE)
+        .await
+        .iter()
+        .any(|child| child.name.as_str() == name)
+}
+
+/// The move makes the checks it is documented to, and stopped at each of them moves nothing: it
+/// reports every entry cancelled, then the batch terminal and `COMPLETE` with the cancelled
+/// status, and the tree, its free node slots included, is as before the call. The same move, a
+/// listing and a commit on the handle then succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_stopped_at_each_check_moves_nothing() {
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+
+    let (handle, store_handle_id, entries) = move_tree("check-sweep-move-count").await;
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    let status = move_with(handle, entries, token, callback).await;
+    end_sweep(&counting);
+    assert_eq!(status, 0, "the move run to its end");
+    assert_completed_once(&events, 0);
+    assert_eq!(
+        move_codes(&events, MOVE_ENTRIES, LoreErrorCode::None),
+        [LoreErrorCode::None; MOVE_ENTRIES]
+    );
+    let paths = tree_paths(handle).await;
+    for path in ["/x2", "/moved/y2", "/c/f"] {
+        assert!(
+            paths.iter().any(|(listed, _, _, _)| listed == path),
+            "{path} lists: {paths:?}"
+        );
+    }
+    assert_eq!(
+        by_file(&counting.sites()),
+        BTreeMap::from([(MOVE_FILE.to_string(), MOVE_CHECKS)]),
+        "the move checks where it is documented to"
+    );
+    release(handle, store_handle_id);
+
+    for stop in 1..=MOVE_CHECKS {
+        let (handle, store_handle_id, entries) =
+            move_tree(&format!("check-sweep-move-stop-{stop}")).await;
+        let before = (tree_paths(handle).await, free_slots(handle).await);
+        let sweep = start_sweep(&within, stop);
+        let (events, callback) = recording_callback();
+        let status = move_with(handle, entries.clone(), token, callback).await;
+        end_sweep(&sweep);
+        assert!(sweep.stopped_at().is_some(), "stopped at check {stop}");
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at check {stop}");
+        assert_completed_once(&events, status);
+        assert_eq!(
+            move_codes(&events, MOVE_ENTRIES, LoreErrorCode::Cancelled),
+            [LoreErrorCode::Cancelled; MOVE_ENTRIES],
+            "every entry is reported cancelled, stopped at check {stop}"
+        );
+        assert_eq!(
+            (tree_paths(handle).await, free_slots(handle).await),
+            before,
+            "the move moves nothing, stopped at check {stop}"
+        );
+
+        moved(handle, entries).await;
+        assert!(
+            root_lists(handle, "x2").await,
+            "a move after the stop lists, stopped at check {stop}"
+        );
+        run_commit(handle, 2).await;
+        release(handle, store_handle_id);
+    }
+    lore::cancel::destroy(token);
+}
+
+/// A move waiting for an exclusive hold on its handle, as a commit takes, stops at a cancel,
+/// reports every entry cancelled and moves nothing, and the move made again once the hold ends
+/// moves every entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_cancelled_while_its_handle_is_held_exclusively_moves_nothing() {
+    let (handle, store_handle_id, entries) = move_tree("check-sweep-move-held").await;
+    let before = tree_paths(handle).await;
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let internal = rt_handle::lookup(handle).expect("the handle resolves");
+    let exclusive = internal.access_exclusive().await;
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(move_with(handle, entries.clone(), token, callback));
+    queued.waiting().await;
+    assert_eq!(
+        queued.cancel_at(),
+        move_wait("unless_cancelled(internal.access_shared())"),
+        "the move waits for the handle"
+    );
+    let status = within_ten_seconds(call).await;
+    drop(exclusive);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert_eq!(
+        move_codes(&events, MOVE_ENTRIES, LoreErrorCode::Cancelled),
+        [LoreErrorCode::Cancelled; MOVE_ENTRIES],
+        "every entry is reported cancelled"
+    );
+    assert_eq!(tree_paths(handle).await, before, "the move moves nothing");
+
+    moved(handle, entries).await;
+    run_commit(handle, 2).await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// A move waiting for the tree's moves permit, which another move or a delete holds for its batch,
+/// stops at a cancel, reports every entry cancelled and moves nothing, and the move made again once
+/// the permit is given back moves every entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_cancelled_while_another_call_holds_the_moves_permit_moves_nothing() {
+    let (handle, store_handle_id, entries) = move_tree("check-sweep-move-permit").await;
+    let before = tree_paths(handle).await;
+    let (state, _) = handle_state(handle);
+    let permit = state.moves_permit().await.expect("the moves permit");
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(move_with(handle, entries.clone(), token, callback));
+    queued.waiting().await;
+    assert_eq!(
+        queued.cancel_at(),
+        move_wait("unless_cancelled(state.moves_permit())"),
+        "the move waits for the moves permit"
+    );
+    let status = within_ten_seconds(call).await;
+    drop(permit);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert_eq!(
+        move_codes(&events, MOVE_ENTRIES, LoreErrorCode::Cancelled),
+        [LoreErrorCode::Cancelled; MOVE_ENTRIES],
+        "every entry is reported cancelled"
+    );
+    assert_eq!(tree_paths(handle).await, before, "the move moves nothing");
+
+    moved(handle, entries).await;
+    run_commit(handle, 2).await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// How many files the directory of
+/// [`a_move_cancelled_once_its_first_entry_applies_moves_the_whole_batch`] holds: more than a node
+/// block holds, so its children reach a second block.
+const SPANNING_FILES: usize = BLOCK_NODE_COUNT + 64;
+
+/// No check stops a move once its first entry applies: with a directory of more files than a node
+/// block holds, committed, and the second block held, the call renames the directory, waits for
+/// that block to mark the files below it moved, is cancelled there, and once the block is let go
+/// marks every file, renames the file after it in the batch, and reports every entry moved and its
+/// own status. A wait on the call's cancellation, as shared code reached from the apply would make,
+/// goes on waiting while the batch applies, under the call's `no_cancel` guard, and ends once the
+/// call does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_cancelled_once_its_first_entry_applies_moves_the_whole_batch() {
+    let (handle, store_handle_id) =
+        load_handle("check-sweep-move-apply", Partition::from(REPOSITORY)).await;
+    let seeded = added(
+        handle,
+        vec![
+            entry(1, (ROOT_NODE, 0), "d", LoreNodeType::Directory),
+            entry(2, (ROOT_NODE, 0), "e", LoreNodeType::File),
+        ],
+    )
+    .await;
+    let (directory, file) = (seeded[0], seeded[1]);
+    let files = (1..)
+        .take(SPANNING_FILES)
+        .map(|id| entry(id, (directory, 0), &format!("f{id}"), LoreNodeType::File))
+        .collect();
+    added(handle, files).await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+    run_commit(handle, 1).await;
+
+    let (state, repository) = handle_state(handle);
+    assert_eq!(
+        (NodeBlock::index(directory), NodeBlock::index(file)),
+        (0, 0),
+        "the directory and the file are in the first block"
+    );
+    let first = state
+        .block(repository.clone(), 0)
+        .await
+        .expect("the first block");
+    let named = first.node(Node::index(directory)).name_hash;
+    let second = state.block(repository, 1).await.expect("the second block");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let writer = second.write_for_tests();
+        held_tx.send(()).expect("the test waits");
+        release_rx.recv().expect("the test lets go");
+        drop(writer);
+    });
+    held_rx.recv().expect("the second block is held");
+
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let planning = Arc::new(Mutex::new(None));
+    let at = planning.clone();
+    let entries = vec![
+        move_entry(1, directory, ROOT_NODE, "d2"),
+        move_entry(2, file, ROOT_NODE, "e2"),
+    ];
+    let plan_last_check = 2 * entries.len();
+    let last_check = start_sweep_with(&within, plan_last_check, move |cancellation| {
+        *at.lock().unwrap() = Some(cancellation.clone());
+    });
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(move_with(handle, entries, token, callback));
+    assert!(
+        super::until(|| first.node(Node::index(directory)).name_hash != named).await,
+        "the move renames the directory"
+    );
+    end_sweep(&last_check);
+    let applying = planning
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the plan checks before each entry of each pass");
+    lore::cancel::cancel(token);
+    assert!(
+        !call.is_finished(),
+        "the call waits for the second block when the cancel comes"
+    );
+    assert!(
+        applying.is_cancelled() && applying.cancelled().now_or_never().is_none(),
+        "a wait on the call's cancellation goes on waiting while the batch applies"
+    );
+    release_tx.send(()).expect("the holder waits");
+    holder.join().expect("the holder ends");
+
+    let status = within_ten_seconds(call).await;
+    assert!(
+        applying.cancelled().now_or_never().is_some(),
+        "a wait on the call's cancellation ends once the call does"
+    );
+    assert_eq!(status, 0, "the call reports its own status");
+    assert_completed_once(&events, 0);
+    assert_eq!(
+        move_codes(&events, 2, LoreErrorCode::None),
+        [LoreErrorCode::None; 2],
+        "every entry moves"
+    );
+    assert!(
+        root_lists(handle, "e2").await,
+        "the file after it is renamed"
+    );
+    let children = listed_children(handle, directory).await;
+    assert_eq!(children.len(), SPANNING_FILES, "every file still lists");
+    assert!(
+        children
+            .iter()
+            .all(|child| child.staged_action == LoreNodeStagedAction::Move as u32),
+        "every file is staged as moved"
+    );
+    lore::cancel::destroy(token);
     release(handle, store_handle_id);
 }

@@ -10479,12 +10479,12 @@ pub type LoreRevisionTreeModifyArgs = crate::revision_tree::modify::LoreRevision
 /// to `LORE_EVENT_COMPLETE`. So does staging the moves of directories moved on the handle that the
 /// climbs of rewritten entries, of this call or another, queued, which runs to its end and first
 /// waits for the handle's moves permit, which a `lore_revision_tree_delete` or
-/// `lore_revision_tree_move` holds for its batch and an add or a modify holds while it restores a
-/// node or stages such moves. Where no entry failed otherwise and the staging succeeded, the tree
-/// then holds exactly the entries reported rewritten, as after the same call made with only those
-/// entries. The handle stays usable. Apart from content its reads fetch from the remote into the
-/// local store, the call changes nothing on disk. To finish the batch, a caller rewrites the
-/// entries reported cancelled.
+/// `lore_revision_tree_move` holds for its batch, an add holds while it restores a node, and an add
+/// or a modify while it stages such moves. Where no entry failed otherwise and the staging
+/// succeeded, the tree then holds exactly the entries reported rewritten, as after the same call
+/// made with only those entries. The handle stays usable. Apart from content its reads fetch from
+/// the remote into the local store, the call changes nothing on disk. To finish the batch, a
+/// caller rewrites the entries reported cancelled.
 ///
 /// Only a file is modifiable: a directory's size and address are derived at
 /// commit and a link's address is its target. A zero `address.context` preserves
@@ -10530,12 +10530,12 @@ pub extern "C" fn lore_revision_tree_modify(
 /// to `LORE_EVENT_COMPLETE`. So does staging the moves of directories moved on the handle that the
 /// climbs of rewritten entries, of this call or another, queued, which runs to its end and first
 /// waits for the handle's moves permit, which a `lore_revision_tree_delete` or
-/// `lore_revision_tree_move` holds for its batch and an add or a modify holds while it restores a
-/// node or stages such moves. Where no entry failed otherwise and the staging succeeded, the tree
-/// then holds exactly the entries reported rewritten, as after the same call made with only those
-/// entries. The handle stays usable. Apart from content its reads fetch from the remote into the
-/// local store, the call changes nothing on disk. To finish the batch, a caller rewrites the
-/// entries reported cancelled.
+/// `lore_revision_tree_move` holds for its batch, an add holds while it restores a node, and an add
+/// or a modify while it stages such moves. Where no entry failed otherwise and the staging
+/// succeeded, the tree then holds exactly the entries reported rewritten, as after the same call
+/// made with only those entries. The handle stays usable. Apart from content its reads fetch from
+/// the remote into the local store, the call changes nothing on disk. To finish the batch, a
+/// caller rewrites the entries reported cancelled.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_modify_async(
     globals: &LoreGlobalArgs,
@@ -10561,7 +10561,19 @@ pub type LoreRevisionTreeMoveArgs = crate::revision_tree::move_node::LoreRevisio
 /// to slow down, and a caller can retry. The batch reports `LORE_ERROR_CODE_SLOW_DOWN`
 /// where every failed entry did.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// while it waits for the handle's moves permit, which another move or a
+/// `lore_revision_tree_delete` holds for its batch, an add holds while it restores a node, and an
+/// add or a modify while it stages moves, and while it checks the entries. Stopped there, the call
+/// moves nothing and reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_REVISION_TREE_MOVE_COMPLETE`, and so do the batch and the call. Once its first entry
+/// applies, the call takes no cancel: the apply runs to its end, moving the whole batch and staging
+/// the moves of directories moved on the handle that its moves or another call's queued, and every
+/// entry, the batch and the call report what they report with no cancel. The entries, the nodes
+/// below each moved node and the nodes below each directory whose move the call stages bound the
+/// time from the cancel to `LORE_EVENT_COMPLETE`, so a large batch can take longer than the 10
+/// seconds `lore_shutdown` waits for calls. The handle stays usable, and apart from content its
+/// reads fetch from the remote into the local store, the call changes nothing on disk.
 ///
 /// A move keeps the node: its node id, its `file_id` and its children come along, and
 /// the change is recorded as a move rather than as a deletion and an addition, so the
@@ -10602,7 +10614,19 @@ pub extern "C" fn lore_revision_tree_move(
 
 /// Move a batch of nodes in a loaded revision tree (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+/// while it waits for the handle's moves permit, which another move or a
+/// `lore_revision_tree_delete` holds for its batch, an add holds while it restores a node, and an
+/// add or a modify while it stages moves, and while it checks the entries. Stopped there, the call
+/// moves nothing and reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_REVISION_TREE_MOVE_COMPLETE`, and so do the batch and the call. Once its first entry
+/// applies, the call takes no cancel: the apply runs to its end, moving the whole batch and staging
+/// the moves of directories moved on the handle that its moves or another call's queued, and every
+/// entry, the batch and the call report what they report with no cancel. The entries, the nodes
+/// below each moved node and the nodes below each directory whose move the call stages bound the
+/// time from the cancel to `LORE_EVENT_COMPLETE`, so a large batch can take longer than the 10
+/// seconds `lore_shutdown` waits for calls. The handle stays usable, and apart from content its
+/// reads fetch from the remote into the local store, the call changes nothing on disk.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_revision_tree_move_async(
     globals: &LoreGlobalArgs,

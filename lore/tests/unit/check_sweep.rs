@@ -616,6 +616,11 @@ impl Queued {
 
     /// Cancels the call, which waits, and ends the sweep, answering the file it waits in.
     fn cancel(self) -> String {
+        self.cancel_at().0
+    }
+
+    /// [`Self::cancel`], answering the file and the line of the wait.
+    fn cancel_at(self) -> (String, u32) {
         self.call
             .lock()
             .unwrap()
@@ -623,11 +628,8 @@ impl Queued {
             .expect("the sweep found the call")
             .cancel();
         end_sweep(&self.sweep);
-        self.sweep
-            .stopped_at()
-            .expect("the call waits")
-            .file()
-            .replace('\\', "/")
+        let site = self.sweep.stopped_at().expect("the call waits");
+        (site.file().replace('\\', "/"), site.line())
     }
 }
 

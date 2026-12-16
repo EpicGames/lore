@@ -14,6 +14,7 @@ use lore::revision_tree::handle as rt_handle;
 use lore::revision_tree::handle::LoreRevisionTree;
 use lore::revision_tree::handle::RevisionTreeInternal;
 use lore::revision_tree::move_node::*;
+use lore_base::cancellation::CancellationCheck;
 use lore_base::error::InvalidArguments;
 use lore_base::error::Oversized;
 use lore_base::types::Address;
@@ -508,6 +509,7 @@ async fn an_entry_that_vanishes_after_validation_fails_the_batch_as_internal() {
                 &internal.state_for_tests(),
                 &internal.repository_context,
                 args.entries.as_slice(),
+                &CancellationCheck::default(),
             )
             .await?;
 
@@ -593,6 +595,7 @@ async fn a_move_after_a_failed_entry_walks_its_destination_again() {
                 &state,
                 &internal.repository_context,
                 args.entries.as_slice(),
+                &CancellationCheck::default(),
             )
             .await?;
 

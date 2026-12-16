@@ -16,6 +16,10 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lore_base::cancellation::CancellationCheck;
+use lore_base::cancellation::no_cancel;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::Oversized;
 use lore_base::error::SlowDown;
@@ -42,10 +46,12 @@ use lore_revision::state::StateError;
 use lore_revision::state::StateNodeChildrenIterator;
 use lore_storage::hash::hash_string;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::revision_tree::call::EntryFailure;
+use crate::revision_tree::call::cancel_entries;
 use crate::revision_tree::call::revision_tree_call;
 use crate::revision_tree::call::state_failure;
 use crate::revision_tree::handle::LoreRevisionTree;
@@ -102,6 +108,7 @@ enum MoveError {
     InvalidArguments,
     Oversized,
     SlowDown,
+    Cancelled,
 }
 
 impl MoveError {
@@ -127,6 +134,17 @@ fn emit_move_complete(entry_id: u64, node_id: NodeID, error_code: LoreErrorCode)
 /// reported node is the invalid-node sentinel.
 fn emit_move_error(entry_id: u64, error_code: LoreErrorCode) {
     emit_move_complete(entry_id, INVALID_NODE, error_code);
+}
+
+/// Report every entry of the batch cancelled, for a cancel that came before any entry moved, and
+/// fail the call with `Cancelled`, the count on its trace.
+#[track_caller]
+fn cancel_moves(entries: &[LoreRevisionTreeMoveEntry]) -> MoveError {
+    cancel_entries(
+        entries,
+        |entry, code| emit_move_error(entry.entry_id, code),
+        "node moves",
+    )
 }
 
 /// Emit the terminal for the call as a whole, carrying its `batch_id`.
@@ -342,7 +360,10 @@ fn snapshot_holders(names: &[(u64, NodeID)], name_hash: u64) -> impl Iterator<It
 }
 
 /// Check every entry against the tree and against the rest of the batch, producing the
-/// apply plan. Mutates nothing; the first invalid entry rejects the batch.
+/// apply plan. Mutates nothing; the first invalid entry rejects the batch. Checks
+/// `cancellation` before each entry of each pass, and at a cancel reports every entry cancelled
+/// and fails with `Cancelled`. A read of the tree takes no cancel, and a node it cannot read is
+/// refused as unknown.
 ///
 /// Two passes, because the two batch-level rules read the batch differently. The first
 /// takes the entries in order: each is checked against the tree, and against the
@@ -362,6 +383,7 @@ async fn plan_entries(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     entries: &[LoreRevisionTreeMoveEntry],
+    cancellation: &CancellationCheck,
 ) -> Result<Vec<Planned>, MoveError> {
     let mut planned: Vec<Planned> = Vec::with_capacity(entries.len());
     let mut ids: HashSet<u64> = HashSet::with_capacity(entries.len());
@@ -372,6 +394,9 @@ async fn plan_entries(
     let mut landing_count: HashMap<NodeID, usize> = HashMap::new();
 
     for (index, entry) in entries.iter().enumerate() {
+        if cancellation.check().is_err() {
+            return Err(cancel_moves(entries));
+        }
         let entry_id = entry.entry_id;
         if entry_id != 0 && !ids.insert(entry_id) {
             return Err(reject(entry_id, index, "two entries share one caller id"));
@@ -498,6 +523,9 @@ async fn plan_entries(
     let mut claimed: HashSet<(NodeID, u64)> = HashSet::with_capacity(planned.len());
     let mut snapshots: HashMap<NodeID, Vec<(u64, NodeID)>> = HashMap::new();
     for item in &planned {
+        if cancellation.check().is_err() {
+            return Err(cancel_moves(entries));
+        }
         if !claimed.insert((item.destination_parent_id, item.name_hash)) {
             return Err(reject(
                 item.entry_id,
@@ -576,6 +604,8 @@ async fn plan_entries(
 /// failures as the reason: `SLOW_DOWN` where every failure was a `SlowDown` of the State,
 /// `INTERNAL` otherwise. The per-entry terminal carries an error code alone, so the
 /// completion detail is the only place a caller learns what the tree refused.
+///
+/// Takes no cancel: a stop between two entries could leave two nodes of one name in a directory.
 #[lore_macro::test_pub]
 async fn apply_plan(
     args: &LoreRevisionTreeMoveArgs,
@@ -713,6 +743,13 @@ async fn apply_plan(
 /// for the permit. A delete holds the permit for its whole batch too, so moves and deletes
 /// apply one after the other (H18). A commit cannot interleave at all: it claims the
 /// handle exclusively, and a move holds a shared claim for its whole batch.
+///
+/// A cancel stops the call while it waits for a commit on the handle, while it waits for the moves
+/// permit, and while it checks the entries. Stopped there, it moves nothing, reports every entry
+/// cancelled and fails with `Cancelled`. From its first move it takes no cancel: it moves the whole
+/// batch, stages the moves queued on the tree, and reports as it does with no cancel. The entries,
+/// the nodes below each moved node and the nodes below each directory whose move it stages bound
+/// that stretch.
 pub fn move_node(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeMoveArgs,
@@ -723,6 +760,12 @@ pub fn move_node(
 
 /// Plan and apply one batch. Split out of the dispatcher closure so the batch
 /// terminal fires on every path the batch can take, including an early return.
+///
+/// The waits for the claim and for the moves permit give way at a cancel, and the plan checks
+/// for one before each entry of each of its passes. A cancel there moves nothing and reports
+/// every entry cancelled. The `no_cancel` guard covers the apply and the staging, so no check stops
+/// them. The entries, the nodes below each moved node and the nodes below each directory whose move
+/// it stages bound how long they take.
 async fn move_batch(
     internal: Arc<RevisionTreeInternal>,
     args: LoreRevisionTreeMoveArgs,
@@ -731,15 +774,30 @@ async fn move_batch(
         return Ok(());
     }
     let context = internal.repository_context.clone();
-    let access = internal.access_shared().await;
+    let Ok(access) = unless_cancelled(internal.access_shared()).await else {
+        return Err(cancel_moves(args.entries.as_slice()));
+    };
     let state = access.state();
     // After the shared claim, as a commit waiting for its exclusive claim would otherwise wait
     // on this permit's holder while that holder waits for its claim.
-    let permit = state
-        .moves_permit()
-        .await
-        .map_err(|error| MoveError::internal_with_context(error, "take the moves permit"))?;
-    let planned = plan_entries(&state, &context, args.entries.as_slice()).await?;
+    let permit = match unless_cancelled(state.moves_permit()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(error)) => {
+            return Err(MoveError::internal_with_context(
+                error,
+                "take the moves permit",
+            ));
+        }
+        Err(Cancelled) => return Err(cancel_moves(args.entries.as_slice())),
+    };
+    let planned = plan_entries(
+        &state,
+        &context,
+        args.entries.as_slice(),
+        &CancellationCheck::current(),
+    )
+    .await?;
+    let _no_cancel = no_cancel();
     apply_plan(&args, &state, context, planned, &permit).await
 }
 
@@ -749,7 +807,7 @@ async fn move_node_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -764,6 +822,6 @@ async fn move_node_impl(
             emit_batch_complete(call_id, LoreErrorCode::of(&result));
             result
         },
-    )
+    ))
     .await
 }
