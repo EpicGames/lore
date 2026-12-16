@@ -7,6 +7,10 @@
 //! The move is swept, and cancelled while it waits for its handle and for the moves permit, each
 //! time moving nothing; cancelled once its first entry applies, it moves the whole batch.
 //!
+//! The delete is swept, cancelled while it waits for its handle and for the moves permit, and
+//! cancelled after an entry failed, each time removing nothing; cancelled once it removes, it runs
+//! to its end; and its batch has ended by its `COMPLETE`.
+//!
 //! Stopped at a check, the add or the modify reports each entry once, with its own result where it
 //! started and as cancelled where it did not, then the batch terminal, `COMPLETE` with the
 //! cancelled status and `END`. The tree then holds exactly the entries reported applied, an add
@@ -87,6 +91,7 @@ use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::release;
 use crate::revision_tree::support::run_commit;
 use crate::revision_tree::support::set_branch;
+use crate::revision_tree::support::settle;
 
 /// The repository every tree of these tests is loaded for.
 const REPOSITORY: [u8; 16] = [0x7c; 16];
@@ -1376,8 +1381,9 @@ async fn a_move_cancelled_while_another_call_holds_the_moves_permit_moves_nothin
 }
 
 /// How many files the directory of
-/// [`a_move_cancelled_once_its_first_entry_applies_moves_the_whole_batch`] holds: more than a node
-/// block holds, so its children reach a second block.
+/// [`a_move_cancelled_once_its_first_entry_applies_moves_the_whole_batch`] and of
+/// [`a_delete_cancelled_once_it_removes_removes_the_whole_batch`] holds: more than a node block
+/// holds, so its children reach a second block.
 const SPANNING_FILES: usize = BLOCK_NODE_COUNT + 64;
 
 /// No check stops a move once its first entry applies: with a directory of more files than a node
@@ -1490,6 +1496,437 @@ async fn a_move_cancelled_once_its_first_entry_applies_moves_the_whole_batch() {
             .all(|child| child.staged_action == LoreNodeStagedAction::Move as u32),
         "every file is staged as moved"
     );
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// The file the delete checks and waits in.
+const DELETE_FILE: &str = "lore/src/revision_tree/delete.rs";
+
+/// How many entries the swept delete has: `base`, the added file and the added directory of
+/// [`delete_tree`].
+const DELETE_ENTRIES: usize = 3;
+
+/// The checks of the swept delete run to its end: before each entry of the first pass of its
+/// planning and each ancestor its second pass reads, one per entry as each stands under the root,
+/// and before each directory its subtree checks walk, `base` and the added directory with the
+/// directory it holds, and each child they read, two in each of `base` and the added directory,
+/// and one more before its first change, which stops a cancel that came during the last read.
+const DELETE_CHECKS: usize = 2 * DELETE_ENTRIES + 3 + 4 + 1;
+
+/// A tree as [`seeded_tree`] makes it, with an added file and an added directory holding a file and
+/// a directory under the root, and the State noting that a tracked node may stand below an added
+/// directory, so a delete walks each entry's subtree. Answers the handle, the store's handle id,
+/// and the nodes the swept delete removes: `base`, the added file and the added directory.
+async fn delete_tree(label: &str) -> (LoreRevisionTree, u64, Vec<NodeID>) {
+    let (handle, store_handle_id, base) = seeded_tree(label).await;
+    let added_nodes = added(
+        handle,
+        vec![
+            entry(1, (ROOT_NODE, 0), "f", LoreNodeType::File),
+            entry(2, (ROOT_NODE, 0), "g", LoreNodeType::Directory),
+            entry(3, (INVALID_NODE, 1), "g1", LoreNodeType::File),
+            entry(4, (INVALID_NODE, 1), "g2", LoreNodeType::Directory),
+        ],
+    )
+    .await;
+    handle_state(handle).0.note_tracked_below_added();
+    (
+        handle,
+        store_handle_id,
+        vec![base, added_nodes[0], added_nodes[1]],
+    )
+}
+
+/// The entries of a delete of `targets`, by entry id from 1.
+fn delete_entries(targets: &[NodeID]) -> Vec<LoreRevisionTreeDeleteEntry> {
+    (1..)
+        .zip(targets)
+        .map(|(entry_id, &node_id)| LoreRevisionTreeDeleteEntry { entry_id, node_id })
+        .collect()
+}
+
+/// The delete of `entries` on `handle`, carrying `token`.
+fn delete_with(
+    handle: LoreRevisionTree,
+    entries: Vec<LoreRevisionTreeDeleteEntry>,
+    token: u32,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    delete(
+        LoreGlobalArgs {
+            cancel_token: token,
+            ..LoreGlobalArgs::default()
+        },
+        LoreRevisionTreeDeleteArgs {
+            batch_id: BATCH_ID,
+            handle,
+            entries: LoreArray::from_vec(entries),
+        },
+        callback,
+    )
+}
+
+/// The code each of `count` entries of a delete reported, as [`codes_of`] reads them.
+fn delete_codes(events: &Recorded, count: usize, batch: LoreErrorCode) -> Vec<LoreErrorCode> {
+    codes_of(events, count, batch, |event| match event {
+        LoreEvent::RevisionTreeDeleteComplete(data) => Some((data.entry_id, data.error_code)),
+        _ => None,
+    })
+}
+
+/// Deletes `targets` on `handle` with no token, asserting that every entry is removed.
+async fn deleted(handle: LoreRevisionTree, targets: &[NodeID]) {
+    let (events, callback) = recording_callback();
+    let status = delete_with(handle, delete_entries(targets), 0, callback).await;
+    assert_eq!(status, 0, "the delete");
+    assert!(
+        delete_codes(&events, targets.len(), LoreErrorCode::None)
+            .iter()
+            .all(|code| *code == LoreErrorCode::None),
+        "every entry is removed"
+    );
+}
+
+/// The delete makes the checks it is documented to, and stopped at each of them removes nothing:
+/// it reports every entry cancelled, then the batch terminal and `COMPLETE` with the cancelled
+/// status, and the tree, its free node slots included, is as before the call. The same delete, a
+/// listing and a commit on the handle then succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_stopped_at_each_check_removes_nothing() {
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+
+    let (handle, store_handle_id, targets) = delete_tree("check-sweep-delete-count").await;
+    let counting = start_sweep(&within, 0);
+    let (events, callback) = recording_callback();
+    let status = delete_with(handle, delete_entries(&targets), token, callback).await;
+    end_sweep(&counting);
+    assert_eq!(status, 0, "the delete run to its end");
+    assert_completed_once(&events, 0);
+    assert!(
+        delete_codes(&events, DELETE_ENTRIES, LoreErrorCode::None)
+            .iter()
+            .all(|code| *code == LoreErrorCode::None)
+    );
+    let paths = tree_paths(handle).await;
+    assert!(
+        paths
+            .iter()
+            .all(|(_, _, action, _)| *action == LoreNodeStagedAction::Delete as u32),
+        "base, its children and the deleted file are staged for deletion, and the added nodes are \
+         gone: {paths:?}"
+    );
+    assert_eq!(
+        by_file(&counting.sites()),
+        BTreeMap::from([(DELETE_FILE.to_string(), DELETE_CHECKS)]),
+        "the delete checks where it is documented to"
+    );
+    release(handle, store_handle_id);
+
+    for stop in 1..=DELETE_CHECKS {
+        let (handle, store_handle_id, targets) =
+            delete_tree(&format!("check-sweep-delete-stop-{stop}")).await;
+        let before = (tree_paths(handle).await, free_slots(handle).await);
+        let sweep = start_sweep(&within, stop);
+        let (events, callback) = recording_callback();
+        let status = delete_with(handle, delete_entries(&targets), token, callback).await;
+        end_sweep(&sweep);
+        assert!(sweep.stopped_at().is_some(), "stopped at check {stop}");
+        assert_eq!(status, Cancelled.ffi_code(), "stopped at check {stop}");
+        assert_completed_once(&events, status);
+        assert_eq!(
+            delete_codes(&events, DELETE_ENTRIES, LoreErrorCode::Cancelled),
+            [LoreErrorCode::Cancelled; DELETE_ENTRIES],
+            "every entry is reported cancelled, stopped at check {stop}"
+        );
+        assert_eq!(
+            (tree_paths(handle).await, free_slots(handle).await),
+            before,
+            "the delete removes nothing, stopped at check {stop}"
+        );
+
+        deleted(handle, &targets).await;
+        assert!(
+            listed_children(handle, ROOT_NODE)
+                .await
+                .iter()
+                .all(|child| child.name.as_str() != "f"),
+            "a delete after the stop removes the added file, stopped at check {stop}"
+        );
+        run_commit(handle, 2).await;
+        release(handle, store_handle_id);
+    }
+    lore::cancel::destroy(token);
+}
+
+/// Takes `hold`, `held` on a tree that [`delete_tree`] made, and asserts that a delete waiting for
+/// it stops at a cancel, reports every entry cancelled and removes nothing, and that the delete made
+/// again once the hold ends removes every entry. Releases the handle.
+async fn a_held_delete_cancelled_removes_nothing<G>(
+    (handle, store_handle_id, targets): (LoreRevisionTree, u64, Vec<NodeID>),
+    hold: impl Future<Output = G>,
+    held: &str,
+) {
+    let before = tree_paths(handle).await;
+    let hold = hold.await;
+    let token = lore::cancel::create();
+    let queued = Queued::sweep(token);
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(delete_with(
+        handle,
+        delete_entries(&targets),
+        token,
+        callback
+    ));
+    queued.waiting().await;
+    assert_eq!(queued.cancel(), DELETE_FILE, "the delete waits for {held}");
+    let status = within_ten_seconds(call).await;
+    drop(hold);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert_eq!(
+        delete_codes(&events, DELETE_ENTRIES, LoreErrorCode::Cancelled),
+        [LoreErrorCode::Cancelled; DELETE_ENTRIES],
+        "every entry is reported cancelled"
+    );
+    assert_eq!(
+        tree_paths(handle).await,
+        before,
+        "the delete removes nothing"
+    );
+
+    deleted(handle, &targets).await;
+    run_commit(handle, 2).await;
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// A delete waiting for an exclusive hold on its handle, as a commit takes, stops at a cancel,
+/// reports every entry cancelled and removes nothing, and the delete made again once the hold ends
+/// removes every entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_cancelled_while_its_handle_is_held_exclusively_removes_nothing() {
+    let tree = delete_tree("check-sweep-delete-held").await;
+    let internal = rt_handle::lookup(tree.0).expect("the handle resolves");
+    a_held_delete_cancelled_removes_nothing(tree, internal.access_exclusive(), "the handle").await;
+}
+
+/// A delete waiting for the tree's moves permit, which another delete or a move holds for its
+/// batch, stops at a cancel, reports every entry cancelled and removes nothing, and the delete made
+/// again once the permit is given back removes every entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_cancelled_while_another_call_holds_the_moves_permit_removes_nothing() {
+    let tree = delete_tree("check-sweep-delete-permit").await;
+    let (state, _) = handle_state(tree.0);
+    let permit = async { state.moves_permit().await.expect("the moves permit") };
+    a_held_delete_cancelled_removes_nothing(tree, permit, "the moves permit").await;
+}
+
+/// A delete whose first entry fails its subtree check, an added directory holding nodes that
+/// read as tracked, and that is cancelled before the next entry's check, reports the failure, not
+/// the cancel, for the batch and the call: the failed entry reports `INTERNAL`, each other entry
+/// the cancel, and the tree is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_with_a_failed_entry_cancelled_later_reports_the_failure() {
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+    let (handle, store_handle_id, targets) =
+        delete_tree("check-sweep-delete-failed-then-cancelled").await;
+    let added_directory = targets[2];
+    let held: Vec<NodeID> = listed_children(handle, added_directory)
+        .await
+        .iter()
+        .map(|child| child.node_id)
+        .collect();
+    settle(handle, &held).await;
+    let before = tree_paths(handle).await;
+
+    let sweep = start_sweep(&within, 2 * DELETE_ENTRIES + 3);
+    let (events, callback) = recording_callback();
+    let entries = delete_entries(&[added_directory, targets[0], targets[1]]);
+    let status = delete_with(handle, entries, token, callback).await;
+    end_sweep(&sweep);
+    assert!(
+        sweep.stopped_at().is_some(),
+        "cancelled at the first check of the second subtree"
+    );
+    assert_eq!(status, Internal::FFI_CODE, "the call reports the failure");
+    assert_completed_once(&events, status);
+    assert_eq!(
+        delete_codes(&events, DELETE_ENTRIES, LoreErrorCode::Internal),
+        [
+            LoreErrorCode::Internal,
+            LoreErrorCode::Cancelled,
+            LoreErrorCode::Cancelled
+        ],
+        "the mixed directory fails and the entries after it do not start"
+    );
+    assert_eq!(
+        tree_paths(handle).await,
+        before,
+        "the delete removes nothing"
+    );
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// A delete cancelled once it has started to remove runs to its end: with a directory of more files
+/// than a node block holds, committed, and the second block held, the call stages the directory for
+/// deletion and waits for that block, is cancelled there, and once the block is let go stages every
+/// file, reports the whole subtree removed and its own status, and leaves every file staged for
+/// deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_cancelled_once_it_removes_removes_the_whole_batch() {
+    let (handle, store_handle_id) =
+        load_handle("check-sweep-delete-apply", Partition::from(REPOSITORY)).await;
+    let directory = added(
+        handle,
+        vec![entry(1, (ROOT_NODE, 0), "d", LoreNodeType::Directory)],
+    )
+    .await[0];
+    let files = (1..)
+        .take(SPANNING_FILES)
+        .map(|id| entry(id, (directory, 0), &format!("f{id}"), LoreNodeType::File))
+        .collect();
+    added(handle, files).await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+    run_commit(handle, 1).await;
+
+    let (state, repository) = handle_state(handle);
+    assert_eq!(
+        NodeBlock::index(directory),
+        0,
+        "the directory is in the first block"
+    );
+    let second = state.block(repository, 1).await.expect("the second block");
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let writer = second.write_for_tests();
+        held_tx.send(()).expect("the test waits");
+        release_rx.recv().expect("the test lets go");
+        drop(writer);
+    });
+    held_rx.recv().expect("the second block is held");
+
+    let token = lore::cancel::create();
+    let (events, callback) = recording_callback();
+    let call = lore_base::lore_spawn!(delete_with(
+        handle,
+        delete_entries(&[directory]),
+        token,
+        callback
+    ));
+    let first = state
+        .resident_block(0)
+        .expect("the first block is resident");
+    assert!(
+        super::until(|| first.node(Node::index(directory)).is_staged_delete()).await,
+        "the delete stages the directory"
+    );
+    lore::cancel::cancel(token);
+    assert!(
+        !call.is_finished(),
+        "the call waits for the second block when the cancel comes"
+    );
+    release_tx.send(()).expect("the holder waits");
+    holder.join().expect("the holder ends");
+
+    let status = within_ten_seconds(call).await;
+    assert_eq!(status, 0, "the call reports its own status");
+    assert_completed_once(&events, 0);
+    let events = take_recorded(&events);
+    let outcomes: Vec<(u64, u64, LoreErrorCode)> = events
+        .iter()
+        .filter_map(|event| match event {
+            LoreEvent::RevisionTreeDeleteComplete(data) => {
+                Some((data.entry_id, data.node_count, data.error_code))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [(1, SPANNING_FILES as u64 + 1, LoreErrorCode::None)],
+        "the entry reports its whole subtree removed"
+    );
+    assert_eq!(batch_outcomes(&events), [(BATCH_ID, LoreErrorCode::None)]);
+    let children = listed_children(handle, directory).await;
+    assert_eq!(children.len(), SPANNING_FILES, "every file still lists");
+    assert!(
+        children
+            .iter()
+            .all(|child| child.staged_action == LoreNodeStagedAction::Delete as u32),
+        "every file is staged for deletion"
+    );
+    lore::cancel::destroy(token);
+    release(handle, store_handle_id);
+}
+
+/// Whether the batch of the call on `handle` has given back the moves permit and the handle's
+/// claim, which it holds until its task ends: both are free.
+fn batch_released(handle: LoreRevisionTree) -> bool {
+    let (state, _) = handle_state(handle);
+    let internal = rt_handle::lookup(handle).expect("the handle resolves");
+    let permit_free = state.moves_permit().now_or_never().is_some();
+    let claim_free = internal.access_exclusive().now_or_never().is_some();
+    permit_free && claim_free
+}
+
+/// A callback that records each event, and at `COMPLETE` whether the delete's batch on `handle`
+/// had ended by then ([`batch_released`]).
+fn recording_at_complete(
+    handle: LoreRevisionTree,
+) -> (Recorded, Arc<OnceLock<bool>>, LoreEventCallback) {
+    let events: Recorded = Arc::default();
+    let released: Arc<OnceLock<bool>> = Arc::default();
+    let (sink, at_complete) = (events.clone(), released.clone());
+    let callback: LoreEventCallback = Some(Box::new(move |event: &LoreEvent| {
+        if matches!(event, LoreEvent::Complete(_)) {
+            assert!(
+                at_complete.set(batch_released(handle)).is_ok(),
+                "one COMPLETE"
+            );
+        }
+        sink.lock().unwrap().push(event.clone());
+    }));
+    (events, released, callback)
+}
+
+/// The task a delete runs its batch in has ended by `COMPLETE`, which comes after every entry's
+/// terminal and the batch terminal, for a delete that runs to its end and for one stopped at a
+/// cancel: the moves permit and the handle's claim it holds are free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_has_ended_its_batch_by_complete() {
+    let (handle, store_handle_id, targets) = delete_tree("check-sweep-delete-complete").await;
+    let token = lore::cancel::create();
+    let within = lore::cancel::find(token).expect("the token exists");
+
+    let sweep = start_sweep(&within, 1);
+    let (events, released, callback) = recording_at_complete(handle);
+    let status = delete_with(handle, delete_entries(&targets), token, callback).await;
+    end_sweep(&sweep);
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    delete_codes(&events, DELETE_ENTRIES, LoreErrorCode::Cancelled);
+    assert_eq!(
+        released.get(),
+        Some(&true),
+        "stopped, the batch has ended by COMPLETE"
+    );
+
+    let (events, released, callback) = recording_at_complete(handle);
+    let status = delete_with(handle, delete_entries(&targets), token, callback).await;
+    assert_eq!(status, 0);
+    assert_completed_once(&events, status);
+    delete_codes(&events, DELETE_ENTRIES, LoreErrorCode::None);
+    assert_eq!(
+        released.get(),
+        Some(&true),
+        "run to its end, the batch has ended by COMPLETE"
+    );
+
     lore::cancel::destroy(token);
     release(handle, store_handle_id);
 }

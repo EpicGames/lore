@@ -8,6 +8,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lore_base::cancellation::CancellationCheck;
+use lore_base::cancellation::no_cancel;
+use lore_base::cancellation::unless_cancelled;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::SlowDown;
 use lore_base::lore_spawn;
@@ -27,6 +31,7 @@ use lore_revision::node::NodeIDExt;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::node::SiblingCycleGuard;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::stage::StageError;
 use lore_revision::state::LevelMark;
 use lore_revision::state::State;
 use lore_revision::state::StateError;
@@ -34,10 +39,12 @@ use lore_revision::state::StateNodeChildrenIterator;
 use lore_revision::subtask;
 use tokio::task::JoinSet;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
 use crate::revision_tree::call::EntryFailure;
+use crate::revision_tree::call::cancel_entries;
 use crate::revision_tree::call::revision_tree_call;
 use crate::revision_tree::handle::LoreRevisionTree;
 use crate::revision_tree::handle::RevisionTreeGuard;
@@ -90,6 +97,7 @@ pub struct LoreRevisionTreeDeleteArgs {
 enum DeleteError {
     InvalidArguments,
     SlowDown,
+    Cancelled,
 }
 
 impl DeleteError {
@@ -147,12 +155,39 @@ impl Rejection {
     }
 }
 
-fn reject(entry_id: u64, entry_index: usize, reason: &'static str) -> Rejection {
-    Rejection {
+fn reject(entry_id: u64, entry_index: usize, reason: &'static str) -> Unplanned {
+    Unplanned::Rejected(Rejection {
         entry_id,
         entry_index,
         reason,
+    })
+}
+
+/// Why the planning produced no plan: an entry it refused, or a cancel of the call.
+enum Unplanned {
+    Rejected(Rejection),
+    Cancelled,
+}
+
+impl Unplanned {
+    /// Reports the rejection on its entry, or each of `entries` cancelled, and makes the call's
+    /// error.
+    fn emit(self, entries: &[LoreRevisionTreeDeleteEntry]) -> DeleteError {
+        match self {
+            Self::Rejected(rejection) => rejection.emit(),
+            Self::Cancelled => cancel_deletes(entries),
+        }
     }
+}
+
+/// Reports each of `entries` cancelled, for a cancel that came before the call applied any of
+/// them, and makes the call's error, `Cancelled`.
+fn cancel_deletes(entries: &[LoreRevisionTreeDeleteEntry]) -> DeleteError {
+    cancel_entries(
+        entries,
+        |entry, code| emit_delete_error(entry.entry_id, code),
+        "subtree deletions",
+    )
 }
 
 /// A validated entry, ready to apply without further checks. The kind and
@@ -171,19 +206,24 @@ struct Planned {
     directory: bool,
 }
 
-/// Checks `entries` as a call does, reporting a rejection on its entry.
+/// Checks `entries` as a call does, reporting a rejection on its entry, or each entry cancelled.
 #[cfg(feature = "test-util")]
 pub async fn plan_entries(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     entries: &[LoreRevisionTreeDeleteEntry],
 ) -> Result<Vec<Planned>, DeleteError> {
-    plan(state, context, entries).await.map_err(Rejection::emit)
+    plan(state, context, entries, &CancellationCheck::current())
+        .await
+        .map_err(|unplanned| unplanned.emit(entries))
 }
 
-/// Checks every entry against the tree and against the rest of the batch, producing the apply
-/// plan. Mutates nothing and reports nothing: the first invalid entry rejects the batch, handed
-/// back for the call to report once its task has ended.
+/// Checks every entry against the tree and against the rest of the batch, producing the apply plan.
+/// Mutates nothing and reports nothing: the first invalid entry rejects the batch, handed back for
+/// the call to report once its task has ended. Checks `cancellation` before each entry of its first
+/// pass and each ancestor its second pass reads, and at a cancel hands back
+/// [`Unplanned::Cancelled`]. A read of the tree takes no cancel, so no cancel reaches the refusal
+/// of a node it cannot read.
 ///
 /// A discarded slot and a slot the allocator never handed out both read back as
 /// ordinary empty directories, so each is refused on its own terms; a zero name
@@ -196,12 +236,16 @@ async fn plan(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     entries: &[LoreRevisionTreeDeleteEntry],
-) -> Result<Vec<Planned>, Rejection> {
+    cancellation: &CancellationCheck,
+) -> Result<Vec<Planned>, Unplanned> {
     let mut planned: Vec<Planned> = Vec::with_capacity(entries.len());
     let mut targets: HashSet<NodeID> = HashSet::with_capacity(entries.len());
     let mut ids: HashSet<u64> = HashSet::with_capacity(entries.len());
 
     for (index, entry) in entries.iter().enumerate() {
+        if cancellation.check().is_err() {
+            return Err(Unplanned::Cancelled);
+        }
         let entry_id = entry.entry_id;
         if entry_id != 0 && !ids.insert(entry_id) {
             return Err(reject(entry_id, index, "two entries share one caller id"));
@@ -256,6 +300,9 @@ async fn plan(
     for (index, item) in planned.iter().enumerate() {
         let mut ancestor = item.node_id;
         loop {
+            if cancellation.check().is_err() {
+                return Err(Unplanned::Cancelled);
+            }
             let Ok(node) = state.node(context.clone(), ancestor).await else {
                 return Err(reject(
                     item.entry_id,
@@ -383,6 +430,14 @@ impl Applied {
         }
     }
 
+    /// Fails every entry that has not failed as cancelled, for a cancel before any was applied.
+    fn cancelled(mut self) -> Self {
+        for failure in &mut self.failed {
+            failure.merge(EntryFailure::CANCELLED);
+        }
+        self
+    }
+
     /// Takes in what a fan-out task counted.
     fn take_runs(&mut self, runs: Runs) {
         for run in runs.0 {
@@ -392,28 +447,22 @@ impl Applied {
     }
 
     /// Reports each entry's outcome, an entry that failed with a count of zero, whatever part
-    /// of its subtree it removed, and makes the call's result: `SLOW_DOWN` where every entry
-    /// that failed slowed, `INTERNAL` otherwise.
-    fn emit(self, planned: &[Planned]) -> Result<(), DeleteError> {
-        let mut failures = 0usize;
+    /// of its subtree it removed, and makes the call's result once the staging of the moves
+    /// queued on the tree answered `staged`, as [`EntryFailure::batch_outcome`] makes it.
+    fn emit(self, planned: &[Planned], staged: Result<(), StageError>) -> Result<(), DeleteError> {
+        let mut applied = 0usize;
         let mut strongest = EntryFailure::NONE;
         for (index, item) in planned.iter().enumerate() {
             let failure = self.failed[index];
             if failure.failed() {
-                failures += 1;
                 strongest.merge(failure);
                 emit_delete_error(item.entry_id, failure.code());
             } else {
+                applied += 1;
                 emit_delete_complete(item.entry_id, self.counts[index], LoreErrorCode::None);
             }
         }
-        if failures > 0 {
-            return Err(strongest.call_error(&format!(
-                "{failures}/{} subtree deletions failed",
-                planned.len()
-            )));
-        }
-        Ok(())
+        strongest.batch_outcome(applied, planned.len(), staged, "subtree deletions")
     }
 }
 
@@ -646,12 +695,14 @@ async fn sort_children<T>(
 /// marks of the directories above an added node, which a climb that failed or was dropped leaves
 /// incomplete. A node staged for deletion is passed over with all below it: the commit frees it
 /// with the subtree. Links are leaves. `pending` is the caller's buffer for the directories still
-/// to walk, each with whether it is added, cleared on entry.
+/// to walk, each with whether it is added, cleared on entry. Checks `cancellation` before each
+/// directory it walks and each child it reads, and at a cancel fails with `Cancelled`.
 async fn mixed(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     item: &Planned,
     pending: &mut Vec<(NodeID, bool)>,
+    cancellation: &CancellationCheck,
 ) -> Result<bool, StateError> {
     if !item.directory {
         return Ok(false);
@@ -659,9 +710,11 @@ async fn mixed(
     pending.clear();
     pending.push((item.node_id, item.staged_add));
     while let Some((directory, added)) = pending.pop() {
+        cancellation.check()?;
         let mut children =
             StateNodeChildrenIterator::new(state.clone(), context.clone(), directory).await?;
         while let Some((child_id, child)) = children.next().await? {
+            cancellation.check()?;
             if child.is_staged_delete() {
                 continue;
             }
@@ -740,27 +793,32 @@ async fn detach_group<T: Tally>(
     }
 }
 
-/// Applies `planned` as a call does, reporting each entry's outcome.
+/// Checks and applies `planned` as a call does, with no cancel, reporting each entry's outcome.
 #[cfg(feature = "test-util")]
 pub async fn apply_plan(
     state: Arc<State>,
     context: Arc<RepositoryContext>,
     planned: Vec<Planned>,
 ) -> Result<(), DeleteError> {
-    apply(&state, &context, &planned).await.emit(&planned)
+    match check_entries(&state, &context, &planned, &CancellationCheck::default()).await {
+        Ok((found, level)) => apply(&state, &context, found, level).await,
+        Err(stopped) => stopped,
+    }
+    .emit(&planned, Ok(()))
 }
 
 /// Walks every planned subtree and removes it, counting per entry how many nodes went, and hands
 /// the outcome back for the call to report once its task has ended. The walk runs to completion
 /// whatever fails: an entry reports its own outcome, and the call reports how many entries did not
 /// finish. An entry that failed reports nothing removed, since part of its subtree is in whichever
-/// state the failure left it.
+/// state the failure left it. It has no check, and [`delete_batch`] runs it under a `no_cancel`
+/// guard.
 ///
-/// Each entry's subtree is checked first ([`check_entries`]). Then tracked nodes are staged for
-/// deletion a level at a time, top-down, each level read from the chain heads the level above read
-/// under its marks' locks, so a child added or restored meanwhile is reached, staged and counted,
-/// or refused under the lock, and the added subtrees the entries that have not failed reached are
-/// detached onto the pending queue.
+/// It starts from what [`check_entries`] found and sorted, `found` and `level`, the first level to
+/// stage. Tracked nodes are staged for deletion a level at a time, top-down, each level read from
+/// the chain heads the level above read under its marks' locks, so a child added or restored
+/// meanwhile is reached, staged and counted, or refused under the lock, and the added subtrees the
+/// entries that have not failed reached are detached onto the pending queue.
 ///
 /// No added subtree is checked again after the marks: an added directory the check did not see,
 /// added since, holds only added nodes. A tracked node stands below an added directory only where
@@ -768,53 +826,63 @@ pub async fn apply_plan(
 /// in `move_batch` (`move_node.rs`) before its plan, and a restore below an added directory in
 /// `State::restore_ordered` (lore-revision's `state/node/rewrite.rs`). This call holds the permit
 /// from before its plan to after its last change ([`delete_batch`]).
-async fn apply(
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn apply<'a>(
+    state: &'a Arc<State>,
+    context: &'a Arc<RepositoryContext>,
+    mut found: LevelFound<Applied>,
+    mut level: Vec<Tracked>,
+) -> impl Future<Output = Applied> + 'a {
+    async move {
+        while !level.is_empty() {
+            mark_level(state, context, level, &mut found).await;
+            level = std::mem::take(&mut found.next);
+        }
+
+        detach_added(
+            state,
+            context,
+            std::mem::take(&mut found.added),
+            &mut found.tally,
+        )
+        .await;
+        found.tally
+    }
+}
+
+/// Checks each entry's subtree ([`mixed`]), failing in the [`LevelFound`] it answers an entry whose
+/// subtree holds a tracked node below an added directory, or cannot be read, with nothing staged or
+/// detached, and sorts the entries left: an added root into the [`LevelFound`], a tracked one into
+/// the level answered beside it, the first to stage. Mutates nothing. A subtree is walked only
+/// while the State may hold a tracked node below an added directory
+/// ([`State::may_hold_tracked_below_added`]): unset, no subtree can be mixed, whatever the staged
+/// marks of its directories, since a move notes it before any mark, under the moves permit this
+/// call holds. Set, the walk takes every directory, so it does not rest on those marks either, and
+/// checks `cancellation` before each directory and child: at a cancel it answers every entry that
+/// has not failed as cancelled ([`Applied::cancelled`]), for the call to report with nothing
+/// applied.
+async fn check_entries(
     state: &Arc<State>,
     context: &Arc<RepositoryContext>,
     planned: &[Planned],
-) -> Applied {
+    cancellation: &CancellationCheck,
+) -> Result<(LevelFound<Applied>, Vec<Tracked>), Applied> {
     let mut found = LevelFound {
         tally: Applied::new(planned.len()),
         next: Vec::new(),
         added: Vec::new(),
     };
-    let mut level = check_entries(state, context, planned, &mut found).await;
-    while !level.is_empty() {
-        mark_level(state, context, level, &mut found).await;
-        level = std::mem::take(&mut found.next);
-    }
-
-    let LevelFound {
-        tally: mut applied,
-        added,
-        ..
-    } = found;
-    detach_added(state, context, added, &mut applied).await;
-    applied
-}
-
-/// Checks each entry's subtree ([`mixed`]), failing in `found` an entry whose subtree holds a
-/// tracked node below an added directory, or cannot be read, with nothing staged or detached, and
-/// sorts the entries left: an added root into `found`, a tracked one into the level answered, the
-/// first to stage. A subtree is walked only while the State may hold a tracked node below an added
-/// directory ([`State::may_hold_tracked_below_added`]): unset, no subtree can be mixed, whatever
-/// the staged marks of its directories, since a move notes it before any mark, under the moves
-/// permit this call holds. Set, the walk takes every directory, so it does not rest on those marks
-/// either.
-async fn check_entries(
-    state: &Arc<State>,
-    context: &Arc<RepositoryContext>,
-    planned: &[Planned],
-    found: &mut LevelFound<Applied>,
-) -> Vec<Tracked> {
     let tracked_below_added = state.may_hold_tracked_below_added();
     let mut level = Vec::new();
     let mut pending = Vec::new();
     for (entry_index, item) in planned.iter().enumerate() {
         if tracked_below_added {
-            let failure = match mixed(state, context, item, &mut pending).await {
+            let failure = match mixed(state, context, item, &mut pending, cancellation).await {
                 Ok(false) => EntryFailure::NONE,
                 Ok(true) => EntryFailure::INTERNAL,
+                Err(error) if error.is_cancelled() => return Err(found.tally.cancelled()),
                 Err(error) => EntryFailure::of(&error),
             };
             if failure.failed() {
@@ -837,7 +905,7 @@ async fn check_entries(
             });
         }
     }
-    level
+    Ok((found, level))
 }
 
 /// Remove a batch of subtrees from the revision being built.
@@ -934,12 +1002,28 @@ async fn check_entries(
 /// delete's entry fails with `INTERNAL` and changes nothing. The batch runs
 /// in a task the call waits for, so a call dropped part way still finishes its
 /// batch, and reports nothing.
+///
+/// A cancel stops the call while it waits for a commit on the handle, while it waits for the
+/// moves permit, and while it checks the entries and their subtrees. Stopped there, it removes
+/// nothing, reports every entry cancelled but one whose subtree check failed, which reports its
+/// own code, and fails with the call's error for such an entry, or `Cancelled`. From its first
+/// change it takes no cancel: it removes the whole batch, stages the moves queued on the tree,
+/// and reports as it does with no cancel. The subtrees it removes and the moves queued bound
+/// that stretch.
 pub fn delete(
     globals: LoreGlobalArgs,
     args: LoreRevisionTreeDeleteArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
     dispatch_call(globals, args, callback, delete_impl)
+}
+
+/// What the task of a batch found.
+enum Ran {
+    /// The plan, each entry's outcome, and how the staging of the moves queued on the tree ended.
+    Applied(Vec<Planned>, Applied, Result<(), StageError>),
+    /// Why it planned nothing, with the arguments it was given.
+    Unplanned(Unplanned, LoreRevisionTreeDeleteArgs),
 }
 
 /// Plan and apply one batch in a task of its own, then report what it found. Split out of the
@@ -951,7 +1035,16 @@ pub fn delete(
 /// a call dropped while its task runs leaves no subtree half deleted. Every event the batch
 /// reports, its rejection included, is emitted here after the task ends, so a dropped call
 /// reports nothing. A dropped call drops the task's `JoinHandle`, which detaches the task, as a
-/// `DetachingJoinSet` would without its several hundred instructions per call.
+/// `DetachingJoinSet` would without its several hundred instructions per call. Otherwise the call
+/// awaits the task, which is spawned under the call's context, so its cancellation reaches the
+/// task and the call's completion waits for it.
+///
+/// The task's waits for the claim and the permit give way at a cancel, and the planning and the
+/// check of each entry's subtree check for one, and the task checks once more before its first
+/// change, so a cancel that came during the last read stops it too. A cancel there applies nothing
+/// and reports every entry that has not failed cancelled. From the first change to the end of the
+/// staging the task holds a `no_cancel` guard, bounded by the subtrees the batch removes and the
+/// moves queued on the tree.
 async fn delete_batch(
     internal: Arc<RevisionTreeInternal>,
     args: LoreRevisionTreeDeleteArgs,
@@ -966,17 +1059,30 @@ async fn delete_batch(
     };
     let task = lore_spawn!(subtask!(async move {
         let context = internal.repository_context.clone();
-        let access = internal.access_shared().await;
-        let state = access.state();
-        let permit = state
-            .moves_permit()
-            .await
-            .map_err(|error| DeleteError::internal_with_context(error, "take the moves permit"))?;
-        let planned = match plan(&state, &context, args.entries.as_slice()).await {
-            Ok(planned) => planned,
-            Err(rejection) => return Ok(Err(rejection)),
+        let Ok(access) = unless_cancelled(internal.access_shared()).await else {
+            return Ok(Ran::Unplanned(Unplanned::Cancelled, args));
         };
-        let applied = apply(&state, &context, &planned).await;
+        let state = access.state();
+        let Ok(permit) = unless_cancelled(state.moves_permit()).await else {
+            return Ok(Ran::Unplanned(Unplanned::Cancelled, args));
+        };
+        let permit = permit
+            .map_err(|error| DeleteError::internal_with_context(error, "take the moves permit"))?;
+        let cancellation = CancellationCheck::current();
+        let planned = match plan(&state, &context, args.entries.as_slice(), &cancellation).await {
+            Ok(planned) => planned,
+            Err(unplanned) => return Ok(Ran::Unplanned(unplanned, args)),
+        };
+        let (found, level) = match check_entries(&state, &context, &planned, &cancellation).await {
+            Ok(checked) => checked,
+            Err(stopped) => return Ok(Ran::Applied(planned, stopped, Ok(()))),
+        };
+        if cancellation.check().is_err() {
+            return Ok(Ran::Applied(planned, found.tally.cancelled(), Ok(())));
+        }
+        drop(cancellation);
+        let applying = no_cancel();
+        let applied = apply(&state, &context, found, level).await;
         let drained = if state.holds_promoted_moves() {
             Box::pin(lore_revision::file::stage::stage_promoted_moves_of_call(
                 &context,
@@ -988,23 +1094,15 @@ async fn delete_batch(
         } else {
             Ok(())
         };
+        drop(applying);
         drop(permit);
         drop(access);
         drop(guard);
-        Ok::<_, DeleteError>(Ok((planned, applied, drained)))
+        Ok::<_, DeleteError>(Ran::Applied(planned, applied, drained))
     }));
-    let found = task.await.internal("run the delete's task")??;
-    match found {
-        Ok((planned, applied, drained)) => {
-            applied.emit(&planned)?;
-            drained.map_err(|error| {
-                DeleteError::internal_with_context(
-                    error,
-                    "stage the moves of directories the deletions were in",
-                )
-            })
-        }
-        Err(rejection) => Err(rejection.emit()),
+    match task.await.internal("run the delete's task")?? {
+        Ran::Applied(planned, applied, drained) => applied.emit(&planned, drained),
+        Ran::Unplanned(unplanned, args) => Err(unplanned.emit(args.entries.as_slice())),
     }
 }
 
@@ -1014,7 +1112,7 @@ async fn delete_impl(
     callback: LoreEventCallback,
 ) -> i32 {
     let handle = args.handle;
-    revision_tree_call(
+    armed(revision_tree_call(
         globals,
         callback,
         handle,
@@ -1029,6 +1127,6 @@ async fn delete_impl(
             emit_batch_complete(call_id, LoreErrorCode::of(&result));
             result
         },
-    )
+    ))
     .await
 }

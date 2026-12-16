@@ -16156,7 +16156,21 @@ void lore_revision_tree_add_async(const struct lore_global_args_t *globals,
 // `LORE_ERROR_CODE_SLOW_DOWN` instead, which a caller can retry. The batch reports
 // `LORE_ERROR_CODE_SLOW_DOWN` where every failed entry did.
 //
-// This call does not take a cancel yet.
+// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+// while it waits for the handle's moves permit, which another `lore_revision_tree_delete` or a
+// `lore_revision_tree_move` holds for its batch, a `lore_revision_tree_add` while it restores a
+// node below an added directory, and an add or a `lore_revision_tree_modify` while it stages
+// moves, and while it checks the entries and their subtrees. Stopped there, the call removes
+// nothing and reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_REVISION_TREE_DELETE_COMPLETE`, an entry whose subtree check had failed with that
+// failure's code. The batch and the call report the code they report for an entry that failed
+// otherwise where one did, and `LORE_ERROR_CODE_CANCELLED` otherwise. Once it starts to remove,
+// the call takes no cancel: it removes the whole batch, stages the moves of directories moved on
+// the handle that the climbs of this call or another queued, and every entry, the batch and the
+// call report what they report with no cancel. The subtrees the batch removes and those moves
+// bound the time from the cancel to `LORE_EVENT_COMPLETE`. The handle stays usable, and apart from
+// content its reads fetch from the remote into the local store, the call changes nothing on disk.
+// To finish a cancelled batch, a caller makes the call again.
 //
 // A node the loaded revision holds is **staged** for deletion and stays in the
 // tree: it keeps its name and its place among its siblings, still lists through
@@ -16203,7 +16217,21 @@ int32_t lore_revision_tree_delete(const struct lore_global_args_t *globals,
 
 // Remove a batch of subtrees from a loaded revision tree (async variant).
 //
-// This call does not take a cancel yet.
+// A cancel stops the call while it waits for a `lore_revision_tree_commit` on the handle to end,
+// while it waits for the handle's moves permit, which another `lore_revision_tree_delete` or a
+// `lore_revision_tree_move` holds for its batch, a `lore_revision_tree_add` while it restores a
+// node below an added directory, and an add or a `lore_revision_tree_modify` while it stages
+// moves, and while it checks the entries and their subtrees. Stopped there, the call removes
+// nothing and reports each entry with `LORE_ERROR_CODE_CANCELLED` on its
+// `LORE_EVENT_REVISION_TREE_DELETE_COMPLETE`, an entry whose subtree check had failed with that
+// failure's code. The batch and the call report the code they report for an entry that failed
+// otherwise where one did, and `LORE_ERROR_CODE_CANCELLED` otherwise. Once it starts to remove,
+// the call takes no cancel: it removes the whole batch, stages the moves of directories moved on
+// the handle that the climbs of this call or another queued, and every entry, the batch and the
+// call report what they report with no cancel. The subtrees the batch removes and those moves
+// bound the time from the cancel to `LORE_EVENT_COMPLETE`. The handle stays usable, and apart from
+// content its reads fetch from the remote into the local store, the call changes nothing on disk.
+// To finish a cancelled batch, a caller makes the call again.
 void lore_revision_tree_delete_async(const struct lore_global_args_t *globals,
                                      const struct lore_revision_tree_delete_args_t *args,
                                      struct lore_event_callback_config_t callback);
