@@ -1885,7 +1885,8 @@ async fn tree_spelled_path(
 /// keeps. The case option so applies before it is known whether the path below the directory is
 /// held. Only the settling holds the record's merge lock, and it is skipped where another walk
 /// recorded the directory meanwhile, so the walks of a stage settle a directory once and list in
-/// parallel.
+/// parallel. A walk that reads the recorded listing another walk's settling left takes that
+/// settling ([`util::fs::ResolvedPrefixes::record_directory_spelling`]).
 async fn recorded_directory_spelling(
     operation: &InstanceOperationImpl,
     checked: &util::fs::ResolvedPrefixes,
@@ -1905,8 +1906,7 @@ async fn recorded_directory_spelling(
     }
     let spellings = listed_directory_spellings(operation, checked, parent, name).await?;
     if let Some(spelling) = held_spelling(&spellings, name, given) {
-        checked.record_directory_spelling(directory, spelling.clone());
-        return Ok(spelling);
+        return Ok(checked.record_directory_spelling(directory, spelling));
     }
     let _merging = checked.merging().await;
     if let Some(spelling) = recorded() {

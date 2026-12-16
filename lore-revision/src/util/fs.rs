@@ -201,7 +201,22 @@ struct Respellings {
     listings: std::collections::HashMap<String, Vec<(u64, String)>>,
 }
 
+impl Respellings {
+    /// [`ResolvedPrefixes::record_settled`], under the lock the caller holds.
+    fn settle_listing(&mut self, parent: &str, fold: u64, settled: &str) {
+        let Some(listing) = self.listings.get_mut(parent) else {
+            return;
+        };
+        listing.retain(|(listed, name)| *listed != fold || name == settled);
+        let at = listing.partition_point(|(listed, _)| *listed < fold);
+        if listing.get(at).is_none_or(|(listed, _)| *listed != fold) {
+            listing.insert(at, (fold, settled.to_owned()));
+        }
+    }
+}
+
 /// What a directory on the way to a missing tracked path resolved to on disk.
+#[lore_macro::test_pub]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DirectorySpelling {
     /// Held under the spelling the tree gives it, and under no other.
@@ -250,36 +265,55 @@ impl ResolvedPrefixes {
 
     /// What the directory at `path`, as the tree spells it, resolved to on disk, where the stage
     /// has resolved it ([`Self::record_directory_spelling`]).
+    #[lore_macro::test_pub]
     pub(crate) fn directory_spelling(&self, path: &str) -> Option<DirectorySpelling> {
         self.respellings.lock().directories.get(path).cloned()
     }
 
-    /// Records what the directory at `path`, as the tree spells it, resolved to on disk.
-    pub(crate) fn record_directory_spelling(&self, path: &str, spelling: DirectorySpelling) {
-        self.respellings
-            .lock()
+    /// Records what the directory at `path`, as the tree spells it, was read to resolve to on disk
+    /// without the case option, unless the stage settled it meanwhile
+    /// ([`Self::record_settled_directory`]): a listing read after the settling holds the one
+    /// spelling the settling left, which is no reason to undo it. Answers what is then recorded.
+    #[lore_macro::test_pub]
+    pub(crate) fn record_directory_spelling(
+        &self,
+        path: &str,
+        spelling: DirectorySpelling,
+    ) -> DirectorySpelling {
+        let mut respellings = self.respellings.lock();
+        if let Some(settled @ DirectorySpelling::Settled(_)) = respellings.directories.get(path) {
+            return settled.clone();
+        }
+        respellings
             .directories
-            .insert(path.to_owned(), spelling);
+            .insert(path.to_owned(), spelling.clone());
+        spelling
     }
 
     /// Records that the directory at `directory`, as the tree spells it, settled under the case
     /// option at `settled`, its path on disk ([`DirectorySpelling::Settled`]), every other spelling
     /// of its name dropped from the listing recorded for its parent ([`Self::record_settled`]).
-    /// Answers what it recorded.
+    /// Both are recorded under one lock, so no walk reads the recorded listing the settling left
+    /// without the settling. Answers what it recorded.
+    #[lore_macro::test_pub]
     pub(crate) fn record_settled_directory(
         &self,
         directory: &str,
         settled: &str,
     ) -> DirectorySpelling {
         let (parent, name) = settled.rsplit_once('/').unwrap_or(("", settled));
-        self.record_settled(parent, crate::hash::hash_string(name), name);
         let spelling = DirectorySpelling::Settled(settled.to_owned());
-        self.record_directory_spelling(directory, spelling.clone());
+        let mut respellings = self.respellings.lock();
+        respellings.settle_listing(parent, crate::hash::hash_string(name), name);
+        respellings
+            .directories
+            .insert(directory.to_owned(), spelling.clone());
         spelling
     }
 
     /// The spellings of the directory name folding to `fold` the directory at `parent` on disk
     /// holds, where the stage has read it ([`Self::record_listing`]).
+    #[lore_macro::test_pub]
     pub(crate) fn listed_spellings(&self, parent: &str, fold: u64) -> Option<Vec<String>> {
         let respellings = self.respellings.lock();
         let listing = respellings.listings.get(parent)?;
@@ -296,6 +330,7 @@ impl ResolvedPrefixes {
     /// Records `listing`, the names of the directories the directory at `parent` on disk holds,
     /// with their folds, where no listing of `parent` is recorded yet; a listing recorded first is
     /// kept.
+    #[lore_macro::test_pub]
     pub(crate) fn record_listing(&self, parent: &str, mut listing: Vec<(u64, String)>) {
         listing.sort_unstable_by_key(|(fold, _)| *fold);
         self.respellings
@@ -308,15 +343,9 @@ impl ResolvedPrefixes {
     /// Leaves `settled` the one spelling of the directory name folding to `fold` in the listing
     /// recorded for `parent`, once every other was merged into it or renamed to it.
     pub(crate) fn record_settled(&self, parent: &str, fold: u64, settled: &str) {
-        let mut respellings = self.respellings.lock();
-        let Some(listing) = respellings.listings.get_mut(parent) else {
-            return;
-        };
-        listing.retain(|(listed, name)| *listed != fold || name == settled);
-        let at = listing.partition_point(|(listed, _)| *listed < fold);
-        if listing.get(at).is_none_or(|(listed, _)| *listed != fold) {
-            listing.insert(at, (fold, settled.to_owned()));
-        }
+        self.respellings
+            .lock()
+            .settle_listing(parent, fold, settled);
     }
 
     /// Whether the stage has settled every directory on the way to `path` that a lookup for
