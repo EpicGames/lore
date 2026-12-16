@@ -331,9 +331,11 @@ fn severity(err: &StorageError) -> u8 {
 /// item that did not start, bound by reference to `$unstarted`, as it joins the items, and after
 /// the join for those it never spawned. `$cancelled` sends the item's terminal event with
 /// [`unstarted_item`] as its error, and returns the outcome it sent. The call fails with
-/// `Cancelled` ([`ItemOutcomes::into_call_result`]). An item may also stop at a check of its own,
-/// between two store reads or writes, as the write or read of a file larger than one fragment does
-/// between its fragments: it then reports `Cancelled`, which makes the call fail with `Cancelled`
+/// `Cancelled` ([`ItemOutcomes::into_call_result`]). No check of the call lies inside an item. An
+/// item may stop at a check or a wait of its own that gives way to the cancel, between two store
+/// reads or writes and never part way through one, as the write or read of a file larger than one
+/// fragment does between its fragments, and as an obliterate does in its wait to send its request
+/// to the remote again: it then reports `Cancelled`, which makes the call fail with `Cancelled`
 /// too.
 ///
 /// A macro rather than a function because `ObservedTask` records `Location::caller()` and the server

@@ -688,18 +688,6 @@ impl GRPCConnection {
         self.reconnect_waiting::<ToItsEnd>(reconnect_id).await
     }
 
-    /// [`Self::reconnect`], giving up the wait for the reconnect permit and the wait between two
-    /// attempts at a cancel of the current call, with `Cancelled`, whether the request that lost
-    /// the channel changes the remote or not. A connect attempt in flight runs to its end first,
-    /// up to [`CONNECT_ATTEMPT_TIMEOUT`], and where it connects, answers its channel, on which the
-    /// caller sends its request again.
-    pub async fn reconnect_unless_cancelled(
-        &self,
-        reconnect_id: u32,
-    ) -> Result<Channel, ProtocolError> {
-        self.reconnect_waiting::<GivingWay>(reconnect_id).await
-    }
-
     /// [`Self::reconnect`], with its wait for the reconnect permit and its waits between attempts
     /// made as `W` makes them.
     async fn reconnect_waiting<W: ReconnectWait>(
@@ -773,8 +761,8 @@ impl GRPCConnection {
     }
 }
 
-/// How [`GRPCConnection::reconnect`] and [`GRPCConnection::reconnect_unless_cancelled`] wait for
-/// the reconnect permit and between attempts, the waits of a reconnect that hold nothing part way.
+/// How [`GRPCConnection::reconnect_waiting`] waits for the reconnect permit and between attempts,
+/// the waits of a reconnect that hold nothing part way.
 trait ReconnectWait {
     /// `wait`, run as the reconnect waits.
     #[cfg_attr(feature = "test-util", track_caller)]
@@ -793,7 +781,9 @@ impl ReconnectWait for ToItsEnd {
     }
 }
 
-/// A reconnect wait that gives way to a cancel of the current call, as [`unless_cancelled`] does.
+/// A reconnect wait that gives way to a cancel of the current call, as [`unless_cancelled`] does,
+/// with `Cancelled`. A connect attempt in flight runs to its end first, up to
+/// [`CONNECT_ATTEMPT_TIMEOUT`], and where it connects, the reconnect answers its channel.
 struct GivingWay;
 
 impl ReconnectWait for GivingWay {
@@ -1327,12 +1317,13 @@ struct GRPCAdmin {
 }
 
 impl GRPCAdmin {
-    /// Rebuilds the client as [`rebuild_client`] does.
+    /// Rebuilds the client as [`rebuild_client`] does, with a reconnect that runs to its end: the
+    /// request that lost the channel changes the remote, which may have applied it.
     fn reconnect(
         &self,
         reconnect_id: u32,
     ) -> impl Future<Output = Result<(), ProtocolError>> + Send + '_ {
-        rebuild_client(
+        rebuild_client::<ToItsEnd, _, _>(
             &self.connection,
             reconnect_id,
             &self.client,
@@ -1428,18 +1419,17 @@ where
     Err(E::from(ProtocolError::from(lore_base::error::Disconnected)))
 }
 
-/// Reconnects `connection` from epoch `reconnect_id` as
-/// [`GRPCConnection::reconnect_unless_cancelled`] does, then, holding the write lock on `client`,
-/// stores `build` of the new channel and the authorization `authorize` makes. Once the reconnect
-/// answers, the rebuild runs to its end.
-async fn rebuild_client<C, A: Future<Output = GRPCAuthRef>>(
+/// Reconnects `connection` from epoch `reconnect_id` with its waits made as `W` makes them, then,
+/// holding the write lock on `client`, stores `build` of the new channel and the authorization
+/// `authorize` makes. Once the reconnect answers, the rebuild runs to its end.
+async fn rebuild_client<W: ReconnectWait, C, A: Future<Output = GRPCAuthRef>>(
     connection: &GRPCConnection,
     reconnect_id: u32,
     client: &RwLock<C>,
     authorize: impl FnOnce() -> A,
     build: impl FnOnce(Channel, GRPCAuthRef) -> C,
 ) -> Result<(), ProtocolError> {
-    let channel = connection.reconnect_unless_cancelled(reconnect_id).await?;
+    let channel = connection.reconnect_waiting::<W>(reconnect_id).await?;
     let mut lock = client.write().await;
     *lock = build(channel, authorize().await);
     Ok(())
@@ -1695,12 +1685,13 @@ struct GRPCRevision {
 }
 
 impl GRPCRevision {
-    /// Rebuilds the client as [`rebuild_client`] does.
+    /// Rebuilds the client as [`rebuild_client`] does, with a reconnect whose waits give way to a
+    /// cancel of the current call.
     fn reconnect(
         &self,
         reconnect_id: u32,
     ) -> impl Future<Output = Result<(), ProtocolError>> + Send + '_ {
-        rebuild_client(
+        rebuild_client::<GivingWay, _, _>(
             &self.connection,
             reconnect_id,
             &self.client,
@@ -1876,12 +1867,13 @@ struct GRPCRepository {
 }
 
 impl GRPCRepository {
-    /// Rebuilds the client as [`rebuild_client`] does.
+    /// Rebuilds the client as [`rebuild_client`] does, with a reconnect whose waits give way to a
+    /// cancel of the current call.
     fn reconnect(
         &self,
         reconnect_id: u32,
     ) -> impl Future<Output = Result<(), ProtocolError>> + Send + '_ {
-        rebuild_client(
+        rebuild_client::<GivingWay, _, _>(
             &self.connection,
             reconnect_id,
             &self.client,
@@ -2195,12 +2187,13 @@ struct GRPCLock {
 }
 
 impl GRPCLock {
-    /// Rebuilds the client as [`rebuild_client`] does.
+    /// Rebuilds the client as [`rebuild_client`] does, with a reconnect whose waits give way to a
+    /// cancel of the current call.
     fn reconnect(
         &self,
         reconnect_id: u32,
     ) -> impl Future<Output = Result<(), ProtocolError>> + Send + '_ {
-        rebuild_client(
+        rebuild_client::<GivingWay, _, _>(
             &self.connection,
             reconnect_id,
             &self.client,

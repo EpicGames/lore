@@ -73,27 +73,28 @@ fn item_terminal(event: &LoreEvent) -> Option<(u64, i32)> {
 }
 
 /// Asserts that `event`, where it is the terminal event of an obliterate item reported cancelled,
-/// one its call did not start, reports the item's local leg failed and its remote leg skipped.
-fn assert_unstarted_obliterate_legs(event: &LoreEvent) {
+/// reports the item's local leg failed and its remote leg skipped where its call did not start it,
+/// and its local leg obliterated and its remote leg not where a cancel stopped its remote leg.
+fn assert_cancelled_obliterate_legs(event: &LoreEvent) {
     if let LoreEvent::StorageObliterateItemComplete(data) = event
         && data.error.error_code == Cancelled.ffi_code()
     {
-        assert_eq!(
-            (
-                data.local_success,
-                data.local_skipped,
-                data.remote_success,
-                data.remote_skipped
-            ),
-            (0, 0, 0, 1),
-            "an unstarted obliterate item reports its local leg failed and its remote leg skipped"
+        let legs = (
+            data.local_success,
+            data.local_skipped,
+            data.remote_success,
+            data.remote_skipped,
+        );
+        assert!(
+            legs == (0, 0, 0, 1) || legs == (1, 0, 0, 0),
+            "a cancelled obliterate item reports itself unstarted or stopped on the remote: {legs:?}"
         );
     }
 }
 
 /// The id and code of each item's terminal event in `events`, by id, asserting that each item has
-/// one, that every one comes before `COMPLETE`, and that each unstarted obliterate item reports its
-/// legs as [`assert_unstarted_obliterate_legs`] checks.
+/// one, that every one comes before `COMPLETE`, and that each cancelled obliterate item reports its
+/// legs as [`assert_cancelled_obliterate_legs`] checks.
 fn item_codes(events: &Recorded) -> Vec<(u64, i32)> {
     let events = events.lock().unwrap();
     let complete = events
@@ -106,7 +107,7 @@ fn item_codes(events: &Recorded) -> Vec<(u64, i32)> {
             .all(|event| item_terminal(event).is_none()),
         "every item is reported before COMPLETE"
     );
-    events.iter().for_each(assert_unstarted_obliterate_legs);
+    events.iter().for_each(assert_cancelled_obliterate_legs);
     let mut terminals: Vec<(u64, i32)> = events.iter().filter_map(item_terminal).collect();
     terminals.sort_unstable();
     let ids: Vec<u64> = terminals.iter().map(|(id, _)| *id).collect();
@@ -742,28 +743,51 @@ async fn the_sweep_stops_an_upload_before_each_of_its_items() {
     crate::revision_graph::support::close_handle(handle).await;
 }
 
+/// The obliterate under `globals` on `handle` of an item for each of `addresses`, numbered from 1.
+fn obliterate_addresses(
+    globals: LoreGlobalArgs,
+    handle: LoreStore,
+    addresses: &[Address],
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> + use<> {
+    use lore::storage::obliterate::*;
+    let items = (1..)
+        .zip(addresses)
+        .map(|(id, address)| LoreStorageObliterateItem {
+            id,
+            partition: Partition::from(PARTITION_BYTES),
+            address: *address,
+        })
+        .collect();
+    obliterate(
+        globals,
+        LoreStorageObliterateArgs {
+            handle,
+            items: LoreArray::from_vec(items),
+        },
+        callback,
+    )
+}
+
+/// The globals of a call at `root` that reaches the remote, carrying `token`.
+fn online_globals(root: &Path, token: u32) -> LoreGlobalArgs {
+    LoreGlobalArgs {
+        offline: 0,
+        ..globals_with_token(root, token)
+    }
+}
+
 /// An address obliterated already is obliterated again with success, so every run succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_sweep_stops_an_obliterate_before_each_of_its_items() {
-    use lore::storage::obliterate::*;
     let (root, handle) = handle_on_an_instance("lore-check-sweep-storage-obliterate-").await;
     let addresses = stored(root.path(), handle, &CONTENTS).await;
     let swept = SweptBatch {
         call: |token, callback| {
-            let items = (1..)
-                .zip(&addresses)
-                .map(|(id, address)| LoreStorageObliterateItem {
-                    id,
-                    partition: Partition::from(PARTITION_BYTES),
-                    address: *address,
-                })
-                .collect();
-            obliterate(
+            obliterate_addresses(
                 globals_with_token(root.path(), token),
-                LoreStorageObliterateArgs {
-                    handle,
-                    items: LoreArray::from_vec(items),
-                },
+                handle,
+                &addresses,
                 callback,
             )
         },
@@ -1143,10 +1167,30 @@ fn a_put_whose_token_is_cancelled_before_it_starts_reports_no_item() {
     lore::storage::handle::unregister(handle);
 }
 
-/// An admin server that answers its first obliterate with `RESOURCE_EXHAUSTED` and every later one
-/// with success, counting the obliterates it answers.
+/// What a [`ThrottlingAdmin`] has answered: how many obliterates, and the addresses it has asked to
+/// slow down since it was last reset.
+#[derive(Default)]
+struct Throttled {
+    answered: std::sync::atomic::AtomicUsize,
+    addresses: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl Throttled {
+    /// How many obliterates the server has answered.
+    fn answered(&self) -> usize {
+        self.answered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Makes the server ask the next obliterate of each address to slow down again.
+    fn reset(&self) {
+        self.addresses.lock().unwrap().clear();
+    }
+}
+
+/// An admin server that answers the first obliterate of each address since its last reset with
+/// `RESOURCE_EXHAUSTED` and every later one with success.
 struct ThrottlingAdmin {
-    answered: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    throttled: std::sync::Arc<Throttled>,
 }
 
 #[tonic::async_trait]
@@ -1160,15 +1204,16 @@ impl lore_proto::AdminService for ThrottlingAdmin {
 
     async fn obliterate(
         &self,
-        _: tonic::Request<lore_proto::ObliterateRequest>,
+        request: tonic::Request<lore_proto::ObliterateRequest>,
     ) -> Result<tonic::Response<lore_proto::ObliterateResponse>, tonic::Status> {
-        match self
+        self.throttled
             .answered
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        {
-            0 => Err(tonic::Status::resource_exhausted("slow down")),
-            _ => Ok(tonic::Response::new(lore_proto::ObliterateResponse {})),
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let address = format!("{:?}", request.get_ref().address);
+        if self.throttled.addresses.lock().unwrap().insert(address) {
+            return Err(tonic::Status::resource_exhausted("slow down"));
         }
+        Ok(tonic::Response::new(lore_proto::ObliterateResponse {}))
     }
 }
 
@@ -1260,15 +1305,15 @@ impl lore_transport::Protocol for Serving {
 }
 
 /// The URL of a remote serving a [`ThrottlingAdmin`] on a loopback listener for the rest of the
-/// test, under a scheme of its own, and the server's count of answered obliterates.
-async fn throttling_admin_remote() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+/// test, under a scheme of its own, and what the server has answered.
+async fn throttling_admin_remote() -> (String, std::sync::Arc<Throttled>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a loopback listener");
     let address = listener.local_addr().expect("the listener's address");
-    let answered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let throttled = std::sync::Arc::new(Throttled::default());
     let server = lore_proto::AdminServiceServer::new(ThrottlingAdmin {
-        answered: answered.clone(),
+        throttled: throttled.clone(),
     });
     lore_base::lore_spawn!(
         tonic::transport::Server::builder()
@@ -1293,57 +1338,77 @@ async fn throttling_admin_remote() -> (String, std::sync::Arc<std::sync::atomic:
             admin: Some(admin),
             ..Serving::default()
         }));
-    (format!("{scheme}://remote.invalid"), answered)
+    (format!("{scheme}://remote.invalid"), throttled)
 }
 
-/// The remote leg of an obliterate item takes no cancel: stopped at its second check or wait, after
-/// the one before its item, while the remote asked it to slow down, the item sends its obliterate
-/// again and succeeds on the remote, and the call, which had started its one item, reports its own
-/// status.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_obliterate_item_waiting_to_send_again_to_the_remote_runs_to_its_end_at_a_cancel() {
-    use lore::storage::obliterate::*;
-    let root = TempDir::new("lore-check-sweep-storage-obliterate-remote-");
+/// An instance at a new directory of `prefix`, with a storage handle open on it and on a remote
+/// serving a [`ThrottlingAdmin`], and what the server has answered.
+async fn handle_on_a_throttling_remote(
+    prefix: &str,
+) -> (TempDir, LoreStore, std::sync::Arc<Throttled>) {
+    let root = TempDir::new(prefix);
     crate::call::new_local_repository(root.path()).await;
-    let (url, answered) = throttling_admin_remote().await;
+    let (url, throttled) = throttling_admin_remote().await;
     let handle = open_handle_on_remote(root.path(), &url).await;
+    (root, handle, throttled)
+}
 
-    let call = |token: u32, callback: LoreEventCallback| {
-        obliterate(
-            LoreGlobalArgs {
-                offline: 0,
-                ..globals_with_token(root.path(), token)
-            },
-            LoreStorageObliterateArgs {
-                handle,
-                items: LoreArray::from_vec(vec![LoreStorageObliterateItem {
-                    id: 1,
-                    partition: Partition::from(PARTITION_BYTES),
-                    address: Address {
-                        hash: lore_storage::hash_slice(b"obliterated on the remote"),
-                        context: Context::default(),
-                    },
-                }]),
-            },
-            callback,
-        )
-    };
-    let legs = |events: &Recorded| {
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .find_map(|event| match event {
-                LoreEvent::StorageObliterateItemComplete(data) => Some((
-                    data.error.error_code,
-                    data.local_success,
-                    data.remote_success,
-                )),
-                _ => None,
-            })
-            .expect("the item is reported")
-    };
+/// The code, `local_success` and `remote_success` of the obliterate item `events` report.
+fn obliterate_legs(events: &Recorded) -> (i32, u8, u8) {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            LoreEvent::StorageObliterateItemComplete(data) => Some((
+                data.error.error_code,
+                data.local_success,
+                data.remote_success,
+            )),
+            _ => None,
+        })
+        .expect("the item is reported")
+}
 
+/// The number of entries with a context that the obliterate module adds to the trace of the item's
+/// completion.
+fn obliterate_trace_contexts(events: &Recorded) -> usize {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            LoreEvent::StorageObliterateItemComplete(data) => Some(
+                data.error
+                    .trace_locations
+                    .as_slice()
+                    .iter()
+                    .filter(|location| {
+                        location.file.as_str().replace('\\', "/")
+                            == "lore/src/storage/obliterate.rs"
+                            && !location.context.as_str().is_empty()
+                    })
+                    .count(),
+            ),
+            _ => None,
+        })
+        .expect("the item is reported")
+}
+
+/// An address no store holds, which an obliterate on the remote obliterates there.
+fn remote_address() -> Address {
+    Address {
+        hash: lore_storage::hash_slice(b"obliterated on the remote"),
+        context: Context::default(),
+    }
+}
+
+/// Runs `call` with a new token, stopped at its second check or wait, after the one before its
+/// item, and returns its status and events, asserting that the stop is in the gRPC client's wait
+/// to send the request again after the remote asked it to slow down.
+async fn stopped_in_the_wait_to_send_again<Fut: Future<Output = i32>>(
+    call: impl FnOnce(u32, LoreEventCallback) -> Fut,
+) -> (i32, Recorded) {
     let token = lore::cancel::create();
     let within = lore::cancel::find(token).expect("the token exists");
     let sweep = start_sweep(&within, 2);
@@ -1357,18 +1422,131 @@ async fn an_obliterate_item_waiting_to_send_again_to_the_remote_runs_to_its_end_
             .is_some_and(|site| site.file().replace('\\', "/") == "lore-transport/src/grpc/mod.rs"),
         "the cancel lands while the item waits to send its obliterate again"
     );
-    assert_eq!(status, 0, "the call started its every item");
-    assert_completed_once(&events, 0);
+    (status, events)
+}
+
+/// Stopped while the remote asked it to slow down, an obliterate item reports itself cancelled with
+/// its local leg obliterated and its remote leg not, and sends no request again. The handle stays
+/// usable: a put, a get and a flush succeed, and a later obliterate of the address succeeds on the
+/// remote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_obliterate_item_waiting_to_send_again_to_the_remote_reports_the_cancel() {
+    let (root, handle, throttled) =
+        handle_on_a_throttling_remote("lore-check-sweep-storage-obliterate-remote-").await;
+
+    let (status, events) = stopped_in_the_wait_to_send_again(|token, callback| {
+        obliterate_addresses(
+            online_globals(root.path(), token),
+            handle,
+            &[remote_address()],
+            callback,
+        )
+    })
+    .await;
+
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
     assert_eq!(
-        legs(&events),
-        (0, 1, 1),
-        "the remote obliterates the address"
+        obliterate_legs(&events),
+        (Cancelled.ffi_code(), 1, 0),
+        "the item reports the cancel of its remote leg"
     );
     assert_eq!(
-        answered.load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "the item sends its obliterate again"
+        obliterate_trace_contexts(&events),
+        0,
+        "the cancel carries no local failure"
     );
+    assert_eq!(throttled.answered(), 1, "the item sends no request again");
+    carry_on(root.path(), handle, 2).await;
+    let (events, callback) = recording_callback();
+    let status = obliterate_addresses(
+        online_globals(root.path(), 0),
+        handle,
+        &[remote_address()],
+        callback,
+    )
+    .await;
+    assert_eq!(status, 0, "a later obliterate");
+    assert_eq!(obliterate_legs(&events), (0, 1, 1));
+    assert_eq!(throttled.answered(), 2);
+    crate::revision_graph::support::close_handle(handle).await;
+}
+
+/// An obliterate item whose local leg fails while a cancel stops its remote leg reports the cancel,
+/// with the local failure on its trace, and its call completes cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_obliterate_item_whose_local_leg_fails_reports_the_cancel_of_its_remote_leg() {
+    use lore_storage::test_util::HookedImmutableStore;
+    use lore_storage::test_util::ImmutableCall;
+    let (root, handle, throttled) =
+        handle_on_a_throttling_remote("lore-check-sweep-storage-obliterate-failing-").await;
+    let store = lore::storage::handle::lookup(handle).expect("the handle is open");
+    let failing = HookedImmutableStore::wrap(store.immutable.clone(), |call, _, _| {
+        if call == ImmutableCall::Obliterate {
+            return Err(lore_storage::StoreError::internal(
+                "the test fails the local obliterate",
+            ));
+        }
+        Ok(())
+    });
+    let failing = lore::storage::handle::register(std::sync::Arc::new(
+        crate::revision_graph::support::with_stores(&store, failing, store.mutable.clone()),
+    ));
+
+    let (status, events) = stopped_in_the_wait_to_send_again(|token, callback| {
+        obliterate_addresses(
+            online_globals(root.path(), token),
+            failing,
+            &[remote_address()],
+            callback,
+        )
+    })
+    .await;
+
+    assert_eq!(status, Cancelled.ffi_code());
+    assert_completed_once(&events, status);
+    assert_eq!(
+        obliterate_legs(&events),
+        (Cancelled.ffi_code(), 0, 0),
+        "the item reports the cancel of its remote leg over the failure of its local leg"
+    );
+    assert_eq!(
+        obliterate_trace_contexts(&events),
+        1,
+        "the cancel carries the failure of the local leg on its trace"
+    );
+    assert_eq!(throttled.answered(), 1);
+    lore::storage::handle::unregister(failing);
+    crate::revision_graph::support::close_handle(handle).await;
+}
+
+/// The sweep of an obliterate on a handle with a remote that asks the first obliterate of each
+/// address to slow down: each item checks before it is spawned and as its task first runs, and
+/// waits to send its request again. Stopped at each, the call reports every item once, those it
+/// did not start or stopped in that wait cancelled, and the handle stays usable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_an_obliterate_on_a_remote_before_each_item_and_in_each_wait_to_send_again()
+{
+    let (root, handle, throttled) =
+        handle_on_a_throttling_remote("lore-check-sweep-storage-obliterate-sweep-").await;
+    let addresses = stored(root.path(), handle, &CONTENTS).await;
+    let swept = SweptBatch {
+        call: |token, callback| {
+            throttled.reset();
+            obliterate_addresses(
+                online_globals(root.path(), token),
+                handle,
+                &addresses,
+                callback,
+            )
+        },
+        checks: [
+            spawned_checks("lore/src/storage/obliterate.rs"),
+            vec![("lore-transport/src/grpc/mod.rs", ITEMS as usize)],
+        ]
+        .concat(),
+    };
+    sweep_batch(root.path(), handle, swept).await;
     crate::revision_graph::support::close_handle(handle).await;
 }
 

@@ -16,6 +16,7 @@ use tonic::Status;
 use tonic::service::Routes;
 use tower::ServiceBuilder;
 
+mod admin_client;
 mod environment_client;
 mod repository_client;
 mod revision_client;

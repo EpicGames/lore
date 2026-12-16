@@ -8282,14 +8282,19 @@ pub type LoreStorageObliterateArgs = crate::storage::obliterate::LoreStorageObli
 
 /// Delete one or more `(partition, address)` entries from the store.
 ///
-/// A cancel stops the call before the next item it would start. The call then starts no more items,
-/// waits for the items it started, which run to their end and report their own results, reports
-/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
-/// `LORE_EVENT_STORAGE_OBLITERATE_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A
-/// call that had started every item reports its own status. The items in flight bound the time from
-/// the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the
-/// items it started. While any item waits for the remote, the call takes no cancel, so the items
-/// that start meanwhile also run to their end.
+/// A cancel stops the call before the next item it would start, and stops an item that waits to
+/// send its request to the remote again after the remote asked it to slow down. The call then
+/// starts no more items and waits for the items it started. Each item it started runs its local
+/// side to its end, as without a cancel, and reports it in `local_success` and `local_skipped`. An
+/// item stopped in that wait reports `LORE_ERROR_CODE_CANCELLED` and `remote_success` 0 on its
+/// `LORE_EVENT_STORAGE_OBLITERATE_ITEM_COMPLETE`, and leaves the address on the remote as the
+/// remote held it, unless the item sent its request again after the connection to the remote was
+/// lost, where the remote may have applied the request it sent first. Each item the call did not
+/// start reports `LORE_ERROR_CODE_CANCELLED` and did nothing. Every other item runs to its end and
+/// reports its own result. The call completes with `LORE_ERROR_CODE_CANCELLED`, or with its own
+/// status where it ran every item to its end. A reconnect to the remote runs to its end. The items
+/// in flight, with their requests to the remote and the reconnects under way, bound the time from
+/// the cancel to `LORE_EVENT_COMPLETE`.
 ///
 /// Idempotent on absent items; emits one `OBLITERATE_ITEM_COMPLETE` event
 /// per item carrying `local_success` / `remote_success` / `error_code`.
@@ -8304,14 +8309,19 @@ pub extern "C" fn lore_storage_obliterate(
 
 /// Delete content (async variant).
 ///
-/// A cancel stops the call before the next item it would start. The call then starts no more items,
-/// waits for the items it started, which run to their end and report their own results, reports
-/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
-/// `LORE_EVENT_STORAGE_OBLITERATE_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A
-/// call that had started every item reports its own status. The items in flight bound the time from
-/// the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the
-/// items it started. While any item waits for the remote, the call takes no cancel, so the items
-/// that start meanwhile also run to their end.
+/// A cancel stops the call before the next item it would start, and stops an item that waits to
+/// send its request to the remote again after the remote asked it to slow down. The call then
+/// starts no more items and waits for the items it started. Each item it started runs its local
+/// side to its end, as without a cancel, and reports it in `local_success` and `local_skipped`. An
+/// item stopped in that wait reports `LORE_ERROR_CODE_CANCELLED` and `remote_success` 0 on its
+/// `LORE_EVENT_STORAGE_OBLITERATE_ITEM_COMPLETE`, and leaves the address on the remote as the
+/// remote held it, unless the item sent its request again after the connection to the remote was
+/// lost, where the remote may have applied the request it sent first. Each item the call did not
+/// start reports `LORE_ERROR_CODE_CANCELLED` and did nothing. Every other item runs to its end and
+/// reports its own result. The call completes with `LORE_ERROR_CODE_CANCELLED`, or with its own
+/// status where it ran every item to its end. A reconnect to the remote runs to its end. The items
+/// in flight, with their requests to the remote and the reconnects under way, bound the time from
+/// the cancel to `LORE_EVENT_COMPLETE`.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_obliterate_async(
     globals: &LoreGlobalArgs,
